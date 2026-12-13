@@ -60,14 +60,14 @@ async fn staged(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 
 /// Upserts, then reaches an unsupported command in the same cycle.
 #[workflow]
-async fn upserts_then_acquires_session(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+async fn upserts_then_schedules(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     ctx.upsert_search_attrs([("stage".to_string(), Some(json!("lost")))])
         .map_err(|e| e.to_string())?;
-    // Poll the worker-session acquire once, so its command joins the last
-    // batch, then return without awaiting it.
-    let mut session = std::pin::pin!(ctx.create_session(SessionOptions::new("gpu")));
+    // Poll an activity once, so its command joins the last batch, then
+    // return without awaiting it.
+    let mut work = std::pin::pin!(ctx.execute_activity_raw("work", json!(n), "default"));
     let _ = std::future::Future::poll(
-        session.as_mut(),
+        work.as_mut(),
         &mut std::task::Context::from_waker(std::task::Waker::noop()),
     );
     Ok(0)
@@ -108,7 +108,7 @@ fn runtime() -> SqliteRuntime {
         fails_info(),
         waits_info(),
         staged_info(),
-        upserts_then_acquires_session_info(),
+        upserts_then_schedules_info(),
         chained_info(),
         retried_info(),
     ] {
@@ -560,7 +560,7 @@ async fn upserted_search_attributes_filter_the_list() {
 async fn a_rolled_back_cycle_keeps_no_upsert() {
     let mut rt = runtime();
     let exec = rt
-        .start_workflow("upserts_then_acquires_session", json!(0))
+        .start_workflow("upserts_then_schedules", json!(0))
         .unwrap();
     let err = rt.run_until_blocked(exec).await.unwrap_err();
     assert!(matches!(err, SqliteError::Unsupported(_)), "{err}");

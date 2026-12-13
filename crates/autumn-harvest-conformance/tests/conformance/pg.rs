@@ -122,7 +122,8 @@ fn worker_config(queue: &str) -> WorkerRuntimeConfig {
         shard_notification_database_urls: Vec::new(),
         sharded_pool: None,
         slot_tuner: None,
-        max_concurrent_sessions: 0,
+        // A session scenario needs a slot. The driver runs one run at a time.
+        max_concurrent_sessions: 4,
     }
 }
 

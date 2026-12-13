@@ -65,6 +65,8 @@ mod unknown_execution_id;
 mod unsupported_terminal;
 mod updates;
 mod visibility;
+mod worker_session_edges;
+mod worker_sessions;
 mod workflow_info_features;
 mod workflow_mutex;
 mod workflow_payload_depth;

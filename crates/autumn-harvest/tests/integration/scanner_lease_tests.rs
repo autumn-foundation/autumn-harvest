@@ -1225,9 +1225,26 @@ async fn a_standby_still_refreshes_its_codec_key() {
 /// A renewal that waits for the row lock still returns a live lease. The
 /// expiry counts from the moment the lock is free, not from the start of the
 /// transaction.
+///
+/// The lock holder reads the database clock just before it frees the lock.
+/// The renewed lease must end after that instant. A check against the clock
+/// of a later read depends on the speed of the runner, so the test does not
+/// use one.
 #[tokio::test]
 async fn a_renewal_after_a_lock_wait_returns_a_live_lease() {
     use diesel_async::AsyncConnection;
+
+    #[derive(QueryableByName)]
+    struct Stamp {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        at: String,
+    }
+
+    #[derive(QueryableByName)]
+    struct EndsAfter {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        after: bool,
+    }
 
     let (url, _container) = setup_test_db_url().await;
     let pool = build_pool(&url);
@@ -1249,7 +1266,7 @@ async fn a_renewal_after_a_lock_wait_returns_a_live_lease() {
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
     let hold = tokio::spawn(async move {
         blocker
-            .transaction::<(), diesel::result::Error, _>(async |c| {
+            .transaction::<String, diesel::result::Error, _>(async |c| {
                 diesel::sql_query(
                     "SELECT 1 FROM harvest_scanner_leases \
                      WHERE shard_id = $1 AND scanner = 'timeout' FOR UPDATE",
@@ -1259,20 +1276,34 @@ async fn a_renewal_after_a_lock_wait_returns_a_live_lease() {
                 .await?;
                 let _ = locked_tx.send(());
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                Ok(())
+                // The lock is still held here, so the renewal takes it later.
+                let stamps: Vec<Stamp> = diesel::sql_query("SELECT clock_timestamp()::text AS at")
+                    .load(c)
+                    .await?;
+                Ok(stamps.into_iter().next().map(|s| s.at).unwrap_or_default())
             })
             .await
-            .expect("hold the row lock");
+            .expect("hold the row lock")
     });
     locked_rx.await.expect("lock taken");
 
     let renewed = lease.try_acquire(&mut conn).await.expect("renew");
-    hold.await.expect("lock holder");
-    let row = lease_row(&pool, shard).await.expect("lease row");
+    let freed_after = hold.await.expect("lock holder");
     assert!(renewed.is_some(), "the holder renews its own lease");
+    let mut check = pool.get().await.expect("connection");
+    let rows: Vec<EndsAfter> = diesel::sql_query(
+        "SELECT lease_until > $2::timestamptz AS after FROM harvest_scanner_leases \
+         WHERE shard_id = $1 AND scanner = 'timeout'",
+    )
+    .bind::<diesel::sql_types::Integer, _>(shard.as_i32())
+    .bind::<diesel::sql_types::Text, _>(&freed_after)
+    .load(&mut check)
+    .await
+    .expect("lease query");
     assert!(
-        row.live,
-        "a renewal after a {ttl:?} lease waited 400 ms for the lock must still be live"
+        rows.first().is_some_and(|r| r.after),
+        "a renewal after a {ttl:?} lease waited 400 ms for the lock must end \
+         after the lock is free at {freed_after}"
     );
 }
 

@@ -28,6 +28,7 @@ R&D decision record [`docs/rnd/sqlite-feasibility.md`](rnd/sqlite-feasibility.md
 9. [Child workflows and commands between runs](#9-child-workflows-and-commands-between-runs)
    - [9a. External activities](#9a-external-activities)
    - [9b. DAGs](#9b-dags)
+   - [9c. Worker sessions](#9c-worker-sessions)
 10. [Durability and crash recovery](#10-durability-and-crash-recovery)
 11. [The single-writer / single-server contract](#11-the-single-writer--single-server-contract)
 12. [Gaps and follow-ups](#12-gaps-and-follow-ups)
@@ -57,7 +58,7 @@ would write, so it replays unchanged on the core `WorkflowReplayer`.
 
 **Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) today
 when** you need distributed / multi-worker execution, multi-server crash
-recovery, high throughput, `LISTEN`/`NOTIFY` push wake-ups, worker sessions,
+recovery, high throughput, `LISTEN`/`NOTIFY` push wake-ups,
 sharding, or a management route that this backend does not serve yet.
 `HarvestPlugin` serves the core management routes on this backend: see
 [`sqlite-plugin.md`](sqlite-plugin.md) (epic #2466).
@@ -75,7 +76,8 @@ them.
 | Throughput | Modest, single-writer | High, horizontally scaled |
 | Schedules, retention | Yes (issue #2031) | Yes |
 | DAGs | Yes (issue #2934) | Yes |
-| Sessions, full mgmt API, sharding | Gaps under epic #2019 | Yes |
+| Worker sessions | Yes (issue #2935) | Yes |
+| Full mgmt API, sharding | Gaps under epic #2019 | Yes |
 
 ---
 
@@ -1357,6 +1359,59 @@ Two DAG operations are still missing: the DAG schedule override
 
 ---
 
+## 9c. Worker sessions
+
+`ctx.create_session(..)` runs on this backend (issue #2935). The core
+records each step as an ordinary activity, so a history replays on the
+core `WorkflowReplayer` and matches Postgres.
+
+One runtime is one worker. Each open draws a random worker id. Read it with
+`worker_id()`. The acquire stores a `harvest_sessions` row and completes
+with that id. A member runs only on an `ACTIVE` session of this worker.
+
+```rust,ignore
+rt.set_worker_id("edge-1"); // keep sessions across a restart
+rt.set_max_concurrent_sessions(4); // the default has no cap
+
+let exec = rt.start_workflow("transcode", json!({ "file": "a.mp4" }))?;
+rt.run_until_blocked(exec).await?;
+let record = rt.session(session_id)?; // state, host, lease end
+```
+
+The drain checks each session task when it claims it. Postgres runs a
+scanner instead. The verdicts are the same:
+
+| Case | Result |
+| --- | --- |
+| The host is not this worker, after a reopen with a new id | The session breaks: `host worker lost heartbeat` |
+| The lease of 24 hours ends with no member | The session breaks: `session lease expired` |
+| The run ends with the session open | The session breaks: `owning workflow execution reached a terminal state` |
+| A member of a broken session | `ActivityFailed`, `SessionBroken`, non-retryable |
+| No free slot | The acquire waits and spends no attempt |
+| The acquisition timeout passes | `ActivityTimedOut { ScheduleToStart }`, so `SessionAcquireTimeout` |
+
+- Each admitted member pushes the lease. Each completed member pushes it
+  again, so a long member does not use up the idle time.
+- A session past its lease holds no slot. It breaks at its own next claim.
+  A drive of another run writes nothing to it.
+- A cap of `0` turns sessions off. Each acquire then times out.
+  `HarvestPlugin` passes `WorkerConfig::max_concurrent_sessions`, so its
+  default is off, as on Postgres.
+- `HarvestPlugin` draws one worker id per process. Each open of each file
+  uses it, so a fleet that closes a tenant and opens it again keeps its
+  sessions.
+- A member of a broken session records the attempt that Postgres records.
+- A cancel fails a pending acquire or release with `CancelSealed`. A
+  pending drop release records nothing.
+- A dropped session releases at the next suspension. A batch with a mutex
+  acquire, a local activity or an external activity takes no release. The
+  release comes back at the next suspension. The last cycle records none.
+  The terminal write breaks the session instead.
+- A release of a dropped session waits while a member is still queued.
+- A retention purge deletes the session rows of a run with the run.
+
+---
+
 ## 10. Durability and crash recovery
 
 All durable state lives in the database. Dropping a runtime and re-`open`-ing the
@@ -1487,7 +1542,6 @@ specific command/feature. The run then ends `FAILED` (see below):
 - A **continue-as-new to a different type** (`continue_as_new_as_type`).
   The token is `ContinueAsNew.new_workflow_type`. A same-type
   `continue_as_new` is supported (see [§7](#7-the-drive-model)).
-- **Worker sessions** (`create_session`).
 - **A batch that breaks a solo rule**: a mutex acquire or an external
   activity beside another awaitable, or a local activity beside a durable
   awaitable or a second local activity. The token is `AcquireMutex`,
@@ -1503,7 +1557,7 @@ transaction, with a typed `WorkflowFailed` event:
 | Field | Value |
 |---|---|
 | `error_type` | `"UnsupportedFeature"` (`UNSUPPORTED_FEATURE_ERROR_TYPE`) |
-| `details` | `{"feature": "<stable token>", "message": "<full text>"}`. The token is a command or field name, such as `RunLocalActivity` or `ScheduleActivity.session_id`. |
+| `details` | `{"feature": "<stable token>", "message": "<full text>"}`. The token is a command or field name, such as `RunLocalActivity` or `ContinueAsNew.new_workflow_type`. |
 | `non_retryable` | `true` |
 | `error` | The `SqliteError::Unsupported` message |
 
@@ -1534,7 +1588,6 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- Worker sessions: #2935.
 - Activity dispatch options (`heartbeat_timeout`, `schedule_to_start`,
   `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, raised
   caps): #2937.

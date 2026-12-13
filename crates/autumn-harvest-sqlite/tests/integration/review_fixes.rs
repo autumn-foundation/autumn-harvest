@@ -245,18 +245,23 @@ async fn direct_error_return_fails_terminally() {
 
 // ── B4: an unsupported command mid-batch rolls the WHOLE cycle back ────────────
 
-/// Records a side effect (supported) and then acquires a worker session
-/// (unsupported) in the SAME suspending batch. The whole `apply_commands`
-/// transaction must roll back — the side-effect event must NOT persist.
+/// Records a side effect (supported), then leaves an activity unawaited in
+/// its last cycle (refused). The terminal drain writes the side effect
+/// first, then refuses the schedule in the same transaction. So the whole
+/// cycle must roll back, and the side-effect event must NOT persist.
 #[workflow]
-async fn side_effect_then_session(
+async fn side_effect_then_refused_batch(
     ctx: &WorkflowContext,
-    _n: i64,
+    n: i64,
 ) -> Result<serde_json::Value, String> {
     let _id = ctx.new_uuid().to_string();
-    ctx.create_session(SessionOptions::new("gpu"))
-        .await
-        .map_err(|e| e.to_string())?;
+    // Poll the activity once, so its command joins the last batch, then
+    // return without awaiting it.
+    let mut work = std::pin::pin!(ctx.execute_activity_raw("work", json!(n), "default"));
+    let _ = std::future::Future::poll(
+        work.as_mut(),
+        &mut std::task::Context::from_waker(std::task::Waker::noop()),
+    );
     Ok(serde_json::Value::Null)
 }
 
@@ -266,24 +271,22 @@ async fn unsupported_command_rolls_the_whole_cycle_back() {
     let exec;
     {
         let mut rt = SqliteRuntime::open(&path).unwrap();
-        rt.register_workflow(&side_effect_then_session_info());
+        rt.register_workflow(&side_effect_then_refused_batch_info());
         exec = rt
-            .start_workflow("side_effect_then_session", json!(0))
+            .start_workflow("side_effect_then_refused_batch", json!(0))
             .unwrap();
 
         let err = rt.run_until_blocked(exec).await.unwrap_err();
         assert!(
             matches!(
                 err,
-                SqliteError::Unsupported(ref c)
-                    if c.starts_with("ScheduleActivity.schedule_to_start_override")
+                SqliteError::Unsupported(ref c) if c.starts_with("ScheduleActivity")
             ),
-            "expected Unsupported(ScheduleActivity.schedule_to_start_override), got {err}"
+            "expected Unsupported(ScheduleActivity), got {err}"
         );
     } // "crash".
 
-    // Reopen: the side-effect event did NOT persist. The cycle transaction
-    // appended SideEffectRecorded before the unsupported command, and it
+    // Reopen: the side-effect event did NOT persist. The refused cycle
     // rolled back as a whole.
     let rt2 = SqliteRuntime::open(&path).unwrap();
     let history = rt2.load_history(exec).unwrap();

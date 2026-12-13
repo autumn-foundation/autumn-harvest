@@ -52,7 +52,7 @@ use tokio::sync::mpsc;
 use crate::error::SqliteResult;
 use crate::queue::{self, ClaimedTask};
 use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody};
-use crate::store;
+use crate::{session, store};
 
 /// Run all ready work for `exec_id` at logical time `now`.
 ///
@@ -131,6 +131,16 @@ pub async fn drain_ready(
             break;
         };
 
+        let gate = session_gate(conn, exec_id, &task, spec, owner, failure_now)?;
+        let (session::Gate::Admit, Some(spec)) = (gate, spec) else {
+            let settled = gate == session::Gate::Settled(true);
+            produced |= settled;
+            if settled && settle_after_first_terminal {
+                break;
+            }
+            continue;
+        };
+
         // Enforce the total (cross-retry) schedule-to-close deadline BEFORE
         // the body runs (issue #378, #1069). A task drained after its absolute
         // deadline must not run and then record a result past the cap. The
@@ -145,8 +155,8 @@ pub async fn drain_ready(
         // and the finalize recheck would catch it only after the side effect.
         // In `_as_of` simulation `failure_now() == now`, so nothing changes.
         let claim_now = failure_now();
-        if schedule_to_close_exceeded(claim_now, task.schedule_to_close_at) {
-            finalize_activity_timeout(conn, exec_id, &task, TimeoutType::ScheduleToClose)?;
+        if let Some(bound) = passed_bound(&task, claim_now) {
+            finalize_activity_timeout(conn, exec_id, &task, bound)?;
             produced = true;
             if settle_after_first_terminal {
                 break;
@@ -155,22 +165,8 @@ pub async fn drain_ready(
         }
 
         // Honor the declared or per-call retry cap (#1069). The context reports
-        // it, so resolve it before the body runs. The task is always frozen
-        // here: the freeze-or-read step above sets `defaults_frozen` and
-        // `max_attempts`, and a row frozen at schedule time already has them.
-        // So a frozen task never falls back to `spec.max_attempts` (#1068). The
-        // mutable registry would defeat the freeze if a frozen row held NULL.
-        // The spec fallback is a defensive read for the unreachable unfrozen
-        // case. Clamp to `>= 1` as `ActivitySpec::new` does: a body runs once.
-        debug_assert!(
-            task.max_attempts.is_some(),
-            "a frozen task must carry a resolved max_attempts (issue #1068 freeze invariant)",
-        );
-        let max_attempts = if task.defaults_frozen {
-            task.max_attempts.unwrap_or(1).max(1)
-        } else {
-            task.max_attempts.unwrap_or(spec.max_attempts).max(1)
-        };
+        // it, so resolve it before the body runs.
+        let max_attempts = resolved_max_attempts(&task, spec);
 
         // The body runs OUTSIDE any transaction, at-least-once (see module docs).
         //
@@ -346,11 +342,64 @@ pub enum ClaimSync {
 enum Claimed<'a> {
     /// No task is ready.
     Idle,
-    /// The task is `RUNNING`, and its defaults are frozen.
-    Task(Box<ClaimedTask>, &'a ActivitySpec),
+    /// The task is `RUNNING`, and its defaults are frozen. A reserved session
+    /// task has no spec.
+    Task(Box<ClaimedTask>, Option<&'a ActivitySpec>),
     /// The next task needs a freeze, so its claim must be synced. The
     /// transaction rolled back.
     NeedsSync,
+}
+
+/// The attempt cap of a claimed task, at least 1.
+///
+/// The task is always frozen here. The freeze-or-read step of the claim sets
+/// `defaults_frozen` and `max_attempts`. A row frozen at schedule time
+/// already has them. So a frozen task never falls back to `spec.max_attempts`
+/// (#1068). The mutable registry would defeat the freeze if a frozen row held
+/// NULL. The spec fallback is a defensive read for the unreachable unfrozen
+/// case. Clamp to `>= 1` as `ActivitySpec::new` does: a body runs once.
+fn resolved_max_attempts(task: &ClaimedTask, spec: &ActivitySpec) -> u32 {
+    debug_assert!(
+        task.max_attempts.is_some(),
+        "a frozen task must carry a resolved max_attempts (issue #1068 freeze invariant)",
+    );
+    if task.defaults_frozen {
+        task.max_attempts.unwrap_or(1).max(1)
+    } else {
+        task.max_attempts.unwrap_or(spec.max_attempts).max(1)
+    }
+}
+
+/// The deadline that a claimed task passed before its body runs, if any.
+///
+/// Only the total deadline applies here. Only a session acquire carries a
+/// start bound, and `session::acquire` checks it.
+fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
+    schedule_to_close_exceeded(claim_now, task.schedule_to_close_at)
+        .then_some(TimeoutType::ScheduleToClose)
+}
+
+/// Meet a claimed task with its session before anything runs.
+///
+/// The acquire, the release and the drop release have no body, so the
+/// session module runs them. A member runs only on a live session of this
+/// worker. Else the gate fails it with `SessionBroken`. A task with no
+/// session reads no clock here, so the clock reads of a body stay as they
+/// were.
+fn session_gate(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    spec: Option<&ActivitySpec>,
+    owner: &RunOwner<'_>,
+    failure_now: &(dyn Fn() -> i64 + Send + Sync),
+) -> SqliteResult<session::Gate> {
+    match spec {
+        None => session::run_reserved(conn, exec_id, task, owner.sessions, failure_now())
+            .map(session::Gate::Settled),
+        Some(_) if task.session_id.is_none() => Ok(session::Gate::Admit),
+        Some(_) => session::admit_member(conn, exec_id, task, owner.sessions, failure_now()),
+    }
 }
 
 /// Claim the next ready task of `exec_id` and freeze its defaults.
@@ -364,7 +413,7 @@ fn claim_ready<'a>(
     now: i64,
     activities: &'a HashMap<String, ActivitySpec>,
     claim_sync: ClaimSync,
-) -> SqliteResult<Option<(ClaimedTask, &'a ActivitySpec)>> {
+) -> SqliteResult<Option<(ClaimedTask, Option<&'a ActivitySpec>)>> {
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
         let claimed = claim_in_tx(relaxed.conn, exec_id, now, activities, true);
@@ -396,6 +445,12 @@ fn claim_in_tx<'a>(
     let Some((tx, mut task)) = queue::claim_next_ready_task_tx(conn, exec_id, now)? else {
         return Ok(Claimed::Idle);
     };
+    // A reserved session task has no body and no spec. The schedule froze
+    // its one attempt.
+    if autumn_harvest::is_reserved_session_activity_name(&task.name) {
+        tx.commit()?;
+        return Ok(Claimed::Task(Box::new(task), None));
+    }
     // With no registered body, drop the transaction to roll back the claim.
     // The row stays `PENDING` and a later registration in the SAME runtime
     // can claim it, with no DB reopen. The error still surfaces from the
@@ -412,7 +467,7 @@ fn claim_in_tx<'a>(
     // transaction. See [`freeze_defaults_at_claim`].
     freeze_defaults_at_claim(&tx, &mut task, spec)?;
     tx.commit()?;
-    Ok(Claimed::Task(Box::new(task), spec))
+    Ok(Claimed::Task(Box::new(task), Some(spec)))
 }
 
 /// A connection whose commits are not synced until [`restore`](Self::restore).
@@ -461,6 +516,8 @@ pub struct RunOwner<'a> {
     pub workflow_type: &'a str,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
+    /// The worker that hosts the sessions of the run.
+    pub sessions: crate::session::SessionHost<'a>,
     /// The quota of the workflow type. Its LLM caps bound each activity
     /// attempt of the run.
     pub quota: Option<autumn_harvest::quota::QuotaPolicy>,
@@ -1052,6 +1109,36 @@ pub fn finalize_activity_result(
     Ok(produced)
 }
 
+/// Append `ActivityCompleted` for `task` and close its row, in the caller's
+/// transaction.
+fn record_completion(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    output: serde_json::Value,
+    failure_now: i64,
+    llm_calls: &[LlmCall],
+) -> SqliteResult<bool> {
+    let seq = store::append_event_seq(
+        conn,
+        exec_id,
+        &WorkflowEvent::ActivityCompleted {
+            activity_id: task.activity_id,
+            output,
+        },
+    )?;
+    // The ledger rows commit with the completion event, as on Postgres
+    // (issue #2275). The key is the `seq` of that event.
+    crate::llm_ledger::insert_rows(conn, exec_id, seq, &task.name, llm_calls, failure_now)?;
+    // A completed member pushes the lease of its session, as on Postgres.
+    // So a long member does not use up the idle time.
+    if let Some(session) = task.session_id {
+        crate::session::refresh_lease(conn, session, failure_now)?;
+    }
+    queue::finish_task(conn, &task.task_id)?;
+    Ok(true)
+}
+
 /// The transactional body of [`finalize_activity_result`].
 ///
 /// A caller can run it inside its own transaction. The finalize atomicity tests
@@ -1104,21 +1191,7 @@ pub fn finalize_within_tx(
     store::record_attempt(conn, exec_id, &task.name, attempt_num, &result)?;
 
     match result {
-        Ok(output) => {
-            let seq = store::append_event_seq(
-                conn,
-                exec_id,
-                &WorkflowEvent::ActivityCompleted {
-                    activity_id: task.activity_id,
-                    output,
-                },
-            )?;
-            // The ledger rows commit with the completion event, as on
-            // Postgres (issue #2275). The key is the `seq` of that event.
-            crate::llm_ledger::insert_rows(conn, exec_id, seq, &task.name, llm_calls, failure_now)?;
-            queue::finish_task(conn, &task.task_id)?;
-            Ok(true)
-        }
+        Ok(output) => record_completion(conn, exec_id, task, output, failure_now, llm_calls),
         Err(error) => {
             // Classify the failure as the core worker does
             // (`failure::classify_activity_error`, issue #227). A typed payload
@@ -1806,6 +1879,10 @@ mod tests {
             workflow_id: "wf-test",
             workflow_type: "test_workflow",
             state: &TEST_STATE,
+            sessions: crate::session::SessionHost {
+                worker_id: "worker-test",
+                max_sessions: u32::MAX,
+            },
             quota: None,
         }
     }
@@ -1850,6 +1927,9 @@ mod tests {
             queue: "default".to_string(),
             heartbeat_details: None,
             last_error: None,
+            session_id: None,
+            session_worker_id: None,
+            schedule_to_start_at: None,
             reclaims: 0,
         }
     }

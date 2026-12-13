@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 
+use autumn_harvest::context::{
+    SESSION_DROP_RELEASE_ACTIVITY_NAME, is_reserved_session_activity_name,
+};
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 use rusqlite::Connection;
 
@@ -66,13 +69,21 @@ pub(super) fn reason_or(reason: &str, default: &str) -> String {
 /// inside the caller's seal transaction (issue #2021). The error type is
 /// `UnregisteredActivity` for an unregistered activity, and `CancelSealed`
 /// otherwise.
+///
+/// A reserved session task has no spec, but the runtime runs it, so it
+/// counts as registered. A drop release gets no event, because no body
+/// awaits it. The seal deletes its row with the other open rows.
 pub(super) fn fail_dropped_tasks(
     conn: &Connection,
     exec: ExecutionId,
     activities: &HashMap<String, ActivitySpec>,
 ) -> SqliteResult<()> {
     for (activity_id, name, attempt) in queue::pending_tasks(conn, exec)? {
-        let (error, error_type) = if activities.contains_key(&name) {
+        if name == SESSION_DROP_RELEASE_ACTIVITY_NAME {
+            continue;
+        }
+        let known = activities.contains_key(&name) || is_reserved_session_activity_name(&name);
+        let (error, error_type) = if known {
             (
                 format!("the cancel seal dropped pending activity: {name}"),
                 CANCEL_SEALED_ERROR_TYPE,

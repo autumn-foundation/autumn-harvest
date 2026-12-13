@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::HistoryCapReason;
-use crate::{mutex, queue, store, worker};
+use crate::{mutex, queue, session, store, worker};
 
 use super::features::command_name;
 use super::spec::ActivitySpec;
@@ -79,7 +79,7 @@ pub fn persist_scheduled_activity(
     start_to_close_ms: Option<i64>,
     schedule_to_close_at: Option<i64>,
     defaults_frozen: bool,
-) -> SqliteResult<()> {
+) -> SqliteResult<String> {
     store::append_event(
         conn,
         exec,
@@ -103,8 +103,7 @@ pub fn persist_scheduled_activity(
         start_to_close_ms,
         schedule_to_close_at,
         defaults_frozen,
-    )?;
-    Ok(())
+    )
 }
 
 /// The absolute deadline of a timer of `duration_secs` armed at `now`, in
@@ -283,6 +282,11 @@ pub(super) fn schedule_local_activity(
 /// The error names the offending commands and seals the run `FAILED`.
 pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()> {
     check_external_alone(commands)?;
+    // A drop release never shares a dedicated batch. The apply skips it.
+    let commands: Vec<&WorkflowCommand> = commands
+        .iter()
+        .filter(|c| !session::is_drop_release_command(c))
+        .collect();
     let count = |want: fn(&WorkflowCommand) -> bool| commands.iter().filter(|c| want(c)).count();
     let acquires = count(|c| matches!(c, WorkflowCommand::AcquireMutex { .. }));
     let locals = count(|c| matches!(c, WorkflowCommand::RunLocalActivity { .. }));
@@ -295,6 +299,7 @@ pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()
     // diverges.
     let mut found: Vec<&'static str> = commands
         .iter()
+        .copied()
         .filter(|c| awaits_durably(c))
         .map(command_name)
         .collect();
@@ -337,7 +342,7 @@ pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()
 fn check_external_alone(commands: &[WorkflowCommand]) -> SqliteResult<()> {
     let suspending: Vec<&'static str> = commands
         .iter()
-        .filter(|c| !is_batch_bookkeeping(c))
+        .filter(|c| !is_batch_bookkeeping(c) && !session::is_drop_release_command(c))
         .map(command_name)
         .collect();
     if suspending.len() < 2 || !suspending.contains(&"ScheduleExternalActivity") {
