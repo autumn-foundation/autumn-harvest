@@ -38,6 +38,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::drift::Demotions;
 use crate::error::{AgentError, ErrorKind};
 use crate::tool::ToolContext;
 
@@ -135,6 +136,16 @@ impl ListChanges {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
         notification
+    }
+
+    /// Count a new session of the server as a change (issue #3057).
+    ///
+    /// A server that restarted may define its tools anew. It sends no
+    /// notification for a change made before the session began. So a
+    /// transport calls this at each new session, and the next listing
+    /// checks each pin again.
+    pub fn session_started(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The count so far.
@@ -363,13 +374,14 @@ pub struct CallResult {
 
 /// The client of one imported MCP server.
 ///
-/// Clone it to share it. The clones share the transport, the change count
-/// and the last listing.
+/// Clone it to share it. The clones share the transport, the change count,
+/// the last listing and the demoted pairs.
 #[derive(Clone)]
 pub struct McpImportClient {
     server: String,
     transport: Arc<dyn ImportTransport>,
     changes: ListChanges,
+    demotions: Demotions,
     listing: Arc<Mutex<Option<Arc<Listing>>>>,
     timeout: Duration,
 }
@@ -379,6 +391,7 @@ impl std::fmt::Debug for McpImportClient {
         f.debug_struct("McpImportClient")
             .field("server", &self.server)
             .field("changes", &self.changes.count())
+            .field("demotions", &self.demotions.len())
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
@@ -398,6 +411,7 @@ impl McpImportClient {
             server: server.into(),
             transport,
             changes: ListChanges::new(),
+            demotions: Demotions::new(),
             listing: Arc::new(Mutex::new(None)),
             timeout: DEFAULT_TIMEOUT,
         }
@@ -409,6 +423,16 @@ impl McpImportClient {
     #[must_use]
     pub fn with_list_changes(mut self, changes: ListChanges) -> Self {
         self.changes = changes;
+        self
+    }
+
+    /// Hold demoted pairs in `demotions` instead of a new set.
+    ///
+    /// Use it when two clients reach one server, so a demotion that one
+    /// finds holds for both.
+    #[must_use]
+    pub fn with_demotions(mut self, demotions: Demotions) -> Self {
+        self.demotions = demotions;
         self
     }
 
@@ -429,6 +453,12 @@ impl McpImportClient {
     #[must_use]
     pub fn list_changes(&self) -> ListChanges {
         self.changes.clone()
+    }
+
+    /// The demoted pairs of this client (issue #3057).
+    #[must_use]
+    pub const fn demotions(&self) -> &Demotions {
+        &self.demotions
     }
 
     /// Whether a change came after the first page of `listing`.

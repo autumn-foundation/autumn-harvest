@@ -91,6 +91,12 @@ impl FakeServer {
         self.notify();
     }
 
+    /// Replace the tools with no notification. It models a change while no
+    /// session of the client listens, as across a restart.
+    pub fn replace_tools(&self, tools: Vec<Value>) {
+        self.state().tools = tools;
+    }
+
     /// Deliver `notifications/tools/list_changed` to the client.
     pub fn notify(&self) {
         let notification = json!({"jsonrpc": "2.0", "method": LIST_CHANGED});

@@ -14,7 +14,11 @@
 //!   scope or a class, and it never sets a flag. So `idempotentHint: true`
 //!   cannot opt a tool into a re-run after a reclaim.
 //! - An entry applies only when the live definitions match its pins. A
-//!   definition off its pin applies no entry, so the tool gates as top.
+//!   definition off its pin demotes the pair, so the tool gates as top.
+//! - The pins are checked again at each first list and after each
+//!   `tools/list_changed` (issue #3057). Between a notification and its
+//!   recheck the definitions are unknown, so the pair reads as top. A diff
+//!   demotes the pair until a new pin ([`Demotions`]).
 //! - The adapter type is the sealed pinned value. Only [`McpTool::new`]
 //!   builds one, from a checked entry whose pins match. The derivation of a
 //!   call class reads it as a trusted basis for R (hub section 1.5). A
@@ -22,10 +26,12 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::client::{Bounds, McpImportClient};
+use super::client::{Bounds, ImportError, Listing, McpImportClient};
+use super::drift::{Demotions, Drift};
 use super::manifest::{Entry, Manifest, PinError};
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
@@ -104,18 +110,6 @@ pub enum AdapterError {
     },
 }
 
-/// The manifest state of one adapter.
-#[derive(Debug, Clone)]
-enum Pin {
-    /// The manifest holds no entry of the pair.
-    None,
-    /// The entry applies: the live definitions match its pins.
-    Pinned(Box<Entry>),
-    /// The manifest holds an entry, but a live definition is off its pin.
-    /// The entry does not apply.
-    Off(PinError),
-}
-
 /// The [`Tool`] of one imported `(server, tool)` pair.
 ///
 /// Build it with [`McpTool::new`] from a listing of the server. Each call
@@ -134,8 +128,13 @@ pub struct McpTool {
     schema: Value,
     /// The hints of the server.
     hints: Hints,
-    /// The manifest state of the pair.
-    pin: Pin,
+    /// The manifest entry of the pair, if the manifest holds one. It
+    /// applies only when the pair is checked and not demoted.
+    pinned_entry: Option<Box<Entry>>,
+    /// The [`Listing::changes`] count of the newest listing that checked
+    /// the pins. The clones of the adapter share it. A count below the
+    /// count of the client means that a change came after that listing.
+    checked: Arc<AtomicU64>,
 }
 
 impl McpTool {
@@ -143,9 +142,10 @@ impl McpTool {
     ///
     /// The entry of `(server, tool)` applies only when the forward
     /// definition, and the inverse definition of an entry with an inverse,
-    /// match their pins. Otherwise the tool gates as
-    /// `(External, Irreversible)`, and [`pin_error`](Self::pin_error) says
-    /// why.
+    /// match their pins. Otherwise the build demotes the pair, the tool
+    /// gates as `(External, Irreversible)`, and
+    /// [`pin_error`](Self::pin_error) says why. A pair that the client
+    /// already demoted stays demoted.
     ///
     /// The model name is the tool name. Give another one with
     /// [`with_name`](Self::with_name) when two servers list the same name.
@@ -173,17 +173,6 @@ impl McpTool {
                 server: listing.server().to_owned(),
                 tool: tool.to_owned(),
             })?;
-        let pin = manifest
-            .entry(listing.server(), tool)
-            .map_or(Pin::None, |entry| {
-                let inverse = entry
-                    .inverse()
-                    .and_then(|inverse| listing.definition(inverse.tool()));
-                match entry.check_definitions(definition, inverse) {
-                    Ok(()) => Pin::Pinned(Box::new(entry.clone())),
-                    Err(err) => Pin::Off(err),
-                }
-            });
         let description = definition
             .get("description")
             .and_then(Value::as_str)
@@ -194,15 +183,112 @@ impl McpTool {
             .filter(|schema| schema.is_object())
             .cloned()
             .unwrap_or_else(|| json!({"type": "object"}));
-        Ok(Self {
+        let adapter = Self {
+            hints: Hints::of(definition),
+            pinned_entry: manifest
+                .entry(listing.server(), tool)
+                .cloned()
+                .map(Box::new),
+            checked: Arc::new(AtomicU64::new(listing.changes())),
             client,
             tool: tool.to_owned(),
             name: tool.to_owned(),
             description,
             schema,
-            hints: Hints::of(definition),
-            pin,
-        })
+        };
+        adapter.check(listing);
+        Ok(adapter)
+    }
+
+    /// Check the pins of the pair against `listing` (issue #3057).
+    ///
+    /// A diff demotes the pair with [`Demotions::demote`]. No listing
+    /// lifts a demotion: only a new pin does. A listing that is stale when
+    /// it ends leaves the pair unchecked, so it still reads as top.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::OtherServer`] for a listing of another
+    /// server. It checks nothing then.
+    pub fn recheck(&self, listing: &Listing) -> Result<(), AdapterError> {
+        if listing.server() != self.client.server() {
+            return Err(AdapterError::OtherServer {
+                client: self.client.server().to_owned(),
+                listing: listing.server().to_owned(),
+            });
+        }
+        self.check(listing);
+        Ok(())
+    }
+
+    /// List the tools again if a change came after the last check, and
+    /// check the pins (issue #3057).
+    ///
+    /// The client serves its last listing when no change came after it, so
+    /// many adapters of one server share one listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ImportError`] of the listing. The pair then stays
+    /// unchecked, so it still reads as top.
+    pub async fn refresh(&self, bounds: &Bounds) -> Result<(), ImportError> {
+        let listing = self.client.tools(bounds).await?;
+        self.check(&listing);
+        Ok(())
+    }
+
+    /// Check the pins against `listing`, a listing of the server of the
+    /// client.
+    ///
+    /// The demotion comes before the new count, so a reader never sees the
+    /// pair as checked before its demotion.
+    fn check(&self, listing: &Listing) {
+        if let Some(entry) = &self.pinned_entry {
+            let inverse = entry
+                .inverse()
+                .and_then(|inverse| listing.definition(inverse.tool()));
+            let checked = listing
+                .definition(&self.tool)
+                .map_or(Err(PinError::ForwardMissing), |forward| {
+                    entry.check_definitions(forward, inverse)
+                });
+            if let Err(err) = checked {
+                self.demotions().demote(entry, Drift::Definition(err));
+            }
+        }
+        self.checked.fetch_max(listing.changes(), Ordering::AcqRel);
+    }
+
+    /// The demoted pairs of the client.
+    fn demotions(&self) -> &Demotions {
+        self.client.demotions()
+    }
+
+    /// Whether a change came after the newest listing that checked the
+    /// pins. A stale pair reads as top until [`refresh`](Self::refresh).
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.checked.load(Ordering::Acquire) != self.client.list_changes().count()
+    }
+
+    /// Demote the pair of this adapter for `cause`: the one call of
+    /// [`Demotions::demote`] with the entry of the adapter.
+    ///
+    /// Returns `false` when the manifest holds no entry of the pair, or
+    /// when the pair is already demoted.
+    #[must_use = "it returns whether the pair was not demoted before"]
+    pub fn demote(&self, cause: Drift) -> bool {
+        self.pinned_entry
+            .as_deref()
+            .is_some_and(|entry| self.demotions().demote(entry, cause))
+    }
+
+    /// Why the pair is demoted, or `None` when it is not.
+    #[must_use]
+    pub fn demotion(&self) -> Option<Drift> {
+        self.pinned_entry
+            .as_deref()
+            .and_then(|entry| self.demotions().demotion(entry))
     }
 
     /// The adapter with the model name `name`. The server still gets its
@@ -239,22 +325,25 @@ impl McpTool {
     }
 
     /// The entry that applies, or `None` when the tool gates as top.
+    ///
+    /// Every path that reads the entry reads it here: the class, the
+    /// flags and the trusted R basis. So a stale or demoted pair reads as
+    /// top on each of them. The entry applies when the manifest holds one,
+    /// no change came after its check, and the pair is not demoted.
     #[must_use]
     pub fn entry(&self) -> Option<&Entry> {
-        match &self.pin {
-            Pin::Pinned(entry) => Some(entry),
-            Pin::None | Pin::Off(_) => None,
+        let entry = self.pinned_entry.as_deref()?;
+        if self.is_stale() || self.demotions().is_demoted(entry) {
+            return None;
         }
+        Some(entry)
     }
 
-    /// Why the entry of the pair does not apply, when the manifest holds
-    /// one and a live definition is off its pin.
+    /// Why the entry of the pair does not apply, when a live definition was
+    /// off its pin.
     #[must_use]
-    pub const fn pin_error(&self) -> Option<&PinError> {
-        match &self.pin {
-            Pin::Off(err) => Some(err),
-            Pin::None | Pin::Pinned(_) => None,
-        }
+    pub fn pin_error(&self) -> Option<PinError> {
+        self.demotion().map(|Drift::Definition(err)| err)
     }
 
     /// The scope and the class of the tool.
@@ -376,16 +465,36 @@ impl Tool for McpTool {
     /// [`ErrorKind::Tool`], because the call may have acted. A client error
     /// maps as `From<ImportError>` does: only a request that was never sent
     /// is [`ErrorKind::Refused`].
+    ///
+    /// A pinned pair that is stale is checked again before the send (issue
+    /// #3057). The activity read the class of this call before the call, so
+    /// the check does not change that class. A diff demotes the pair for
+    /// the next turn. An unchanged pair applies its entry again at the next
+    /// turn. A failed listing leaves the pair stale, and the call still
+    /// goes.
+    ///
+    /// A server can change a definition after any check, the send
+    /// included. So a pin binds the definition that a check saw, never the
+    /// code that the server runs.
     fn execute<'a>(
         &'a self,
         input: Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
-            let answer = self
-                .client
-                .call_tool(&self.tool, input, &Bounds::of(ctx))
-                .await?;
+            let bounds = Bounds::of(ctx);
+            if self.pinned_entry.is_some()
+                && self.is_stale()
+                && let Err(err) = self.refresh(&bounds).await
+            {
+                tracing::warn!(
+                    server = self.client.server(),
+                    tool = %self.tool,
+                    error = %err,
+                    "the pins of an imported MCP tool could not be checked again",
+                );
+            }
+            let answer = self.client.call_tool(&self.tool, input, &bounds).await?;
             if answer.is_error {
                 let text = error_text(&answer.result);
                 return Err(AgentError::new(

@@ -161,6 +161,35 @@ Three other records read the manifest:
   `ReadOnly` entry included. Admitting a pinned read needs a recorded fact
   and a change to V10, as question 30 of the hub asks for the Local list.
 
+**As built (#3057).**
+
+- The adapter checks both pins at each first list and after each
+  `tools/list_changed`. `McpTool::new` checks the listing that builds it,
+  so a restart checks again. A transport counts a new session as a change
+  (`ListChanges::session_started`), so the first list of a session checks
+  again too.
+- Between a notification and its recheck the definitions are unknown. So
+  the pair reads as `(External, Irreversible)`, with no flag and no R
+  basis, until `McpTool::refresh` lists again. A call of a stale pair
+  refreshes before the send. Its class already read the pair as top.
+- A diff of either digest demotes the pair. So does a forward or an
+  inverse that the server no longer lists. `Demotions::demote` is the one
+  call that demotes a pair, keyed `(server, tool, entry_digest)`. A later
+  check that finds a pair untrue, such as a failed undo, calls it too.
+- A demotion holds until a new pin. No listing lifts it, because a server
+  that changed a definition once can change it again. A new pin is an
+  entry with a new digest, so it is a new key.
+- Every path reads the entry through `McpTool::entry`, so a stale or
+  demoted pair reads as top on each one: the class, the flags and the
+  trusted R basis.
+- The demoted set lives in the client, with no database table (O26). A
+  restart forgets it, and its first list checks both digests again. A
+  durable record of the demotion is the `mcp` key of `AgentState.demoted`
+  (#3058).
+- A notification between the gate and the class read of the effect route
+  records a class above its bound. The violation rule of phase 1 then
+  demotes the tool in the run tree, under the mode rule.
+
 ### 5.2 Export hints
 
 Both export routes publish `#[workflow(mcp)]` workflows, not agent tools

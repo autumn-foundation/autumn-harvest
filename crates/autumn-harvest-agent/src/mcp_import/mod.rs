@@ -1,5 +1,6 @@
 //! Imported MCP tools: the operator manifest (issue #3054), the client
-//! (issue #3055) and the adapter (issue #3056).
+//! (issue #3055), the adapter (issue #3056) and the drift of a pair (issue
+//! #3057).
 //!
 //! Phase 4 of issue #2972 imports the tools of an MCP server. The server is
 //! untrusted, so its hints can only raise the class of a tool. Only an
@@ -29,10 +30,15 @@
 //!   with no flag. A server hint only raises it. An entry whose pins match
 //!   sets its class, `Residue` at best, and its flags. Such an adapter is a
 //!   trusted basis for R ([`pinned`]).
+//! - The adapter checks the pins again at each first list and after each
+//!   `tools/list_changed`. A diff demotes the pair to
+//!   `(External, Irreversible)` until a new pin. [`Demotions::demote`] is
+//!   the one call that demotes a pair, keyed `(server, tool, entry_digest)`.
 
 pub mod adapter;
 pub mod canonical;
 pub mod client;
+pub mod drift;
 mod manifest;
 
 pub use adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted, pinned};
@@ -40,6 +46,7 @@ pub use client::{
     Bounds, CallResult, ImportError, ImportTransport, ListChanges, Listing, ListingFault,
     McpImportClient, NotSent, TransportFault, UnknownFault,
 };
+pub use drift::{Demotions, Drift};
 pub use manifest::{
     Entry, EntryConfig, InverseConfig, InverseEntry, MODEL_TEXT_ROOTS, Manifest, ManifestConfig,
     ManifestError, PinError, Pointer, Refusal, Source,

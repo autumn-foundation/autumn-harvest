@@ -1,6 +1,7 @@
 //! Tests of the imported MCP tools of phase 4. They cover the operator
 //! manifest (issue #3054), the client of a server (issue #3055) and the
-//! adapter of a tool (issue #3056).
+//! adapter of a tool (issue #3056). They also cover the drift of a pair
+//! (issue #3057).
 //!
 //! Sections 3, 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md` hold the
 //! rules that these cases check.
@@ -19,11 +20,12 @@ use autumn_harvest::remote_task::mcp;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted};
+use super::adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted, pinned};
 use super::client::{
     Bounds, DEFAULT_TIMEOUT, ImportError, LIST_CHANGED, ListingFault, MAX_ERROR_TEXT,
     MAX_LIST_PAGES, MAX_LISTED_TOOLS, McpImportClient, NotSent, TransportFault, UnknownFault,
 };
+use super::drift::Drift;
 use super::fake_server::{Answer, FakeServer};
 use crate::error::{AgentError, ErrorKind};
 use crate::harness::AgentHarness;
@@ -1862,4 +1864,255 @@ impl Tool for Forward {
     fn retriable(&self) -> bool {
         self.0.retriable()
     }
+}
+
+// The drift of an imported pair (issue #3057). Section 5.1 of the phase 4
+// record: a `tools/list_changed` diff demotes the pair to
+// `(External, Irreversible)` until a new pin.
+
+/// The flagged entry whose pins match [`definition`] and
+/// [`inverse_definition`]. Each flag is set, so a test sees each one drop.
+fn flagged_entry() -> EntryConfig {
+    let mut entry = pinned_entry();
+    entry.idempotent = true;
+    entry.retriable = true;
+    entry.reconciles = true;
+    entry
+}
+
+/// `definition` with another description, so its digest differs.
+fn drifted_definition() -> Value {
+    let mut drifted = definition();
+    drifted["description"] = json!("Add a user to a team, as its owner.");
+    drifted
+}
+
+/// A fake that lists the forward and the inverse of [`flagged_entry`], its
+/// client, and the adapter of `add_member`, whose entry applies.
+async fn pinned_pair() -> (FakeServer, Arc<McpImportClient>, McpTool) {
+    let server = FakeServer::new(vec![definition(), inverse_definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(flagged_entry())).await;
+    assert!(tool.entry().is_some(), "the pins match");
+    assert!(tool.idempotent() && tool.retriable() && tool.reconciles());
+    assert!(pinned(&tool));
+    assert_eq!(tool.effect(), ToolEffect::Write);
+    (server, client, tool)
+}
+
+/// The adapter of `add_member` from a new listing of `client`.
+async fn adapter_of(client: &Arc<McpImportClient>, manifest: &Manifest) -> McpTool {
+    let listing = client.list_tools(&bounds_in(30)).await.expect("a listing");
+    McpTool::new(Arc::clone(client), &listing, "add_member", manifest).expect("the tool is listed")
+}
+
+/// Assert that `tool` reads as the top cell on every path that reads its
+/// entry. These are the gate, the effect route, the trusted R basis and the
+/// flags.
+fn assert_top(tool: &McpTool) {
+    assert!(tool.entry().is_none());
+    assert_eq!(tool.effect(), ToolEffect::External);
+    assert_eq!(tool.reversibility(), Reversibility::Irreversible);
+    assert!(!tool.idempotent() && !tool.retriable() && !tool.reconciles());
+    assert!(!tool.compensates() && !tool.captures());
+    assert!(!pinned(tool));
+    assert_eq!(recorded_class(Some(tool), 1), top_class());
+    assert_eq!(recorded_class_in(Some(tool), 1, true), top_class());
+}
+
+/// The forward definition of a pinned pair changes after the pin. The
+/// notification makes the pair read as top at once. The recheck finds the
+/// diff and demotes the pair. A revert to the pinned definition does not
+/// restore it: only a new pin does. Under `Enforce` the table asks again.
+#[tokio::test]
+async fn a_changed_definition_demotes_its_pair() {
+    let (server, _client, tool) = pinned_pair().await;
+    server.set_tools(vec![drifted_definition(), inverse_definition()]);
+    assert!(tool.is_stale());
+    assert_top(&tool);
+
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert!(!tool.is_stale());
+    assert_top(&tool);
+    assert!(matches!(
+        tool.demotion(),
+        Some(Drift::Definition(PinError::Forward { .. }))
+    ));
+    assert!(matches!(tool.pin_error(), Some(PinError::Forward { .. })));
+
+    server.set_tools(vec![definition(), inverse_definition()]);
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert_top(&tool);
+
+    let turn = turn_of(tool, "enforce", false).await;
+    assert_eq!(turn.classes, [top_class()]);
+    let [decision] = turn.decisions.as_slice() else {
+        panic!("one decision: {:?}", turn.decisions);
+    };
+    assert!(asks_for_the_table(decision), "{decision:?}");
+}
+
+/// A change that leaves both pinned definitions alone still reads as top
+/// until the recheck. The recheck then finds no diff, so the entry applies
+/// again and nothing is demoted.
+#[tokio::test]
+async fn an_unrelated_change_reads_as_top_until_the_recheck() {
+    let (server, _client, tool) = pinned_pair().await;
+    server.set_tools(vec![
+        definition(),
+        inverse_definition(),
+        tool_definition("list_teams"),
+    ]);
+    assert_top(&tool);
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert!(tool.entry().is_some());
+    assert!(tool.demotion().is_none() && tool.pin_error().is_none());
+    assert!(pinned(&tool) && tool.retriable());
+}
+
+/// A change of the inverse definition demotes the forward pair. So does an
+/// inverse that the server no longer lists, and a forward that it no longer
+/// lists.
+#[tokio::test]
+async fn an_inverse_drift_demotes_its_pair() {
+    let mut drifted = inverse_definition();
+    drifted["description"] = json!("Remove a user from every team.");
+    let cases = [
+        vec![definition(), drifted],
+        vec![definition()],
+        vec![inverse_definition()],
+    ];
+    for (at, tools) in cases.into_iter().enumerate() {
+        let (server, _client, tool) = pinned_pair().await;
+        server.set_tools(tools);
+        tool.refresh(&bounds_in(30)).await.expect("a listing");
+        assert_top(&tool);
+        let cause = tool.pin_error();
+        match at {
+            0 => assert!(matches!(cause, Some(PinError::Inverse { .. })), "{cause:?}"),
+            1 => assert_eq!(cause, Some(PinError::InverseMissing)),
+            _ => assert_eq!(cause, Some(PinError::ForwardMissing)),
+        }
+    }
+}
+
+/// A server can change a definition while no session listens, so no
+/// notification reaches the client. A restart lists again, and that first
+/// listing rechecks both digests. A restart against an unchanged server
+/// keeps the entry.
+#[tokio::test]
+async fn a_restart_rechecks_the_pins_at_the_first_list() {
+    let (server, client, tool) = pinned_pair().await;
+    server.replace_tools(vec![drifted_definition(), inverse_definition()]);
+    assert!(!tool.is_stale(), "no notification came");
+
+    let restarted = Arc::new(client_of(&server));
+    let fresh = adapter_of(&restarted, &loaded(flagged_entry())).await;
+    assert_top(&fresh);
+    assert!(matches!(fresh.pin_error(), Some(PinError::Forward { .. })));
+
+    let unchanged = FakeServer::new(vec![definition(), inverse_definition()], 10);
+    let fresh = adapter_of(&Arc::new(client_of(&unchanged)), &loaded(flagged_entry())).await;
+    assert!(fresh.entry().is_some());
+
+    // A new session of the same server is a first list too. Its transport
+    // counts it as a change, so the adapter reads as top until the recheck.
+    client.list_changes().session_started();
+    assert_top(&tool);
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert_top(&tool);
+    assert!(matches!(tool.pin_error(), Some(PinError::Forward { .. })));
+}
+
+/// A demotion holds until a new pin. An adapter built again under the same
+/// entry stays demoted, even when the server lists the pinned definition
+/// again. An entry that pins the new definition has a new digest, so it
+/// applies. The old entry stays demoted.
+#[tokio::test]
+async fn a_demotion_holds_until_a_new_pin() {
+    let (server, client, tool) = pinned_pair().await;
+    server.set_tools(vec![drifted_definition(), inverse_definition()]);
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert_top(&tool);
+
+    server.set_tools(vec![definition(), inverse_definition()]);
+    let again = adapter_of(&client, &loaded(flagged_entry())).await;
+    assert_top(&again);
+
+    server.set_tools(vec![drifted_definition(), inverse_definition()]);
+    let mut repinned = flagged_entry();
+    repinned.forward_digest = definition_digest(&drifted_definition());
+    let fresh = adapter_of(&client, &loaded(repinned)).await;
+    assert!(fresh.entry().is_some());
+    assert!(fresh.demotion().is_none());
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert_top(&tool);
+}
+
+/// The demotion is one call. It reaches each clone of the adapter and each
+/// adapter of the pair on the same client. It is keyed by the identity of
+/// the entry, so a pair of another server stays. A pair with no entry has
+/// nothing to demote.
+#[tokio::test]
+async fn the_demotion_is_one_call() {
+    let (server, client, tool) = pinned_pair().await;
+    let alias = tool.clone().with_name("teams_add_member");
+    let other = adapter_of(&client, &loaded(flagged_entry())).await;
+    let cause = Drift::Definition(PinError::InverseMissing);
+    assert!(tool.demote(cause.clone()));
+    assert!(!tool.demote(cause.clone()), "the pair is already demoted");
+    assert_top(&tool);
+    assert_top(&alias);
+    assert_top(&other);
+    assert_eq!(other.demotion(), Some(cause));
+
+    let elsewhere = FakeServer::new(vec![definition(), inverse_definition()], 10);
+    let shared = McpImportClient::new("billing", elsewhere.clone())
+        .with_list_changes(elsewhere.list_changes())
+        .with_demotions(client.demotions().clone());
+    let mut entry = flagged_entry();
+    entry.server = "billing".to_owned();
+    let billing = adapter_of(&Arc::new(shared), &loaded(entry)).await;
+    assert!(billing.entry().is_some(), "another server keeps its pair");
+
+    let bare = adapter_on(&server, "add_member", &Manifest::empty()).await;
+    assert!(!bare.demote(Drift::Definition(PinError::InverseMissing)));
+    assert!(bare.demotion().is_none());
+}
+
+/// A call after a notification rechecks the pins before the send. The gate
+/// already read the pair as top. A call with no change sends no listing.
+/// A listing of another server is refused.
+#[tokio::test]
+async fn a_call_after_a_change_rechecks_before_the_send() {
+    let (server, _client, tool) = pinned_pair().await;
+    let mut ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    ctx.deadline = Some(Instant::now() + Duration::from_secs(30));
+    let args = json!({"team": "ops", "user": "ann"});
+    tool.execute(args.clone(), &ctx).await.expect("a result");
+    assert_eq!(server.received_of("tools/list").len(), 1);
+
+    server.set_tools(vec![drifted_definition(), inverse_definition()]);
+    tool.execute(args.clone(), &ctx).await.expect("a result");
+    let methods: Vec<String> = server
+        .received()
+        .into_iter()
+        .map(|received| received.method)
+        .collect();
+    assert_eq!(
+        methods,
+        ["tools/list", "tools/call", "tools/list", "tools/call"]
+    );
+    assert_top(&tool);
+    assert!(matches!(tool.pin_error(), Some(PinError::Forward { .. })));
+
+    let elsewhere = FakeServer::new(vec![definition()], 10);
+    let foreign = McpImportClient::new("billing", elsewhere)
+        .list_tools(&bounds_in(30))
+        .await
+        .expect("a listing");
+    assert!(matches!(
+        tool.recheck(&foreign),
+        Err(AdapterError::OtherServer { .. })
+    ));
 }

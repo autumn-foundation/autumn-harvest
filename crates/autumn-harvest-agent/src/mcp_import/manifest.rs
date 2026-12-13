@@ -316,6 +316,9 @@ pub enum PinError {
         /// The `name` of the live definition, if it has a string one.
         live: Option<String>,
     },
+    /// The server no longer lists the forward tool (issue #3057).
+    #[error("the server lists no forward definition")]
+    ForwardMissing,
     /// The live forward definition has another digest.
     #[error("the forward definition changed: pinned {pinned}, live {live}")]
     Forward {
