@@ -10,9 +10,10 @@ use serde_json::{Value, json};
 
 use super::canonical::{canonical_json, definition_digest};
 use super::{
-    EntryConfig, InverseConfig, Manifest, ManifestConfig, ManifestError, PinError, Refusal, Source,
+    Entry, EntryConfig, InverseConfig, Manifest, ManifestConfig, ManifestError, PinError, Refusal,
+    Source,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +34,8 @@ use crate::message::{ChatMessage, ChatRole, ContentPart, RunId, StopReason, Toke
 use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
 use crate::policy::ToolDecision;
 use crate::reversibility::{
-    Basis, CallClass, Reversibility, SPECULATIVE, recorded_class, recorded_class_in,
+    Basis, CallClass, Reversibility, SPECULATIVE, Waiver, WaiverSource, live_key, mcp_key,
+    native_key, recorded_class, recorded_class_in,
 };
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::types::{ModelTurn, ModelTurnRequest};
@@ -2115,4 +2117,175 @@ async fn a_call_after_a_change_rechecks_before_the_send() {
         tool.recheck(&foreign),
         Err(AdapterError::OtherServer { .. })
     ));
+}
+
+// The waiver of an imported tool (issue #3058). Hub section 1.4: an `mcp`
+// waiver is keyed `(server, tool, entry_digest)`. A live digest that
+// differs voids it. A `native` waiver matches a compiled-in tool only.
+
+/// The entry of `add_member` at `(External, Irreversible)`, pinned to
+/// [`definition`]. Its cell equals the top cell, so only the digest tells a
+/// waiver of the entry from a waiver of the demoted pair.
+fn top_entry() -> EntryConfig {
+    let mut entry = entry_at(ToolEffect::External, Reversibility::Irreversible);
+    entry.forward_digest = definition_digest(&definition());
+    entry
+}
+
+/// An `mcp` waiver of `add_member` on `teams` at the top cell, keyed by
+/// `entry_digest`, for the `run` source.
+fn mcp_waiver(entry_digest: &str) -> Waiver {
+    Waiver::Mcp {
+        server: "teams".to_owned(),
+        tool: "add_member".to_owned(),
+        entry_digest: entry_digest.to_owned(),
+        scope: ToolEffect::External,
+        class: Reversibility::Irreversible,
+        sources: BTreeSet::from([WaiverSource::Run]),
+        expires_at: None,
+    }
+}
+
+/// A `native` waiver of the tool `name` at the top cell, for the `run`
+/// source.
+fn native_waiver(name: &str) -> Waiver {
+    Waiver::Native {
+        tool: name.to_owned(),
+        scope: ToolEffect::External,
+        class: Reversibility::Irreversible,
+        sources: BTreeSet::from([WaiverSource::Run]),
+        expires_at: None,
+    }
+}
+
+/// The `Enforce` turn of a harness that holds `tool` and `waivers`, whose
+/// task sends the same `waivers`.
+async fn waived_turn_of(tool: Arc<dyn Tool>, waivers: &[Waiver]) -> ModelTurn {
+    let name: &'static str = Box::leak(tool.name().to_owned().into_boxed_str());
+    let mut harness = AgentHarness::new(Arc::new(Calls(vec![name]))).tool(tool);
+    for waiver in waivers {
+        harness = harness.waiver(waiver.clone()).expect("the waiver is held");
+    }
+    let mut request = turn_request("enforce", false);
+    if let Some(rev) = request.rev.as_mut() {
+        rev.waivers = waivers.to_vec().into_boxed_slice();
+    }
+    harness.model_turn(request).await.expect("a turn")
+}
+
+/// Assert that the one call of `turn` asks for the table and that no
+/// waiver lowered it.
+fn assert_asks(turn: &ModelTurn) {
+    assert_eq!(turn.classes, [top_class()]);
+    assert!(turn.waived.is_empty(), "no waiver lowers the cell");
+    let [decision] = turn.decisions.as_slice() else {
+        panic!("one decision: {:?}", turn.decisions);
+    };
+    assert!(asks_for_the_table(decision), "{decision:?}");
+}
+
+/// A waiver keyed by the live entry digest lowers the top cell of its pair.
+/// After drift the pair reads as top, and the waiver no longer matches: the
+/// cell is the same, but the pair has no live digest. The table asks
+/// again, while the pair is stale and once it is demoted. A new pin has a
+/// new digest, so the old waiver matches it neither.
+#[tokio::test]
+async fn after_drift_a_waived_tool_asks_again() {
+    let server = FakeServer::new(vec![definition(), inverse_definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let manifest = loaded(top_entry());
+    let digest = digest_of(top_entry());
+    let waiver = mcp_waiver(&digest);
+    let tool = adapter_of(&client, &manifest).await;
+    assert_eq!(tool.entry().map(Entry::entry_digest), Some(digest.as_str()));
+    assert_eq!(
+        live_key(&tool),
+        Some(mcp_key("teams", "add_member", &digest))
+    );
+
+    let turn = waived_turn_of(tool.clone().shared(), std::slice::from_ref(&waiver)).await;
+    assert_eq!(turn.classes, [top_class()]);
+    assert_eq!(turn.waived, [0], "the live digest matches the waiver");
+    assert_eq!(turn.decisions, [ToolDecision::Allow]);
+    let alias = tool.clone().with_name("teams_add_member").shared();
+    let turn = waived_turn_of(alias, std::slice::from_ref(&waiver)).await;
+    assert_eq!(turn.waived, [0], "an alias keeps the key of its pair");
+
+    let other = mcp_waiver(PINNED_ENTRY_DIGEST);
+    let turn = waived_turn_of(tool.clone().shared(), &[other]).await;
+    assert_asks(&turn);
+
+    server.set_tools(vec![drifted_definition(), inverse_definition()]);
+    assert_eq!(live_key(&tool), None, "a stale pair has no live digest");
+    let turn = waived_turn_of(tool.clone().shared(), std::slice::from_ref(&waiver)).await;
+    assert_asks(&turn);
+
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert!(tool.demotion().is_some());
+    assert_eq!(live_key(&tool), None, "a demoted pair has no live digest");
+    let turn = waived_turn_of(tool.clone().shared(), std::slice::from_ref(&waiver)).await;
+    assert_asks(&turn);
+
+    let mut repinned = top_entry();
+    repinned.forward_digest = definition_digest(&drifted_definition());
+    let fresh = adapter_of(&client, &loaded(repinned.clone())).await;
+    let new_digest = digest_of(repinned);
+    assert_ne!(new_digest, digest);
+    assert_eq!(
+        fresh.entry().map(Entry::entry_digest),
+        Some(new_digest.as_str())
+    );
+    let turn = waived_turn_of(fresh.clone().shared(), std::slice::from_ref(&waiver)).await;
+    assert_asks(&turn);
+    let turn = waived_turn_of(fresh.shared(), &[mcp_waiver(&new_digest)]).await;
+    assert_eq!(turn.waived, [0], "a waiver of the new pin matches it");
+}
+
+/// A `native` waiver never matches an imported tool, whatever name the
+/// harness shows: the server name of the tool or an alias. An imported tool
+/// with no entry has no digest, so no waiver of either kind lowers it.
+#[tokio::test]
+async fn a_native_waiver_never_matches_an_imported_tool() {
+    let tool = adapter(vec![definition()], "add_member", &loaded(top_entry())).await;
+    assert!(tool.entry().is_some());
+    let alias = tool.clone().with_name("teams_add_member");
+    let turn = waived_turn_of(tool.shared(), &[native_waiver("add_member")]).await;
+    assert_asks(&turn);
+    let turn = waived_turn_of(alias.shared(), &[native_waiver("teams_add_member")]).await;
+    assert_asks(&turn);
+
+    let bare = adapter(vec![definition()], "add_member", &Manifest::empty()).await;
+    assert_eq!(live_key(&bare), None, "an unpinned tool has no key");
+    let waivers = [
+        native_waiver("add_member"),
+        mcp_waiver(&digest_of(top_entry())),
+    ];
+    let turn = waived_turn_of(bare.shared(), &waivers).await;
+    assert_asks(&turn);
+}
+
+/// An old waiver decodes as `native`, as every waiver of phases 1 to 3
+/// does. It still lowers the compiled-in tool that it names, and never an
+/// imported tool of the same name. A wrapper that forwards an adapter is
+/// compiled-in code, so it keeps the key of its own name.
+#[tokio::test]
+async fn an_old_waiver_decodes_as_native() {
+    let old = json!({
+        "kind": "native",
+        "tool": "add_member",
+        "scope": "external",
+        "class": "irreversible",
+        "sources": ["run"],
+        "expires_at": null,
+    });
+    let waiver: Waiver = serde_json::from_value(old).expect("an old waiver decodes");
+    assert_eq!(waiver, native_waiver("add_member"));
+
+    let tool = adapter(vec![definition()], "add_member", &loaded(top_entry())).await;
+    let wrapper = Forward(tool.clone());
+    assert_eq!(live_key(&wrapper), Some(native_key("add_member")));
+    let turn = waived_turn_of(Arc::new(wrapper), std::slice::from_ref(&waiver)).await;
+    assert_eq!(turn.waived, [0], "the old waiver lowers its native tool");
+    let turn = waived_turn_of(tool.shared(), &[waiver]).await;
+    assert_asks(&turn);
 }

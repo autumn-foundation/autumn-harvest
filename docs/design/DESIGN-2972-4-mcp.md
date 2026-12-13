@@ -190,6 +190,30 @@ Three other records read the manifest:
   records a class above its bound. The violation rule of phase 1 then
   demotes the tool in the run tree, under the mode rule.
 
+**As built (#3058).**
+
+- A waiver matches a call by the live key of its tool,
+  `reversibility::live_key`. The key of an imported tool is the `mcp` key
+  of its server, its tool on the server and its live entry digest. Any
+  other tool has the `native` key of its name.
+- So a `native` waiver never matches an imported tool, whatever name the
+  harness shows. An `mcp` waiver matches only its exact pair and digest.
+  An alias keeps the key of its pair.
+- A stale pair, a demoted pair and a pair with no entry have no live key,
+  so no waiver lowers them. A waiver on the top cell therefore does not
+  survive drift, and the tool asks again. A new pin has a new digest, so
+  it needs a new waiver.
+- Every waiver carries `kind`, and every stored waiver is `native` or
+  `mcp`. So no origin field is added, and an old waiver decodes as
+  `native`, as it always did.
+- A wrapper that forwards an adapter is another type. It is compiled-in
+  code of the operator, so it keeps the `native` key of its own name, as
+  it gains no trusted R basis either.
+- The workflow still filters the waivers of a run by the tool names of its
+  mandate, and an `mcp` waiver names the tool on the server. Under a
+  mandate, an `mcp` waiver of an aliased tool is dropped, which only
+  raises a cell.
+
 ### 5.2 Export hints
 
 Both export routes publish `#[workflow(mcp)]` workflows, not agent tools

@@ -41,7 +41,7 @@ pub mod client;
 pub mod drift;
 mod manifest;
 
-pub use adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted, pinned};
+pub use adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted, imported, pinned};
 pub use client::{
     Bounds, CallResult, ImportError, ImportTransport, ListChanges, Listing, ListingFault,
     McpImportClient, NotSent, TransportFault, UnknownFault,

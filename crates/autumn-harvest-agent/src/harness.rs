@@ -44,8 +44,9 @@ use crate::reversibility::{
     OutcomeKind, Precondition, ReconcileRequest, Reconciled, RemoteCopy, Residue, RevMode, RevTurn,
     UndoIntent, UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
     check_capture, check_ceiling, check_reconciled, check_waiver, clamp_token, confined,
-    copy_in_time, echo_holds, effect_request_refusal, fence_capture, recheck, recorded_class,
-    recorded_class_in, routes_to_effect, token_copy, waived, with_run_rules, with_table,
+    copy_in_time, echo_holds, effect_request_refusal, fence_capture, live_key, recheck,
+    recorded_class, recorded_class_in, routes_to_effect, token_copy, waived, with_run_rules,
+    with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -1591,7 +1592,10 @@ impl AgentHarness {
                 let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
                 let class = recorded_class_in(tool, rev.vocab, self.lifts(rev.compensation));
                 turn.classes.push(class.clone());
-                (rev, class, tool.is_some_and(stand_in), tool.is_some())
+                // The key that a waiver must name. An unknown tool has none
+                // (issue #3058).
+                let key = tool.and_then(live_key);
+                (rev, class, tool.is_some_and(stand_in), key)
             });
             if !permits(builtins, allowed, &call.name) {
                 turn.decisions.push(ToolDecision::Deny {
@@ -1632,13 +1636,13 @@ impl AgentHarness {
             }
             // The workflow gates a tool that it runs itself by its own
             // class, so the table skips its stand-in.
-            if let Some((rev, class, false, registered)) = &class {
+            if let Some((rev, class, false, key)) = &class {
                 let table = Table {
                     rev,
                     waivers: &held,
                     now,
                 };
-                decision = table.layer(turn, &call.name, class, *registered, decision);
+                decision = table.layer(turn, key.as_deref(), class, decision);
             }
             turn.decisions.push(decision);
         }
@@ -3164,9 +3168,12 @@ struct Table<'a> {
 }
 
 impl Table<'_> {
-    /// The decision of a call to `tool` of class `class` after the table
-    /// layer and the speculative rule (issue #3008). The app layers decided
-    /// `app`.
+    /// The decision of a call of class `class` after the table layer and
+    /// the speculative rule (issue #3008). The app layers decided `app`.
+    ///
+    /// `key` is the live key of the tool, which a waiver must name. It is
+    /// `None` for an unknown tool and for an imported tool with no live
+    /// entry digest (issue #3058).
     ///
     /// When a live waiver lowers the cell, the index of the call joins
     /// `turn.waived`. The workflow reads that index back, so it computes
@@ -3174,9 +3181,8 @@ impl Table<'_> {
     fn layer(
         &self,
         turn: &mut ModelTurn,
-        tool: &str,
+        key: Option<&str>,
         class: &CallClass,
-        registered: bool,
         app: ToolDecision,
     ) -> ToolDecision {
         let attended = self.rev.attended;
@@ -3184,15 +3190,8 @@ impl Table<'_> {
         let index = u32::try_from(turn.decisions.len());
         // An index that does not fit cannot be recorded, so it lowers
         // nothing.
-        let lowered = index.is_ok()
-            && waived(
-                tool,
-                class,
-                registered,
-                self.waivers,
-                (attended, lifted),
-                self.now,
-            );
+        let lowered =
+            index.is_ok() && waived(key, class, self.waivers, (attended, lifted), self.now);
         if let (true, Ok(index)) = (lowered, index) {
             turn.waived.push(index);
         }

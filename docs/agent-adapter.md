@@ -4801,8 +4801,12 @@ never lower a Deny, and the pivot rule ignores them.
   harness holds an equal waiver, because any client can start a run.
   `AgentHarness::waiver` refuses a waiver with no source or of an unknown
   kind.
-- A `native` waiver matches a compiled-in tool. An `mcp` waiver matches
-  nothing until phase 4. A waiver of a demoted tool matches nothing.
+- A `native` waiver matches a compiled-in tool by its exact name, and
+  never an imported MCP tool. An `mcp` waiver names the server, the tool
+  on the server and the `entry_digest` of its manifest entry. It matches
+  only while that entry applies with that digest. A drift or a new pin
+  voids it, so the tool asks again. A waiver of a demoted tool matches
+  nothing.
 
 **Units and the pivot rule.** A unit is a span of work that may hold at
 most one pivot: compensable steps, then one irreversible step, then

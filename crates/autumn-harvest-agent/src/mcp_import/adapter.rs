@@ -35,7 +35,7 @@ use super::drift::{Demotions, Drift};
 use super::manifest::{Entry, Manifest, PinError};
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
-use crate::reversibility::Reversibility;
+use crate::reversibility::{Reversibility, mcp_key};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 
 /// The most bytes of a server description that the model sees.
@@ -339,6 +339,20 @@ impl McpTool {
         Some(entry)
     }
 
+    /// The tool key of the entry that applies, or `None` when the tool gates
+    /// as top (issue #3058).
+    ///
+    /// The key is [`mcp_key`] of the server, the tool on the server and the
+    /// live entry digest. An `mcp` waiver matches only this key. So a stale
+    /// or demoted pair, and a pair with no entry, match no waiver. A new pin
+    /// has a new digest, so a waiver of the old pin voids. An alias keeps
+    /// the key of its pair.
+    #[must_use]
+    pub fn key(&self) -> Option<String> {
+        self.entry()
+            .map(|entry| mcp_key(self.server(), &self.tool, entry.entry_digest()))
+    }
+
     /// Why the entry of the pair does not apply, when a live definition was
     /// off its pin.
     #[must_use]
@@ -406,9 +420,18 @@ pub fn granted(
 /// adapter is another type, so it is not pinned.
 #[must_use]
 pub fn pinned(tool: &dyn Tool) -> bool {
+    imported(tool).is_some_and(|adapter| adapter.entry().is_some())
+}
+
+/// The adapter that `tool` is, or `None` for any other tool.
+///
+/// The check reads the concrete type of `tool`, as [`pinned`] does. A
+/// wrapper that holds an adapter is another type, so it is compiled-in
+/// code of the operator and reads as a native tool.
+#[must_use]
+pub fn imported(tool: &dyn Tool) -> Option<&McpTool> {
     let any: &dyn Any = tool;
     any.downcast_ref::<McpTool>()
-        .is_some_and(|adapter| adapter.entry().is_some())
 }
 
 /// `text` cut to at most [`MAX_DESCRIPTION`] bytes, on a char boundary.

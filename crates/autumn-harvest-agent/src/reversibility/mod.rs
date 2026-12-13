@@ -58,7 +58,9 @@
 //!   waivers (issue #3001). The workflow keeps the waivers of each segment
 //!   with [`segment_waivers`] and [`mandate_waivers`]. The model-turn
 //!   activity decides liveness with [`waiver_live`] on its own clock. It
-//!   honours only a waiver that the harness holds.
+//!   honours only a waiver that the harness holds. A waiver matches the
+//!   live key of a tool, [`live_key`], so an `mcp` waiver voids when the
+//!   live entry digest differs (issue #3058).
 //! - Phase 1 keeps the unit of the pivot rule in the run tree (issue
 //!   #3002). The module `pivot` holds the unit state. The module `landing`
 //!   folds each call by the path that it took. Under `Shadow` the run
@@ -300,8 +302,8 @@ pub use undo_signal::{
 };
 pub use unit::{Phase, Role};
 pub use waiver::{
-    Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,
-    segment_waivers, waiver_live,
+    Waiver, WaiverRefused, WaiverSource, check_waiver, live_key, mandate_waivers, mcp_key,
+    native_key, segment_waivers, waiver_live,
 };
 pub use wire::{
     Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,

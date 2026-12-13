@@ -202,10 +202,15 @@ pub const fn table_term(class: &CallClass, modifiers: Modifiers) -> Gate {
     )
 }
 
-/// Whether a live waiver of `waivers` lowered the cell of a call to the
-/// tool `tool` of class `class` (issue #3001, hub section 1.4).
+/// Whether a live waiver of `waivers` lowered the cell of a call of class
+/// `class` to the tool whose live key is `key` (issues #3001 and #3058, hub
+/// section 1.4).
 ///
-/// - `registered` is false for an unknown tool, which matches no waiver.
+/// - `key` is [`live_key`](super::live_key) of the registered tool. It is
+///   `None` for an unknown tool, and for an imported tool with no live
+///   entry digest. Neither matches a waiver.
+/// - A `native` waiver matches only a compiled-in tool. An `mcp` waiver
+///   matches only the exact server, tool and live entry digest.
 /// - A waiver lowers only its own exact gated cell, after the `ReadOnly`
 ///   fold and the basis clamp.
 /// - `now` is the clock of the model-turn activity. The workflow reads the
@@ -215,18 +220,18 @@ pub const fn table_term(class: &CallClass, modifiers: Modifiers) -> Gate {
 /// - `lifted` holds in a run where phase 3 acts. The cell then
 ///   reads the recorded class as the bound (issue #3052).
 pub fn waived(
-    tool: &str,
+    key: Option<&str>,
     class: &CallClass,
-    registered: bool,
     waivers: &[Waiver],
     (attended, lifted): (bool, bool),
     now: Timestamp,
 ) -> bool {
     let gated = kernel::gated_in(Some(class), lifted);
-    let matched = registered
-        && waivers
+    let matched = key.is_some_and(|key| {
+        waivers
             .iter()
-            .any(|waiver| waiver_live(waiver, now) && waiver.matches(tool, gated));
+            .any(|waiver| waiver_live(waiver, now) && waiver.matches(key, gated))
+    });
     let without = Modifiers {
         waived: false,
         attended,
@@ -727,9 +732,12 @@ mod tests {
         Basis, CallClass, CellCounts, RevCounters, RevMode, RevRun, Reversibility, WorkflowRun,
         workflow_run::Case,
     };
-    use crate::reversibility::{Waiver, WaiverSource};
+    use crate::reversibility::{Waiver, WaiverSource, mcp_key, native_key};
     use crate::tool::ToolEffect;
     use crate::types::ModelTurn;
+
+    /// The live key of the compiled-in tool `email`.
+    const EMAIL: &str = "native:email";
 
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
@@ -1322,7 +1330,8 @@ mod tests {
         let none: [Waiver; 0] = [];
         // The waiver of `save` on `class`, read with no lift.
         let save = |class: &CallClass, registered: bool, list: &[Waiver], person: bool| {
-            waived("save", class, registered, list, (person, false), now)
+            let key = registered.then(|| native_key("save"));
+            waived(key.as_deref(), class, list, (person, false), now)
         };
         let unattended = Modifiers::default();
         let attended = Modifiers {
@@ -1419,25 +1428,22 @@ mod tests {
         }
         let waivers = [expiring];
         assert!(waived(
-            "email",
+            Some(EMAIL),
             &call,
-            true,
             &waivers,
             (false, false),
             at("2026-12-31T23:59:59Z")
         ));
         assert!(!waived(
-            "email",
+            Some(EMAIL),
             &call,
-            true,
             &waivers,
             (false, false),
             at("2027-01-01T00:00:00Z")
         ));
         assert!(!waived(
-            "email",
+            Some(EMAIL),
             &call,
-            true,
             &waivers,
             (false, false),
             at("2027-06-01T00:00:00Z")
@@ -1448,7 +1454,7 @@ mod tests {
             native("email", ToolEffect::External, Reversibility::Unknown),
             Waiver::Unknown,
         ];
-        assert!(!waived("email", &call, true, &unknown, (false, false), now));
+        assert!(!waived(Some(EMAIL), &call, &unknown, (false, false), now));
         let top = [native(
             "email",
             ToolEffect::External,
@@ -1456,8 +1462,8 @@ mod tests {
         )];
         let mut odd = call.clone();
         odd.class = Reversibility::Unknown;
-        assert!(!waived("email", &odd, true, &top, (false, false), now));
-        assert!(!waived("email", &call, false, &top, (false, false), now));
+        assert!(!waived(Some(EMAIL), &odd, &top, (false, false), now));
+        assert!(!waived(None, &call, &top, (false, false), now));
         let mcp = [Waiver::Mcp {
             server: "mail".to_owned(),
             tool: "email".to_owned(),
@@ -1468,9 +1474,18 @@ mod tests {
             expires_at: None,
         }];
         assert!(
-            !waived("email", &call, true, &mcp, (false, false), now),
+            !waived(Some(EMAIL), &call, &mcp, (false, false), now),
             "no native tool matches an mcp waiver"
         );
+        assert_eq!(native_key("email"), EMAIL);
+
+        // Issue #3058. An mcp waiver matches only the exact live entry
+        // digest of its pair. A native waiver never matches an imported key.
+        let live = mcp_key("mail", "email", "sha256:00");
+        assert!(waived(Some(&live), &call, &mcp, (false, false), now));
+        let drifted = mcp_key("mail", "email", "sha256:01");
+        assert!(!waived(Some(&drifted), &call, &mcp, (false, false), now));
+        assert!(!waived(Some(&live), &call, &top, (false, false), now));
     }
 
     /// Hub M7. A recorded class outside the vocab of the run fails the
