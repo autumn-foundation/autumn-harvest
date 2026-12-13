@@ -87,3 +87,50 @@ Each copy builds a whole `Value` tree only to drop the source tree. A body
 that moves each tree in place does the same work with no copy and no drop.
 That removes up to the 14.94% of the serializer, plus the drops and clones
 that go with it. The JSON text of the body stays the same.
+
+## Change
+
+`chat.rs` gets a private `object` helper. It builds a JSON object from owned
+values, in the order given, with no copy. The body uses it where `json!`
+copied an owned `Value`:
+
+- `wire_messages` moves the content of each message into its object, and
+  clones the input of a tool call with `Value::clone`.
+- `body_with` first asks for the raw blocks of each assistant turn, as each
+  replay needs the whole context before its turn. It then moves each message
+  of the context into the wire list, and each raw turn into its message.
+- `body_with` moves `messages` and `tools` into the body.
+
+The JSON text of the body is the same.
+`the_moved_body_has_the_text_of_the_copied_body` compares it with a body
+that `json!` builds from copies, with one turn replayed and two not. The
+keys of the turns are the same, as the hash reads the same context.
+
+## After
+
+Measured on the same machine in the same session:
+
+| Turns | Before `Ir` | After `Ir` | Delta |
+| ----: | ----------: | ---------: | ----: |
+| 50 | 288,524,435 | 223,189,680 | -22.64% |
+| 100 | 1,089,823,891 | 831,729,623 | -23.68% |
+| 200 | 4,268,002,573 | 3,234,047,887 | -24.23% |
+
+`dhat` at T=100:
+
+| Counter | Before | After | Delta |
+| ------- | -----: | ----: | ----: |
+| Blocks | 820,165 | 350,466 | -57.27% |
+| Bytes | 180,852,998 | 102,327,803 | -43.42% |
+| Peak heap | 2,774,740 | 1,939,842 | -30.09% |
+
+At T=100, `request_body_keyed` is now 77.48% of all `Ir`, and SHA-256 alone
+is 48.44%. The JSON text of the HTTP body is 11.81%. Both are inherent to a
+keyed request that sends the whole conversation. The drop of `Value` trees
+falls from 13.98% to 8.16%. Most of the rest is the drop of the body after
+the send.
+
+What is left needs a change of shape, not a smaller copy. A model that kept
+the running hash of a conversation from one request to the next would hash
+each message once per run, not once per request. It would have to prove that
+the new context starts with the old one, so that is a design decision.
