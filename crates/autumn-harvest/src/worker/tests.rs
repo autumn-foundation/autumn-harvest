@@ -14962,6 +14962,94 @@ async fn the_slot_sampler_records_the_workflow_cache_bytes() {
     sampler.await.expect("the sampler ends");
 }
 
+/// Spawn a slot sampler that reads only `cache` for the cache gauge.
+fn spawn_cache_sampler(
+    worker: &Worker,
+    cache: Arc<AtomicU64>,
+    cancel: &CancellationToken,
+    telemetry: &Arc<crate::telemetry::TelemetryConfig>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    spawn_worker_slot_sampler(
+        Arc::clone(&worker.workflow_semaphore),
+        Arc::new(AtomicUsize::new(1)),
+        Arc::clone(&worker.activity_semaphore),
+        Arc::new(AtomicUsize::new(1)),
+        worker.poll_held.clone(),
+        cache,
+        cancel.clone(),
+        Arc::clone(telemetry),
+        interval,
+    )
+}
+
+/// Two workers that share a recorder publish the sum of their caches. The
+/// gauge has no worker label, so an idle worker must not write 0 over a full
+/// cache. A worker that stops takes its bytes out of the sum at once.
+#[tokio::test(start_paused = true)]
+async fn workers_that_share_a_recorder_sum_their_cache_bytes() {
+    let interval = Duration::from_millis(20);
+    let registry = Arc::new(HandlerRegistry::new(vec![], vec![]));
+    let worker = Worker::new(default_runtime_config(), registry).expect("valid config");
+    let readings = Arc::new(CacheBytesSamples::default());
+    let telemetry = Arc::new(crate::telemetry::TelemetryConfig {
+        metrics: readings.clone(),
+        ..crate::telemetry::TelemetryConfig::default()
+    });
+    let full_cancel = CancellationToken::new();
+    let idle_cancel = CancellationToken::new();
+    let full = spawn_cache_sampler(
+        &worker,
+        Arc::new(AtomicU64::new(4096)),
+        &full_cancel,
+        &telemetry,
+        interval,
+    );
+    let idle = spawn_cache_sampler(
+        &worker,
+        Arc::new(AtomicU64::new(0)),
+        &idle_cancel,
+        &telemetry,
+        interval,
+    );
+    tokio::time::sleep(interval + interval / 2).await;
+    assert_eq!(
+        *readings.0.lock().unwrap(),
+        vec![4096, 4096],
+        "each sampler publishes the sum"
+    );
+
+    full_cancel.cancel();
+    full.await.expect("the full sampler ends");
+    assert_eq!(
+        readings.0.lock().unwrap().last(),
+        Some(&0),
+        "a stopped worker leaves the sum at once"
+    );
+
+    // A recorder of its own keeps its own sum.
+    let apart = Arc::new(CacheBytesSamples::default());
+    let apart_telemetry = Arc::new(crate::telemetry::TelemetryConfig {
+        metrics: apart.clone(),
+        ..crate::telemetry::TelemetryConfig::default()
+    });
+    let apart_cancel = CancellationToken::new();
+    let other = spawn_cache_sampler(
+        &worker,
+        Arc::new(AtomicU64::new(512)),
+        &apart_cancel,
+        &apart_telemetry,
+        interval,
+    );
+    tokio::time::sleep(interval + interval / 2).await;
+    assert_eq!(apart.0.lock().unwrap().last(), Some(&512));
+    assert_eq!(readings.0.lock().unwrap().last(), Some(&0));
+    idle_cancel.cancel();
+    apart_cancel.cancel();
+    idle.await.expect("the idle sampler ends");
+    other.await.expect("the other sampler ends");
+}
+
 /// Unused batch permits wake a loop and a decider that wait now. They
 /// store no wake, so the next idle wait still pauses.
 #[tokio::test]

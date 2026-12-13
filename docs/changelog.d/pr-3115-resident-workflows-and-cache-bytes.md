@@ -25,7 +25,8 @@
   `WorkerRuntimeConfig` by hand must set it. `DEFAULT_WORKFLOW_CACHE_BYTES` is 256 MiB. The heartbeat
   cohort key holds the budget, so the outlier detector compares only
   workers with the same budget. The gauge
-  `harvest.workflow.cache_bytes` reports the charged total. The starter
+  `harvest.workflow.cache_bytes` reports the charged total. Workers that
+  share a recorder report the sum of their caches. The starter
   dashboard has a panel for it.
   `docs/rnd/2026-12-13-workflow-cache-entry-bytes.md` records the
   measurement behind the estimate.

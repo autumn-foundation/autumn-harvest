@@ -177,7 +177,7 @@ Each release is one `UPDATE` per pool. At worst it scans all `RUNNING` rows of t
 |--------|------|-------------|
 | `harvest.workflow.cache_hit` | counter | Task served from in-process LRU cache (delta load). The task resumes the resident workflow or replays the cached history. |
 | `harvest.workflow.cache_miss` | counter | Task required a full history reload from Postgres. |
-| `harvest.workflow.cache_bytes` | gauge | Estimated heap bytes that the cache holds. |
+| `harvest.workflow.cache_bytes` | gauge | Estimated heap bytes that the cache holds. Workers that share a recorder report the sum. |
 | `harvest.workflow.resident` | counter | One per decision with resident state on (issue #2007). The `outcome` label is `hit`, or the reason why the decision replayed. Labels: `workflow`, `queue`, `outcome`. |
 
 The counters carry a `workflow` label (the workflow name). The gauge has no label. `execution.id` is deliberately excluded per ADR-0001 §7 (cardinality).

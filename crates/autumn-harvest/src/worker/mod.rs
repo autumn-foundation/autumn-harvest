@@ -18,6 +18,7 @@ mod activity_start;
 mod activity_task;
 mod activity_timeout;
 mod attempt_support;
+mod cache_gauge;
 mod capability_miss;
 mod child_completion;
 mod child_workflows;

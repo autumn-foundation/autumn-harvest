@@ -876,6 +876,12 @@ pub(super) fn spawn_worker_slot_sampler(
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Workers that share a recorder publish the sum of their caches. The
+        // guard drops with the task, so a stopped worker leaves the sum.
+        let cache = super::cache_gauge::CacheGaugeGuard::join(
+            Arc::clone(&telemetry.metrics),
+            workflow_cache_bytes,
+        );
         loop {
             tokio::select! {
                 biased;
@@ -883,14 +889,7 @@ pub(super) fn spawn_worker_slot_sampler(
                 () = tokio::time::sleep(interval) => {}
             }
 
-            // The cache stores its held bytes on each change, so this read
-            // takes no lock.
-            telemetry
-                .metrics
-                .record_workflow_cache_bytes(AtomicU64::load(
-                    &workflow_cache_bytes,
-                    Ordering::Relaxed,
-                ));
+            cache.sample();
 
             // UFCS form, so a diesel `RunQueryDsl::load` import can never
             // shadow `AtomicUsize::load` here.
