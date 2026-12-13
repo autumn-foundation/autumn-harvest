@@ -533,6 +533,17 @@ async fn a_directly_started_run_counts_toward_max_active_runs() {
         matches!(&error, SqliteError::DagTriggerRejected { reason, .. } if reason.contains("(1/1)")),
         "{error:?}"
     );
+
+    // Once the direct run ends, a trigger starts a run.
+    rt.send_signal(direct, "approve", json!({ "by": "ops" }))
+        .unwrap();
+    rt.run_until_blocked(direct).await.unwrap();
+    assert!(
+        matches!(rt.outcome(direct).unwrap(), ExecutionOutcome::Completed(_)),
+        "{:?}",
+        rt.outcome(direct)
+    );
+    rt.trigger_dag("sqlite_gate", None).unwrap();
 }
 
 /// `AllowAll` skips the run limit of a trigger, as on Postgres (issue

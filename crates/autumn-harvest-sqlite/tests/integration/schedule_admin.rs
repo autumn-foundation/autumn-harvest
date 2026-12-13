@@ -203,12 +203,14 @@ async fn a_trigger_under_skip_counts_a_directly_started_run() {
     rt.upsert_schedule(&every_minute("hold")).unwrap();
     rt.start_workflow("hold", json!(5)).unwrap();
     rt.run_until_idle().await.unwrap();
+    let slot = next_run_at(&rt, "hold");
 
     assert!(matches!(
         rt.trigger_schedule("hold", false, None).unwrap(),
         ScheduleTrigger::SkippedOverlap { .. }
     ));
     assert_eq!(runs(&rt, "hold").len(), 1);
+    assert_eq!(next_run_at(&rt, "hold"), slot, "a trigger keeps the slot");
 }
 
 /// An unknown name and an unsupported policy are refused, and write nothing.
