@@ -240,6 +240,37 @@ Three other records read the manifest:
   imported tool is new surface, so they hold in every mode, `Off`
   included.
 
+**As built (#3060).**
+
+- The adapter maps each JSON-RPC error of the server and each `isError`
+  result to `ErrorKind::Tool`. The call may have acted, so its kind is
+  `Unknown`.
+- Only an entry that applies and sets `trusts_refusal` reads a code of
+  `REFUSAL_CODES` as `Refused`. These are the parse error, the invalid
+  request, the unknown method and the invalid params. Any other code can
+  come after the tool ran. An `isError` result is an error of the tool run.
+  So both stay `Tool` under every entry.
+- A stale or demoted pair applies no entry, so it trusts no refusal.
+- The sealed marker of an imported tool is its concrete adapter type, as
+  for `pinned`. The classifier reads it. A `Refused` of an imported tool is
+  basis 4 only in two cases: the adapter refused the call before the send,
+  or the entry that applies trusts a refusal.
+- A refusal before the send carries a mark that only crate code sets. It
+  covers a model value for a filled param and a request that the client did
+  not send. Nothing reached the server, so it records `NoEffect`.
+- A wrapper that forwards an adapter is compiled-in code of the operator,
+  so its refusal stays basis 4.
+- An imported `ReadOnly` entry has basis `Declared`, so it is not a trusted
+  read. A failure of a pinned read is `Unknown`.
+- The transport asks for an authorization before each send
+  (`ImportTransport::authorization`), with the principal of the call. That
+  is the only ask of the adapter, and nothing reaches the server before it.
+  An answer of the server that asks for one is a failure after the send, so
+  it is `Tool` and `Unknown` (R8).
+- The kind changes no decision under `Shadow`. Only the pending fold under
+  `Enforce` acts on an `Unknown` kind, as for any tool. The pre-send ask
+  holds in every mode, as the ask of a compiled-in tool does.
+
 ### 5.2 Export hints
 
 Both export routes publish `#[workflow(mcp)]` workflows, not agent tools

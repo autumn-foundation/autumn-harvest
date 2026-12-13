@@ -9,6 +9,8 @@
 use super::class::{Basis, CallClass};
 use super::kernel::{CallPath, classify_outcome};
 use super::wire::{OutcomeKind, UnknownCause, UnknownOutcome};
+use crate::error::AgentError;
+use crate::mcp_import::Entry;
 use crate::tool::{Tool, ToolEffect};
 
 /// The `error` value of the text that the model reads for a call with an
@@ -28,15 +30,28 @@ pub fn trusted_read(class: &CallClass) -> bool {
     class.scope == ToolEffect::ReadOnly && class.basis == Basis::HarnessVerified
 }
 
-/// Whether the harness trusts an `ErrorKind::Refused` from `tool`: basis 4.
+/// Whether the harness trusts the `ErrorKind::Refused` error `err` from
+/// `tool`: basis 4.
 ///
 /// A compiled-in tool checks its input before it acts, so its refusal
-/// changed nothing. An imported tool gets no such trust. Each tool that a
-/// harness holds today is compiled in. Issue #3060 adds the sealed marker of
-/// an imported tool, and this function then reads it.
+/// changed nothing. An imported tool gets no such trust (issue #3060). The
+/// sealed marker of an imported tool is its concrete adapter type
+/// ([`imported`](crate::mcp_import::imported)). Its refusal is trusted in
+/// two cases only:
+///
+/// - the adapter refused the call before the send, so nothing reached the
+///   server;
+/// - the operator entry that applies trusts a refusal of the server.
+///
+/// A wrapper that forwards an adapter is compiled-in code of the operator,
+/// so its refusal stays trusted.
 #[must_use]
-pub const fn refusal_trusted(_tool: &dyn Tool) -> bool {
-    true
+pub fn refusal_trusted(tool: &dyn Tool, err: &AgentError) -> bool {
+    if err.was_not_sent() {
+        return true;
+    }
+    crate::mcp_import::imported(tool)
+        .is_none_or(|adapter| adapter.entry().is_some_and(Entry::trusts_refusal))
 }
 
 /// The kind of a call that ended on `path`, and the facts of an unknown

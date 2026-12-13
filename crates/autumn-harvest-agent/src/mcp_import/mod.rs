@@ -2,7 +2,8 @@
 //!
 //! This module holds the operator manifest (issue #3054), the client (issue
 //! #3055) and the adapter (issue #3056). It also holds the drift of a pair
-//! (issue #3057) and the filled params (issue #3059).
+//! (issue #3057), the filled params (issue #3059) and the failure map (issue
+//! #3060).
 //!
 //! Phase 4 of issue #2972 imports the tools of an MCP server. The server is
 //! untrusted, so its hints can only raise the class of a tool. Only an
@@ -38,6 +39,11 @@
 //!   the one call that demotes a pair, keyed `(server, tool, entry_digest)`.
 //! - The adapter fills the key and precondition params of an entry, and it
 //!   refuses a model value for them before the send ([`fill`]).
+//! - The adapter maps each server error and each `isError` result to
+//!   `ErrorKind::Tool`, so the outcome is unknown (issue #3060). Only an
+//!   entry with `trusts_refusal` reads a code of [`REFUSAL_CODES`] as
+//!   `Refused`. Only the transport asks for an authorization, before the
+//!   send.
 
 pub mod adapter;
 pub mod canonical;
@@ -46,7 +52,9 @@ pub mod drift;
 pub mod fill;
 mod manifest;
 
-pub use adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted, imported, pinned};
+pub use adapter::{
+    AdapterError, Hints, MAX_DESCRIPTION, McpTool, REFUSAL_CODES, granted, imported, pinned,
+};
 pub use client::{
     Bounds, CallResult, ImportError, ImportTransport, ListChanges, Listing, ListingFault,
     McpImportClient, NotSent, TransportFault, UnknownFault,

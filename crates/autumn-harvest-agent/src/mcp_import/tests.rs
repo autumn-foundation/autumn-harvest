@@ -2595,3 +2595,370 @@ async fn the_activity_fills_the_key_in_every_mode() {
         [json!({"team": "ops", "user": "ann", "idempotency_key": ctx.effect_key()})]
     );
 }
+
+// The failures of an imported tool (issue #3060). Section 5.1 of the phase 4
+// record: the adapter maps every server error to `ErrorKind::Tool`, never to
+// `Refused`, unless the entry says otherwise. Section 5.4 of the phase 2
+// record: an imported `Refused` is `Unknown` unless an entry says otherwise.
+
+/// An opted-in tool-call request for `name` with `arguments`, in `mode`.
+/// Its bound is the top cell, so no live class is above it.
+fn rev_request(name: &str, arguments: &Value, mode: &str) -> crate::types::ToolCallRequest {
+    serde_json::from_value(json!({
+        "run_id": "run-1",
+        "step": 0,
+        "call": {"id": "c1", "name": name, "arguments": arguments},
+        "rev": {
+            "bound": "irreversible",
+            "scope": "external",
+            "retriable": false,
+            "speculative": false,
+            "mode": mode,
+            "vocab": 1,
+        },
+    }))
+    .expect("the request decodes")
+}
+
+/// The outcome of one opted-in call of `tool` with `arguments`, in `mode`.
+async fn outcome_of(tool: &McpTool, arguments: Value, mode: &str) -> crate::types::ToolOutcome {
+    let harness = AgentHarness::new(Arc::new(Calls(Vec::new()))).tool(tool.clone().shared());
+    harness
+        .tool_call(rev_request(tool.name(), &arguments, mode))
+        .await
+        .expect("an outcome")
+}
+
+/// The answers of a server that fail a call after the send. Each code is a
+/// JSON-RPC error. The last one is an `isError` result.
+fn failed_answers() -> Vec<Answer> {
+    let mut answers = Vec::new();
+    for code in [-32700, -32600, -32601, -32602, -32603, -32001, 401] {
+        answers.push(Answer::Fault(TransportFault::Rpc {
+            code,
+            message: "refused".to_owned(),
+        }));
+    }
+    answers.push(Answer::Result(json!({
+        "content": [{"type": "text", "text": "invalid team"}],
+        "isError": true,
+    })));
+    answers
+}
+
+/// The entry of [`definition`] at `(Write, Irreversible)`, whose pins match.
+fn plain_entry() -> EntryConfig {
+    let mut entry = entry_at(ToolEffect::Write, Reversibility::Irreversible);
+    entry.forward_digest = definition_digest(&definition());
+    entry
+}
+
+/// Assert that `outcome` records an unknown outcome caused by a tool error.
+fn assert_unknown(outcome: &crate::types::ToolOutcome, what: &str) {
+    assert!(outcome.is_error, "{what}: {outcome:?}");
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::Unknown),
+        "{what}: {outcome:?}"
+    );
+    let unknown = outcome.unknown.as_ref().expect("the facts of an unknown");
+    assert_eq!(
+        unknown.cause,
+        crate::reversibility::UnknownCause::ToolError,
+        "{what}"
+    );
+    assert!(outcome.authorization.is_none(), "{what}: {outcome:?}");
+}
+
+/// A server error and an `isError` result are each `ErrorKind::Tool`, never
+/// `Refused`. That holds for a tool with no entry, and for an entry that
+/// does not trust a refusal. The server is untrusted, so its error code proves nothing. The
+/// call may have acted, so the activity records `Unknown` in every mode.
+/// The classifier reads the imported origin too: a `Refused` of an imported
+/// tool that no entry trusts is not basis 4.
+#[tokio::test]
+async fn a_server_error_maps_to_tool_not_refused() {
+    let unlisted = Manifest::empty();
+    let untrusting = loaded(plain_entry());
+    for manifest in [&unlisted, &untrusting] {
+        let server = FakeServer::new(vec![definition()], 10);
+        let tool = adapter_on(&server, "add_member", manifest).await;
+        assert_eq!(tool.entry().is_some(), !manifest.is_empty());
+        for answer in failed_answers() {
+            let what = format!("{answer:?}");
+            server.answer_call(answer.clone());
+            let ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+            let err = tool
+                .execute(json!({"team": "ops"}), &ctx)
+                .await
+                .expect_err("a failed call");
+            assert_eq!(err.kind(), ErrorKind::Tool, "{what}: {err}");
+            server.answer_call(answer.clone());
+            let err = tool
+                .execute_effect(json!({"team": "ops"}), &ctx)
+                .await
+                .expect_err("a failed call on the effect route");
+            assert_eq!(err.kind(), ErrorKind::Tool, "{what}: {err}");
+            for mode in ["enforce", "shadow"] {
+                server.answer_call(answer.clone());
+                let outcome = outcome_of(&tool, json!({"team": "ops"}), mode).await;
+                assert_unknown(&outcome, &what);
+            }
+        }
+        let refused = AgentError::refused("the server refused the call");
+        assert!(
+            !crate::reversibility::outcome::refusal_trusted(&tool, &refused),
+            "an imported refusal with no trusting entry is not basis 4"
+        );
+        assert!(
+            crate::reversibility::outcome::refusal_trusted(&Forward(tool.clone()), &refused),
+            "a wrapper is compiled-in code, so its refusal stays basis 4"
+        );
+    }
+}
+
+/// An entry with `trusts_refusal` maps a JSON-RPC code that rejects the
+/// request itself to `Refused`, and the activity records `NoEffect`. Any
+/// other code and an `isError` result stay `Tool`, because the tool may have
+/// run. A stale or demoted pair applies no entry, so it trusts nothing.
+#[tokio::test]
+async fn an_entry_that_trusts_refusal_maps_a_rejected_request_to_refused() {
+    let mut entry = plain_entry();
+    entry.trusts_refusal = true;
+    let server = FakeServer::new(vec![definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(entry)).await;
+    assert!(tool.entry().is_some_and(Entry::trusts_refusal));
+    let refused = AgentError::refused("the server refused the call");
+    assert!(crate::reversibility::outcome::refusal_trusted(
+        &tool, &refused
+    ));
+    for answer in failed_answers() {
+        let what = format!("{answer:?}");
+        let rejected = matches!(
+            &answer,
+            Answer::Fault(TransportFault::Rpc { code, .. })
+                if [-32700, -32600, -32601, -32602].contains(code)
+        );
+        server.answer_call(answer.clone());
+        let ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+        let err = tool
+            .execute(json!({"team": "ops"}), &ctx)
+            .await
+            .expect_err("a failed call");
+        let expected = if rejected {
+            ErrorKind::Refused
+        } else {
+            ErrorKind::Tool
+        };
+        assert_eq!(err.kind(), expected, "{what}: {err}");
+        server.answer_call(answer.clone());
+        let outcome = outcome_of(&tool, json!({"team": "ops"}), "enforce").await;
+        if rejected {
+            assert_eq!(
+                outcome.kind,
+                Some(crate::reversibility::OutcomeKind::NoEffect),
+                "{what}: {outcome:?}"
+            );
+            assert_eq!(outcome.unknown, None, "{what}");
+        } else {
+            assert_unknown(&outcome, &what);
+        }
+    }
+
+    server.replace_tools(vec![drifted_definition()]);
+    client.list_changes().session_started();
+    assert!(tool.is_stale());
+    assert!(
+        !crate::reversibility::outcome::refusal_trusted(&tool, &refused),
+        "a stale pair trusts no refusal"
+    );
+    // The call refreshes first, finds the diff and demotes the pair. So the
+    // answer maps with no entry.
+    server.answer_call(Answer::Fault(TransportFault::Rpc {
+        code: -32602,
+        message: "refused".to_owned(),
+    }));
+    let outcome = outcome_of(&tool, json!({"team": "ops"}), "enforce").await;
+    assert!(tool.demotion().is_some());
+    assert_unknown(&outcome, "a demoted pair");
+    assert!(!crate::reversibility::outcome::refusal_trusted(
+        &tool, &refused
+    ));
+    server.answer_call(Answer::Fault(TransportFault::Rpc {
+        code: -32602,
+        message: "refused".to_owned(),
+    }));
+    let ctx = ToolContext::new(RunId::new("run-1"), "call-2");
+    let err = tool
+        .execute(json!({"team": "ops"}), &ctx)
+        .await
+        .expect_err("a failed call");
+    assert_eq!(err.kind(), ErrorKind::Tool, "a demoted pair: {err}");
+}
+
+/// A refusal that the adapter makes before the send changed nothing, so the
+/// activity records `NoEffect`, with no entry that trusts a refusal. That
+/// covers a model value for a filled param and arguments that are not an
+/// object.
+#[tokio::test]
+async fn a_refusal_before_the_send_has_no_effect() {
+    let (server, _client, guarded) = guarded_pair().await;
+    assert!(!guarded.entry().is_some_and(Entry::trusts_refusal));
+    let outcome = outcome_of(
+        &guarded,
+        json!({"team": "ops", "user": "ann", "idempotency_key": "k"}),
+        "enforce",
+    )
+    .await;
+    assert!(outcome.is_error, "{outcome:?}");
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::NoEffect),
+        "{outcome:?}"
+    );
+    let outcome = outcome_of(&guarded, json!("not an object"), "enforce").await;
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::NoEffect),
+        "{outcome:?}"
+    );
+    let unlisted = adapter_on(&server, "add_member", &Manifest::empty()).await;
+    let outcome = outcome_of(&unlisted, json!(["not", "an", "object"]), "enforce").await;
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::NoEffect),
+        "{outcome:?}"
+    );
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+}
+
+/// An imported `ReadOnly` entry is not a trusted read: its basis is
+/// `Declared`, never `HarnessVerified`. So a failure of a pinned read is
+/// `Unknown`. A read-only run refuses an imported tool with no entry before
+/// the send, which is basis 1.
+#[tokio::test]
+async fn an_imported_read_only_failure_is_unknown() {
+    let mut listed = definition();
+    listed["annotations"] = json!({"readOnlyHint": true});
+    let mut entry = entry_at(ToolEffect::ReadOnly, Reversibility::Irreversible);
+    entry.forward_digest = definition_digest(&listed);
+    let server = FakeServer::new(vec![listed], 10);
+    let read = adapter_on(&server, "add_member", &loaded(entry)).await;
+    assert_eq!(read.effect(), ToolEffect::ReadOnly);
+    assert_eq!(recorded_class(Some(&read), 1).basis, Basis::Declared);
+    for answer in failed_answers() {
+        let what = format!("{answer:?}");
+        server.answer_call(answer.clone());
+        let outcome = outcome_of(&read, json!({"team": "ops"}), "enforce").await;
+        assert_unknown(&outcome, &what);
+        server.answer_call(answer);
+        let mut request = rev_request(read.name(), &json!({"team": "ops"}), "enforce");
+        request.read_only = true;
+        let harness = AgentHarness::new(Arc::new(Calls(Vec::new()))).tool(read.clone().shared());
+        let outcome = harness.tool_call(request).await.expect("an outcome");
+        assert_unknown(&outcome, &what);
+    }
+
+    let calls = server.received_of("tools/call").len();
+    let unlisted = adapter_on(&server, "add_member", &Manifest::empty()).await;
+    let mut request = rev_request(unlisted.name(), &json!({"team": "ops"}), "enforce");
+    request.read_only = true;
+    let harness = AgentHarness::new(Arc::new(Calls(Vec::new()))).tool(unlisted.shared());
+    let outcome = harness.tool_call(request).await.expect("an outcome");
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::NoEffect),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        server.received_of("tools/call").len(),
+        calls,
+        "nothing is sent"
+    );
+}
+
+/// A server that asks for an authorization after the send breaks the
+/// connect contract (R8). The call may have acted, so a re-run after a
+/// connect could repeat it. Its answer is `ErrorKind::Tool` and an unknown
+/// outcome, with no authorization request. Only the pre-send check of the
+/// transport asks, and then nothing reaches the server.
+#[tokio::test]
+async fn a_late_authorization_is_a_tool_error() {
+    let server = FakeServer::new(vec![definition()], 10);
+    let tool = adapter_on(&server, "add_member", &loaded(plain_entry())).await;
+    let late = [
+        Answer::Fault(TransportFault::Rpc {
+            code: -32001,
+            message: "authorization required".to_owned(),
+        }),
+        Answer::Result(json!({
+            "content": [{"type": "text", "text": "authorization_required"}],
+            "structuredContent": {"error": "authorization_required", "integration": "teams"},
+            "isError": true,
+        })),
+        Answer::Fault(TransportFault::NoAnswer("401 Unauthorized".to_owned())),
+    ];
+    for answer in late {
+        let what = format!("{answer:?}");
+        server.answer_call(answer.clone());
+        let ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+        let err = tool
+            .execute(json!({"team": "ops"}), &ctx)
+            .await
+            .expect_err("a failed call");
+        assert_eq!(err.kind(), ErrorKind::Tool, "{what}: {err}");
+        assert!(err.authorization().is_none(), "{what}");
+        server.answer_call(answer);
+        let outcome = outcome_of(&tool, json!({"team": "ops"}), "enforce").await;
+        assert_unknown(&outcome, &what);
+    }
+
+    let sent = server.received_of("tools/call").len();
+    let listed = server.received_of("tools/list").len();
+    server.require_authorization(Some(
+        crate::authorization::AuthorizationRequest::new("teams")
+            .connect_url("https://app.example/connect/teams"),
+    ));
+    let mut ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    ctx.principal = Some(crate::authorization::Principal::end_user("ann"));
+    let err = tool
+        .execute(json!({"team": "ops"}), &ctx)
+        .await
+        .expect_err("the call asks first");
+    assert_eq!(err.kind(), ErrorKind::AuthorizationRequired, "{err}");
+    assert_eq!(
+        err.authorization()
+            .map(|request| request.integration.as_str()),
+        Some("teams")
+    );
+    assert_eq!(
+        server.checked_principals().last(),
+        Some(&Some(crate::authorization::Principal::end_user("ann")))
+    );
+    let outcome = outcome_of(&tool, json!({"team": "ops"}), "enforce").await;
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::AwaitingAuthorization),
+        "{outcome:?}"
+    );
+    assert!(outcome.authorization.is_some(), "{outcome:?}");
+    assert_eq!(
+        server.received_of("tools/call").len(),
+        sent,
+        "nothing is sent"
+    );
+    assert_eq!(
+        server.received_of("tools/list").len(),
+        listed,
+        "nothing is listed"
+    );
+
+    server.require_authorization(None);
+    let outcome = outcome_of(&tool, json!({"team": "ops"}), "enforce").await;
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert_eq!(server.received_of("tools/call").len(), sent + 1);
+}

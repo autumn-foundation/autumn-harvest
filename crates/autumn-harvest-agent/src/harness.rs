@@ -36,7 +36,7 @@ use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::kernel::{self, CallPath, may_execute, refused_path};
 use crate::reversibility::landing::reported_class;
-use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
+use crate::reversibility::outcome::{self, classified, trusted_read};
 use crate::reversibility::{
     Against, BASE_VOCAB, BeforeImage, CAPTURE_FAILED, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED,
     CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, CeilingRefused, Checked, Dropped,
@@ -2022,7 +2022,7 @@ impl AgentHarness {
             let (kind, unknown) = classified(
                 ended.path,
                 Some(class),
-                refusal_trusted(tool),
+                ended.refusal_trusted,
                 tool.reconciles(),
                 ended.attempt,
             );
@@ -2190,6 +2190,8 @@ impl AgentHarness {
         .await;
         let mut fault = false;
         let mut extras = None;
+        // Only the `ToolRefused` path reads it (basis 4, issue #3060).
+        let mut refusal_trusted = true;
         let (mut outcome, path) = match ended {
             Ok(Ok(executed)) if request.read_only && changed_workspace(handle.as_ref()) => {
                 // A discarded call keeps no token, but its echo still counts.
@@ -2218,12 +2220,8 @@ impl AgentHarness {
             }
             Ok(Err(err)) => {
                 tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
-                let path = if err.kind() == ErrorKind::Refused {
-                    CallPath::ToolRefused
-                } else {
-                    CallPath::ToolError
-                };
-                (self.error_outcome(err.message()), path)
+                refusal_trusted = outcome::refusal_trusted(tool, &err);
+                (self.error_outcome(err.message()), error_path(&err))
             }
             // A call whose kind is `Unknown` reads the text of an unknown
             // outcome instead (issue #3018).
@@ -2243,6 +2241,7 @@ impl AgentHarness {
             path,
             attempt: ctx.attempt,
             fault,
+            refusal_trusted,
             minted,
         })
     }
@@ -2859,6 +2858,7 @@ impl AgentHarness {
                 path: CallPath::Succeeded,
                 attempt: FIRST_ATTEMPT,
                 fault: false,
+                refusal_trusted: true,
                 minted: None,
             },
             (SkillLookup::Missing, Some(name)) => Ended::refused(self.error_outcome(&format!(
@@ -3644,6 +3644,11 @@ struct Ended {
     /// The call ended on a fault path: the timeout P1, the failed save P2
     /// or the refused re-run P3. Its kind is recorded in every mode (M9).
     fault: bool,
+    /// Whether the harness trusts that a refusal of the tool changed
+    /// nothing: basis 4. Only the `ToolRefused` path reads it. An imported
+    /// tool gets it only from an operator entry or a refusal before the
+    /// send (issue #3060).
+    refusal_trusted: bool,
     /// The remote copy that the token of the tool named, on the effect
     /// route (issue #3047). The harness deletes it when the outcome keeps
     /// no token that names it.
@@ -3658,6 +3663,7 @@ impl Ended {
             path: CallPath::Refused,
             attempt: FIRST_ATTEMPT,
             fault: false,
+            refusal_trusted: true,
             minted: None,
         }
     }
@@ -3669,8 +3675,19 @@ impl Ended {
             path: CallPath::Rerun,
             attempt,
             fault: true,
+            refusal_trusted: true,
             minted: None,
         }
+    }
+}
+
+/// The path of a call whose tool returned `err`, which asks for no
+/// authorization.
+fn error_path(err: &AgentError) -> CallPath {
+    if err.kind() == ErrorKind::Refused {
+        CallPath::ToolRefused
+    } else {
+        CallPath::ToolError
     }
 }
 

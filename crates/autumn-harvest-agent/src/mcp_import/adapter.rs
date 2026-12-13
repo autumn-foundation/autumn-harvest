@@ -48,6 +48,15 @@ pub const MAX_DESCRIPTION: usize = 4096;
 /// The most bytes of the error text of an `isError` result.
 const MAX_ERROR_TEXT: usize = super::client::MAX_ERROR_TEXT;
 
+/// The JSON-RPC error codes that reject a request as such (issue #3060).
+///
+/// They are the parse error, the invalid request, the unknown method and
+/// the invalid params. MCP answers an unknown tool and bad arguments with
+/// the invalid params code. Only an entry with `trusts_refusal` reads one of
+/// them as [`ErrorKind::Refused`]. Any other code can come after the tool
+/// ran, so it stays [`ErrorKind::Tool`] under every entry.
+pub const REFUSAL_CODES: [i64; 4] = [-32700, -32600, -32601, -32602];
+
 /// The annotations that a server sends with a tool definition.
 ///
 /// Each hint is `None` when the server did not send it as a bool. The
@@ -381,6 +390,12 @@ impl McpTool {
     /// the call. The refusal comes first, so a refused call sends no
     /// listing either.
     ///
+    /// The transport then says whether the principal must connect an
+    /// account (issue #3060). That is the only place where the adapter asks
+    /// for an authorization, and it comes before the send. An answer of the
+    /// server that asks for one is a failure after the send, so it maps as
+    /// [`failure`](Self::failure) maps any other (R8).
+    ///
     /// A pinned pair that is stale is checked again before the send (issue
     /// #3057). The activity read the class of this call before the call, so
     /// the check does not change that class. A diff demotes the pair for
@@ -390,6 +405,13 @@ impl McpTool {
     async fn send(&self, input: Value, ctx: &ToolContext) -> Result<Sent, AgentError> {
         let filled = fill(self.pinned_entry.as_deref(), input, ctx)?;
         let bounds = Bounds::of(ctx);
+        if let Some(request) = self
+            .client
+            .authorization(ctx.principal.as_ref(), &bounds)
+            .await?
+        {
+            return Err(AgentError::authorization_required(request));
+        }
         if self.pinned_entry.is_some()
             && self.is_stale()
             && let Err(err) = self.refresh(&bounds).await
@@ -401,10 +423,16 @@ impl McpTool {
                 "the pins of an imported MCP tool could not be checked again",
             );
         }
-        let answer = self
+        let answer = match self
             .client
             .call_tool(&self.tool, filled.arguments, &bounds)
-            .await?;
+            .await
+        {
+            Ok(answer) => answer,
+            Err(err) => return Err(self.failure(err)),
+        };
+        // An `isError` result is an error of the tool run, so the tool ran.
+        // It stays `Tool` under every entry, `trusts_refusal` included.
         if answer.is_error {
             let text = error_text(&answer.result);
             return Err(AgentError::new(
@@ -416,6 +444,29 @@ impl McpTool {
             output: answer.result,
             precondition: filled.precondition,
         })
+    }
+
+    /// The error of a call that the client could not complete (issue
+    /// #3060).
+    ///
+    /// The server is untrusted, so its error code proves nothing by itself.
+    /// A server error is [`ErrorKind::Tool`], never `Refused`, and the
+    /// activity records an unknown outcome. Only an entry that applies and
+    /// trusts a refusal reads a code of [`REFUSAL_CODES`] as `Refused`. A
+    /// stale or demoted pair applies no entry, so it trusts nothing. A
+    /// request that the client did not send maps as `From<ImportError>`
+    /// does: `Refused`, with the mark of a refusal before the send.
+    fn failure(&self, err: ImportError) -> AgentError {
+        if let ImportError::Server { code, .. } = &err
+            && REFUSAL_CODES.contains(code)
+            && self.entry().is_some_and(Entry::trusts_refusal)
+        {
+            return AgentError::refused(format!(
+                "the MCP tool {} refused the call: {err}",
+                self.tool
+            ));
+        }
+        err.into()
     }
 
     /// The scope and the class of the tool.
@@ -543,9 +594,13 @@ impl Tool for McpTool {
     /// Call the tool on the server.
     ///
     /// A success returns the whole `CallToolResult`. An `isError` result is
-    /// [`ErrorKind::Tool`], because the call may have acted. A client error
-    /// maps as `From<ImportError>` does: only a request that was never sent
-    /// is [`ErrorKind::Refused`].
+    /// [`ErrorKind::Tool`], because the call may have acted. A server error
+    /// is `Tool` too, unless the entry trusts a refusal and the code is in
+    /// [`REFUSAL_CODES`] (issue #3060). A request that was never sent is
+    /// [`ErrorKind::Refused`].
+    ///
+    /// The transport may ask for an authorization before the send. No
+    /// answer of the server asks for one (R8).
     ///
     /// The harness fills the key and precondition params of the entry
     /// (issue #3059). A model value for either one is

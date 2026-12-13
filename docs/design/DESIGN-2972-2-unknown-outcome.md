@@ -310,6 +310,8 @@ The module `reversibility::outcome` reads the flags from the live class.
   [hub](DESIGN-2972.md#11-two-axes-and-the-call-class) defines a trusted read.
 - `refusal_trusted` is `true` for each tool, because every tool that a
   harness holds is compiled in. #3060 adds the imported-origin marker.
+  [Section 5.1 of the phase 4 record](DESIGN-2972-4-mcp.md#51-mcp-manifest)
+  says how it reads.
 - A refusal before the tool resolves records `NoEffect` and no class. A
   missing skill is a harness refusal. A found skill is `Effect`.
 - The time-out arm is `Timeout`. #3018 adds the bounded grace and the

@@ -39,6 +39,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::drift::Demotions;
+use crate::authorization::{AuthorizationRequest, Principal};
 use crate::error::{AgentError, ErrorKind};
 use crate::tool::ToolContext;
 
@@ -107,6 +108,23 @@ pub trait ImportTransport: Send + Sync {
         server: &'a str,
         params: Value,
     ) -> RemoteFuture<'a, Result<Value, TransportFault>>;
+
+    /// The account that `principal` must connect before a call to `server`,
+    /// or `None` when the call may go (issue #3060).
+    ///
+    /// The adapter asks before each send, and the answer must not send
+    /// anything to the server. Read the credential store of the transport
+    /// here. A request returned here parks the call, and the answer
+    /// `connected` runs it again with the same key. The default asks for
+    /// nothing.
+    fn authorization<'a>(
+        &'a self,
+        server: &'a str,
+        principal: Option<&'a Principal>,
+    ) -> RemoteFuture<'a, Option<AuthorizationRequest>> {
+        let _ = (server, principal);
+        Box::pin(std::future::ready(None))
+    }
 }
 
 /// The count of `notifications/tools/list_changed` of one server.
@@ -291,16 +309,20 @@ impl ImportError {
 
 impl From<ImportError> for AgentError {
     /// A request that the client did not send is [`ErrorKind::Refused`]:
-    /// it changed nothing. Each other failure is [`ErrorKind::Tool`],
-    /// because the call may have acted. None is retryable.
+    /// it changed nothing. It carries the sealed mark of a refusal before
+    /// the send, so the harness trusts it with no entry (issue #3060).
+    ///
+    /// Each other failure is [`ErrorKind::Tool`], because the call may have
+    /// acted. A server error is never `Refused` here: only the adapter maps
+    /// one, and only under an entry that trusts a refusal. None is
+    /// retryable.
     fn from(err: ImportError) -> Self {
-        let kind = match err {
-            ImportError::NotSent(_) => ErrorKind::Refused,
+        match err {
+            ImportError::NotSent(_) => Self::new(ErrorKind::Refused, err.to_string()).not_sent(),
             ImportError::Server { .. } | ImportError::Unknown { .. } | ImportError::Listing(_) => {
-                ErrorKind::Tool
+                Self::new(ErrorKind::Tool, err.to_string())
             }
-        };
-        Self::new(kind, err.to_string())
+        }
     }
 }
 
@@ -561,6 +583,31 @@ impl McpImportClient {
                 return Err(ImportError::Listing(ListingFault::RepeatedCursor));
             }
             cursor = Some(next);
+        }
+    }
+
+    /// The account that `principal` must connect before a call, or `None`
+    /// when the call may go (issue #3060).
+    ///
+    /// It asks [`ImportTransport::authorization`], which sends nothing to
+    /// the server. So a check that the bounds end is
+    /// [`ImportError::NotSent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::NotSent`] when the bounds end before the
+    /// check does.
+    pub async fn authorization(
+        &self,
+        principal: Option<&Principal>,
+        bounds: &Bounds,
+    ) -> Result<Option<AuthorizationRequest>, ImportError> {
+        let deadline = self.start(bounds)?;
+        tokio::select! {
+            biased;
+            () = bounds.cancel.cancelled() => Err(ImportError::NotSent(NotSent::Cancelled)),
+            () = tokio::time::sleep_until(deadline) => Err(ImportError::NotSent(NotSent::Expired)),
+            request = self.transport.authorization(&self.server, principal) => Ok(request),
         }
     }
 

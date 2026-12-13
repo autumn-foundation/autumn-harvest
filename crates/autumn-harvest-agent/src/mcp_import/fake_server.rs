@@ -14,6 +14,7 @@ use autumn_harvest::remote_task::RemoteFuture;
 use serde_json::{Value, json};
 
 use super::client::{ImportTransport, LIST_CHANGED, ListChanges, TransportFault};
+use crate::authorization::{AuthorizationRequest, Principal};
 
 /// How the fake answers one request.
 #[derive(Debug, Clone)]
@@ -53,6 +54,10 @@ struct State {
     /// many list pages. It models a notification during a listing.
     change_after_pages: Option<(usize, Vec<Value>)>,
     pages_served: usize,
+    /// The request that the pre-send check returns, if any.
+    authorization: Option<AuthorizationRequest>,
+    /// The principal of each pre-send check.
+    checked_principals: Vec<Option<Principal>>,
 }
 
 /// The fake server. Clone it to keep a handle after the client takes it.
@@ -107,6 +112,16 @@ impl FakeServer {
     /// notification.
     pub fn change_after_pages(&self, pages: usize, tools: Vec<Value>) {
         self.state().change_after_pages = Some((pages, tools));
+    }
+
+    /// Make the pre-send check ask for `request`, or ask for nothing.
+    pub fn require_authorization(&self, request: Option<AuthorizationRequest>) {
+        self.state().authorization = request;
+    }
+
+    /// The principal of each pre-send check so far.
+    pub fn checked_principals(&self) -> Vec<Option<Principal>> {
+        self.state().checked_principals.clone()
     }
 
     /// Queue the answer of the next `tools/call`.
@@ -220,5 +235,17 @@ impl ImportTransport for FakeServer {
     ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
         self.record(server, "tools/call", &params);
         play(self.call(&params))
+    }
+
+    fn authorization<'a>(
+        &'a self,
+        _server: &'a str,
+        principal: Option<&'a Principal>,
+    ) -> RemoteFuture<'a, Option<AuthorizationRequest>> {
+        let mut state = self.state();
+        state.checked_principals.push(principal.cloned());
+        let request = state.authorization.clone();
+        drop(state);
+        Box::pin(std::future::ready(request))
     }
 }

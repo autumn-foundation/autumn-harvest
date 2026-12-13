@@ -51,9 +51,10 @@ pub enum FillError {
 
 impl From<FillError> for AgentError {
     /// A refused fill is [`ErrorKind::Refused`], because the adapter sent
-    /// nothing.
+    /// nothing. The error carries the sealed mark of a refusal before the
+    /// send, so the harness trusts it with no entry (issue #3060).
     fn from(err: FillError) -> Self {
-        Self::new(ErrorKind::Refused, err.to_string())
+        Self::new(ErrorKind::Refused, err.to_string()).not_sent()
     }
 }
 
