@@ -36,11 +36,11 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 ## `count`
 
-Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_executions`.
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT state, workflow_name, count(*) FROM harvest_executions WHERE (?1 IS NULL OR cast(workflow_...` | `harvest_executions`: no usable index |
+| 1 | `SELECT state, workflow_name, count(*) FROM harvest_executions WHERE (?1 IS NULL OR cast(workflow_...` | `harvest_executions`: full scan of index `idx_harvest_executions_type_state` |
 
 ## `parents_with_children`
 

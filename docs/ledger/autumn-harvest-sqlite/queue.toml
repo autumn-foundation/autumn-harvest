@@ -16,15 +16,14 @@ tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
-["claim_next_ready_task_tx"]
+["defer_task"]
 driver = "per_task"
 backend = ["sqlite"]
-kind = ["read", "write"]
+kind = ["write"]
 tables = ["harvest_tasks"]
-measured = "docs/performance-sqlite-runtime-drive.md"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
+measured = "unmeasured"
 
-["defer_task"]
+["defer_task_to_new_start"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["write"]
@@ -127,6 +126,13 @@ tables = ["harvest_timers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["mark_running"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["mark_timer_fired"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -151,6 +157,13 @@ tables = ["harvest_signals"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["next_ready_task"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["next_task_seq"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -167,6 +180,13 @@ tables = ["harvest_timers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["park_task"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["pending_tasks"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -174,6 +194,13 @@ kind = ["read"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
+
+["postpone_task"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
 
 ["reclaim_orphaned_running"]
 driver = "per_task"
@@ -215,8 +242,22 @@ tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["set_dispatch_fields"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["set_session_fields"]
 driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
+["unpark_all"]
+driver = "setup"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_tasks"]

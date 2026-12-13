@@ -544,6 +544,7 @@ dependencies = [
  "futures",
  "jiff 1.1.0",
  "percent-encoding",
+ "proptest",
  "ratatui",
  "reqwest",
  "rustls",

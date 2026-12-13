@@ -8,6 +8,8 @@
 //!   lease. A merged or dropped item is never taken.
 //! - A take increments the epoch. So after any change of holder, a call that
 //!   names an older epoch fails the fence. A stale claim never writes.
+//! - The model of a claim that does not refuse records the current main as
+//!   its base (issue #2917). A keep moves neither the holder nor the epoch.
 //! - A three-way pick that is not a conflict keeps the change of each side.
 //! - The bar passes a candidate only when it beats main by more than the
 //!   margin.
@@ -252,18 +254,29 @@ pub fn fence(status: ItemStatus, holder_matches: bool, epoch_matches: bool) -> (
     }
 }
 
-/// The stored state of one item. Members are numbers in the model.
+/// The stored state of one item. Members are numbers in the model. `base`
+/// is the main version that the claim checked out.
 pub struct Item {
     pub status: ItemStatus,
     pub holder: int,
     pub epoch: u64,
     pub lease_until: i64,
+    pub base: u64,
 }
 
 /// The item after a claim by `member` at `now`, as the store applies the
-/// decision. A take writes the holder, the epoch and the lease. A keep
-/// renews the lease. A refusal changes nothing.
-pub open spec fn claimed(item: Item, member: int, now: i64, lease: i64, held: u32, cap: u32) -> Item {
+/// decision. `main` is the current main version. A take writes the holder,
+/// the epoch, the lease and the base. A keep renews the lease and writes
+/// the base (issue #2917). A refusal changes nothing.
+pub open spec fn claimed(
+    item: Item,
+    member: int,
+    now: i64,
+    lease: i64,
+    held: u32,
+    cap: u32,
+    main: u64,
+) -> Item {
     let decision = spec_decide_claim(
         item.status,
         item.holder == member,
@@ -278,12 +291,14 @@ pub open spec fn claimed(item: Item, member: int, now: i64, lease: i64, held: u3
             holder: member,
             epoch,
             lease_until: spec_lease_end(now, lease),
+            base: main,
         },
         ClaimDecision::Keep => Item {
             status: item.status,
             holder: item.holder,
             epoch: item.epoch,
             lease_until: spec_lease_end(now, lease),
+            base: main,
         },
         ClaimDecision::Refuse(_) => item,
     }
@@ -299,6 +314,7 @@ pub proof fn theorem_a_new_holder_fences_out_the_old_one(
     lease: i64,
     held: u32,
     cap: u32,
+    main: u64,
     old_epoch: u64,
 )
     requires
@@ -306,7 +322,7 @@ pub proof fn theorem_a_new_holder_fences_out_the_old_one(
         old_epoch <= item.epoch,
     ensures
         ({
-            let next = claimed(item, member, now, lease, held, cap);
+            let next = claimed(item, member, now, lease, held, cap, main);
             &&& item.epoch <= next.epoch
             &&& next.holder != item.holder ==> item.epoch < next.epoch
             &&& next.holder != item.holder ==> spec_fence(
@@ -332,13 +348,48 @@ pub proof fn theorem_a_live_lease_keeps_its_holder(
     lease: i64,
     held: u32,
     cap: u32,
+    main: u64,
 )
     requires
         item.status == ItemStatus::Claimed,
         item.holder != member,
         now < item.lease_until,
     ensures
-        claimed(item, member, now, lease, held, cap) == item,
+        claimed(item, member, now, lease, held, cap, main) == item,
+{
+}
+
+/// The model of a claim that does not refuse records the current main as
+/// its base. A keep by the holder moves neither the holder nor the epoch
+/// (issue #2917). The store suite checks that `Swarm::claim` does the same.
+pub proof fn theorem_a_claim_records_main_as_base(
+    item: Item,
+    member: int,
+    now: i64,
+    lease: i64,
+    held: u32,
+    cap: u32,
+    main: u64,
+)
+    ensures
+        ({
+            let next = claimed(item, member, now, lease, held, cap, main);
+            let decision = spec_decide_claim(
+                item.status,
+                item.holder == member,
+                now < item.lease_until,
+                item.epoch,
+                held,
+                cap,
+            );
+            &&& !(decision is Refuse) ==> next.base == main
+            &&& item.status == ItemStatus::Claimed && item.holder == member ==> {
+                &&& next.base == main
+                &&& next.holder == item.holder
+                &&& next.epoch == item.epoch
+                &&& next.status == ItemStatus::Claimed
+            }
+        }),
 {
 }
 

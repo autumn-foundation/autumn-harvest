@@ -530,3 +530,31 @@ async fn a_rolled_back_seal_keeps_the_resident() {
     assert!(matches!(done, RunState::Completed(_)), "{done:?}");
     assert_eq!(body_runs(118), 1, "the run resumed after the rollback");
 }
+
+/// An activity for the cap tests. The tests read only its info.
+#[activity]
+#[allow(clippy::unused_async)]
+async fn capped(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// A new activity input cap drops every resident, because a parked context
+/// holds the caps that it was built with. The same cap keeps the residents.
+#[tokio::test]
+async fn a_new_activity_cap_drops_the_residents() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir, "cap.db");
+    rt.register_activity(&capped_info());
+    let exec = rt.start_workflow("act_wait_act", json!(113)).unwrap();
+    let blocked = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
+    assert!(rt.history_cache.holds_resident(exec));
+    rt.register_activity(&capped_info());
+    assert!(rt.history_cache.holds_resident(exec), "the same cap");
+    rt.register_activity(&autumn_harvest::ActivityInfo {
+        max_input_bytes: Some(8 * 1024 * 1024),
+        ..capped_info()
+    });
+    assert!(!rt.history_cache.holds_resident(exec));
+    assert!(rt.history_cache.holds(exec), "the history stays warm");
+}

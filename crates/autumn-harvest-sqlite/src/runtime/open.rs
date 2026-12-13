@@ -231,6 +231,10 @@ impl SqliteRuntime {
             metrics: std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             worker_id: uuid::Uuid::new_v4().to_string(),
             max_sessions: u32::MAX,
+            worker_labels: std::sync::Arc::default(),
+            breaker_policies: HashMap::new(),
+            breakers: std::sync::Arc::default(),
+            activity_input_caps: HashMap::new(),
         })
     }
 

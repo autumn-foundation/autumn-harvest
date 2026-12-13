@@ -167,6 +167,17 @@ pub struct SqliteRuntime {
     worker_id: String,
     /// The most sessions that this worker hosts at one time.
     max_sessions: u32,
+    /// The capability labels of this worker. A task runs here only when
+    /// they meet its `requires`.
+    worker_labels: std::sync::Arc<HashMap<String, String>>,
+    /// The breaker policy of each registered activity that is not local.
+    breaker_policies: HashMap<String, autumn_harvest::policy::CircuitBreakerPolicy>,
+    /// The in-process circuit breakers, as on a Postgres worker. Each
+    /// registration builds them again from `breaker_policies`.
+    breakers: std::sync::Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
+    /// The declared input cap of each activity, by name. A schedule uses
+    /// the larger of it and the global cap.
+    activity_input_caps: HashMap<String, u64>,
 }
 
 impl Drop for SqliteRuntime {

@@ -173,6 +173,9 @@ pub struct Registry {
     /// `WorkerConfig::max_concurrent_sessions`. `0` turns sessions off, as
     /// on Postgres.
     pub max_sessions: u32,
+    /// `WorkerConfig::labels`. An activity with `requires` runs only when
+    /// they meet it, as on Postgres.
+    pub worker_labels: std::collections::HashMap<String, String>,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -198,6 +201,7 @@ impl Registry {
             dags: Vec::new(),
             scheduler_enabled: true,
             max_sessions: 0,
+            worker_labels: std::collections::HashMap::new(),
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
         }
@@ -604,6 +608,9 @@ impl Driver {
         .map_err(autumn_harvest::error::panic_message)?;
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
+        runtime
+            .set_worker_labels(registry.worker_labels.clone())
+            .map_err(|error| format!("cannot set the worker labels: {error}"))?;
         runtime.set_worker_id(registry.worker_id.clone());
         Ok(runtime)
     }
@@ -1403,6 +1410,25 @@ mod tests {
         drop(runtime);
         let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
         assert_eq!(runtime.max_concurrent_sessions(), 0, "the default is off");
+    }
+
+    /// The open passes the worker labels of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_worker_labels() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            worker_labels: std::collections::HashMap::from([("gpu".to_owned(), "a100".to_owned())]),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(
+            runtime.worker_labels().get("gpu").map(String::as_str),
+            Some("a100")
+        );
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert!(runtime.worker_labels().is_empty(), "the default is none");
     }
 
     /// Each open of one registry hosts its sessions under one worker id.

@@ -428,6 +428,9 @@ flowchart LR
   `WorkerConfig::max_concurrent_sessions` caps the sessions of each file,
   and its default turns them off. See
   [the backend guide](sqlite-backend.md#9c-worker-sessions).
+- **Worker labels.** `WorkerConfig::labels` are the labels of each file. An
+  activity with `requires` runs only when they meet it. See
+  [the backend guide](sqlite-backend.md#activity-dispatch-options).
 
 ## App state in activities
 
@@ -1032,7 +1035,7 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions`, `load_shed`, `ramp_guard`,
+`max_concurrent_sessions` and `labels`, `load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 

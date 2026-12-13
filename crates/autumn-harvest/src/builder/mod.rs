@@ -28,10 +28,7 @@ pub use defaults::{
     DEFAULT_STICKY_TIMEOUT, MAX_CLAIM_SLOTS_PER_SHARD,
 };
 pub use error::{FloatEq, HarvestBuilderError};
-#[cfg(feature = "db")]
-pub(crate) use validate_activities::{
-    RESERVED_RATE_LIMIT_KEY_PREFIXES, validate_activity_rate_limits,
-};
+pub use validate_activities::{RESERVED_RATE_LIMIT_KEY_PREFIXES, validate_activity_rate_limits};
 pub use validate_workflows::MAX_WORKFLOW_DURATION;
 #[cfg(feature = "db")]
 pub(crate) use worker_config::dedup_shard_assignments;

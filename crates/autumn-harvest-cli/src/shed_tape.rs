@@ -16,6 +16,10 @@
 //! - A tape is a list of backlog samples and a list of start times.
 //! - Each sample carries the age of the oldest claimable task at its time.
 //! - A start asks the gate at its time. A sample at the same time lands first.
+//! - Samples at the same time land in their tape order. So the last one
+//!   decides the gate.
+//! - An offset past [`TAPE_HORIZON`] saturates to it, as in the debounce
+//!   tape. Far samples keep the order of their raw offsets.
 //!
 //! The replay drives the production [`LoadShedder`], not a copy of its rules.
 //! So the tape shows the real hysteresis, the real stale bound and the real
@@ -45,10 +49,14 @@
 //!
 //! The module is pure. It sends no SQL, and its results do not depend on the
 //! clock. It reads the clock once, only to anchor the tape offsets.
+//!
+//! [`TAPE_HORIZON`]: crate::tape_clock::TAPE_HORIZON
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use autumn_harvest::load_shed::{LoadShedConfig, LoadShedPolicy, LoadShedder, ShedTransition};
+
+use crate::tape_clock::TapeClock;
 
 /// The queue name under which the replay registers its one policy.
 const TAPE_QUEUE: &str = "shed_tape";
@@ -169,7 +177,9 @@ impl ShedReport {
 ///
 /// The `sample_interval` sets the stale bound. The replay clamps it as
 /// [`LoadShedConfig::with_sample_interval`] does. The samples and the starts
-/// may come in any order. The replay sorts them first.
+/// may come in any order. The replay sorts them by offset. Samples at
+/// the same offset keep their order on the tape. The report holds each offset
+/// after the clamp to the tape horizon.
 #[must_use]
 pub fn replay(
     policy: LoadShedPolicy,
@@ -190,18 +200,24 @@ pub fn replay(
     };
     let shedder = LoadShedder::new();
     shedder.configure(config);
+    let clock = TapeClock::new();
     let mut tracker = Tracker {
         shedder,
-        base: Instant::now(),
+        clock,
         stale_after,
         open: None,
         last_sample: None,
         episodes: Vec::new(),
     };
 
+    // Sort by the raw offset before the clamp. So far samples keep their time
+    // order. A stable sort keeps the tape order of samples at one offset.
     let mut samples = samples.to_vec();
     samples.sort_by_key(|s| s.at);
-    let mut starts = starts.to_vec();
+    for sample in &mut samples {
+        sample.at = clock.clamp(sample.at);
+    }
+    let mut starts: Vec<Duration> = starts.iter().map(|&at| clock.clamp(at)).collect();
     starts.sort_unstable();
 
     let mut next = samples.into_iter().peekable();
@@ -211,7 +227,7 @@ pub fn replay(
         }
         let shed = tracker
             .shedder
-            .check(TAPE_QUEUE, tracker.base + at)
+            .check(TAPE_QUEUE, tracker.clock.instant(at))
             .is_some();
         report.starts.push(StartStep {
             at,
@@ -228,7 +244,7 @@ pub fn replay(
 /// The replay state between two tape events.
 struct Tracker {
     shedder: LoadShedder,
-    base: Instant,
+    clock: TapeClock,
     stale_after: Duration,
     /// The episode that the last sample left open, if any.
     open: Option<Episode>,
@@ -239,7 +255,7 @@ struct Tracker {
 impl Tracker {
     /// Feed one sample to the shedder and track the episode it opens or closes.
     fn apply(&mut self, sample: Sample) {
-        let now = self.base + sample.at;
+        let now = self.clock.instant(sample.at);
         match self
             .shedder
             .observe(TAPE_QUEUE, sample.age.as_secs_f64(), now)
@@ -330,6 +346,7 @@ pub fn periodic_samples(every: Duration, ages: &[Duration]) -> Vec<Sample> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape_clock::TapeClock;
 
     fn s(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -483,6 +500,59 @@ mod tests {
         let report = replay(policy(60, 20), Duration::from_millis(10), &[], &[]);
         assert_eq!(report.sample_interval, s(1));
         assert_eq!(report.stale_after, s(4));
+    }
+
+    #[test]
+    fn samples_at_one_offset_keep_their_tape_order() {
+        let high = Sample::new(s(10), s(15));
+        let low = Sample::new(s(10), s(0));
+        // The last sample at an offset decides the gate.
+        let cleared = replay(policy(15, 4), s(5), &[high, low], &[s(10)]);
+        assert_eq!(
+            cleared.episodes,
+            vec![Episode {
+                tripped_at: s(10),
+                ended_at: Some(s(10)),
+                end: EpisodeEnd::Cleared,
+                peak_age: s(15),
+            }]
+        );
+        assert!(!cleared.starts[0].shed);
+        let open = replay(policy(15, 4), s(5), &[low, high], &[s(10)]);
+        assert_eq!(open.episodes[0].end, EpisodeEnd::Open);
+        assert!(open.starts[0].shed);
+    }
+
+    #[test]
+    fn far_offsets_saturate_at_the_horizon() {
+        let samples = [
+            Sample::new(Duration::MAX, s(90)),
+            Sample::new(Duration::ZERO, s(90)),
+        ];
+        let horizon = TapeClock::new().horizon();
+        let starts = [Duration::MAX, horizon + s(1), s(1)];
+        let report = replay(policy(60, 20), s(5), &samples, &starts);
+        let at: Vec<Duration> = report.starts.iter().map(|step| step.at).collect();
+        assert_eq!(at, vec![s(1), horizon, horizon]);
+        // The far sample is stale. It trips a new episode at the horizon.
+        assert_eq!(report.trips(), 2);
+        assert_eq!(report.episodes[0].end, EpisodeEnd::FailedOpen);
+        assert_eq!(report.episodes[0].ended_at, Some(s(20)));
+        assert_eq!(report.episodes[1].tripped_at, horizon);
+        assert_eq!(report.episodes[1].end, EpisodeEnd::Open);
+        assert_eq!(report.shed(), 3);
+    }
+
+    #[test]
+    fn far_samples_keep_their_raw_order() {
+        let horizon = TapeClock::new().horizon();
+        let quiet = Sample::new(horizon + s(1), s(0));
+        let busy = Sample::new(horizon + s(2), s(90));
+        let forward = replay(policy(60, 20), s(5), &[quiet, busy], &[Duration::MAX]);
+        let backward = replay(policy(60, 20), s(5), &[busy, quiet], &[Duration::MAX]);
+        assert_eq!(forward, backward);
+        // The busy sample is later on the raw tape, so it decides the gate.
+        assert!(forward.starts[0].shed);
     }
 
     #[test]

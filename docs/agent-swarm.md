@@ -161,12 +161,18 @@ the eval hidden: a member that sees the eval fits its work to the eval.
 
 A refusal is a result, not an error, so the model reads it. The verdict
 names are `taken`, `closed`, `at_cap` and `epoch_full` for a claim, and
-`not_claimed`, `not_holder` and `stale_epoch` for the fence.
+`not_claimed`, `not_holder` and `stale_epoch` for the fence. A `fenced`
+submit can also name `stale_base` (see section 6).
 
 A second `swarm_claim` of an item that the member holds keeps its epoch. It
-renews the lease and checks out the **base** of the claim again, so it drops
-the changes of the member. That makes a claim that runs again after a crash
-leave the same files.
+renews the lease, checks out the **current main**, and records it as the new
+base. It drops the changes of the member. So after each claim, the files
+under the root equal the base of the claim (issue #2917).
+
+Each claim also writes its base to the marker
+`.harvest-swarm/<swarm>/<item>.base` in the workspace. The marker is
+outside the root, and the gate never merges it. Keep the folder
+`.harvest-swarm/` for the markers only.
 
 ## 6. The gate
 
@@ -177,23 +183,41 @@ A submit runs these steps:
    after a crash merges once.
 2. The fence must pass. Otherwise the verdict is `fenced`, and the judge
    does not run.
-3. `three_way` merges the files of the member onto the current main, against
+3. The base marker of the workspace must name the base of the claim.
+   Otherwise the verdict is `fenced` with the detail `stale_base`. The
+   files of the member come from the base in their marker, so a merge
+   against another base can drop changes of main. The gate checks the
+   marker again at each attempt.
+4. `three_way` merges the files of the member onto the current main, against
    the base of the claim. Each path takes the side that changed it. Two
    different changes of one path are a `conflict`, and the verdict names the
    paths.
-4. The judge scores the merged files. A score that does not pass the bar is
+5. The judge scores the merged files. A score that does not pass the bar is
    `rejected`.
-5. The gate saves the merged files as the next main version. One transaction
+6. The gate saves the merged files as the next main version. One transaction
    moves main, closes the item and logs `merged`. It compares the main
    version and the item `rev`. When another merge moved main first, the
    gate merges again onto the newer main and scores again. After
    `max_attempts` it logs `contended`.
 
-A merge checks the current main out into the workspace of the member. A
-replayed verdict does the same. The current main holds the merge, so a
+A merge checks the current main out into the workspace of the member, and
+removes the marker of the item. A replayed verdict does the same. The current main holds the merge, so a
 replay works after `Swarm::prune` deleted the snapshot of the merge. A
-`rejected` or `conflict` verdict keeps the claim and the files, so the member
-can improve its change and submit again.
+`rejected` verdict keeps the claim and the files, so the member can improve
+its change and submit again.
+
+A `conflict` verdict keeps the claim and the files too. But a conflict comes
+from a change of main since the base, and a submit on the same base conflicts
+again. So the member claims the item again, which checks out the current
+main, and makes its change again on it. The next submit conflicts only when
+another merge changes the same paths again. The conflict hint says this.
+
+A workspace can lose the checkout of a claim. For example, an undo of the
+claim moves the workspace back, or the save of the workspace fails. Its
+marker then names an older base, or the workspace has no marker. The submit
+is `fenced` with `stale_base`, and main keeps each change. The member claims
+the item again and makes its change on the new checkout. A claim made
+before issue #2917 has no marker, so its first submit needs one more claim.
 
 ## 7. The fence
 
@@ -236,8 +260,9 @@ item. It deletes a snapshot only when a newer main has held for
 `prune_grace`. A claim reads main and then writes its item within one tool
 call, so a claim in flight has written its base before a prune can delete
 it. A gate in flight saves above the main that it read, so a prune never
-deletes it either. If a base is lost all the same, a second claim of the item
-by its holder takes the current main as its new base.
+deletes it either. If a base is lost all the same, a submit by the holder
+fails. The next claim of the item by its holder takes the current main as
+its new base.
 
 ## 9. Hosts that sleep
 

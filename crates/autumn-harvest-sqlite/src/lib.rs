@@ -432,9 +432,9 @@
 //!   routing is a single-process no-op). Also `retry_policy_override`, which
 //!   carries the WHOLE `RetryPolicy`: `max_attempts`, backoff timing and
 //!   non-retryable classification. Also `start_to_close_override`, above.
-//!   Also `session_id`, `session_worker_id` and the acquire-only
-//!   `schedule_to_start_override`: a member runs only on a session of this
-//!   worker.
+//!   Also `session_id` and `session_worker_id`: a member runs only on a
+//!   session of this worker. Also `schedule_to_start_override`, which wins
+//!   over the declared `default_schedule_to_start`.
 //! - `result_writer` (the fan-out result writer) is REJECTED LOUDLY with
 //!   [`SqliteError::Unsupported`], because it needs a `PayloadStore`. This
 //!   backend has no store, so the core context fails the fan-out first.
@@ -534,7 +534,7 @@
 //! its issue. It fails on a field that it does not list. See "The parity
 //! guard" in `docs/sqlite-backend.md`.
 //!
-//! ## Unsupported `ActivityInfo`-level features — honored or rejected at registration
+//! ## `ActivityInfo`-level features — honored, or refused as on Postgres
 //!
 //! This closes the **third** author-declared-feature ingress surface (issue
 //! #1069), after the `ScheduleActivity` command fields and the `WorkflowInfo`
@@ -571,20 +571,27 @@
 //!   - `default_queue` — recorded on the task row. Its routing is a gap: one
 //!     writer drains every queue. Issue #2948 ports it.
 //!   - `is_local` — the body runs inline as a local activity (issue #2029).
-//! - **REJECTED:** each is a dispatch-admission or cross-worker semantic with no
-//!   single-writer analog, or a cap raiser. A cap raiser would otherwise silently
-//!   apply the STRICTER global cap.
-//!   - `default_heartbeat_timeout`: no scanner times out a silent attempt. Use
-//!     `start_to_close` or `schedule_to_close`. `ctx.heartbeat(..)` itself works and
-//!     stores a checkpoint (issue #2024).
-//!   - `default_schedule_to_start`: no queue-wait scanner.
-//!   - `circuit_breaker` (#369), `rate_limit_*` (#332), `max_concurrent` (#247).
-//!   - `requires`: capability routing.
-//!   - `default_schedule_to_close` on a local activity, as on Postgres.
-//!   - A raised `max_input_bytes` / `max_result_bytes` (#252).
-//! - **ACCEPTED, inert:** `name` (registration key), `module` (diagnostics), and a lone
-//!   `concurrency_key` (groups a cap that is not set). Also `input_schema` and
-//!   `output_schema`: only the schema contract reads them (issue #1994).
+//!   - The dispatch options, as on Postgres. The claim scan gates each task.
+//!     - `default_heartbeat_timeout`: an attempt with no heartbeat in the
+//!       window fails with a heartbeat timeout. It retries per the policy.
+//!     - `default_schedule_to_start`: a task that waits too long to start ends
+//!       as `ActivityTimedOut { ScheduleToStart }`. A retry moves the start.
+//!     - `circuit_breaker`: an open circuit defers the task or fails it fast.
+//!       A local activity is not tracked.
+//!     - `rate_limit_*`: a token bucket per key. A task with no token waits
+//!       for the next token.
+//!     - `max_concurrent`: a task waits while its key has a full count of
+//!       running tasks. A `concurrency_key` with no `max_concurrent` is
+//!       refused, as on Postgres.
+//!     - `requires`: a task waits until the worker labels meet it. Set them
+//!       with [`set_worker_labels`](crate::SqliteRuntime::set_worker_labels).
+//!     - A raised `max_input_bytes` / `max_result_bytes`: the larger of the
+//!       declared and the global cap applies.
+//! - **REJECTED:** only what Postgres refuses.
+//!   - `default_schedule_to_close` on a local activity.
+//! - **ACCEPTED, inert:** `name` (registration key) and `module` (diagnostics).
+//!   Also `input_schema` and `output_schema`: only the schema contract reads
+//!   them (issue #1994).
 //! - **RUN:** `handler`. `register_activity` awaits the `#[activity]` body with a
 //!   real `ActivityContext` (issue #2024). `register_activity_with_body` runs a
 //!   synchronous closure in its place, after the same audit.
@@ -850,6 +857,7 @@ mod agent_store;
 pub mod append_only;
 mod auth;
 mod composition;
+mod dispatch;
 mod entity_state;
 mod error;
 mod external_task;

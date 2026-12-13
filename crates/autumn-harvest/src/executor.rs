@@ -2126,6 +2126,10 @@ impl LentCycle {
 /// reads it and returns it in [`LentCycle::history`]. The replay is the same.
 /// Its one difference is internal: it copies the output of each matched
 /// activity out of the history, where the other entry point moves it out.
+///
+/// `activity_input_caps` holds the declared input cap of each activity, by
+/// name. The cap of a schedule is the larger of it and
+/// `max_activity_input_bytes`.
 #[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub async fn run_workflow_lending_history(
     exec_id: ExecutionId,
@@ -2139,6 +2143,7 @@ pub async fn run_workflow_lending_history(
     declarative_update_handlers: &[&UpdateHandlerInfo],
     workflow_name: &str,
     max_activity_input_bytes: u64,
+    activity_input_caps: &std::collections::HashMap<String, u64>,
     max_signal_payload_bytes: u64,
     max_workflow_input_bytes: u64,
     max_current_details_bytes: usize,
@@ -2161,6 +2166,7 @@ pub async fn run_workflow_lending_history(
         declarative_update_handlers,
         workflow_name,
         max_activity_input_bytes,
+        activity_input_caps,
         max_signal_payload_bytes,
         max_workflow_input_bytes,
         max_current_details_bytes,
@@ -2202,6 +2208,7 @@ pub async fn run_workflow_lending_history_keep(
     declarative_update_handlers: &[&UpdateHandlerInfo],
     workflow_name: &str,
     max_activity_input_bytes: u64,
+    activity_input_caps: &std::collections::HashMap<String, u64>,
     max_signal_payload_bytes: u64,
     max_workflow_input_bytes: u64,
     max_current_details_bytes: usize,
@@ -2216,7 +2223,7 @@ pub async fn run_workflow_lending_history_keep(
     // The key holds the inputs that the parked context depends on. A resume
     // under another key declines.
     let key = keep.then(|| crate::resident::ResidentKey::new(handler, span_meta, &context_headers));
-    let ctx = build_task_context(
+    let mut ctx = build_task_context(
         exec_id,
         history,
         state,
@@ -2236,6 +2243,11 @@ pub async fn run_workflow_lending_history_keep(
         default_activity_retry_policy,
         default_activity_start_to_close,
     );
+    // A declared cap of an activity raises the global input cap. It never
+    // lowers it.
+    for (name, bytes) in activity_input_caps {
+        ctx = ctx.with_activity_input_override(name, *bytes);
+    }
     ctx.lend_history();
     // The keep future holds the context by value. On the heap, it adds only a
     // pointer to each caller frame in a debug build (issue #2752).
@@ -2946,6 +2958,7 @@ mod tests {
             &[],
             "",
             crate::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+            &std::collections::HashMap::new(),
             crate::builder::DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
             crate::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
             crate::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES,

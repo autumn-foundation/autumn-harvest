@@ -3542,6 +3542,11 @@ fn activity_input_cap_resolves_per_activity_override() {
     assert_eq!(registry.activity_input_cap("tiny"), global);
     // Unknown activity -> global cap.
     assert_eq!(registry.activity_input_cap("nonexistent"), global);
+    // The decision context gets each declared cap as an override. The
+    // context raises the global cap with it, and never lowers it.
+    let mut declared: Vec<_> = registry.declared_activity_input_caps().collect();
+    declared.sort_unstable();
+    assert_eq!(declared, [("big", global * 4), ("tiny", 1024)]);
 }
 
 #[test]

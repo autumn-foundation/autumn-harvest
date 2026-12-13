@@ -162,21 +162,22 @@ mod activity_audit {
             None,
             "queue is recorded (single-writer routing is a no-op)",
         );
-        // INERT: a lone concurrency_key groups a cap that is not set.
+        // This audit passes a lone concurrency_key. The dispatch checks at
+        // registration refuse it, as the Postgres builder does.
         assert_eq!(
             rejected_feature(&ActivityInfo {
                 concurrency_key: Some("tenant"),
                 ..base_info()
             }),
             None,
-            "a lone concurrency_key (no max_concurrent) is inert",
+            "the feature audit passes a lone concurrency_key",
         );
     }
 
     #[test]
-    fn every_unsupported_field_is_rejected_by_name() {
-        // Each dispatch-admission / cross-worker / cap-raiser field, flipped in
-        // isolation, is rejected and NAMED — never silently dropped.
+    fn only_a_refusal_of_postgres_is_reported() {
+        // Postgres refuses a total deadline on a local activity, so this
+        // backend refuses it too, by name.
         assert_eq!(
             rejected_feature(&ActivityInfo {
                 is_local: true,
@@ -185,83 +186,54 @@ mod activity_audit {
             }),
             Some("schedule_to_close on a local activity"),
         );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+        // Each dispatch option passes the audit. Registration honors it, and
+        // the `dispatch` module checks its value.
+        let honored = [
+            ActivityInfo {
                 default_schedule_to_start: Some(Duration::from_secs(300)),
                 ..base_info()
-            }),
-            Some("schedule_to_start"),
-        );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
                 default_heartbeat_timeout: Some(Duration::from_secs(10)),
                 ..base_info()
-            }),
-            Some("heartbeat_timeout"),
-        );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
                 circuit_breaker: Some(CircuitBreakerPolicy::new(
                     3,
                     Duration::from_secs(30),
                     Duration::from_secs(10),
                 )),
                 ..base_info()
-            }),
-            Some("circuit_breaker"),
-        );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
                 rate_limit_rps: Some(10.0),
                 ..base_info()
-            }),
-            Some("rate_limit"),
-        );
-        // A lone rate_limit_key (no rps) is still part of the rate-limit family.
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
-                rate_limit_key: Some("bucket"),
-                ..base_info()
-            }),
-            Some("rate_limit"),
-        );
-        // A dynamic per-key rate-limit expression (issue #699) is equally
-        // unsupported on the single-writer backend.
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
+                rate_limit_rps: Some(10.0),
                 rate_limit_key_expr: Some("input.tenant_id"),
                 ..base_info()
-            }),
-            Some("rate_limit"),
-        );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
                 max_concurrent: Some(4),
                 ..base_info()
-            }),
-            Some("max_concurrent"),
-        );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
                 requires: Some("gpu=true"),
                 ..base_info()
-            }),
-            Some("requires"),
-        );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
                 max_input_bytes: Some(8 * 1024 * 1024),
                 ..base_info()
-            }),
-            Some("max_input_bytes"),
-        );
-        assert_eq!(
-            rejected_feature(&ActivityInfo {
+            },
+            ActivityInfo {
                 max_result_bytes: Some(8 * 1024 * 1024),
                 ..base_info()
-            }),
-            Some("max_result_bytes"),
-        );
+            },
+        ];
+        for info in &honored {
+            assert_eq!(rejected_feature(info), None, "{info:?}");
+        }
     }
 }
 

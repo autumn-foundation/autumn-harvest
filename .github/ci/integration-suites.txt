@@ -300,6 +300,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          workflow_backoff_requeue_tests
 linux        autumn-harvest         integration                      -                          workflow_handle_tests
 linux        autumn-harvest         integration                      -                          workflow_id_targeted_tests
+linux        autumn-harvest         integration                      -                          workflow_log_counts_tests
 linux        autumn-harvest         integration                      -                          workflow_logs_tests
 linux        autumn-harvest         integration                      -                          workflow_pause_claim_recheck_tests
 linux        autumn-harvest         integration                      -                          workflow_reachability_samples_tests

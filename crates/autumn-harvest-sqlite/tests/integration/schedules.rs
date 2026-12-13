@@ -272,6 +272,33 @@ async fn skip_counts_a_continue_as_new_successor() {
     );
 }
 
+// A run that `start_workflow` starts counts, as on Postgres (issue #2951).
+// Once it ends, the next slot fires.
+#[tokio::test]
+async fn skip_counts_a_directly_started_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("direct.db"), &clock);
+    rt.upsert_schedule(&every_minute("hold")).unwrap();
+    let direct = rt.start_workflow("hold", json!(5)).unwrap();
+
+    clock.store(T0 + MINUTE, Ordering::SeqCst);
+    rt.poll_once().await.unwrap();
+    assert_eq!(runs(&rt, "hold").len(), 1, "the slot is dropped");
+    assert_eq!(next_run_at(&rt, "hold"), Some(T0 + 2 * MINUTE));
+
+    rt.send_signal(direct, "go", json!(null)).unwrap();
+    rt.poll_once().await.unwrap();
+    clock.store(T0 + 2 * MINUTE, Ordering::SeqCst);
+    rt.poll_once().await.unwrap();
+    let states: Vec<String> = runs(&rt, "hold").iter().map(state).collect();
+    assert_eq!(
+        states,
+        vec!["COMPLETED".to_string(), "RUNNING".to_string()],
+        "an ended direct run does not count"
+    );
+}
+
 // `AllowAll` starts a run for each slot.
 #[tokio::test]
 async fn allow_all_starts_a_run_per_slot() {

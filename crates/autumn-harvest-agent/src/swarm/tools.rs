@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Verdict;
-use super::board::{ClaimOutcome, Swarm};
+use super::board::{ClaimOutcome, STALE_BASE, Swarm};
 use super::kernel::FenceRefusal;
 use crate::error::AgentError;
 use crate::model::BoxFuture;
@@ -388,7 +388,10 @@ impl SwarmTool {
                 "the change does not beat main; you still hold the item, so improve it and submit again"
             }
             Some(Verdict::Conflict) => {
-                "main changed the same paths; claim the item again to check out your base, then redo the change"
+                "main changed the same paths; claim the item again to check out the current main, then make your change again on it"
+            }
+            Some(Verdict::Fenced) if row.detail == STALE_BASE => {
+                "your workspace does not hold the checkout of this claim; claim the item again, then make your change again on it"
             }
             Some(Verdict::Fenced) => "you do not hold this item at this epoch",
             Some(Verdict::JudgeFailed) => "the eval failed; submit again later",
@@ -439,7 +442,8 @@ impl Tool for SwarmTool {
             Kind::Claim => {
                 "Claim the open item `item`. A claim checks out main into your workspace and \
                  returns the epoch of your claim. Pass the epoch to renew, release and submit. \
-                 A claim of an item you hold checks out its base again and drops your changes."
+                 A claim of an item you hold keeps your epoch, checks out the current main \
+                 again and drops your changes."
             }
             Kind::Renew => {
                 "Renew the lease of your claim on `item` at `epoch`. A lapsed lease lets another \
@@ -611,8 +615,9 @@ impl Tool for SwarmTool {
     /// call lands once. A release is fenced by the epoch. A repeat finds no
     /// holder, so the fence refuses it. A renew does not read the key. A
     /// repeat sets the lease end again from the clock, so a renew is not
-    /// idempotent. A claim of an item that the member holds checks out its
-    /// base again and drops the changes, so a claim is not idempotent.
+    /// idempotent. A claim of an item that the member holds checks out the
+    /// current main again and drops the changes, so a claim is not
+    /// idempotent.
     fn idempotent(&self) -> bool {
         !matches!(self.kind, Kind::Claim | Kind::Renew)
     }

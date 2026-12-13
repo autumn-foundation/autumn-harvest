@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 use rusqlite::Connection;
 
+use crate::dispatch::{self, TaskDispatch};
 use crate::error::{SqliteError, SqliteResult};
 use crate::{queue, store};
 
@@ -54,9 +55,14 @@ use super::support::duration_to_millis_saturating;
 /// - `session_id`/`session_worker_id`: honored. The schedule stores them on the
 ///   task row. The drain runs a member only on a live session of this worker. See
 ///   [`session`](crate::session).
-/// - `schedule_to_start_override`: honored. The schedule stores the absolute
+/// - `schedule_to_start_override`: honored. It wins over the declared
+///   `schedule_to_start`. The schedule stores the budget and the absolute
 ///   start deadline on the row. A claim past it records `ActivityTimedOut
 ///   { ScheduleToStart }`.
+/// - The declared dispatch options of a registered activity: resolved onto
+///   the row here. A dynamic rate limit key reads the workflow input. The
+///   first schedule of a bucket key adds the bucket. See
+///   [`dispatch`](crate::dispatch).
 /// - The reserved session activities have no registered spec. The schedule
 ///   freezes their defaults: one attempt, no retry, no budget.
 ///
@@ -178,16 +184,56 @@ pub(super) fn apply_schedule_activity(
         schedule_to_close_at,
         defaults_frozen,
     )?;
-    if session_id.is_some() || session_worker_id.is_some() || schedule_to_start_override.is_some() {
-        let schedule_to_start_at = schedule_to_start_override
-            .map(|d| now.saturating_add(duration_to_millis_saturating(d)));
-        queue::set_session_fields(
-            conn,
-            &task_id,
-            *session_id,
-            session_worker_id.as_deref(),
-            schedule_to_start_at,
-        )?;
+    if session_id.is_some() || session_worker_id.is_some() {
+        queue::set_session_fields(conn, &task_id, *session_id, session_worker_id.as_deref())?;
     }
+    stamp_dispatch(
+        conn,
+        activities,
+        exec,
+        name,
+        &task_id,
+        *schedule_to_start_override,
+        now,
+    )?;
     Ok(true)
+}
+
+/// Resolve the dispatch snapshot of a new task and store it on its row.
+///
+/// The command override of the start budget wins over the declared one. The
+/// first schedule of a bucket key adds the bucket.
+fn stamp_dispatch(
+    conn: &Connection,
+    activities: &HashMap<String, ActivitySpec>,
+    exec: ExecutionId,
+    name: &str,
+    task_id: &str,
+    schedule_to_start_override: Option<std::time::Duration>,
+    now: i64,
+) -> SqliteResult<()> {
+    let spec = activities
+        .get(name)
+        .filter(|_| !autumn_harvest::is_reserved_session_activity_name(name));
+    let mut dispatch = match spec {
+        Some(spec) => TaskDispatch::resolve(&spec.dispatch, || store::execution_input(conn, exec))?,
+        None => TaskDispatch::default(),
+    };
+    // The command override of the start budget wins over the declared one.
+    if let Some(budget) = schedule_to_start_override {
+        dispatch.schedule_to_start_ms = Some(duration_to_millis_saturating(budget));
+    }
+    if !dispatch.stores_nothing() {
+        let schedule_to_start_at = dispatch
+            .schedule_to_start_ms
+            .map(|ms| now.saturating_add(ms));
+        queue::set_dispatch_fields(conn, task_id, &dispatch, schedule_to_start_at)?;
+    }
+    if let (Some(key), Some(rate)) = (
+        &dispatch.rate_limit_key,
+        spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),
+    ) {
+        dispatch::ensure_bucket(conn, key, rate, now)?;
+    }
+    Ok(())
 }

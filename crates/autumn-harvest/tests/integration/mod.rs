@@ -542,6 +542,7 @@ mod workflow_backoff_requeue_tests;
 mod workflow_handle_tests;
 #[cfg(feature = "db")]
 mod workflow_id_targeted_tests;
+mod workflow_log_counts_tests;
 mod workflow_logger_tests;
 mod workflow_logs_tests;
 mod workflow_mutation_tests;

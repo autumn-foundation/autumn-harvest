@@ -78,7 +78,7 @@ recorded payload changes, so every old history replays the same.
 |---|------------------------|------------|
 | R1 | Two members hold one item. | A take needs no live lease of another member. Each swap names the `rev` it read. Verus proves the decision. |
 | R2 | A lapsed holder submits after another member took the item. | The take moved the epoch. The fence refuses, and the verdict is `fenced`. Verus proves that a new holder fences out the old one. |
-| R3 | A claim that runs again after a crash takes a second epoch. | A claim by the holder keeps its epoch and checks out its base again. |
+| R3 | A claim that runs again after a crash takes a second epoch. | A claim by the holder keeps its epoch. Since issue #2917, it checks out the current main as its new base ([`DESIGN-2917.md`](DESIGN-2917.md)). |
 | R4 | A submit that runs again after a crash merges twice. | Each verdict carries the idempotency key of the call, and a key is unique per swarm. The commit checks the key under the lock of the main row. |
 | R5 | Two merges land on one main version. | The commit compares the main version under its lock. The loser merges again onto the newer main. |
 | R6 | A later merge drops an earlier one. | The three-way merge keeps each change of each side. A proptest checks it. |
