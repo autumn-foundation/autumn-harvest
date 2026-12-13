@@ -90,5 +90,9 @@ failed before it.
 - `Shadow` only records under the phase 3 patch. The tests of each acting
   path run under `Enforce`. V22 is narrowed to one run, with a known limit
   across runs.
+- A tracked memory `replace` onto the text of another entry is now
+  refused. The writer key of an entry is held per text, so the edit took
+  the writer of the other entry, and a newest-first undo could report
+  success with an entry left behind.
 
 No migration, no new query and no new `WorkflowEvent` variant.

@@ -15,6 +15,9 @@
 //! - A `replace` and a `remove` keep the old entry: its text, its flow
 //!   labels, its writer and its place. The undo puts them back, because an
 //!   edit must never drop a label.
+//! - A tracked `replace` onto the text of another entry is refused. The
+//!   writer of an entry is keyed by its text, so the edit would take the
+//!   writer of the other entry. Its undo could then leave an effect behind.
 //! - A clear of the scope moves its generation on. The undo of a `replace`
 //!   or a `remove` then gives `Conflict`, so it never brings back text that
 //!   a reset or an erasure removed.
@@ -150,7 +153,8 @@ impl From<MemoryUndone> for CompensationStatus {
 ///
 /// # Errors
 ///
-/// The errors of [`apply_labelled_op`]. The block is then unchanged.
+/// The errors of [`apply_labelled_op`], and a `Refused` error for a
+/// `replace` onto the text of another entry. The block is then unchanged.
 pub fn apply_tracked_op(
     block: &mut MemoryBlock,
     op: &MemoryOp,
@@ -166,9 +170,24 @@ pub fn apply_tracked_op(
                 MemoryChange::Appended
             }
         }
-        MemoryOp::Replace { old, .. } => MemoryChange::Replaced {
-            old: entry_at(block, find_unique(block, old)?),
-        },
+        MemoryOp::Replace { old, text, .. } => {
+            let index = find_unique(block, old)?;
+            let text = text.trim();
+            let collides = block
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(at, entry)| at != index && entry == text);
+            if collides {
+                return Err(AgentError::refused(format!(
+                    "the new text is already an entry of block {}; remove the old entry instead",
+                    block.label
+                )));
+            }
+            MemoryChange::Replaced {
+                old: entry_at(block, index),
+            }
+        }
         MemoryOp::Remove { old, .. } => MemoryChange::Removed {
             old: entry_at(block, find_unique(block, old)?),
         },

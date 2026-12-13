@@ -1267,6 +1267,9 @@ Its role is R until phase 3, then C. The `swarm_claim` row is `Residue`, and
 - `replace` and `remove` compensate by restoring the captured old entry
   (`memory.rs:158-203`). The restore puts back the captured flow labels with
   the text, because an edit must never drop a label.
+- A tracked `replace` onto the text of another entry is refused. The
+  writer key is held per text, so the edit would take the writer of the
+  other entry, and an undo of that entry could then leave it behind.
 - Until phase 3 ships, the harness clamps the tool to `Irreversible`.
 
 **Legacy keys.** The memory store dedupes on `EditKey::for_call`, and the

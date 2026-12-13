@@ -240,3 +240,43 @@ fn the_undo_round_trips_and_refuses_an_unknown_field() {
         MemoryChange::Unknown
     );
 }
+
+#[test]
+fn a_replace_onto_the_text_of_another_entry_is_refused_and_keeps_each_writer() {
+    let mut b = block();
+    apply_labelled_op(&mut b, &add("tea"), &BTreeSet::new()).unwrap();
+    let k1 = EditKey::new("r:1:k1");
+    let first = apply_tracked_op(&mut b, &add("milk"), &BTreeSet::new(), &k1).unwrap();
+    let before = b.clone();
+    let k2 = EditKey::new("r:1:k2");
+    let replace = MemoryOp::Replace {
+        block: "memory".into(),
+        old: "tea".into(),
+        text: "milk".into(),
+    };
+    let err = apply_tracked_op(&mut b, &replace, &BTreeSet::new(), &k2).unwrap_err();
+    assert_eq!(err.kind(), crate::error::ErrorKind::Refused);
+    assert_eq!(b, before, "a refused replace changes nothing");
+    assert_eq!(b.writers["milk"], "r:1:k1");
+    let mut blocks = vec![b];
+    assert_eq!(
+        undo_op(&mut blocks, &undo(first), &k1, Some(0)),
+        MemoryUndone::Restored
+    );
+    assert_eq!(blocks[0].entries, vec!["tea".to_owned()]);
+}
+
+#[test]
+fn a_replace_with_its_own_text_is_still_tracked() {
+    let mut b = block();
+    apply_labelled_op(&mut b, &add("tea"), &BTreeSet::new()).unwrap();
+    let key = EditKey::new("r:1:k");
+    let replace = MemoryOp::Replace {
+        block: "memory".into(),
+        old: "tea".into(),
+        text: " tea ".into(),
+    };
+    let change = apply_tracked_op(&mut b, &replace, &BTreeSet::new(), &key).unwrap();
+    assert!(matches!(change, MemoryChange::Replaced { .. }));
+    assert_eq!(b.writers["tea"], "r:1:k");
+}
