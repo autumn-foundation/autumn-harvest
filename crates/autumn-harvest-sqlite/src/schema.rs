@@ -691,6 +691,8 @@ use crate::error::SqliteResult;
 ///   time that retention reads. The column is nullable, so an old row is not
 ///   a scheduled run. The indexes are built here, because the base
 ///   [`SCHEMA`] runs before an old table has the columns.
+/// - **issue #2951** — `idx_harvest_executions_type_state`. It counts the
+///   active runs of a schedule by type. It is built with the schedule index.
 /// - **issue #2390** — `harvest_schedules.code_json`, the code value of a
 ///   schedule. It is nullable. The next upsert of an old row fills it, and an
 ///   override of a row without it is refused. The override table is new, so
@@ -801,8 +803,8 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
             &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
         )?;
     }
-    // issue #2031: the schedule of a run, and the two indexes that schedules
-    // and retention read.
+    // issues #2031 and #2951: the schedule of a run, and the indexes that
+    // schedules and retention read.
     add_column_if_absent(
         conn,
         "harvest_executions",
@@ -952,13 +954,16 @@ fn add_signal_key(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
-/// The two `harvest_executions` indexes of issue #2031. The first counts the
-/// active runs of a schedule. The second finds the runs that retention can
-/// remove, in cursor order. Both are partial, so a row that is not scheduled
-/// or not closed costs nothing.
+/// The `harvest_executions` indexes of issues #2031 and #2951. The first two
+/// count the active runs of a schedule, by schedule name and by type. The
+/// third finds the runs that retention can remove, in cursor order. The
+/// schedule and the retention indexes are partial, so a row that is not
+/// scheduled or not closed costs nothing in them.
 const SCHEDULE_AND_RETENTION_INDEXES: &str = "\
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_schedule \
         ON harvest_executions (schedule_name, state) WHERE schedule_name IS NOT NULL; \
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_type_state \
+        ON harvest_executions (workflow_name, state); \
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_closed \
         ON harvest_executions (closed_at, exec_id) WHERE closed_at IS NOT NULL;";
 

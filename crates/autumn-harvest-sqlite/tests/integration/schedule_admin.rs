@@ -193,6 +193,24 @@ async fn a_trigger_under_skip_honours_the_run_limit() {
     assert_eq!(runs(&rt, "hold").len(), 2, "the slot drops");
 }
 
+/// Under `skip` a trigger counts a run that `start_workflow` started, as on
+/// Postgres (issue #2951).
+#[tokio::test]
+async fn a_trigger_under_skip_counts_a_directly_started_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("direct.db"), &clock);
+    rt.upsert_schedule(&every_minute("hold")).unwrap();
+    rt.start_workflow("hold", json!(5)).unwrap();
+    rt.run_until_idle().await.unwrap();
+
+    assert!(matches!(
+        rt.trigger_schedule("hold", false, None).unwrap(),
+        ScheduleTrigger::SkippedOverlap { .. }
+    ));
+    assert_eq!(runs(&rt, "hold").len(), 1);
+}
+
 /// An unknown name and an unsupported policy are refused, and write nothing.
 #[tokio::test]
 async fn a_trigger_refuses_an_unknown_schedule_and_an_unsupported_policy() {

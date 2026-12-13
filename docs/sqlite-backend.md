@@ -720,7 +720,9 @@ loop {
 - Catch-up is off. After a gap, a schedule fires one run, then counts its
   next slot from now.
 - `Skip` drops a slot while `max_active_runs` runs of the schedule are
-  `RUNNING`. A continue-as-new or retry successor counts. A run past its
+  `RUNNING`. A run counts when its type or its schedule is the schedule
+  name, as on Postgres (issue #2951). So a run that `start_workflow`
+  started counts. A continue-as-new or retry successor counts. A run past its
   deadline, or with a pending cancel, does not: Postgres has already ended
   it. `AllowAll` starts a run for every slot.
 - `run_until_idle` fires on its first pass only. So a slow pass cannot meet
