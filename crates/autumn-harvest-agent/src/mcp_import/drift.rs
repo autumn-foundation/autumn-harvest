@@ -14,6 +14,8 @@
 //!   that changed a definition once can change it again.
 //! - No database table holds a demotion (O26). A restart forgets it, so the
 //!   first listing after a restart checks both digests again.
+//! - An undo that does not match the entry of its forward, or whose inverse
+//!   fails, demotes the pair too (issue #3062, [`Drift::Undo`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,13 +28,37 @@ use super::manifest::{Entry, PinError};
 pub enum Drift {
     /// A live definition is off its pin, or the server no longer lists it.
     Definition(PinError),
+    /// An undo of a call of the pair found the pair untrue (issue #3062).
+    Undo(UndoFault),
 }
 
 impl std::fmt::Display for Drift {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Definition(err) => write!(f, "{err}"),
+            Self::Undo(fault) => write!(f, "{fault}"),
         }
+    }
+}
+
+/// How an undo found its pair untrue (issue #3062).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UndoFault {
+    /// The undo token names an entry other than the entry that the forward
+    /// call recorded.
+    Mismatch,
+    /// The inverse call failed, so the inverse of the entry did not take the
+    /// effect back.
+    Failed,
+}
+
+impl std::fmt::Display for UndoFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Mismatch => "an undo token names another entry than its forward call",
+            Self::Failed => "the inverse call of an undo failed",
+        })
     }
 }
 

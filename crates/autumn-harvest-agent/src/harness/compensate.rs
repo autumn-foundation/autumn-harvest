@@ -14,14 +14,17 @@ use crate::authorization::{self, AskStep, AuthorizationRequest};
 use crate::delivery::ParkedAuthorization;
 use crate::error::ErrorKind;
 use crate::flow::call_labels;
+use crate::mcp_import::undo::{UndoRefusal, check_undo, failed_status, undo_failed};
+use crate::mcp_import::{Bounds, imported};
 use crate::message::RunId;
 use crate::reversibility::kernel::{
     self, AfterFailure, KeyPurpose, TokenState, after_failure, may_compensate,
 };
 use crate::reversibility::{
-    COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, CompensationStatus, EFFECT_WIDER,
-    KEY_MISMATCH, LABELS_CHANGED, NOT_OPTED_IN, Reversibility, SOURCE_UNREADABLE, TARGET_INVALID,
-    TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoToken, compensation_from_tool, effect_key,
+    COMPENSATE_ATTEMPTS, COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated,
+    CompensationStatus, EFFECT_WIDER, ENTRY_DIGEST_CHANGED, ENTRY_UNCHECKED, KEY_MISMATCH,
+    LABELS_CHANGED, NOT_OPTED_IN, Reversibility, SOURCE_UNREADABLE, TARGET_INVALID, TOOL_MISSING,
+    TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoToken, compensation_from_tool, effect_key,
     undo_authorization_name,
 };
 use crate::tool::{Tool, ToolContext, ToolEffect};
@@ -171,7 +174,12 @@ impl AgentHarness {
     /// 3. The key of the token must equal the forward key of the call,
     ///    recomputed from its run id, step and call id.
     /// 4. The tool must be in the recorded mandate and known to this
-    ///    worker. A tool that does not compensate gives `Unsupported`. The
+    ///    worker. The entry digest that the forward recorded must equal the
+    ///    live digest of the tool, and an `Inverse::Mcp` must name it (issue
+    ///    #3062). A mismatch gives [`ENTRY_DIGEST_CHANGED`] and demotes the
+    ///    recorded pair. A stale pair is checked again first, and a pair that
+    ///    stays unchecked gives [`ENTRY_UNCHECKED`], which keeps the token
+    ///    open. A tool that does not compensate gives `Unsupported`. The
     ///    token of a workspace tool covers its target outside the
     ///    workspace only. A head move undoes its files (issue #3051).
     /// 5. The effect of the tool must not be wider than the recorded scope
@@ -193,7 +201,9 @@ impl AgentHarness {
     /// its attempt. A refusal of the tool keeps no code of the tool, and an
     /// authorization ask gives `NeedsAuthorization`. Any other failure and
     /// a timeout may come after the inverse landed. They give `InDoubt`,
-    /// unless [`after_failure`] retries a transient failure.
+    /// unless [`after_failure`] retries a transient failure. A failed
+    /// inverse of an imported pair demotes the pair that the forward
+    /// recorded. A retry counts only on its last attempt.
     ///
     /// # Errors
     ///
@@ -249,6 +259,13 @@ impl AgentHarness {
             std::iter::empty(),
             &forward.flow_labels,
         );
+        // A stale imported pair is checked again before its digests are
+        // compared, as the forward send does (issue #3062). A re-run that the
+        // guard stops reads nothing.
+        if runs {
+            self.recheck_imported(forward, &builtins, deadline, &cancel)
+                .await;
+        }
         let checked = self.checked(forward, token, &builtins);
         let tool = match checked {
             Ok(tool) => tool,
@@ -271,11 +288,23 @@ impl AgentHarness {
             principal: forward.principal.clone(),
             attempt: earlier_starts.saturating_add(1),
             authorization_waits: waits,
+            entry_digest: forward.entry_digest.clone(),
             ..ToolContext::new(RunId::new(forward.run_id.clone()), forward.call.id.clone())
         };
         let answer = bounded(tool.compensate(token, &ctx), budget, &call_cancel).await;
+        // A failed inverse of an imported pair demotes the pair that the
+        // forward recorded (issue #3062). A native tool demotes nothing.
+        let failed = || {
+            undo_failed(tool, forward.entry_digest.as_deref());
+        };
         let (retryable, why) = match answer {
-            Ok(Ok(status)) => return Ok(Answered::status(compensation_from_tool(status))),
+            Ok(Ok(status)) => {
+                let status = compensation_from_tool(status);
+                if failed_status(&status) {
+                    failed();
+                }
+                return Ok(Answered::status(status));
+            }
             Ok(Err(err)) if err.authorization().is_some() => {
                 let asked = err.authorization().cloned();
                 return Ok(asked.map_or_else(
@@ -284,6 +313,11 @@ impl AgentHarness {
                 ));
             }
             Ok(Err(err)) if err.kind() == ErrorKind::Refused => {
+                // A refusal before the send reached no server, so the pair
+                // did not fail (issue #3060).
+                if !err.was_not_sent() {
+                    failed();
+                }
                 return Ok(Answered::status(CompensationStatus::refused(TOOL_REFUSED)));
             }
             Ok(Err(err)) => (err.kind().is_retryable(), err.to_string()),
@@ -293,11 +327,60 @@ impl AgentHarness {
             ),
         };
         tracing::warn!(tool = %tool.name(), reason = %why, "the inverse failed");
-        match after_failure(retryable, idempotent) {
+        let after = after_failure(retryable, idempotent);
+        // A retry of an idempotent inverse can still succeed, so only its
+        // last attempt counts as a failure.
+        if after == AfterFailure::InDoubt || earlier_starts.saturating_add(1) >= COMPENSATE_ATTEMPTS
+        {
+            failed();
+        }
+        match after {
             AfterFailure::Retry => {
                 Err(ActivityFailure::retryable(COMPENSATE_FAILED_TYPE, why).into_error_payload())
             }
             AfterFailure::InDoubt => Ok(Answered::status(CompensationStatus::InDoubt)),
+        }
+    }
+
+    /// Check the pins of a stale imported pair again before an undo of a
+    /// call that recorded an entry digest (issue #3062).
+    ///
+    /// The listing ends inside the stage budget of the attempt, with the
+    /// cancel grace and the report reserve kept. A failed listing leaves
+    /// the pair stale, and [`check_undo`] then refuses the undo with a code
+    /// that keeps the token open.
+    async fn recheck_imported(
+        &self,
+        forward: &ToolCallRequest,
+        builtins: &[std::sync::Arc<dyn Tool>],
+        deadline: Option<tokio::time::Instant>,
+        cancel: &CancellationToken,
+    ) {
+        if forward.entry_digest.is_none() {
+            return;
+        }
+        let name = &forward.call.name;
+        let Some(adapter) = self
+            .visible(builtins)
+            .find(|tool| tool.name() == name)
+            .and_then(imported)
+        else {
+            return;
+        };
+        if !adapter.is_stale() {
+            return;
+        }
+        let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
+        let bounds = Bounds::new(
+            Some(tokio::time::Instant::now() + budget),
+            cancel.child_token(),
+        );
+        if let Err(err) = adapter.refresh(&bounds).await {
+            tracing::warn!(
+                tool = %name,
+                error = %err,
+                "the pins of an imported MCP tool could not be checked again before an undo",
+            );
         }
     }
 
@@ -356,6 +439,7 @@ impl AgentHarness {
     /// The tool that compensates `token` of `forward`, or the status of the
     /// first check that refuses it. The order is the order of
     /// [`compensate_call_with_starts`](Self::compensate_call_with_starts).
+    /// A mismatch of the entry digest also demotes the recorded pair.
     fn checked<'a>(
         &'a self,
         forward: &ToolCallRequest,
@@ -387,6 +471,18 @@ impl AgentHarness {
         let Some(tool) = self.visible(builtins).find(|tool| tool.name() == name) else {
             return Err(CompensationStatus::refused(TOOL_MISSING));
         };
+        // The entry that the forward recorded must still be the live entry,
+        // and the token must name it (issue #3062). The check comes before
+        // the compensate flag, so a changed entry is named as such.
+        match check_undo(tool, forward.entry_digest.as_deref(), token.inverse()) {
+            Ok(()) => {}
+            Err(UndoRefusal::Unchecked) => {
+                return Err(CompensationStatus::refused(ENTRY_UNCHECKED));
+            }
+            Err(UndoRefusal::Changed) => {
+                return Err(CompensationStatus::refused(ENTRY_DIGEST_CHANGED));
+            }
+        }
         // A workspace undo is a head move, never a compensate (issue #3043).
         // So the token of a workspace tool covers its other target only,
         // for example the board of `swarm_claim` (issue #3051).

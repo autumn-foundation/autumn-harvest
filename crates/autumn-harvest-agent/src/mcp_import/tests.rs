@@ -1,7 +1,9 @@
 //! Tests of the imported MCP tools of phase 4. They cover the operator
 //! manifest (issue #3054), the client of a server (issue #3055) and the
 //! adapter of a tool (issue #3056). They also cover the drift of a pair
-//! (issue #3057) and the params that the harness fills (issue #3059).
+//! (issue #3057) and the params that the harness fills (issue #3059). The
+//! later cases cover the failure map (issue #3060), the recorded entry
+//! digest (issue #3061) and the undo check (issue #3062).
 //!
 //! Sections 3, 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md` hold the
 //! rules that these cases check.
@@ -3283,4 +3285,310 @@ async fn a_reconcile_checks_the_entry_digest_of_the_forward() {
         "{outcome:?}"
     );
     assert_eq!(server.received_of("tools/call").len(), 1);
+}
+
+// The undo of an imported call (issue #3062). Section 5.1 of the phase 4
+// record: compensation refuses a live digest that differs, and a failed or
+// mismatched undo demotes the pair. Each compensation path runs one
+// `agent_tool_compensate` activity. These are live undo, end compensation,
+// the readback and the post-terminal `agent_compensation` run. So the
+// activity body is the one check of every path.
+
+/// A source reader that finds one recorded forward call for each request.
+#[derive(Debug)]
+struct Found(crate::reversibility::Forward);
+
+impl crate::reversibility::FindForward for Found {
+    fn find<'a>(
+        &'a self,
+        _request: &'a crate::reversibility::CompensateRequest,
+    ) -> BoxFuture<
+        'a,
+        Result<crate::reversibility::Forward, crate::reversibility::CompensationStatus>,
+    > {
+        Box::pin(std::future::ready(Ok(self.0.clone())))
+    }
+}
+
+/// The recorded forward call of `add_member`, with the entry digest
+/// `digest`, as the source reader finds it.
+fn undo_forward(digest: Option<&str>) -> crate::types::ToolCallRequest {
+    let mut request = effect_request("add_member", digest);
+    request.call.arguments = json!({"team": "ops", "user": "ann"});
+    request
+}
+
+/// The token of [`undo_forward`]. Its inverse calls `remove_member` pinned to
+/// `digest`, or restores when `digest` is `None`.
+fn undo_token(digest: Option<&str>) -> crate::reversibility::UndoToken {
+    use crate::reversibility::kernel::KeyPurpose;
+    use crate::reversibility::{Inverse, TargetRef, UndoToken, effect_key};
+    let key = effect_key(KeyPurpose::Forward, "run-1", 0, "c1");
+    let inverse = digest.map_or(Inverse::Restore, |digest| Inverse::Mcp {
+        entry_digest: digest.to_owned(),
+        tool: "remove_member".to_owned(),
+        args: json!({"team": "ops", "user": "ann"}),
+    });
+    let until = autumn_harvest::jiff::Timestamp::now()
+        + autumn_harvest::jiff::SignedDuration::from_hours(1);
+    UndoToken::new(key, TargetRef::new("ops/ann").expect("short"), inverse).with_valid_until(until)
+}
+
+/// The status of the undo of `forward` with `token` by a harness that holds
+/// `tool`, on a claim after `earlier_starts` earlier starts.
+///
+/// It runs both entry points: the activity body that every path schedules,
+/// with the source reader, and the direct body with the recorded call. Both
+/// must give the same status.
+async fn undo_status(
+    tool: &Arc<dyn Tool>,
+    forward: &crate::types::ToolCallRequest,
+    token: &crate::reversibility::UndoToken,
+    earlier_starts: u32,
+) -> crate::reversibility::CompensationStatus {
+    use crate::reversibility::{CallRef, CompensateRequest, Forward as Recorded};
+    let found = Recorded::new(forward.clone(), token.clone());
+    let harness = AgentHarness::new(Arc::new(Calls(Vec::new())))
+        .tool(Arc::clone(tool))
+        .with_undo_source(Arc::new(Found(found)));
+    let ctx =
+        autumn_harvest::context::ActivityContext::new_test().with_earlier_starts(earlier_starts);
+    let request = CompensateRequest::new("run-1", CallRef::new("run-1", 0, "c1"));
+    let activity = crate::workflow::tool_compensate_in(&harness, &ctx, request)
+        .await
+        .expect("a status")
+        .status;
+    let direct = harness
+        .compensate_call_with_starts(
+            forward,
+            token,
+            CancellationToken::new(),
+            Some(Instant::now() + Duration::from_secs(30)),
+            earlier_starts,
+        )
+        .await
+        .expect("a status")
+        .status;
+    assert_eq!(activity, direct, "both entry points agree");
+    activity
+}
+
+/// The refusal of an undo whose entry changed.
+fn changed() -> crate::reversibility::CompensationStatus {
+    crate::reversibility::CompensationStatus::refused(crate::reversibility::ENTRY_DIGEST_CHANGED)
+}
+
+/// The undo checks three digests before its inverse: the one that the
+/// forward recorded, the one that its token names and the live one. When
+/// they agree, the check passes. The adapter does not compensate yet, so
+/// the status is then `Unsupported` (#3063). When the forward recorded
+/// another digest, or none, the undo is refused, and the live pin is not
+/// the forward's pair, so nothing is demoted. A token pinned to another
+/// entry is refused and demotes the pair, which then reads as top. No
+/// refusal reaches the server.
+#[tokio::test]
+async fn a_digest_mismatch_refuses_an_undo() {
+    use crate::reversibility::CompensationStatus;
+    let (server, _client, tool) = pinned_pair().await;
+    let digest = digest_of(flagged_entry());
+    let shared = tool.clone().shared();
+
+    let agreed = undo_status(
+        &shared,
+        &undo_forward(Some(&digest)),
+        &undo_token(Some(&digest)),
+        0,
+    )
+    .await;
+    assert_eq!(agreed, CompensationStatus::Unsupported);
+    let restore = undo_status(&shared, &undo_forward(Some(&digest)), &undo_token(None), 0).await;
+    assert_eq!(restore, CompensationStatus::Unsupported, "no mcp inverse");
+    assert!(tool.demotion().is_none());
+
+    for (what, recorded, named) in [
+        ("another recorded digest", Some(OTHER), Some(OTHER)),
+        (
+            "another recorded digest, a live token",
+            Some(OTHER),
+            Some(digest.as_str()),
+        ),
+        ("no recorded digest", None, Some(digest.as_str())),
+        ("no recorded digest, no mcp inverse", None, None),
+    ] {
+        let status = undo_status(&shared, &undo_forward(recorded), &undo_token(named), 0).await;
+        assert_eq!(status, changed(), "{what}");
+        assert!(status.settles(), "{what}: the refusal escalates");
+        assert!(tool.demotion().is_none(), "{what}: the live pin stays");
+        assert!(tool.entry().is_some(), "{what}");
+    }
+
+    let status = undo_status(
+        &shared,
+        &undo_forward(Some(&digest)),
+        &undo_token(Some(OTHER)),
+        0,
+    )
+    .await;
+    assert_eq!(status, changed(), "a token pinned to another entry");
+    assert_eq!(
+        tool.demotion(),
+        Some(Drift::Undo(super::UndoFault::Mismatch))
+    );
+    assert!(tool.pin_error().is_none());
+    assert_top(&tool);
+    let after = undo_status(
+        &shared,
+        &undo_forward(Some(&digest)),
+        &undo_token(Some(&digest)),
+        0,
+    )
+    .await;
+    assert_eq!(after, changed(), "a demoted pair has no live digest");
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+}
+
+/// An undo of a stale pair checks the pins again before it compares the
+/// digests, as the forward send does. A benign change passes. A drift
+/// demotes the pair, and the undo is refused. A listing that fails leaves
+/// the pins unchecked: the undo is refused with a code that keeps the token
+/// open, and nothing is demoted. A demoted pair is refused as changed even
+/// while it is stale, because it never applies its entry again.
+#[tokio::test]
+async fn an_undo_rechecks_a_stale_pair() {
+    use crate::reversibility::{CompensationStatus, ENTRY_UNCHECKED};
+    let (server, _client, tool) = pinned_pair().await;
+    let digest = digest_of(flagged_entry());
+    let shared = tool.clone().shared();
+    let forward = undo_forward(Some(&digest));
+    let token = undo_token(Some(&digest));
+
+    server.set_tools(vec![definition(), inverse_definition()]);
+    assert!(tool.is_stale());
+    let benign = undo_status(&shared, &forward, &token, 0).await;
+    assert_eq!(benign, CompensationStatus::Unsupported);
+    assert!(!tool.is_stale() && tool.demotion().is_none());
+
+    server.set_tools(vec![definition(), inverse_definition()]);
+    for _ in 0..2 {
+        server.answer_list(Answer::Fault(TransportFault::NoAnswer("down".to_owned())));
+    }
+    let unchecked = undo_status(&shared, &forward, &token, 0).await;
+    assert_eq!(unchecked, CompensationStatus::refused(ENTRY_UNCHECKED));
+    assert!(!unchecked.settles(), "the token stays open");
+    assert!(tool.is_stale() && tool.demotion().is_none());
+
+    server.set_tools(vec![drifted_definition(), inverse_definition()]);
+    let drifted = undo_status(&shared, &forward, &token, 0).await;
+    assert_eq!(drifted, changed());
+    assert!(matches!(
+        tool.demotion(),
+        Some(Drift::Definition(PinError::Forward { .. }))
+    ));
+
+    server.set_tools(vec![definition(), inverse_definition()]);
+    for _ in 0..2 {
+        server.answer_list(Answer::Fault(TransportFault::NoAnswer("down".to_owned())));
+    }
+    let demoted = undo_status(&shared, &forward, &token, 0).await;
+    assert_eq!(demoted, changed(), "a demoted pair never applies again");
+    assert!(tool.is_stale());
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+}
+
+/// A tool that is not an adapter has no entry. So a forward that recorded
+/// a digest refuses its undo, and so does a token with an mcp inverse. This
+/// holds even for a wrapper of the adapter whose entry the forward used.
+#[tokio::test]
+async fn a_native_tool_refuses_an_imported_undo() {
+    let (server, _client, tool) = pinned_pair().await;
+    let digest = digest_of(flagged_entry());
+    let wrapper: Arc<dyn Tool> = Arc::new(Forward(tool.clone()));
+    for (what, recorded, named) in [
+        (
+            "a recorded digest",
+            Some(digest.as_str()),
+            Some(digest.as_str()),
+        ),
+        (
+            "a recorded digest, no mcp inverse",
+            Some(digest.as_str()),
+            None,
+        ),
+        ("an mcp inverse", None, Some(digest.as_str())),
+    ] {
+        let status = undo_status(&wrapper, &undo_forward(recorded), &undo_token(named), 0).await;
+        assert_eq!(status, changed(), "{what}");
+    }
+    assert!(tool.demotion().is_none(), "a wrapper demotes nothing");
+    assert_eq!(server.received_of("tools/call").len(), 0, "nothing is sent");
+}
+
+/// Issue #2975: a refusal after an earlier start of the activity is
+/// `InDoubt`, because the earlier start may have run the inverse. The
+/// mismatch still demotes the pair.
+#[tokio::test]
+async fn a_mismatched_undo_after_an_earlier_start_is_in_doubt() {
+    use crate::reversibility::CompensationStatus;
+    let (_server, _client, tool) = pinned_pair().await;
+    let digest = digest_of(flagged_entry());
+    let status = undo_status(
+        &tool.clone().shared(),
+        &undo_forward(Some(&digest)),
+        &undo_token(Some(OTHER)),
+        1,
+    )
+    .await;
+    assert_eq!(status, CompensationStatus::InDoubt);
+    assert_eq!(
+        tool.demotion(),
+        Some(Drift::Undo(super::UndoFault::Mismatch))
+    );
+}
+
+/// A failed inverse demotes the pair that the forward recorded, keyed by
+/// its entry digest. A forward of another digest or of no digest demotes
+/// nothing, and a wrapper demotes nothing. Only an end that may have acted
+/// and did not take the effect back counts as a failure.
+#[tokio::test]
+async fn a_failed_undo_demotes_the_pair() {
+    use super::undo::{failed_status, undo_failed};
+    use crate::reversibility::CompensationStatus;
+    let (_server, _client, tool) = pinned_pair().await;
+    let digest = digest_of(flagged_entry());
+    let wrapper = Forward(tool.clone());
+
+    assert!(!undo_failed(&wrapper, Some(&digest)));
+    assert!(!undo_failed(&tool, Some(OTHER)));
+    assert!(!undo_failed(&tool, None));
+    assert!(tool.demotion().is_none());
+    assert!(undo_failed(&tool, Some(&digest)));
+    assert_eq!(tool.demotion(), Some(Drift::Undo(super::UndoFault::Failed)));
+    assert_top(&tool);
+    assert!(!undo_failed(&tool, Some(&digest)), "the first cause stays");
+
+    for status in [
+        CompensationStatus::refused(crate::reversibility::TOOL_REFUSED),
+        CompensationStatus::InDoubt,
+    ] {
+        assert!(failed_status(&status), "{status:?}");
+    }
+    for status in [
+        CompensationStatus::Restored,
+        CompensationStatus::AlreadyRestored,
+        CompensationStatus::Fenced,
+        CompensationStatus::NotLanded,
+        CompensationStatus::Expired,
+        CompensationStatus::Conflict,
+        CompensationStatus::Erased,
+        CompensationStatus::NeedsAuthorization,
+        CompensationStatus::Unsupported,
+    ] {
+        assert!(!failed_status(&status), "{status:?}");
+    }
 }

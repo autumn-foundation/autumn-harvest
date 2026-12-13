@@ -375,10 +375,21 @@ impl McpTool {
     }
 
     /// Why the entry of the pair does not apply, when a live definition was
-    /// off its pin.
+    /// off its pin. A pair that an undo demoted has no pin error, and
+    /// [`demotion`](Self::demotion) gives its cause (issue #3062).
     #[must_use]
     pub fn pin_error(&self) -> Option<PinError> {
-        self.demotion().map(|Drift::Definition(err)| err)
+        match self.demotion()? {
+            Drift::Definition(err) => Some(err),
+            Drift::Undo(_) => None,
+        }
+    }
+
+    /// The digest of the manifest entry of the pair, whether or not it
+    /// applies (issue #3062). An undo reads it to find the pair that the
+    /// forward call recorded. It grants nothing.
+    pub(crate) fn pinned_digest(&self) -> Option<&str> {
+        self.pinned_entry.as_deref().map(Entry::entry_digest)
     }
 
     /// The digest of the entry that applies, or `None` when the tool gates

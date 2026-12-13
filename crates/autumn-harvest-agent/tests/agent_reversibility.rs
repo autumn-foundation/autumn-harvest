@@ -13221,7 +13221,7 @@ mod mcp_entry {
     /// into the request, and the call goes to `agent_tool_effect`. The
     /// operator then changes the entry, so a new decision records another
     /// digest. The history still replays strictly on a worker with the new
-    /// manifest: the workflow reads the digest from the recorded turn, never
+    /// manifest. The workflow reads the digest from the recorded turn, never
     /// from the live manifest.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_manifest_change_after_the_decision_replays_unchanged() {

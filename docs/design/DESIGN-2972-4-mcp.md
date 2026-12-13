@@ -311,6 +311,43 @@ Three other records read the manifest:
   `ToolContext::entry_digest`, and the undo of #3062 compares it with the
   live entry.
 
+**As built (#3062).**
+
+- `agent_tool_compensate` compares three digests before the inverse: the
+  digest that the forward recorded, the digest that an `Inverse::Mcp` names
+  and the live digest of the tool. They must agree. A mismatch gives
+  `Refused { code: "entry_digest_changed" }`, which settles the token, so
+  the pass stops and escalates.
+- The check comes before the compensate flag. So it holds while the adapter
+  does not compensate yet, and a changed entry is named as such.
+- A tool that is not an adapter has no live digest. So it refuses a forward
+  or a token that names a digest. A wrapper is such a tool. A call with no
+  digest anywhere keeps the checks of phase 3.
+- A stale pair is checked again before the comparison, as the forward send
+  does. A pair whose listing fails gives `entry_unchecked`. That code keeps
+  the token open, because nothing proves a change. A demoted pair never
+  applies again, so it gives `entry_digest_changed` even while stale.
+- A mismatch and a failed inverse demote the pair that the forward recorded,
+  with `Drift::Undo`. The adapter must still pin that entry. A forward of
+  another pin demotes nothing, because the live pin is a new decision of
+  the operator, not the pair of the forward.
+- A failed inverse is an error that is not an ask, a timeout, a refusal of
+  the tool or an unknown end. `Expired`, `Conflict`, `Erased` and
+  `Unsupported` speak of the token, the target or the source, so they
+  demote nothing. A refusal before the send reached no server, so it
+  demotes nothing either. A retry of an idempotent inverse counts only on
+  its last attempt.
+- Every demotion needs a recorded digest. Only a run where phase 3 acts
+  records one, so a `Shadow` run demotes nothing.
+- Live undo, end compensation, the readback and the post-terminal
+  `agent_compensation` run each run `agent_tool_compensate`. So the one
+  check holds on every path. A refusal after an earlier start gives
+  `InDoubt` (#2975).
+- The compensate context carries the recorded digest in
+  `ToolContext::entry_digest`, so the inverse of #3063 can read it.
+- The adapter does not compensate yet. So the failed-inverse demotion is
+  wired but not reachable through the harness until #3063.
+
 ### 5.2 Export hints
 
 Both export routes publish `#[workflow(mcp)]` workflows, not agent tools

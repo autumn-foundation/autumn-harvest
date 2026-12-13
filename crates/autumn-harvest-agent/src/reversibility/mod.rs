@@ -225,8 +225,9 @@ pub use class::{Basis, CallClass, Residue, Reversibility};
 pub(crate) use compensate::Forward;
 pub use compensate::{
     COMPENSATE_ATTEMPTS, COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, EFFECT_WIDER,
-    KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, SOURCE_UNREADABLE,
-    TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoPark,
+    ENTRY_DIGEST_CHANGED, ENTRY_UNCHECKED, KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES,
+    NOT_OPTED_IN, SOURCE_UNREADABLE, TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED,
+    UNDO_SOURCE_MISSING, UndoPark,
 };
 pub(crate) use compensate::{FindForward, from_tool as compensation_from_tool};
 pub use compensation::{

@@ -897,9 +897,9 @@ pub struct ModelTurn {
     /// Only a run that passed the phase 3 patch sets it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compensates: Vec<u32>,
-    /// The entry digest of each imported MCP call whose manifest entry
-    /// applied at the decision, keyed by the index of the call in
-    /// [`content`](Self::content) (issue #3061).
+    /// The entry digest of each imported MCP call, keyed by the index of the
+    /// call in [`content`](Self::content) (issue #3061). Only a call whose
+    /// manifest entry applied at the decision has one.
     ///
     /// The activity reads it in the same pass as the class. The workflow
     /// copies it into the request of the call, so a replay never reads the

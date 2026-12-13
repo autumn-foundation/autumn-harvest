@@ -3,7 +3,8 @@
 //! This module holds the operator manifest (issue #3054), the client (issue
 //! #3055) and the adapter (issue #3056). It also holds the drift of a pair
 //! (issue #3057), the filled params (issue #3059) and the failure map (issue
-//! #3060). The recorded entry digest is issue #3061.
+//! #3060). The recorded entry digest is issue #3061, and the undo check is
+//! issue #3062.
 //!
 //! Phase 4 of issue #2972 imports the tools of an MCP server. The server is
 //! untrusted, so its hints can only raise the class of a tool. Only an
@@ -48,6 +49,9 @@
 //!   with its class ([`live_entry_digest`], issue #3061). The workflow
 //!   copies it into the request, so a replay never reads the live manifest.
 //!   The adapter refuses the send when its live entry has another digest.
+//! - An undo checks the recorded digest, the digest of its token and the
+//!   live digest before its inverse (issue #3062). A mismatch or a failed
+//!   inverse demotes the recorded pair ([`UndoFault`]).
 
 pub mod adapter;
 pub mod canonical;
@@ -55,6 +59,7 @@ pub mod client;
 pub mod drift;
 pub mod fill;
 mod manifest;
+pub(crate) mod undo;
 
 pub use adapter::{
     AdapterError, Hints, MAX_DESCRIPTION, McpTool, REFUSAL_CODES, granted, imported,
@@ -64,7 +69,7 @@ pub use client::{
     Bounds, CallResult, ImportError, ImportTransport, ListChanges, Listing, ListingFault,
     McpImportClient, NotSent, TransportFault, UnknownFault,
 };
-pub use drift::{Demotions, Drift};
+pub use drift::{Demotions, Drift, UndoFault};
 pub use fill::{FillError, Filled};
 pub use manifest::{
     Entry, EntryConfig, InverseConfig, InverseEntry, MODEL_TEXT_ROOTS, Manifest, ManifestConfig,
