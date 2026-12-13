@@ -703,11 +703,14 @@ wait (issue #2972). The SQLite API follows the Postgres rules of
   `reserved_workflow_type`.
 - A key under `agent_answer:` gets `400` on the signal routes and on
   signal-with-start.
-- The eight answer routes deliver an answer, a demotion clear (#3005) or
-  a reconcile verdict (#3029). Each one takes the Harvest
+- The answer routes deliver an answer, a demotion clear (#3005), a
+  reconcile verdict (#3029) or a live undo (#3045). Each one takes the Harvest
   admin gate as a route layer, so it needs the answer grant: the `admin`
   scope or a role that names the route. The by-id form reaches a durable
   agent by its business id.
+- `POST /workflows/{id}/agent-compensation` starts the post-terminal
+  undo of a run tree (#3049), under the same gate. It refuses a child root
+  with `400` `not_root`, and stamps `requested_by` with the audit actor.
 - Each refusal writes one failed audit row to the Harvest file, under the
   operation of its route. Each answer request writes one
   `workflow.agent_answer` row. A tenant route names the tenant in the row.

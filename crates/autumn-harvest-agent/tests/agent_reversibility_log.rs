@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use autumn_harvest_agent::memory::MemoryTool;
 use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+use autumn_harvest_agent::reversibility::Fence;
 use autumn_harvest_agent::reversibility::Reversibility::{Clean, Residue, Unknown};
 use autumn_harvest_agent::{
-    AgentError, AgentHarness, ErrorKind, FnTool, InMemoryMemoryStore, MemoryScope, Tool, ToolEffect,
+    AgentError, AgentHarness, ErrorKind, FnTool, InMemoryMemoryStore, MemoryScope, Tool,
+    ToolContext, ToolEffect,
 };
 use serde_json::{Value, json};
 
@@ -24,6 +26,44 @@ fn tool(name: &str, declare: impl FnOnce(FnTool) -> FnTool) -> Arc<dyn Tool> {
     })
     .effect(ToolEffect::Write);
     declare(base).shared()
+}
+
+/// A tool that claims a remote fence and declares no fence case (issue #3040).
+#[derive(Debug)]
+struct Unproven;
+
+impl Tool for Unproven {
+    fn name(&self) -> &'static str {
+        "unproven"
+    }
+
+    fn description(&self) -> &'static str {
+        "Claims a fence with no proof."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn captures(&self) -> bool {
+        true
+    }
+
+    fn fence(&self) -> Fence {
+        Fence::VersionCas
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(Ok(json!({}))))
+    }
 }
 
 /// A model that the lint test never calls.
@@ -85,6 +125,7 @@ fn the_harness_logs_each_finding_and_keeps_each_tool() {
         Arc::new(InMemoryMemoryStore::new()),
         MemoryScope::new("agent:decl"),
     )));
+    tools.push(Arc::new(Unproven));
     let harness = AgentHarness::new(Arc::new(NoModel)).tools(tools);
     for name in &names {
         assert!(harness.has_tool(name), "the harness keeps {name}");
@@ -105,6 +146,7 @@ fn the_harness_logs_each_finding_and_keeps_each_tool() {
     assert!(line("clean_retry", "clamped").contains("WARN"));
     assert!(line("unkeyed", "unsafe_retriable").contains("ERROR"));
     assert!(line("clean_retry", "unsafe_retriable").contains("ERROR"));
+    assert!(line("unproven", "no_fence_case").contains("WARN"));
     assert!(!text.contains("tool=\"keyed\""), "{text}");
     assert!(!text.contains("tool=\"memory\""), "{text}");
 }

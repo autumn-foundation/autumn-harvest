@@ -144,7 +144,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use autumn_harvest::erase::is_erasure_tombstone;
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::failure::parse_typed_payload;
 use autumn_harvest::frame::boxed;
@@ -164,6 +163,7 @@ use crate::mesh::Peer;
 use crate::message::{ContentPart, StopReason, TokenUsage, ToolCall};
 use crate::policy::ToolDecision;
 use crate::refine::Charge;
+use crate::reversibility::holds_tombstone;
 use crate::score::{self, ScoreContext, ScoreInput, Scorer};
 pub use crate::types::PROBE_EFFECT_REFUSED;
 use crate::types::{
@@ -180,7 +180,8 @@ pub use anonymise::{
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_tool_call_info, agent_tool_reconcile_info,
+    agent_tool_call_info, agent_tool_capture_info, agent_tool_compensate_info,
+    agent_tool_effect_info, agent_tool_reconcile_info,
 };
 
 /// The stub of a reconcile. An evaluation runs no tool, so a reconcile
@@ -191,6 +192,29 @@ use crate::workflow::{
 )]
 fn no_reconcile(_request: Value) -> Result<Value, String> {
     Err(NOT_RUN.to_owned())
+}
+
+/// The stub of a capture. An evaluation runs no tool, so a capture fails,
+/// and the call runs nothing (issue #3036).
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the mock of an activity takes its input by value"
+)]
+fn no_capture(_request: Value) -> Result<Value, String> {
+    Err(NOT_RUN.to_owned())
+}
+
+/// The stub of a compensate (issue #3041). An evaluation runs no tool and
+/// has no source reader, so the inverse never runs. The token stays open,
+/// and the pass stops there.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the mock of an activity takes its input by value"
+)]
+fn no_compensate(_request: Value) -> Result<Value, String> {
+    let refused =
+        crate::reversibility::Compensated::refused(crate::reversibility::UNDO_SOURCE_MISSING);
+    serde_json::to_value(refused).map_err(|err| err.to_string())
 }
 
 /// The error text of the stub outcome. A candidate call with no recorded
@@ -1075,14 +1099,11 @@ async fn run_with_routes(
         .mock_child_workflow(WORKFLOW_NAME, children)
         .mock_activity(agent_discover_peers_info().name, peers)
         .mock_activity(agent_model_turn_info().name, model)
+        // A guarded write answers from the same recording (issue #3037).
+        .mock_activity(agent_tool_effect_info().name, tool.clone())
         .mock_activity(agent_tool_call_info().name, tool)
-        .mock_activity(agent_tool_reconcile_info().name, no_reconcile)
-        .mock_activity(agent_memory_snapshot_info().name, snapshot)
-        .mock_activity(agent_deliver_info().name, |_report| Ok(Value::Null))
-        .mock_activity(agent_approval_notice_info().name, |_call| Ok(Value::Null))
-        .mock_activity(agent_authorization_notice_info().name, |_wait| {
-            Ok(Value::Null)
-        });
+        .mock_activity(agent_memory_snapshot_info().name, snapshot);
+    env = stubbed(env);
     for (name, payload) in &recording.signals {
         env = env.queue_signal(name.clone(), payload.clone());
     }
@@ -1632,6 +1653,12 @@ struct Effects {
     peers: Vec<RecordedPeers>,
 }
 
+/// Whether the activity `name` runs one tool call: `agent_tool_call`, or
+/// `agent_tool_effect` for a guarded write (issue #3037).
+fn is_tool_call(name: &str) -> bool {
+    name == agent_tool_call_info().name || name == agent_tool_effect_info().name
+}
+
 impl Effects {
     /// Record the `output` of the `scheduled` activity, when it is a tool
     /// call, a snapshot or a peer lookup. `root` is the run id of the root
@@ -1645,7 +1672,7 @@ impl Effects {
         let Some((name, input)) = scheduled else {
             return Ok(());
         };
-        if name == agent_tool_call_info().name {
+        if is_tool_call(name) {
             let outcome = decode(output.clone()).map_err(EvalError::Undecodable)?;
             self.tools.push(recorded_tool(input, Ok(outcome), root)?);
         } else if name == agent_discover_peers_info().name {
@@ -1670,7 +1697,7 @@ impl Effects {
         root: Option<&str>,
     ) -> Result<(), EvalError> {
         match scheduled {
-            Some((name, input)) if name == agent_tool_call_info().name => {
+            Some((name, input)) if is_tool_call(name) => {
                 self.tools.push(recorded_tool(input, Err(error), root)?);
             }
             Some((name, _)) if name == agent_memory_snapshot_info().name => {
@@ -1944,6 +1971,19 @@ fn align_call_ids(
 /// Each sequential await costs one engine cycle, and one turn can hold any
 /// number of tool calls. The engine cap guards against an endless loop. The
 /// turn cap already bounds this loop, so the harness lifts the cap.
+/// `env` with the stub of each activity that an evaluation never runs: the
+/// reconcile, the capture, the compensate and the three notices.
+fn stubbed(env: WorkflowTestEnv) -> WorkflowTestEnv {
+    env.mock_activity(agent_tool_reconcile_info().name, no_reconcile)
+        .mock_activity(agent_tool_capture_info().name, no_capture)
+        .mock_activity(agent_tool_compensate_info().name, no_compensate)
+        .mock_activity(agent_deliver_info().name, |_report| Ok(Value::Null))
+        .mock_activity(agent_approval_notice_info().name, |_call| Ok(Value::Null))
+        .mock_activity(agent_authorization_notice_info().name, |_wait| {
+            Ok(Value::Null)
+        })
+}
+
 fn engine() -> WorkflowTestEnv {
     WorkflowTestEnv::new()
         .with_max_iterations(usize::MAX)
@@ -2242,21 +2282,6 @@ fn deadline_signal(timer_id: &str) -> Option<&str> {
     Some(signal)
 }
 
-/// `true` when any payload of `event` holds an erasure tombstone.
-pub(crate) fn holds_tombstone(event: &WorkflowEvent) -> bool {
-    fn walk(value: &Value) -> bool {
-        is_erasure_tombstone(value)
-            || match value {
-                Value::Array(items) => items.iter().any(walk),
-                Value::Object(map) => map.values().any(walk),
-                _ => false,
-            }
-    }
-    // An event that does not serialize cannot be checked, so it counts as
-    // erased. The check fails closed.
-    serde_json::to_value(event).map_or(true, |value| walk(&value))
-}
-
 /// The current Tokio runtime, when it can block in place.
 fn multi_thread_handle() -> Result<tokio::runtime::Handle, EvalError> {
     let handle =
@@ -2332,6 +2357,8 @@ mod tests {
             interruptible: Vec::new(),
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 
@@ -2566,20 +2593,6 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_tombstone_counts_as_erased() {
-        let event = WorkflowEvent::SignalReceived {
-            signal_name: "s".into(),
-            payload: json!({"a": [{"_harvest_erased": true}]}),
-        };
-        assert!(holds_tombstone(&event));
-        let clean = WorkflowEvent::SignalReceived {
-            signal_name: "s".into(),
-            payload: json!({"_harvest_erased": false}),
-        };
-        assert!(!holds_tombstone(&clean));
-    }
-
-    #[test]
     fn only_an_equal_call_takes_the_recorded_id() {
         let recorded = vec![call("r1", "a", json!(1)), call("r2", "b", json!(2))];
         let mut turn = turn_of(&[call("c1", "a", json!(1)), call("c2", "b", json!(3))]);
@@ -2708,6 +2721,7 @@ mod tests {
                 answer_rejections: Vec::new(),
                 parked_until_ms: None,
                 reversibility: None,
+                open_undos: Vec::new(),
             })
         };
         let done = report(crate::AgentStop::Completed);

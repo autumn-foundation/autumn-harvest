@@ -438,6 +438,15 @@ fn agents_answer_is_covered() {
             "--payload-json",
             r#"{"verdict":"landed"}"#,
         ][..],
+        &[
+            "agents",
+            "answer",
+            "00000000-0000-0000-0000-000000000001",
+            "undo",
+            "tool_undo:0:0:c1",
+            "--payload-json",
+            "{}",
+        ][..],
     ] {
         assert_covered(args);
     }

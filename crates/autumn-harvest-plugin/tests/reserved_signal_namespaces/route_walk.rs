@@ -13,12 +13,20 @@
 //! the walk live beside the tests of those surfaces. The MCP part is
 //! `each_mcp_tool_route_that_carries_a_signal_name_refuses_a_reserved_name`
 //! in `mcp_tools_integration.rs`. The Vantage part is `vantage_walk`.
+//!
+//! The phase 3 walk (issue #3052) checks criterion 4 of section 8 of the
+//! phase 3 record. Of the routes that the walk finds, only the `undo`
+//! answer routes and the post-terminal route accept an undo. Each one needs
+//! the answer grant.
 
 use super::*;
 
 use std::collections::BTreeSet;
 
-use autumn_harvest::audit::{AGENT_ANSWER_ROUTES, CLASSIFIED_ROUTES};
+use autumn_harvest::audit::{
+    ADMIN_SCOPE_ROUTES, AGENT_ANSWER_ROUTES, AGENT_COMPENSATION_ROUTE, CLASSIFIED_ROUTES,
+    RouteClass,
+};
 use autumn_harvest_plugin::api::{ANSWER_KIND_MISMATCH, management_api_request_fields};
 
 /// Each `METHOD /template` of the management API that carries a signal name.
@@ -107,6 +115,7 @@ fn answer_payload(kind: AnswerKind) -> Value {
             json!({"target": {"kind": "native", "tool": "send", "violations": 1}})
         }
         AnswerKind::Reconcile => json!({"verdict": "landed"}),
+        AnswerKind::Undo => json!({}),
     }
 }
 
@@ -196,6 +205,62 @@ async fn each_route_that_carries_a_signal_name_refuses_a_reserved_name() {
         accepted,
         "only the answer routes deliver"
     );
+}
+
+/// The phase 3 route walk (issue #3052). The generic routes refuse each
+/// reserved name, as the walk above proves. So of the management API
+/// routes, only the `undo` answer routes and the post-terminal route accept
+/// an undo. No answer route accepts the post-terminal request name. Each of
+/// the routes that accept an undo is a classified mutation in
+/// `ADMIN_SCOPE_ROUTES`, so it needs the answer grant.
+#[test]
+fn only_the_undo_answer_routes_and_the_post_terminal_route_accept_an_undo() {
+    use autumn_harvest_agent::reserved::{TOOL_UNDO_PREFIX, UNDO_REQUEST_PREFIX};
+    let live = format!("{TOOL_UNDO_PREFIX}0:0:c1");
+    let tree = format!("{UNDO_REQUEST_PREFIX}tree");
+    let routes = signal_carrying_routes();
+    let mut accepting: BTreeSet<&str> = AGENT_ANSWER_ROUTES
+        .iter()
+        .copied()
+        .filter(|route| routes.contains(*route) && answer_kind(route).accepts(&live))
+        .collect();
+    let undo: BTreeSet<&str> = AGENT_ANSWER_ROUTES
+        .iter()
+        .copied()
+        .filter(|route| route.contains("/agent-answers/undo/"))
+        .collect();
+    assert_eq!(undo.len(), 2, "an id route and a by-id route: {undo:?}");
+    assert_eq!(
+        accepting, undo,
+        "only the undo answer routes take a live undo"
+    );
+    assert!(
+        AGENT_ANSWER_ROUTES
+            .iter()
+            .all(|route| !answer_kind(route).accepts(&tree)),
+        "no answer route takes the post-terminal request"
+    );
+    assert_eq!(AnswerKind::for_signal(&tree), None);
+    assert!(
+        !routes.contains(AGENT_COMPENSATION_ROUTE),
+        "the post-terminal route names no signal"
+    );
+
+    accepting.insert(AGENT_COMPENSATION_ROUTE);
+    for route in accepting {
+        assert!(
+            ADMIN_SCOPE_ROUTES.contains(&route),
+            "{route} needs the answer grant"
+        );
+        let class = CLASSIFIED_ROUTES
+            .iter()
+            .find(|(classified, _)| *classified == route)
+            .map(|(_, class)| class);
+        assert!(
+            matches!(class, Some(RouteClass::Mutating)),
+            "{route} is a classified mutation: {class:?}"
+        );
+    }
 }
 
 /// The request of a start `route` for a run of the reserved type.

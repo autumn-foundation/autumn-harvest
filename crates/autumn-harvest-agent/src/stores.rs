@@ -42,8 +42,9 @@ use crate::episode::{
 };
 use crate::error::{AgentError, ErrorKind};
 use crate::memory::{
-    EditKey, Guarded, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, WriteGuard, apply_to,
-    current,
+    EditKey, Guarded, MemoryBlock, MemoryChange, MemoryOp, MemoryScope, MemoryStore, MemoryUndo,
+    MemoryUndone, Tracked, WriteGuard, appended, apply_to, current, rerun_change, tracked_to,
+    undo_op,
 };
 use crate::message::{ChatMessage, SessionId};
 use crate::model::BoxFuture;
@@ -364,6 +365,13 @@ struct Applied {
     /// The error of a failed edit. A retry returns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<StoredError>,
+    /// Whether a tracked `add` appended (issue #3051). A re-run reads it.
+    /// A key of an untracked or an old write has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    appended: Option<bool>,
+    /// The result of an undo, under its undo key (issue #3051).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undone: Option<MemoryUndone>,
 }
 
 /// An [`AgentError`] as a document keeps it.
@@ -501,17 +509,119 @@ impl<D: AgentStoreDb> DbMemoryStore<D> {
                         crate::agent::cut(err.message(), MAX_STORED_ERROR_BYTES),
                     )
                 });
-                doc.applied.push_back(Applied {
+                doc.keep(Applied {
                     key: key.as_str().to_owned(),
                     error: result.as_ref().err().map(StoredError::of),
+                    appended: None,
+                    undone: None,
                 });
-                while doc.applied.len() > MAX_KEPT_KEYS {
-                    doc.applied.pop_front();
-                }
                 result.map(Guarded::Applied)
             },
         )
         .await?
+    }
+
+    /// Apply one tracked edit with `labels`, once for each key (issue
+    /// #3051). The key, the edit and its change commit in one swap.
+    async fn tracked_now(
+        &self,
+        scope: &MemoryScope,
+        op: &MemoryOp,
+        key: &EditKey,
+        labels: &BTreeSet<String>,
+    ) -> Result<Tracked, AgentError> {
+        update(
+            &self.db,
+            STORE_MEMORY,
+            scope.as_str(),
+            MemoryDoc::default,
+            |doc: &mut MemoryDoc| {
+                let generation = doc.generation;
+                let blocks = doc.blocks.get_or_insert_with(|| self.template.clone());
+                let undo = |change: Option<MemoryChange>| {
+                    change.map(|change| MemoryUndo::new(op.block(), Some(generation), change))
+                };
+                if let Some(applied) = doc.applied.iter().find(|held| held.key == key.as_str()) {
+                    return applied.error.as_ref().map_or_else(
+                        || {
+                            current(blocks, op).map(|block| {
+                                Tracked::new(block, undo(rerun_change(op, applied.appended)))
+                            })
+                        },
+                        |error| Err(error.to_error()),
+                    );
+                }
+                let result = tracked_to(blocks, op, labels, key).map_err(|err| {
+                    AgentError::new(
+                        err.kind(),
+                        crate::agent::cut(err.message(), MAX_STORED_ERROR_BYTES),
+                    )
+                });
+                doc.keep(Applied {
+                    key: key.as_str().to_owned(),
+                    error: result.as_ref().err().map(StoredError::of),
+                    appended: result
+                        .as_ref()
+                        .ok()
+                        .and_then(|(_, change)| appended(change)),
+                    undone: None,
+                });
+                result.map(|(block, change)| Tracked::new(block, undo(Some(change))))
+            },
+        )
+        .await?
+    }
+
+    /// Undo one tracked edit once for each undo key (issue #3051). The
+    /// undo and its key commit in one swap.
+    async fn undo_now(
+        &self,
+        scope: &MemoryScope,
+        undo: &MemoryUndo,
+        writer: &EditKey,
+        key: &EditKey,
+    ) -> Result<MemoryUndone, AgentError> {
+        update(
+            &self.db,
+            STORE_MEMORY,
+            scope.as_str(),
+            MemoryDoc::default,
+            |doc: &mut MemoryDoc| {
+                if let Some(undone) = doc
+                    .applied
+                    .iter()
+                    .find(|held| held.key == key.as_str())
+                    .and_then(|held| held.undone)
+                {
+                    return undone;
+                }
+                let generation = Some(doc.generation);
+                // A new or cleared scope holds no entry of the edit, so
+                // the undo keeps no template copy.
+                let undone = doc.blocks.as_mut().map_or_else(
+                    || undo_op(&mut self.template.clone(), undo, writer, generation),
+                    |blocks| undo_op(blocks, undo, writer, generation),
+                );
+                doc.keep(Applied {
+                    key: key.as_str().to_owned(),
+                    error: None,
+                    appended: None,
+                    undone: Some(undone),
+                });
+                undone
+            },
+        )
+        .await
+    }
+}
+
+impl MemoryDoc {
+    /// Keep `applied`, and forget the oldest key past [`MAX_KEPT_KEYS`].
+    fn keep(&mut self, applied: Applied) {
+        self.applied.push_back(applied);
+        while self.applied.len() > MAX_KEPT_KEYS {
+            self.applied.pop_front();
+        }
     }
 }
 
@@ -574,6 +684,30 @@ impl<D: AgentStoreDb> MemoryStore for DbMemoryStore<D> {
         guard: WriteGuard<'a>,
     ) -> BoxFuture<'a, Result<Guarded, AgentError>> {
         Box::pin(async move { self.apply_now(scope, &op, key, labels, Some(&guard)).await })
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(async move { self.tracked_now(scope, &op, key, labels).await })
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        Box::pin(async move { self.undo_now(scope, undo, writer, key).await })
     }
 
     fn ensure_block<'a>(

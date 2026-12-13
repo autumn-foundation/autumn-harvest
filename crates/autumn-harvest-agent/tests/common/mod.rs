@@ -314,6 +314,21 @@ pub fn runtime(db: &Path, harness: AgentHarness) -> SqliteRuntime {
 }
 
 #[cfg(feature = "sqlite")]
+/// Drive `exec` until it blocks on anything but a tool approval. Each
+/// approval wait, such as the table Ask of `Enforce`, is approved.
+pub async fn run_approving(rt: &mut SqliteRuntime, exec: autumn_harvest::ExecutionId) -> RunState {
+    loop {
+        match rt.run_until_blocked(exec).await.expect("the run drives") {
+            RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                let approve = &autumn_harvest_agent::Approval::Approve;
+                sqlite::decide(rt, exec, &signal, approve).expect("the approval is sent");
+            }
+            state => return state,
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
 /// Decode the report of a completed run.
 pub fn report(state: RunState) -> AgentReport {
     match state {
@@ -333,4 +348,170 @@ pub fn tool_results(report: &AgentReport) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// When the `write` tool of [`Copier`] sets the expiry of its remote copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyExpiry {
+    /// At the undo deadline of the call.
+    AtDeadline,
+    /// One hour after the undo deadline: a late copy.
+    Late,
+}
+
+/// An app `Write` tool that keeps a remote copy of each prior state
+/// (issue #3047).
+///
+/// `classify` makes the copy `copy:{run}` with its expiry. `execute_effect`
+/// returns a token whose before-image names the same copy.
+/// `discard_before_image` keeps each locator that the harness asks it to
+/// delete.
+#[derive(Debug)]
+pub struct Copier {
+    pub expiry: CopyExpiry,
+    pub discards: bool,
+    pub executed: AtomicUsize,
+    pub inverses: AtomicUsize,
+    pub deleted: Mutex<Vec<String>>,
+}
+
+impl Copier {
+    pub fn new(expiry: CopyExpiry) -> Arc<Self> {
+        Arc::new(Self {
+            expiry,
+            discards: true,
+            executed: AtomicUsize::new(0),
+            inverses: AtomicUsize::new(0),
+            deleted: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The locator of the copy of the run `run`.
+    pub fn locator(run: &str) -> String {
+        format!("copy:{run}")
+    }
+
+    /// The locators that the harness deleted, in order.
+    pub fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
+    }
+
+    fn copy(
+        &self,
+        ctx: &autumn_harvest_agent::ToolContext,
+    ) -> (String, autumn_harvest::jiff::Timestamp) {
+        let deadline = ctx
+            .undo_deadline
+            .expect("the harness sets the undo deadline of a capturing tool");
+        let expiry = match self.expiry {
+            CopyExpiry::AtDeadline => deadline,
+            CopyExpiry::Late => deadline + autumn_harvest::jiff::SignedDuration::from_hours(1),
+        };
+        (Self::locator(ctx.run_id.as_str()), expiry)
+    }
+}
+
+impl autumn_harvest_agent::Tool for Copier {
+    fn name(&self) -> &'static str {
+        "write"
+    }
+
+    fn description(&self) -> &'static str {
+        "Write the record."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> autumn_harvest_agent::ToolEffect {
+        autumn_harvest_agent::ToolEffect::Write
+    }
+
+    fn captures(&self) -> bool {
+        true
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn discards_before_image(&self) -> bool {
+        self.discards
+    }
+
+    fn classify<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::reversibility::Classified, autumn_harvest_agent::AgentError>,
+    > {
+        use autumn_harvest_agent::reversibility::{
+            BeforeImage, Classified, Reversibility, TargetRef,
+        };
+        let (locator, expiry) = self.copy(ctx);
+        let target = TargetRef::new("record:1").expect("a short target");
+        let classified = Classified::new(Reversibility::Residue, target)
+            .with_before(BeforeImage::remote(locator, expiry));
+        Box::pin(std::future::ready(Ok(classified)))
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<Value, autumn_harvest_agent::AgentError>>
+    {
+        self.executed.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(json!({"written": true}))))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::reversibility::Executed, autumn_harvest_agent::AgentError>,
+    > {
+        use autumn_harvest_agent::reversibility::{
+            BeforeImageRef, Executed, Inverse, TargetRef, UndoToken,
+        };
+        self.executed.fetch_add(1, Ordering::SeqCst);
+        let (locator, expiry) = self.copy(ctx);
+        let target = TargetRef::new("record:1").expect("a short target");
+        let token = UndoToken::new(ctx.effect_key(), target, Inverse::Restore)
+            .with_before_image_ref(BeforeImageRef::remote(locator, expiry));
+        let executed = Executed::new(json!({"written": true})).with_undo(token);
+        Box::pin(std::future::ready(Ok(executed)))
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a autumn_harvest_agent::reversibility::UndoToken,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<
+        'a,
+        Result<
+            autumn_harvest_agent::reversibility::CompensationStatus,
+            autumn_harvest_agent::AgentError,
+        >,
+    > {
+        self.inverses.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(
+            autumn_harvest_agent::reversibility::CompensationStatus::Restored,
+        )))
+    }
+
+    fn discard_before_image<'a>(
+        &'a self,
+        copy: &'a autumn_harvest_agent::reversibility::RemoteCopy,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<(), autumn_harvest_agent::AgentError>>
+    {
+        self.deleted.lock().unwrap().push(copy.locator.clone());
+        Box::pin(std::future::ready(Ok(())))
+    }
 }

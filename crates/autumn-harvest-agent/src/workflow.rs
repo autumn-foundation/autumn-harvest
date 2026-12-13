@@ -56,10 +56,10 @@ use crate::delivery::{
 use crate::draw::Draw;
 use crate::fan_out_plan::{Fit, Step, fan_out_plan};
 use crate::flow::Released;
-use crate::followup::{self, FOLLOWUP_TOOL, Planned};
+use crate::followup::{self, FOLLOWUP_TOOL, Followups, Planned};
 use crate::harness::{
-    AgentHarness, CacheTenant, REASON_CUT_BYTES, TRUNCATED, cut_bytes, max_tool_result_bytes,
-    truncate, truncate_flagged,
+    AgentHarness, Attempt, CacheTenant, Caller, REASON_CUT_BYTES, TRUNCATED, cut_bytes,
+    max_tool_result_bytes, truncate, truncate_flagged,
 };
 use crate::heartbeat::{HeartbeatTask, agent_heartbeat_info};
 use crate::loop_guard::{LoopTracker, LoopVerdict, warning_note};
@@ -76,18 +76,26 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::policy::ToolDecision;
-use crate::reversibility::kernel::{self, Gate};
-use crate::reversibility::landing::{Reached, fold, read_kind, sent_unknown};
+use crate::reversibility::kernel::{self, Gate, Pass};
+use crate::reversibility::landing::{Reached, fold_accepted, read_kind, sent_unknown};
 use crate::reversibility::made::{self, Made};
 use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
+use crate::reversibility::registry::{
+    Entry as RegistryEntry, HeadWalk, Held, HeldUndo, NOT_TAIL, NoteLine, Plan, READBACK_SECS,
+    Registry, UNIT_COMMITTED, WorkspaceLink, undo_note,
+};
 use crate::reversibility::{
-    Bound, CallClass, Case, Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own,
-    ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE,
-    UNKNOWN_OUTCOME_ATTR, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds,
-    demote, found, is_demoted, mandate_waivers, merged, native_key, read_mode, read_turn,
-    reconcile_signal, rev_call, run_rule, segment_waivers, table_term, workflow_run,
+    Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CallRef,
+    CaptureRequest, Captured, Case, Classified, CompensateRequest, Compensated, CompensationStatus,
+    Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, Precondition, ReconcileRequest,
+    RevCounters, RevMode, RevRun, RevTurn, Reversibility, Role, RunRules, SPECULATIVE,
+    UNKNOWN_OUTCOME_ATTR, UndoIntent, UndoPark, UndoRequest, UndoToken, UnknownCause, Unresolved,
+    Unresolveds, Violation, Waiver, WaiverSource, bounds, demote, found_with_undo, is_demoted,
+    mandate_waivers, merged, native_key, read_capture, read_mode, read_turn, reconcile_signal,
+    refusal_text, rev_call, routes_to_effect, run_rule, segment_waivers, table_term,
+    undo_authorization_name, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -171,6 +179,15 @@ const APPROVAL_NOTICE_PROBE: &str = "agent.approval_notice.probe";
 /// then schedule the reconcile. The recorded answer keeps the choice the
 /// same on each replay.
 const RECONCILE_FITS: &str = "agent.reversibility.reconcile_fits";
+
+/// The id prefix of the timer before a readback (issue #3042). The id ends
+/// with the run id.
+const READBACK_TIMER: &str = "agent.reversibility.readback";
+
+/// The side effect that records whether the input of a capture fits the
+/// caps (issue #3036). It keeps the choice the same on each replay, as
+/// [`RECONCILE_FITS`] does. An input over a cap refuses the capture.
+const CAPTURE_FITS: &str = "agent.reversibility.capture_fits";
 
 /// The side effect that records whether the notice input fits the caps.
 ///
@@ -410,6 +427,9 @@ impl Progress {
             answer_rejections: self.rejections.clone(),
             parked_until_ms: self.parked_until,
             reversibility: self.rev_total(tree).map(Box::new),
+            // Only a run that passed the phase 3 patch holds a token, so
+            // any other run lists nothing (issue #3048).
+            open_undos: tree.registry.open_undos(&tree.unit),
         }
     }
 
@@ -502,6 +522,14 @@ pub(crate) struct Tree {
     /// would, but it never gates a call, and no store keeps it. Each run
     /// and each durable op starts it empty. Only the counters read it.
     pub(crate) shadow_pending: Unresolveds,
+    /// The compensation registry of the tree (issue #3041). Only a run that
+    /// passed the phase 3 patch adds to it, so any other run keeps it empty.
+    /// Inline children share it. It is rebuilt from history on replay.
+    pub(crate) registry: Registry,
+    /// The class that the capture of the call in flight gives pivot
+    /// accounting (V23, issue #3052). [`run_tool`] sets it, and
+    /// [`UnitStep::finish`] takes it. It is rebuilt from history on replay.
+    pub(crate) accepted: Option<Reversibility>,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -692,6 +720,7 @@ fn rev_turn(run: Run<'_>, mode: RevRun) -> Option<RevTurn> {
             run.agent.and_then(|agent| agent.mandate.tools.as_ref()),
         ),
         speculative: speculative(task),
+        compensation: mode.acts(),
     })
 }
 
@@ -855,6 +884,20 @@ async fn drive_tree(
             }
             Err(error) => return Err(error),
         };
+        // A probe end and a fork end compensate each open token of the tree,
+        // newest first (issue #3041). A cancel never reaches this point, so a
+        // cancel alone compensates nothing. Only `Enforce` compensates (issue
+        // #3052).
+        let ends = stop != AgentStop::Completed || progress.followup.is_none();
+        if ends && speculative(task) && tree.mode.acts() {
+            end_compensation(ctx, tree, progress, UndoWaits::of(run)).await?;
+        }
+        // A `NotLanded` of an unfenced token reads its target again before
+        // the run ends (issue #3042). A run with no such status waits on no
+        // timer, so it records nothing new.
+        if ends && tree.mode.acts() && tree.registry.readback_due() {
+            readbacks(ctx, tree, &progress.run_id).await?;
+        }
         let mut report = progress.report(stop, tree);
         // A probe sends no report (issue #2378). Its answer is for the
         // operator, not for a person.
@@ -883,6 +926,9 @@ async fn drive_tree(
                 return Ok((report, delivered));
             }
         };
+        // The booked segment starts now, so no undo can take the booking
+        // back (issue #3044).
+        tree.registry.expire_followups();
         ctx.timer(
             &format!("agent_followup:{}", progress.chain),
             next.delay_secs,
@@ -951,6 +997,8 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
         violations: 0,
         unresolved: Unresolveds::new(),
         shadow_pending: Unresolveds::new(),
+        registry: Registry::default(),
+        accepted: None,
     }
 }
 
@@ -1110,6 +1158,13 @@ pub(crate) async fn run_segment(
                 progress.messages.extend(steers.iter().cloned());
                 progress.steers.extend(steers);
             }
+        }
+        // The note of a live undo reaches the model in this turn (issue #3041).
+        // An interrupt can end its connect wait (issue #3050).
+        let interrupted = progress.interrupted;
+        add_undo_note(ctx, UndoWaits::of(run), progress, tree).await?;
+        if progress.interrupted && !interrupted {
+            return Ok(AgentStop::Interrupted);
         }
         // A delegation adds the child usage after a turn. A tree over its cap
         // makes no further call. A run with no delegation never starts a turn
@@ -1871,6 +1926,12 @@ struct Slot<'a> {
     releases: Option<&'a Released>,
     /// An interrupt may cancel the call once it started (issue #2265).
     interruptible: bool,
+    /// The turn listed the tool of the call as one that captures (issue
+    /// #3036). Only a run that passed the phase 3 patch reads it.
+    captures: bool,
+    /// The turn listed the tool of the call as one that compensates (issue
+    /// #3037). Only a run that passed the phase 3 patch reads it.
+    compensates: bool,
     /// The class that the turn recorded for the call. `None` when the turn
     /// recorded no classes. The tool-call request carries it as the bound
     /// (issue #3000).
@@ -1895,6 +1956,8 @@ impl Slot<'_> {
             labels: None,
             releases: None,
             interruptible: false,
+            captures: false,
+            compensates: false,
             class: None,
             bound: None,
             approval: None,
@@ -2272,6 +2335,8 @@ async fn act(
         labels: turn.labels.get(position),
         releases: turn.releases.get(position),
         interruptible: turn.interruptible.get(position).copied().unwrap_or(false),
+        captures: u32::try_from(position).is_ok_and(|at| turn.captures.contains(&at)),
+        compensates: u32::try_from(position).is_ok_and(|at| turn.compensates.contains(&at)),
         class: recorded_class_at(turn, calls.len(), position),
         bound: bounds.get(position),
         ..slot
@@ -2837,7 +2902,8 @@ fn edited_bound(
         read_only_mandate: read_only_mandate(run.task),
         speculative: speculative(run.task),
     };
-    let refusal = run_rule(rules, &class, demoted).filter(|_| !bound.refused);
+    let lifted = tree.mode.acts();
+    let refusal = run_rule(rules, &class, (demoted, lifted)).filter(|_| !bound.refused);
     if demoted {
         let refused = Bound {
             refused: true,
@@ -2848,6 +2914,7 @@ fn edited_bound(
     let modifiers = Modifiers {
         waived: false,
         attended: run.task.attended,
+        lifted,
     };
     let edited = Bound {
         table: table_term(&class, modifiers),
@@ -2868,6 +2935,8 @@ struct UnitStep<'a> {
     unapproved: bool,
     /// The tool key of the call. A violation demotes it (issue #3005).
     key: String,
+    /// The turn listed the tool as one that compensates (issue #3033).
+    compensates: bool,
 }
 
 impl<'a> UnitStep<'a> {
@@ -2886,6 +2955,7 @@ impl<'a> UnitStep<'a> {
         approved: bool,
         pending: bool,
     ) -> Option<Self> {
+        tree.accepted = None;
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
         let recorded = if approved { Gate::Ask } else { Gate::Allow };
@@ -2899,6 +2969,7 @@ impl<'a> UnitStep<'a> {
             bound: bound.class.as_ref(),
             unapproved,
             key: native_key(tool),
+            compensates: slot.compensates,
         })
     }
 
@@ -2914,7 +2985,17 @@ impl<'a> UnitStep<'a> {
     /// outcome (issue #3022). Any other run keeps the landing of phase 1.
     fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
         if let Some(step) = step {
-            let (role, violation) = fold(step.bound, &reached, step.unapproved, tree.mode);
+            // The capture of a call lowers its class only on an enforced
+            // precondition (V23, issue #3052).
+            let accepted = tree.accepted.take();
+            let (role, violation) = fold_accepted(
+                step.bound,
+                &reached,
+                step.unapproved,
+                tree.mode,
+                accepted,
+                step.compensates,
+            );
             // A sent durable-peer Ask is one opaque step (issue #3007), and so
             // is a started sweep whose draws may do more than read (issue
             // #3008). A Local sweep is no opaque P step.
@@ -3083,33 +3164,18 @@ async fn run_tool(
     let own = |outcome: ToolOutcome| (own_outcome(mode, outcome), Path::Own);
     let task = run.task;
     if let Some(settings) = task.followups.filter(|_| call.name == FOLLOWUP_TOOL) {
-        let planned = followup::plan(
-            &call.arguments,
-            &settings,
-            progress.chain,
-            progress.followup.is_some(),
-            progress.final_turn_rules,
-        );
-        return Ok(own(match planned {
-            Ok(planned) => {
-                let outcome = ToolOutcome::ok(
-                    serde_json::json!({
-                        "scheduled": true,
-                        "in_minutes": planned.delay_secs / 60,
-                    })
-                    .to_string(),
-                );
-                progress.followup = Some(planned);
-                outcome
-            }
-            Err(reason) => ToolOutcome::error(&reason),
-        }));
+        return Ok(own(book_followup(&settings, progress, tree, slot, &call)));
     }
     if let Some(settings) = task
         .context_reset
         .filter(|_| call.name == SAVE_PROGRESS_TOOL)
     {
-        return Ok(own(save_notes(&settings, progress, tree, &call)));
+        let before = progress.reset.notes.clone();
+        let outcome = save_notes(&settings, progress, tree, &call);
+        if !outcome.is_error {
+            note_held(tree, progress, slot, &call.id, Held::Notes(before));
+        }
+        return Ok(own(outcome));
     }
     if let Some(settings) = task.sweep.as_deref().filter(|_| call.name == SWEEP_TOOL) {
         // The sweep future holds a whole child result, so it goes on the
@@ -3118,10 +3184,7 @@ async fn run_tool(
     }
     // State memory is edited in the workflow, so the edit commits with the
     // op (issue #2273).
-    if call.name == MEMORY_TOOL
-        && task.memory_in_state
-        && let Some(blocks) = progress.memory.as_mut()
-    {
+    if call.name == MEMORY_TOOL && task.memory_in_state && progress.memory.is_some() {
         // The tool is not offered to a segment that may not write memory. A
         // call to it anyway gets an error, so no policy can let it through.
         if !task.memory_writable() {
@@ -3129,47 +3192,24 @@ async fn run_tool(
                 "the memory is read-only in this segment",
             )));
         }
-        return Ok(own(state_memory_edit(blocks, &call, &tree.exercised)));
+        return Ok(own(edit_state_memory(progress, tree, slot, &call)));
     }
     // Under a mandate, the workflow owns the name `delegate`, even with no
     // peer to ask. Such a call gets a named refusal.
     if let Some(agent) = run.agent.filter(|_| call.name == DELEGATE_TOOL) {
-        return delegate(ctx, run, agent, progress, tree, &call).await;
+        // An inline delegation adds its entry before each entry of its
+        // child, in the unit that it started in (issue #3044).
+        let at = (tree.unit.seq, tree.registry.len());
+        let (outcome, path) = delegate(ctx, run, agent, progress, tree, &call).await?;
+        if path == Path::Own {
+            note_held_at(tree, progress, slot, &call.id, (Held::Delegate, at));
+        }
+        return Ok((outcome, path));
     }
     // The body comes from the recorded task, so the activity needs no
     // lookup (issue #2373). A run with no skills offers no such tool.
     let wants_skill = call.name == LOAD_SKILL_TOOL && !task.skills.is_empty();
-    // A memory note keeps the labels of the tree (issue #2272).
-    let flow_labels = if call.name == MEMORY_TOOL {
-        tree.exercised.clone()
-    } else {
-        BTreeSet::new()
-    };
-    let mut request = ToolCallRequest {
-        run_id: progress.run_id.clone(),
-        session_id: task.session_id.clone(),
-        step: progress.step_base.saturating_add(slot.step),
-        call,
-        memory_scope: task.memory_tool_scope(),
-        read_only: task.read_only,
-        allowed_tools: run.allowed_tools(),
-        labels: slot.labels.cloned(),
-        flow_labels,
-        workspace: progress.workspace.clone(),
-        skill: None,
-        allowed_effects: task.allowed_effects.clone(),
-        probe_effects: task.probe.map(crate::types::Probe::effects),
-        principal: task.principal.clone(),
-        authorization_waits: 0,
-        rev: rev_call(tree.mode, slot.class, speculative(task)),
-        // A run that did not pass the phase 2 patch keeps its old request
-        // bytes. A strict replay of its history then still matches (issue
-        // #3021). The patch passes only when the mode is not `Off`.
-        approval: slot
-            .approval
-            .filter(|_| tree.mode.unknown_outcome)
-            .map(str::to_owned),
-    };
+    let mut request = tool_request(run, progress, tree, slot, call);
     if wants_skill {
         request.skill = Some(skill::lookup(
             &task.skills,
@@ -3177,22 +3217,275 @@ async fn run_tool(
             skill_room(task.request_cap(), &request),
         ));
     }
+    // A run that passed the phase 3 patch records the capture after the
+    // approval gate and before the dispatch (issue #3036). A refused capture
+    // runs nothing, so the call takes no effect. Only `Enforce` captures, so
+    // a `Shadow` call takes the plain path of phase 2 (issue #3052).
+    let mut capture = None;
+    if tree.mode.acts() && slot.captures {
+        match capture_call(ctx, &request).await? {
+            Ok(classified) => {
+                // The capture binds the precondition, never the before-image
+                // (issue #3037). A reconcile reads it whole (issue #3042).
+                request.precondition = classified.precondition().cloned();
+                capture = Some(classified);
+            }
+            Err(refused) => {
+                return Ok((made::mark(mode, refused, Made::Refused), Path::NotRun));
+            }
+        }
+    }
+    // Only a tool that compensates gets an undo intent (issue #3037). A
+    // `Shadow` call gets none, so it mints no token (issue #3052).
+    if tree.mode.acts() && slot.compensates {
+        request.undo_intent = Some(UndoIntent::Token);
+    }
+    // The capture gives its class to pivot accounting, which a precondition
+    // that the call echoes may lower (V23, issue #3052).
+    let held = capture
+        .as_ref()
+        .map(|classified| (classified.class(), binds(classified.precondition())));
+    // Such a request goes only to `agent_tool_effect` (M6). An old worker
+    // lacks it, so it never runs the write unguarded (R12).
+    let captured = capture.is_some();
+    let route = if routes_to_effect(captured, request.precondition.as_ref(), request.undo_intent) {
+        Route::Effect
+    } else {
+        Route::Call
+    };
     // Only a `Shadow` run with the patch keeps the facts of its shadow
     // entry (issue #3028).
     let shadow = shadows(tree.mode).then(|| Called::of(&request));
+    // The request records the head before the call (issue #3043).
+    let before = request.workspace.clone();
     let (outcome, path) =
-        authorized_call(ctx, run, progress, slot, tree.mode, &mut request).await?;
+        authorized_call(ctx, run, progress, slot, tree.mode, route, &mut request).await?;
+    let called = (request.step, request.call.id.clone(), before);
     // A reconcile gets the request that the workflow dispatched last, with
     // its connect waits (issue #3023).
     let outcome = if reconciles(tree.mode) {
-        settle_call(ctx, task, tree, slot, request, outcome, path).await?
+        let dispatched = Settled { request, capture };
+        settle_call(ctx, task, tree, slot, dispatched, outcome, path).await?
     } else {
         outcome
     };
     if let Some(call) = shadow {
         note_shadow(tree, slot, call, &outcome, path);
     }
+    tree.accepted = held.and_then(|(class, bound)| accepted(slot, class, bound, &outcome, path));
+    note_entry(tree, progress, slot, called, &outcome);
     Ok((outcome, path))
+}
+
+/// Whether a capture bound a precondition that a target can enforce: an
+/// `IfMatch` or an `IfAbsent` (V23, issue #3052).
+const fn binds(precondition: Option<&Precondition>) -> bool {
+    matches!(
+        precondition,
+        Some(Precondition::IfMatch { .. } | Precondition::IfAbsent { .. })
+    )
+}
+
+/// The class that pivot accounting accepts for the captured call at
+/// `slot`, or `None` with no recorded bound (V23, issue #3052).
+///
+/// `class` is the class of the capture, and `bound` holds when the capture
+/// bound a precondition. The target enforced it only when the call ran and
+/// echoed it. A missing echo counts a violation on the outcome, and the
+/// class then stays at the bound.
+fn accepted(
+    slot: Slot<'_>,
+    class: Reversibility,
+    bound: bool,
+    outcome: &ToolOutcome,
+    path: Path,
+) -> Option<Reversibility> {
+    let recorded = slot.bound?.class.as_ref()?.class;
+    let echoed = !outcome.violations.contains(&Violation::PreconditionEcho);
+    let enforced = bound && path == Path::Ran && echoed;
+    Some(kernel::accepted_class(recorded, class, enforced))
+}
+
+/// Add the call at `slot` to the registry of `tree` (issues #3041 and
+/// #3043).
+///
+/// A recorded token adds one entry. So does a call that moved the
+/// workspace head. `called` holds the step and the id of the call, and the
+/// mount of its request, which records the head before the call. That head
+/// is the before-image of the workspace token. Only a run that passed the
+/// phase 3 patch under `Enforce` adds an entry (issue #3052).
+fn note_entry(
+    tree: &mut Tree,
+    progress: &Progress,
+    slot: Slot<'_>,
+    called: (u32, String, Option<WorkspaceMount>),
+    outcome: &ToolOutcome,
+) {
+    if !tree.mode.acts() {
+        return;
+    }
+    let (step, call_id, before) = called;
+    let link = workspace_link(before.as_ref(), progress.workspace.as_ref());
+    let undo = (outcome.undo.as_deref(), link);
+    let unit = tree.unit.seq;
+    tree.registry
+        .note((slot.round, slot.position), &call_id, step, unit, undo);
+}
+
+/// Book the follow-up of the `schedule_followup` call `call`. The
+/// booking keeps the earlier one as its before-image (issue #3044).
+fn book_followup(
+    settings: &Followups,
+    progress: &mut Progress,
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    call: &ToolCall,
+) -> ToolOutcome {
+    let planned = followup::plan(
+        &call.arguments,
+        settings,
+        progress.chain,
+        progress.followup.is_some(),
+        progress.final_turn_rules,
+    );
+    match planned {
+        Ok(planned) => {
+            let outcome = ToolOutcome::ok(
+                serde_json::json!({
+                    "scheduled": true,
+                    "in_minutes": planned.delay_secs / 60,
+                })
+                .to_string(),
+            );
+            let before = progress.followup.replace(planned);
+            note_held(tree, progress, slot, &call.id, Held::Followup(before));
+            outcome
+        }
+        Err(reason) => ToolOutcome::error(&reason),
+    }
+}
+
+/// Apply the state memory edit `call` to the blocks of `progress` (issue
+/// #2273). Only a run that passed the phase 3 patch under `Enforce` keeps
+/// the blocks from before the edit as its before-image (issues #3044 and
+/// #3052).
+fn edit_state_memory(
+    progress: &mut Progress,
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    call: &ToolCall,
+) -> ToolOutcome {
+    let Some(blocks) = progress.memory.as_mut() else {
+        return ToolOutcome::error("the memory is not in this run");
+    };
+    let before = tree.mode.acts().then(|| blocks.clone());
+    let outcome = state_memory_edit(blocks, call, &tree.exercised);
+    if let Some(before) = before.filter(|_| !outcome.is_error) {
+        note_held(tree, progress, slot, &call.id, Held::Memory(before));
+    }
+    outcome
+}
+
+/// Add the `Clean` built-in call `call_id` at `slot`, whose state the
+/// harness holds as `before`, to the registry of `tree` (issue #3044).
+///
+/// The entry goes at the end, in the current unit. Only a run that passed
+/// the phase 3 patch under `Enforce` adds an entry (issue #3052). Nothing
+/// is recorded: replay runs the same call again, so it rebuilds the same
+/// before-image.
+fn note_held(tree: &mut Tree, progress: &Progress, slot: Slot<'_>, call_id: &str, before: Held) {
+    let at = (tree.unit.seq, usize::MAX);
+    note_held_at(tree, progress, slot, call_id, (before, at));
+}
+
+/// [`note_held`] in the unit and at the registry index of `at` (issue
+/// #3044). An inline delegation passes the unit and the registry length
+/// from before its child ran.
+fn note_held_at(
+    tree: &mut Tree,
+    progress: &Progress,
+    slot: Slot<'_>,
+    call_id: &str,
+    (before, (unit, index)): (Held, (u32, usize)),
+) {
+    if !tree.mode.acts() {
+        return;
+    }
+    let step = progress.step_base.saturating_add(slot.step);
+    let held = HeldUndo {
+        owner: progress.run_id.clone(),
+        before,
+    };
+    tree.registry.note_held(
+        (slot.round, slot.position),
+        call_id,
+        step,
+        unit,
+        (held, index),
+    );
+}
+
+/// The workspace link of a call: the head before it and the head after
+/// it, when the call moved the head (issue #3043). A run with no
+/// workspace, and a call that left the head, give `None`.
+fn workspace_link(
+    before: Option<&WorkspaceMount>,
+    after: Option<&WorkspaceMount>,
+) -> Option<WorkspaceLink> {
+    let (Some(before), Some(post)) = (before, after.and_then(|mount| mount.head.as_ref())) else {
+        return None;
+    };
+    (before.head.as_ref() != Some(post)).then(|| WorkspaceLink {
+        before: before.head.clone(),
+        post: post.clone(),
+    })
+}
+
+/// The tool-call request of `call` at `slot`, before the skill lookup.
+///
+/// The request carries the class bound of the call under the mode of the
+/// tree. A run that did not pass a phase patch keeps its old request
+/// bytes.
+fn tool_request(
+    run: Run<'_>,
+    progress: &Progress,
+    tree: &Tree,
+    slot: Slot<'_>,
+    call: ToolCall,
+) -> ToolCallRequest {
+    // A memory note keeps the labels of the tree (issue #2272).
+    let flow_labels = if call.name == MEMORY_TOOL {
+        tree.exercised.clone()
+    } else {
+        BTreeSet::new()
+    };
+    ToolCallRequest {
+        run_id: progress.run_id.clone(),
+        session_id: run.task.session_id.clone(),
+        step: progress.step_base.saturating_add(slot.step),
+        call,
+        memory_scope: run.task.memory_tool_scope(),
+        read_only: run.task.read_only,
+        allowed_tools: run.allowed_tools(),
+        labels: slot.labels.cloned(),
+        flow_labels,
+        workspace: progress.workspace.clone(),
+        skill: None,
+        allowed_effects: run.task.allowed_effects.clone(),
+        probe_effects: run.task.probe.map(crate::types::Probe::effects),
+        principal: run.task.principal.clone(),
+        authorization_waits: 0,
+        rev: rev_call(tree.mode, slot.class, speculative(run.task)),
+        // A run that did not pass the phase 2 patch keeps its old request
+        // bytes. A strict replay of its history then still matches (issue
+        // #3021). The patch passes only when the mode is not `Off`.
+        approval: slot
+            .approval
+            .filter(|_| tree.mode.unknown_outcome)
+            .map(str::to_owned),
+        precondition: None,
+        undo_intent: None,
+    }
 }
 
 /// Settle the outcome of a dispatched call in a run that may reconcile.
@@ -3212,16 +3505,16 @@ async fn settle_call(
     task: &AgentTask,
     tree: &mut Tree,
     slot: Slot<'_>,
-    request: ToolCallRequest,
+    dispatched: Settled,
     outcome: ToolOutcome,
     path: Path,
 ) -> Result<ToolOutcome, String> {
     if !matches!(path, Path::Ran | Path::Interrupted) {
         return Ok(outcome);
     }
-    let call = Called::of(&request);
+    let call = Called::of(&dispatched.request);
     let outcome = if path == Path::Ran {
-        settle_unknown(ctx, task, tree.mode, request, outcome).await?
+        settle_unknown(ctx, task, tree.mode, dispatched, outcome).await?
     } else {
         outcome
     };
@@ -3252,6 +3545,16 @@ fn mark_unresolved(ctx: &WorkflowContext, held: bool, map: &Unresolveds) {
     if let Err(err) = ctx.upsert_search_attrs(mark) {
         tracing::warn!(error = %err, "the unknown outcome mark was not set");
     }
+}
+
+/// The request that the workflow dispatched last, with the recorded
+/// capture of the call (issue #3042).
+struct Settled {
+    /// The request of the call.
+    request: ToolCallRequest,
+    /// The recorded capture. Only a run that passed the phase 3 patch has
+    /// one.
+    capture: Option<Classified>,
 }
 
 /// The facts of a dispatched call that its pending entry keeps.
@@ -3382,7 +3685,7 @@ async fn settle_unknown(
     ctx: &WorkflowContext,
     task: &AgentTask,
     mode: RevRun,
-    request: ToolCallRequest,
+    dispatched: Settled,
     outcome: ToolOutcome,
 ) -> Result<ToolOutcome, String> {
     let Some(read) = read_kind(mode, &outcome) else {
@@ -3391,13 +3694,27 @@ async fn settle_unknown(
     if read.kind != OutcomeKind::Unknown || read.derived {
         return Ok(outcome);
     }
+    let Settled { request, capture } = dispatched;
     let tool = request.call.name.clone();
-    let answer = match read.unknown.filter(|unknown| unknown.reconcilable) {
-        Some(unknown) => reconcile_call(ctx, ReconcileRequest::new(request, unknown)).await?,
-        None => Found::Unresolved,
+    let (answer, undo) = match read.unknown.filter(|unknown| unknown.reconcilable) {
+        Some(unknown) => {
+            // A phase 3 request carries the recorded capture. Any other
+            // request keeps its phase 2 bytes (issue #3042).
+            let request = ReconcileRequest::new(request, unknown);
+            let request = match capture {
+                Some(capture) => request.with_capture(capture),
+                None => request,
+            };
+            reconcile_call(ctx, request).await?
+        }
+        None => (Found::Unresolved, None),
     };
     let max = max_tool_result_bytes(task.request_cap());
-    Ok(merged(outcome, answer, &tool, max))
+    let mut merged = merged(outcome, answer, &tool, max);
+    // Only a result that the `IfPresent` rule proved present keeps a token
+    // (V19). Any other result has none, so the call is P.
+    merged.undo = undo;
+    Ok(merged)
 }
 
 /// Run one `agent_tool_reconcile` activity and read its answer (issue
@@ -3410,28 +3727,544 @@ async fn settle_unknown(
 ///
 /// Returns an engine error that is not a failed reconcile, such as a
 /// cancel.
-async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Result<Found, String> {
+async fn reconcile_call(
+    ctx: &WorkflowContext,
+    request: ReconcileRequest,
+) -> Result<(Found, Option<Box<UndoToken>>), String> {
     let input = serde_json::to_value(&request).map_err(|err| err.to_string())?;
     let name = agent_tool_reconcile_info().name;
     let fits = ctx
         .side_effect(RECONCILE_FITS, || ctx.activity_input_fits(name, &input))
         .map_err(|err| err.to_string())?;
     if !fits {
-        return Ok(Found::Unresolved);
+        return Ok((Found::Unresolved, None));
     }
     match ctx
         .execute_activity::<_, serde_json::Value>(&agent_tool_reconcile_info(), input)
         .await
     {
-        Ok(result) => Ok(found(result)),
+        Ok(result) => Ok(found_with_undo(result)),
         Err(
             HarvestError::ActivityFailed { .. }
             | HarvestError::Timeout { .. }
             | HarvestError::PayloadTooLarge { .. }
             | HarvestError::PayloadTooDeep { .. },
-        ) => Ok(Found::Unresolved),
+        ) => Ok((Found::Unresolved, None)),
         Err(other) => Err(other.to_string()),
     }
+}
+
+/// Adds the note of a live undo to the transcript before a turn.
+///
+/// A run that passed the phase 3 patch reads the undo signal of each entry
+/// of its registry before a turn (issue #3041). The note of an undo then
+/// reaches the model in this turn. An empty registry reads no signal, so a
+/// run with no token records nothing new. A `Shadow` run keeps no registry
+/// and reads no signal, so its undo never acts (issue #3052).
+///
+/// # Errors
+///
+/// Returns the error of [`live_undo`].
+async fn add_undo_note(
+    ctx: &WorkflowContext,
+    waits: UndoWaits,
+    progress: &mut Progress,
+    tree: &mut Tree,
+) -> Result<(), String> {
+    if tree.mode.acts()
+        && !tree.registry.is_empty()
+        && let Some(note) = live_undo(ctx, tree, progress, waits).await?
+    {
+        progress
+            .messages
+            .push(ChatMessage::text(ChatRole::User, note));
+    }
+    Ok(())
+}
+
+/// Read the undo signal of each entry of the registry of `tree`, then undo
+/// the suffix back to the oldest named step (issue #3041).
+///
+/// Returns the fixed-text note for the model, or `None` when no request
+/// arrived. Several requests in one read take the oldest named step, so
+/// their suffix covers each of them. A payload that does not decode as an
+/// [`UndoRequest`] undoes nothing. The note never holds the requester.
+///
+/// The registry of a durable op also holds the undo names of the workspace
+/// tokens that an earlier `retain` ended (issue #3043). An undo of one of
+/// them gets `Expired`, and nothing moves.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain or of a cancel.
+async fn live_undo(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    progress: &mut Progress,
+    waits: UndoWaits,
+) -> Result<Option<String>, String> {
+    let mut asked = Vec::new();
+    for (index, name) in tree.registry.names() {
+        if undo_asked(ctx, &name)? {
+            asked.push(index);
+        }
+    }
+    let mut expired = Vec::new();
+    for name in tree.registry.expired().to_vec() {
+        if undo_asked(ctx, &name)? {
+            expired.extend(Registry::expired_line(&name));
+        }
+    }
+    // A name in a committed unit gets its own refusal. It never refuses
+    // the names of the open unit (V22).
+    let (named, committed) = tree.registry.anchor(&asked, &tree.unit);
+    let refused: Vec<NoteLine> = committed
+        .into_iter()
+        .filter_map(|index| tree.registry.entry(index))
+        .map(|entry| NoteLine::of(entry, CompensationStatus::refused(UNIT_COMMITTED)))
+        .collect();
+    let (mut lines, stopped) = match named {
+        Some(named) => compensate_suffix(ctx, tree, progress, named, waits).await?,
+        None if expired.is_empty() && refused.is_empty() => return Ok(None),
+        None => (Vec::new(), false),
+    };
+    lines.extend(refused);
+    lines.extend(expired);
+    Ok(Some(undo_note(&lines, stopped)))
+}
+
+/// Drain the undo signal `name`. Returns whether a request that decodes
+/// arrived.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+fn undo_asked(ctx: &WorkflowContext, name: &str) -> Result<bool, String> {
+    let mut asked = false;
+    for payload in ctx.drain_signals_raw(name).map_err(|err| err.to_string())? {
+        if serde_json::from_value::<UndoRequest>(payload).is_ok() {
+            asked = true;
+        } else {
+            tracing::warn!(signal = %name, "an undo payload that does not decode undoes nothing");
+        }
+    }
+    Ok(asked)
+}
+
+/// Compensate each open token of `tree` at a probe end or a fork end
+/// (issue #3041). The suffix runs back to the oldest open token of the
+/// open unit. A token of a committed unit keeps its effect.
+///
+/// # Errors
+///
+/// Returns the engine error of a cancel.
+async fn end_compensation(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    progress: &mut Progress,
+    waits: UndoWaits,
+) -> Result<(), String> {
+    // A committed unit admits no backward undo, so the suffix starts in the
+    // open unit (V22).
+    let Some(oldest) = tree.registry.oldest_open_in(&tree.unit) else {
+        return Ok(());
+    };
+    let (lines, _) = compensate_suffix(ctx, tree, progress, oldest, waits).await?;
+    for line in &lines {
+        tracing::info!(
+            call = %line.call_id,
+            status = ?line.status,
+            "the end of a speculative run compensated a call"
+        );
+    }
+    Ok(())
+}
+
+/// Run each readback that the registry of `tree` queued (issue #3042).
+///
+/// A `NotLanded` of a token with no remote fence proves nothing for good,
+/// because a late forward can still land. The workflow waits one durable
+/// timer of [`READBACK_SECS`], then runs `agent_tool_compensate` again for
+/// each queued entry. The tool reads the target again. A late landing is
+/// compensated. Any status that is not a success escalates: the run logs it
+/// as a warning for a person.
+///
+/// The fold of the token does not change, so no pass compensates it again.
+///
+/// # Errors
+///
+/// Returns the engine error of the timer or of a cancel.
+async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Result<(), String> {
+    let due = tree.registry.take_readbacks();
+    if due.is_empty() {
+        return Ok(());
+    }
+    ctx.timer(&format!("{READBACK_TIMER}:{run_id}"), READBACK_SECS)
+        .await
+        .map_err(|err| err.to_string())?;
+    let root = ctx.execution_id().to_string();
+    for index in due {
+        let Some(entry) = tree.registry.entry(index).cloned() else {
+            continue;
+        };
+        let status = compensate_entry(ctx, &root, &entry).await?;
+        if kernel::compensated(status.kernel()) {
+            tracing::info!(call = %entry.call_id, status = ?status, "a readback settled a call");
+        } else {
+            tracing::warn!(
+                call = %entry.call_id,
+                status = ?status,
+                "a readback needs a person: a late landing may stay"
+            );
+        }
+        tree.registry.record_readback(index, &status);
+    }
+    Ok(())
+}
+
+/// Run the newest-first pass of an undo back to the entry at `named` (V22,
+/// issue #3041).
+///
+/// [`Registry::plan`] refuses the whole undo after a pivot. Otherwise the
+/// pass reads the suffix newest first:
+///
+/// - a settled token runs no compensate again (V20). Its recorded status
+///   stands;
+/// - a token with no bound gives `Expired` and runs nothing (V21);
+/// - each other token runs one `agent_tool_compensate` activity. Its input
+///   holds refs only, with this execution as the root.
+///
+/// A step with a workspace link walks down the head chain with a
+/// [`HeadWalk`] (issue #3043). Its link must end at the head that the walk
+/// expects, or the step gets [`NOT_TAIL`] and runs nothing. A link alone
+/// gives `Restored`. A step with a token as well restores its link only
+/// when its inverse succeeds. After the pass the head moves once, to the
+/// head before the oldest restored link. No activity runs for it, because
+/// history is the fence of the workspace: the drained signal and the
+/// recorded results rebuild the move on replay.
+///
+/// A step with a harness-held undo puts the state of `progress` back to
+/// its before-image (issue #3044). No activity runs for it either.
+///
+/// The pass stops at the first status that is not a success. Returns the
+/// line of each step that the pass reached, newest first, and whether it
+/// stopped before the end of the suffix.
+///
+/// # Errors
+///
+/// Returns the engine error of a cancel.
+async fn compensate_suffix(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    progress: &mut Progress,
+    named: usize,
+    waits: UndoWaits,
+) -> Result<(Vec<NoteLine>, bool), String> {
+    let steps = match tree.registry.plan(named, &tree.unit) {
+        Plan::Steps(steps) => steps,
+        Plan::Refused(status) => {
+            let lines = tree
+                .registry
+                .entry(named)
+                .map(|entry| NoteLine::of(entry, status))
+                .into_iter()
+                .collect();
+            return Ok((lines, false));
+        }
+    };
+    let root = ctx.execution_id().to_string();
+    let total = steps.len();
+    let mut lines = Vec::with_capacity(total);
+    let mut pass = Pass::Running;
+    let head = progress
+        .workspace
+        .as_ref()
+        .and_then(|mount| mount.head.clone());
+    let mut walk = HeadWalk::new(head);
+    for index in steps {
+        if !kernel::pass_runs(pass) {
+            break;
+        }
+        let Some(entry) = tree.registry.entry(index).cloned() else {
+            continue;
+        };
+        let status = if let Some(settled) = tree.registry.settled(index) {
+            settled
+        } else {
+            let status =
+                suffix_step(ctx, &root, &entry, (&mut walk, &mut *progress), waits).await?;
+            tree.registry.record(index, &status);
+            status
+        };
+        pass = kernel::pass_step(pass, status.kernel());
+        lines.push(NoteLine::of(&entry, status));
+    }
+    // One head move for the whole suffix (issue #3043).
+    if let Some(mount) = progress.workspace.as_mut()
+        && walk.moved()
+    {
+        mount.head = walk.into_head();
+    }
+    let stopped = !kernel::pass_runs(pass) && lines.len() < total;
+    Ok((lines, stopped))
+}
+
+/// The status of one open step of a pass, and its link on `walk` (issue
+/// #3043).
+///
+/// A link that does not end at the head that the walk expects gives
+/// [`NOT_TAIL`], and no inverse runs. A token runs its inverse, or gives
+/// `Expired` with no bound. A link alone gives `Restored`. A link is
+/// restored only when the status of the step is a success.
+///
+/// # Errors
+///
+/// Returns the engine error of a cancel.
+async fn suffix_step(
+    ctx: &WorkflowContext,
+    root: &str,
+    entry: &RegistryEntry,
+    (walk, progress): (&mut HeadWalk, &mut Progress),
+    waits: UndoWaits,
+) -> Result<CompensationStatus, String> {
+    if let Some(link) = &entry.link
+        && !walk.admits(link)
+    {
+        return Ok(CompensationStatus::refused(NOT_TAIL));
+    }
+    // A harness-held undo restores workflow state, with no activity
+    // (issue #3044).
+    if let Some(held) = &entry.held {
+        return Ok(restore_held(progress, held));
+    }
+    let status = match (entry.token, entry.bounded) {
+        (true, true) => compensate_waiting(ctx, root, entry, waits, progress).await?,
+        (true, false) => CompensationStatus::Expired,
+        (false, _) => CompensationStatus::Restored,
+    };
+    if let Some(link) = &entry.link
+        && kernel::compensated(status.kernel())
+    {
+        walk.restore(link);
+    }
+    Ok(status)
+}
+
+/// Restore the state that a `Clean` built-in changed to its before-image
+/// `held` (issue #3044).
+///
+/// - The state of an inline child ended with the child. So an entry of
+///   another run is `AlreadyRestored`, and nothing changes. A child reads
+///   only its own entries, so this run never holds the state of a live
+///   parent.
+/// - A state that already equals its before-image is `AlreadyRestored`.
+/// - Any other state takes its before-image and is `Restored`.
+/// - An inline delegation holds no state. The entries of its child come
+///   after it, so the pass undid them first. It is `Restored`.
+///
+/// The restore is no event. The drained signal and the recorded calls
+/// rebuild it on replay, as for the head move of a workspace undo.
+fn restore_held(progress: &mut Progress, held: &HeldUndo) -> CompensationStatus {
+    if held.owner != progress.run_id {
+        return CompensationStatus::AlreadyRestored;
+    }
+    let changed = match &held.before {
+        Held::Followup(before) => put_back(&mut progress.followup, before),
+        Held::Notes(before) => put_back(&mut progress.reset.notes, before),
+        Held::Memory(before) => progress
+            .memory
+            .as_mut()
+            .is_some_and(|blocks| put_back(blocks, before)),
+        Held::Delegate => true,
+    };
+    if changed {
+        CompensationStatus::Restored
+    } else {
+        CompensationStatus::AlreadyRestored
+    }
+}
+
+/// Set `state` to `before`. Returns whether the state changed.
+fn put_back<T: Clone + PartialEq>(state: &mut T, before: &T) -> bool {
+    if state == before {
+        return false;
+    }
+    state.clone_from(before);
+    true
+}
+
+/// Run one `agent_tool_compensate` activity for `entry` in the tree of
+/// `root` and read its status (issue #3041).
+///
+/// A failed, timed-out or unscheduled activity, and a result that does not
+/// decode, read as `InDoubt`. The inverse may have landed, so the token
+/// settles and no compensate runs again.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed activity, such as a cancel.
+async fn compensate_entry(
+    ctx: &WorkflowContext,
+    root: &str,
+    entry: &RegistryEntry,
+) -> Result<CompensationStatus, String> {
+    let request = CompensateRequest::new(root, CallRef::new(root, entry.step, &entry.call_id));
+    Ok(run_compensate(ctx, request).await?.status)
+}
+
+/// Run one `agent_tool_compensate` activity for `request` and read its
+/// result (issue #3041).
+///
+/// A failed, timed-out or unscheduled activity, and a result that does not
+/// decode, read as `InDoubt`, and never as parked.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed activity, such as a cancel.
+async fn run_compensate(
+    ctx: &WorkflowContext,
+    request: CompensateRequest,
+) -> Result<Compensated, String> {
+    let in_doubt = Compensated::new(CompensationStatus::InDoubt);
+    match ctx
+        .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
+        .await
+    {
+        Ok(result) => Ok(serde_json::from_value::<Compensated>(result).unwrap_or(in_doubt)),
+        Err(
+            HarvestError::ActivityFailed { .. }
+            | HarvestError::Timeout { .. }
+            | HarvestError::PayloadTooLarge { .. }
+            | HarvestError::PayloadTooDeep { .. },
+        ) => Ok(in_doubt),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// Whether a live run can wait for a person to connect an account, and
+/// how (issue #3050).
+#[derive(Debug, Clone, Copy)]
+struct UndoWaits {
+    /// A person can answer: the run is no probe, and it is not unattended.
+    can_wait: bool,
+    /// The run is a segment of a durable agent, so an interrupt ends a wait.
+    live: bool,
+    /// How long one wait lasts, in seconds.
+    timeout_secs: u64,
+}
+
+impl UndoWaits {
+    /// The waits of `run`. They follow the rule of a forward call.
+    const fn of(run: Run<'_>) -> Self {
+        Self {
+            can_wait: run.task.probe.is_none() && !run.task.unattended,
+            live: run.live,
+            timeout_secs: run.task.authorization_timeout_secs,
+        }
+    }
+}
+
+/// Compensate `entry` in the tree of `root`, and wait for a person when
+/// the inverse needs a connected account (issue #3050).
+///
+/// The inverse runs under the recorded principal of the forward call. When
+/// it raises `authorization_required`, a run that `waits` lets wait parks
+/// on [`undo_authorization_name`] of the call. The harness sends the
+/// notice to the end user of the forward call. `Connected` runs the
+/// inverse again on a new activity. The tool asks before it acts, so the
+/// re-run never runs an inverse twice (V13). The kernel bounds the waits.
+///
+/// A run that cannot wait records `NeedsAuthorization`, and so does any
+/// other end of a wait. That status leaves the token open. An interrupt
+/// of a durable agent ends the wait and marks the op as interrupted.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed activity, such as a cancel.
+async fn compensate_waiting(
+    ctx: &WorkflowContext,
+    root: &str,
+    entry: &RegistryEntry,
+    waits: UndoWaits,
+    progress: &mut Progress,
+) -> Result<CompensationStatus, String> {
+    let call = CallRef::new(root, entry.step, &entry.call_id);
+    let mut wait = 0;
+    loop {
+        let parks = authorization::ask_step(wait, waits.can_wait) == AskStep::Wait;
+        let park = parks.then(|| UndoPark::new(wait, waits.timeout_secs));
+        // The registry queues a readback for an unfenced `NotLanded`, so
+        // the harness keeps its remote copies (issue #3042).
+        let request = CompensateRequest::new(root, call.clone())
+            .with_park(park)
+            .with_readback_follows(true);
+        let ended = run_compensate(ctx, request).await?;
+        if !(ended.parked && parks && authorization_gate(ctx)?) {
+            return Ok(ended.status);
+        }
+        let name = undo_authorization_name(&call, wait);
+        let (end, _) = await_answer(ctx, waits.live, &name, waits.timeout_secs).await?;
+        if end == WaitEnd::Interrupted {
+            progress.interrupted = true;
+            return Ok(CompensationStatus::NeedsAuthorization);
+        }
+        match authorization::resume_step(end) {
+            ResumeStep::Retry => wait = wait.saturating_add(1),
+            ResumeStep::Refuse => return Ok(CompensationStatus::NeedsAuthorization),
+        }
+    }
+}
+
+/// Run one `agent_tool_capture` activity for `request` and read its result
+/// (issue #3036).
+///
+/// Returns the recorded capture, or the outcome of a refused call. An
+/// input over the caps, an activity error, a timeout and an undecodable
+/// result each refuse the capture. None of them fails the run, and the
+/// call runs nothing. The capture holds a before-image, so the workflow
+/// never runs a call whose capture it could not record.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed capture, such as a cancel.
+///
+/// # Panics
+///
+/// Panics on a capture result of a newer binary (hub M7). See
+/// [`read_capture`].
+async fn capture_call(
+    ctx: &WorkflowContext,
+    request: &ToolCallRequest,
+) -> Result<Result<Classified, ToolOutcome>, String> {
+    let input =
+        serde_json::to_value(CaptureRequest::new(request.clone())).map_err(|e| e.to_string())?;
+    let name = agent_tool_capture_info().name;
+    let fits = ctx
+        .side_effect(CAPTURE_FITS, || ctx.activity_input_fits(name, &input))
+        .map_err(|err| err.to_string())?;
+    if !fits {
+        return Ok(Err(ToolOutcome::error(&refusal_text(CAPTURE_TOO_LARGE))));
+    }
+    let code = match ctx
+        .execute_activity::<_, serde_json::Value>(&agent_tool_capture_info(), input)
+        .await
+    {
+        Ok(result) => match serde_json::from_value::<Captured>(result) {
+            Ok(captured) => match read_capture(captured) {
+                Ok(classified) => return Ok(Ok(classified)),
+                Err(code) => code,
+            },
+            Err(_) => CAPTURE_FAILED.to_owned(),
+        },
+        Err(
+            HarvestError::ActivityFailed { .. }
+            | HarvestError::Timeout { .. }
+            | HarvestError::PayloadTooLarge { .. }
+            | HarvestError::PayloadTooDeep { .. },
+        ) => CAPTURE_FAILED.to_owned(),
+        Err(other) => return Err(other.to_string()),
+    };
+    Ok(Err(ToolOutcome::error(&refusal_text(&code))))
 }
 
 /// Run one tool-call activity. A call that asks for an authorization waits,
@@ -3445,18 +4278,24 @@ async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Res
 ///
 /// `request` ends as the request of the last dispatch, with its connect
 /// waits. A reconcile repeats that request (issue #3023).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one input of the dispatch; a struct would only rename them"
+)]
 async fn authorized_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
     mode: RevRun,
+    route: Route,
     request: &mut ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let can_wait = task.probe.is_none() && !task.unattended;
     loop {
-        let (outcome, path) = dispatch(ctx, run, progress, slot, mode, request.clone()).await?;
+        let dispatched = Dispatched { slot, mode, route };
+        let (outcome, path) = dispatch(ctx, run, progress, dispatched, request.clone()).await?;
         let Some(asked) = outcome.authorization.clone() else {
             return Ok((outcome, path));
         };
@@ -3505,14 +4344,14 @@ async fn dispatch(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
-    slot: Slot<'_>,
-    mode: RevRun,
+    dispatched: Dispatched<'_>,
     request: ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
+    let Dispatched { slot, mode, route } = dispatched;
     if run.live && slot.interruptible {
         let winner = ctx
             .race()
-            .activity(&agent_tool_call_info(), request)
+            .activity(&route.info(), request)
             .signal(INTERRUPT_SIGNAL)
             .run()
             .await
@@ -3524,8 +4363,39 @@ async fn dispatch(
         progress.interrupted = true;
         return Ok((interrupted_call(mode, slot.class), Path::Interrupted));
     }
-    let outcome = call_tool(ctx, request).await?;
+    let outcome = call_tool(ctx, route, request).await?;
     Ok((adopt_workspace(progress, outcome), Path::Ran))
+}
+
+/// The facts of one dispatch that do not change across its connect waits.
+#[derive(Clone, Copy)]
+struct Dispatched<'a> {
+    /// Where the call sits.
+    slot: Slot<'a>,
+    /// The mode of the tree.
+    mode: RevRun,
+    /// The activity that runs the call (issue #3037).
+    route: Route,
+}
+
+/// The activity that runs one call (issue #3037).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `agent_tool_call`.
+    Call,
+    /// `agent_tool_effect`: a call with a capture, a precondition or an
+    /// undo intent. Only a run that passed the phase 3 patch takes it.
+    Effect,
+}
+
+impl Route {
+    /// The activity of the route.
+    fn info(self) -> ActivityInfo {
+        match self {
+            Self::Call => agent_tool_call_info(),
+            Self::Effect => agent_tool_effect_info(),
+        }
+    }
 }
 
 /// One connect wait of one call (issue #2954).
@@ -3576,7 +4446,6 @@ async fn await_authorization(
         wait.waits,
         &wait.call.id,
     );
-    let timeout = Duration::from_secs(task.authorization_timeout_secs);
     let parked = ParkedAuthorization {
         run_id: RunId::new(progress.run_id.clone()),
         execution_id: ctx.execution_id(),
@@ -3602,7 +4471,24 @@ async fn await_authorization(
                 .await,
         )?;
     }
-    let payload = if run.live {
+    await_answer(ctx, run.live, &name, task.authorization_timeout_secs).await
+}
+
+/// Wait for the answer to the connect wait `name`, for at most
+/// `timeout_secs` seconds, and read how the wait ended (issues #2954 and
+/// #3050).
+///
+/// Returns how the wait ended, and the text for the model when the call
+/// does not run again. A `live` run, a durable agent, also races an
+/// interrupt and shows the status `waiting_authorization`.
+pub(crate) async fn await_answer(
+    ctx: &WorkflowContext,
+    live: bool,
+    name: &str,
+    timeout_secs: u64,
+) -> Result<(WaitEnd, String), String> {
+    let timeout = Duration::from_secs(timeout_secs);
+    let payload = if live {
         let status = |name: &str| {
             let attrs = [("agent_status".to_owned(), Some(serde_json::json!(name)))];
             if let Err(err) = ctx.upsert_search_attrs(attrs) {
@@ -3612,7 +4498,7 @@ async fn await_authorization(
         status("waiting_authorization");
         let winner = ctx
             .race()
-            .signal(&name)
+            .signal(name)
             .signal(INTERRUPT_SIGNAL)
             .timer(timeout)
             .run()
@@ -3625,7 +4511,7 @@ async fn await_authorization(
             _ => None,
         }
     } else {
-        ctx.receive_signal_timeout(&name, timeout)
+        ctx.receive_signal_timeout(name, timeout)
             .await
             .map_err(|err| err.to_string())?
     };
@@ -3641,10 +4527,7 @@ async fn await_authorization(
         ),
         Decision::TimedOut => (
             WaitEnd::TimedOut,
-            format!(
-                "no answer arrived within {}s",
-                task.authorization_timeout_secs
-            ),
+            format!("no answer arrived within {timeout_secs}s"),
         ),
     })
 }
@@ -3728,13 +4611,15 @@ const WORKSPACE_CALL_RUNS: u32 = 3;
 /// after the tool ran is an error only for a confined tool (issue #3019).
 /// Any other tool may have acted outside the workspace, so the activity
 /// returns its output with a not-saved note instead.
-async fn call_tool(ctx: &WorkflowContext, request: ToolCallRequest) -> Result<ToolOutcome, String> {
+async fn call_tool(
+    ctx: &WorkflowContext,
+    route: Route,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
     let mut runs = 1;
+    let info = route.info();
     loop {
-        match ctx
-            .execute_activity(&agent_tool_call_info(), request.clone())
-            .await
-        {
+        match ctx.execute_activity(&info, request.clone()).await {
             Ok(outcome) => return Ok(outcome),
             Err(err)
                 if runs < WORKSPACE_CALL_RUNS
@@ -3900,7 +4785,10 @@ async fn delegate(
         agent: Some(&child_agent),
         live: run.live,
     };
+    // The child reads only its own registry entries (issue #3044).
+    let parent_floor = tree.registry.enter_child();
     let ended = boxed_run_segment(ctx, child_run, &mut child, tree, &child_task.input).await;
+    tree.registry.leave_child(parent_floor);
     // The child counted its own calls in the shared tree. Its fan-out
     // children counted in their reports, and a failed child keeps them.
     progress.merge_rev(Some(&child.delegated_rev));
@@ -3966,6 +4854,8 @@ fn inline_outcome(
         irreversible: Vec::new(),
         kind: None,
         unknown: None,
+        undo: None,
+        violations: Vec::new(),
     };
     let ended = if completed {
         Made::Acted
@@ -4473,6 +5363,8 @@ fn merge_child(
         irreversible: Vec::new(),
         kind: None,
         unknown: None,
+        undo: None,
+        violations: Vec::new(),
     }
 }
 
@@ -4736,6 +5628,8 @@ fn peer_outcome(
                     irreversible: Vec::new(),
                     kind: None,
                     unknown: None,
+                    undo: None,
+                    violations: Vec::new(),
                 }
             }
         }
@@ -4772,6 +5666,8 @@ fn peer_outcome(
                     irreversible: Vec::new(),
                     kind: None,
                     unknown: None,
+                    undo: None,
+                    violations: Vec::new(),
                 }
             } else {
                 ToolOutcome::error(&missing.legacy(&peer.name))
@@ -5032,6 +5928,8 @@ fn refused(refusal: Refusal, peer: &str) -> ToolOutcome {
         irreversible: Vec::new(),
         kind: None,
         unknown: None,
+        undo: None,
+        violations: Vec::new(),
     }
 }
 
@@ -5226,6 +6124,44 @@ pub(crate) async fn tool_call_in(
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
 
+/// One guarded write, as an activity (issue #3037).
+///
+/// The workflow sends a call here only under the phase 3 patch. The call
+/// must hold a capture, a precondition or an undo intent (M6). It
+/// runs once, as [`agent_tool_call`] does. The tool runs
+/// [`Tool::execute_effect`](crate::Tool::execute_effect) with the
+/// precondition of the request, and echoes it.
+///
+/// An old worker has no handler for this activity. It releases the task by
+/// capability miss, so it never runs the write unguarded (R12). Past the
+/// redelivery budget the task fails, and so does the run.
+///
+/// # Errors
+///
+/// Returns an error only when no harness is installed.
+#[activity(start_to_close = "10m", retry = RetryPolicy::fixed(1, Duration::ZERO))]
+pub async fn agent_tool_effect(
+    ctx: &ActivityContext,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
+    tool_effect_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_effect`] on `harness`, as [`tool_call_in`] is.
+pub(crate) async fn tool_effect_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let call =
+        harness.tool_effect_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
 /// The reconcile of one call whose outcome is unknown, as an activity
 /// (issue #3023).
 ///
@@ -5265,6 +6201,108 @@ pub(crate) async fn tool_reconcile_in(
     let call = harness.tool_reconcile(request, cancel.clone(), deadline);
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
+
+/// The capture of one call before it runs, as an activity (issue #3036).
+///
+/// The workflow runs it after the approval gate and before the dispatch,
+/// only under the phase 3 patch and only for a tool that captures. It
+/// repeats the harness checks, then asks the tool. A transient failure runs
+/// again with an exponential backoff. The workflow reads a failed capture
+/// as a refusal, so the call runs nothing.
+///
+/// # Errors
+///
+/// Returns an error when no harness is installed, and a retryable error
+/// for a transient failure of the capture.
+#[activity(
+    start_to_close = "2m",
+    retry = RetryPolicy::exponential(CAPTURE_ATTEMPTS, Duration::from_secs(1))
+)]
+pub async fn agent_tool_capture(
+    ctx: &ActivityContext,
+    request: CaptureRequest,
+) -> Result<Captured, String> {
+    tool_capture_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_capture`] on `harness`, as [`tool_call_in`]
+/// is.
+pub(crate) async fn tool_capture_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: CaptureRequest,
+) -> Result<Captured, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let call = harness.tool_capture(request, cancel.clone(), deadline);
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
+/// The compensation of one undo token, as an activity (issue #3038).
+///
+/// The registry of issue #3041 and the run `agent_compensation` of issue
+/// #3048 schedule it. Its input holds refs only. The harness reads the
+/// recorded forward call through its undo source and checks the token.
+/// The inverse then runs under the recorded principal of the forward
+/// call. The activity returns a status with a fixed code, never tool text.
+///
+/// The harness gets the earlier starts of the activity. A re-dispatch of an
+/// inverse that is not idempotent gives `InDoubt` and runs nothing (V20).
+/// Only an inverse that the token declares idempotent fails with a
+/// retryable error, so only it uses the retry policy. Each other failure
+/// gives `InDoubt` with no retry.
+///
+/// An old worker has no handler for this activity. It releases the task by
+/// capability miss, so it never runs an inverse.
+///
+/// # Errors
+///
+/// Returns an error when no harness is installed, and a retryable error for
+/// a transient failure of an idempotent inverse.
+#[activity(
+    start_to_close = "10m",
+    retry = RetryPolicy::exponential(COMPENSATE_ATTEMPTS, Duration::from_secs(1))
+)]
+pub async fn agent_tool_compensate(
+    ctx: &ActivityContext,
+    request: CompensateRequest,
+) -> Result<Compensated, String> {
+    tool_compensate_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_compensate`] on `harness`, as [`tool_call_in`]
+/// is.
+pub(crate) async fn tool_compensate_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: CompensateRequest,
+) -> Result<Compensated, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    // The run that waits for a connect answer is the run of this activity,
+    // never a run that the input names (issue #3050).
+    let caller = Caller {
+        execution_id: ctx.execution_id(),
+        agent_id: (ctx.workflow_type() == AGENT_WORKFLOW_NAME)
+            .then(|| AgentId::parse(ctx.workflow_id()).ok())
+            .flatten(),
+    };
+    let attempt = Attempt {
+        cancel: cancel.clone(),
+        deadline,
+        earlier_starts: ctx.earlier_starts(),
+    };
+    let call = harness.tool_compensate_for(request, Some(caller), attempt);
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
+/// The most attempts of one capture. A capture is a read, so a retry acts
+/// on nothing.
+const CAPTURE_ATTEMPTS: u32 = 3;
 
 /// The most attempts of one reconcile. The backoff doubles from a second
 /// up to five minutes, so `schedule_to_close` ends the retries first.
@@ -5407,9 +6445,12 @@ pub async fn agent_discover_peers(
     Ok(harness(ctx)?.discover_peers(&names))
 }
 
-/// The workflows to register on a `HarvestBuilder`: `agent_loop`,
-/// `agent_heartbeat`, the durable `agent`, the strategy runs `agent_draws`,
-/// `agent_sample` and `agent_sweep`, and the pass `agent_consolidate`.
+/// The workflows to register on a `HarvestBuilder`.
+///
+/// They are `agent_loop`, `agent_heartbeat`, the durable `agent`, the
+/// strategy runs `agent_draws`, `agent_sample` and `agent_sweep`, and the
+/// pass `agent_consolidate`. The post-terminal undo `agent_compensation`
+/// joins them (issue #3048).
 ///
 /// With the `eval` feature, it also holds the refine run `agent_refine`
 /// (issue #2380).
@@ -5425,6 +6466,7 @@ pub fn workflows() -> Vec<WorkflowInfo> {
         crate::sampling::agent_sweep_info(),
         crate::consolidate::agent_consolidate_info(),
         crate::consolidate_all::agent_consolidate_all_info(),
+        crate::compensation::agent_compensation_info(),
     ];
     #[cfg(feature = "eval")]
     list.push(crate::refine::agent_refine_info());
@@ -5439,6 +6481,11 @@ pub fn activities() -> Vec<ActivityInfo> {
         agent_model_turn_info(),
         agent_tool_call_info(),
         agent_tool_reconcile_info(),
+        agent_tool_capture_info(),
+        agent_tool_effect_info(),
+        agent_tool_compensate_info(),
+        crate::compensation::agent_compensation_admit_info(),
+        crate::compensation::agent_compensation_close_info(),
         agent_memory_snapshot_info(),
         agent_deliver_info(),
         agent_approval_notice_info(),
@@ -5618,6 +6665,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let (attended, waivers) = segment_gate(&task, shadow, false, ReportSource::Run);
         assert!(attended);
@@ -5644,6 +6692,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let member = Member::bare(Mandate::new("clerk").tools(["email"]));
         let run = Run {
@@ -6027,6 +7076,8 @@ mod tests {
             violations: 0,
             unresolved: Unresolveds::new(),
             shadow_pending: Unresolveds::new(),
+            registry: Registry::default(),
+            accepted: None,
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -6047,6 +7098,8 @@ mod tests {
             interruptible: Vec::new(),
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
+            compensates: Vec::new(),
         };
         let (exercised, released) = flow_after(&tree, &turn);
         assert_eq!(
@@ -6088,6 +7141,7 @@ mod tests {
         mode: RevMode::Shadow,
         vocab: 1,
         unknown_outcome: false,
+        compensation: false,
     };
 
     /// The mode of an opted-in run under an `Enforce` ceiling.
@@ -6246,6 +7300,7 @@ mod tests {
         ] {
             let mode = RevRun {
                 unknown_outcome: patched,
+                compensation: false,
                 ..SHADOW
             };
             let mut tree = bare_tree();
@@ -6275,6 +7330,7 @@ mod tests {
         };
         let mode = RevRun {
             unknown_outcome: true,
+            compensation: false,
             ..SHADOW
         };
         let mut tree = bare_tree();
@@ -6295,6 +7351,7 @@ mod tests {
         (
             RevRun {
                 unknown_outcome: true,
+                compensation: false,
                 ..SHADOW
             },
             true,
@@ -6302,6 +7359,7 @@ mod tests {
         (
             RevRun {
                 unknown_outcome: true,
+                compensation: false,
                 ..ENFORCE
             },
             true,
@@ -6384,6 +7442,7 @@ mod tests {
         };
         let mode = RevRun {
             unknown_outcome: true,
+            compensation: false,
             ..ENFORCE
         };
         let outcome = CallEnd::Denied(&reason).outcome(mode);
@@ -6496,6 +7555,7 @@ mod tests {
             };
             let mode = RevRun {
                 unknown_outcome: true,
+                compensation: false,
                 ..SHADOW
             };
             let mut tree = bare_tree();
@@ -6519,6 +7579,7 @@ mod tests {
             mode: RevMode::Enforce,
             vocab: 1,
             unknown_outcome: true,
+            compensation: false,
         };
         let mut timed_out = ToolOutcome::error("timed out");
         timed_out.kind = Some(OutcomeKind::Unknown);
@@ -6546,6 +7607,7 @@ mod tests {
             (
                 RevRun {
                     unknown_outcome: false,
+                    compensation: false,
                     ..enforce
                 },
                 &timed_out,
@@ -6554,6 +7616,7 @@ mod tests {
             (
                 RevRun {
                     unknown_outcome: true,
+                    compensation: false,
                     ..SHADOW
                 },
                 &timed_out,
@@ -6584,6 +7647,7 @@ mod tests {
         use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
         let patched = RevRun {
             unknown_outcome: true,
+            compensation: false,
             ..SHADOW
         };
         let mut timed_out = ToolOutcome::error("timed out");
@@ -6605,6 +7669,7 @@ mod tests {
         }
         assert!(!shadows(RevRun {
             unknown_outcome: true,
+            compensation: false,
             ..ENFORCE
         }));
         for (path, held) in [
@@ -6717,6 +7782,7 @@ mod tests {
         use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
         let patched = |mode: RevRun| RevRun {
             unknown_outcome: true,
+            compensation: false,
             ..mode
         };
         let unknown = |cause| {
@@ -6780,6 +7846,7 @@ mod tests {
         for mode in [SHADOW, ENFORCE] {
             let mode = RevRun {
                 unknown_outcome: true,
+                compensation: false,
                 ..mode
             };
             let failed = made::mark(
@@ -6815,6 +7882,7 @@ mod tests {
             mode: RevMode::Enforce,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let email = CallClass::new(
             ToolEffect::External,
@@ -6888,6 +7956,7 @@ mod tests {
             mode: RevMode::Enforce,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let local = CallClass::new(
             ToolEffect::Internal,
@@ -7027,6 +8096,45 @@ mod tests {
         assert_eq!((tree.violations, tree.rev.violations), (1, 1));
     }
 
+    /// Issue #3052, V23. The class of a captured call falls to its captured
+    /// class only when its precondition bound, the call ran and the target
+    /// echoed the precondition. Any other case keeps the recorded bound.
+    #[test]
+    fn only_an_enforced_precondition_lowers_the_accepted_class() {
+        use super::{Path, accepted};
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Reversibility, Violation};
+        use crate::tool::ToolEffect;
+        let bound = Bound {
+            class: Some(CallClass::new(
+                ToolEffect::Write,
+                Reversibility::Residue,
+                Basis::Declared,
+            )),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let clean = Reversibility::Clean;
+        let residue = Some(Reversibility::Residue);
+        let echoed = ToolOutcome::ok("done");
+        let mut silent = ToolOutcome::ok("done");
+        silent.violations.push(Violation::PreconditionEcho);
+        assert_eq!(accepted(slot, clean, true, &echoed, Path::Ran), Some(clean));
+        assert_eq!(accepted(slot, clean, false, &echoed, Path::Ran), residue);
+        assert_eq!(accepted(slot, clean, true, &silent, Path::Ran), residue);
+        assert_eq!(accepted(slot, clean, true, &echoed, Path::Asked), residue);
+        let raised = accepted(slot, Reversibility::Irreversible, true, &echoed, Path::Ran);
+        assert_eq!(raised, residue, "a capture never raises the bound");
+        assert_eq!(
+            accepted(Slot::round(0, 0), clean, true, &echoed, Path::Ran),
+            None
+        );
+    }
+
     /// Issue #3005. The gate reads a demoted tool at the top cell. Its
     /// waiver matches nothing, so its call counts a would-be Ask at
     /// `(External, Irreversible)`. Under `Enforce` the workflow adds that
@@ -7094,6 +8202,7 @@ mod tests {
             mode: RevMode::Enforce,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         tree.demoted.insert(
             "native:send".to_owned(),
@@ -7148,6 +8257,7 @@ mod tests {
             mode: RevMode::Enforce,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let demoted = |mode| {
             let mut tree = bare_tree();
@@ -7239,6 +8349,7 @@ mod tests {
             mode: RevMode::Enforce,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let denied = |decision: &ToolDecision| matches!(decision, ToolDecision::Deny { reason } if reason == RECEIVER_READ_ONLY);
 
@@ -7520,6 +8631,8 @@ mod tests {
             violations: 0,
             unresolved: Unresolveds::new(),
             shadow_pending: Unresolveds::new(),
+            registry: Registry::default(),
+            accepted: None,
         }
     }
 

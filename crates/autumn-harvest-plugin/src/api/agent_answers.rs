@@ -39,6 +39,7 @@ use super::state::HarvestApiState;
 use super::workflow_bodies::SignalQuery;
 use autumn_harvest::audit::OP_WORKFLOW_AGENT_ANSWER;
 use autumn_harvest::types::ExecutionId;
+use autumn_harvest_agent::reversibility::UndoRequest;
 use autumn_harvest_agent::{
     AnswerKind, Approval, AuthorizationAnswer, ClearTarget, DemotionClear, ReconcileAnswer,
     ReconcileVerdict,
@@ -328,6 +329,56 @@ pub(super) async fn answer_reconcile_by_id(
     answer_route_request(&api_state, request, &headers).await
 }
 
+/// `POST /workflows/{id}/agent-answers/undo/{signal_name}`.
+///
+/// It delivers an [`UndoRequest`] under a `tool_undo:` name (issue #3045).
+/// The route stamps its audit actor as `requested_by`. The run reads the
+/// request before its next turn, and undoes the suffix back to the call.
+pub(super) async fn answer_undo(
+    Extension(api_state): Extension<HarvestApiState>,
+    Path((id, signal_name)): Path<(String, String)>,
+    Query(query): Query<SignalQuery>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let target = AnswerTarget::Execution(id);
+    let request = api_request(
+        AnswerKind::Undo,
+        target,
+        signal_name,
+        query,
+        &headers,
+        payload,
+    );
+    answer_route_request(&api_state, request, &headers).await
+}
+
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}`.
+///
+/// The by-id form of [`answer_undo`]. A durable agent changes its execution
+/// id at continue-as-new, so this is the form an operator uses for it.
+pub(super) async fn answer_undo_by_id(
+    Extension(api_state): Extension<HarvestApiState>,
+    Path((workflow_name, workflow_id, signal_name)): Path<(String, String, String)>,
+    Query(query): Query<SignalQuery>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let target = AnswerTarget::BusinessId {
+        workflow_name,
+        workflow_id,
+    };
+    let request = api_request(
+        AnswerKind::Undo,
+        target,
+        signal_name,
+        query,
+        &headers,
+        payload,
+    );
+    answer_route_request(&api_state, request, &headers).await
+}
+
 /// The route of an audit row: the template, with the decoded signal name.
 ///
 /// `NewAuditRecord` has no field for a signal name. So the name takes the
@@ -340,8 +391,9 @@ pub fn audited_route(template: &str, signal_name: &str) -> String {
 ///
 /// The route delivers the encoded form. So the agent reads exactly the
 /// value that the route checked. A demotion clear gets `actor` as its
-/// `cleared_by`, and a reconcile answer gets it as its `answered_by`. Each
-/// overwrites any value that the client sent.
+/// `cleared_by`, a reconcile answer gets it as its `answered_by`, and an
+/// undo request gets it as its `requested_by`. Each overwrites any value
+/// that the client sent.
 fn decode_answer(kind: AnswerKind, payload: Value, actor: &str) -> Result<Value, String> {
     match kind {
         AnswerKind::Approval => canonical::<Approval>(payload, "Approval"),
@@ -350,7 +402,20 @@ fn decode_answer(kind: AnswerKind, payload: Value, actor: &str) -> Result<Value,
         }
         AnswerKind::Demotion => decode_clear(payload, actor),
         AnswerKind::Reconcile => decode_reconcile(payload, actor),
+        AnswerKind::Undo => decode_undo(payload, actor),
     }
+}
+
+/// An [`UndoRequest`] stamped with `actor`, encoded again (issue #3045).
+///
+/// The run keeps the actor in its history, and never shows it to the
+/// model. The route drops each field that this binary does not know, so
+/// the run reads exactly the request that the route checked.
+fn decode_undo(payload: Value, actor: &str) -> Result<Value, String> {
+    let request: UndoRequest = serde_json::from_value(payload)
+        .map_err(|error| format!("the payload is not an UndoRequest: {error}"))?;
+    serde_json::to_value(request.requested_by(actor))
+        .map_err(|error| format!("the payload is not an UndoRequest: {error}"))
 }
 
 /// A [`ReconcileAnswer`] stamped with `actor`, encoded again (issue #3029).
@@ -443,8 +508,8 @@ pub fn refuse_answer_kind(kind: AnswerKind, signal_name: &str) -> Option<Respons
 /// The payload of `kind` in its decoded form, or the `400` of an
 /// undecodable payload. Both backends deliver the decoded form.
 ///
-/// `actor` is the audit actor of the request. A demotion clear and a
-/// reconcile answer record it.
+/// `actor` is the audit actor of the request. A demotion clear, a
+/// reconcile answer and an undo request record it.
 pub fn decode_answer_payload(
     kind: AnswerKind,
     payload: Value,
@@ -746,6 +811,31 @@ mod tests {
                 decode_answer(AnswerKind::Reconcile, payload.clone(), "ops").is_err(),
                 "{payload}"
             );
+        }
+    }
+
+    #[test]
+    fn an_undo_request_records_the_audit_actor() {
+        for sent in [
+            json!({"requested_by": "forged", "extra": 1}),
+            json!({}),
+            json!({"requested_by": null}),
+        ] {
+            assert_eq!(
+                decode_answer(AnswerKind::Undo, sent.clone(), "ops"),
+                Ok(json!({"requested_by": "ops"})),
+                "{sent}"
+            );
+        }
+        for payload in [
+            json!("undo"),
+            json!([1]),
+            json!(null),
+            json!({"requested_by": 7}),
+        ] {
+            let error = decode_answer(AnswerKind::Undo, payload.clone(), "ops")
+                .expect_err("not an undo request");
+            assert!(error.contains("UndoRequest"), "{payload}: {error}");
         }
     }
 

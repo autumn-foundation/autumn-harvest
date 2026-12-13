@@ -396,6 +396,8 @@ fn tool_turn(name: &str, interruptible: bool) -> ModelTurn {
         interruptible: vec![interruptible],
         classes: Vec::new(),
         waived: Vec::new(),
+        captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 
@@ -413,6 +415,8 @@ fn final_turn() -> ModelTurn {
         interruptible: Vec::new(),
         classes: Vec::new(),
         waived: Vec::new(),
+        captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 

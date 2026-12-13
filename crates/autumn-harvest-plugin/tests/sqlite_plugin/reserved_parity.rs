@@ -14,11 +14,14 @@ use std::path::Path;
 
 use autumn_harvest::audit::{AGENT_ANSWER_ROUTES, CLASSIFIED_ROUTES};
 use autumn_harvest::prelude::*;
+use autumn_harvest_agent::reversibility::{
+    CallRef, NOT_ROOT, UNDO_REQUEST_TREE, compensation_workflow_id, undo_authorization_name,
+};
 use autumn_harvest_agent::{AnswerKind, RESERVED_SIGNAL_PREFIXES};
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::api::{
-    ANSWER_KIND_MISMATCH, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE, UNDECODABLE_ANSWER,
-    management_api_request_fields,
+    ANSWER_KIND_MISMATCH, INVALID_UNDO_REQUEST, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
+    UNDECODABLE_ANSWER, management_api_request_fields,
 };
 use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
@@ -58,11 +61,53 @@ async fn parked_reconcile(ctx: &WorkflowContext, _input: Value) -> Result<Value,
         .map_err(|error| error.to_string())
 }
 
-/// A workflow of the reserved type. It is registered, so each refusal
-/// replaces a start that would succeed, not a `404`.
+/// The live undo of `parked_undo` (issue #3045).
+const UNDO_WAIT: &str = "tool_undo:0:0:c1";
+
+/// Parks on a live undo, as a run drains one before its next turn, and
+/// returns the request.
 #[workflow]
-async fn agent_compensation(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
-    Ok(input)
+async fn parked_undo(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal(UNDO_WAIT)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The connect wait of `parked_undo_authorization` (issue #3050): wait 0
+/// of the compensation of call `w1` at step 1 of a run.
+fn undo_authorization_wait() -> String {
+    let call = CallRef::new("0190f5a8-0000-7000-8000-000000000001", 1, "w1");
+    undo_authorization_name(&call, 0)
+}
+
+/// Parks on the connect wait of a compensation, as a compensation whose
+/// inverse needs a connected account does, and returns the answer.
+#[workflow]
+async fn parked_undo_authorization(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal(&undo_authorization_wait())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// A workflow of the reserved type. It is registered, so each refusal
+/// replaces a start that would succeed, not a `404`. The post-terminal
+/// route starts it (issue #3049). It returns its input and the request
+/// that it reads, as the real run reads one.
+#[workflow]
+async fn agent_compensation(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let request = ctx
+        .wait_for_signal(UNDO_REQUEST_TREE)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "input": input, "request": request }))
+}
+
+/// Spawns `parked_undo` as an awaited child, so the tree has a child run.
+#[workflow]
+async fn parent_run(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw("parked_undo", json!(null))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn app(dir: &Path, profile: &str) -> TestClient {
@@ -80,7 +125,10 @@ fn plugin() -> HarvestPlugin {
             parked_approval,
             parked_authorization,
             parked_reconcile,
-            agent_compensation
+            parked_undo,
+            parked_undo_authorization,
+            agent_compensation,
+            parent_run
         ])
         .api("/harvest")
 }
@@ -500,6 +548,250 @@ async fn the_reconcile_route_stamps_the_actor_on_sqlite() {
     );
 }
 
+/// The undo route (issue #3045) refuses an approval name and each
+/// `undo_request:` name with `400`, as the authorization route refuses an
+/// `undo_request:` name. It refuses a body that is not an `UndoRequest`. A
+/// forge on the generic signal route gets `403`. Nothing is delivered. The
+/// route then delivers the request by business id, with the audit actor as
+/// `requested_by` over the value that the client sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_undo_route_stamps_the_actor_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let exec = start_parked(&client, "parked_undo", "u-1").await;
+    let request = json!({ "requested_by": "forged", "extra": 1 });
+
+    for (kind, name) in [
+        ("undo", APPROVAL_WAIT),
+        ("undo", "undo_request:tree"),
+        ("authorization", "undo_request:tree"),
+    ] {
+        let path = format!("/workflows/{exec}/agent-answers/{kind}/{name}");
+        let (status, body) = post(&client, &path, &request).await;
+        assert_eq!(status, 400, "{path}: {body}");
+        assert_eq!(body["error_code"], ANSWER_KIND_MISMATCH, "{body}");
+        assert_eq!(body["answer_kind"], kind, "{body}");
+    }
+    let base = format!("/workflows/{exec}/agent-answers/undo");
+    for undecodable in [json!("undo"), json!({ "requested_by": 7 })] {
+        let (status, body) = post(&client, &format!("{base}/{UNDO_WAIT}"), &undecodable).await;
+        assert_eq!(status, 400, "{undecodable}: {body}");
+        assert_eq!(body["error_code"], UNDECODABLE_ANSWER, "{body}");
+    }
+    let forge = format!("/workflows/{exec}/signal/{UNDO_WAIT}");
+    let (status, body) = post(&client, &forge, &request).await;
+    assert_name_refused(status, &body, "tool_undo:", false);
+    assert_eq!(body["answer_kind"], "undo", "{body}");
+    assert_eq!(
+        signals_of(&client, &exec).await,
+        0,
+        "a refusal delivers nothing"
+    );
+
+    let path = format!("/workflows/by-id/parked_undo/u-1/agent-answers/undo/{UNDO_WAIT}");
+    let (status, ack) = post(&client, &path, &request).await;
+    assert_eq!(status, 202, "{ack}");
+    assert_eq!(ack["execution_id"], exec.as_str(), "{ack}");
+    let done = super::wait_completed(&client, &exec).await;
+    assert_eq!(
+        done["output"],
+        json!({ "requested_by": "anonymous" }),
+        "the route stamps the audit actor"
+    );
+
+    let rows = audit_rows(dir.path(), "workflow.agent_answer");
+    assert_eq!(rows.len(), 6, "one row per answer request: {rows:?}");
+    let answered = rows
+        .iter()
+        .find(|row| row.status == "succeeded")
+        .expect("one row of the answer");
+    assert!(
+        answered
+            .route_or_command
+            .ends_with(&format!("/agent-answers/undo/{UNDO_WAIT}")),
+        "{answered:?}"
+    );
+}
+
+/// The acceptance row of issue #3050 on SQLite. A forged `Connected` for a
+/// parked compensation gets `403` on the signal route and on the by-id
+/// signal route, and the run stays parked. The `undo` route refuses the
+/// name, because it is an authorization name. The `authorization` route
+/// then delivers the answer, and the run resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_authorization_route_resumes_a_parked_compensation_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let exec = start_parked(&client, "parked_undo_authorization", "ua-1").await;
+    let name = undo_authorization_wait();
+    let connected = json!({ "outcome": "connected" });
+
+    let forge = format!("/workflows/{exec}/signal/{name}");
+    let (status, body) = post(&client, &forge, &connected).await;
+    assert_name_refused(status, &body, "undo_authorization:", false);
+    assert_eq!(body["answer_kind"], "authorization", "{body}");
+    let forge = format!("/workflows/by-id/parked_undo_authorization/ua-1/signal/{name}");
+    let (status, body) = post(&client, &forge, &connected).await;
+    assert_name_refused(status, &body, "undo_authorization:", true);
+    let wrong_kind = format!("/workflows/{exec}/agent-answers/undo/{name}");
+    let (status, body) = post(&client, &wrong_kind, &json!({})).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error_code"], ANSWER_KIND_MISMATCH, "{body}");
+    assert_eq!(
+        signals_of(&client, &exec).await,
+        0,
+        "a forge never reaches the parked compensation"
+    );
+    let parked = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .json::<Value>();
+    assert_eq!(parked["execution"]["state"], "RUNNING", "{parked}");
+
+    let path = format!("/workflows/{exec}/agent-answers/authorization/{name}");
+    let (status, ack) = post(&client, &path, &connected).await;
+    assert_eq!(status, 202, "{ack}");
+    assert_eq!(ack["signal_delivered"], true, "{ack}");
+    let done = super::wait_completed(&client, &exec).await;
+    assert_eq!(
+        done["output"], connected,
+        "the route resumes the compensation"
+    );
+    assert_eq!(
+        refusals(dir.path(), "workflow.signal", RESERVED_SIGNAL_NAMESPACE),
+        2
+    );
+}
+
+/// Send each refused request of the compensation route. Each one gets
+/// `400` or `404`, and starts nothing.
+async fn refuse_compensations(client: &TestClient, root: &str, child: &str, request: &Value) {
+    let unknown = autumn_harvest::types::ExecutionId::new().to_string();
+    let (status, body) = post(client, "/workflows/not-a-run/agent-compensation", request).await;
+    assert_eq!(status, 400, "{body}");
+    let path = format!("/workflows/{unknown}/agent-compensation");
+    let (status, body) = post(client, &path, request).await;
+    assert_eq!(status, 404, "{body}");
+    let path = format!("/workflows/{child}/agent-compensation");
+    let (status, body) = post(client, &path, request).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error_code"], NOT_ROOT, "{body}");
+    let path = format!("/workflows/{root}/agent-compensation");
+    for (payload, code) in [
+        (json!("undo"), UNDECODABLE_ANSWER),
+        (json!({ "requested_by": 7 }), UNDECODABLE_ANSWER),
+        (json!({}), INVALID_UNDO_REQUEST),
+        (
+            json!({ "calls": [{ "exec": "x", "step": 1, "call_id": "w1" }] }),
+            INVALID_UNDO_REQUEST,
+        ),
+    ] {
+        let (status, body) = post(client, &path, &payload).await;
+        assert_eq!(status, 400, "{payload}: {body}");
+        assert_eq!(body["error_code"], code, "{body}");
+    }
+}
+
+/// The post-terminal undo route starts a compensation on SQLite (issue
+/// #3049). It refuses a malformed id, an unknown root and a child root. It
+/// also refuses a request that does not decode or names no valid call.
+/// Each refusal writes one failed row. Then it starts the run of the tree
+/// with the input that names the root. It sends the request with the audit
+/// actor as `requested_by`. A forge on the generic routes gets `403`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_compensation_route_starts_a_compensation_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let root = start_parked(&client, "parked_undo", "comp-root").await;
+    let parent = start_parked(&client, "parent_run", "comp-parent").await;
+    let children = super::wait_for(
+        &client,
+        &format!("/harvest/workflows/{parent}/children"),
+        |body| {
+            body["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        },
+    )
+    .await;
+    let child = children["items"][0]["exec_id"].as_str().unwrap().to_owned();
+    let request = json!({
+        "calls": [{ "exec": root, "step": 1, "call_id": "w1" }],
+        "requested_by": "forged",
+        "extra": 1,
+    });
+
+    refuse_compensations(&client, &root, &child, &request).await;
+    let path = format!("/workflows/{root}/agent-compensation");
+    let listed = |client: &TestClient| {
+        let path = "/harvest/workflows?workflow_name=agent_compensation";
+        let request = client.get(path).send();
+        async move { request.await.json::<Value>() }
+    };
+    assert_eq!(listed(&client).await, json!([]), "no compensation starts");
+
+    let (status, started) = post(&client, &path, &request).await;
+    assert_eq!(status, 201, "{started}");
+    assert_eq!(started["workflow_name"], "agent_compensation", "{started}");
+    assert_eq!(
+        started["workflow_id"],
+        compensation_workflow_id(&root),
+        "{started}"
+    );
+    assert_eq!(started["started_fresh"], true, "{started}");
+    let run = started["execution_id"].as_str().unwrap().to_owned();
+    let done = super::wait_completed(&client, &run).await;
+    assert_eq!(
+        done["output"],
+        json!({
+            "input": { "root": root },
+            "request": {
+                "calls": [{ "exec": root, "step": 1, "call_id": "w1" }],
+                "requested_by": "anonymous",
+            },
+        }),
+        "the route stamps the audit actor"
+    );
+
+    let forge = format!("/workflows/{run}/signal/{UNDO_REQUEST_TREE}");
+    let (status, body) = post(&client, &forge, &request).await;
+    assert_name_refused(status, &body, "undo_request:", false);
+    let sws = json!({
+        "workflow_id": compensation_workflow_id(&root),
+        "signal_name": UNDO_REQUEST_TREE,
+        "signal_payload": request,
+    });
+    for workflow in ["agent_compensation", "parked_undo"] {
+        let path = format!("/workflows/{workflow}/signal-with-start");
+        let (status, body) = post(&client, &path, &sws).await;
+        assert_eq!(status, 403, "{workflow}: {body}");
+    }
+    assert_eq!(
+        listed(&client).await.as_array().map(Vec::len),
+        Some(1),
+        "a forge starts nothing"
+    );
+
+    let rows = audit_rows(dir.path(), "workflow.agent_answer");
+    assert_eq!(rows.len(), 8, "one row per request: {rows:?}");
+    let succeeded: Vec<_> = rows
+        .iter()
+        .filter(|row| row.status == "succeeded")
+        .collect();
+    assert_eq!(succeeded.len(), 1, "{rows:?}");
+    assert_eq!(
+        succeeded[0].route_or_command,
+        "POST /workflows/{id}/agent-compensation"
+    );
+    assert_eq!(refusals(dir.path(), "workflow.agent_answer", NOT_ROOT), 1);
+
+    let outside = tempfile::tempdir().unwrap();
+    let guarded = app(outside.path(), "test");
+    let (status, body) = post(&guarded, &path, &request).await;
+    assert_eq!(status, 401, "an anonymous caller outside dev: {body}");
+}
+
 /// The by-id authorization route reaches a run by its business id, the
 /// address of a durable agent. An unknown id gets `404` and a failed row.
 #[tokio::test(flavor = "multi_thread")]
@@ -644,6 +936,7 @@ fn answer_payload(kind: AnswerKind) -> Value {
             json!({ "target": { "kind": "native", "tool": "send", "violations": 1 } })
         }
         AnswerKind::Reconcile => json!({ "verdict": "landed" }),
+        AnswerKind::Undo => json!({}),
     }
 }
 

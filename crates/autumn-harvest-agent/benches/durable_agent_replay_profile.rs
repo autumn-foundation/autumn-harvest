@@ -218,6 +218,8 @@ fn turn(content: Vec<ContentPart>, stop: StopReason, calls: usize) -> ModelTurn 
         interruptible: vec![false; calls],
         classes: Vec::new(),
         waived: Vec::new(),
+        captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 

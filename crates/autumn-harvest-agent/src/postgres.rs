@@ -58,6 +58,7 @@ use crate::harness::AgentHarness;
 use crate::heartbeat::{HEARTBEAT_WORKFLOW_NAME, HeartbeatTask};
 use crate::mesh_control::{MESH_ATTR, MeshPause, MeshSpend, Spend};
 use crate::model::BoxFuture;
+use crate::reversibility::{SourceRead, SourceRun, UndoSource};
 use crate::types::AgentTask;
 use crate::workflow::WORKFLOW_NAME;
 
@@ -466,6 +467,79 @@ async fn signal(
     .await
 }
 
+/// Ask the compensation run of the tree of `root` to undo the calls of
+/// `request` (issue #3048).
+///
+/// It calls signal-with-start with the business id
+/// `agent_compensation:<root>` and `AllowDuplicate`. So a request attaches
+/// to the run that is in flight, and a request after its close starts a
+/// fresh run. The post-terminal route stamps `requested_by` from its audit
+/// actor. An embedder that calls this helper stamps it itself.
+///
+/// # Errors
+///
+/// Returns an error when the engine cannot record the signal.
+pub async fn undo_tree(
+    pg: &PostgresAgents,
+    root: ExecutionId,
+    request: &crate::reversibility::TreeUndoRequest,
+) -> HarvestResult<SignalWithStartOutcome> {
+    use crate::reserved::AGENT_COMPENSATION_WORKFLOW;
+    let root = root.to_string();
+    let id = crate::reversibility::compensation_workflow_id(&root);
+    let shard = live_run_of(pg, AGENT_COMPENSATION_WORKFLOW, &id)
+        .await?
+        .map_or_else(
+            || {
+                pg.router
+                    .pick_for_new_workflow(AGENT_COMPENSATION_WORKFLOW, &id)
+            },
+            |(shard, _exec)| shard,
+        );
+    let mut conn = pg.conn(shard).await?;
+    let input = serde_json::to_value(crate::reversibility::CompensationInput::new(root))?;
+    let params = SignalWithStartParams {
+        workflow_name: AGENT_COMPENSATION_WORKFLOW,
+        workflow_id: &id,
+        exec_id: ExecutionId::new_for_shard(shard),
+        input,
+        parent_id: None,
+        queue_name: &pg.queue,
+        execution_timeout: None,
+        memo: None,
+        search_attrs: None,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        trace_context: None,
+        max_execution_timeout_ceiling: None,
+        chain_execution_timeout: None,
+        max_workflow_chain_timeout_ceiling: None,
+        concurrency_key: None,
+        concurrency_limit: None,
+        concurrency_on_conflict: autumn_harvest::concurrency::ConcurrencyOnConflict::Defer,
+        signal_name: crate::reversibility::UNDO_REQUEST_TREE,
+        signal_payload: serde_json::to_value(request)?,
+        idempotency_key: None,
+        max_workflow_input_bytes: 0,
+        max_signal_payload_bytes: 0,
+        owner: None,
+        runbook_url: None,
+        severity: None,
+        context_headers: None,
+        sla: None,
+        reject_fresh_if_debounced: false,
+        workflow_retry_policy: None,
+        max_workflow_attempts_ceiling: None,
+        workflow_info: None,
+        start_source_override: None,
+        start_source_ref_override: None,
+        tenant: None,
+    };
+    signal_with_start_workflow_execution_with_metrics_and_codecs(
+        &mut conn, params, None, None, &pg.codecs,
+    )
+    .await
+}
+
 /// The running execution of the agent `id`, if it has one.
 ///
 /// It reads each physical database once. When two databases each hold a live
@@ -488,12 +562,22 @@ async fn live_run(
     pg: &PostgresAgents,
     id: &AgentId,
 ) -> HarvestResult<Option<(ShardId, ExecutionId)>> {
+    live_run_of(pg, AGENT_WORKFLOW_NAME, id.as_str()).await
+}
+
+/// The live run of `workflow_name` under the business id `workflow_id`,
+/// with a shard of the database that holds it. [`live_run`] describes the
+/// read.
+async fn live_run_of(
+    pg: &PostgresAgents,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> HarvestResult<Option<(ShardId, ExecutionId)>> {
     let mut best: Option<(Timestamp, ShardId, ExecutionId)> = None;
     for shard in pg.group_shards() {
         let mut conn = pg.conn(shard).await?;
         let found =
-            resolve_execution_id_by_workflow_id(&mut conn, AGENT_WORKFLOW_NAME, id.as_str())
-                .await?;
+            resolve_execution_id_by_workflow_id(&mut conn, workflow_name, workflow_id).await?;
         let Some(run) = found else { continue };
         if is_migration_copy(&run.state)
             || WorkflowResultState::from_execution_state(&run.state).is_terminal()
@@ -1380,6 +1464,8 @@ const LIVE_REPROBE_POLL: Duration = Duration::from_secs(1);
 /// `eval::live_probe` and waits up to [`LIVE_REPROBE_WAIT`] for its end. A
 /// worker of the queue must run the fork. Install it with
 /// `AgentHarness::refine_sources`.
+/// It is also the undo source of a compensation (issue #3046). Install it
+/// for that with `AgentHarness::undo_source`.
 #[derive(Debug, Clone)]
 pub struct Sources {
     pg: PostgresAgents,
@@ -1392,7 +1478,10 @@ impl Sources {
         Self { pg }
     }
 
-    async fn read(&self, run: ExecutionId) -> HarvestResult<Option<crate::refine::SourceRecord>> {
+    /// The stored run `run`, with its raw state and parent, or `None` when
+    /// no such run exists. The refine read and the undo read share it, so
+    /// no query is new (issue #3046).
+    async fn stored(&self, run: ExecutionId) -> HarvestResult<Option<SourceRun>> {
         let shard = match self.pg.shard_of(run).await {
             Ok(shard) => shard,
             Err(HarvestError::NotFound(_)) => return Ok(None),
@@ -1411,12 +1500,169 @@ impl Sources {
             self.pg.offloader.as_deref(),
         )
         .await?;
-        Ok(Some(crate::refine::SourceRecord {
-            ended: WorkflowResultState::from_execution_state(&execution.state).is_terminal(),
+        Ok(Some(SourceRun {
+            state: execution.state,
             workflow_name: execution.workflow_name,
             workflow_id: execution.workflow_id,
+            parent: execution.parent_id.map(ExecutionId::from_uuid),
             events: history.events,
+            copied: execution.start_source.as_deref().is_some_and(|source| {
+                source == autumn_harvest::types::StartSource::Reset.as_str()
+                    || source == autumn_harvest::types::StartSource::Fork.as_str()
+            }),
         }))
+    }
+
+    async fn read(&self, run: ExecutionId) -> HarvestResult<Option<crate::refine::SourceRecord>> {
+        Ok(self
+            .stored(run)
+            .await?
+            .map(|run| crate::refine::SourceRecord {
+                ended: WorkflowResultState::from_execution_state(&run.state).is_terminal(),
+                workflow_name: run.workflow_name,
+                workflow_id: run.workflow_id,
+                events: run.events,
+            }))
+    }
+}
+
+impl SourceRead for Sources {
+    fn run(&self, exec: ExecutionId) -> BoxFuture<'_, Result<Option<SourceRun>, String>> {
+        Box::pin(async move { self.stored(exec).await.map_err(|err| err.to_string()) })
+    }
+
+    fn runs<'a>(
+        &'a self,
+        workflow_name: &'a str,
+        workflow_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionId>, String>> {
+        Box::pin(self.runs_of(workflow_name, workflow_id))
+    }
+}
+
+impl Sources {
+    /// Each run of `workflow_name` under `workflow_id`, on each database,
+    /// oldest start first (issue #3048). A run moves shards only through a
+    /// rebalance, and the read leaves out a reconciled seal.
+    ///
+    /// A full page could hide an older run, and that run could hold a
+    /// status. So a full page fails the read, and each token stays open.
+    async fn runs_of(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> Result<Vec<ExecutionId>, String> {
+        let limit = autumn_harvest::execution::MAX_RUNS_BY_WORKFLOW_ID;
+        let mut found = Vec::new();
+        for shard in self.pg.group_shards() {
+            let mut conn = self.pg.conn(shard).await.map_err(|err| err.to_string())?;
+            let page = autumn_harvest::execution::list_runs_by_workflow_id(
+                &mut conn,
+                workflow_name,
+                workflow_id,
+                limit,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            if u32::try_from(page.len()).map_or(true, |rows| rows >= limit) {
+                return Err(format!(
+                    "the tree has {limit} or more compensation runs on one database"
+                ));
+            }
+            found.extend(page.into_iter().map(|run| (run.started_at, run.exec_id)));
+        }
+        found.sort_by_key(|(at, exec)| (*at, exec.as_uuid()));
+        found.dedup();
+        Ok(found.into_iter().map(|(_at, exec)| exec).collect())
+    }
+}
+
+/// The undo source of a compensation, from Postgres (issue #3046).
+///
+/// It decodes with the codecs of the target and inflates offloaded
+/// fields. So a token in an offloaded result still decodes. A target with
+/// the wrong codecs fails closed: each read gives `source_unreadable`.
+impl UndoSource for Sources {}
+
+/// The erasure hook of the agent runs on Postgres (issue #3047).
+///
+/// A `Remote` before-image is a copy of payload data in a third-party
+/// system, so Harvest erasure does not reach it. Before the erasure
+/// tombstones a run, the hook reads its history through the connection of
+/// the erase transaction. It decodes with the codecs and the offloader of
+/// `pg`. It then asks the tool of each recorded copy to delete it, under the
+/// recorded principal of the call.
+///
+/// - A copy past its expiry needs no call, because the target deleted it.
+/// - A copy that stays, for example because this worker does not know the
+///   tool, becomes one failure of the erase outcome. Its text names the
+///   locator and the expiry. The erasure goes on.
+/// - A history or an activity that does not decode is one failure too.
+///   It must not block the erasure of the Harvest copies, and each remote
+///   copy still expires by itself.
+/// - A failed read fails the whole erasure, and no Harvest row changes.
+///   A remote copy that this hook deleted for an earlier node stays
+///   deleted, so a retry finds fewer copies.
+///
+/// Register it with [`Discards::register`] in each process that serves
+/// the erase route, with the harness of the worker. The hook runs on each
+/// of the three Postgres erase entry points.
+#[derive(Debug, Clone)]
+pub struct Discards {
+    pg: PostgresAgents,
+    harness: AgentHarness,
+}
+
+impl Discards {
+    /// The hook that reads with `pg` and deletes with the tools of
+    /// `harness`.
+    #[must_use]
+    pub const fn new(pg: PostgresAgents, harness: AgentHarness) -> Self {
+        Self { pg, harness }
+    }
+
+    /// Register the hook with each erase entry point of this process.
+    /// Dropping the handle removes it. Keep it with
+    /// [`ErasureHookHandle::keep`](autumn_harvest::erase::ErasureHookHandle::keep).
+    pub fn register(self) -> autumn_harvest::erase::ErasureHookHandle {
+        autumn_harvest::erase::register_erasure_hook(std::sync::Arc::new(self))
+    }
+}
+
+impl autumn_harvest::erase::ErasureHook for Discards {
+    fn before_scrub<'a>(
+        &'a self,
+        conn: &'a mut autumn_harvest::diesel_async::AsyncPgConnection,
+        exec: ExecutionId,
+    ) -> autumn_harvest::erase::HookFuture<'a> {
+        Box::pin(async move {
+            let history = match autumn_harvest::store::load_history_inflated(
+                conn,
+                exec,
+                &self.pg.codecs,
+                self.pg.offloader.as_deref(),
+            )
+            .await
+            {
+                Ok(history) => history,
+                Err(HarvestError::NotFound(_)) => return Ok(Vec::new()),
+                // A history that these codecs cannot decode must not block
+                // the erasure of the Harvest copies. The outcome names the
+                // run, and each remote copy still expires by itself.
+                Err(
+                    HarvestError::Codec(_)
+                    | HarvestError::Serialization(_)
+                    | HarvestError::UnknownPayloadCodec { .. }
+                    | HarvestError::UnknownCodecKey { .. },
+                ) => {
+                    return Ok(vec![format!(
+                        "the agent erasure hook cannot decode the history of {exec}, so a remote before-image of the run may stay until it expires"
+                    )]);
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(self.harness.discard_recorded(&history.events).await)
+        })
     }
 }
 

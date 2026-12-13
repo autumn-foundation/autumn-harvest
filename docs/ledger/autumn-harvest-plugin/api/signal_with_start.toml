@@ -1,6 +1,6 @@
 # Ledger profiles for `crates/autumn-harvest-plugin/src/api/signal_with_start.rs`. See `docs/ledger/README.md`.
 
-["signal_with_start_workflow"]
+["signal_with_start_checked"]
 driver = "per_request"
 backend = ["postgres"]
 kind = ["read"]

@@ -271,16 +271,23 @@ async fn a_landed_output_fits_the_result_cap() {
     }
 }
 
-/// The request refuses an unknown field, such as a phase 3 `capture`, so
-/// an older worker leaves the call unresolved (#3011).
+/// The request refuses an unknown field, so an older worker leaves the
+/// call unresolved (#3011). A phase 2 worker refused the phase 3
+/// `capture` this way. From issue #3042 on, `capture` decodes, and a
+/// request without one keeps its phase 2 bytes.
 #[test]
 fn a_reconcile_request_refuses_an_unknown_field() {
     let mut value = serde_json::to_value(request(SEND)).unwrap();
+    assert!(value.get("capture").is_none(), "{value}");
     let decoded: ReconcileRequest = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(decoded, request(SEND));
-    value["capture"] = json!({"v": 1});
-    let err = serde_json::from_value::<ReconcileRequest>(value).unwrap_err();
-    assert!(err.to_string().contains("capture"), "{err}");
+    let mut future = value.clone();
+    future["entry_digest"] = json!("d1");
+    let err = serde_json::from_value::<ReconcileRequest>(future).unwrap_err();
+    assert!(err.to_string().contains("entry_digest"), "{err}");
+    value["capture"] = json!({"class": "clean", "basis": {"kind": "declared"}, "target": "obj:1"});
+    let decoded: ReconcileRequest = serde_json::from_value(value).unwrap();
+    assert!(decoded.capture.is_some());
     let missing = json!({"call": serde_json::to_value(request(SEND).call).unwrap()});
     assert!(serde_json::from_value::<ReconcileRequest>(missing).is_err());
 }

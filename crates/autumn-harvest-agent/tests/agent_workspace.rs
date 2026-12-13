@@ -474,7 +474,7 @@ mod confined {
     }
 
     /// A confined sandbox tool, and the count of its runs.
-    fn sandbox() -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
+    pub fn sandbox() -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
         let backend = Counts::default();
         let runs = Arc::clone(&backend.runs);
         let runtime = SandboxRuntime::new(Arc::new(backend), SandboxPolicy::default()).unwrap();
@@ -483,7 +483,7 @@ mod confined {
         (Arc::new(tool), runs)
     }
 
-    fn run_code(id: &str) -> super::common::Reply {
+    pub fn run_code(id: &str) -> super::common::Reply {
         calls(
             &[(
                 id,
@@ -977,6 +977,8 @@ fn workspace_request(name: &str, path: &str, read_only: bool) -> ToolCallRequest
         authorization_waits: 0,
         rev: None,
         approval: None,
+        precondition: None,
+        undo_intent: None,
     }
 }
 
@@ -1056,4 +1058,470 @@ async fn a_workspace_cap_still_reaches_the_model() {
         outcome.content
     );
     assert_eq!(outcome.workspace, None, "no head moves");
+}
+
+/// Workspace undo in a live op (issue #3043).
+///
+/// Section 5.4 of `docs/design/DESIGN-2972-3-compensation.md` holds the
+/// rules. A suffix undo of workspace calls is one guarded head move. A
+/// token ends when the `retain` of its op runs. A confined sandbox is a
+/// Local step, so its undo stays in an open unit while the class clamp
+/// holds.
+#[cfg(feature = "sandbox")]
+mod undo {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::payload_codec::PayloadCodecs;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{UNDO_NOTE_HEAD, UndoRequest, undo_signal};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, Approval, ChatRole, ContentPart,
+        FnTool, InMemoryWorkspaceBlobs, RevMode, Rule, Tool, ToolRules, WorkspaceBlobs,
+        WorkspaceMount, WorkspaceRef, WorkspaceStore, agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::json;
+
+    use super::common::{ScriptedModel, answer, calls, runtime};
+    use super::confined::{run_code, sandbox};
+    use super::{fresh_db, read, read_tool, say, tool_results};
+
+    /// The name of the compensate activity in a history.
+    const COMPENSATE: &str = "agent_tool_compensate";
+
+    /// A `ReadOnly` tool that a person approves. The op waits on it, so a
+    /// test can send an undo while the op is live. A rejected call runs
+    /// nothing, so the unit stays open.
+    fn pause() -> Arc<dyn Tool> {
+        Arc::new(FnTool::new(
+            "pause",
+            "Wait for a person.",
+            json!({"type": "object"}),
+            |_input| async { Ok(json!("resumed")) },
+        ))
+    }
+
+    /// A durable agent with the confined sandbox, the read tool and the
+    /// pause tool, under a ceiling of `Enforce`. Phase 3 acts only under
+    /// `Enforce` (issue #3052).
+    fn harness(model: Arc<ScriptedModel>, store: WorkspaceStore) -> AgentHarness {
+        harness_with(model, store, AgentProfile::new("coder"))
+    }
+
+    /// [`harness`] with the agent profile `profile`.
+    fn harness_with(
+        model: Arc<ScriptedModel>,
+        store: WorkspaceStore,
+        profile: AgentProfile,
+    ) -> AgentHarness {
+        let (tool, _runs) = sandbox();
+        let mut profile = profile.workspace();
+        profile.reversibility = Some(RevMode::Enforce);
+        AgentHarness::new(model)
+            .tool(tool)
+            .tool(read_tool())
+            .tool(pause())
+            .policy(Arc::new(ToolRules::new().tool("pause", Rule::Ask)))
+            .workspace(store)
+            .agent(profile)
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+    }
+
+    /// Send `text`, and wait until the op waits on the pause. Returns the
+    /// approval signal.
+    ///
+    /// The table of `Enforce` can ask for a sandbox call first. Each such
+    /// wait is approved, so the op reaches the pause. Each pause call id
+    /// starts with `p`.
+    async fn until_paused(rt: &mut SqliteRuntime, agent: &AgentId, text: Option<&str>) -> String {
+        if let Some(text) = text {
+            sqlite::send(rt, agent, &AgentOp::message(text), None).unwrap();
+        }
+        loop {
+            let signal = match sqlite::drive(rt, agent).await.unwrap() {
+                Some(RunState::WaitingSignal(signal)) if signal.starts_with("tool_approval:") => {
+                    signal
+                }
+                other => panic!("the op waits on the pause, got {other:?}"),
+            };
+            let call = signal.rsplit(':').next().unwrap_or_default();
+            if call.starts_with('p') {
+                return signal;
+            }
+            let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+            sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+        }
+    }
+
+    /// Send a `tool_undo` of each call of `named`.
+    fn send_undo(rt: &mut SqliteRuntime, agent: &AgentId, named: &[(u32, usize, &str)]) {
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        let request = serde_json::to_value(UndoRequest::new().requested_by("ops")).unwrap();
+        for (round, position, call_id) in named {
+            rt.send_signal(
+                exec,
+                &undo_signal(*round, *position, call_id),
+                request.clone(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// Reject the pause behind `signal`.
+    fn reject(rt: &mut SqliteRuntime, agent: &AgentId, signal: &str) {
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        let no = Approval::Reject {
+            reason: "not now".to_owned(),
+        };
+        sqlite::decide(rt, exec, signal, &no).unwrap();
+    }
+
+    /// Drive the agent until it is idle, and read its state. The table of
+    /// `Enforce` can ask for a later call, so each approval wait is
+    /// approved.
+    async fn idle(rt: &mut SqliteRuntime, agent: &AgentId) -> AgentState {
+        while let Some(RunState::WaitingSignal(signal)) = sqlite::drive(rt, agent).await.unwrap() {
+            if !signal.starts_with("tool_approval:") {
+                break;
+            }
+            let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+            sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+        }
+        sqlite::state(rt, agent).await.unwrap().unwrap()
+    }
+
+    /// The text of each undo note in the transcript of `state`.
+    fn notes(state: &AgentState) -> Vec<String> {
+        state
+            .transcript
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .flat_map(|m| &m.content)
+            .filter_map(|part| match part {
+                ContentPart::Text(text) if text.starts_with(UNDO_NOTE_HEAD) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The number of activities named `name` in the history of the agent.
+    fn scheduled(rt: &SqliteRuntime, agent: &AgentId, name: &str) -> usize {
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(event, WorkflowEvent::ActivityScheduled { name: n, .. } if n == name)
+            })
+            .count()
+    }
+
+    /// End the agent, then replay its history strictly. The head move of
+    /// an undo is no event, so the drained signal and the recorded results
+    /// must rebuild it.
+    async fn assert_replays(rt: &mut SqliteRuntime, agent: &AgentId, store: WorkspaceStore) {
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        sqlite::delete(rt, agent, None).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_workflow_id(agent.as_str())
+            .with_state(harness(ScriptedModel::new(Vec::new()), store))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    fn pause_call(id: &str) -> super::common::Reply {
+        calls(&[(id, "pause", json!({}))], 1)
+    }
+
+    /// The four calls of one round: three sandbox runs, then the pause.
+    fn three_and_pause() -> super::common::Reply {
+        let code = json!({"runtime": "sh", "code": "true", "outputs": ["out.txt"]});
+        calls(
+            &[
+                ("s1", "run_code", code.clone()),
+                ("s2", "run_code", code.clone()),
+                ("s3", "run_code", code),
+                ("p1", "pause", json!({})),
+            ],
+            1,
+        )
+    }
+
+    fn rig(name: &str) -> (AgentId, Arc<InMemoryWorkspaceBlobs>, WorkspaceStore) {
+        let agent = AgentId::new("coder", name).unwrap();
+        let blobs = Arc::new(InMemoryWorkspaceBlobs::default());
+        let store = WorkspaceStore::new(blobs.clone(), PayloadCodecs::default());
+        (agent, blobs, store)
+    }
+
+    fn head(state: &AgentState) -> WorkspaceRef {
+        state.workspace.clone().expect("a head")
+    }
+
+    /// Issue #3043, the failing test first. Three sandbox calls run in one
+    /// op. An undo of the oldest covers the suffix. The head moves once,
+    /// back to the head at the op start, which has an older generation.
+    /// No compensate activity runs, and the next call reads the old file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_suffix_undo_of_three_calls_is_one_head_move() {
+        let (_dir, db) = fresh_db();
+        let (agent, _blobs, store) = rig("suffix");
+        let model = ScriptedModel::new(vec![
+            run_code("s0"),
+            answer("based", 1),
+            three_and_pause(),
+            read("r1", "out.txt"),
+            answer("undone", 1),
+        ]);
+        let mut rt = runtime(&db, harness(model, store.clone()));
+        let base = head(&say(&mut rt, &agent, "base").await);
+
+        let signal = until_paused(&mut rt, &agent, Some("three")).await;
+        send_undo(&mut rt, &agent, &[(1, 0, "s1")]);
+        reject(&mut rt, &agent, &signal);
+        let state = idle(&mut rt, &agent).await;
+
+        assert_eq!(head(&state), base, "the head is back at the op start");
+        let results = tool_results(&state);
+        assert!(
+            results.last().is_some_and(|r| r.contains("run 1")),
+            "the next call reads the op-start head: {results:?}"
+        );
+        let notes = notes(&state);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
+        let newest = note.find("call s3 (round 1, position 2): restored");
+        let middle = note.find("call s2 (round 1, position 1): restored");
+        let named = note.find("call s1 (round 1, position 0): restored");
+        assert!(
+            newest.is_some() && newest < middle && middle < named,
+            "newest first: {note}"
+        );
+        assert_eq!(
+            scheduled(&rt, &agent, COMPENSATE),
+            0,
+            "one move, no inverse"
+        );
+        assert_replays(&mut rt, &agent, store).await;
+    }
+
+    /// Issue #3043. An undo of a call that is not the tail never restores
+    /// that call alone. Its newer calls go with it in the same move, and
+    /// the older call keeps its effect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_non_tail_undo_never_restores_one_call_alone() {
+        let (_dir, db) = fresh_db();
+        let (agent, _blobs, store) = rig("tail");
+        let model = ScriptedModel::new(vec![
+            run_code("s0"),
+            answer("based", 1),
+            three_and_pause(),
+            read("r1", "out.txt"),
+            answer("undone", 1),
+        ]);
+        let mut rt = runtime(&db, harness(model, store));
+        let base = head(&say(&mut rt, &agent, "base").await);
+
+        let signal = until_paused(&mut rt, &agent, Some("three")).await;
+        send_undo(&mut rt, &agent, &[(1, 1, "s2")]);
+        reject(&mut rt, &agent, &signal);
+        let state = idle(&mut rt, &agent).await;
+
+        let kept = head(&state);
+        assert_ne!(kept, base, "the oldest call keeps its effect");
+        assert!(kept.generation > base.generation);
+        let results = tool_results(&state);
+        assert!(
+            results.last().is_some_and(|r| r.contains("run 2")),
+            "the head is the post of s1: {results:?}"
+        );
+        let note = notes(&state).pop().expect("a note");
+        assert!(
+            note.contains("call s3 (round 1, position 2): restored"),
+            "{note}"
+        );
+        assert!(
+            note.contains("call s2 (round 1, position 1): restored"),
+            "{note}"
+        );
+        assert!(!note.contains("call s1"), "{note}");
+    }
+
+    /// Issue #3043. The `retain` at the end of an op ends the window of its
+    /// workspace tokens. An undo in a later op gets `Expired`, and the head
+    /// stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_undo_after_the_retain_of_its_op_expires() {
+        let (_dir, db) = fresh_db();
+        let (agent, _blobs, store) = rig("expired");
+        let replay_store = store.clone();
+        let model = ScriptedModel::new(vec![
+            run_code("s0"),
+            answer("based", 1),
+            run_code("s1"),
+            answer("ran", 1),
+            pause_call("p1"),
+            read("r1", "out.txt"),
+            answer("kept", 1),
+        ]);
+        let mut rt = runtime(&db, harness(model, store));
+        say(&mut rt, &agent, "base").await;
+        let ran = head(&say(&mut rt, &agent, "run").await);
+
+        let signal = until_paused(&mut rt, &agent, Some("pause")).await;
+        send_undo(&mut rt, &agent, &[(1, 0, "s1")]);
+        reject(&mut rt, &agent, &signal);
+        let state = idle(&mut rt, &agent).await;
+
+        assert_eq!(head(&state), ran, "the head stays");
+        let note = notes(&state).pop().expect("a note");
+        assert!(
+            note.contains("call s1 (round 1, position 0): expired"),
+            "{note}"
+        );
+        let results = tool_results(&state);
+        assert!(
+            results.last().is_some_and(|r| r.contains("run 2")),
+            "{results:?}"
+        );
+        assert_eq!(
+            state.expired_undos,
+            [undo_signal(0, 0, "s0"), undo_signal(1, 0, "s1")],
+            "the retain of each op ended its token"
+        );
+        assert_replays(&mut rt, &agent, replay_store).await;
+    }
+
+    /// Issue #3043. A restore moves the head back to the op-start head,
+    /// which has an older generation. A stale `retain` of op N-1 and of op
+    /// N-2 then runs. Neither deletes the restored head, and the next call
+    /// loads it. The model of this case is
+    /// `formal/tla/AgentWorkspaceRetention.tla`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_retain_after_a_restore_deletes_nothing_live() {
+        let (_dir, db) = fresh_db();
+        let (agent, blobs, store) = rig("stale");
+        let model = ScriptedModel::new(vec![
+            run_code("s0"),
+            answer("based", 1),
+            run_code("s1"),
+            answer("ran", 1),
+            three_and_pause(),
+            pause_call("p2"),
+            read("r1", "out.txt"),
+            answer("undone", 1),
+            read("r2", "out.txt"),
+            answer("still there", 1),
+        ]);
+        let mut rt = runtime(&db, harness(model, store.clone()));
+        let older = head(&say(&mut rt, &agent, "base").await);
+        let start = head(&say(&mut rt, &agent, "run").await);
+
+        let first = until_paused(&mut rt, &agent, Some("three")).await;
+        send_undo(&mut rt, &agent, &[(2, 0, "s1")]);
+        reject(&mut rt, &agent, &first);
+        // The undo ran before this turn, so the head is at the op start.
+        let second = until_paused(&mut rt, &agent, None).await;
+        let scope = WorkspaceMount::agent_scope(agent.as_str());
+        store.retain(&scope, &start).await.unwrap();
+        store.retain(&scope, &older).await.unwrap();
+        assert!(
+            blobs.list(&scope).await.unwrap().contains(&start.key()),
+            "the restored head survives each stale retain"
+        );
+        reject(&mut rt, &agent, &second);
+        let state = idle(&mut rt, &agent).await;
+
+        assert_eq!(head(&state), start);
+        let results = tool_results(&state);
+        assert!(
+            results.last().is_some_and(|r| r.contains("run 2")),
+            "the next call loads the restored head: {results:?}"
+        );
+        let next = say(&mut rt, &agent, "read").await;
+        assert_eq!(head(&next), start);
+        assert!(
+            tool_results(&next)
+                .last()
+                .is_some_and(|r| r.contains("run 2")),
+            "a later op loads it too"
+        );
+    }
+
+    /// Issue #3044. A second undo of a restored sandbox call gets
+    /// `AlreadyRestored`, and the head stays at the op start.
+    ///
+    /// No person answers the pauses, so each times out. A fired timer
+    /// bounds the replay scan of its approval race. A reject would leave
+    /// the timer unfired, and on replay its scan stashes the second undo
+    /// early. The report of issue #3044 names that engine defect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_undo_of_a_sandbox_call_is_already_restored() {
+        let (_dir, db) = fresh_db();
+        let (agent, _blobs, store) = rig("twice");
+        let profile = || AgentProfile::new("coder").approval_timeout(Duration::from_secs(1));
+        let model = ScriptedModel::new(vec![
+            run_code("s0"),
+            answer("based", 1),
+            run_code("s1"),
+            pause_call("p1"),
+            pause_call("p2"),
+            read("r1", "out.txt"),
+            answer("undone", 1),
+        ]);
+        let mut rt = runtime(&db, harness_with(model, store.clone(), profile()));
+        let base = head(&say(&mut rt, &agent, "base").await);
+
+        until_paused(&mut rt, &agent, Some("run")).await;
+        for _ in 0..2 {
+            send_undo(&mut rt, &agent, &[(1, 0, "s1")]);
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            sqlite::drive(&mut rt, &agent).await.unwrap();
+        }
+        let state = idle(&mut rt, &agent).await;
+
+        assert_eq!(head(&state), base, "the head is back at the op start");
+        let notes = notes(&state);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].contains("call s1 (round 1, position 0): restored"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[1].contains("call s1 (round 1, position 0): already restored"),
+            "{}",
+            notes[1]
+        );
+        assert_eq!(scheduled(&rt, &agent, COMPENSATE), 0, "no inverse runs");
+
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_workflow_id(agent.as_str())
+            .with_state(harness_with(
+                ScriptedModel::new(Vec::new()),
+                store,
+                profile(),
+            ))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
 }

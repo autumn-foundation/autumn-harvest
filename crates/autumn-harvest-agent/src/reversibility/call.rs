@@ -107,6 +107,7 @@ mod tests {
             mode,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         }
     }
 

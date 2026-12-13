@@ -4337,6 +4337,201 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/workflows/{id}/agent-answers/undo/{signal_name}",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Undo one call of a live agent run, and each newer call of its unit (issue #3045). The signal name must start with tool_undo:. The agent names each call tool_undo:{round}:{position}:{call_id}, with the round and position of the call in the run tree. The body must decode as an UndoRequest, such as {}. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded UndoRequest, not the raw body. It sets requested_by to the audit actor and overwrites any value that the client sent. A run that opted in to phase 3 reversibility reads the request before its next turn. It undoes the suffix from the newest open call back to the named call, newest first, and stops at the first status that is not a success. After a pivot the whole undo gets unit_committed, and nothing runs. Any other run ignores the request, and a request after the last turn stays unread. The model then reads a fixed-text note that names each call and its status, never the requester. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name. No answer route accepts an undo_request: name.",
+      "idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Execution UUID."
+        },
+        {
+          "name": "signal_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The signal name of the call to undo, such as tool_undo:3:0:call_1. The route takes each name under tool_undo:. The match is case-sensitive and runs on the decoded segment."
+        },
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400."
+        },
+        {
+          "name": "idempotency_key",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "An UndoRequest. The signal name names the call, so the body names only the requester.",
+        "fields": [
+          {
+            "name": "requested_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          }
+        ]
+      },
+      "success_response": {
+        "status": 202,
+        "fields": [
+          {
+            "name": "ok",
+            "type": "boolean",
+            "required": true
+          },
+          {
+            "name": "signal_delivered",
+            "type": "boolean",
+            "required": true,
+            "description": "False for a deduplicated retry."
+          },
+          {
+            "name": "routed_execution_id",
+            "type": "string",
+            "description": "Present when the answer landed on another retry attempt. A UUID."
+          }
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The signal name is not under tool_undo: (error_code answer_kind_mismatch; an undo_request: name and a reserved name of another kind are refused too), the payload does not decode as an UndoRequest (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "Execution not found."
+        },
+        {
+          "status": 413,
+          "description": "The payload exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/workflows/{id}/agent-compensation",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Undo calls of an agent run tree after it ended (issue #3049). The id is the root execution: the topmost run of the tree. The route calls signal-with-start with id_reuse_policy allow_duplicate, the workflow type agent_compensation, the business id agent_compensation:{root} and the signal undo_request:tree. So a request attaches to the compensation run of the tree that is in flight, and a request after its close starts a fresh run. One compensation run exists per tree. Each generic start route refuses the type agent_compensation with 403 (error_code reserved_workflow_type), and each generic signal route refuses an undo_request: name with 403 (error_code reserved_signal_namespace). So this route is the only management API route that starts the run or sends its request. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded TreeUndoRequest, not the raw body. It sets requested_by to the audit actor and overwrites any value that the client sent. The run admits a call only when the root is terminal, not continued as new or migrated, and not a durable agent, and when the token of the call stayed open in an open unit. It compensates each pass newest first and stops at the first status that is not a success. A root that still runs records root_running, and its tokens stay open. Each request writes one workflow.agent_answer audit row.",
+      "idempotency": "Not keyed. A repeated request attaches to the run in flight, or starts a fresh one after its close. The run folds the recorded status of each token over every run of the tree, so a token that a status settled never compensates again.",
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The root execution UUID: the topmost run of the tree."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "A TreeUndoRequest. It names 1 to 1024 calls. Each call names its run by an execution UUID in the tree, the step of the call in that run, and a call id of 1 to 128 bytes.",
+        "fields": [
+          {
+            "name": "calls",
+            "required": true,
+            "description": "The calls to undo. Each is {exec, step, call_id}."
+          },
+          {
+            "name": "requested_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          }
+        ]
+      },
+      "success_response": {
+        "status": 201,
+        "note": "Returns 200 when the request attaches to the compensation run of the tree that is in flight.",
+        "fields": [
+          "execution_id",
+          "workflow_name",
+          "workflow_id",
+          "state",
+          "started_fresh",
+          "signal_delivered"
+        ]
+      },
+      "additional_responses": [
+        {
+          "status": 200,
+          "description": "The request attached to the compensation run of the tree that is in flight, and the signal reached it.",
+          "fields": [
+            "execution_id",
+            "workflow_name",
+            "workflow_id",
+            "state",
+            "started_fresh",
+            "signal_delivered"
+          ]
+        }
+      ],
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The id is not an execution UUID, the root is a child run (error_code not_root), the body does not decode as a TreeUndoRequest (error_code undecodable_answer), or it names no valid call (error_code invalid_undo_request). Nothing starts."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "No stored run has the root id, or the process registers no agent_compensation workflow."
+        },
+        {
+          "status": 409,
+          "description": "The shared signal-with-start body refused a duplicate business id. The route sends allow_duplicate, so only a conflicting run in flight gives it."
+        },
+        {
+          "status": 413,
+          "description": "The request exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 429,
+          "description": "A fresh start of the compensation run hit a per-tenant quota or automatic load shedding. An attach to the run in flight is never refused this way. A load-shed body carries a Retry-After header."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        },
+        {
+          "status": 503,
+          "description": "A gate blocks the start, or a shard lookup failed."
+        }
+      ]
+    },
+    {
       "method": "GET",
       "path": "/workflows/{id}/query/{query_name}",
       "category": "workflow",
@@ -13919,6 +14114,109 @@
         {
           "status": 400,
           "description": "The signal name is not under tool_reconcile: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as a ReconcileAnswer or names an unknown verdict (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "No run for (workflow_name, workflow_id)."
+        },
+        {
+          "status": 413,
+          "description": "The payload exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        },
+        {
+          "status": 503,
+          "description": "The business id could not be resolved: an expected shard has no pool in this process, or its connection could not be acquired."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Undo one call of the current run of a business (workflow_name, workflow_id) (issue #3045). A durable agent changes its execution id at continue-as-new, so an operator uses this form for it. The route resolves the business id, then delivers as the execution id form does. The signal name must start with tool_undo:. The agent names each call tool_undo:{round}:{position}:{call_id}, with the round and position of the call in the run tree. The body must decode as an UndoRequest, such as {}. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded UndoRequest, not the raw body. It sets requested_by to the audit actor and overwrites any value that the client sent. A run that opted in to phase 3 reversibility reads the request before its next turn. It undoes the suffix from the newest open call back to the named call, newest first, and stops at the first status that is not a success. After a pivot the whole undo gets unit_committed, and nothing runs. Any other run ignores the request, and a request after the last turn stays unread. The model then reads a fixed-text note that names each call and its status, never the requester. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name. No answer route accepts an undo_request: name.",
+      "idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+      "params": [
+        {
+          "name": "workflow_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Business workflow type name (uniqueness scope is (workflow_name, workflow_id))."
+        },
+        {
+          "name": "workflow_id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Business workflow id assigned by the embedder at start."
+        },
+        {
+          "name": "signal_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The signal name of the call to undo, such as tool_undo:3:0:call_1. The route takes each name under tool_undo:. The match is case-sensitive and runs on the decoded segment."
+        },
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400."
+        },
+        {
+          "name": "idempotency_key",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "An UndoRequest. The signal name names the call, so the body names only the requester.",
+        "fields": [
+          {
+            "name": "requested_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          }
+        ]
+      },
+      "response_headers": [
+        {
+          "name": "X-Harvest-Execution-Id",
+          "description": "The execution id this call resolved to. Absent when resolution itself failed."
+        }
+      ],
+      "success_response": {
+        "status": 202,
+        "fields": [
+          "execution_id",
+          "ok",
+          "signal_delivered",
+          "routed_execution_id"
+        ],
+        "notes": "signal_delivered is false for a deduplicated retry. routed_execution_id is present only when the answer landed on another retry attempt."
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The signal name is not under tool_undo: (error_code answer_kind_mismatch; an undo_request: name and a reserved name of another kind are refused too), the payload does not decode as an UndoRequest (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
         },
         {
           "status": 401,

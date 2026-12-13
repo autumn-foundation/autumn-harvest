@@ -24,8 +24,8 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::{
-    CallClass, IrreversibleEffect, OutcomeKind, Residue, RevCall, RevCounters, RevMode, RevTurn,
-    UnknownOutcome, Waiver,
+    CallClass, IrreversibleEffect, OutcomeKind, Precondition, Residue, RevCall, RevCounters,
+    RevMode, RevTurn, UndoIntent, UndoToken, UnknownOutcome, Violation, Waiver,
 };
 use crate::skill::SkillText;
 use crate::sweep_tool::SweepTool;
@@ -882,6 +882,21 @@ pub struct ModelTurn {
     /// drops it widens no grant. Phase 1 first sets it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waived: Vec<u32>,
+    /// The indexes of the calls of [`content`](Self::content) whose tool
+    /// captures its target before it runs (issue #3036). The workflow
+    /// schedules `agent_tool_capture` for each of them.
+    ///
+    /// Only a run that passed the phase 3 patch sets it. A workspace tool is
+    /// never listed, because the request already carries its before-image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<u32>,
+    /// The indexes of the calls of [`content`](Self::content) whose tool
+    /// can compensate its effect (issue #3037). The workflow sets the undo
+    /// intent of each of them, and sends it to `agent_tool_effect`.
+    ///
+    /// Only a run that passed the phase 3 patch sets it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compensates: Vec<u32>,
 }
 
 impl ModelTurn {
@@ -906,6 +921,8 @@ impl ModelTurn {
             cost_usd_micros: None,
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 
@@ -928,6 +945,8 @@ impl ModelTurn {
             cost_usd_micros: self.cost_usd_micros,
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 
@@ -1030,6 +1049,16 @@ pub struct ToolCallRequest {
     /// `None` when the call needed no approval. Phase 2 first sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// The predicate that the write must hold, copied from the recorded
+    /// capture (issue #3035). Only `agent_tool_effect` reads it, so an old
+    /// worker never runs the write unguarded. `None` for any other call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precondition: Option<Precondition>,
+    /// What the workflow expects of a call to a tool that compensates
+    /// (issue #3035). Only `agent_tool_effect` reads it. `None` for any
+    /// other call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_intent: Option<UndoIntent>,
 }
 
 /// What a run holds for one `load_skill` call (issue #2373).
@@ -1091,6 +1120,18 @@ pub struct ToolOutcome {
     /// other kind. Phase 2 first sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown: Option<UnknownOutcome>,
+    /// The undo of the call, as the tool returned it (issue #3035). It
+    /// counts as an undo only after the harness checks it. A token that
+    /// does not fit the result cap is dropped, so the call has no undo.
+    /// Phase 3 first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<Box<UndoToken>>,
+    /// The breaches of the tool contract that the harness found in the call
+    /// (issue #3037). The workflow counts an outcome that holds one as a
+    /// violation. Only `agent_tool_effect` sets it, and each entry is a
+    /// fixed value of a few bytes, so the result cap never drops it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<Violation>,
 }
 
 impl ToolOutcome {
@@ -1107,6 +1148,8 @@ impl ToolOutcome {
             irreversible: Vec::new(),
             kind: None,
             unknown: None,
+            undo: None,
+            violations: Vec::new(),
         }
     }
 
@@ -1123,6 +1166,8 @@ impl ToolOutcome {
             irreversible: Vec::new(),
             kind: None,
             unknown: None,
+            undo: None,
+            violations: Vec::new(),
         }
     }
 
@@ -1143,6 +1188,8 @@ impl ToolOutcome {
             irreversible: Vec::new(),
             kind: None,
             unknown: None,
+            undo: None,
+            violations: Vec::new(),
         }
     }
 }
@@ -1253,6 +1300,12 @@ pub struct AgentReport {
     /// Phase 1 of issue #2972 first sets it. The box keeps the report small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<Box<RevCounters>>,
+    /// The calls of the run whose undo token stayed open in an open unit to
+    /// the end of the run, in call order (issue #3048). A post-terminal
+    /// undo admits only these. Only a run that passed the phase 3 patch
+    /// sets it, so any other report keeps its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_undos: Vec<crate::reversibility::OpenUndo>,
 }
 
 pub(crate) fn without_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -1429,6 +1482,8 @@ mod tests {
             interruptible: Vec::new(),
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
+            compensates: Vec::new(),
         };
         assert_eq!(turn.text(), "ab");
         let calls = turn.calls();

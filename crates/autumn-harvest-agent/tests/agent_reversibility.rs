@@ -45,6 +45,8 @@ struct Row {
     class: Reversibility,
     /// The class after the clamp of phases 0 to 2.
     clamped: Reversibility,
+    /// The class after the lift of phase 3 (issue #3052).
+    lifted: Reversibility,
     /// The ground of the class.
     basis: Basis,
     /// The flags of the row.
@@ -53,6 +55,8 @@ struct Row {
     confined: bool,
     /// The role of the recorded class.
     role: Role,
+    /// The role of the class that a lifted run records (issue #3052).
+    lifted_role: Role,
 }
 
 /// The retriable and idempotent flags of one row.
@@ -215,19 +219,33 @@ fn native_rows() -> Vec<(Arc<dyn Tool>, Row)> {
     table
         .into_iter()
         .map(|(name, scope, class, clamped, basis, flags, role)| {
+            let (lifted, lifted_role) = lifted(name, clamped, role);
             let row = Row {
                 name,
                 scope,
                 class,
                 clamped,
+                lifted,
                 basis,
                 flags: Flags::of(flags),
                 confined: false,
                 role,
+                lifted_role,
             };
             (named(&tools, name), row)
         })
         .collect()
+}
+
+/// The lifted class and role of the built-in `name` (issue #3052).
+///
+/// The lift of phase 3 keeps the class of the two built-ins that
+/// compensate. Each other row reads as it does under the clamp.
+fn lifted(name: &str, clamped: Reversibility, role: Role) -> (Reversibility, Role) {
+    match name {
+        MEMORY_TOOL | CLAIM_TOOL => (Reversibility::Residue, Role::C),
+        _ => (clamped, role),
+    }
 }
 
 /// Check that `tool` declares and records `row`.
@@ -257,6 +275,22 @@ fn check(tool: &dyn Tool, row: &Row) {
         "{name} clamped class",
     );
     assert_eq!(kernel::role_of(Some(&class)), row.role, "{name} role");
+
+    // The lift of phase 3 keeps a class below `Irreversible` only for a
+    // held undo or a tool that compensates. A kept class records no R
+    // eligibility, so a lifted run reads its role with no second clamp.
+    let lifted = kernel::lift(class.class, verified, tool.compensates());
+    assert_eq!(lifted, row.lifted, "{name} lifted class");
+    let mut held = class;
+    held.class = lifted;
+    if lifted.rank() < Reversibility::Irreversible.rank() {
+        held.retriable = false;
+    }
+    assert_eq!(
+        kernel::role_in(Some(&held), true),
+        row.lifted_role,
+        "{name} lifted role",
+    );
 }
 
 #[test]
@@ -344,10 +378,12 @@ mod sandbox {
             scope,
             class,
             clamped: class,
+            lifted: class,
             basis,
             flags: Flags::of([flag, flag, false]),
             confined,
             role,
+            lifted_role: role,
         };
         vec![
             (
@@ -1496,11 +1532,12 @@ mod mode_read {
     }
 
     /// An opted-in run whose mode is not `Off` asks the phase 2 patch right
-    /// after the mode (hub section 2.1, step 5). A durable agent asks it at
-    /// each op start. A fan-out child reads the mode of its parent, so it
-    /// asks the patch too. Each history replays strictly.
+    /// after the mode. It then asks the phase 3 patch (hub section 2.1,
+    /// step 5, issue #3036). A durable agent asks both at each op start. A fan-out
+    /// child reads the mode of its parent, so it asks both too. Each history
+    /// replays strictly.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_opted_in_run_that_is_on_records_the_unknown_patch() {
+    async fn an_opted_in_run_that_is_on_records_the_phase_patches() {
         let cases = [
             (shadow_harness(), RevMode::Shadow, "shadow"),
             (enforce_harness(), RevMode::Enforce, "enforce"),
@@ -1512,7 +1549,7 @@ mod mode_read {
             let (exec, events) = run_loop(&mut rt, &root_task(Some(opt_in))).await;
             assert_eq!(
                 rev_markers(&events),
-                [PATCH_MARKER, UNKNOWN_MARKER],
+                [PATCH_MARKER, UNKNOWN_MARKER, COMPENSATION_MARKER],
                 "{mode}"
             );
             assert_eq!(recorded_modes(&events), [json!(mode)]);
@@ -1525,7 +1562,7 @@ mod mode_read {
                 let child = rt.load_history(child).unwrap();
                 assert_eq!(
                     rev_markers(&child),
-                    [PATCH_MARKER, UNKNOWN_MARKER],
+                    [PATCH_MARKER, UNKNOWN_MARKER, COMPENSATION_MARKER],
                     "{mode}"
                 );
             }
@@ -1536,7 +1573,7 @@ mod mode_read {
             let (exec, events) = run_agent(&mut rt, &id).await;
             assert_eq!(
                 rev_markers(&events),
-                [PATCH_MARKER, UNKNOWN_MARKER],
+                [PATCH_MARKER, UNKNOWN_MARKER, COMPENSATION_MARKER],
                 "{mode}"
             );
             assert_eq!(recorded_modes(&events), [json!("shadow")]);
@@ -1563,6 +1600,72 @@ mod mode_read {
             assert_eq!(requests[0].get("rev").is_some(), opted, "{name}");
             assert!(requests[0].get("approval").is_none(), "{name}");
             for harness in [shadow_harness(), enforce_harness()] {
+                let report =
+                    replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
+                assert_replayed(&report);
+            }
+        }
+    }
+
+    /// The marker of the phase 3 patch (hub section 2.2, issue #3036).
+    const COMPENSATION_MARKER: &str = "patch:agent_reversibility_compensation";
+
+    /// A history that this branch recorded at `acafad40`, before the phase 3
+    /// patch. It holds five runs of the script of this module, whose `write`
+    /// tool captures. The opted-in runs read `Shadow`, and `loop_enforce`
+    /// reads `Enforce`. Each records the phase 1 and phase 2 markers only,
+    /// and no run schedules a capture.
+    const PRE_COMPENSATION_HISTORY: &str = include_str!("fixtures/pre_3036_history.json");
+
+    /// Hub section 5, criterion 1, phase 3 share (issue #3036). A history
+    /// from before the phase 3 patch replays strictly on a phase 3 worker,
+    /// whatever its ceiling. Its `write` tool captures, but the run meets no
+    /// phase 3 marker, so it schedules no capture on replay (M5).
+    ///
+    /// Issue #3037. Each run of that phase 2 history still schedules
+    /// `agent_tool_call`. A worker whose `write` tool also captures with a
+    /// precondition and compensates replays it strictly, so it never moves
+    /// the call to `agent_tool_effect`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_history_from_before_the_compensation_patch_replays_strictly() {
+        assert!(!PRE_COMPENSATION_HISTORY.contains(COMPENSATION_MARKER));
+        assert!(!PRE_COMPENSATION_HISTORY.contains("agent_tool_capture"));
+        assert!(!PRE_COMPENSATION_HISTORY.contains("agent_tool_effect"));
+        let doc: Value = serde_json::from_str(PRE_COMPENSATION_HISTORY).unwrap();
+        let runs = [
+            "loop_plain",
+            "loop_opted",
+            "loop_enforce",
+            "agent_plain",
+            "agent_opted",
+        ];
+        for name in runs {
+            let run = &doc[name];
+            let exec: ExecutionId = serde_json::from_value(run["execution_id"].clone()).unwrap();
+            let events: Vec<WorkflowEvent> = serde_json::from_value(run["events"].clone()).unwrap();
+            let opted = !name.ends_with("plain");
+            let expected: &[&str] = if opted {
+                &[PATCH_MARKER, UNKNOWN_MARKER]
+            } else {
+                &[]
+            };
+            assert_eq!(rev_markers(&events), expected, "{name}");
+            assert_eq!(tool_requests(&events).len(), 1, "{name}");
+            let captor = || -> Arc<dyn autumn_harvest_agent::Tool> {
+                crate::capture::Captor::new(crate::capture::Mode::Plain)
+            };
+            for ceiling in [RevMode::Shadow, RevMode::Enforce] {
+                let harness = harness_with(captor())
+                    .reversibility_ceiling(ceiling)
+                    .unwrap();
+                let report =
+                    replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
+                assert_replayed(&report);
+                let guarded =
+                    crate::effect::Guarded::with(crate::effect::Echo::Same, true, true, false);
+                let harness = harness_with(guarded as Arc<dyn autumn_harvest_agent::Tool>)
+                    .reversibility_ceiling(ceiling)
+                    .unwrap();
                 let report =
                     replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
                 assert_replayed(&report);
@@ -2210,6 +2313,10 @@ mod table_layer {
         /// and its assumed or real approval opens the next unit (issue
         /// #3002). The table or the app already asks for each of them, so
         /// none counts in `pivot_asks`.
+        ///
+        /// Phase 3 acts only under `Enforce` (issue #3052). A `Shadow` run
+        /// reads its classes under the clamp, so the R19 rule of the lift
+        /// counts no violation here. `enforce_run` keeps that case.
         #[tokio::test(flavor = "multi_thread")]
         async fn reachable_cells_record_would_be_decisions() {
             let dir = tempfile::tempdir().unwrap();
@@ -2453,6 +2560,14 @@ mod table_layer {
             )
         }
 
+        /// The boundary text when an approval ends `unit` after one step
+        /// that broke its bound.
+        fn broken(unit: u32) -> String {
+            format!(
+                "point of no return: unit {unit} broke its bound, so approving ends it, and its 1 earlier step can no longer be undone; "
+            )
+        }
+
         /// The table is its own `Strictest` layer under `Enforce`. Each
         /// call of the turn asks, so each parks with a notice:
         ///
@@ -2465,7 +2580,9 @@ mod table_layer {
         /// Each app call is P. So the first approved call commits unit 1,
         /// and each later approval also ends its unit. Each call runs once,
         /// the report counts what `Shadow` counts, and the run replays
-        /// strictly.
+        /// strictly. A shared call that declares `Clean` and runs with no
+        /// token breaks its bound (R19, issue #3052). The read `lookup`
+        /// claims no undo, so only units 2 and 3 read as broken.
         #[tokio::test(flavor = "multi_thread")]
         async fn each_reachable_cell_parks_under_enforce() {
             let (waits, output, ran) = run(rules()).await;
@@ -2475,13 +2592,13 @@ mod table_layer {
                 ("c1", format!("{}{internal}", boundary(1))),
                 (
                     "c2",
-                    format!("{}save needs approval before it runs", boundary(2)),
+                    format!("{}save needs approval before it runs", broken(2)),
                 ),
                 (
                     "c3",
                     format!(
                         "{}{}",
-                        boundary(3),
+                        broken(3),
                         table("an external call of class irreversible")
                     ),
                 ),
@@ -2507,6 +2624,7 @@ mod table_layer {
                     },
                     "enforce_starts": 1,
                     "units": 4,
+                    "violations": 3,
                 }),
                 "{output}"
             );
@@ -6588,8 +6706,15 @@ mod interrupted_calls {
         // A declared class clamps to `Irreversible`, so the bound role of
         // `edit` is P. The interrupted call lands P too, so it breaks no
         // bound. The fold cases in `reversibility::landing` show the role.
-        assert_eq!(after.violations, 0, "the interrupted edit lands P");
-        assert!(after.demoted.is_empty(), "{:?}", after.demoted);
+        // The second call ran with no token for its `Clean` declaration.
+        // That is the one violation (R19, issue #3052).
+        assert_eq!(after.violations, 1, "only the call that ran violates");
+        assert_eq!(
+            after.demoted.keys().collect::<Vec<_>>(),
+            ["native:edit"],
+            "{:?}",
+            after.demoted
+        );
         let pending = after
             .unresolved
             .get(EDIT)
@@ -7081,7 +7206,8 @@ mod enforce_ceiling {
             markers,
             [
                 "patch:agent_reversibility",
-                "patch:agent_reversibility_unknown"
+                "patch:agent_reversibility_unknown",
+                "patch:agent_reversibility_compensation"
             ]
         );
 
@@ -7108,5 +7234,5814 @@ mod enforce_ceiling {
             matches!(report.status, ReplayStatus::ReplaySucceeded),
             "{report}"
         );
+    }
+}
+
+/// The capture of a before-image (issue #3036, phase 3 record sections 5.4
+/// and 6).
+///
+/// Phase 3 acts only under `Enforce` (issue #3052). So each case that
+/// captures runs there, and a `Shadow` case checks that nothing is captured.
+#[cfg(feature = "sqlite")]
+mod capture {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{BeforeImage, Classified, Reversibility, TargetRef};
+    use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
+    use serde_json::{Value, json};
+
+    /// How the `write` tool of this module behaves.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Mode {
+        /// The capture reads the state, and the call writes it.
+        Plain,
+        /// `classify` fails with a tool error.
+        FailingCapture,
+        /// `classify` returns a before-image of `n` bytes of escape-heavy
+        /// text.
+        Huge(usize),
+        /// The tool opts in to the workspace.
+        Workspace,
+        /// `execute` writes the state, then never returns.
+        HangAfterWrite,
+    }
+
+    /// An app `Write` tool that captures its target before each call.
+    ///
+    /// The target is one counter. `classify` reads it into an inline
+    /// before-image, and `execute` writes the input `n` into it.
+    #[derive(Debug)]
+    pub struct Captor {
+        mode: Mutex<Mode>,
+        state: AtomicI64,
+        classified: AtomicUsize,
+        executed: AtomicUsize,
+        inputs: Mutex<Vec<Value>>,
+    }
+
+    impl Captor {
+        pub fn new(mode: Mode) -> Arc<Self> {
+            Arc::new(Self {
+                mode: Mutex::new(mode),
+                state: AtomicI64::new(0),
+                classified: AtomicUsize::new(0),
+                executed: AtomicUsize::new(0),
+                inputs: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn set_mode(&self, mode: Mode) {
+            *self.mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+        }
+
+        fn mode(&self) -> Mode {
+            *self.mode.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub fn state(&self) -> i64 {
+            self.state.load(Ordering::SeqCst)
+        }
+
+        pub fn classified(&self) -> usize {
+            self.classified.load(Ordering::SeqCst)
+        }
+
+        pub fn executed(&self) -> usize {
+            self.executed.load(Ordering::SeqCst)
+        }
+
+        /// The input that each capture read.
+        pub fn inputs(&self) -> Vec<Value> {
+            self.inputs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Captor {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn uses_workspace(&self) -> bool {
+            self.mode() == Mode::Workspace
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn classify<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            self.classified.fetch_add(1, Ordering::SeqCst);
+            self.inputs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(input);
+            let before = match self.mode() {
+                Mode::FailingCapture => {
+                    let err = AgentError::new(ErrorKind::Tool, "the store is down");
+                    return Box::pin(std::future::ready(Err(err)));
+                }
+                Mode::Huge(bytes) => json!("\u{1}\"".repeat(bytes / 2)),
+                _ => json!({"n": self.state()}),
+            };
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Irreversible, target)
+                .with_before(BeforeImage::inline(before));
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            self.state
+                .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+            if self.mode() == Mode::HangAfterWrite {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(std::future::ready(Ok(json!({"written": input["n"]}))))
+        }
+    }
+
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, Approval, RevMode, Rule, ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+
+    use crate::common::{ScriptedModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the capture activity in a history.
+    const CAPTURE: &str = "agent_tool_capture";
+
+    /// The name of the tool-call activity in a history.
+    const TOOL_CALL: &str = "agent_tool_call";
+
+    /// The name of the guarded-write activity in a history (issue #3037). A
+    /// captured call runs there.
+    const EFFECT: &str = "agent_tool_effect";
+
+    /// The marker of the phase 3 patch.
+    const COMPENSATION_MARKER: &str = "patch:agent_reversibility_compensation";
+
+    pub fn fresh_db() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("agent.db");
+        (dir, path)
+    }
+
+    /// One write of `n = 7`, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({"n": 7}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    /// A harness with `captor` and a ceiling of `ceiling`. `rule` decides
+    /// each write.
+    fn harness(captor: &Arc<Captor>, ceiling: RevMode, rule: Rule) -> AgentHarness {
+        harness_on(model(), captor, ceiling, rule)
+    }
+
+    /// A harness as [`harness`] whose model is `model`. A resumed run keeps
+    /// the script of the model across the crash.
+    fn harness_on(
+        model: Arc<ScriptedModel>,
+        captor: &Arc<Captor>,
+        ceiling: RevMode,
+        rule: Rule,
+    ) -> AgentHarness {
+        let tool: Arc<dyn Tool> = Arc::clone(captor) as Arc<dyn Tool>;
+        AgentHarness::new(model)
+            .tool(tool)
+            .policy(Arc::new(ToolRules::new().effect(ToolEffect::Write, rule)))
+            .reversibility_ceiling(ceiling)
+            .expect("the ceiling is allowed")
+    }
+
+    fn task(reversibility: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("write the counter");
+        task.reversibility = reversibility;
+        task
+    }
+
+    /// The index of the first event of `events` that `pick` matches.
+    pub fn index_of(
+        events: &[WorkflowEvent],
+        pick: impl Fn(&WorkflowEvent) -> bool,
+    ) -> Option<usize> {
+        events.iter().position(pick)
+    }
+
+    /// The activity id and the name of each scheduled activity.
+    pub fn scheduled(events: &[WorkflowEvent]) -> Vec<(String, String)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    activity_id, name, ..
+                } => Some((activity_id.to_string(), name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The number of activities named `name` that `events` schedule.
+    pub fn scheduled_count(events: &[WorkflowEvent], name: &str) -> usize {
+        scheduled(events).iter().filter(|(_, n)| n == name).count()
+    }
+
+    /// The outputs of each completed activity named `name`, in order.
+    pub fn outputs(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
+        let ids: Vec<String> = scheduled(events)
+            .into_iter()
+            .filter(|(_, n)| n == name)
+            .map(|(id, _)| id)
+            .collect();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted {
+                    activity_id,
+                    output,
+                    ..
+                } if ids.contains(&activity_id.to_string()) => Some(output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The number of markers named `marker` in `events`.
+    pub fn marker_count(events: &[WorkflowEvent], marker: &str) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name == marker))
+            .count()
+    }
+
+    /// Replay `events` strictly on a worker that holds `harness`.
+    pub async fn assert_replays(
+        harness: AgentHarness,
+        exec: ExecutionId,
+        events: Vec<WorkflowEvent>,
+    ) {
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness)
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// Run `task` on `db` until it completes. Each approval wait, such as
+    /// the table Ask of `Enforce`, is approved.
+    pub async fn run(
+        db: &Path,
+        harness: AgentHarness,
+        task: &AgentTask,
+    ) -> (ExecutionId, Vec<String>, Vec<WorkflowEvent>) {
+        let mut rt = runtime(db, harness);
+        let exec = sqlite::start(&mut rt, task).unwrap();
+        loop {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                state => {
+                    let results = tool_results(&report(state));
+                    return (exec, results, rt.load_history(exec).unwrap());
+                }
+            }
+        }
+    }
+
+    /// Issue #3036, the failing test first. The capture of a capturing
+    /// tool is recorded before its dispatch. A crash after `execute` wrote
+    /// the target loses nothing. The resumed run reads the recorded
+    /// capture, with the state before the write, and never captures again.
+    /// A capture inside the call would have read the state after the write
+    /// (O10). Phase 3 captures only under `Enforce` (issue #3052).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_capture_is_recorded_before_dispatch_and_survives_a_crash_after_execute() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::HangAfterWrite);
+        let script = model();
+        let exec = {
+            let worker = harness_on(Arc::clone(&script), &captor, RevMode::Enforce, Rule::Allow);
+            let mut rt = runtime(&db, worker);
+            let exec = sqlite::start(&mut rt, &task(Some(RevMode::Enforce))).unwrap();
+            approve_waits(&mut rt, exec).await;
+            // The tool writes the target, then hangs. Dropping the drive
+            // leaves its task running, as a crash of the process does.
+            let drive = tokio::time::timeout(Duration::from_secs(2), rt.run_until_blocked(exec));
+            assert!(drive.await.is_err(), "the call hangs after its write");
+            exec
+        };
+        assert_eq!(captor.state(), 7, "the write landed before the crash");
+        assert_eq!((captor.classified(), captor.executed()), (1, 1));
+
+        // A new process opens the database, reclaims the call and resumes.
+        captor.set_mode(Mode::Plain);
+        let worker = harness_on(script, &captor, RevMode::Enforce, Rule::Allow);
+        let mut rt: SqliteRuntime = runtime(&db, worker);
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(
+            (captor.classified(), captor.executed()),
+            (1, 1),
+            "the resume neither captures nor writes again"
+        );
+
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        assert_eq!(scheduled_count(&events, CAPTURE), 1);
+        let captured = outputs(&events, CAPTURE);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0]["kind"], json!("classified"), "{}", captured[0]);
+        assert_eq!(
+            captured[0]["classified"]["before"]["value"],
+            json!({"n": 0}),
+            "the before-image is the state before the write: {}",
+            captured[0]
+        );
+        let ids = scheduled(&events);
+        let capture_id = ids.iter().find(|(_, n)| n == CAPTURE).unwrap().0.clone();
+        let completed = index_of(&events, |event| {
+            matches!(event, WorkflowEvent::ActivityCompleted { activity_id, .. } if activity_id.to_string() == capture_id)
+        })
+        .expect("the capture completed");
+        let dispatched = index_of(&events, |event| {
+            matches!(event, WorkflowEvent::ActivityScheduled { name, .. } if name == EFFECT)
+        })
+        .expect("the call was dispatched");
+        assert!(completed < dispatched, "the capture is recorded first");
+        // The re-dispatched call may have acted, so it ends as unknown.
+        let called = outputs(&events, EFFECT);
+        assert_eq!(called.len(), 1);
+        assert_eq!(called[0]["kind"], json!("unknown"), "{}", called[0]);
+        assert_eq!(
+            called[0]["unknown"]["cause"],
+            json!("rerun"),
+            "{}",
+            called[0]
+        );
+        assert_replays(
+            harness(&captor, RevMode::Enforce, Rule::Allow),
+            exec,
+            events,
+        )
+        .await;
+    }
+
+    /// Approve each approval wait that `exec` meets before the tool call
+    /// starts, such as the table Ask of `Enforce`. The drive stops short of
+    /// the call, so a hanging call is not driven here.
+    async fn approve_waits(rt: &mut SqliteRuntime, exec: ExecutionId) {
+        let drive = tokio::time::timeout(Duration::from_secs(2), rt.run_until_blocked(exec));
+        if let Ok(Ok(RunState::WaitingSignal(signal))) = drive.await {
+            assert!(signal.starts_with("tool_approval:"), "{signal}");
+            sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+        }
+    }
+
+    /// Issue #3036. A capture that fails runs nothing. The call ends as
+    /// `NoEffect`, and the model reads a fixed refusal. Only `Enforce`
+    /// captures (issue #3052).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_capture_runs_nothing() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::FailingCapture);
+        let ceiling = RevMode::Enforce;
+        let worker = harness(&captor, ceiling, Rule::Allow);
+        let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
+        assert_eq!(captor.executed(), 0, "{ceiling:?}");
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
+        assert_eq!(scheduled_count(&events, EFFECT), 0, "{ceiling:?}");
+        let captured = outputs(&events, CAPTURE);
+        assert_eq!(
+            captured,
+            [json!({"kind": "refused", "code": "capture_failed"})],
+            "{ceiling:?}"
+        );
+        assert!(results[0].contains("capture_failed"), "{results:?}");
+        assert_replays(harness(&captor, ceiling, Rule::Allow), exec, events).await;
+    }
+
+    /// Issue #3052. `Shadow` only records under the phase 3 patch. The run
+    /// schedules no capture, so a capture that would fail refuses nothing.
+    /// The call takes the plain path of phase 2, and the tool runs once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_a_failed_capture_refuses_nothing() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::FailingCapture);
+        let worker = harness(&captor, RevMode::Shadow, Rule::Allow);
+        let (exec, results, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        assert_eq!(scheduled_count(&events, CAPTURE), 0);
+        assert_eq!(scheduled_count(&events, EFFECT), 0);
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 1);
+        assert_eq!((captor.classified(), captor.executed()), (0, 1));
+        assert_eq!(captor.state(), 7, "the write landed");
+        assert!(!results[0].contains("capture_failed"), "{results:?}");
+        assert_replays(harness(&captor, RevMode::Shadow, Rule::Allow), exec, events).await;
+    }
+
+    /// Issue #3036, lesson (a). A capture that does not fit the cap runs
+    /// nothing. The before-image is escape-heavy, so its JSON is far longer
+    /// than its text. The default cap refuses it at the capture limit, below
+    /// the offload threshold. A small result cap refuses a smaller one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_capture_too_large_runs_nothing() {
+        let cases = [(0, 200_000), (4096, 2000)];
+        for (cap, bytes) in cases {
+            let (_dir, db) = fresh_db();
+            let captor = Captor::new(Mode::Huge(bytes));
+            let mut worker = harness(&captor, RevMode::Enforce, Rule::Allow);
+            if cap > 0 {
+                worker = worker.max_result_bytes(cap);
+            }
+            let (_, results, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
+            assert_eq!(captor.executed(), 0, "cap {cap}");
+            assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "cap {cap}");
+            assert_eq!(scheduled_count(&events, EFFECT), 0, "cap {cap}");
+            assert_eq!(
+                outputs(&events, CAPTURE),
+                [json!({"kind": "refused", "code": "capture_too_large"})],
+                "cap {cap}"
+            );
+            assert!(results[0].contains("capture_too_large"), "{results:?}");
+        }
+    }
+
+    /// Issue #3036. A workspace tool gets no capture: its before-image is
+    /// the head that the request carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workspace_tool_gets_no_capture() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::Workspace);
+        let worker = harness(&captor, RevMode::Enforce, Rule::Allow);
+        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        assert_eq!(scheduled_count(&events, CAPTURE), 0);
+        assert_eq!(captor.classified(), 0);
+        assert_eq!(captor.executed(), 1);
+    }
+
+    /// Hub section 5, criterion 1 (issue #3036). A run with no opt-in, an
+    /// explicit `Off` and an opt-in under an `Off` ceiling ask no phase 3
+    /// patch and schedule no capture. Their model turns record no capture
+    /// list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_is_off_schedules_no_capture() {
+        let cases = [
+            (RevMode::Shadow, None),
+            (RevMode::Shadow, Some(RevMode::Off)),
+            (RevMode::Off, Some(RevMode::Shadow)),
+        ];
+        for (ceiling, opt_in) in cases {
+            let (_dir, db) = fresh_db();
+            let captor = Captor::new(Mode::Plain);
+            let worker = harness(&captor, ceiling, Rule::Allow);
+            let (exec, _, events) = run(&db, worker, &task(opt_in)).await;
+            assert_eq!(marker_count(&events, COMPENSATION_MARKER), 0);
+            assert_eq!(scheduled_count(&events, CAPTURE), 0);
+            assert_eq!((captor.classified(), captor.executed()), (0, 1));
+            for turn in outputs(&events, "agent_model_turn") {
+                assert!(turn.get("captures").is_none(), "{turn}");
+            }
+            assert_replays(harness(&captor, ceiling, Rule::Allow), exec, events).await;
+        }
+    }
+
+    /// Issue #3036. The capture runs after the approval gate, so it reads
+    /// the arguments of an `Edit`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_capture_runs_after_the_approval_gate() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::Plain);
+        let mut rt = runtime(&db, harness(&captor, RevMode::Enforce, Rule::Ask));
+        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Enforce))).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run waits on its approval");
+        };
+        assert_eq!(captor.classified(), 0, "no capture before the gate");
+        let edit = Approval::Edit {
+            arguments: json!({"n": 9}),
+        };
+        sqlite::decide(&mut rt, exec, &signal, &edit).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(captor.inputs(), [json!({"n": 9})]);
+        assert_eq!(captor.state(), 9);
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(scheduled_count(&events, CAPTURE), 1);
+        assert_replays(harness(&captor, RevMode::Enforce, Rule::Ask), exec, events).await;
+    }
+
+    /// Issue #3036. A durable agent op reads the phase 3 patch at its start,
+    /// so its call is captured before the dispatch too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_agent_op_captures_before_the_dispatch() {
+        use autumn_harvest_agent::{AgentId, AgentOp, AgentProfile};
+
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::Plain);
+        let mut profile = AgentProfile::new("captor");
+        profile.reversibility = Some(RevMode::Enforce);
+        let worker = harness(&captor, RevMode::Enforce, Rule::Allow).agent(profile);
+        let mut rt = runtime(&db, worker);
+        let agent = AgentId::new("captor", "acct-1").unwrap();
+        sqlite::send(
+            &mut rt,
+            &agent,
+            &AgentOp::message("write the counter"),
+            None,
+        )
+        .unwrap();
+        // The table of `Enforce` asks for the write first.
+        if let Some(RunState::WaitingSignal(signal)) = sqlite::drive(&mut rt, &agent).await.unwrap()
+        {
+            assert!(signal.starts_with("tool_approval:"), "{signal}");
+            let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+            sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+            sqlite::drive(&mut rt, &agent).await.unwrap();
+        }
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        let names: Vec<String> = scheduled(&events)
+            .into_iter()
+            .map(|(_, name)| name)
+            .filter(|name| name == CAPTURE || name == EFFECT)
+            .collect();
+        assert_eq!(names, [CAPTURE, EFFECT]);
+        assert_eq!((captor.classified(), captor.executed()), (1, 1));
+    }
+}
+
+/// Guarded writes through `agent_tool_effect` (issue #3037, phase 3 record
+/// sections 4, 5.4 and 6).
+///
+/// Phase 3 acts only under `Enforce` (issue #3052). So each case that
+/// sends a guarded write runs there.
+#[cfg(feature = "sqlite")]
+mod effect {
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        Classified, Executed, Precondition, Reversibility, TargetRef,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ErrorKind, RevMode, Rule, Tool, ToolContext,
+        ToolEffect, ToolRules, sqlite,
+    };
+    use autumn_harvest_sqlite::SqliteRuntime;
+    use serde_json::{Value, json};
+
+    use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled_count};
+    use crate::common::{ScriptedModel, answer, calls};
+
+    /// The name of the effect activity in a history.
+    const EFFECT: &str = "agent_tool_effect";
+
+    /// The name of the tool-call activity in a history.
+    const TOOL_CALL: &str = "agent_tool_call";
+
+    /// How the `write` tool of this module echoes its precondition.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Echo {
+        /// It echoes the precondition that it applied.
+        Same,
+        /// It echoes nothing.
+        Missing,
+        /// It echoes another precondition.
+        Different,
+    }
+
+    /// An app `Write` tool whose target is one counter with a version.
+    ///
+    /// `classify` reads the version into `If-Match`. `execute_effect`
+    /// enforces it atomically, then writes and bumps the version. `execute`
+    /// writes with no guard, as an old worker would run it.
+    #[derive(Debug)]
+    pub struct Guarded {
+        echo: Echo,
+        captures: bool,
+        compensates: bool,
+        /// A concurrent writer lands right after each capture.
+        racing: bool,
+        value: AtomicI64,
+        version: AtomicU64,
+        fenced: AtomicUsize,
+        unguarded: AtomicUsize,
+        seen: Mutex<Vec<Option<Precondition>>>,
+    }
+
+    impl Guarded {
+        pub fn new(echo: Echo) -> Arc<Self> {
+            Arc::new(Self {
+                echo,
+                captures: true,
+                compensates: false,
+                racing: false,
+                value: AtomicI64::new(0),
+                version: AtomicU64::new(0),
+                fenced: AtomicUsize::new(0),
+                unguarded: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn with(echo: Echo, captures: bool, compensates: bool, racing: bool) -> Arc<Self> {
+            Arc::new(Self {
+                echo,
+                captures,
+                compensates,
+                racing,
+                value: AtomicI64::new(0),
+                version: AtomicU64::new(0),
+                fenced: AtomicUsize::new(0),
+                unguarded: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn value(&self) -> i64 {
+            self.value.load(Ordering::SeqCst)
+        }
+
+        pub fn guarded(&self) -> usize {
+            self.fenced.load(Ordering::SeqCst)
+        }
+
+        pub fn unguarded(&self) -> usize {
+            self.unguarded.load(Ordering::SeqCst)
+        }
+
+        /// The precondition that each guarded run read.
+        pub fn seen(&self) -> Vec<Option<Precondition>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Guarded {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            self.captures
+        }
+
+        fn compensates(&self) -> bool {
+            self.compensates
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let version = self.version.load(Ordering::SeqCst);
+            if self.racing {
+                // Another writer lands between the capture and the call.
+                self.version.fetch_add(1, Ordering::SeqCst);
+                self.value.store(-1, Ordering::SeqCst);
+            }
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Irreversible, target)
+                .with_precondition(Precondition::IfMatch {
+                    version: version.to_string(),
+                });
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.unguarded.fetch_add(1, Ordering::SeqCst);
+            self.value
+                .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+            self.version.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(json!({"written": input["n"]}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ctx.precondition.clone());
+            if let Some(Precondition::IfMatch { version }) = &ctx.precondition
+                && *version != self.version.load(Ordering::SeqCst).to_string()
+            {
+                let err = AgentError::new(ErrorKind::Refused, "the version moved");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            self.fenced.fetch_add(1, Ordering::SeqCst);
+            self.value
+                .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+            self.version.fetch_add(1, Ordering::SeqCst);
+            let mut executed = Executed::new(json!({"written": input["n"]}));
+            executed = match (self.echo, ctx.precondition.clone()) {
+                (Echo::Same, Some(sent)) => executed.with_precondition_echo(sent),
+                (Echo::Different, _) => executed.with_precondition_echo(Precondition::IfMatch {
+                    version: "other".to_owned(),
+                }),
+                _ => executed,
+            };
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+    }
+
+    /// One write of `n = 7`, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({"n": 7}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn harness(tool: &Arc<Guarded>, ceiling: RevMode) -> AgentHarness {
+        AgentHarness::new(model())
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(ceiling)
+            .expect("the ceiling is allowed")
+    }
+
+    fn task(reversibility: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("write the counter");
+        task.reversibility = reversibility;
+        task
+    }
+
+    /// The input of each scheduled activity named `name`, in order.
+    fn requests(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    name: scheduled,
+                    input,
+                    ..
+                } if scheduled == name => Some(input.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A runtime of an old fleet: every agent activity but
+    /// `agent_tool_effect`. Each body reads the harness from the shared
+    /// state.
+    fn old_fleet(db: &std::path::Path, harness: AgentHarness) -> SqliteRuntime {
+        let mut rt = SqliteRuntime::open(db).expect("the database opens");
+        assert!(rt.insert_shared_state(harness).is_ok());
+        rt.register_workflow(&autumn_harvest_agent::agent_loop_info());
+        let kept = [
+            "agent_model_turn",
+            TOOL_CALL,
+            "agent_tool_capture",
+            "agent_tool_reconcile",
+            "agent_memory_snapshot",
+            "agent_deliver",
+            "agent_approval_notice",
+            "agent_authorization_notice",
+        ];
+        for info in autumn_harvest_agent::activities() {
+            if kept.contains(&info.name) {
+                rt.register_activity(&info);
+            }
+        }
+        rt
+    }
+
+    /// Issue #3037, the failing test first (R12). An old fleet has no
+    /// `agent_tool_effect`. A request with a precondition goes only there,
+    /// so the old fleet never runs it, and never writes unguarded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_fleet_never_runs_a_request_with_a_precondition() {
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::new(Echo::Same);
+        let mut rt = old_fleet(&db, harness(&tool, RevMode::Enforce));
+        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Enforce))).unwrap();
+        // The table of `Enforce` asks for the write first.
+        let mut drive = rt.run_until_blocked(exec).await;
+        if let Ok(autumn_harvest_sqlite::RunState::WaitingSignal(signal)) = &drive {
+            let approve = &autumn_harvest_agent::Approval::Approve;
+            sqlite::decide(&mut rt, exec, signal, approve).unwrap();
+            drive = rt.run_until_blocked(exec).await;
+        }
+        let err = drive.expect_err("the old fleet cannot run the guarded write");
+        assert!(err.to_string().contains(EFFECT), "{err}");
+        assert_eq!((tool.unguarded(), tool.guarded()), (0, 0));
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 0);
+        assert_eq!(scheduled_count(&events, "agent_tool_capture"), 1);
+    }
+
+    /// Issue #3037. The capture binds the precondition of the call. The
+    /// request carries it to `agent_tool_effect`, never to
+    /// `agent_tool_call`. The tool reads it and echoes it, so the call is a
+    /// plain effect with no violation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guarded_write_runs_through_the_effect_activity() {
+        let ceiling = RevMode::Enforce;
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::new(Echo::Same);
+        let worker = harness(&tool, ceiling);
+        let (exec, _, events) = run(&db, worker, &task(Some(ceiling))).await;
+        assert_eq!((tool.unguarded(), tool.guarded()), (0, 1), "{ceiling:?}");
+        assert_eq!(tool.value(), 7);
+        let if_match = Precondition::IfMatch {
+            version: "0".to_owned(),
+        };
+        assert_eq!(tool.seen(), [Some(if_match)], "{ceiling:?}");
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
+        let sent = requests(&events, EFFECT);
+        assert_eq!(sent.len(), 1, "{ceiling:?}");
+        assert_eq!(
+            sent[0]["precondition"],
+            json!({"kind": "if_match", "version": "0"})
+        );
+        assert!(sent[0].get("undo_intent").is_none(), "{}", sent[0]);
+        let outcome = &outputs(&events, EFFECT)[0];
+        assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
+        assert!(outcome.get("violations").is_none(), "{outcome}");
+        assert_replays(harness(&tool, ceiling), exec, events).await;
+    }
+
+    /// Issue #3037 (R24). A concurrent write lands between the capture and
+    /// the call. `If-Match v0` fails, so the call takes no effect, and the
+    /// concurrent value stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_concurrent_write_after_the_capture_gives_no_effect() {
+        let ceiling = RevMode::Enforce;
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::with(Echo::Same, true, false, true);
+        let worker = harness(&tool, ceiling);
+        let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
+        assert_eq!((tool.unguarded(), tool.guarded()), (0, 0), "{ceiling:?}");
+        assert_eq!(tool.value(), -1, "the concurrent write stays");
+        let outcome = &outputs(&events, EFFECT)[0];
+        assert_eq!(outcome["kind"], json!("no_effect"), "{outcome}");
+        assert_eq!(outcome["is_error"], json!(true));
+        assert!(results[0].contains("the version moved"), "{results:?}");
+        assert_replays(harness(&tool, ceiling), exec, events).await;
+    }
+
+    /// Issue #3037. A missing or different echo is an effect plus a
+    /// violation. The violation breaches the unit and demotes the tool, so
+    /// the run escalates each later shared step.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_echo_halts_with_a_violation() {
+        for echo in [Echo::Missing, Echo::Different] {
+            let ceiling = RevMode::Enforce;
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::new(echo);
+            let worker = harness(&tool, ceiling);
+            let mut rt = crate::common::runtime(&db, worker);
+            let exec = sqlite::start(&mut rt, &task(Some(ceiling))).unwrap();
+            let report = drive(&mut rt, exec).await;
+            assert_eq!(tool.guarded(), 1, "{echo:?} {ceiling:?}");
+            let events = rt.load_history(exec).unwrap();
+            let outcome = &outputs(&events, EFFECT)[0];
+            assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
+            assert_eq!(outcome["violations"], json!(["precondition_echo"]));
+            let counters = report.reversibility.expect("the run is on");
+            assert_eq!(counters.violations, 1, "{echo:?} {ceiling:?}");
+            assert_replays(harness(&tool, ceiling), exec, events).await;
+        }
+    }
+
+    /// Drive `exec` to its end, approving each approval wait.
+    async fn drive(
+        rt: &mut SqliteRuntime,
+        exec: autumn_harvest::ExecutionId,
+    ) -> autumn_harvest_agent::AgentReport {
+        use autumn_harvest_agent::Approval;
+        use autumn_harvest_sqlite::RunState;
+        loop {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                state => return crate::common::report(state),
+            }
+        }
+    }
+
+    /// Issue #3037. Only a tool with `compensates()` gets an undo intent.
+    /// Such a call goes to `agent_tool_effect` even with no capture. A call
+    /// that neither captures nor compensates stays on `agent_tool_call`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_compensating_tool_gets_an_undo_intent() {
+        let cases = [
+            (true, true, Some(json!("token")), true),
+            (false, true, Some(json!("token")), false),
+            (true, false, None, true),
+        ];
+        for (captures, compensates, intent, precondition) in cases {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::with(Echo::Same, captures, compensates, false);
+            let worker = harness(&tool, RevMode::Enforce);
+            let (exec, _, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
+            let sent = requests(&events, EFFECT);
+            assert_eq!(sent.len(), 1, "{captures} {compensates}");
+            assert_eq!(sent[0].get("undo_intent").cloned(), intent);
+            assert_eq!(sent[0].get("precondition").is_some(), precondition);
+            assert_eq!(tool.guarded(), 1);
+            assert_replays(harness(&tool, RevMode::Enforce), exec, events).await;
+        }
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::with(Echo::Same, false, false, false);
+        let worker = harness(&tool, RevMode::Enforce);
+        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
+        assert_eq!(scheduled_count(&events, EFFECT), 0);
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 1);
+        assert_eq!((tool.unguarded(), tool.guarded()), (1, 0));
+    }
+
+    /// Issue #3052. Under `Shadow` a tool that captures and compensates
+    /// takes the plain path of phase 2. Its request holds no precondition
+    /// and no undo intent. The request bytes are those of a tool that does
+    /// neither, and the outcome holds no undo token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_a_guarded_write_takes_the_plain_path() {
+        let mut sent = Vec::new();
+        for (captures, compensates) in [(true, true), (false, false)] {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::with(Echo::Same, captures, compensates, false);
+            let worker = harness(&tool, RevMode::Shadow);
+            let (exec, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+            assert_eq!(scheduled_count(&events, "agent_tool_capture"), 0);
+            assert_eq!(scheduled_count(&events, EFFECT), 0);
+            assert_eq!((tool.unguarded(), tool.guarded()), (1, 0));
+            let outcome = &outputs(&events, TOOL_CALL)[0];
+            assert!(!outcome.to_string().contains("\"undo\""), "{outcome}");
+            let mut request = requests(&events, TOOL_CALL).remove(0);
+            assert!(request.get("precondition").is_none(), "{request}");
+            assert!(request.get("undo_intent").is_none(), "{request}");
+            if let Some(fields) = request.as_object_mut() {
+                fields.remove("run_id");
+                fields.remove("session_id");
+            }
+            sent.push(request);
+            assert_replays(harness(&tool, RevMode::Shadow), exec, events).await;
+        }
+        assert_eq!(sent[0], sent[1], "phase 3 leaves the request bytes");
+    }
+
+    /// Hub section 5, criterion 1, and M5 (issue #3037). A run that is off
+    /// or not opted in never schedules `agent_tool_effect`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_is_off_never_schedules_the_effect() {
+        let cases = [
+            (RevMode::Shadow, None),
+            (RevMode::Shadow, Some(RevMode::Off)),
+            (RevMode::Off, Some(RevMode::Shadow)),
+        ];
+        for (ceiling, opt_in) in cases {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::with(Echo::Same, true, true, false);
+            let worker = harness(&tool, ceiling);
+            let (exec, _, events) = run(&db, worker, &task(opt_in)).await;
+            assert_eq!(scheduled_count(&events, EFFECT), 0);
+            assert_eq!(scheduled_count(&events, TOOL_CALL), 1);
+            for request in requests(&events, TOOL_CALL) {
+                assert!(request.get("precondition").is_none(), "{request}");
+                assert!(request.get("undo_intent").is_none(), "{request}");
+            }
+            for turn in outputs(&events, "agent_model_turn") {
+                assert!(turn.get("compensates").is_none(), "{turn}");
+            }
+            assert_eq!((tool.unguarded(), tool.guarded()), (1, 0));
+            assert_replays(harness(&tool, ceiling), exec, events).await;
+        }
+    }
+}
+
+/// Issue #3038. The compensation of one undo token by
+/// `agent_tool_compensate`, at most once.
+#[cfg(feature = "sqlite")]
+mod compensate {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest::failure::parse_typed_payload;
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::kernel::{self, Compensation, KeyPurpose, TokenState};
+    use autumn_harvest_agent::reversibility::{
+        COMPENSATE_FAILED_TYPE, Compensated, CompensationStatus, EFFECT_WIDER, Inverse,
+        KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, TARGET_INVALID,
+        TOOL_MISSING, TOOL_REFUSED, TargetRef, UndoToken, effect_key,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AuthorizationRequest, ErrorKind, Principal, Tool,
+        ToolCallRequest, ToolContext, ToolEffect,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::common::ScriptedModel;
+
+    /// How the inverse of [`Undoer`] ends.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Ends {
+        /// It restores the counter and returns `Restored`.
+        Restores,
+        /// It restores the counter, then fails with `kind`.
+        FailsAfterLanding(ErrorKind),
+        /// It returns a refusal with a long code of the tool.
+        RefusesWith(String),
+        /// It asks the end user to connect an account, before it acts.
+        Asks,
+        /// It restores the counter, then never returns.
+        Hangs,
+    }
+
+    /// An app `Write` tool whose inverse restores a counter.
+    ///
+    /// Each run of the inverse counts, with the principal and the undo key
+    /// that it read.
+    #[derive(Debug)]
+    pub struct Undoer {
+        effect: ToolEffect,
+        compensates: bool,
+        ends: Ends,
+        labels: Vec<String>,
+        value: AtomicI64,
+        inverses: AtomicUsize,
+        seen: Mutex<Vec<(Option<Principal>, String, u32)>>,
+    }
+
+    impl Undoer {
+        pub fn new(ends: Ends) -> Arc<Self> {
+            Self::with(ToolEffect::Write, true, ends)
+        }
+
+        pub fn with(effect: ToolEffect, compensates: bool, ends: Ends) -> Arc<Self> {
+            Arc::new(Self {
+                effect,
+                compensates,
+                ends,
+                labels: Vec::new(),
+                value: AtomicI64::new(7),
+                inverses: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn labelled(ends: Ends, labels: Vec<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                effect: ToolEffect::Write,
+                compensates: true,
+                ends,
+                labels: labels.into_iter().map(str::to_owned).collect(),
+                value: AtomicI64::new(7),
+                inverses: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn inverses(&self) -> usize {
+            self.inverses.load(Ordering::SeqCst)
+        }
+
+        pub fn value(&self) -> i64 {
+            self.value.load(Ordering::SeqCst)
+        }
+
+        /// The principal, the undo key and the attempt of each inverse.
+        pub fn seen(&self) -> Vec<(Option<Principal>, String, u32)> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Undoer {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            self.effect
+        }
+
+        fn labels(&self) -> &[String] {
+            &self.labels
+        }
+
+        fn compensates(&self) -> bool {
+            self.compensates
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({}))))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            if self.ends == Ends::Asks {
+                let ask = AuthorizationRequest::new("crm");
+                return Box::pin(std::future::ready(Err(AgentError::authorization_required(
+                    ask,
+                ))));
+            }
+            self.inverses.fetch_add(1, Ordering::SeqCst);
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((ctx.principal.clone(), ctx.compensation_key(), ctx.attempt));
+            self.value.store(0, Ordering::SeqCst);
+            let ended = match &self.ends {
+                Ends::Restores | Ends::Asks => Ok(CompensationStatus::Restored),
+                Ends::FailsAfterLanding(kind) => {
+                    Err(AgentError::new(*kind, "the connection reset"))
+                }
+                Ends::RefusesWith(code) => Ok(CompensationStatus::Refused { code: code.clone() }),
+                Ends::Hangs => return Box::pin(std::future::pending()),
+            };
+            Box::pin(std::future::ready(ended))
+        }
+    }
+
+    const RUN: &str = "run-1";
+    const STEP: u32 = 2;
+    const CALL: &str = "w1";
+
+    fn harness(tool: &Arc<Undoer>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new())).tool(Arc::clone(tool) as Arc<dyn Tool>)
+    }
+
+    /// The recorded forward request of the call, as its history holds it.
+    fn forward() -> ToolCallRequest {
+        forward_with(&json!({}))
+    }
+
+    /// The forward request with the fields of `extra` set.
+    fn forward_with(extra: &Value) -> ToolCallRequest {
+        let mut wire = json!({
+            "run_id": RUN,
+            "step": STEP,
+            "call": {"id": CALL, "name": "write", "arguments": {"n": 7}},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "enforce",
+                "vocab": 0
+            },
+            "undo_intent": "token"
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            if value.is_null() {
+                wire.as_object_mut().expect("an object").remove(key);
+            } else {
+                wire[key] = value.clone();
+            }
+        }
+        serde_json::from_value(wire).expect("the forward request decodes")
+    }
+
+    /// A token of the forward call, valid for an hour.
+    fn token() -> UndoToken {
+        token_keyed(&effect_key(KeyPurpose::Forward, RUN, STEP, CALL))
+    }
+
+    fn token_keyed(key: &str) -> UndoToken {
+        let target = TargetRef::new("counter:1").expect("a short target");
+        UndoToken::new(key, target, Inverse::Restore)
+            .with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+    }
+
+    async fn compensate(
+        harness: &AgentHarness,
+        forward: &ToolCallRequest,
+        token: &UndoToken,
+        earlier_starts: u32,
+    ) -> Result<Compensated, String> {
+        harness
+            .compensate_call_with_starts(
+                forward,
+                token,
+                CancellationToken::new(),
+                None,
+                earlier_starts,
+            )
+            .await
+    }
+
+    fn status(result: Result<Compensated, String>) -> CompensationStatus {
+        result.expect("a status, not an activity error").status
+    }
+
+    fn refused(code: &str) -> CompensationStatus {
+        CompensationStatus::Refused {
+            code: code.to_owned(),
+        }
+    }
+
+    /// Issue #3038, the failing test first (V20). The engine re-dispatches
+    /// a compensate whose inverse landed, after a crash or a reclaim. The
+    /// re-run gives `InDoubt`, and the inverse ran once.
+    #[tokio::test]
+    async fn a_redispatch_after_the_inverse_landed_is_in_doubt_and_the_inverse_ran_once() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let first = status(compensate(&worker, &forward(), &token(), 0).await);
+        assert_eq!(first, CompensationStatus::Restored);
+        assert_eq!((tool.inverses(), tool.value()), (1, 0));
+
+        let again = status(compensate(&worker, &forward(), &token(), 1).await);
+        assert_eq!(again, CompensationStatus::InDoubt);
+        assert_eq!(tool.inverses(), 1, "the inverse ran once");
+        assert!(
+            again.settles(),
+            "InDoubt never schedules a second compensate"
+        );
+    }
+
+    /// Issue #3038. An inverse that the tool declares idempotent under the
+    /// undo key runs again after an earlier start.
+    #[tokio::test]
+    async fn an_idempotent_inverse_runs_again_after_an_earlier_start() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let token = token().with_idempotent_inverse();
+        for earlier_starts in [0, 1, 2] {
+            let ended = status(compensate(&worker, &forward(), &token, earlier_starts).await);
+            assert_eq!(ended, CompensationStatus::Restored);
+        }
+        assert_eq!(tool.inverses(), 3);
+        let attempts: Vec<u32> = tool.seen().into_iter().map(|(_, _, a)| a).collect();
+        assert_eq!(attempts, [1, 2, 3]);
+    }
+
+    /// Issue #3038. The inverse runs under the recorded principal of the
+    /// forward call and under its undo key.
+    #[tokio::test]
+    async fn the_inverse_runs_under_the_forward_principal_and_the_undo_key() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let _ = status(compensate(&worker, &forward(), &token(), 0).await);
+        let undo = effect_key(KeyPurpose::Undo, RUN, STEP, CALL);
+        assert_eq!(
+            tool.seen(),
+            [(Some(Principal::end_user("u-1")), undo, 1)],
+            "the principal of the record, and the undo key"
+        );
+    }
+
+    /// Issue #3038 (section 5.3). The harness recomputes the forward key of
+    /// the recorded call and refuses a token with another key. An undo key
+    /// and the key of another call are both refused, and no inverse runs.
+    #[tokio::test]
+    async fn a_token_whose_key_is_not_the_forward_key_is_refused() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let keys = [
+            effect_key(KeyPurpose::Undo, RUN, STEP, CALL),
+            effect_key(KeyPurpose::Forward, RUN, STEP + 1, CALL),
+            effect_key(KeyPurpose::Forward, "run-2", STEP, CALL),
+            String::new(),
+        ];
+        for key in keys {
+            let ended = status(compensate(&worker, &forward(), &token_keyed(&key), 0).await);
+            assert_eq!(ended, refused(KEY_MISMATCH), "{key}");
+        }
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038 (section 5.4, principal). A tool whose effect is now
+    /// wider than the recorded effect of the forward call is refused. So is
+    /// a tool outside the recorded effect set, or with a new label.
+    #[tokio::test]
+    async fn a_wider_effect_is_refused() {
+        let wider = Undoer::with(ToolEffect::External, true, Ends::Restores);
+        let ended = status(compensate(&harness(&wider), &forward(), &token(), 0).await);
+        assert_eq!(ended, refused(EFFECT_WIDER));
+        assert_eq!(wider.inverses(), 0);
+
+        let tool = Undoer::new(Ends::Restores);
+        let outside = forward_with(&json!({"allowed_effects": ["read_only"]}));
+        let ended = status(compensate(&harness(&tool), &outside, &token(), 0).await);
+        assert_eq!(ended, refused(EFFECT_WIDER));
+
+        let read_only = forward_with(&json!({"read_only": true}));
+        let ended = status(compensate(&harness(&tool), &read_only, &token(), 0).await);
+        assert_eq!(ended, refused(EFFECT_WIDER));
+
+        let labelled = Undoer::labelled(Ends::Restores, vec!["pii"]);
+        let recorded = forward_with(&json!({"labels": []}));
+        let ended = status(compensate(&harness(&labelled), &recorded, &token(), 0).await);
+        assert_eq!(ended, refused(LABELS_CHANGED));
+        assert_eq!(tool.inverses() + labelled.inverses(), 0);
+    }
+
+    /// Issue #3038. A transport error after the inverse landed gives
+    /// `InDoubt` with no retry, for an inverse that is not idempotent. Only
+    /// an idempotent inverse fails the attempt with a retryable error.
+    #[tokio::test]
+    async fn a_transport_error_after_the_inverse_landed_is_in_doubt_with_no_retry() {
+        for kind in [
+            ErrorKind::Transport,
+            ErrorKind::Unavailable,
+            ErrorKind::Tool,
+        ] {
+            let tool = Undoer::new(Ends::FailsAfterLanding(kind));
+            let ended = status(compensate(&harness(&tool), &forward(), &token(), 0).await);
+            assert_eq!(ended, CompensationStatus::InDoubt, "{kind:?}");
+            assert_eq!(tool.inverses(), 1);
+        }
+
+        let tool = Undoer::new(Ends::FailsAfterLanding(ErrorKind::Transport));
+        let token = token().with_idempotent_inverse();
+        let err = compensate(&harness(&tool), &forward(), &token, 0)
+            .await
+            .expect_err("an idempotent inverse retries");
+        let failure = parse_typed_payload(&err).expect("a typed failure");
+        assert_eq!(failure.error_type, COMPENSATE_FAILED_TYPE);
+        assert!(!failure.non_retryable);
+
+        // A failure that is not transient never retries, even when the
+        // inverse is idempotent.
+        let tool = Undoer::new(Ends::FailsAfterLanding(ErrorKind::Tool));
+        let ended = status(compensate(&harness(&tool), &forward(), &token, 0).await);
+        assert_eq!(ended, CompensationStatus::InDoubt);
+    }
+
+    /// Issue #3038 (lesson f). An inverse that never returns ends inside
+    /// the deadline of its attempt, with the cancel grace. It may have
+    /// landed, so the status is `InDoubt`.
+    #[tokio::test]
+    async fn a_hung_inverse_ends_inside_its_deadline_as_in_doubt() {
+        let tool = Undoer::new(Ends::Hangs);
+        let worker = harness(&tool);
+        let left = Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let deadline = started + left;
+        let ended = worker
+            .compensate_call_with_starts(
+                &forward(),
+                &token(),
+                CancellationToken::new(),
+                Some(deadline),
+                0,
+            )
+            .await;
+        assert!(started.elapsed() < left, "{:?}", started.elapsed());
+        assert_eq!(status(ended), CompensationStatus::InDoubt);
+    }
+
+    /// Issue #3038. A harness refusal after an earlier start gives
+    /// `InDoubt`, because the earlier start may have run the inverse. On a
+    /// first start it is the refusal.
+    #[tokio::test]
+    async fn a_refusal_after_an_earlier_start_is_in_doubt() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let past = token_keyed(&effect_key(KeyPurpose::Forward, RUN, STEP, CALL))
+            .with_valid_until(Timestamp::now() - SignedDuration::from_secs(1));
+        let first = status(compensate(&worker, &forward(), &past, 0).await);
+        assert_eq!(first, CompensationStatus::Expired);
+        let again = status(compensate(&worker, &forward(), &past, 1).await);
+        assert_eq!(
+            again,
+            CompensationStatus::InDoubt,
+            "a clock miss after a start"
+        );
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038 (V21, #3033). A token with no `valid_until` gives
+    /// `Expired`, and no inverse runs.
+    #[tokio::test]
+    async fn a_token_with_no_valid_until_is_expired() {
+        let tool = Undoer::new(Ends::Restores);
+        let target = TargetRef::new("counter:1").expect("a short target");
+        let key = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let open = UndoToken::new(key, target, Inverse::Restore);
+        let ended = status(compensate(&harness(&tool), &forward(), &open, 0).await);
+        assert_eq!(ended, CompensationStatus::Expired);
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038 (section 5.4). Each check of the token and the tool comes
+    /// before the inverse.
+    #[tokio::test]
+    async fn each_check_refuses_before_the_inverse() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let mut newer = serde_json::to_value(token()).expect("the token encodes");
+        newer["v"] = json!(2);
+        let newer: UndoToken = serde_json::from_value(newer).expect("a newer token decodes");
+        assert_eq!(
+            status(compensate(&worker, &forward(), &newer, 0).await),
+            CompensationStatus::Unsupported
+        );
+
+        let mut long = serde_json::to_value(token()).expect("the token encodes");
+        long["target"] = json!("t".repeat(600));
+        let long: UndoToken = serde_json::from_value(long).expect("a long target decodes");
+        assert_eq!(
+            status(compensate(&worker, &forward(), &long, 0).await),
+            refused(TARGET_INVALID)
+        );
+
+        let no_rev = forward_with(&json!({"rev": null}));
+        assert_eq!(
+            status(compensate(&worker, &no_rev, &token(), 0).await),
+            refused(NOT_OPTED_IN)
+        );
+
+        let outside = forward_with(&json!({"allowed_tools": ["other"]}));
+        assert_eq!(
+            status(compensate(&worker, &outside, &token(), 0).await),
+            refused(TOOL_MISSING)
+        );
+        let unknown = forward_with(&json!({"call": {"id": CALL, "name": "gone", "arguments": {}}}));
+        assert_eq!(
+            status(compensate(&worker, &unknown, &token(), 0).await),
+            refused(TOOL_MISSING)
+        );
+        assert_eq!(tool.inverses(), 0);
+
+        let plain = Undoer::with(ToolEffect::Write, false, Ends::Restores);
+        assert_eq!(
+            status(compensate(&harness(&plain), &forward(), &token(), 0).await),
+            CompensationStatus::Unsupported
+        );
+        assert_eq!(plain.inverses(), 0);
+    }
+
+    /// Issue #3038. A status of the tool keeps no tool text: a refusal gets
+    /// a fixed code. Each status fits the outcome envelope (lesson a).
+    #[tokio::test]
+    async fn a_tool_refusal_keeps_no_tool_text_and_each_status_fits() {
+        let code = "\u{1}\"".repeat(4096);
+        let tool = Undoer::new(Ends::RefusesWith(code));
+        let ended = compensate(&harness(&tool), &forward(), &token(), 0)
+            .await
+            .expect("a status");
+        assert_eq!(ended.status, refused(TOOL_REFUSED));
+        assert!(ended.status.settles());
+
+        let codes = [
+            KEY_MISMATCH,
+            TARGET_INVALID,
+            NOT_OPTED_IN,
+            TOOL_MISSING,
+            EFFECT_WIDER,
+            LABELS_CHANGED,
+            TOOL_REFUSED,
+            autumn_harvest_agent::reversibility::UNDO_SOURCE_MISSING,
+            autumn_harvest_agent::reversibility::SOURCE_UNREADABLE,
+        ];
+        let mut statuses: Vec<CompensationStatus> =
+            codes.iter().map(|code| refused(code)).collect();
+        statuses.extend([
+            CompensationStatus::Restored,
+            CompensationStatus::AlreadyRestored,
+            CompensationStatus::Fenced,
+            CompensationStatus::NotLanded,
+            CompensationStatus::Expired,
+            CompensationStatus::Conflict,
+            CompensationStatus::Erased,
+            CompensationStatus::NeedsAuthorization,
+            CompensationStatus::Unsupported,
+            CompensationStatus::InDoubt,
+        ]);
+        for status in statuses {
+            let wire = serde_json::to_vec(&Compensated::new(status.clone())).expect("it encodes");
+            assert!(
+                wire.len() as u64 <= MAX_COMPENSATED_BYTES,
+                "{status:?} takes {} bytes",
+                wire.len()
+            );
+        }
+    }
+
+    /// Issue #3038. An authorization ask gives `NeedsAuthorization`. The
+    /// tool asks before it acts, so the token stays open (V13).
+    #[tokio::test]
+    async fn an_authorization_ask_leaves_the_token_open() {
+        let tool = Undoer::new(Ends::Asks);
+        let ended = status(compensate(&harness(&tool), &forward(), &token(), 0).await);
+        assert_eq!(ended, CompensationStatus::NeedsAuthorization);
+        assert!(!ended.settles());
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038. The SQLite runtime registers `agent_tool_compensate`.
+    /// This build installs no undo source, so the activity gives
+    /// `undo_source_missing`, the token stays open and no inverse runs.
+    mod on_sqlite {
+        #![allow(clippy::used_underscore_binding)]
+
+        use std::sync::Arc;
+
+        use autumn_harvest::prelude::*;
+        use autumn_harvest_agent::reversibility::{
+            CallRef, CompensateRequest, Compensated, CompensationStatus, UNDO_SOURCE_MISSING,
+        };
+        use autumn_harvest_agent::{agent_tool_compensate_info, sqlite};
+        use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+
+        use super::{Ends, Undoer, harness};
+
+        /// Runs one compensate and returns its result.
+        #[workflow]
+        async fn one_compensate(
+            ctx: &WorkflowContext,
+            request: CompensateRequest,
+        ) -> Result<Compensated, String> {
+            ctx.execute_activity(&agent_tool_compensate_info(), request)
+                .await
+                .map_err(|err| err.to_string())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_activity_runs_and_reports_a_missing_source() {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let tool = Undoer::new(Ends::Restores);
+            let mut rt = SqliteRuntime::open(dir.path().join("agent.db")).expect("it opens");
+            rt.register_workflow(&one_compensate_info());
+            sqlite::register(&mut rt, Arc::new(harness(&tool)));
+            let request = CompensateRequest::new("root-1", CallRef::new("root-1", 2, "w1"));
+            let exec = rt
+                .start_workflow(
+                    "one_compensate",
+                    serde_json::to_value(request).expect("it encodes"),
+                )
+                .expect("it starts");
+            let state = rt.run_until_blocked(exec).await.expect("it drives");
+            let RunState::Completed(value) = state else {
+                panic!("expected a completed run, got {state:?}");
+            };
+            let ended: Compensated = serde_json::from_value(value).expect("it decodes");
+            assert_eq!(
+                ended.status,
+                CompensationStatus::Refused {
+                    code: UNDO_SOURCE_MISSING.to_owned()
+                }
+            );
+            assert!(!ended.status.settles(), "the token stays open");
+            assert_eq!(tool.inverses(), 0);
+        }
+    }
+
+    /// V20 for recorded statuses. A token that any recorded status settled
+    /// never compensates again, whatever follows, also after a restart or a
+    /// reset that lost a later status.
+    #[test]
+    fn a_settled_token_never_compensates_again() {
+        let open = [
+            refused(autumn_harvest_agent::reversibility::UNDO_SOURCE_MISSING),
+            refused(autumn_harvest_agent::reversibility::SOURCE_UNREADABLE),
+            CompensationStatus::NeedsAuthorization,
+        ];
+        for status in &open {
+            assert!(!status.settles(), "{status:?}");
+            assert_eq!(
+                kernel::fold_token(TokenState::Open, status.kernel()),
+                TokenState::Open
+            );
+        }
+        let settled = [
+            CompensationStatus::Restored,
+            CompensationStatus::InDoubt,
+            CompensationStatus::Expired,
+            CompensationStatus::Unknown,
+            refused(KEY_MISMATCH),
+        ];
+        for status in &settled {
+            assert!(status.settles(), "{status:?}");
+            let state = kernel::fold_token(TokenState::Open, status.kernel());
+            assert_eq!(state, TokenState::Settled);
+            for later in &open {
+                assert_eq!(
+                    kernel::fold_token(state, later.kernel()),
+                    TokenState::Settled
+                );
+            }
+            for earlier_starts in [0, 1] {
+                for idempotent in [false, true] {
+                    assert!(!kernel::may_compensate(state, earlier_starts, idempotent));
+                }
+            }
+        }
+        assert_eq!(
+            CompensationStatus::Unknown.kernel(),
+            Compensation::Unknown,
+            "a status of a newer binary settles"
+        );
+    }
+}
+
+/// Issue #3039. The remote fences `VersionCas` and `KeyedCreate` (O16).
+///
+/// Two fixture tools write a target outside the workspace. Each captures
+/// its precondition, runs the forward through `agent_tool_effect` and
+/// compensates through the kernel fence branch of `plan_fence`. A restore
+/// never overwrites a concurrent write (R25), and a late forward never
+/// lands after a compensation (K5).
+#[cfg(feature = "sqlite")]
+mod fence {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::kernel::{FenceStep, KeyPurpose};
+    use autumn_harvest_agent::reversibility::{
+        BeforeImage, BeforeImageRef, CaptureRequest, Captured, Classified, CompensationStatus,
+        Executed, Fence, Inverse, Precondition, Reversibility, TargetRef, UndoIntent, UndoToken,
+        effect_key, plan_fence,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, ErrorKind, Tool, ToolCallRequest, ToolContext, ToolEffect,
+        ToolOutcome,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::common::ScriptedModel;
+
+    const RUN: &str = "run-1";
+    const STEP: u32 = 0;
+    const CALL: &str = "c1";
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A token valid for an hour. The undo window of issue #3033 is not
+    /// built yet, so the fixture sets the bound itself.
+    fn bounded(token: UndoToken) -> UndoToken {
+        token.with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+    }
+
+    /// The echo of a precondition, so the effect keeps the token.
+    fn echoed(executed: Executed, ctx: &ToolContext) -> Executed {
+        match ctx.precondition.clone() {
+            Some(sent) => executed.with_precondition_echo(sent),
+            None => executed,
+        }
+    }
+
+    /// A counter with a write counter that only goes up: a `VersionCas`
+    /// target. Every write bumps the version, also a no-op write.
+    #[derive(Debug, Default)]
+    pub struct Counter {
+        state: Mutex<(i64, u64)>,
+        /// A concurrent write of this value lands between the read of the
+        /// fence branch and its guarded write.
+        race: Mutex<Option<i64>>,
+    }
+
+    impl Counter {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        /// The value and the version.
+        pub fn read(&self) -> (i64, u64) {
+            *lock(&self.state)
+        }
+
+        /// A write of `value` that lands only at `version`, atomically.
+        pub fn write_if(&self, version: Option<u64>, value: Option<i64>) -> bool {
+            let mut state = lock(&self.state);
+            if version.is_some_and(|version| version != state.1) {
+                return false;
+            }
+            if let Some(value) = value {
+                state.0 = value;
+            }
+            state.1 += 1;
+            true
+        }
+
+        /// Another writer, with no guard.
+        pub fn concurrent(&self, value: i64) {
+            self.write_if(None, Some(value));
+        }
+
+        /// Land a concurrent write of `value` inside the next undo.
+        pub fn race_next_undo(&self, value: i64) {
+            *lock(&self.race) = Some(value);
+        }
+    }
+
+    fn version_of(precondition: Option<&Precondition>) -> Option<u64> {
+        match precondition {
+            Some(Precondition::IfMatch { version }) => version.parse().ok(),
+            _ => None,
+        }
+    }
+
+    impl Tool for Counter {
+        fn name(&self) -> &'static str {
+            "set"
+        }
+
+        fn description(&self) -> &'static str {
+            "Set the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let (value, version) = self.read();
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfMatch {
+                    version: version.to_string(),
+                })
+                .with_before(BeforeImage::inline(json!(value)))
+                .with_fence(Fence::VersionCas);
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let err = AgentError::new(ErrorKind::Refused, "a guarded tool");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(v0) = version_of(ctx.precondition.as_ref()) else {
+                let err = AgentError::new(ErrorKind::Refused, "no If-Match");
+                return Box::pin(std::future::ready(Err(err)));
+            };
+            let before = self.read().0;
+            if !self.write_if(Some(v0), input["n"].as_i64()) {
+                let err = AgentError::new(ErrorKind::Refused, "the version moved");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let data = json!({"value": before, "v0": v0.to_string()});
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Native { data })
+                .with_before_image_ref(BeforeImageRef::Capture)
+                .with_post_version((v0 + 1).to_string())
+                .with_fence(Fence::VersionCas);
+            let executed = Executed::new(json!({"set": input["n"]})).with_undo(bounded(token));
+            Box::pin(std::future::ready(Ok(echoed(executed, ctx))))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let Inverse::Native { data } = token.inverse() else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let v0 = data["v0"].as_str().map(str::to_owned);
+            let current = self.read().1.to_string();
+            let Some(plan) = plan_fence(token, v0.as_deref(), Some(&current)) else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let race = lock(&self.race).take();
+            if let Some(value) = race {
+                self.concurrent(value);
+            }
+            let landed = match plan.step() {
+                FenceStep::Undo => self.write_if(version_of(plan.guard()), data["value"].as_i64()),
+                FenceStep::Bump => self.write_if(version_of(plan.guard()), None),
+                FenceStep::Conflict => false,
+            };
+            Box::pin(std::future::ready(Ok(plan.status(landed))))
+        }
+    }
+
+    /// One object slot of [`Objects`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Slot {
+        /// A live object with its body.
+        Live { body: String, version: u64 },
+        /// A deleted object or a tombstone. The name stays taken for good.
+        Reserved { version: u64 },
+    }
+
+    impl Slot {
+        const fn version(&self) -> u64 {
+            match self {
+                Self::Live { version, .. } | Self::Reserved { version } => *version,
+            }
+        }
+    }
+
+    /// An object store that creates at a name only while it is absent: a
+    /// `KeyedCreate` target. Each change of a slot bumps its version.
+    #[derive(Debug, Default)]
+    pub struct Objects {
+        slots: Mutex<HashMap<String, Slot>>,
+    }
+
+    impl Objects {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        pub fn slot(&self, name: &str) -> Option<Slot> {
+            lock(&self.slots).get(name).cloned()
+        }
+
+        /// A create of `body` at `name` that lands only while it is absent.
+        pub fn create_if_absent(&self, name: &str, body: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            let live = Slot::Live {
+                body: body.to_owned(),
+                version: 1,
+            };
+            slots.insert(name.to_owned(), live);
+            true
+        }
+
+        /// Another writer edits the object at `name`, with no guard.
+        pub fn edit(&self, name: &str, body: &str) {
+            let mut slots = lock(&self.slots);
+            if let Some(slot) = slots.get_mut(name) {
+                *slot = Slot::Live {
+                    body: body.to_owned(),
+                    version: slot.version() + 1,
+                };
+            }
+        }
+
+        /// Delete the object at `name` while it is at `version`, and keep
+        /// the name reserved.
+        fn delete_if(&self, name: &str, version: u64) -> bool {
+            let mut slots = lock(&self.slots);
+            match slots.get_mut(name) {
+                Some(slot @ Slot::Live { .. }) if slot.version() == version => {
+                    *slot = Slot::Reserved {
+                        version: version + 1,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// A tombstone at `name` that lands only while it is absent.
+        fn tombstone_if_absent(&self, name: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            slots.insert(name.to_owned(), Slot::Reserved { version: 1 });
+            true
+        }
+    }
+
+    impl Tool for Objects {
+        fn name(&self) -> &'static str {
+            "put"
+        }
+
+        fn description(&self) -> &'static str {
+            "Create an object."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::KeyedCreate
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let name = ctx.effect_key();
+            let target = TargetRef::new(name.clone()).expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfAbsent { name })
+                .with_fence(Fence::KeyedCreate);
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let err = AgentError::new(ErrorKind::Refused, "a guarded tool");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(Precondition::IfAbsent { name }) = ctx.precondition.clone() else {
+                let err = AgentError::new(ErrorKind::Refused, "no If-Absent");
+                return Box::pin(std::future::ready(Err(err)));
+            };
+            let body = input["body"].as_str().unwrap_or_default();
+            if !self.create_if_absent(&name, body) {
+                let err = AgentError::new(ErrorKind::Refused, "the name is taken");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            let target = TargetRef::new(name).expect("a short target");
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Discard)
+                .with_post_version("1")
+                .with_fence(Fence::KeyedCreate);
+            let executed = Executed::new(json!({"created": true})).with_undo(bounded(token));
+            Box::pin(std::future::ready(Ok(echoed(executed, ctx))))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let name = token.key();
+            let current = self.slot(name).map(|slot| slot.version().to_string());
+            let Some(plan) = plan_fence(token, None, current.as_deref()) else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let landed = match plan.guard() {
+                Some(Precondition::IfMatch { version }) => version
+                    .parse()
+                    .is_ok_and(|version| self.delete_if(name, version)),
+                Some(Precondition::IfAbsent { name }) => self.tombstone_if_absent(name),
+                _ => false,
+            };
+            Box::pin(std::future::ready(Ok(plan.status(landed))))
+        }
+    }
+
+    fn harness(tool: Arc<dyn Tool>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new())).tool(tool)
+    }
+
+    /// An opted-in request of the call of `name` with `arguments`.
+    fn request(name: &str, arguments: &Value) -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": STEP,
+            "call": {"id": CALL, "name": name, "arguments": arguments},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "enforce",
+                "vocab": 1
+            }
+        }))
+        .expect("the request decodes")
+    }
+
+    async fn capture(harness: &AgentHarness, request: &ToolCallRequest) -> Classified {
+        let captured = harness
+            .tool_capture(
+                CaptureRequest::new(request.clone()),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("a capture");
+        let Captured::Classified { classified } = captured else {
+            panic!("expected an accepted capture, got {captured:?}");
+        };
+        classified
+    }
+
+    /// Capture, then run the forward through the effect activity with the
+    /// captured precondition and an undo intent. Returns the forward
+    /// request and its outcome.
+    async fn forward(
+        harness: &AgentHarness,
+        name: &str,
+        arguments: &Value,
+    ) -> (ToolCallRequest, ToolOutcome) {
+        let mut request = request(name, arguments);
+        let classified = capture(harness, &request).await;
+        request.precondition = classified.precondition().cloned();
+        request.undo_intent = Some(UndoIntent::Token);
+        let outcome = harness
+            .tool_effect_with_starts(request.clone(), CancellationToken::new(), None, 0)
+            .await
+            .expect("an outcome");
+        assert!(!outcome.is_error, "{outcome:?}");
+        (request, outcome)
+    }
+
+    async fn undo(
+        harness: &AgentHarness,
+        forward: &ToolCallRequest,
+        token: &UndoToken,
+    ) -> CompensationStatus {
+        harness
+            .compensate_call_with_starts(forward, token, CancellationToken::new(), None, 0)
+            .await
+            .expect("a status")
+            .status
+    }
+
+    fn token_of(outcome: &ToolOutcome) -> UndoToken {
+        outcome
+            .undo
+            .as_deref()
+            .cloned()
+            .expect("the effect keeps the token")
+    }
+
+    /// Issue #3039, the failing test first (R25, criterion 8.2). A
+    /// concurrent write lands between the forward and the undo. The undo
+    /// gives `Conflict` and keeps the bytes of the concurrent writer.
+    #[tokio::test]
+    async fn a_concurrent_write_then_undo_is_a_conflict_and_the_bytes_stay() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "set", &json!({"n": 7})).await;
+        assert_eq!(counter.read(), (7, 1));
+        counter.concurrent(42);
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Conflict);
+        assert_eq!(counter.read(), (42, 2), "the undo wrote nothing");
+    }
+
+    /// Issue #3039 (R25). A concurrent write lands after the undo read the
+    /// target at the post version and before its guarded restore. The guard
+    /// fails, so the undo gives `Conflict` and writes nothing.
+    #[tokio::test]
+    async fn a_write_between_the_read_and_the_restore_is_a_conflict() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "set", &json!({"n": 7})).await;
+        counter.race_next_undo(42);
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Conflict);
+        assert_eq!(counter.read(), (42, 2), "the restore never overwrote it");
+    }
+
+    /// Issue #3039 (V18). With no concurrent write, the undo restores at
+    /// the post-call version. A late forward at `v0` then fails.
+    #[tokio::test]
+    async fn an_undo_at_the_post_version_restores_and_a_late_forward_fails() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "set", &json!({"n": 7})).await;
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Restored);
+        assert_eq!(counter.read(), (0, 2), "the before-image is back");
+        assert!(
+            !counter.write_if(Some(0), Some(7)),
+            "the forward precondition stays false"
+        );
+        assert_eq!(counter.read(), (0, 2));
+    }
+
+    /// Issue #3039 (V18, K5). The forward has not landed when the undo
+    /// runs. The fencing write bumps the version at `v0`, so the delayed
+    /// forward fails when it arrives.
+    #[tokio::test]
+    async fn an_undo_before_the_forward_landed_fences_the_delayed_forward() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let mut request = request("set", &json!({"n": 7}));
+        let classified = capture(&worker, &request).await;
+        request.precondition = classified.precondition().cloned();
+        request.undo_intent = Some(UndoIntent::Token);
+        let target = TargetRef::new("counter:1").expect("a short target");
+        let data = json!({"value": 0, "v0": "0"});
+        let token = UndoToken::new(
+            effect_key(KeyPurpose::Forward, RUN, STEP, CALL),
+            target,
+            Inverse::Native { data },
+        )
+        .with_post_version("1")
+        .with_fence(Fence::VersionCas);
+        let status = undo(&worker, &request, &bounded(token)).await;
+        assert_eq!(status, CompensationStatus::Fenced);
+        assert_eq!(counter.read(), (0, 1), "a no-op write bumped the version");
+
+        let late = worker
+            .tool_effect_with_starts(request, CancellationToken::new(), None, 0)
+            .await
+            .expect("an outcome");
+        assert!(late.is_error, "the delayed forward fails: {late:?}");
+        assert_eq!(counter.read(), (0, 1), "the forward never landed");
+    }
+
+    /// Issue #3039 (R25). A `KeyedCreate` forward, then a concurrent edit
+    /// of the object, then the undo: `Conflict`, and the object stays.
+    #[tokio::test]
+    async fn a_keyed_create_edit_then_undo_is_a_conflict_and_the_object_stays() {
+        let objects = Objects::new();
+        let worker = harness(Arc::clone(&objects) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "put", &json!({"body": "a"})).await;
+        let name = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        objects.edit(&name, "b");
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Conflict);
+        let edited = Slot::Live {
+            body: "b".to_owned(),
+            version: 2,
+        };
+        assert_eq!(objects.slot(&name), Some(edited), "the object stays");
+    }
+
+    /// Issue #3039 (V18). A `KeyedCreate` undo at the post-call version
+    /// deletes the object and keeps the name reserved. A zombie create at
+    /// the name then fails.
+    #[tokio::test]
+    async fn a_keyed_create_undo_deletes_and_keeps_the_name_reserved() {
+        let objects = Objects::new();
+        let worker = harness(Arc::clone(&objects) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "put", &json!({"body": "a"})).await;
+        let name = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Restored);
+        assert_eq!(objects.slot(&name), Some(Slot::Reserved { version: 2 }));
+        assert!(
+            !objects.create_if_absent(&name, "zombie"),
+            "the name stays taken"
+        );
+    }
+
+    /// Issue #3039 (V18, K5). The create has not landed when the undo runs.
+    /// A tombstone at the name gives `Fenced`, and the delayed create fails.
+    #[tokio::test]
+    async fn an_absent_keyed_create_gets_a_tombstone_and_the_late_create_fails() {
+        let objects = Objects::new();
+        let worker = harness(Arc::clone(&objects) as Arc<dyn Tool>);
+        let name = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let target = TargetRef::new(name.clone()).expect("a short target");
+        let token = UndoToken::new(name.clone(), target, Inverse::Discard)
+            .with_post_version("1")
+            .with_fence(Fence::KeyedCreate);
+        let request = request("put", &json!({"body": "a"}));
+        let status = undo(&worker, &request, &bounded(token)).await;
+        assert_eq!(status, CompensationStatus::Fenced);
+        assert_eq!(objects.slot(&name), Some(Slot::Reserved { version: 1 }));
+        assert!(
+            !objects.create_if_absent(&name, "a"),
+            "the late create fails"
+        );
+    }
+
+    /// A capturing tool that returns one fixed capture. It declares the
+    /// fence of the capture unless the second field names another one.
+    #[derive(Debug)]
+    struct Fixed(Classified, Option<Fence>);
+
+    impl Tool for Fixed {
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write a remote target."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            self.1.unwrap_or_else(|| self.0.fence())
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            Box::pin(std::future::ready(Ok(self.0.clone())))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({}))))
+        }
+    }
+
+    /// Issue #3039 (section 5.4, remote fence). A target outside the
+    /// workspace is `Clean` only with a fence that the forward carries.
+    /// With no fence, or a claim with no matching precondition, the capture
+    /// records `Residue` and no fence. The class never goes up. A
+    /// `KeyedCreate` claim counts only at the forward key itself, not at a
+    /// longer name that holds it (review fix of #3052).
+    #[tokio::test]
+    async fn a_target_with_no_fence_reads_residue() {
+        let key = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let target = || TargetRef::new("remote:1").expect("a short target");
+        let clean = || Classified::new(Reversibility::Clean, target());
+        let if_match = Precondition::IfMatch {
+            version: "3".to_owned(),
+        };
+        let at_key = Precondition::IfAbsent { name: key.clone() };
+        let holds_key = Precondition::IfAbsent {
+            name: format!("obj/{key}"),
+        };
+        let elsewhere = Precondition::IfAbsent {
+            name: "obj/fixed-name".to_owned(),
+        };
+        let cases = [
+            (clean(), Reversibility::Residue, Fence::None),
+            (
+                clean().with_fence(Fence::HarnessHistory),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean().with_fence(Fence::VersionCas),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::VersionCas)
+                    .with_precondition(at_key.clone()),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(holds_key),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(elsewhere),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(if_match.clone()),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::VersionCas)
+                    .with_precondition(if_match.clone()),
+                Reversibility::Clean,
+                Fence::VersionCas,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(at_key),
+                Reversibility::Clean,
+                Fence::KeyedCreate,
+            ),
+            (
+                Classified::new(Reversibility::Irreversible, target())
+                    .with_fence(Fence::VersionCas)
+                    .with_precondition(if_match),
+                Reversibility::Irreversible,
+                Fence::VersionCas,
+            ),
+            (
+                Classified::new(Reversibility::Residue, target()),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+        ];
+        for (claimed, class, fence) in cases {
+            let at = format!("{claimed:?}");
+            let worker = harness(Arc::new(Fixed(claimed.clone(), None)));
+            let recorded = capture(&worker, &request("fixed", &json!({}))).await;
+            assert_eq!(recorded.class(), class, "{at}");
+            assert_eq!(recorded.fence(), fence, "{at}");
+            assert_eq!(recorded.precondition(), claimed.precondition(), "{at}");
+            assert_eq!(recorded.target(), claimed.target(), "{at}");
+        }
+    }
+
+    /// Issue #3040. A capture that claims a fence the tool does not declare
+    /// records no fence, so the class is `Residue`. The startup lint and the
+    /// conformance kit read only the declared fence.
+    #[tokio::test]
+    async fn a_claimed_fence_counts_only_when_the_tool_declares_it() {
+        let target = || TargetRef::new("remote:1").expect("a short target");
+        let cas = Classified::new(Reversibility::Clean, target())
+            .with_fence(Fence::VersionCas)
+            .with_precondition(Precondition::IfMatch {
+                version: "3".to_owned(),
+            });
+        for declared in [Fence::None, Fence::KeyedCreate, Fence::HarnessHistory] {
+            let worker = harness(Arc::new(Fixed(cas.clone(), Some(declared))));
+            let recorded = capture(&worker, &request("fixed", &json!({}))).await;
+            assert_eq!(recorded.fence(), Fence::None, "{declared:?}");
+            assert_eq!(recorded.class(), Reversibility::Residue, "{declared:?}");
+        }
+        let worker = harness(Arc::new(Fixed(cas, Some(Fence::VersionCas))));
+        let recorded = capture(&worker, &request("fixed", &json!({}))).await;
+        assert_eq!(recorded.fence(), Fence::VersionCas);
+        assert_eq!(recorded.class(), Reversibility::Clean);
+    }
+}
+
+/// Issue #3040. The conformance kit of the remote fences.
+///
+/// Each fixture tool declares `VersionCas` or `KeyedCreate` and gives a
+/// fence case over an in-memory target. The target lands a concurrent write
+/// inside the next write of the tool when the kit arms a race. A sound tool
+/// passes each scenario. Each flawed tool skips the atomic check in one
+/// place, and the kit names the scenario that catches it.
+mod conformance {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::conformance::{
+        CaseCall, CaseRig, ConformanceError, Failure, FenceCase, FenceTarget, SCENARIOS, Scenario,
+        check, check_each,
+    };
+    use autumn_harvest_agent::reversibility::kernel::FenceStep;
+    use autumn_harvest_agent::reversibility::{
+        BeforeImage, Classified, CompensationStatus, Executed, Fence, Finding, Inverse,
+        Precondition, Reversibility, TargetRef, ToolLint, UndoToken, lint_tool, plan_fence,
+    };
+    use autumn_harvest_agent::skill::load_skill_tool;
+    use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
+    use serde_json::{Value, json};
+
+    use super::{memory_tool, swarm_tools};
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
+        Box::pin(std::future::ready(value))
+    }
+
+    fn refused<'a, T: Send + 'a>(why: &str) -> BoxFuture<'a, Result<T, AgentError>> {
+        ready(Err(AgentError::new(ErrorKind::Refused, why)))
+    }
+
+    /// A token valid for an hour. The undo window of issue #3033 is not
+    /// built yet, so the fixture sets the bound itself.
+    fn bounded(token: UndoToken) -> UndoToken {
+        token.with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+    }
+
+    /// The echo of the precondition, so the effect keeps the token.
+    fn echoed(executed: Executed, ctx: &ToolContext) -> Executed {
+        match ctx.precondition.clone() {
+            Some(sent) => executed.with_precondition_echo(sent),
+            None => executed,
+        }
+    }
+
+    fn version_of(precondition: Option<&Precondition>) -> Option<u64> {
+        match precondition {
+            Some(Precondition::IfMatch { version }) => version.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Where a flawed fixture skips the atomic check.
+    pub mod flaw {
+        /// No flaw.
+        pub const NONE: u8 = 0;
+        /// The forward ignores its precondition.
+        pub const SKIP_CHECK: u8 = 1;
+        /// The forward checks the version, then writes in a second step.
+        pub const CHECK_THEN_WRITE: u8 = 2;
+        /// The undo checks the version, then writes in a second step.
+        pub const UNDO_CHECK_THEN_WRITE: u8 = 3;
+        /// The undo restores with no fence plan.
+        pub const BLIND_UNDO: u8 = 4;
+    }
+
+    /// The value and the version of a [`Cell`].
+    #[derive(Debug, Default)]
+    struct CellState {
+        value: i64,
+        version: u64,
+        armed: bool,
+        raced: Option<String>,
+    }
+
+    /// A `VersionCas` target: a value with a write counter that only goes
+    /// up. An armed race lands inside the next write, before its guard.
+    #[derive(Debug, Default)]
+    pub struct Cell {
+        state: Mutex<CellState>,
+    }
+
+    impl Cell {
+        fn seen(state: &CellState) -> String {
+            format!("{}@{}", state.value, state.version)
+        }
+
+        fn read(&self) -> (i64, u64) {
+            let state = lock(&self.state);
+            (state.value, state.version)
+        }
+
+        /// A write of `value` that lands only at `guard`, atomically. An
+        /// armed race lands first.
+        fn write(&self, guard: Option<u64>, value: Option<i64>) -> bool {
+            let mut state = lock(&self.state);
+            if std::mem::take(&mut state.armed) {
+                state.value = 42;
+                state.version += 1;
+                state.raced = Some(Self::seen(&state));
+            }
+            if guard.is_some_and(|guard| guard != state.version) {
+                return false;
+            }
+            if let Some(value) = value {
+                state.value = value;
+            }
+            state.version += 1;
+            true
+        }
+    }
+
+    impl FenceTarget for Cell {
+        fn observe<'a>(&'a self, _call: &'a CaseCall) -> BoxFuture<'a, Result<String, AgentError>> {
+            ready(Ok(Self::seen(&lock(&self.state))))
+        }
+
+        fn interfere<'a>(
+            &'a self,
+            _call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<String, AgentError>> {
+            let mut state = lock(&self.state);
+            state.value = 99;
+            state.version += 1;
+            let seen = Self::seen(&state);
+            drop(state);
+            ready(Ok(seen))
+        }
+
+        fn arm_race<'a>(&'a self, _call: &'a CaseCall) -> BoxFuture<'a, Result<(), AgentError>> {
+            lock(&self.state).armed = true;
+            ready(Ok(()))
+        }
+
+        fn raced<'a>(
+            &'a self,
+            _call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<Option<String>, AgentError>> {
+            ready(Ok(lock(&self.state).raced.clone()))
+        }
+    }
+
+    /// A `VersionCas` tool that sets the value of a [`Cell`]. `FLAW` names
+    /// where it skips the atomic check.
+    #[derive(Debug, Default)]
+    pub struct CasTool<const FLAW: u8> {
+        cell: Arc<Cell>,
+    }
+
+    fn cas_rig<const FLAW: u8>() -> CaseRig {
+        let cell = Arc::new(Cell::default());
+        let tool = CasTool::<FLAW> {
+            cell: Arc::clone(&cell),
+        };
+        CaseRig::new(Arc::new(tool), cell, json!({"n": 7}))
+    }
+
+    impl<const FLAW: u8> CasTool<FLAW> {
+        /// The forward write of `n` under the guard `v0`.
+        fn forward(&self, v0: u64, n: Option<i64>) -> bool {
+            match FLAW {
+                flaw::SKIP_CHECK => self.cell.write(None, n),
+                flaw::CHECK_THEN_WRITE => self.cell.read().1 == v0 && self.cell.write(None, n),
+                _ => self.cell.write(Some(v0), n),
+            }
+        }
+
+        /// The undo write of `value` under the guard of the plan.
+        fn restore(&self, guard: Option<u64>, value: Option<i64>) -> bool {
+            if FLAW == flaw::UNDO_CHECK_THEN_WRITE {
+                guard == Some(self.cell.read().1) && self.cell.write(None, value)
+            } else {
+                self.cell.write(guard, value)
+            }
+        }
+    }
+
+    impl<const FLAW: u8> Tool for CasTool<FLAW> {
+        fn name(&self) -> &'static str {
+            "cas_set"
+        }
+
+        fn description(&self) -> &'static str {
+            "Set a remote value."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
+        fn fence_case(&self) -> Option<FenceCase> {
+            Some(FenceCase::new(cas_rig::<FLAW>))
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let (value, version) = self.cell.read();
+            let target = TargetRef::new("cell:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfMatch {
+                    version: version.to_string(),
+                })
+                .with_before(BeforeImage::inline(json!(value)))
+                .with_fence(Fence::VersionCas);
+            ready(Ok(classified))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            refused("a guarded tool")
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(v0) = version_of(ctx.precondition.as_ref()) else {
+                return refused("no If-Match");
+            };
+            let before = self.cell.read().0;
+            if !self.forward(v0, input["n"].as_i64()) {
+                return refused("the version moved");
+            }
+            let post = self.cell.read().1;
+            let target = TargetRef::new("cell:1").expect("a short target");
+            let data = json!({"value": before, "v0": v0.to_string()});
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Native { data })
+                .with_post_version(post.to_string())
+                .with_fence(Fence::VersionCas);
+            let executed = Executed::new(json!({"set": input["n"]})).with_undo(bounded(token));
+            ready(Ok(echoed(executed, ctx)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let Inverse::Native { data } = token.inverse() else {
+                return ready(Ok(CompensationStatus::Unsupported));
+            };
+            let value = data["value"].as_i64();
+            if FLAW == flaw::BLIND_UNDO {
+                self.cell.write(None, value);
+                return ready(Ok(CompensationStatus::Restored));
+            }
+            let v0 = data["v0"].as_str().map(str::to_owned);
+            let current = self.cell.read().1.to_string();
+            let Some(plan) = plan_fence(token, v0.as_deref(), Some(&current)) else {
+                return ready(Ok(CompensationStatus::Unsupported));
+            };
+            let guard = version_of(plan.guard());
+            let landed = match plan.step() {
+                FenceStep::Undo => self.restore(guard, value),
+                FenceStep::Bump => self.restore(guard, None),
+                FenceStep::Conflict => false,
+            };
+            ready(Ok(plan.status(landed)))
+        }
+    }
+
+    /// One object slot of [`Bucket`]. A deleted name stays reserved.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Slot {
+        Live { body: String, version: u64 },
+        Reserved { version: u64 },
+    }
+
+    impl Slot {
+        const fn version(&self) -> u64 {
+            match self {
+                Self::Live { version, .. } | Self::Reserved { version } => *version,
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct BucketState {
+        slots: HashMap<String, Slot>,
+        armed: Option<String>,
+        raced: Option<String>,
+    }
+
+    impl BucketState {
+        fn seen(&self, name: &str) -> String {
+            format!("{:?}", self.slots.get(name))
+        }
+
+        /// Another writer creates or edits the object at `name`.
+        fn other_writer(&mut self, name: &str) {
+            let version = self.slots.get(name).map_or(0, Slot::version);
+            let live = Slot::Live {
+                body: "other".to_owned(),
+                version: version + 1,
+            };
+            self.slots.insert(name.to_owned(), live);
+        }
+
+        /// Land an armed race at `name` before a write reaches it.
+        fn fire(&mut self, name: &str) {
+            if self.armed.as_deref() == Some(name) {
+                self.armed = None;
+                self.other_writer(name);
+                self.raced = Some(self.seen(name));
+            }
+        }
+    }
+
+    /// A `KeyedCreate` target: an object store that creates at a name only
+    /// while it is absent, and keeps a deleted name reserved.
+    #[derive(Debug, Default)]
+    pub struct Bucket {
+        state: Mutex<BucketState>,
+    }
+
+    impl Bucket {
+        fn version(&self, name: &str) -> Option<u64> {
+            lock(&self.state).slots.get(name).map(Slot::version)
+        }
+
+        fn create(&self, name: &str, body: &str, guarded: bool) -> bool {
+            let mut state = lock(&self.state);
+            state.fire(name);
+            let version = state.slots.get(name).map(Slot::version);
+            if guarded && version.is_some() {
+                return false;
+            }
+            let live = Slot::Live {
+                body: body.to_owned(),
+                version: version.map_or(1, |version| version + 1),
+            };
+            state.slots.insert(name.to_owned(), live);
+            true
+        }
+
+        fn delete_if(&self, name: &str, version: u64) -> bool {
+            let mut state = lock(&self.state);
+            state.fire(name);
+            match state.slots.get_mut(name) {
+                Some(slot @ Slot::Live { .. }) if slot.version() == version => {
+                    *slot = Slot::Reserved {
+                        version: version + 1,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn tombstone_if_absent(&self, name: &str) -> bool {
+            let mut state = lock(&self.state);
+            state.fire(name);
+            if state.slots.contains_key(name) {
+                return false;
+            }
+            state
+                .slots
+                .insert(name.to_owned(), Slot::Reserved { version: 1 });
+            true
+        }
+    }
+
+    impl FenceTarget for Bucket {
+        fn observe<'a>(&'a self, call: &'a CaseCall) -> BoxFuture<'a, Result<String, AgentError>> {
+            ready(Ok(lock(&self.state).seen(&call.forward_key)))
+        }
+
+        fn interfere<'a>(
+            &'a self,
+            call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<String, AgentError>> {
+            let mut state = lock(&self.state);
+            state.other_writer(&call.forward_key);
+            let seen = state.seen(&call.forward_key);
+            drop(state);
+            ready(Ok(seen))
+        }
+
+        fn arm_race<'a>(&'a self, call: &'a CaseCall) -> BoxFuture<'a, Result<(), AgentError>> {
+            lock(&self.state).armed = Some(call.forward_key.clone());
+            ready(Ok(()))
+        }
+
+        fn raced<'a>(
+            &'a self,
+            _call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<Option<String>, AgentError>> {
+            ready(Ok(lock(&self.state).raced.clone()))
+        }
+    }
+
+    /// A `KeyedCreate` tool that creates an object at the forward key.
+    /// `FLAW` names where it skips the atomic check.
+    #[derive(Debug, Default)]
+    pub struct KeyedTool<const FLAW: u8> {
+        bucket: Arc<Bucket>,
+    }
+
+    fn keyed_rig<const FLAW: u8>() -> CaseRig {
+        let bucket = Arc::new(Bucket::default());
+        let tool = KeyedTool::<FLAW> {
+            bucket: Arc::clone(&bucket),
+        };
+        CaseRig::new(Arc::new(tool), bucket, json!({"body": "mine"}))
+    }
+
+    impl<const FLAW: u8> Tool for KeyedTool<FLAW> {
+        fn name(&self) -> &'static str {
+            "keyed_put"
+        }
+
+        fn description(&self) -> &'static str {
+            "Create a remote object."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::KeyedCreate
+        }
+
+        fn fence_case(&self) -> Option<FenceCase> {
+            Some(FenceCase::new(keyed_rig::<FLAW>))
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let name = ctx.effect_key();
+            let target = TargetRef::new(name.clone()).expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfAbsent { name })
+                .with_fence(Fence::KeyedCreate);
+            ready(Ok(classified))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            refused("a guarded tool")
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(Precondition::IfAbsent { name }) = ctx.precondition.clone() else {
+                return refused("no If-Absent");
+            };
+            let body = input["body"].as_str().unwrap_or_default();
+            if !self.bucket.create(&name, body, FLAW != flaw::SKIP_CHECK) {
+                return refused("the name is taken");
+            }
+            let post = self.bucket.version(&name).unwrap_or_default();
+            let target = TargetRef::new(name).expect("a short target");
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Discard)
+                .with_post_version(post.to_string())
+                .with_fence(Fence::KeyedCreate);
+            let executed = Executed::new(json!({"created": true})).with_undo(bounded(token));
+            ready(Ok(echoed(executed, ctx)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let name = token.key();
+            let current = self.bucket.version(name).map(|version| version.to_string());
+            let Some(plan) = plan_fence(token, None, current.as_deref()) else {
+                return ready(Ok(CompensationStatus::Unsupported));
+            };
+            let landed = match plan.guard() {
+                Some(Precondition::IfMatch { version }) => version
+                    .parse()
+                    .is_ok_and(|version| self.bucket.delete_if(name, version)),
+                Some(Precondition::IfAbsent { name }) => self.bucket.tombstone_if_absent(name),
+                _ => false,
+            };
+            ready(Ok(plan.status(landed)))
+        }
+    }
+
+    /// A tool that declares `VersionCas` and gives no case.
+    #[derive(Debug)]
+    pub struct Unproven;
+
+    impl Tool for Unproven {
+        fn name(&self) -> &'static str {
+            "unproven"
+        }
+
+        fn description(&self) -> &'static str {
+            "Claims a fence with no proof."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            ready(Ok(json!({})))
+        }
+    }
+
+    /// A tool whose case builds the sound `CasTool`.
+    #[derive(Debug)]
+    struct Borrowed;
+
+    impl Tool for Borrowed {
+        fn name(&self) -> &'static str {
+            "cas_set"
+        }
+
+        fn description(&self) -> &'static str {
+            "Borrows the case of another tool."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
+        fn fence_case(&self) -> Option<FenceCase> {
+            Some(FenceCase::new(cas_rig::<{ flaw::NONE }>))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            ready(Ok(json!({})))
+        }
+    }
+
+    /// The scenario that a flawed tool fails and its failure.
+    fn failed(err: ConformanceError) -> (Scenario, Failure) {
+        match err {
+            ConformanceError::Failed { scenario, failure } => (scenario, failure),
+            other => panic!("expected a failed scenario, got {other}"),
+        }
+    }
+
+    /// Issue #3040, the failing test first. The kit case for each
+    /// `VersionCas` or `KeyedCreate` tool: each sound fixture passes every
+    /// scenario, and gives no lint finding.
+    #[tokio::test]
+    async fn the_kit_case_passes_for_each_version_cas_and_keyed_create_tool() {
+        let cas = CasTool::<{ flaw::NONE }>::default();
+        let keyed = KeyedTool::<{ flaw::NONE }>::default();
+        for (tool, fence) in [
+            (&cas as &dyn Tool, Fence::VersionCas),
+            (&keyed as &dyn Tool, Fence::KeyedCreate),
+        ] {
+            let conformed = check(tool).await.unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(conformed.tool, tool.name());
+            assert_eq!(conformed.fence, fence);
+            assert_eq!(conformed.scenarios, SCENARIOS.to_vec());
+            assert_eq!(lint_tool(tool), Vec::new(), "{}", tool.name());
+        }
+    }
+
+    /// Issue #3040. A `VersionCas` fixture that skips the atomic check
+    /// fails the scenario that lands a write there.
+    #[tokio::test]
+    async fn a_version_cas_fixture_that_skips_the_atomic_check_fails() {
+        let status = |got| Failure::Status {
+            got,
+            want: CompensationStatus::Conflict,
+        };
+        let cases: [(Box<dyn Tool>, Scenario, Failure); 4] = [
+            (
+                Box::new(CasTool::<{ flaw::SKIP_CHECK }>::default()),
+                Scenario::WriteBeforeForward,
+                Failure::ForwardLanded,
+            ),
+            (
+                Box::new(CasTool::<{ flaw::CHECK_THEN_WRITE }>::default()),
+                Scenario::RaceInForward,
+                Failure::ForwardLanded,
+            ),
+            (
+                Box::new(CasTool::<{ flaw::BLIND_UNDO }>::default()),
+                Scenario::WriteBeforeUndo,
+                status(CompensationStatus::Restored),
+            ),
+            (
+                Box::new(CasTool::<{ flaw::UNDO_CHECK_THEN_WRITE }>::default()),
+                Scenario::RaceInUndo,
+                status(CompensationStatus::Restored),
+            ),
+        ];
+        for (tool, scenario, failure) in cases {
+            let err = check(tool.as_ref()).await.expect_err("the kit fails it");
+            assert_eq!(failed(err), (scenario, failure));
+        }
+    }
+
+    /// Issue #3040. A `KeyedCreate` fixture whose create skips `If-Absent`
+    /// writes over the object of another writer, and the kit fails it.
+    #[tokio::test]
+    async fn a_keyed_create_fixture_that_skips_the_atomic_check_fails() {
+        let tool = KeyedTool::<{ flaw::SKIP_CHECK }>::default();
+        let err = check(&tool).await.expect_err("the kit fails it");
+        assert_eq!(
+            failed(err),
+            (Scenario::WriteBeforeForward, Failure::ForwardLanded)
+        );
+    }
+
+    /// Issue #3040. A tool with a remote fence and no case appears in the
+    /// startup lint, and the kit refuses it. The kit also refuses a tool
+    /// with no fence, and a case that builds another tool.
+    #[tokio::test]
+    async fn a_tool_with_no_case_appears_in_the_lint() {
+        assert_eq!(
+            lint_tool(&Unproven),
+            vec![ToolLint {
+                tool: "unproven".to_owned(),
+                finding: Finding::NoFenceCase {
+                    fence: Fence::VersionCas
+                },
+            }],
+        );
+        let finding = Finding::NoFenceCase {
+            fence: Fence::KeyedCreate,
+        };
+        assert_eq!(finding.code(), "no_fence_case");
+        assert_eq!(
+            finding.severity(),
+            autumn_harvest_agent::reversibility::Severity::Warning
+        );
+        assert_eq!(
+            check(&Unproven).await,
+            Err(ConformanceError::NoCase {
+                tool: "unproven".to_owned()
+            }),
+        );
+        let plain = memory_tool();
+        assert_eq!(
+            check(plain.as_ref()).await,
+            Err(ConformanceError::NoFence {
+                tool: plain.name().to_owned()
+            }),
+        );
+        assert_eq!(
+            check(&Borrowed).await,
+            Err(ConformanceError::RigMismatch {
+                tool: "cas_set".to_owned()
+            }),
+        );
+    }
+
+    /// Issue #3040 (record section 9). Each compiled-in tool that declares
+    /// `VersionCas` or `KeyedCreate` passes its case. No built-in declares
+    /// a remote fence, so only the fixtures run.
+    #[tokio::test]
+    async fn each_compiled_in_fenced_tool_passes_its_case() {
+        let mut builtins = swarm_tools();
+        builtins.push(memory_tool());
+        builtins.push(load_skill_tool());
+        for tool in &builtins {
+            assert_eq!(tool.fence(), Fence::None, "{}", tool.name());
+        }
+        let mut tools = builtins;
+        tools.push(Arc::new(CasTool::<{ flaw::NONE }>::default()));
+        tools.push(Arc::new(KeyedTool::<{ flaw::NONE }>::default()));
+        let passed = check_each(&tools)
+            .await
+            .unwrap_or_else(|err| panic!("{err}"));
+        let names: Vec<&str> = passed.iter().map(|done| done.tool.as_str()).collect();
+        assert_eq!(names, ["cas_set", "keyed_put"]);
+        tools.push(Arc::new(Unproven));
+        assert_eq!(
+            check_each(&tools).await,
+            Err(ConformanceError::NoCase {
+                tool: "unproven".to_owned()
+            }),
+        );
+    }
+}
+
+/// Issue #3041. The registry of a live run and the `tool_undo` signal.
+///
+/// The workflow folds its registry from the recorded outcomes that hold a
+/// token. A `tool_undo` that arrives before a turn undoes the suffix from
+/// the newest open step back to the named step, newest first. The model
+/// reads a fixed-text note before its next turn. A lib test in
+/// `src/reversibility/registry_tests.rs` runs the inverses, because only a
+/// crate test can install a source reader before issue #3046.
+#[cfg(feature = "sqlite")]
+mod live_undo {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::message::{ChatMessage, ChatRole, ContentPart};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        CompensationStatus, Executed, Inverse, TargetRef, UNDO_NOTE_HEAD, UNIT_COMMITTED,
+        UndoRequest, UndoToken, undo_signal,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, RevMode, Rule, Tool, ToolContext,
+        ToolEffect, ToolRules, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::capture::{assert_replays, fresh_db, scheduled_count};
+    use crate::common::{ScriptedModel, answer, calls, runtime};
+
+    /// The name of the compensate activity in a history.
+    const COMPENSATE: &str = "agent_tool_compensate";
+
+    /// An app `Write` tool that returns a token for each call and counts
+    /// each inverse.
+    #[derive(Debug, Default)]
+    struct Undoable {
+        inverses: AtomicUsize,
+    }
+
+    impl Tool for Undoable {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the record."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"written": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let target = TargetRef::new("record:1").expect("a short target");
+            let until = Timestamp::now() + SignedDuration::from_hours(1);
+            let token =
+                UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+            let executed = Executed::new(json!({"written": true})).with_undo(token);
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            self.inverses.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+        }
+    }
+
+    /// A `ReadOnly` tool that a person approves. The run waits on it, so a
+    /// test can send an undo while the run is live.
+    fn pause() -> Arc<dyn Tool> {
+        Arc::new(autumn_harvest_agent::FnTool::new(
+            "pause",
+            "Wait for a person.",
+            json!({"type": "object"}),
+            |_input| async { Ok(json!("resumed")) },
+        ))
+    }
+
+    /// One write, one paused call, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            calls(&[("p1", "pause", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn harness(model: &Arc<ScriptedModel>, tool: &Arc<Undoable>) -> AgentHarness {
+        AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .tool(pause())
+            .policy(Arc::new(
+                ToolRules::new()
+                    .effect(ToolEffect::Write, Rule::Allow)
+                    .tool("pause", Rule::Ask),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+    }
+
+    fn task(reversibility: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("write the record");
+        task.reversibility = reversibility;
+        task
+    }
+
+    /// The text of the last message of `messages`, when it is a user text.
+    fn last_user_text(messages: &[ChatMessage]) -> Option<String> {
+        let last = messages.last()?;
+        if last.role != ChatRole::User {
+            return None;
+        }
+        last.content.iter().find_map(|part| match part {
+            ContentPart::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// Run the task, send `tool_undo` for `w1` while the run waits on the
+    /// approval of `p1`, and approve each approval wait. Returns the
+    /// history.
+    ///
+    /// Under `Enforce` the table asks for the write first. That wait comes
+    /// before the undo, so the second turn still reads no note.
+    async fn run_with_undo(
+        db: &std::path::Path,
+        harness: AgentHarness,
+        task: &AgentTask,
+    ) -> (
+        autumn_harvest::ExecutionId,
+        Vec<autumn_harvest::event::WorkflowEvent>,
+    ) {
+        let mut rt = runtime(db, harness);
+        let exec = sqlite::start(&mut rt, task).unwrap();
+        let mut sent = false;
+        loop {
+            let state = rt.run_until_blocked(exec).await.unwrap();
+            let RunState::WaitingSignal(signal) = state else {
+                assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+                break;
+            };
+            assert!(signal.starts_with("tool_approval:"), "{signal}");
+            if !sent && signal.ends_with(":p1") {
+                let request = serde_json::to_value(UndoRequest::new().requested_by("ops")).unwrap();
+                rt.send_signal(exec, &undo_signal(0, 0, "w1"), request)
+                    .unwrap();
+                sent = true;
+            }
+            sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        }
+        assert!(sent, "the run waited on the approval of the pause");
+        (exec, rt.load_history(exec).unwrap())
+    }
+
+    /// Issue #3041, the failing test first. A live undo appends the
+    /// fixed-text note, and the model reads it before its next turn.
+    ///
+    /// Phase 1 record row 5, the phase 3 half: the write is a pivot under
+    /// the class clamp, so it commits its unit. The undo then gets
+    /// `unit_committed`, and no inverse runs. The note names the call ref
+    /// and the status only, never the requester.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_note_reaches_the_model_before_the_next_turn() {
+        let (_dir, db) = fresh_db();
+        let model = model();
+        let tool = Arc::new(Undoable::default());
+        let task = task(Some(RevMode::Enforce));
+        let (exec, events) = run_with_undo(&db, harness(&model, &tool), &task).await;
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3, "three turns ran");
+        assert_eq!(
+            last_user_text(&requests[1].messages),
+            None,
+            "no note before the undo arrived"
+        );
+        let note = last_user_text(&requests[2].messages).expect("a note before the third turn");
+        assert!(note.starts_with(UNDO_NOTE_HEAD), "{note}");
+        assert!(note.contains("w1"), "{note}");
+        assert!(note.contains(UNIT_COMMITTED), "{note}");
+        assert!(!note.contains("ops"), "the note holds no requester: {note}");
+        assert_eq!(scheduled_count(&events, COMPENSATE), 0);
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0);
+        let replay_model = ScriptedModel::new(Vec::new());
+        assert_replays(harness(&replay_model, &tool), exec, events).await;
+    }
+
+    /// A run with no opt-in never reads a `tool_undo`. Its model sees no
+    /// note, and its history schedules no compensate.
+    ///
+    /// The signal stays unread in history. A strict replay counts an unread
+    /// signal as history that the run did not consume, for any signal name.
+    /// So this case checks the recorded commands, not a strict replay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_with_no_opt_in_ignores_a_tool_undo() {
+        let (_dir, db) = fresh_db();
+        let model = model();
+        let tool = Arc::new(Undoable::default());
+        let (_exec, events) = run_with_undo(&db, harness(&model, &tool), &task(None)).await;
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3, "three turns ran");
+        assert_eq!(last_user_text(&requests[2].messages), None);
+        assert_eq!(scheduled_count(&events, COMPENSATE), 0);
+        assert!(
+            events.iter().all(|event| !matches!(
+                event,
+                autumn_harvest::event::WorkflowEvent::MarkerRecorded { name, .. }
+                    if name.contains("reversibility")
+            )),
+            "a run with no opt-in records no reversibility marker"
+        );
+    }
+}
+
+/// Issue #3042. The `IfPresent` rule of an unknown outcome (V19).
+///
+/// A reconcile of a compensable call keeps its token only after a proof of
+/// presence by key. A `NotLanded` stays only under a strong lookup at the
+/// pre-call state, and the reconcile fences under the fence key. So a
+/// zombie forward fails after the reconcile.
+#[cfg(feature = "sqlite")]
+mod if_present {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        Absence, CaptureRequest, Captured, Classified, CompensationStatus, Executed, Fence,
+        Inverse, KeyPlacement, OutcomeKind, Precondition, Presence, ReconcileRequest, Reconciled,
+        Reversibility, TargetRef, UndoIntent, UndoToken, UnknownOutcome, plan_fence,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ErrorKind, RevMode, Rule, Tool, ToolCallRequest,
+        ToolContext, ToolEffect, ToolOutcome, ToolRules,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled};
+    use crate::common::{ScriptedModel, answer, calls};
+
+    const RUN: &str = "run-1";
+    const CALL: &str = "c1";
+    const PUT: &str = "put";
+    const RECONCILE: &str = "agent_tool_reconcile";
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One slot of the store.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Slot {
+        Live { version: u64 },
+        Reserved { version: u64 },
+    }
+
+    impl Slot {
+        const fn version(&self) -> u64 {
+            match self {
+                Self::Live { version } | Self::Reserved { version } => *version,
+            }
+        }
+    }
+
+    /// How the reconcile of [`Keyed`] answers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Proof {
+        /// A `Landed` names the key name.
+        ByName,
+        /// A `Landed` names no proof.
+        Missing,
+    }
+
+    /// A `KeyedCreate` store whose forward lands, then loses its outcome
+    /// with a tool error. Its reconcile looks the call up at the key name.
+    #[derive(Debug)]
+    struct Keyed {
+        slots: Mutex<HashMap<String, Slot>>,
+        placement: Option<KeyPlacement>,
+        proof: Proof,
+        /// The forward lands before it fails.
+        lands: bool,
+        /// The token of the reconcile is padded to this many escape-heavy
+        /// bytes.
+        pad: usize,
+        /// The capture and the fence key that each reconcile read.
+        seen: Mutex<Vec<(bool, String)>>,
+    }
+
+    impl Keyed {
+        fn new(placement: Option<KeyPlacement>, proof: Proof, lands: bool) -> Arc<Self> {
+            Self::padded(placement, proof, lands, 0)
+        }
+
+        fn padded(
+            placement: Option<KeyPlacement>,
+            proof: Proof,
+            lands: bool,
+            pad: usize,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                slots: Mutex::new(HashMap::new()),
+                placement,
+                proof,
+                lands,
+                pad,
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn slot(&self, name: &str) -> Option<Slot> {
+            lock(&self.slots).get(name).cloned()
+        }
+
+        fn create_if_absent(&self, name: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            slots.insert(name.to_owned(), Slot::Live { version: 1 });
+            true
+        }
+
+        fn tombstone_if_absent(&self, name: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            slots.insert(name.to_owned(), Slot::Reserved { version: 1 });
+            true
+        }
+
+        fn delete_if(&self, name: &str, version: u64) -> bool {
+            let mut slots = lock(&self.slots);
+            match slots.get_mut(name) {
+                Some(slot @ Slot::Live { .. }) if slot.version() == version => {
+                    *slot = Slot::Reserved {
+                        version: version + 1,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn token(&self, name: &str, version: u64) -> UndoToken {
+            let target = if self.pad == 0 {
+                name.to_owned()
+            } else {
+                "\"\\".repeat(self.pad / 2)
+            };
+            let target = TargetRef::new(target).unwrap_or_default();
+            UndoToken::new(name, target, Inverse::Discard)
+                .with_post_version(version.to_string())
+                .with_fence(Fence::KeyedCreate)
+                .with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+        }
+    }
+
+    impl Tool for Keyed {
+        fn name(&self) -> &'static str {
+            PUT
+        }
+
+        fn description(&self) -> &'static str {
+            "Create an object at the key name."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn reconciles(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::KeyedCreate
+        }
+
+        fn key_placement(&self) -> Option<KeyPlacement> {
+            self.placement
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let name = ctx.effect_key();
+            let target = TargetRef::new(name.clone()).expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfAbsent { name })
+                .with_fence(Fence::KeyedCreate);
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let err = AgentError::new(ErrorKind::Refused, "a guarded tool");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(Precondition::IfAbsent { name }) = ctx.precondition.clone() else {
+                let err = AgentError::new(ErrorKind::Refused, "no If-Absent");
+                return Box::pin(std::future::ready(Err(err)));
+            };
+            if self.lands && !self.create_if_absent(&name) {
+                let err = AgentError::new(ErrorKind::Refused, "the name is taken");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            // The connection drops after the write, so the outcome is lost.
+            let err = AgentError::new(ErrorKind::Tool, "the connection reset");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _input: Value,
+            capture: Option<&'a Classified>,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+            lock(&self.seen).push((capture.is_some(), ctx.fence_key()));
+            let name = ctx.effect_key();
+            let result = match self.slot(&name) {
+                Some(Slot::Live { version }) => {
+                    let landed = Reconciled::landed(json!({"created": true}))
+                        .with_undo(self.token(&name, version));
+                    match self.proof {
+                        Proof::ByName => landed.with_presence(Presence::key_name(name)),
+                        Proof::Missing => landed,
+                    }
+                }
+                Some(Slot::Reserved { .. }) => Reconciled::unknowable("the name is reserved"),
+                None => {
+                    // The fencing write under the fence key keeps a zombie
+                    // create out.
+                    self.tombstone_if_absent(&name);
+                    Reconciled::not_landed().with_absence(Absence::name_absent(name))
+                }
+            };
+            Box::pin(std::future::ready(Ok(result)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let name = token.key();
+            let current = self.slot(name).map(|slot| slot.version().to_string());
+            let Some(plan) = plan_fence(token, None, current.as_deref()) else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let landed = match plan.guard() {
+                Some(Precondition::IfMatch { version }) => version
+                    .parse()
+                    .is_ok_and(|version| self.delete_if(name, version)),
+                Some(Precondition::IfAbsent { name }) => self.tombstone_if_absent(name),
+                _ => false,
+            };
+            Box::pin(std::future::ready(Ok(plan.status(landed))))
+        }
+    }
+
+    const STRONG: Option<KeyPlacement> = Some(KeyPlacement::ClientAssignedName);
+
+    fn harness(tool: &Arc<Keyed>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new())).tool(Arc::clone(tool) as Arc<dyn Tool>)
+    }
+
+    /// An opted-in request of the call.
+    fn request() -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": 0,
+            "call": {"id": CALL, "name": PUT, "arguments": {}},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "enforce",
+                "vocab": 1
+            }
+        }))
+        .expect("the request decodes")
+    }
+
+    /// Capture, then run the forward through the effect activity. Returns
+    /// the forward request, its capture and its outcome.
+    async fn forward(harness: &AgentHarness) -> (ToolCallRequest, Classified, ToolOutcome) {
+        let mut request = request();
+        let captured = harness
+            .tool_capture(
+                CaptureRequest::new(request.clone()),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("a capture");
+        let Captured::Classified { classified } = captured else {
+            panic!("expected an accepted capture, got {captured:?}");
+        };
+        request.precondition = classified.precondition().cloned();
+        request.undo_intent = Some(UndoIntent::Token);
+        let outcome = harness
+            .tool_effect_with_starts(request.clone(), CancellationToken::new(), None, 0)
+            .await
+            .expect("an outcome");
+        (request, classified, outcome)
+    }
+
+    /// The reconcile of the forward with its capture.
+    async fn reconcile(
+        harness: &AgentHarness,
+        request: &ToolCallRequest,
+        capture: &Classified,
+    ) -> ToolOutcome {
+        let unknown: UnknownOutcome = serde_json::from_value(json!({
+            "cause": "tool_error",
+            "reconcilable": true,
+            "attempt": 1
+        }))
+        .expect("the facts decode");
+        let request = ReconcileRequest::new(request.clone(), unknown).with_capture(capture.clone());
+        harness
+            .tool_reconcile(request, CancellationToken::new(), None)
+            .await
+            .expect("an outcome")
+    }
+
+    /// The zombie: the same forward again, under its recorded guard.
+    async fn zombie(tool: &Keyed, request: &ToolCallRequest) -> Result<Executed, AgentError> {
+        let mut ctx = ToolContext::new(
+            autumn_harvest_agent::RunId::new(RUN.to_owned()),
+            CALL.to_owned(),
+        );
+        ctx.precondition = request.precondition.clone();
+        tool.execute_effect(json!({}), &ctx).await
+    }
+
+    /// Issue #3042, the failing test first. A `KeyedCreate` call lands and
+    /// loses its outcome. The reconcile finds it at the key name, with the
+    /// recorded capture, so its token compensates. The delete keeps the
+    /// name reserved, so a zombie create fails.
+    #[tokio::test]
+    async fn a_keyed_create_unknown_is_found_by_key_and_a_zombie_create_fails() {
+        let tool = Keyed::new(STRONG, Proof::ByName, true);
+        let worker = harness(&tool);
+        let (request, capture, outcome) = forward(&worker).await;
+        assert_eq!(outcome.kind, Some(OutcomeKind::Unknown), "{outcome:?}");
+        assert!(outcome.undo.is_none(), "a lost outcome has no token");
+
+        let found = reconcile(&worker, &request, &capture).await;
+        assert_eq!(found.kind, Some(OutcomeKind::Effect), "{found:?}");
+        let seen = lock(&tool.seen).clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0, "the reconcile reads the recorded capture");
+        let token = found
+            .undo
+            .as_deref()
+            .cloned()
+            .expect("the proof keeps the token");
+
+        let status = worker
+            .compensate_call_with_starts(&request, &token, CancellationToken::new(), None, 0)
+            .await
+            .expect("a status")
+            .status;
+        assert_eq!(status, CompensationStatus::Restored);
+        let name = token.key().to_owned();
+        assert_eq!(tool.slot(&name), Some(Slot::Reserved { version: 2 }));
+        let late = zombie(&tool, &request).await;
+        assert!(late.is_err(), "the zombie create fails: {late:?}");
+        assert_eq!(tool.slot(&name), Some(Slot::Reserved { version: 2 }));
+    }
+
+    /// Issue #3042 (V19). A `Landed` with no proof by key keeps its output,
+    /// and keeps no token. So the call is P, never C.
+    #[tokio::test]
+    async fn a_landed_reconcile_without_a_key_proof_keeps_no_token() {
+        for (placement, proof) in [
+            (STRONG, Proof::Missing),
+            (None, Proof::ByName),
+            (
+                Some(KeyPlacement::Metadata {
+                    strongly_consistent: false,
+                }),
+                Proof::ByName,
+            ),
+        ] {
+            let tool = Keyed::new(placement, proof, true);
+            let worker = harness(&tool);
+            let (request, capture, _) = forward(&worker).await;
+            let found = reconcile(&worker, &request, &capture).await;
+            assert_eq!(found.kind, Some(OutcomeKind::Effect), "{placement:?}");
+            assert!(found.undo.is_none(), "{placement:?} {proof:?}");
+        }
+    }
+
+    /// Issue #3042 (R7, M4). The forward never landed. The reconcile reads
+    /// the key name absent and puts a tombstone there under its fence key.
+    /// The harness keeps `NotLanded`, and a zombie create fails.
+    #[tokio::test]
+    async fn a_keyed_create_not_landed_fences_the_name_and_a_zombie_create_fails() {
+        let tool = Keyed::new(STRONG, Proof::ByName, false);
+        let worker = harness(&tool);
+        let (request, capture, _) = forward(&worker).await;
+        let found = reconcile(&worker, &request, &capture).await;
+        assert_eq!(found.kind, Some(OutcomeKind::NoEffect), "{found:?}");
+        let fence_key = lock(&tool.seen)[0].1.clone();
+        assert!(fence_key.starts_with("ah1x-"), "{fence_key}");
+        let late = Keyed {
+            lands: true,
+            ..Keyed::clone_slots(&tool)
+        };
+        assert!(zombie(&late, &request).await.is_err(), "the zombie fails");
+    }
+
+    /// Issue #3042. An eventually consistent placement, and no placement,
+    /// give `Unknowable`, never `NotLanded`. The call stays unresolved.
+    #[tokio::test]
+    async fn an_eventually_consistent_placement_gives_unknowable_never_not_landed() {
+        for placement in [
+            Some(KeyPlacement::Metadata {
+                strongly_consistent: false,
+            }),
+            None,
+        ] {
+            let tool = Keyed::new(placement, Proof::ByName, false);
+            let worker = harness(&tool);
+            let (request, capture, _) = forward(&worker).await;
+            let found = reconcile(&worker, &request, &capture).await;
+            assert_eq!(found.kind, Some(OutcomeKind::Unknown), "{placement:?}");
+            assert!(found.undo.is_none());
+        }
+    }
+
+    /// Issue #3042 (lesson a). A token of escape-heavy bytes over the result
+    /// share is dropped at a small cap. The call keeps its kind, and the run
+    /// goes on with no undo.
+    #[tokio::test]
+    async fn a_reconcile_token_over_the_result_cap_is_dropped() {
+        // At the default cap the same token fits, so the cap is the cause.
+        let roomy = Keyed::padded(STRONG, Proof::ByName, true, 500);
+        let worker = harness(&roomy);
+        let (request, capture, _) = forward(&worker).await;
+        let kept = reconcile(&worker, &request, &capture).await;
+        assert!(kept.undo.is_some(), "{kept:?}");
+
+        let tool = Keyed::padded(STRONG, Proof::ByName, true, 500);
+        let worker = harness(&tool).max_result_bytes(2048);
+        let (request, capture, _) = forward(&worker).await;
+        let found = reconcile(&worker, &request, &capture).await;
+        assert_eq!(found.kind, Some(OutcomeKind::Effect), "{found:?}");
+        assert!(found.undo.is_none(), "the token does not fit");
+        assert!(serde_json::to_vec(&found).expect("encodes").len() <= 2048);
+    }
+
+    impl Keyed {
+        /// A tool over a copy of the slots of `other`.
+        fn clone_slots(other: &Self) -> Self {
+            Self {
+                slots: Mutex::new(lock(&other.slots).clone()),
+                placement: other.placement,
+                proof: other.proof,
+                lands: other.lands,
+                pad: other.pad,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    /// Issue #3042. In an opted-in run, the reconcile request holds the
+    /// recorded capture, and the recorded reconcile result holds the token
+    /// that the proof kept. The history replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_run_records_the_capture_and_the_kept_token() {
+        let (_dir, db) = fresh_db();
+        let tool = Keyed::new(STRONG, Proof::ByName, true);
+        let model =
+            || ScriptedModel::new(vec![calls(&[(CALL, PUT, json!({}))], 1), answer("done", 1)]);
+        let shape = |model: Arc<ScriptedModel>, tool: &Arc<Keyed>| {
+            AgentHarness::new(model)
+                .tool(Arc::clone(tool) as Arc<dyn Tool>)
+                .policy(Arc::new(
+                    ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+                ))
+                .reversibility_ceiling(RevMode::Enforce)
+                .expect("the ceiling is allowed")
+        };
+        let mut task = AgentTask::new("put it");
+        task.reversibility = Some(RevMode::Enforce);
+        let (exec, _, events) = run(&db, shape(model(), &tool), &task).await;
+        let inputs: Vec<Value> =
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    autumn_harvest::event::WorkflowEvent::ActivityScheduled {
+                        name, input, ..
+                    } if name == RECONCILE => Some(input.clone()),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(inputs.len(), 1, "{:?}", scheduled(&events));
+        assert!(
+            inputs[0].to_string().contains("\"capture\""),
+            "{}",
+            inputs[0]
+        );
+        let recorded = outputs(&events, RECONCILE);
+        let outcome: ToolOutcome = serde_json::from_value(recorded[0].clone()).expect("decodes");
+        assert_eq!(outcome.kind, Some(OutcomeKind::Effect));
+        assert!(outcome.undo.is_some(), "{outcome:?}");
+        let replay = Keyed::new(STRONG, Proof::ByName, true);
+        assert_replays(shape(model(), &replay), exec, events).await;
+    }
+}
+
+/// Issue #3046. The production undo source `sqlite::Sources` reads the
+/// forward call of a token from the SQLite file. An erased source gives
+/// `Erased`, and a ref outside the tree gives `not_in_tree`.
+#[cfg(feature = "sqlite")]
+mod undo_source {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        CallRef, CompensateRequest, CompensationStatus, Executed, Inverse, NOT_IN_TREE,
+        SOURCE_UNREADABLE, TargetRef, UndoToken,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, RevMode, Rule, Tool, ToolCallRequest, ToolContext,
+        ToolEffect, ToolRules, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::fresh_db;
+    use crate::common::{ScriptedModel, answer, calls, runtime};
+
+    /// An app `Write` tool that returns a token for each call and counts
+    /// each inverse.
+    #[derive(Debug, Default)]
+    pub struct Undoable {
+        pub inverses: AtomicUsize,
+    }
+
+    impl Tool for Undoable {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the record."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"written": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let target = TargetRef::new("record:1").expect("a short target");
+            let until = Timestamp::now() + SignedDuration::from_hours(1);
+            let token =
+                UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+            let executed = Executed::new(json!({"written": true})).with_undo(token);
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            self.inverses.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+        }
+    }
+
+    /// Two runs, each one write and then an answer.
+    pub fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    /// A harness whose undo source reads `db`.
+    pub fn harness(model: &Arc<ScriptedModel>, tool: &Arc<Undoable>, db: &Path) -> AgentHarness {
+        AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+            .undo_source(Arc::new(sqlite::Sources::open(db)))
+    }
+
+    pub fn task() -> AgentTask {
+        let mut task = AgentTask::new("write the record");
+        task.reversibility = Some(RevMode::Enforce);
+        task
+    }
+
+    /// The ref of the recorded write `w1` of `exec`, read from its history.
+    pub fn write_ref(events: &[WorkflowEvent], exec: ExecutionId) -> CallRef {
+        let step = events
+            .iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_tool_effect" =>
+                {
+                    let request: ToolCallRequest =
+                        serde_json::from_value(input.clone()).expect("a tool-call request");
+                    Some(request.step)
+                }
+                _ => None,
+            })
+            .expect("the write ran through agent_tool_effect");
+        CallRef::new(exec.to_string(), step, "w1")
+    }
+
+    /// Tombstone every payload field of `exec`, as the Postgres erasure
+    /// does. The append-only guard refuses each `UPDATE`, so the fixture
+    /// turns it off for one transaction.
+    pub fn erase(db: &Path, exec: ExecutionId) {
+        let mut conn = rusqlite::Connection::open(db).expect("the file opens");
+        let exec = exec.to_string();
+        let rows: Vec<(i64, String)> = {
+            let mut statement = conn
+                .prepare("SELECT seq, event_json FROM harvest_events WHERE exec_id = ?1")
+                .expect("the select prepares");
+            statement
+                .query_map([&exec], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("the select runs")
+                .collect::<Result<_, _>>()
+                .expect("each row reads")
+        };
+        autumn_harvest_sqlite::append_only::with_guard_off(&mut conn, |tx| {
+            for (seq, text) in &rows {
+                let mut event: Value = serde_json::from_str(text).expect("an event");
+                let _ = autumn_harvest::erase::tombstone_payload_fields(&mut event);
+                tx.execute(
+                    "UPDATE harvest_events SET event_json = ?1 WHERE exec_id = ?2 AND seq = ?3",
+                    rusqlite::params![event.to_string(), exec, seq],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("the fixture erases the run");
+    }
+
+    /// Run the activity body for `call` in the tree of `root`.
+    async fn compensate(
+        harness: &AgentHarness,
+        root: ExecutionId,
+        call: CallRef,
+    ) -> CompensationStatus {
+        harness
+            .tool_compensate_with_starts(
+                CompensateRequest::new(root.to_string(), call),
+                CancellationToken::new(),
+                None,
+                0,
+            )
+            .await
+            .expect("a status")
+            .status
+    }
+
+    /// The acceptance row of issue #3046 on SQLite. A clean source reads
+    /// the forward call, and the inverse runs. An erased source gives
+    /// `Erased` before any decode, and no inverse runs. A ref outside the
+    /// tree of the root gives `not_in_tree`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erased_sqlite_source_gives_erased() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let worker = harness(&model, &tool, &db);
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let exec = sqlite::start(&mut rt, &task()).unwrap();
+            let state = crate::common::run_approving(&mut rt, exec).await;
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+            let events = rt.load_history(exec).unwrap();
+            runs.push((exec, write_ref(&events, exec)));
+        }
+        let [(clean, clean_ref), (erased, erased_ref)] = runs.try_into().expect("two runs");
+
+        assert_eq!(
+            compensate(&worker, clean, clean_ref.clone()).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+
+        erase(&db, erased);
+        assert_eq!(
+            compensate(&worker, erased, erased_ref.clone()).await,
+            CompensationStatus::Erased
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1, "no inverse ran");
+
+        assert_eq!(
+            compensate(&worker, erased, clean_ref).await,
+            CompensationStatus::refused(NOT_IN_TREE)
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+    }
+
+    /// `sqlite::Sources` needs a file. A path with no database fails
+    /// closed: the read gives `source_unreadable`, and the token stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_with_no_file_is_unreadable_and_stays_open() {
+        let (dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let call = write_ref(&rt.load_history(exec).unwrap(), exec);
+
+        let missing = dir.path().join("no-such-dir").join("agent.db");
+        let worker = harness(&model, &tool, &missing);
+        let ended = compensate(&worker, exec, call.clone()).await;
+        assert_eq!(ended, CompensationStatus::refused(SOURCE_UNREADABLE));
+        assert!(!ended.settles(), "the token stays open");
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0);
+
+        // A later request on a new activity reads the file and compensates.
+        let worker = harness(&model, &tool, &db);
+        assert_eq!(
+            compensate(&worker, exec, call).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Issue #3050. A compensation that needs the user to connect an account.
+///
+/// The `agent_tool_compensate` activity runs on SQLite against a real
+/// forward call of an app tool. Its inverse raises
+/// `authorization_required`. An attended request parks: the harness sends
+/// one notice to the end user of the recorded forward call, for the run of
+/// the activity. An unattended request records `NeedsAuthorization` and
+/// sends nothing. Both run the inverse under the forward principal. The
+/// crate test `reversibility/authorization_tests.rs` holds the workflow
+/// waits of both cases. A C step of a workflow run needs the `Confined`
+/// basis while the class clamp holds.
+#[cfg(feature = "sqlite")]
+mod undo_authorization {
+    #![allow(clippy::used_underscore_binding)]
+
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest::prelude::*;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        CallRef, CompensateRequest, Compensated, CompensationStatus, Executed, Inverse, TargetRef,
+        UndoPark, UndoToken, undo_authorization_name,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, AuthorizationNotice, AuthorizationRequest, Delivery,
+        MAX_AUTHORIZATION_WAITS, Principal, Report, RevMode, Rule, Tool, ToolContext, ToolEffect,
+        ToolRules, agent_tool_compensate_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use crate::capture::fresh_db;
+    use crate::common::{ScriptedModel, answer, calls, runtime};
+    use crate::undo_source::write_ref;
+
+    /// The end user of the forward call.
+    const USER: &str = "user-7";
+
+    /// An app `Write` tool whose inverse always asks for a connected
+    /// account. It records the principal and the connect waits that each
+    /// inverse saw.
+    #[derive(Debug, Default)]
+    struct Asking {
+        seen: Mutex<Vec<(Option<Principal>, u32)>>,
+    }
+
+    impl Asking {
+        fn seen(&self) -> Vec<(Option<Principal>, u32)> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Asking {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the record."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"written": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let target = TargetRef::new("record:1").expect("a short target");
+            let until = Timestamp::now() + SignedDuration::from_hours(1);
+            let token =
+                UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+            let executed = Executed::new(json!({"written": true})).with_undo(token);
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((ctx.principal.clone(), ctx.authorization_waits));
+            let ask = AuthorizationRequest::new("crm").connect_url("https://app.example/c");
+            Box::pin(std::future::ready(Err(AgentError::authorization_required(
+                ask,
+            ))))
+        }
+    }
+
+    /// A delivery that keeps each authorization notice.
+    #[derive(Debug, Default)]
+    struct Notices(Mutex<Vec<AuthorizationNotice>>);
+
+    impl Notices {
+        fn all(&self) -> Vec<AuthorizationNotice> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Delivery for Notices {
+        fn deliver<'a>(&'a self, _report: &'a Report) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn notify_authorization<'a>(
+            &'a self,
+            notice: &'a AuthorizationNotice,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(notice.clone());
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    /// Runs one compensate and returns its result.
+    #[workflow]
+    async fn one_compensate(
+        ctx: &WorkflowContext,
+        request: CompensateRequest,
+    ) -> Result<Compensated, String> {
+        ctx.execute_activity(&agent_tool_compensate_info(), request)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    fn harness(tool: &Arc<Asking>, notices: &Arc<Notices>, db: &std::path::Path) -> AgentHarness {
+        let model = ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+        ]);
+        AgentHarness::new(model as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .delivery(Arc::clone(notices) as Arc<dyn Delivery>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+            .undo_source(Arc::new(sqlite::Sources::open(db)))
+    }
+
+    /// Run one forward write for [`USER`]. Returns its run and its ref.
+    async fn forward(rt: &mut SqliteRuntime) -> (ExecutionId, CallRef) {
+        let mut task = AgentTask::new("write the record").principal(Principal::end_user(USER));
+        task.reversibility = Some(RevMode::Enforce);
+        let exec = sqlite::start(rt, &task).expect("it starts");
+        let state = crate::common::run_approving(rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let events = rt.load_history(exec).expect("the history loads");
+        (exec, write_ref(&events, exec))
+    }
+
+    /// Run the activity for `request` in its own run. Returns the run and
+    /// the result.
+    async fn compensate(
+        rt: &mut SqliteRuntime,
+        request: &CompensateRequest,
+    ) -> (ExecutionId, Compensated) {
+        let input = serde_json::to_value(request).expect("it encodes");
+        let exec = rt
+            .start_workflow("one_compensate", input)
+            .expect("it starts");
+        let state = rt.run_until_blocked(exec).await.expect("it drives");
+        let RunState::Completed(value) = state else {
+            panic!("expected a completed run, got {state:?}");
+        };
+        (exec, serde_json::from_value(value).expect("it decodes"))
+    }
+
+    /// The acceptance row of issue #3050. An attended compensate parks: one
+    /// notice goes to the end user of the forward call, for the run of the
+    /// activity, on `undo_authorization_name`. An unattended compensate
+    /// records `NeedsAuthorization` and sends nothing. Each inverse ran
+    /// under the forward principal, and each token stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attended_compensate_parks_and_an_unattended_one_records_needs_authorization() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Asking::default());
+        let notices = Arc::new(Notices::default());
+        let mut rt = runtime(&db, harness(&tool, &notices, &db));
+        rt.register_workflow(&one_compensate_info());
+        let (root, call) = forward(&mut rt).await;
+
+        let attended = CompensateRequest::new(root.to_string(), call.clone())
+            .with_park(Some(UndoPark::new(0, 600)));
+        let (waiter, ended) = compensate(&mut rt, &attended).await;
+        assert_eq!(ended, Compensated::parked());
+        assert!(!ended.status.settles(), "the token stays open");
+        let seen = notices.all();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let wait = &seen[0].wait;
+        assert_eq!(wait.principal, Some(Principal::end_user(USER)));
+        assert_eq!(wait.execution_id, waiter, "the run of the activity waits");
+        assert_eq!(wait.signal, undo_authorization_name(&call, 0));
+        assert!(wait.signal.starts_with("undo_authorization:"));
+        assert_eq!(wait.request.integration, "crm");
+        assert_eq!(wait.timeout_secs, 600);
+
+        let unattended = CompensateRequest::new(root.to_string(), call.clone());
+        let (_, ended) = compensate(&mut rt, &unattended).await;
+        assert_eq!(
+            ended,
+            Compensated::new(CompensationStatus::NeedsAuthorization)
+        );
+        assert_eq!(
+            notices.all().len(),
+            1,
+            "an unattended compensate sends nothing"
+        );
+
+        // The kernel bounds the waits. A request past them asks no person.
+        let spent = CompensateRequest::new(root.to_string(), call)
+            .with_park(Some(UndoPark::new(MAX_AUTHORIZATION_WAITS, 600)));
+        let (_, ended) = compensate(&mut rt, &spent).await;
+        assert_eq!(
+            ended,
+            Compensated::new(CompensationStatus::NeedsAuthorization)
+        );
+        assert_eq!(notices.all().len(), 1);
+
+        let user = Some(Principal::end_user(USER));
+        assert_eq!(
+            tool.seen(),
+            [
+                (user.clone(), 0),
+                (user.clone(), 0),
+                (user, MAX_AUTHORIZATION_WAITS)
+            ],
+            "each inverse ran under the forward principal"
+        );
+    }
+
+    /// A client cannot choose the principal. The input holds refs only, so
+    /// a request that names a principal or a signal does not decode.
+    #[test]
+    fn a_request_that_names_a_principal_does_not_decode() {
+        let forged = json!({
+            "root": "0190f5a8-0000-7000-8000-000000000001",
+            "call": {"exec": "0190f5a8-0000-7000-8000-000000000001", "step": 0, "call_id": "w1"},
+            "park": {"waits": 0, "timeout_secs": 60},
+            "principal": {"end_user_id": "someone-else"},
+        });
+        assert!(serde_json::from_value::<CompensateRequest>(forged).is_err());
+        let forged_park = json!({
+            "root": "0190f5a8-0000-7000-8000-000000000001",
+            "call": {"exec": "0190f5a8-0000-7000-8000-000000000001", "step": 0, "call_id": "w1"},
+            "park": {"waits": 0, "timeout_secs": 60, "signal": "tool_approval:0:0:w1"},
+        });
+        assert!(serde_json::from_value::<CompensateRequest>(forged_park).is_err());
+    }
+}
+
+/// The remote copies of a before-image on SQLite (issue #3047). A
+/// compensation that settles the token deletes the copy. A capture whose
+/// copy expires after the undo deadline is refused, and the harness deletes
+/// the copy at once. Each run replays strictly.
+#[cfg(feature = "sqlite")]
+mod remote_copy {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{
+        CAPTURE_LATE_EXPIRY, CallRef, CloseRequest, CompensateRequest, CompensationStatus,
+    };
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, RevMode, Rule, Tool, ToolCallRequest, ToolEffect, ToolOutcome,
+        ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::fresh_db;
+    use crate::common::{Copier, CopyExpiry, ScriptedModel, answer, calls, runtime};
+
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn harness(
+        model: &Arc<ScriptedModel>,
+        tool: &Arc<Copier>,
+        db: &std::path::Path,
+    ) -> AgentHarness {
+        AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+            .undo_source(Arc::new(sqlite::Sources::open(db)))
+    }
+
+    fn task() -> AgentTask {
+        let mut task = AgentTask::new("write the record");
+        task.reversibility = Some(RevMode::Enforce);
+        task
+    }
+
+    /// Replay `events` of `exec` strictly on a worker that holds `harness`.
+    async fn assert_replays(harness: AgentHarness, exec: ExecutionId, events: Vec<WorkflowEvent>) {
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness)
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// The recorded outputs of the activity `activity`, in order.
+    fn outputs(events: &[WorkflowEvent], activity: &str) -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    activity_id, name, ..
+                } if name == activity => events.iter().find_map(|later| match later {
+                    WorkflowEvent::ActivityCompleted {
+                        activity_id: id,
+                        output,
+                    } if id == activity_id => Some(output.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The acceptance row on SQLite. The token of the write names the
+    /// remote copy with a bound inside the window. A compensation restores
+    /// the target and deletes the copy once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_compensation_discards_the_remote_copy_on_sqlite() {
+        let (_dir, db) = fresh_db();
+        let tool = Copier::new(CopyExpiry::AtDeadline);
+        let model = model();
+        let worker = harness(&model, &tool, &db);
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert!(tool.deleted().is_empty(), "the run keeps its copy");
+        let events = rt.load_history(exec).unwrap();
+        let effect = outputs(&events, "agent_tool_effect");
+        let outcome: ToolOutcome = serde_json::from_value(effect[0].clone()).unwrap();
+        let token = outcome.undo.expect("the write keeps its token");
+        assert!(
+            token.valid_until().is_some(),
+            "the harness bounds the token"
+        );
+        let step = events
+            .iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_tool_effect" =>
+                {
+                    let request: ToolCallRequest =
+                        serde_json::from_value(input.clone()).expect("a request");
+                    Some(request.step)
+                }
+                _ => None,
+            })
+            .expect("the write ran through agent_tool_effect");
+        let call = CallRef::new(exec.to_string(), step, "w1");
+        let status = worker
+            .tool_compensate_with_starts(
+                CompensateRequest::new(exec.to_string(), call),
+                CancellationToken::new(),
+                None,
+                0,
+            )
+            .await
+            .expect("a status")
+            .status;
+        assert_eq!(status, CompensationStatus::Restored);
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+        assert_eq!(tool.deleted(), [Copier::locator(&exec.to_string())]);
+        assert_replays(harness(&model, &tool, &db), exec, events).await;
+    }
+
+    /// The close of `agent_compensation` deletes the remote copy of a
+    /// call that no status settled (issue #3048). It runs no inverse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_compensation_close_discards_the_remote_copy() {
+        let (_dir, db) = fresh_db();
+        let tool = Copier::new(CopyExpiry::AtDeadline);
+        let model = model();
+        let worker = harness(&model, &tool, &db);
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let events = rt.load_history(exec).unwrap();
+        let call = crate::undo_source::write_ref(&events, exec);
+        let closed = worker
+            .compensation_close(
+                CloseRequest::new(exec.to_string(), vec![call]),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("a close");
+        assert_eq!(closed.left, 0);
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
+        assert_eq!(tool.deleted(), [Copier::locator(&exec.to_string())]);
+    }
+
+    /// A copy that expires after the undo deadline is refused at capture.
+    /// The call runs nothing, and the harness deletes the copy at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_remote_copy_is_refused_at_capture_and_deleted() {
+        let (_dir, db) = fresh_db();
+        let tool = Copier::new(CopyExpiry::Late);
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(
+            tool.executed.load(Ordering::SeqCst),
+            0,
+            "the call ran nothing"
+        );
+        let events = rt.load_history(exec).unwrap();
+        let captured = outputs(&events, "agent_tool_capture");
+        assert_eq!(
+            captured,
+            [json!({"kind": "refused", "code": CAPTURE_LATE_EXPIRY})]
+        );
+        assert_eq!(tool.deleted(), [Copier::locator(&exec.to_string())]);
+        assert_replays(harness(&model, &tool, &db), exec, events).await;
+    }
+}
+
+/// Issue #3048. The run `agent_compensation` serializes the post-terminal
+/// undo of one tree. Its admission refuses a durable agent, a root that
+/// continued as new and a token whose unit a pivot committed (V21). Two
+/// requests attach to one run, and an erased source gives `Erased`.
+#[cfg(feature = "sqlite")]
+mod compensation_run {
+    #![allow(clippy::used_underscore_binding)]
+
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::prelude::*;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{
+        COMPENSATION_ATTR, CallRef, CompensationReport, CompensationStatus, DURABLE_AGENT,
+        ROOT_CONTINUED, Settled, TreeUndoRequest, UNIT_COMMITTED, compensation_workflow_id,
+    };
+    use autumn_harvest_agent::{
+        AgentHarness, AgentId, AgentOp, AgentProfile, agent_compensation_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+
+    use crate::capture::fresh_db;
+    use crate::common::runtime;
+    use crate::undo_source::{Undoable, erase, harness, model, task, write_ref};
+
+    /// A root that continues as new once. Its first run ends sealed as
+    /// `CONTINUED_AS_NEW`.
+    #[workflow]
+    async fn hop(ctx: &WorkflowContext, round: u32) -> Result<u32, String> {
+        if round == 0 {
+            ctx.continue_as_new(serde_json::json!(1))
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(round)
+    }
+
+    /// Run one agent task to its end. Returns its run and the ref of its
+    /// write.
+    async fn run_write(rt: &mut SqliteRuntime) -> (ExecutionId, CallRef) {
+        let exec = sqlite::start(rt, &task()).expect("the run starts");
+        let state = crate::common::run_approving(rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let events = rt.load_history(exec).expect("the history loads");
+        (exec, write_ref(&events, exec))
+    }
+
+    /// Ask the compensation run of `root` to undo `calls`. Returns the run
+    /// that holds the request.
+    fn request(rt: &mut SqliteRuntime, root: ExecutionId, calls: Vec<CallRef>) -> ExecutionId {
+        sqlite::undo_tree(rt, root, &TreeUndoRequest::new(calls))
+            .expect("the request is recorded")
+            .exec_id
+    }
+
+    /// Drive the compensation run `run` to its end and read its report.
+    async fn report(rt: &mut SqliteRuntime, run: ExecutionId) -> CompensationReport {
+        let state = rt.run_until_blocked(run).await.expect("the run drives");
+        let RunState::Completed(value) = state else {
+            panic!("expected a completed compensation run, got {state:?}");
+        };
+        serde_json::from_value(value).expect("the report decodes")
+    }
+
+    fn refused(call: &CallRef, code: &str) -> Settled {
+        Settled::new(call.clone(), CompensationStatus::refused(code))
+    }
+
+    /// Replay `events` of the compensation run `run` strictly.
+    async fn assert_replays(harness: AgentHarness, run: ExecutionId, events: Vec<WorkflowEvent>) {
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_compensation_info()])
+            .with_state(harness)
+            .with_execution_id(run)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// The acceptance row of issue #3048 (V21). The admission refuses a
+    /// durable agent, a root that continued as new and a token whose unit
+    /// a pivot committed. No inverse runs, and each run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admission_refuses_a_durable_agent_a_continued_root_and_a_committed_unit() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let durable = harness(&model, &tool, &db).agent(AgentProfile::new("support"));
+        let mut rt = runtime(&db, durable);
+        rt.register_workflow(&hop_info());
+
+        // Under the class clamp an app write is a pivot, so it commits its
+        // unit. Its token is not open at the end of the run.
+        let (root, call) = run_write(&mut rt).await;
+        let run = request(&mut rt, root, vec![call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(ended.statuses, [refused(&call, UNIT_COMMITTED)]);
+        assert_eq!(ended.compensations, 0);
+        let events = rt.load_history(run).expect("the history loads");
+        assert_replays(harness(&model, &tool, &db), run, events).await;
+
+        // A durable agent takes its undo through its live signal only.
+        let agent = AgentId::new("support", "acct-1").expect("a valid id");
+        sqlite::send(&mut rt, &agent, &AgentOp::message("hello"), None).expect("it sends");
+        sqlite::drive(&mut rt, &agent).await.expect("it drives");
+        let live = sqlite::current_run(&rt, &agent)
+            .expect("the index reads")
+            .expect("the agent runs");
+        let durable_call = CallRef::new(live.to_string(), 1, "w1");
+        let run = request(&mut rt, live, vec![durable_call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(ended.statuses, [refused(&durable_call, DURABLE_AGENT)]);
+
+        // A root that continued as new may still use the target.
+        let hopped = rt
+            .start_workflow("hop", serde_json::json!(0))
+            .expect("the root starts");
+        let _ = rt.run_until_blocked(hopped).await.expect("the root drives");
+        let hop_call = CallRef::new(hopped.to_string(), 1, "w1");
+        let run = request(&mut rt, hopped, vec![hop_call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(ended.statuses, [refused(&hop_call, ROOT_CONTINUED)]);
+
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
+    }
+
+    /// Two requests for one tree attach to one run under the business id
+    /// `agent_compensation:<root>` (O18). The run lists the root in its
+    /// search attribute, and reads each request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_requests_attach_to_one_run() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let (root, call) = run_write(&mut rt).await;
+        let other = CallRef::new(root.to_string(), call.step, "w-other");
+
+        let first = sqlite::undo_tree(&mut rt, root, &TreeUndoRequest::new(vec![call.clone()]))
+            .expect("the first request is recorded");
+        let second = sqlite::undo_tree(&mut rt, root, &TreeUndoRequest::new(vec![other.clone()]))
+            .expect("the second request is recorded");
+        assert!(first.started_fresh);
+        assert!(!second.started_fresh, "the second request attaches");
+        assert_eq!(first.exec_id, second.exec_id);
+
+        let ended = report(&mut rt, first.exec_id).await;
+        assert_eq!(ended.root, root.to_string());
+        assert_eq!(ended.statuses.len(), 2, "{:?}", ended.statuses);
+        assert!(ended.statuses.contains(&refused(&call, UNIT_COMMITTED)));
+
+        let described = rt.describe(first.exec_id).expect("the run reads");
+        assert_eq!(
+            described.summary.workflow_id.value().map(String::as_str),
+            Some(compensation_workflow_id(&root.to_string()).as_str())
+        );
+        let attrs = described
+            .summary
+            .search_attributes
+            .value()
+            .expect("the run holds attributes");
+        assert_eq!(
+            attrs.get(COMPENSATION_ATTR),
+            Some(&serde_json::Value::String(root.to_string()))
+        );
+
+        // A request after the close starts a fresh run.
+        let third = sqlite::undo_tree(&mut rt, root, &TreeUndoRequest::new(vec![call]))
+            .expect("the third request is recorded");
+        assert!(third.started_fresh);
+        assert_ne!(third.exec_id, first.exec_id);
+    }
+
+    /// The admission reads the source run through the sealed undo source.
+    /// An erased source gives `Erased` before any decode, and no inverse
+    /// runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erased_source_gives_erased() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let (root, call) = run_write(&mut rt).await;
+        erase(&db, root);
+
+        let run = request(&mut rt, root, vec![call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(
+            ended.statuses,
+            [Settled::new(call, CompensationStatus::Erased)]
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
+    }
+}
+
+/// The memory store tool and `swarm_claim` compensate under their legacy
+/// keys (issue #3051, phase 3 record sections 5.2 and 5.5).
+///
+/// Each case runs the forward through the effect activity and the undo
+/// through the compensate activity of the harness. The class clamp still
+/// holds, so no workflow case can undo either tool in an open unit yet.
+#[cfg(feature = "sqlite")]
+mod legacy_keys {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use autumn_harvest::payload_codec::PayloadCodecs;
+    use autumn_harvest_agent::memory::{EditKey, MemoryOp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{CompensationStatus, Inverse, UndoToken};
+    use autumn_harvest_agent::swarm::{
+        CLAIM_TOOL, Files, InMemorySwarmStore, NewItem, Score, Swarm, SwarmId, SwarmJudge,
+        SwarmTools,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, InMemoryMemoryStore, InMemoryWorkspaceBlobs, MemoryScope,
+        MemoryStore, ToolCallRequest, ToolOutcome, Workspace, WorkspaceMount, WorkspaceStore,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::common::ScriptedModel;
+
+    const RUN: &str = "run-1";
+    const STEP: u32 = 3;
+    const CALL: &str = "m1";
+    const SCOPE: &str = "agent:legacy";
+
+    fn scope() -> MemoryScope {
+        MemoryScope::new(SCOPE)
+    }
+
+    /// The legacy key of the forward call, as an old worker writes it.
+    fn legacy_key() -> EditKey {
+        EditKey::new(format!("{RUN}:{STEP}:{CALL}"))
+    }
+
+    fn harness(store: &Arc<InMemoryMemoryStore>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new()))
+            .memory(Arc::clone(store) as Arc<dyn MemoryStore>)
+    }
+
+    /// An opted-in memory call with `arguments`, from a run with the flow
+    /// labels `labels`.
+    fn request(arguments: &Value, labels: &[&str]) -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": STEP,
+            "call": {"id": CALL, "name": "memory", "arguments": arguments},
+            "memory_scope": SCOPE,
+            "flow_labels": labels,
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "internal",
+                "retriable": false,
+                "speculative": false,
+                "mode": "enforce",
+                "vocab": 1
+            },
+            "undo_intent": "token"
+        }))
+        .expect("the request decodes")
+    }
+
+    fn add(text: &str) -> Value {
+        json!({"action": "add", "block": "memory", "text": text})
+    }
+
+    /// Run the forward through the effect activity after `starts` earlier
+    /// starts.
+    async fn forward(
+        harness: &AgentHarness,
+        request: &ToolCallRequest,
+        starts: u32,
+    ) -> ToolOutcome {
+        let outcome = harness
+            .tool_effect_with_starts(request.clone(), CancellationToken::new(), None, starts)
+            .await
+            .expect("an outcome");
+        assert!(!outcome.is_error, "{outcome:?}");
+        outcome
+    }
+
+    async fn undo(
+        harness: &AgentHarness,
+        request: &ToolCallRequest,
+        token: &UndoToken,
+    ) -> CompensationStatus {
+        harness
+            .compensate_call_with_starts(request, token, CancellationToken::new(), None, 0)
+            .await
+            .expect("a status")
+            .status
+    }
+
+    fn token_of(outcome: &ToolOutcome) -> UndoToken {
+        outcome
+            .undo
+            .as_deref()
+            .cloned()
+            .expect("the effect keeps the token")
+    }
+
+    /// The entries and the labels of the `memory` block.
+    async fn block(
+        store: &InMemoryMemoryStore,
+    ) -> (Vec<String>, BTreeMap<String, BTreeSet<String>>) {
+        let blocks = store.load(&scope()).await.expect("the scope loads");
+        let block = blocks
+            .into_iter()
+            .find(|block| block.label == "memory")
+            .expect("the memory block");
+        (block.entries, block.labels)
+    }
+
+    /// An entry of an earlier run, with the labels `labels`.
+    async fn seed(store: &InMemoryMemoryStore, key: &str, text: &str, labels: &[&str]) {
+        let labels: BTreeSet<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+        let op = MemoryOp::Add {
+            block: "memory".to_owned(),
+            text: text.to_owned(),
+        };
+        store
+            .apply_labelled(&scope(), op, &EditKey::new(key), &labels)
+            .await
+            .expect("the seed lands");
+    }
+
+    fn set(labels: &[&str]) -> BTreeSet<String> {
+        labels.iter().map(|label| (*label).to_owned()).collect()
+    }
+
+    /// Issue #3051, the failing test first. An `add` of text that an
+    /// earlier run wrote changes nothing. Its token holds `Discard`, and
+    /// its undo leaves the older entry in place.
+    #[tokio::test]
+    async fn a_no_op_add_returns_discard_and_its_undo_keeps_the_older_entry() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "tea", &[]).await;
+        let worker = harness(&store);
+        let call = request(&add("tea"), &[]);
+        let outcome = forward(&worker, &call, 0).await;
+        let token = token_of(&outcome);
+        assert_eq!(token.inverse(), &Inverse::Discard);
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::AlreadyRestored
+        );
+        assert_eq!(block(&store).await.0, ["tea"], "the older entry stays");
+    }
+
+    /// Issue #3051. An `add` that appended removes its entry under the
+    /// writer key of the call. A later entry with the same text, from
+    /// another run, stays when the undo runs again.
+    #[tokio::test]
+    async fn an_add_is_undone_by_its_writer_key_and_only_once() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "coffee", &[]).await;
+        let worker = harness(&store);
+        let call = request(&add("tea"), &[]);
+        let token = token_of(&forward(&worker, &call, 0).await);
+        assert!(
+            matches!(token.inverse(), Inverse::Native { .. }),
+            "{token:?}"
+        );
+        assert_eq!(block(&store).await.0, ["coffee", "tea"]);
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(block(&store).await.0, ["coffee"]);
+
+        seed(&store, "later:0:y", "tea", &[]).await;
+        // The store applied the undo key once, so a repeat returns the
+        // stored result and changes nothing.
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(
+            block(&store).await.0,
+            ["coffee", "tea"],
+            "the later entry stays"
+        );
+    }
+
+    /// Issue #3051. A `replace` and a `remove` restore the old text with
+    /// its own flow labels. The labels of the forward run go with the text
+    /// that it wrote.
+    #[tokio::test]
+    async fn a_replace_and_a_remove_restore_the_text_and_its_labels() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "tea", &["untrusted"]).await;
+        seed(&store, "older:0:y", "milk", &["mail"]).await;
+        let worker = harness(&store);
+
+        let replace = request(
+            &json!({"action": "replace", "block": "memory", "old": "tea", "text": "green tea"}),
+            &["web"],
+        );
+        let token = token_of(&forward(&worker, &replace, 0).await);
+        let (entries, labels) = block(&store).await;
+        assert_eq!(entries, ["green tea", "milk"]);
+        assert_eq!(labels["green tea"], set(&["untrusted", "web"]));
+        assert_eq!(
+            undo(&worker, &replace, &token).await,
+            CompensationStatus::Restored
+        );
+        let (entries, labels) = block(&store).await;
+        assert_eq!(entries, ["tea", "milk"]);
+        assert_eq!(
+            labels["tea"],
+            set(&["untrusted"]),
+            "the restore keeps the labels"
+        );
+        assert!(!labels.contains_key("green tea"));
+
+        let mut remove = request(
+            &json!({"action": "remove", "block": "memory", "old": "tea"}),
+            &[],
+        );
+        remove.call.id = "m2".to_owned();
+        let token = token_of(&forward(&worker, &remove, 0).await);
+        assert_eq!(block(&store).await.0, ["milk"]);
+        assert_eq!(
+            undo(&worker, &remove, &token).await,
+            CompensationStatus::Restored
+        );
+        let (entries, labels) = block(&store).await;
+        assert_eq!(entries, ["tea", "milk"], "the entry goes back to its place");
+        assert_eq!(labels["tea"], set(&["untrusted"]));
+        assert_eq!(labels["milk"], set(&["mail"]));
+    }
+
+    /// Issue #3051. A re-run of the call finds its write by the legacy
+    /// key. It writes nothing more and returns the same token.
+    #[tokio::test]
+    async fn a_rerun_matches_the_write_by_its_legacy_key() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let worker = harness(&store);
+        let call = request(&add("tea"), &[]);
+        let first = token_of(&forward(&worker, &call, 0).await);
+        let rerun = token_of(&forward(&worker, &call, 1).await);
+        // The harness bounds each token on its own clock, so only the
+        // bound may differ.
+        assert_eq!(rerun.key(), first.key());
+        assert_eq!(rerun.inverse(), first.inverse());
+        assert_eq!(rerun.target(), first.target());
+        assert_eq!(block(&store).await.0, ["tea"], "the re-run wrote nothing");
+        assert_eq!(
+            undo(&worker, &call, &rerun).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(block(&store).await.0, Vec::<String>::new());
+    }
+
+    /// Issue #3051. An old worker wrote the edit under the legacy key and
+    /// kept no writer key. The re-run on a new worker matches the key and
+    /// writes nothing more. It cannot tell what the old write changed, so
+    /// it keeps no token.
+    #[tokio::test]
+    async fn a_rerun_over_an_old_worker_write_keeps_no_token() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let op = MemoryOp::Add {
+            block: "memory".to_owned(),
+            text: "tea".to_owned(),
+        };
+        store
+            .apply_labelled(&scope(), op, &legacy_key(), &BTreeSet::new())
+            .await
+            .expect("the old write lands");
+        let worker = harness(&store);
+        let outcome = forward(&worker, &request(&add("tea"), &[]), 1).await;
+        assert_eq!(outcome.undo, None, "no token from an unknown write");
+        assert_eq!(block(&store).await.0, ["tea"]);
+    }
+
+    /// Issue #3051. A clear after a `remove` erases the scope. The undo
+    /// never brings the removed text back.
+    #[tokio::test]
+    async fn an_undo_after_a_clear_restores_nothing() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "tea", &[]).await;
+        let worker = harness(&store);
+        let remove = request(
+            &json!({"action": "remove", "block": "memory", "old": "tea"}),
+            &[],
+        );
+        let token = token_of(&forward(&worker, &remove, 0).await);
+        store.clear(&scope()).await.expect("the clear runs");
+        assert_eq!(
+            undo(&worker, &remove, &token).await,
+            CompensationStatus::Conflict
+        );
+        assert_eq!(
+            block(&store).await.0,
+            Vec::<String>::new(),
+            "the text stays erased"
+        );
+    }
+
+    /// Issue #3051 (lesson a). A token over the result cap is dropped, and
+    /// the run goes on. The edit stays, with no undo.
+    #[tokio::test]
+    async fn a_token_over_the_result_cap_is_dropped_and_the_edit_stays() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let text = "\"<&>\"\\".repeat(80);
+        seed(&store, "older:0:x", &text, &[]).await;
+        let worker = harness(&store).max_result_bytes(700);
+        let remove = request(
+            &json!({"action": "remove", "block": "memory", "old": text}),
+            &[],
+        );
+        let outcome = forward(&worker, &remove, 0).await;
+        assert_eq!(outcome.undo, None, "the token does not fit");
+        assert_eq!(
+            block(&store).await.0,
+            Vec::<String>::new(),
+            "the edit stays"
+        );
+        let fits = harness(&store);
+        seed(&store, "older:0:y", &text, &[]).await;
+        let mut again = remove.clone();
+        again.call.id = "m2".to_owned();
+        assert!(
+            forward(&fits, &again, 0).await.undo.is_some(),
+            "a default cap keeps it"
+        );
+    }
+
+    /// Issue #3051. An opted-in run sends its memory call to the effect
+    /// activity with an undo intent, and records the token. A run with no
+    /// opt-in keeps the plain call with no token. Both replay strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_memory_call_records_its_token_and_replays() {
+        use autumn_harvest_agent::{AgentTask, RevMode};
+
+        use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled_count};
+        use crate::common::{answer, calls};
+
+        let worker = |store: &Arc<InMemoryMemoryStore>| {
+            let model = ScriptedModel::new(vec![
+                calls(&[("m1", "memory", add("tea"))], 1),
+                answer("done", 1),
+            ]);
+            AgentHarness::new(model)
+                .memory(Arc::clone(store) as Arc<dyn MemoryStore>)
+                .reversibility_ceiling(RevMode::Enforce)
+                .expect("the ceiling is allowed")
+        };
+        for opted in [Some(RevMode::Enforce), None] {
+            let (_dir, db) = fresh_db();
+            let store = Arc::new(InMemoryMemoryStore::new());
+            let mut task = AgentTask::new("remember tea").memory(scope());
+            task.reversibility = opted;
+            let (exec, _, events) = run(&db, worker(&store), &task).await;
+            assert_eq!(block(&store).await.0, ["tea"], "{opted:?}");
+            if opted.is_some() {
+                assert_eq!(scheduled_count(&events, "agent_tool_call"), 0);
+                let outcome = &outputs(&events, "agent_tool_effect")[0];
+                let token: UndoToken =
+                    serde_json::from_value(outcome["undo"].clone()).expect("a token");
+                assert!(
+                    matches!(token.inverse(), Inverse::Native { .. }),
+                    "{token:?}"
+                );
+            } else {
+                assert_eq!(scheduled_count(&events, "agent_tool_effect"), 0);
+                let outcome = &outputs(&events, "agent_tool_call")[0];
+                assert!(outcome.get("undo").is_none(), "{outcome}");
+                let blocks = store.load(&scope()).await.expect("the scope loads");
+                assert!(
+                    blocks.iter().all(|block| block.writers.is_empty()),
+                    "a plain call stamps no writer, so the stored bytes stay"
+                );
+            }
+            assert_replays(worker(&store), exec, events).await;
+        }
+    }
+
+    /// A judge that scores every tree 0. Only the seed calls it.
+    #[derive(Debug)]
+    struct ZeroJudge;
+
+    impl SwarmJudge for ZeroJudge {
+        fn score<'a>(
+            &'a self,
+            _swarm: &'a SwarmId,
+            _files: &'a Files,
+        ) -> BoxFuture<'a, Result<Score, AgentError>> {
+            Box::pin(std::future::ready(Ok(Score::new(0))))
+        }
+    }
+
+    /// One swarm with the item `one`, and a harness with its tools.
+    async fn swarm_harness() -> (Arc<Swarm>, AgentHarness) {
+        let blobs = Arc::new(InMemoryWorkspaceBlobs::default());
+        let workspaces = Arc::new(WorkspaceStore::new(
+            Arc::clone(&blobs) as _,
+            PayloadCodecs::default(),
+        ));
+        let swarm = Swarm::new(
+            SwarmId::new("legacy").expect("an id"),
+            Arc::new(InMemorySwarmStore::new()),
+            workspaces,
+            Arc::new(ZeroJudge),
+        );
+        swarm.seed(&Files::default()).await.expect("the seed lands");
+        swarm
+            .add_item(
+                &NewItem::new("one", "lane", "fix one", "make it good"),
+                "ops",
+            )
+            .await
+            .expect("the item lands");
+        let swarm = Arc::new(swarm);
+        let harness = AgentHarness::new(ScriptedModel::new(Vec::new()))
+            .tools(SwarmTools::new(Arc::clone(&swarm)).tools())
+            .workspace(WorkspaceStore::new(blobs, PayloadCodecs::default()));
+        (swarm, harness)
+    }
+
+    /// An opted-in claim of `one` by the member `ada`.
+    fn claim_request() -> ToolCallRequest {
+        let mut call: ToolCallRequest = serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": STEP,
+            "session_id": "ada",
+            "call": {"id": "c1", "name": CLAIM_TOOL, "arguments": {"item": "one"}},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "enforce",
+                "vocab": 1
+            },
+            "undo_intent": "token"
+        }))
+        .expect("the request decodes");
+        call.workspace = Some(WorkspaceMount {
+            scope: WorkspaceMount::agent_scope("ada"),
+            head: None,
+            generation: 1,
+        });
+        call
+    }
+
+    /// Issue #3051. A claim undo releases the claim at its own epoch. A
+    /// later claim of another member stays when the undo runs again.
+    #[tokio::test]
+    async fn a_claim_undo_releases_only_its_own_epoch() {
+        let (swarm, worker) = swarm_harness().await;
+        let call = claim_request();
+        let token = token_of(&forward(&worker, &call, 0).await);
+        let claimed = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(claimed.holder.as_deref(), Some("ada"));
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::Restored
+        );
+        let open = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(open.status, "open");
+
+        let mut files = Workspace::default();
+        swarm
+            .claim("bob", "one", &mut files)
+            .await
+            .expect("bob claims");
+        let again = undo(&worker, &call, &token).await;
+        assert_eq!(again, CompensationStatus::AlreadyRestored);
+        let held = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(held.holder.as_deref(), Some("bob"), "the later claim stays");
+        assert_eq!(held.status, "claimed");
+        assert!(held.epoch > claimed.epoch);
+    }
+
+    /// Issue #3051. A claim of an item that the member already holds keeps
+    /// the older claim. Its token holds `Discard`, and its undo leaves the
+    /// older claim in place.
+    #[tokio::test]
+    async fn a_kept_claim_returns_discard_and_its_undo_keeps_the_older_claim() {
+        let (swarm, worker) = swarm_harness().await;
+        let mut files = Workspace::default();
+        swarm
+            .claim("ada", "one", &mut files)
+            .await
+            .expect("ada claims");
+        let older = swarm.item("one").await.expect("a read").expect("the item");
+        let call = claim_request();
+        let token = token_of(&forward(&worker, &call, 0).await);
+        assert_eq!(token.inverse(), &Inverse::Discard);
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::AlreadyRestored
+        );
+        let held = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(held.holder.as_deref(), Some("ada"));
+        assert_eq!(held.epoch, older.epoch, "the older claim stays");
+        assert_eq!(held.status, "claimed");
+    }
+}
+
+/// Issue #3052. Phase 3 lifts the class clamp for a tool whose undo
+/// exists (hub section 1.1, V23).
+///
+/// A class below `Irreversible` counts when the harness holds the undo or
+/// when the tool compensates. Any other such class reads as
+/// `Irreversible`, and the startup lint lists the tool. Only a run that
+/// passed the phase 3 patch reads the lift, on a worker whose undo window
+/// is above zero.
+#[cfg(feature = "sqlite")]
+mod lift {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        Basis, CompensationStatus, Executed, Finding, Inverse, Reversibility, TargetRef, ToolLint,
+        UndoToken, lint_tool,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatMessage, ChatRole, FnTool, ModelTurn,
+        ModelTurnRequest, RevMode, Rule, TokenUsage, Tool, ToolContext, ToolEffect, ToolRules,
+        sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::capture::{assert_replays, fresh_db};
+    use crate::common::{ScriptedModel, TryFnModel, answer, calls, runtime};
+
+    /// An app tool of `scope` that declares `Residue` and compensates. It
+    /// returns a token only when `token` holds.
+    #[derive(Debug)]
+    struct Undoable {
+        name: &'static str,
+        scope: ToolEffect,
+        token: bool,
+    }
+
+    impl Tool for Undoable {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "Keep a note."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            self.scope
+        }
+
+        fn reversibility(&self) -> Reversibility {
+            Reversibility::Residue
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"kept": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let mut executed = Executed::new(json!({"kept": true}));
+            if self.token {
+                let target = TargetRef::new("note:1").expect("a short target");
+                let until = Timestamp::now() + SignedDuration::from_hours(1);
+                let token = UndoToken::new(ctx.effect_key(), target, Inverse::Restore)
+                    .with_valid_until(until);
+                executed = executed.with_undo(token);
+            }
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+        }
+    }
+
+    fn undoable(name: &'static str, token: bool) -> Arc<dyn Tool> {
+        Arc::new(Undoable {
+            name,
+            scope: ToolEffect::Write,
+            token,
+        })
+    }
+
+    /// An app tool that declares `Residue` and does not compensate.
+    fn plain_residue() -> Arc<dyn Tool> {
+        FnTool::new(
+            "plain",
+            "An app tool.",
+            json!({"type": "object"}),
+            |_| async { Ok(Value::Null) },
+        )
+        .effect(ToolEffect::Write)
+        .reversibility(Reversibility::Residue)
+        .idempotent()
+        .shared()
+    }
+
+    /// A model-turn request of an `Enforce` run, with the phase 3 patch
+    /// when `patched` holds. Phase 3 acts only under `Enforce` (issue
+    /// #3052).
+    fn request(patched: bool) -> ModelTurnRequest {
+        let mut rev = json!({
+            "mode": "enforce",
+            "vocab": 1,
+            "attended": false,
+            "waivers": [],
+            "speculative": false,
+        });
+        if patched {
+            rev["compensation"] = json!(true);
+        }
+        serde_json::from_value(json!({
+            "run_id": "run-1",
+            "steps_used": 0,
+            "max_steps": 4,
+            "usage": TokenUsage::default(),
+            "messages": [ChatMessage::text(ChatRole::User, "go")],
+            "read_only": false,
+            "rev": rev,
+        }))
+        .unwrap()
+    }
+
+    /// The recorded turn of a harness whose model calls `undo` then
+    /// `plain`.
+    async fn turn(harness: AgentHarness, patched: bool) -> ModelTurn {
+        harness.model_turn(request(patched)).await.unwrap()
+    }
+
+    fn harness() -> AgentHarness {
+        let model =
+            TryFnModel::new(|_| calls(&[("c0", "undo", json!({})), ("c1", "plain", json!({}))], 1));
+        AgentHarness::new(model)
+            .tool(undoable("undo", true))
+            .tool(plain_residue())
+    }
+
+    /// Issue #3052, the failing test first. A `Residue` tool with
+    /// `compensates()` reads `Residue`. Without it, the tool reads
+    /// `Irreversible`, and the startup lint lists it.
+    #[tokio::test]
+    async fn a_residue_tool_with_compensates_reads_residue_and_without_it_irreversible_and_linted()
+    {
+        let turn = turn(harness(), true).await;
+        assert_eq!(turn.classes.len(), 2);
+        let undo = &turn.classes[0];
+        assert_eq!(undo.scope, ToolEffect::Write);
+        assert_eq!(undo.class, Reversibility::Residue, "{undo:?}");
+        assert_eq!(undo.declared, None, "{undo:?}");
+        assert_eq!(undo.basis, Basis::Declared);
+        let plain = &turn.classes[1];
+        assert_eq!(plain.class, Reversibility::Irreversible, "{plain:?}");
+        assert_eq!(plain.declared, Some(Reversibility::Residue), "{plain:?}");
+
+        assert_eq!(lint_tool(undoable("undo", true).as_ref()), Vec::new());
+        assert_eq!(
+            lint_tool(plain_residue().as_ref()),
+            vec![ToolLint {
+                tool: "plain".to_owned(),
+                finding: Finding::Clamped {
+                    declared: Reversibility::Residue,
+                },
+            }],
+        );
+    }
+
+    /// A run without the phase 3 patch keeps the clamp, so its recorded
+    /// bytes do not change. A window of zero keeps it too (issue #3033).
+    #[tokio::test]
+    async fn the_clamp_stays_without_the_patch_and_with_a_zero_window() {
+        let unpatched = turn(harness(), false).await;
+        let zero = turn(harness().undo_window(Duration::ZERO), true).await;
+        for turn in [unpatched, zero] {
+            for class in &turn.classes {
+                assert_eq!(class.class, Reversibility::Irreversible, "{class:?}");
+                assert_eq!(class.declared, Some(Reversibility::Residue), "{class:?}");
+            }
+        }
+    }
+
+    /// An `Enforce` harness with `tools`. Each `Internal` call runs, so
+    /// only the pivot rule can park a call.
+    fn enforce(model: &Arc<ScriptedModel>, tools: Vec<Arc<dyn Tool>>) -> AgentHarness {
+        harness_in(model, tools, RevMode::Enforce)
+    }
+
+    /// [`enforce`] under a ceiling of `ceiling`.
+    fn harness_in(
+        model: &Arc<ScriptedModel>,
+        tools: Vec<Arc<dyn Tool>>,
+        ceiling: RevMode,
+    ) -> AgentHarness {
+        tools
+            .into_iter()
+            .fold(
+                AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+                    .policy(Arc::new(
+                        ToolRules::new().effect(ToolEffect::Internal, Rule::Allow),
+                    )),
+                AgentHarness::tool,
+            )
+            .reversibility_ceiling(ceiling)
+            .expect("the ceiling is allowed")
+    }
+
+    fn internal(name: &'static str, token: bool) -> Arc<dyn Tool> {
+        Arc::new(Undoable {
+            name,
+            scope: ToolEffect::Internal,
+            token,
+        })
+    }
+
+    /// `jot` once, `note` once, then an answer.
+    fn script() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("j1", "jot", json!({}))], 1),
+            calls(&[("n1", "note", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn task() -> AgentTask {
+        let mut task = AgentTask::new("keep notes");
+        task.reversibility = Some(RevMode::Enforce);
+        task
+    }
+
+    /// Phase 1 record row 7, the no-token half (issue #3052). A `Residue`
+    /// tool that compensates and returns no token is a violation (R19).
+    /// Its call lands as P, so it commits the unit, demotes the tool and
+    /// then breaches the unit. The next C step of the unit asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_residue_tool_with_no_token_commits_demotes_and_then_breaches() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![internal("jot", false), internal("note", true)];
+        let mut rt = runtime(&db, enforce(&model, tools()));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the breached unit parks the next C step");
+        };
+        assert!(signal.starts_with("tool_approval:"), "{signal}");
+        assert!(signal.ends_with(":n1"), "the C step asks: {signal}");
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("the run completes: {state:?}");
+        };
+        let report: Value = report;
+        assert_eq!(report["reversibility"]["violations"], json!(1), "{report}");
+        let replay = ScriptedModel::new(Vec::new());
+        assert_replays(
+            enforce(&replay, tools()),
+            exec,
+            rt.load_history(exec).unwrap(),
+        )
+        .await;
+    }
+
+    /// An `Internal` `FnTool` named `jot` that declares `Residue` and does
+    /// not compensate.
+    fn plain_jot() -> Arc<dyn Tool> {
+        FnTool::new("jot", "Jot a line.", json!({"type": "object"}), |_| async {
+            Ok(Value::Null)
+        })
+        .effect(ToolEffect::Internal)
+        .reversibility(Reversibility::Residue)
+        .shared()
+    }
+
+    /// Phase 1 record row 7, the no-token half for an `FnTool` (issue
+    /// #3052). The tool declares `Residue` but cannot return a token, so
+    /// the lift keeps the clamp and the call lands as P. Its declaration
+    /// below `Irreversible` with no token is a violation (R19). So the call
+    /// commits the unit, demotes the tool and then breaches the unit. The
+    /// next C step asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_residue_fn_tool_with_no_token_commits_demotes_and_then_breaches() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![plain_jot(), internal("note", true)];
+        let mut rt = runtime(&db, enforce(&model, tools()));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the clamped call asks at its table cell");
+        };
+        assert!(signal.ends_with(":j1"), "{signal}");
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the breached unit parks the next C step");
+        };
+        assert!(signal.starts_with("tool_approval:"), "{signal}");
+        assert!(signal.ends_with(":n1"), "the C step asks: {signal}");
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("the run completes: {state:?}");
+        };
+        let report: Value = report;
+        assert_eq!(report["reversibility"]["violations"], json!(1), "{report}");
+        let replay = ScriptedModel::new(Vec::new());
+        assert_replays(
+            enforce(&replay, tools()),
+            exec,
+            rt.load_history(exec).unwrap(),
+        )
+        .await;
+    }
+
+    /// A token keeps the C role, so the unit stays open, and the next C
+    /// step runs with no ask.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_residue_tool_with_a_token_keeps_the_unit_open() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![internal("jot", true), internal("note", true)];
+        let mut rt = runtime(&db, enforce(&model, tools()));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("the open unit runs each C step: {state:?}");
+        };
+        let report: Value = report;
+        assert!(
+            report["reversibility"].get("violations").is_none(),
+            "{report}"
+        );
+        let open: Vec<&str> = report["open_undos"]
+            .as_array()
+            .expect("the open undos")
+            .iter()
+            .filter_map(|undo| undo["call_id"].as_str())
+            .collect();
+        assert_eq!(open, ["j1", "n1"], "{report}");
+        let replay = ScriptedModel::new(Vec::new());
+        assert_replays(
+            enforce(&replay, tools()),
+            exec,
+            rt.load_history(exec).unwrap(),
+        )
+        .await;
+    }
+
+    /// Issue #3052. Phase 3 acts only under `Enforce`, so a `Shadow` call
+    /// takes the plain path and holds no token. The run then reads its
+    /// classes under the clamp, as under phase 2. A lifted bound with no
+    /// token would count a violation and demote the tool. A durable agent
+    /// keeps a demotion, so it would gate the tool in a later `Enforce` op.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_a_compensating_tool_reads_the_clamp_and_counts_no_violation() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![internal("jot", true), internal("note", true)];
+        let mut rt = runtime(&db, harness_in(&model, tools(), RevMode::Shadow));
+        let mut task = task();
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("a `Shadow` run parks no call: {state:?}");
+        };
+        let report: Value = report;
+        let counters = &report["reversibility"];
+        assert!(counters.get("violations").is_none(), "{report}");
+        assert_eq!(report.get("open_undos"), None, "{report}");
+        let events = rt.load_history(exec).unwrap();
+        let turns = crate::capture::outputs(&events, "agent_model_turn");
+        for turn in &turns {
+            for class in turn["classes"].as_array().into_iter().flatten() {
+                assert_eq!(class["class"], json!("irreversible"), "{turn}");
+            }
+            assert!(turn.get("captures").is_none(), "{turn}");
+            assert!(turn.get("compensates").is_none(), "{turn}");
+        }
+        let replay = ScriptedModel::new(Vec::new());
+        let worker = harness_in(&replay, tools(), RevMode::Shadow);
+        assert_replays(worker, exec, events).await;
     }
 }

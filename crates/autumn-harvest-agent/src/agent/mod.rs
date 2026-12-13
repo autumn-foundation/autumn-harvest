@@ -1381,6 +1381,14 @@ pub struct AgentState {
     /// lifts an entry.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub unresolved: crate::reversibility::Unresolveds,
+    /// The undo signal names of the workspace tokens whose window ended
+    /// (issue #3043). The `retain` at the end of an op ends the window of
+    /// each open workspace token of the op. An op that passed the phase 3
+    /// patch reads these names, and answers an undo of one with
+    /// `Expired`. It crosses ops and continue-as-new. A full list drops its
+    /// oldest name.
+    #[serde(skip_serializing_if = "VecDeque::is_empty")]
+    pub expired_undos: VecDeque<String>,
     /// Set by a good `Control::ReloadProfile`. The entity loop clears it and
     /// takes a checkpoint after the op, so no snapshot holds it.
     #[serde(skip)]
@@ -3125,6 +3133,12 @@ fn segment_tree(
         // The shadow pending set never persists, so each op starts it
         // empty (issue #3028).
         shadow_pending: crate::reversibility::Unresolveds::new(),
+        // An undo of a workspace token that an earlier `retain` ended gets
+        // `Expired` (issue #3043). An op that is `Off` reads no undo.
+        registry: crate::reversibility::registry::Registry::with_expired(
+            state.expired_undos.iter().cloned(),
+        ),
+        accepted: None,
     }
 }
 
@@ -3159,6 +3173,9 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     if let Some(memory) = progress.memory.take() {
         state.memory = memory;
     }
+    // The snapshot commits the state that the harness holds, so the window
+    // of each open held undo ends with the op (issue #3044).
+    expire_undos(&mut state.expired_undos, tree.registry.open_held_names());
     if let Some(until_ms) = progress.parked_until.take() {
         state.status = AgentStatus::Parked { until_ms };
     }
@@ -3166,6 +3183,12 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     if let Some(mount) = progress.workspace.take() {
         if mount.head != state.workspace {
             state.workspace_labels.clone_from(&tree.exercised);
+            // The op runs its `retain` now, which ends the window of each
+            // open workspace token (issue #3043).
+            expire_undos(
+                &mut state.expired_undos,
+                tree.registry.open_workspace_names(),
+            );
         }
         state.workspace = mount.head;
     }
@@ -3176,6 +3199,22 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
         .tokens_used
         .saturating_add(u64::from(progress.usage.total()));
     seed
+}
+
+/// Add the undo names `names` of expired workspace tokens to `expired`
+/// (issue #3043), and those of expired held undos (issue #3044). A full
+/// list drops its oldest name, so the list stays within
+/// [`MAX_EXPIRED_UNDOS`].
+///
+/// [`MAX_EXPIRED_UNDOS`]: crate::reversibility::registry::MAX_EXPIRED_UNDOS
+fn expire_undos(expired: &mut VecDeque<String>, names: Vec<String>) {
+    use crate::reversibility::registry::MAX_EXPIRED_UNDOS;
+    for name in names {
+        if expired.len() >= MAX_EXPIRED_UNDOS {
+            expired.pop_front();
+        }
+        expired.push_back(name);
+    }
 }
 
 /// Keep the transcript and the notes of a segment of `task` that ended.
@@ -3562,6 +3601,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3624,6 +3664,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3674,6 +3715,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3723,6 +3765,7 @@ mod tests {
             mode,
             vocab: 1,
             unknown_outcome,
+            compensation: false,
         };
         let entry: crate::reversibility::Unresolved = serde_json::from_value(serde_json::json!({
             "signal": "tool_reconcile:0:0:c1",

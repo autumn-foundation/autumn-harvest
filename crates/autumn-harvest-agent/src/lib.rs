@@ -104,6 +104,7 @@ pub mod anthropic;
 pub mod approval;
 pub mod authorization;
 pub mod bounds;
+pub mod compensation;
 pub mod connect_waits;
 pub mod consolidate;
 pub mod consolidate_all;
@@ -186,6 +187,10 @@ pub use answer_check::{
 pub use approval::Approval;
 pub use authorization::{
     AuthorizationAnswer, AuthorizationRequest, EndUserId, MAX_AUTHORIZATION_WAITS, Principal,
+};
+pub use compensation::{
+    agent_compensation, agent_compensation_admit, agent_compensation_admit_info,
+    agent_compensation_close, agent_compensation_close_info, agent_compensation_info,
 };
 pub use connect_waits::{AUTHORIZATION_ATTR, PendingAuthorization};
 pub use consolidate::{
@@ -277,8 +282,9 @@ pub use workflow::{
     agent_authorization_notice, agent_authorization_notice_info, agent_deliver, agent_deliver_info,
     agent_discover_peers, agent_discover_peers_info, agent_loop, agent_loop_info,
     agent_memory_snapshot, agent_memory_snapshot_info, agent_model_turn, agent_model_turn_info,
-    agent_precheck, agent_precheck_info, agent_tool_call, agent_tool_call_info,
-    agent_tool_reconcile, agent_tool_reconcile_info, register, workflows,
+    agent_precheck, agent_precheck_info, agent_tool_call, agent_tool_call_info, agent_tool_capture,
+    agent_tool_capture_info, agent_tool_compensate, agent_tool_compensate_info, agent_tool_effect,
+    agent_tool_effect_info, agent_tool_reconcile, agent_tool_reconcile_info, register, workflows,
 };
 pub use workspace::{
     DirWorkspaceBlobs, InMemoryWorkspaceBlobs, Workspace, WorkspaceBlobs, WorkspaceFile,

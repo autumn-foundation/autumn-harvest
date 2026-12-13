@@ -47,6 +47,8 @@ AgentWorkspaceRetention AgentWorkspaceRetentionContentKeys.cfg violation:HeadPre
 AgentWorkspaceRetention AgentWorkspaceRetentionClockFloor.cfg  violation:HeadPresent
 AgentWorkspaceRetention AgentWorkspaceRetentionNoMarker.cfg    violation:HeadPresent
 AgentWorkspaceRetention AgentWorkspaceRetentionReach.cfg       violation:NoStaleRun
+AgentWorkspaceRetention AgentWorkspaceRetentionTokenOutlivesRetain.cfg violation:BeforeImagesPresent
+AgentWorkspaceRetention AgentWorkspaceRetentionRestoreReach.cfg violation:NoOldRestore
 OverrideCarry      OverrideCarry.cfg                   pass
 OverrideCarry      OverrideCarryThreeShards.cfg        pass
 OverrideCarry      OverrideCarryFlipAfterFailedDelete.cfg pass

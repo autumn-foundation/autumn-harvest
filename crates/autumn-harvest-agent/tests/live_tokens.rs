@@ -393,6 +393,8 @@ fn turn(text: &str, call: bool) -> ModelTurn {
         interruptible: Vec::new(),
         classes: Vec::new(),
         waived: Vec::new(),
+        captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 

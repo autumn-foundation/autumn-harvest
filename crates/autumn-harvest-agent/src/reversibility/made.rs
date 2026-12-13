@@ -102,6 +102,7 @@ mod tests {
         RevRun {
             mode,
             unknown_outcome,
+            compensation: false,
             ..RevRun::OFF
         }
     }

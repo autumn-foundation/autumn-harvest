@@ -128,7 +128,9 @@ mod tests {
 
     /// Each answer name builder returns a name in a reserved namespace, so
     /// no generic signal ingress delivers it (issue #2972). Phase 2 adds
-    /// the reconcile name (issue #3029). Phase 3 adds its name builders.
+    /// the reconcile name (issue #3029). Phase 3 adds the live undo and the
+    /// undo authorization (issue #3045). No route accepts `undo_request:`,
+    /// so its test stays in `undo_signal`.
     #[test]
     fn each_answer_name_builder_returns_a_reserved_name() {
         use crate::reserved::{AnswerKind, RESERVED_SIGNAL_PREFIXES, reserved_signal_prefix};
@@ -136,10 +138,14 @@ mod tests {
         let approval = approval_signal(3, 1, "toolu_9");
         let authorization = crate::authorization::authorization_signal(3, 1, 0, "toolu_9");
         let reconcile = crate::reversibility::reconcile_signal(3, 1, "toolu_9");
+        let undo = crate::reversibility::undo_signal(3, 1, "toolu_9");
+        let undo_authorization = crate::reversibility::undo_authorization_signal("3:1:toolu_9", 0);
         for (name, kind) in [
             (approval, AnswerKind::Approval),
             (authorization, AnswerKind::Authorization),
             (reconcile, AnswerKind::Reconcile),
+            (undo, AnswerKind::Undo),
+            (undo_authorization, AnswerKind::Authorization),
         ] {
             let prefix = reserved_signal_prefix(&name).expect("a reserved name");
             assert!(RESERVED_SIGNAL_PREFIXES.contains(&prefix), "{name}");

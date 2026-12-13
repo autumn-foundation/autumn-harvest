@@ -668,6 +668,11 @@ fn audit_coverage_all_mutation_routes_declared() {
         // Issue #3029: the reconcile answer routes.
         "POST /workflows/{id}/agent-answers/reconcile/{signal_name}",
         "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
+        // Issue #3045: the undo answer routes.
+        "POST /workflows/{id}/agent-answers/undo/{signal_name}",
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}",
+        // Issue #3049: the post-terminal compensation route.
+        "POST /workflows/{id}/agent-compensation",
     ];
 
     let declared_routes: std::collections::HashSet<&str> =

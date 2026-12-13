@@ -115,20 +115,63 @@
 //! - The workflow gives a kind to each outcome that it makes itself: its
 //!   refusals, an interrupted call (P4) and a workflow-run tool (issue
 //!   #3027). The module `made` holds the rule, behind the same patch.
+//! - Phase 3 adds the effect keys of a call (issue #3035). [`effect_key`]
+//!   hashes the [`kernel::key_preimage`], which Verus proves injective
+//!   (V17). It fills [`Classified`] and [`UndoToken`] in place, and adds
+//!   [`Executed`], [`CompensationStatus`] and the undo signal payloads
+//!   [`UndoRequest`] and [`TreeUndoRequest`].
+//! - A run that passed the `agent_reversibility_compensation` patch records
+//!   a capture before each call of a tool with `captures()` (issue #3036).
+//!   [`CaptureRequest`] is the input of `agent_tool_capture`, and
+//!   [`Captured`] its result. A refused or oversized capture runs nothing.
+//! - Such a run sends each captured call, and each call with an undo
+//!   intent, to `agent_tool_effect` (issue #3037). The request carries the
+//!   precondition of the capture. A missing or different echo records a
+//!   [`Violation`] on the outcome.
+//! - `agent_tool_compensate` runs the inverse of one token at most once
+//!   (issue #3038). [`CompensateRequest`] is its input, and [`Compensated`]
+//!   its result. The kernel fold [`kernel::fold_token`] settles a token for
+//!   good, and [`kernel::may_compensate`] guards a re-dispatch (V20).
+//! - [`Tool::fence`] declares the remote fence of a tool, and the capture
+//!   accepts only that fence (issue #3040). The kit [`conformance`] runs
+//!   the concurrent-write case of [`Tool::fence_case`]. The startup lint
+//!   lists a fenced tool with no case.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
 //! [`Tool::builtin`]: crate::tool::Tool::builtin
 //! [`Tool::reconcile`]: crate::tool::Tool::reconcile
+//! [`Tool::fence`]: crate::tool::Tool::fence
+//! [`Tool::fence_case`]: crate::tool::Tool::fence_case
 
+#[cfg(all(test, feature = "sqlite"))]
+mod authorization_tests;
 mod builtin;
 mod call;
+mod capture;
+#[cfg(test)]
+mod capture_tests;
 #[cfg(test)]
 mod carrier_tests;
 mod class;
+mod compensate;
+#[cfg(test)]
+mod compensate_tests;
+pub(crate) mod compensation;
+#[cfg(all(test, feature = "sqlite"))]
+mod compensation_tests;
+pub mod conformance;
 mod counters;
 mod demotion;
+mod discard;
+#[cfg(test)]
+mod discard_tests;
+mod effect;
+#[cfg(test)]
+mod effect_tests;
+mod fence;
 pub mod kernel;
+mod key;
 pub(crate) mod landing;
 mod lint;
 pub(crate) mod made;
@@ -138,16 +181,27 @@ mod mode;
 pub(crate) mod outcome;
 pub(crate) mod pending;
 pub(crate) mod pivot;
+mod presence;
+#[cfg(test)]
+mod presence_tests;
 mod reconcile;
 #[cfg(test)]
 mod reconcile_tests;
 #[cfg(test)]
 mod refused_tests;
+pub(crate) mod registry;
+#[cfg(all(test, feature = "sqlite"))]
+mod registry_tests;
 #[cfg(test)]
 mod rerun_tests;
+mod source;
+#[cfg(test)]
+mod source_tests;
 #[cfg(test)]
 mod timeout_tests;
 mod turn;
+mod undo;
+mod undo_signal;
 mod unit;
 mod waiver;
 mod wire;
@@ -159,13 +213,48 @@ pub use builtin::{
 };
 pub use call::{EXCEEDS_BOUND, UNREADABLE_BOUND};
 pub(crate) use call::{recheck, rev_call};
+pub use capture::{
+    CAPTURE_FAILED, CAPTURE_INVALID, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED, CAPTURE_TOO_LARGE,
+    CaptureRequest, Captured, MAX_CAPTURE_BYTES, capture_limit,
+};
+pub(crate) use capture::{check as check_capture, read as read_capture, refusal_text};
 pub use class::{Basis, CallClass, Residue, Reversibility};
+#[cfg(test)]
+pub(crate) use compensate::Forward;
+pub use compensate::{
+    COMPENSATE_ATTEMPTS, COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, EFFECT_WIDER,
+    KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, SOURCE_UNREADABLE,
+    TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoPark,
+};
+pub(crate) use compensate::{FindForward, from_tool as compensation_from_tool};
+pub use compensation::{
+    ADMISSION_TOO_LARGE, Admission, AdmitPass, AdmitRequest, AdmitStep, COMPENSATION_ATTR,
+    COMPENSATION_ID_PREFIX, COMPENSATIONS_PER_RUN, CloseRequest, Closed, CompensationInput,
+    CompensationReport, DURABLE_AGENT, MAX_ADMISSION_BYTES, MAX_ADMIT_CALLS, MAX_CALL_ID_BYTES,
+    MAX_QUEUED_CALLS, NOT_ROOT, OpenUndo, ROOT_CONTINUED, ROOT_MIGRATED, ROOT_RUNNING, Settled,
+    admission_limit, compensation_workflow_id, tree_request_refusal,
+};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub use demotion::{
     ClearRefused, ClearTarget, DemotionClear, SIGNAL_DEMOTION_CLEAR, apply_clear,
     apply_clear_payload, is_demoted,
 };
 pub(crate) use demotion::{demote, demoted_class};
+#[cfg(any(feature = "postgres", test))]
+pub(crate) use discard::recorded_copies;
+pub use discard::{DEFAULT_UNDO_WINDOW, DISCARD_TIMEOUT, MAX_UNDO_WINDOW, undo_deadline};
+pub(crate) use discard::{Dropped, clamp_token, copy_in_time, token_copy};
+pub use effect::{
+    EFFECT_NOT_OPTED_IN, GUARD_ON_PLAIN_CALL, PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION,
+    UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds, effect_request_refusal,
+    routes_to_effect,
+};
+pub(crate) use fence::fenced as fence_capture;
+pub(crate) use fence::sent_fence;
+pub use fence::{FencePlan, plan_fence};
+pub use key::{
+    EFFECT_KEY_LEN, FENCE_KEY_PREFIX, FORWARD_KEY_PREFIX, UNDO_KEY_PREFIX, effect_key, key_prefix,
+};
 pub(crate) use lint::log_lint;
 pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
@@ -177,15 +266,38 @@ pub use pending::{
     ReconcileAnswer, ReconcileVerdict, SIGNAL_TOOL_RECONCILE, UNKNOWN_OUTCOME_ATTR,
     reconcile_signal,
 };
-pub use reconcile::{Classified, ReconcileRequest, Reconciled, UndoToken};
-pub(crate) use reconcile::{Found, found, merged};
+pub(crate) use presence::token_holds;
+pub use presence::{Absence, KeyPlacement, Presence};
+pub(crate) use presence::{Against, Checked, check as check_reconciled};
+#[cfg(test)]
+pub(crate) use reconcile::found;
+pub(crate) use reconcile::{Found, found_with_undo, merged};
+pub use reconcile::{NOT_LANDED, ReconcileRequest, Reconciled};
+pub use registry::{NOT_TAIL, UNDO_NOTE_HEAD, UNIT_COMMITTED};
+pub(crate) use source::Installed as InstalledSource;
+#[cfg(any(feature = "eval", test))]
+pub(crate) use source::holds_tombstone;
+pub use source::{
+    CALL_AMBIGUOUS, COPIED_TOKEN, MAX_SOURCE_CHAIN, NO_TOKEN, NOT_IN_TREE, UndoSource,
+};
+#[cfg(any(feature = "sqlite", feature = "postgres", test))]
+pub(crate) use source::{Read as SourceRead, SourceRun};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{
-    Bound, Modifiers, NO_DECISION, Own, RunRules, bounds, read_turn, recorded_class, run_rule,
-    table_term, waived, with_run_rules, with_table,
+    Bound, Modifiers, NO_DECISION, Own, RunRules, bounds, read_turn, recorded_class,
+    recorded_class_in, run_rule, table_term, waived, with_run_rules, with_table,
 };
 pub use turn::{RECEIVER_READ_ONLY, SPECULATIVE};
+pub use undo::{
+    BeforeImage, BeforeImageRef, Classified, CompensationStatus, Executed, Fence, Inverse,
+    MAX_TARGET_REF_BYTES, Precondition, RemoteCopy, TargetRef, TargetTooLong, UNDO_TOKEN_VERSION,
+    UndoIntent, UndoToken,
+};
+pub use undo_signal::{
+    CallRef, SIGNAL_TOOL_UNDO, TreeUndoRequest, UNDO_REQUEST_TREE, UndoRequest,
+    undo_authorization_name, undo_authorization_signal, undo_signal,
+};
 pub use unit::{Phase, Role};
 pub use waiver::{
     Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,

@@ -1320,6 +1320,7 @@ mod tests {
             answer_rejections: Vec::new(),
             parked_until_ms: None,
             reversibility: None,
+            open_undos: Vec::new(),
         };
         let input = ScoreInput::from_run(&task, &report);
         assert_eq!(

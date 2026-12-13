@@ -149,6 +149,9 @@ const SEND_FUNCTIONS: &[SendFunction] = &[
     send("signal_by_key", Form::Any, 0),
     send("signal_with_start_state", Form::Any, 0),
     send("signal_with_start_reply", Form::Any, 0),
+    send("signal_with_start_outcome", Form::Any, 0),
+    // The Postgres signal-with-start after its checks (issue #3049).
+    send("signal_with_start_checked", Form::Any, 0),
 ];
 
 /// Why a call of a send function is allowed.
@@ -221,9 +224,25 @@ const SITES: &[Site] = &[
     site(
         "api/signal_with_start.rs",
         "signal_with_start_workflow",
-        "signal_with_start_workflow_execution_with_metrics_and_codecs",
+        "signal_with_start_checked",
         ReservedChecked,
         "the handler refuses a reserved name and type as its first step",
+    ),
+    site(
+        "api/signal_with_start.rs",
+        "signal_with_start_checked",
+        "signal_with_start_workflow_execution_with_metrics_and_codecs",
+        ReservedChecked,
+        "both callers check first: the generic handler refuses a reserved name and \
+         type, and the post-terminal route names only its fixed compensation signal",
+    ),
+    site(
+        "api/agent_compensation.rs",
+        "start_compensation",
+        "signal_with_start_checked",
+        ReservedChecked,
+        "the post-terminal route sends only the fixed undo_request signal of \
+         agent_compensation, under the answer grant (issue #3049)",
     ),
     site(
         "ui/workflow_actions.rs",
@@ -249,10 +268,26 @@ const SITES: &[Site] = &[
     site(
         "sqlite/api.rs",
         "signal_with_start_reply",
-        "signal_with_start_state",
+        "signal_with_start_outcome",
         ReservedChecked,
         "both callers, the SQLite handler and triggers::signal_with_start, \
          refuse a reserved name and type first",
+    ),
+    site(
+        "sqlite/api.rs",
+        "signal_with_start_outcome",
+        "signal_with_start_state",
+        ReservedChecked,
+        "both callers check first: signal_with_start_reply serves the checked \
+         handler and trigger, and the post-terminal route names only its fixed signal",
+    ),
+    site(
+        "sqlite/answers.rs",
+        "compensation",
+        "signal_with_start_outcome",
+        ReservedChecked,
+        "the SQLite post-terminal route sends only the fixed undo_request signal of \
+         agent_compensation, under the answer grant (issue #3049)",
     ),
     site(
         "sqlite/api.rs",

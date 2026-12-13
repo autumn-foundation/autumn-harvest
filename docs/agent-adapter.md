@@ -161,7 +161,9 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
-`agent_tool_call`, `agent_tool_reconcile` (section 5), `agent_memory_snapshot`, `agent_deliver`,
+`agent_tool_call`, `agent_tool_reconcile` (section 5), `agent_tool_capture`,
+`agent_tool_effect`, `agent_tool_compensate` (section 29),
+`agent_memory_snapshot`, `agent_deliver`,
 `agent_approval_notice` (section 5), `agent_authorization_notice`
 (section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
@@ -816,7 +818,8 @@ in the slot of the call. Under `Off` and `Shadow` no reconcile runs.
   call unresolved, and the tool is not asked.
 - It calls `Tool::reconcile` with the key of the call and
   `ToolContext::attempt` equal to the recorded attempt plus one. The
-  reconcile gets no workspace and no capture.
+  reconcile gets no workspace. From phase 3 on it gets the recorded
+  capture of the call, if it has one (issue #3042).
 - Its attributes are `start_to_close` 2 minutes, `schedule_to_close` 10
   minutes and an exponential retry. A retryable `ErrorKind`, and a
   reconcile past its budget, are retryable activity errors.
@@ -898,6 +901,81 @@ harvest agents answer "$EXEC" reconcile tool_reconcile:3:0:call_1 \
 
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.
+
+### Undo a call of a live run (issue #3045)
+
+An `Enforce` run that passed the phase 3 patch can undo a call while it is
+live. A `Shadow` run reads no undo signal (issue #3052). The
+signal is `reversibility::undo_signal(round, position, call_id)`, which
+gives `tool_undo:<round>:<position>:<call_id>`. The round and the position
+place the call in the run tree, as for an approval. The payload is an
+`UndoRequest`. Section 29 holds what the run then does.
+
+`tool_undo:` is a reserved prefix, so no generic signal ingress delivers it.
+Only these paths send an undo:
+
+| From | How |
+|---|---|
+| App code | The engine signal call, such as `signal_by_workflow_id` of the SQLite handle. The embedder sets `requested_by` itself. |
+| The management API | `POST /workflows/{id}/agent-answers/undo/{signal_name}`, or the by-id form `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}`. The body is the `UndoRequest`, such as `{}`. |
+| The CLI | `harvest agents answer <exec> undo <signal_name> --payload-json '{}'` |
+| Vantage | The "Undo call" button of the "Answer agent wait" form, for an admin session |
+
+- The `undo` route needs the answer grant, as the other answer routes do.
+  It serves Postgres and SQLite.
+- The route sets `requested_by` to its audit actor, over any value that
+  the client sent. The run keeps the actor in its history. The note that
+  the model reads never names it.
+- The route accepts a `tool_undo:` name only. An `undo_request:` name gets
+  `400` `answer_kind_mismatch` here and on the `authorization` route. Only
+  the post-terminal route of issue #3049 sends that prefix.
+- A body that does not decode as an `UndoRequest` gets `400`
+  `undecodable_answer`, and no signal goes in.
+
+```sh
+harvest agents answer --by-id agent support/ada undo tool_undo:3:0:call_1 \
+  --payload-json '{}'
+```
+
+### Undo calls of a terminal run tree (issue #3049)
+
+After the root of a run tree ends, the workflow `agent_compensation` undoes
+its calls. Section 29 holds what that run does. The workflow type and the
+`undo_request:` prefix are reserved, so no generic start or signal route
+reaches the run. Only these paths start it:
+
+| From | How |
+|---|---|
+| App code | `postgres::undo_tree(pg, root, &request)` or `sqlite::undo_tree(rt, root, &request)`. The embedder sets `requested_by` itself. |
+| The management API | `POST /workflows/{id}/agent-compensation`. The id is the root execution. The body is a `TreeUndoRequest`. |
+
+- The route needs the answer grant: the admin scope, or a custom role that
+  names `audit::AGENT_COMPENSATION_ROUTE`. A `mutate` token and the
+  `harvest-operator` role get `403`. It serves Postgres and SQLite.
+- The route calls signal-with-start with `AllowDuplicate`, the business id
+  `compensation_workflow_id(root)` and the signal `undo_request:tree`. A
+  request attaches to the run in flight with `200`. A request after its
+  close starts a fresh run with `201`.
+- The route sets `requested_by` to its audit actor, over any value that
+  the client sent. Each request writes one `workflow.agent_answer` audit
+  row, a refusal included.
+- The id must name a stored root: a run with no parent. A child run gets
+  `400` `not_root`, because a second compensation run of one tree could
+  compensate a token twice. An unknown id gets `404`.
+- A body that does not decode gets `400` `undecodable_answer`. A body that
+  names no call, more than 1,024 calls, or a call with a bad execution id
+  or call id gets `400` `invalid_undo_request`. Nothing starts.
+- The route does not check that the root ended. The run records
+  `root_running` for a root that still runs, and its tokens stay open.
+- The route takes no idempotency key. The run folds every recorded status
+  of the tree, so a repeated request never compensates a token twice.
+
+```sh
+curl -X POST "$HARVEST/workflows/$ROOT/agent-compensation" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"calls":[{"exec":"'"$ROOT"'","step":3,"call_id":"call_1"}]}'
+```
 
 ## 6. What a crash costs
 
@@ -1658,6 +1736,9 @@ change.
 | `agent_model_turn` | The candidate model answers under the overlay profile, then the candidate policy decides. These are the only live calls. The response cache is skipped, so every turn asks the candidate. |
 | `agent_tool_call` | The recorded outcome of the same call, or an error stub. No tool runs. |
 | `agent_tool_reconcile` | An error stub, so the call stays unresolved. No tool runs. |
+| `agent_tool_capture` | An error stub, so a captured call is refused. No tool runs. |
+| `agent_tool_effect` | The recorded outcome of the same call, as for `agent_tool_call`. No tool runs. |
+| `agent_tool_compensate` | A stub that gives `undo_source_missing`, so the token stays open and the undo stops. No inverse runs. |
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
@@ -1774,6 +1855,8 @@ fork names the source. A worker that holds the same tools runs the fork.
 |---|---|
 | `agent_tool_call` | Runs a tool only when its effect is in the set. Any other tool gets `{"error": "probe_effect_refused", "effect": ...}`, and `Tool::execute` does not run. The check is in the activity, so a permissive policy cannot bypass it. |
 | `agent_tool_reconcile` | Repeats the effect check. A tool outside the set is not asked, and its call stays unresolved. |
+| `agent_tool_effect` | Repeats the effect check of `agent_tool_call`. A tool outside the set does not run. |
+| `agent_tool_compensate` | Repeats the effect check against the recorded forward call. A tool outside its set gives `Refused { code: "effect_wider" }`, and no inverse runs. |
 | The `memory` tool | Refused. A note would show in each later run of the scope. |
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |
@@ -2310,7 +2393,8 @@ so a list of the agents due to wake reads only those agents.
 **Answers (issue #2972).** `harvest agents answer` answers a wait under a
 reserved signal name. The kind `approval` takes an `Approval`, such as
 `{"verdict":"approve"}`. The kind `authorization` takes an
-`AuthorizationAnswer`, such as `{"outcome":"connected"}`. The route needs
+`AuthorizationAnswer`, such as `{"outcome":"connected"}`. The kind `undo`
+takes an `UndoRequest`, such as `{}` (issue #3045). The route needs
 the `admin` scope, or a role that names it. The `--idempotency-key` value
 goes to the `?idempotency_key=` parameter. `harvest workflow signal` keeps
 the generic route. For a reserved name it prints the `403` and names
@@ -4451,9 +4535,13 @@ Phase 0 ships the types, the built-in declarations, a startup lint and a
 pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
 `Shadow` mode, which only counts what a gate would do. A run that does not
 opt in still records the same bytes as before. Phase 2 adds outcome kinds
-and allows the `Enforce` mode (issue #3031).
+and allows the `Enforce` mode (issue #3031). Phase 3 adds undo tokens and
+compensation, and lifts the class clamp (issue #3052).
 [Shadow mode](#shadow-mode-phase-1) below tells an operator how to opt in
 safely. [Enforce mode](#enforce-mode-phase-2) says when to turn it on.
+[The lift of the class clamp](#the-lift-of-the-class-clamp-phase-3) says
+what phase 3 changes for a tool that declares a class below
+`Irreversible`.
 
 **Declare a tool.** `Tool` has new provided methods. A tool that
 overrides none of them keeps its behaviour and reads as `Irreversible`.
@@ -4513,9 +4601,11 @@ each finding with `tracing`. Startup never fails.
 - `undeclared` (warn): the tool returns each default value, or it declares
   `Unknown`. The lint cannot see whether a tool overrides a method. So an
   `Irreversible` tool that is not idempotent reads as undeclared.
-- `clamped` (warn): the tool declares a class below `Irreversible`, and
-  its basis is not `HarnessVerified`. Until phase 3 the harness holds no
-  undo for the call, so it reads the class as `Irreversible`.
+- `clamped` (warn): the tool declares a class below `Irreversible`, its
+  basis is not `HarnessVerified`, and it does not compensate. The harness
+  holds no undo for the call, so it reads the class as `Irreversible`.
+  From phase 3 on, a call of such a tool that runs with no token is a
+  violation.
 - `unsafe_retriable` (error): the tool declares `retriable()` without
   `idempotent()`. The flag then reads as `false`.
 
@@ -4557,6 +4647,12 @@ does with no opt-in. So an operator measures the approval load of an
 agent kind before any behaviour changes. The
 [gate of the phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
 lists what phase 1 ships.
+
+`Shadow` still only records under the phase 3 patch (issue #3052). It
+schedules no capture and sends no guarded write, so each call mints no
+token. It keeps no registry, so it compensates nothing and reads no
+`tool_undo`. Its classes keep the clamp, so its counters equal those of
+phase 2.
 
 **The ceilings.** `AgentHarness::reversibility_ceiling` accepts `Off`,
 `Shadow` and `Enforce`. Phase 1 refused `Enforce`, because outcome kinds
@@ -4865,3 +4961,404 @@ counts in the unit and in total, and it demotes the tool:
   erase a demotion that came after another clear. `RevCounters.demotions_cleared` counts each
   clear that applied.
 - An op with no opt-in neither reads nor writes the map.
+
+### Compensation of one token (phase 3)
+
+The activity `agent_tool_compensate` runs the inverse of one undo token
+at most once (issue #3038). Its input holds refs only: the root of the
+run tree and the call. The harness reads the recorded forward call and
+its token, then checks them before the inverse:
+
+- The key of the token must equal the forward key of the recorded call.
+- The tool must still compensate, and its effect must not be wider than
+  the recorded effect of the forward call.
+- A token with no `valid_until`, or a past one, gives `Expired`.
+
+The inverse runs `Tool::compensate` under the recorded principal of the
+forward call. `ToolContext::compensation_key` is then the undo key. The
+result is a status with a fixed code, never tool text.
+
+A re-dispatch of the activity, after a crash or a reclaim, gives
+`InDoubt` and runs nothing. A failure of the inverse gives `InDoubt` with
+no retry. A token built with `UndoToken::with_idempotent_inverse` opts
+out of both: its inverse runs again after an earlier start, and a
+transient failure retries up to three times. Declare it only when a
+repeat under the undo key changes nothing.
+
+The harness reads the forward call through its undo source (issue
+#3046). Install one with `AgentHarness::undo_source`: pass
+`postgres::Sources::new(pg)` on Postgres, or `sqlite::Sources::open(path)`
+on SQLite. Without one, each compensation gives
+`Refused { code: "undo_source_missing" }`, and the token stays open.
+
+`UndoSource` is sealed, so only these two readers exist. An app reader
+could return a copy from before an erasure, or a made-up principal. The
+slot is apart from `refine_sources`. The reader keeps no cache and never
+writes.
+
+- The reader walks from the run of the call up its parent chain to the
+  root. A ref outside the tree gives `not_in_tree`.
+- A tombstone in any run of the chain gives `Erased`, before any payload
+  is decoded. Erasure reaches only children on the same shard, so the walk
+  also covers a child on another shard.
+- A missing run or a history that retention deleted gives `Expired`.
+- A failed read gives `source_unreadable`, and the token stays open. Give
+  the Postgres reader the codecs of the workers. With other codecs, each
+  read fails closed this way. A SQLite database in memory has no file, so
+  it cannot serve undo.
+- A ref with no recorded token gives `no_token`. A ref that matches tokens
+  of two runs gives `call_ambiguous`.
+
+### Live undo and the registry (phase 3)
+
+An `Enforce` run that passed the phase 3 patch keeps a registry of each
+call whose recorded outcome holds an undo token (issue #3041). A `Shadow`
+run keeps none (issue #3052). The workflow rebuilds
+it from history, so nothing new is recorded for it.
+
+- Undo one call of a live run with the signal
+  `reversibility::undo_signal(round, position, call_id)` and an
+  `UndoRequest` payload. The run reads it before its next turn. The `undo`
+  answer route delivers it under the answer grant (issue #3045), and
+  [section 5](#undo-a-call-of-a-live-run-issue-3045) shows the paths.
+- The undo covers the suffix from the newest call with a token back to
+  the named call. It runs newest first, one `agent_tool_compensate` for
+  each open token, and stops at the first status that is not a success.
+  Only `Restored`, `AlreadyRestored`, `Fenced` and `NotLanded` are a
+  success.
+- The undo needs the unit of the named call to be open. After a pivot,
+  or in a later unit, the whole undo is refused with
+  `Refused { code: "unit_committed" }`, and no inverse runs.
+- A token with no `valid_until` gives `Expired` and runs nothing. A
+  settled token never compensates again.
+- Before the next turn, the model reads a fixed-text note that starts
+  with `reversibility::UNDO_NOTE_HEAD`. It names each call that the undo
+  reached and its status, never the requester.
+- The end of a probe or of a draw compensates each open token the same
+  way, newest first. A cancel alone compensates nothing.
+
+The registry lives in one run or one durable op. An undo signal that
+arrives after the last turn stays unread. The post-terminal undo below
+covers that case.
+
+### Post-terminal undo of a run tree (phase 3)
+
+The workflow `agent_compensation` undoes calls of a run tree after its
+root ended (issue #3048). One run serves one tree, under the business id
+`reversibility::compensation_workflow_id(root)`. The search attribute
+`agent_compensation_of` names the root, so an operator can list the runs
+of one tree.
+
+- Ask with `postgres::undo_tree(pg, root, &request)` or
+  `sqlite::undo_tree(rt, root, &request)`, and a
+  `reversibility::TreeUndoRequest` that names calls by refs. The helper
+  calls signal-with-start with `AllowDuplicate`. A second request attaches
+  to the run in flight, and a request after its close starts a fresh run.
+  The post-terminal route of issue #3049 sends the same signal-with-start
+  under the answer grant, and stamps `requested_by`.
+  [Section 5](#undo-calls-of-a-terminal-run-tree-issue-3049) shows it.
+- The source run names its open tokens in `AgentReport.open_undos`. A run
+  that failed or was cancelled has no report, so it admits no token.
+- The admission refuses a root that still runs (`root_running`), a root
+  that continued as new (`root_continued`), a root that moved shards
+  (`root_migrated`) and a durable agent (`durable_agent`). A durable agent
+  takes its undo through its live signal only.
+- The admission refuses a root that has a parent with `not_root`. So one
+  tree has one compensation run, and one fold of its statuses.
+- A named call whose unit a pivot committed gives `unit_committed`. A
+  token with no bound, or a past one, gives `Expired`.
+- The undo of a named call covers the suffix of the open tokens of its
+  run, newest first, and stops at the first status that is not a success.
+- The admission folds the statuses of every earlier run of the tree. A
+  restarted run never compensates a token that an earlier run settled.
+- The run waits on the next request up to the latest bound that it
+  admitted. At that close it records `Expired` for each call that no
+  status settled, and deletes its remote copies. It never runs an inverse
+  at the close.
+- After 64 compensations the run continues as new and carries its fold.
+
+A compensate that fails for good fails the run. Restart it with a new
+request. The new admission reads the failed compensate as `InDoubt`, so
+its inverse never runs twice. The input, the history and the report of the
+run hold refs, statuses and timestamps only.
+
+### Connect waits of a compensation (phase 3)
+
+An inverse can need a connected account of the end user (issue #3050).
+It returns `AgentError::authorization_required`, before it acts, as a
+forward call does. The inverse runs under the recorded principal of the
+forward call, never under a principal of the request.
+
+- A live run that can wait parks the undo. So does a post-terminal undo
+  that a person asked for through the route, which stamps `requested_by`.
+  The harness sends one `AuthorizationNotice` through the `Delivery` of
+  the worker, to the end user of the forward call.
+- The notice names the signal `reversibility::undo_authorization_name(call,
+  wait)` and the run that waits. Send `AuthorizationAnswer::Connected` on
+  it through the `authorization` answer route. A generic signal route
+  refuses the name with `403`.
+- `Connected` runs the inverse again on a new activity, with
+  `ToolContext::authorization_waits` one higher. Any other answer, or no
+  answer in time, records `NeedsAuthorization`.
+- A probe, an unattended run and an `undo_tree` call with no actor never
+  wait. They record `NeedsAuthorization` and log it at `warn`.
+- `NeedsAuthorization` leaves the token open. Connect the account, then
+  ask for the undo again.
+- A call waits at most `MAX_AUTHORIZATION_WAITS` times.
+
+`pending_authorizations` does not list an undo wait. Read the notice
+from the `Delivery`.
+
+### Workspace undo (phase 3)
+
+A call that moves the workspace head joins the registry too, with a link:
+the head before the call and the head after it (issue #3043). History holds
+both, so the call needs no token and no capture.
+
+- A live undo of workspace calls moves the head once, back to the head
+  before the oldest call of the suffix. That can be the head at the op
+  start, of an older generation. No activity runs for it, and the next
+  call loads that head.
+- The newest link of the suffix must end at the head, and each older link
+  must end where the next one starts. Otherwise the step gets
+  `Refused { code: "not_tail" }`, and the head stays. An undo of a call
+  that is not the newest never restores that call alone: its newer calls
+  go with it.
+- A workspace token takes no clock. The `retain` at the end of a durable
+  op ends it. A later undo of it gets `Expired`, and the head stays.
+  `AgentState::expired_undos` keeps the names, up to 256.
+- The suffix needs an open unit, as each undo does. A confined sandbox is
+  Local, so its undo stays open. Under the class clamp each other
+  workspace tool is P, so its undo gets `unit_committed`.
+- A workspace token is never admitted after its run or op ends. No
+  retention pin exists, so a cross-op undo would read a deleted head.
+
+### Undo of the built-ins that the harness runs (phase 3)
+
+Each `Clean` built-in has an undo that the harness holds (issue #3044). The
+undo has the fence `Fence::HarnessHistory`, and it needs no token.
+
+- `schedule_followup`, `save_progress`, state memory and an inline
+  `delegate` join the registry. The workflow keeps the state that the call
+  changes, as it was before the call. A live undo puts that state back in
+  workflow code. No activity runs, and nothing new is recorded.
+- An undo of a `save_progress` call puts the earlier notes back. An undo
+  of a state memory edit puts the earlier blocks back. An undo of a
+  `schedule_followup` call puts the earlier booking back, or none.
+- An undo of an inline `delegate` covers each call of its child, newest
+  first. The state of a child ends with the child, so each child call
+  reads `AlreadyRestored`. A child never undoes a call of its parent.
+- A second undo of a restored call gets `AlreadyRestored`. So does a
+  second undo of a workspace call.
+- A follow-up that started ends the window of its booking. At the end of a
+  durable op, each open held undo joins `AgentState::expired_undos`. A
+  later undo of one gets `Expired`.
+- The no-network microVM sandbox undoes through its workspace link.
+
+### Proof of presence by key (phase 3)
+
+A zombie forward can land after a readback, so a reconcile of a
+compensable call counts only on proof by key (issue #3042). A compensable
+call has a capture or an undo intent. Each other call keeps the reconcile
+contract above. Record section 5.4 of
+[`DESIGN-2972-3-compensation.md`](design/DESIGN-2972-3-compensation.md)
+holds the rules.
+
+- Declare `Tool::key_placement`. Only `ClientAssignedName`,
+  `RemoteKeyLookup` and `Metadata { strongly_consistent: true }` let a
+  reconcile prove absence or keep a token.
+- Before a `NotLanded`, apply a fence under `ToolContext::fence_key`: a
+  bump under `If-Match v0`, or a tombstone at the key name under
+  `If-Absent`. Return `Reconciled::not_landed().with_absence(..)` with the
+  state that you read. Another state reads as `Unknowable`.
+- With a `Landed`, return the token with `with_undo` and the proof with
+  `with_presence`: `Presence::key_name` for a name that holds
+  `ToolContext::effect_key`, or `Presence::key_stamp` for a stamp of that
+  key at the post-call version of the token. A token without the proof
+  goes, and the call is P.
+- Never infer presence from similar content or from an id in a result.
+
+A compensation that gives `NotLanded` for a token with no remote fence
+queues one readback. The run waits 1260 s before it ends, then compensates
+the call again. A late landing is restored. Any other status logs a
+warning for a person.
+
+### Remote fences (phase 3)
+
+A tool that writes a target outside the workspace gets the class `Clean`
+only with a fence (issue #3039). A fence is a predicate P that the target
+enforces on the forward atomically. Every compensation branch leaves P
+false for good, so a late forward never lands after an undo. Only two
+kinds count:
+
+- `Fence::VersionCas`: the target compares a write counter, and the
+  forward carries `Precondition::IfMatch` at the captured version.
+- `Fence::KeyedCreate`: the target creates only at an absent name, and
+  the forward carries `Precondition::IfAbsent` at the name
+  `ToolContext::effect_key`. The tombstone of a compensation goes at that
+  name, so a longer name that only holds the key is no fence.
+
+The capture checks the claim. A `Clean` capture with no fence, or with a
+fence whose precondition does not match, records `Residue` and no fence.
+These are no fence: a key dedupe with no pre-emption, a content-hash
+`ETag`, a delete by id, a harness-side tombstone and any MCP server claim.
+
+In `Tool::compensate`, call `reversibility::plan_fence` with the token,
+the captured version and the version that the target holds now. Make the
+write of its step under its guard, atomically, then report
+`FencePlan::status`. A guard that failed gives `Conflict`, and nothing is
+overwritten. A `KeyedCreate` tool keeps the name reserved after a delete.
+The [phase 3 record](design/DESIGN-2972-3-compensation.md#54-compensation-and-undo-tokens)
+holds the table of each branch.
+
+### Conformance kit of the remote fences (phase 3)
+
+The echo of a precondition catches wiring drift only. It cannot show
+that a target enforces a fence atomically. The kit
+`reversibility::conformance` proves it for one tool, in a test of the app
+(issue #3040).
+
+- Declare the fence with `Tool::fence`. The capture accepts only that
+  fence, so a capture that claims another fence records none.
+- Give a `FenceCase` with `Tool::fence_case`. Its function builds a fresh
+  `CaseRig`: the tool over a `FenceTarget`, and the input of a forward.
+- The `FenceTarget` reads the target, makes a write of another writer
+  now, and arms a write that lands inside the next write of the tool.
+- Call `conformance::check(&tool)` in a test. It runs five scenarios
+  through the capture, effect and compensate paths of the harness. A
+  forward after or under a concurrent write must fail and write nothing.
+  An undo after or under a concurrent write must give `Conflict` and keep
+  the bytes of the other writer. After an undo, the same forward must
+  fail.
+- `conformance::check_each` runs `check` for each tool of a list that
+  declares a remote fence.
+
+The startup lint lists a tool that declares a remote fence and gives no
+case, with the code `no_fence_case`. The kit proves only what the target
+of the case does. A case over a test double must model the guarded write
+of the real target.
+
+### The undo window and remote copies (phase 3)
+
+A token lives for the undo window W of the worker (issues #3033 and
+#3047). Set it with `AgentHarness::undo_window`. The default is
+`DEFAULT_UNDO_WINDOW` (24 hours), and a value above `MAX_UNDO_WINDOW` (720
+hours) is cut to the cap with a warning.
+
+- W counts from the call. The capture gives the tool
+  `ToolContext::undo_deadline`, the capture clock plus W.
+- The effect and the reconcile set `valid_until` to the lower of the tool
+  bound and their clock plus W. An earlier tool bound stays.
+- `undo_window(Duration::ZERO)` keeps no token outside the workspace.
+
+A `Remote` before-image is a copy of payload data in a third-party
+system. Harvest erasure does not reach it, so its life is bounded:
+
+- Give each copy an expiry at or before `ctx.undo_deadline`. The capture
+  refuses a later one, or one with no expiry, as `capture_late_expiry`.
+- A token whose copy expires after its `valid_until` is dropped, and the
+  outcome counts the violation `late_expiry`.
+- Declare `Tool::discards_before_image` and implement
+  `Tool::discard_before_image` to delete one copy. A tool that does not
+  is `Residue` at most when it keeps a copy.
+- The harness deletes a copy under the context of the recorded call. It
+  does so when it refuses the capture or drops the token, and when a
+  compensation settles the token. An expired copy is skipped.
+
+**Erasure.** Register the erasure hook on each process that serves the
+erase route:
+
+```rust,no_run
+# use autumn_harvest_agent::{AgentHarness, postgres};
+# fn example(pg: &postgres::PostgresAgents, harness: &AgentHarness) {
+postgres::Discards::new(pg.clone(), harness.clone())
+    .register()
+    .keep();
+# }
+```
+
+Each Postgres erase entry point then runs the hook for each execution
+node, before the tombstone. The hook reads the history in the erase
+transaction and deletes each recorded copy through its tool. Give the hook
+the harness of the workers, so it holds each tool and the codecs. A copy
+that it cannot delete is an `EraseFailure` of its node. It names the
+locator and the expiry, so an operator can delete the copy by hand. A
+history or an activity that does not decode is one failure too, and the
+erasure goes on. A failed read fails the whole erasure, and a retry is
+safe.
+
+**Retention.** The source of a token must outlive W. Keep the history
+retention at W or longer for the source workflow type, for
+`agent_compensation` and for each tenant override that matches either. A
+deleted source gives `Expired`. A legal hold extends retention, never the
+window. A window of zero needs no retention for undo.
+
+### Memory and claim undo (phase 3)
+
+The memory store tool and `swarm_claim` compensate (issue #3051). Each
+keeps its legacy key, so a crash re-run on a new worker still matches a
+write that an old worker made. Record section 5.5 of
+[DESIGN-2972-3-compensation.md](design/DESIGN-2972-3-compensation.md)
+holds the rules.
+
+- The memory tool compensates only on a store whose
+  `MemoryStore::compensates` is true. `InMemoryMemoryStore`,
+  `SqliteMemoryStore` and `PostgresMemoryStore` are. An app store must
+  implement `apply_tracked` and `undo_edit` before it returns true. The
+  defaults keep no token and refuse an undo.
+- A tracked edit stamps its legacy key on the entry that it writes, in
+  `MemoryBlock::writers`. The undo of an `add` removes only that entry. An
+  `add` of text that is already there returns `Inverse::Discard`, and its
+  undo leaves the older entry.
+- The undo of a `replace` or a `remove` puts back the old text with its
+  flow labels and its place. After a clear of the scope it gives
+  `Conflict` and restores nothing.
+- A re-run of a `replace` or a `remove`, and a re-run over the write of an
+  old worker, keep no token. The edit still lands once.
+- The undo of a claim releases it at its epoch, as the member of the
+  forward session. A claim of an item that the member already held returns
+  `Inverse::Discard`, so its undo keeps the older claim. The harness undoes
+  the checkout in the workspace by a head move.
+
+Issue #3052 lifts the class clamp. In a lifted run both tools read as
+`Residue` and C, so a live undo of either compensates it. On a store that
+does not compensate the memory tool keeps the role R, and a later undo of
+an older call gets `unit_committed`.
+
+### The lift of the class clamp (phase 3)
+
+Until phase 3 the harness read each class below `Irreversible` as
+`Irreversible`, unless its basis was `HarnessVerified` (issue #3052).
+Phase 3 lifts that clamp in an `Enforce` run that passed the patch
+`agent_reversibility_compensation`, on a worker whose undo window is above
+zero. Any other run keeps the clamp, a `Shadow` run included, so it
+records the same bytes as before. Section 5.5 of
+[DESIGN-2972-3-compensation.md](design/DESIGN-2972-3-compensation.md#55-memory-compensation-and-legacy-keys)
+records the rules as built.
+
+- A class below `Irreversible` counts when the harness holds the undo, or
+  when `compensates()` is true. A tool that compensates outside the
+  workspace reads as `Clean` only with a remote fence that its capture
+  binds. Otherwise it reads as `Residue`.
+- A kept class is a C step, so it never counts as trusted R. A C step that
+  returns no token is a violation: the unit commits or breaches, and the
+  tool is demoted.
+- A tool that declares a class below `Irreversible` and does not
+  compensate still reads as `Irreversible`, and the lint lists it as
+  `clamped`. Its declaration claims an undo that it cannot give. So a call
+  of it that runs with no token is a violation too (R19). A read and a
+  trusted R call claim no undo. `FnTool` has no `compensates` setter, so an
+  `FnTool` that declares `Clean` or `Residue` breaks its bound at each
+  call. Declare `Irreversible` for it, or write a `Tool` that compensates.
+- Only a precondition that the target enforced lowers the class of a
+  captured call below its bound. A missing echo keeps the bound and counts
+  a violation.
+- The `undo` answer routes and the post-terminal route reach each C step
+  of an open unit.
+
+Read the
+[drain before the opt-in](upgrading/agent-compensation.md#drain-before-the-opt-in-or-a-ceiling-above-off)
+in the phase 3 upgrade guide before you deploy. It also lists each struct
+literal that breaks and the undo source that each worker installs. The
+[phase 3 gate](design/DESIGN-2972-3-compensation.md#10-gate-and-what-it-ships)
+lists what the phase ships.

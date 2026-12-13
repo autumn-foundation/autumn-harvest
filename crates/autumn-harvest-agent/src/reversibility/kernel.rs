@@ -66,13 +66,37 @@
 //! 5. [`fold_pending`] moves the [`PendingTool`] state of a tool, and
 //!    [`gates`] tells whether the next call of the tool asks.
 //!
+//! Issue #3035 adds [`key_preimage`], the preimage of an effect key.
+//! Section 7 of `docs/design/DESIGN-2972-3-compensation.md` states V17: the
+//! preimage is injective, and a forward key never equals an undo key.
+//!
+//! Issue #3038 adds the at-most-once rule of a compensation (V20).
+//! [`fold_token`] folds the recorded statuses of a token into its
+//! [`TokenState`], and a settled token never opens again.
+//! [`may_compensate`] admits a compensate only for an open token, and a
+//! re-run only for an idempotent inverse. [`after_failure`] gives
+//! `InDoubt` for each failure that a retry could repeat.
+//!
+//! Issue #3039 adds the fence branch of `VersionCas` and `KeyedCreate` (O16,
+//! V18). [`fence_step`] reads the branch from what the target holds, and
+//! [`fence_guard`] guards its write. [`fence_status`] reads the status once
+//! that write landed or not. [`fenced_class`] keeps a target outside the
+//! workspace `Clean` only with a [`remote_fence`].
+//!
+//! Issue #3052 lifts the class clamp (V23, V24). [`lift`] keeps a class
+//! whose undo exists, and [`lifted_role`] reads a lifted class as recorded.
+//! [`accepted_class`] lowers a class only on an enforced precondition, and
+//! [`harness_verified`] gives no unconfined workspace tool the basis
+//! `HarnessVerified`. [`rev_at`] reads a class as `Irreversible` from its
+//! undo bound on.
+//!
 //! Each function does no I/O. Each is `const` except [`fold_pending`],
-//! which moves a `Vec`. A Verus copy of each function that reads no
+//! [`key_preimage`] and the helpers of the preimage, which move a `Vec`. A Verus copy of each function that reads no
 //! [`Basis`] must equal its body, so edit both together.
 
 use crate::tool::ToolEffect;
 
-use super::{Basis, CallClass, OutcomeKind, Phase, RevMode, Reversibility, Role};
+use super::{Basis, CallClass, Fence, OutcomeKind, Phase, RevMode, Reversibility, Role};
 
 /// The answer of a gate for one call, and the value of a table cell.
 ///
@@ -177,11 +201,13 @@ pub const fn verified(basis: &Basis) -> bool {
     }
 }
 
-/// The class that the gate reads until phase 3.
+/// The class that the gate reads in a run without the phase 3 patch.
 ///
 /// A class on a basis other than `HarnessVerified` reads as
 /// `Irreversible`, because no token or compensation exists before phase 3.
 /// The clamp never lowers a class, so an `Unknown` class stays `Unknown`.
+/// A run that passed the phase 3 patch records its classes through
+/// [`lift`] instead (issue #3052).
 /// `formal/verus/src/agent_reversibility.rs` proves the function.
 #[must_use]
 pub const fn clamp(class: Reversibility, verified: bool) -> Reversibility {
@@ -194,6 +220,78 @@ pub const fn clamp(class: Reversibility, verified: bool) -> Reversibility {
                 Reversibility::Irreversible
             }
         }
+    }
+}
+
+/// The class that the recorder keeps from phase 3 on (V23, issue #3052).
+///
+/// Phase 3 lifts the clamp of [`clamp`] for a class whose undo exists.
+/// `verified` holds for a `HarnessVerified` basis: the harness holds the
+/// undo. `compensable` holds for a tool with `compensates()` on a worker
+/// with an undo window above zero. Any other class below `Irreversible`
+/// still reads as `Irreversible`, and the startup lint lists its tool. The
+/// lift never lowers a class, so only a capture with an enforced
+/// precondition lowers one ([`accepted_class`]).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn lift(class: Reversibility, verified: bool, compensable: bool) -> Reversibility {
+    clamp(class, verified || compensable)
+}
+
+/// The class that pivot accounting accepts for a captured call (V23,
+/// issue #3052).
+///
+/// `bound` is the class that the turn recorded. `captured` is the class of
+/// the capture. `enforced` holds when the capture bound a precondition
+/// that the target enforced: an `IfMatch` or an `IfAbsent` that the call
+/// echoed. The accepted class is at most the bound. Only an enforced
+/// precondition lowers it, and an `Unknown` bound stays top.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn accepted_class(
+    bound: Reversibility,
+    captured: Reversibility,
+    enforced: bool,
+) -> Reversibility {
+    let known = !matches!(bound, Reversibility::Unknown);
+    if enforced && known && captured.rank() < bound.rank() {
+        captured
+    } else {
+        bound
+    }
+}
+
+/// Whether a tool gets the basis `HarnessVerified` (V23, issue #3052).
+///
+/// `listed` holds for a built-in on the fixed list of the phase 0 record.
+/// `confined` holds for a tool with a `Confined` value of its own.
+/// `workspace` holds for a tool that uses the workspace. A workspace tool
+/// that is not confined can also reach a remote target, and the harness
+/// holds the undo of its files only. So it never gets the basis.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn harness_verified(listed: bool, confined: bool, workspace: bool) -> bool {
+    confined || (listed && !workspace)
+}
+
+/// The class of a call with an undo bound at the time `t` (V24, issue
+/// #3052).
+///
+/// `valid_until` is the bound of the token, in the time unit of `t`. Before it the call reads as
+/// `class`. From it on, and with no bound at all, a known class reads as
+/// `Irreversible`, because no compensation runs any more. An `Unknown`
+/// class stays top. So the class never falls as time passes.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn rev_at(class: Reversibility, valid_until: Option<i64>, t: i64) -> Reversibility {
+    match valid_until {
+        Some(until) if t < until => class,
+        Some(_) | None => match class {
+            Reversibility::Unknown => Reversibility::Unknown,
+            Reversibility::Clean | Reversibility::Residue | Reversibility::Irreversible => {
+                Reversibility::Irreversible
+            }
+        },
     }
 }
 
@@ -499,6 +597,85 @@ pub const fn role(
                 Role::P
             }
         }
+    }
+}
+
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus mirror takes each fact of the role as a plain bool"
+)]
+/// The role of a call from its class, in a run that read its classes
+/// under the lift or not (V23, issue #3052).
+///
+/// `lifted` holds in a run that passed the phase 3 patch. Its recorder
+/// already applied [`lift`], so the recorded class is the bound, and the
+/// reader keeps it. Any other run reads the class through [`clamp`], as
+/// [`role`] does. Only `verified` and `confined` give Local, whatever
+/// `lifted` holds.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn lifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    lifted: bool,
+    confined: bool,
+    retriable: bool,
+) -> Role {
+    let local = scope_rank(scope) <= 1 && (confined || verified);
+    match clamp(class, verified || lifted) {
+        Reversibility::Unknown => Role::P,
+        Reversibility::Clean | Reversibility::Residue => {
+            if local {
+                Role::Local
+            } else {
+                Role::C
+            }
+        }
+        Reversibility::Irreversible => {
+            if local {
+                Role::Local
+            } else if retriable {
+                Role::R
+            } else {
+                Role::P
+            }
+        }
+    }
+}
+
+/// The role of a recorded call class in a run that read it under the lift
+/// or not. `None` is an unknown tool, so P (issue #3052).
+#[must_use]
+pub const fn role_in(class: Option<&CallClass>, lifted: bool) -> Role {
+    match class {
+        Some(call) => lifted_role(
+            call.scope,
+            call.class,
+            verified(&call.basis),
+            lifted,
+            call.confined,
+            call.retriable,
+        ),
+        None => Role::P,
+    }
+}
+
+/// The gated cell of a recorded call class in a run that read it under the
+/// lift or not. `None` is an unknown tool (issue #3052).
+///
+/// [`gated`] reads its flag for the clamp only. A lifted run passes it
+/// set, so the recorded bound stays as recorded.
+#[must_use]
+pub const fn gated_in(class: Option<&CallClass>, lifted: bool) -> Gated {
+    match class {
+        Some(call) => gated(
+            call.scope,
+            call.class,
+            verified(&call.basis) || lifted,
+            true,
+        ),
+        None => Gated::Top,
     }
 }
 
@@ -1162,17 +1339,680 @@ pub fn fold_pending<E>(mut tool: PendingTool<E>, event: PendingEvent<E>) -> Pend
     tool
 }
 
+/// The purpose of an effect key (issue #3035).
+///
+/// The purpose is one byte of the key preimage. So a forward key never
+/// equals the undo key or the fence key of any call (V17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyPurpose {
+    /// The key of the forward call.
+    Forward,
+    /// The key of the compensation of a call.
+    Undo,
+    /// The key of a fencing write for a call.
+    Fence,
+}
+
+/// The preimage byte of `purpose`. `formal/verus/src/agent_reversibility.rs`
+/// proves the function.
+#[must_use]
+pub const fn purpose_byte(purpose: KeyPurpose) -> u8 {
+    match purpose {
+        KeyPurpose::Forward => 0,
+        KeyPurpose::Undo => 1,
+        KeyPurpose::Fence => 2,
+    }
+}
+
+/// Append `value` as eight big-endian bytes.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[allow(clippy::cast_possible_truncation)]
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.push((value >> 56) as u8);
+    out.push((value >> 48) as u8);
+    out.push((value >> 40) as u8);
+    out.push((value >> 32) as u8);
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+}
+
+/// Append `value` as four big-endian bytes.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[allow(clippy::cast_possible_truncation)]
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+}
+
+/// Append each byte of `bytes`, in order.
+///
+/// The loop is plain, so the Verus copy can state each step.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+/// The preimage of the effect key of one call (V17, issue #3035).
+///
+/// The bytes are `"AH"`, the version 1 and the [`purpose_byte`]. Then come
+/// the length of `run_id` as a big-endian `u64`, `run_id`, `step` as a
+/// big-endian `u32`, the length of `call_id` as a `u64` and `call_id`.
+///
+/// Each variable part carries its length, so the preimage is injective over
+/// `(purpose, run_id, step, call_id)`. A key joined with `:` is not,
+/// because a child run id holds a colon. The hash of
+/// [`effect_key`](crate::reversibility::effect_key) adds collision
+/// resistance only. `formal/verus/src/agent_reversibility.rs` proves the
+/// function.
+///
+/// Each byte goes in with its own `push`, because the Verus copy states the
+/// sequence after each step. So the body keeps `Vec::new` and the pushes.
+#[must_use]
+#[allow(clippy::vec_init_then_push)]
+pub fn key_preimage(purpose: KeyPurpose, run_id: &[u8], step: u32, call_id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0x41);
+    out.push(0x48);
+    out.push(1);
+    out.push(purpose_byte(purpose));
+    push_u64(&mut out, run_id.len() as u64);
+    push_bytes(&mut out, run_id);
+    push_u32(&mut out, step);
+    push_u64(&mut out, call_id.len() as u64);
+    push_bytes(&mut out, call_id);
+    out
+}
+
+/// A compensation status as the kernel reads it (V20, issue #3038).
+///
+/// [`CompensationStatus`](crate::reversibility::CompensationStatus) maps to
+/// it. A refusal splits in two by its fixed code. `RefusedOpen` is a source
+/// that no reader could read, so the inverse never ran. `Unknown` is the
+/// catch-all of the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Compensation {
+    /// The before-image is back.
+    Restored,
+    /// The target was already at the before-image.
+    AlreadyRestored,
+    /// The forward never landed, and a fencing write keeps it out.
+    Fenced,
+    /// The forward did not land.
+    NotLanded,
+    /// The undo window closed, or the source is gone.
+    Expired,
+    /// Another writer changed the target.
+    Conflict,
+    /// The source run was erased.
+    Erased,
+    /// The tool asked for an authorization before it acted.
+    NeedsAuthorization,
+    /// The harness or the tool refused the compensation for good.
+    Refused,
+    /// The harness could not read the source. The inverse did not run.
+    RefusedOpen,
+    /// The tool cannot compensate the token.
+    Unsupported,
+    /// The inverse may have landed.
+    InDoubt,
+    /// A status of a newer binary.
+    Unknown,
+}
+
+/// The state of one undo token in the compensation fold (V20, issue
+/// #3038).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenState {
+    /// No recorded status settles the token. A compensate may run.
+    Open,
+    /// A recorded status settles the token. No compensate runs again.
+    Settled,
+}
+
+/// Whether a recorded `status` settles its token (V20, issue #3038).
+///
+/// Each status settles, except two. A source that no reader could read
+/// leaves the token open, because the inverse did not run. An authorization
+/// ask leaves it open too, because a tool asks before it acts, by contract.
+/// So `InDoubt` and an unknown status settle: the inverse may have landed.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn settles(status: Compensation) -> bool {
+    match status {
+        Compensation::NeedsAuthorization | Compensation::RefusedOpen => false,
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded
+        | Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::Refused
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => true,
+    }
+}
+
+/// The state of a token after one more recorded `status` (V20, issue
+/// #3038).
+///
+/// The fold never goes back. A settled token stays settled, whatever status
+/// follows. So a fold over the statuses of every earlier run gives the same
+/// answer as a fold that a continue-as-new input carries. A run that lost
+/// a recorded status, for example by a reset, cannot reopen a token that
+/// another run settled.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fold_token(state: TokenState, status: Compensation) -> TokenState {
+    match state {
+        TokenState::Settled => TokenState::Settled,
+        TokenState::Open => {
+            if settles(status) {
+                TokenState::Settled
+            } else {
+                TokenState::Open
+            }
+        }
+    }
+}
+
+/// Whether a compensate of a token may run on this claim (V20, issue
+/// #3038).
+///
+/// A settled token never runs again. An open token runs on the first start
+/// of its activity. A re-run runs only for an inverse that is idempotent
+/// under the undo key. The inverse writes outside the harness, so it is
+/// never confined and never a trusted read.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn may_compensate(
+    state: TokenState,
+    earlier_starts: u32,
+    inverse_idempotent: bool,
+) -> bool {
+    match state {
+        TokenState::Open => may_execute(earlier_starts, false, false, inverse_idempotent),
+        TokenState::Settled => false,
+    }
+}
+
+/// What a compensate does after its inverse failed or timed out (issue
+/// #3038).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AfterFailure {
+    /// The activity fails with a retryable error, and its retry policy runs
+    /// the inverse again.
+    Retry,
+    /// The inverse may have landed. The status is `InDoubt`, and no retry
+    /// runs.
+    InDoubt,
+}
+
+/// What a compensate does after its inverse failed (V20, issue #3038).
+///
+/// Only a transient failure of an idempotent inverse retries. Any other
+/// failure may come after the inverse landed, so it gives `InDoubt`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFailure {
+    if retryable && inverse_idempotent {
+        AfterFailure::Retry
+    } else {
+        AfterFailure::InDoubt
+    }
+}
+
+/// Whether a recorded `status` is a success of a compensation pass (V22,
+/// issue #3041).
+///
+/// A success leaves the effect of its call gone or fenced out: `Restored`,
+/// `AlreadyRestored`, `Fenced` and `NotLanded`. Each other status is not a
+/// success, `InDoubt` and an unknown status included. The newest-first
+/// pass stops at such a status, so no older step compensates after it.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn compensated(status: Compensation) -> bool {
+    match status {
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded => true,
+        Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::NeedsAuthorization
+        | Compensation::Refused
+        | Compensation::RefusedOpen
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => false,
+    }
+}
+
+/// The state of one newest-first compensation pass (V22, issue #3041).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pass {
+    /// Each status so far is a success. The next older step compensates.
+    Running,
+    /// A status that is not a success stopped the pass. No older step
+    /// compensates.
+    Stopped,
+}
+
+/// The state of a pass after the status of one more step (V22, issue
+/// #3041).
+///
+/// The pass reads the steps of its suffix newest first. It stops at the
+/// first status that is not a success, and it never runs again after that.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn pass_step(pass: Pass, status: Compensation) -> Pass {
+    match pass {
+        Pass::Stopped => Pass::Stopped,
+        Pass::Running => {
+            if compensated(status) {
+                Pass::Running
+            } else {
+                Pass::Stopped
+            }
+        }
+    }
+}
+
+/// Whether a pass in state `pass` compensates its next older step (V22,
+/// issue #3041).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn pass_runs(pass: Pass) -> bool {
+    match pass {
+        Pass::Running => true,
+        Pass::Stopped => false,
+    }
+}
+
+/// Whether a backward undo back to a step of unit `step_unit` is admitted
+/// in the current unit `unit` at `phase` (V22, issue #3041).
+///
+/// Only an open unit takes a backward undo, and only for its own steps. A
+/// pivot commits the unit, and a later unit has a higher number. So no
+/// backward compensation follows a pivot. The workflow then refuses the
+/// undo with `unit_committed`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool {
+    step_unit == unit
+        && match phase {
+            Phase::Open => true,
+            Phase::Committed | Phase::Breached => false,
+        }
+}
+
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus mirror takes the four facts as plain bools"
+)]
+/// Whether a post-terminal undo may act on the tree of a root (V21, issue
+/// #3048).
+///
+/// `terminal` says that the stored state of the root is terminal.
+/// `continued` and `migrated` name the two terminal states that a later run
+/// continues: `CONTINUED_AS_NEW`, and a rebalance seal. `durable` says that
+/// the root is a durable agent. A durable agent takes its undo through its
+/// live `tool_undo` signal only. So only a root that ended for good, and
+/// that no live run continues, admits a post-terminal undo (R27).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn root_undoable(terminal: bool, continued: bool, migrated: bool, durable: bool) -> bool {
+    terminal && !continued && !migrated && !durable
+}
+
+/// Whether a post-terminal undo admits one token (V21, issue #3048).
+///
+/// `unit_open` says that the unit of the call stayed open to the end of its
+/// run. `state` is the fold of every recorded status of the token, over
+/// each earlier run of the tree. `valid_until_ms` is the bound of the
+/// token, and `now_ms` is the clock of the admission activity. A token with
+/// no bound, or a past one, is not admitted, and neither is a settled one.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn token_undoable(
+    unit_open: bool,
+    state: TokenState,
+    valid_until_ms: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    unit_open
+        && match state {
+            TokenState::Open => match valid_until_ms {
+                Some(until) => until > now_ms,
+                None => false,
+            },
+            TokenState::Settled => false,
+        }
+}
+
+/// Whether `fence` is a remote fence (O16, issue #3039).
+///
+/// Only `VersionCas` and `KeyedCreate` fence a target outside the harness.
+/// Each makes the target enforce a predicate P on the forward atomically,
+/// and each compensation branch leaves P false for good. `HarnessHistory`
+/// fences only the workspace, where a recorded result moves the head. These
+/// are no fence: a key dedupe with no pre-emption, a content-hash `ETag`, a
+/// delete by id, a harness-side tombstone and any MCP server claim. None of
+/// them is a [`Fence`] kind, so a tool cannot name one.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn remote_fence(fence: Fence) -> bool {
+    match fence {
+        Fence::VersionCas | Fence::KeyedCreate => true,
+        Fence::None | Fence::HarnessHistory | Fence::Unknown => false,
+    }
+}
+
+/// The class of a target outside the workspace under `fence` (V18, issue
+/// #3039).
+///
+/// Such a target is `Clean` only with a remote fence. Otherwise its class
+/// is `Residue` at most, because a late forward can land after the
+/// compensation. The function never raises a class.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fenced_class(class: Reversibility, fence: Fence) -> Reversibility {
+    match class {
+        Reversibility::Clean => {
+            if remote_fence(fence) {
+                Reversibility::Clean
+            } else {
+                Reversibility::Residue
+            }
+        }
+        Reversibility::Residue => Reversibility::Residue,
+        Reversibility::Irreversible => Reversibility::Irreversible,
+        Reversibility::Unknown => Reversibility::Unknown,
+    }
+}
+
+/// The branch of a fenced compensation (O16, issue #3039).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FenceStep {
+    /// The target is at the post-call version. The tool restores the
+    /// before-image, or deletes what the call made, guarded by that version.
+    Undo,
+    /// The target is at the pre-call state, so the forward has not landed.
+    /// The tool makes a fencing write guarded by that state: a no-op write
+    /// for `VersionCas`, a tombstone for `KeyedCreate`.
+    Bump,
+    /// Another writer changed the target. The tool writes nothing.
+    Conflict,
+}
+
+/// The guard of the write of a [`FenceStep`] (issue #3039).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FenceGuard {
+    /// The write lands only while the target is at the post-call version.
+    Post,
+    /// The write lands only while the target is at the pre-call state: at
+    /// `v0` for `VersionCas`, or absent at the key name for `KeyedCreate`.
+    Before,
+}
+
+/// The branch of a fenced compensation, from what the target holds now
+/// (V18, issue #3039).
+///
+/// `at_post` tells whether the target is at the post-call version, and
+/// `at_before` whether it is at the pre-call state. The target compares a
+/// write counter that only goes up, so the post-call version differs from
+/// the pre-call state. A target where both hold breaks that rule, so it
+/// gives `Conflict`, as does a target where neither holds.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fence_step(at_post: bool, at_before: bool) -> FenceStep {
+    if at_post && !at_before {
+        FenceStep::Undo
+    } else if at_before && !at_post {
+        FenceStep::Bump
+    } else {
+        FenceStep::Conflict
+    }
+}
+
+/// The guard of the write of `step` (V18, issue #3039).
+///
+/// The restore or delete is guarded by the post-call version, and the
+/// fencing write by the pre-call state. A conflict writes nothing. So no
+/// branch ever overwrites a concurrent write (R25).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fence_guard(step: FenceStep) -> Option<FenceGuard> {
+    match step {
+        FenceStep::Undo => Some(FenceGuard::Post),
+        FenceStep::Bump => Some(FenceGuard::Before),
+        FenceStep::Conflict => None,
+    }
+}
+
+/// The status of `step` once its guarded write `landed` or not (issue
+/// #3039).
+///
+/// A landed undo is `Restored`, and a landed fencing write is `Fenced`. A
+/// guard that failed means that another writer moved the target between the
+/// read and the write. Nothing was written, so the status is `Conflict`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fence_status(step: FenceStep, landed: bool) -> Compensation {
+    match step {
+        FenceStep::Undo => {
+            if landed {
+                Compensation::Restored
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Bump => {
+            if landed {
+                Compensation::Fenced
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Conflict => Compensation::Conflict,
+    }
+}
+
+/// How a tool finds a call by its effect key, as the kernel reads it (V19,
+/// issue #3042).
+///
+/// `KeyPlacement` maps to it. A client-assigned name, a remote lookup by key
+/// and strongly consistent metadata are [`Lookup::Strong`]. Eventually
+/// consistent metadata is [`Lookup::Eventual`]. No placement, and a
+/// placement of a newer binary, are [`Lookup::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lookup {
+    /// The tool declares no placement of the key.
+    None,
+    /// A lookup by key can miss a write that landed.
+    Eventual,
+    /// A lookup by key sees each write that landed.
+    Strong,
+}
+
+/// The proof of presence that a reconcile reports, as the kernel reads it
+/// (V19, issue #3042).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Provenance {
+    /// The reconcile names no proof by key.
+    None,
+    /// The object is at a name that holds the forward key.
+    KeyName,
+    /// The atomic write that gave the post-call version stamped the key.
+    KeyStamp,
+}
+
+/// Whether `lookup` sees each write that landed (V19, issue #3042).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn strong_lookup(lookup: Lookup) -> bool {
+    match lookup {
+        Lookup::Strong => true,
+        Lookup::None | Lookup::Eventual => false,
+    }
+}
+
+/// Whether a reconcile proved presence by key (V19, issue #3042).
+///
+/// `name_keyed` tells whether the name of the object holds the forward key.
+/// `stamp_at_post` tells whether the stamp holds the forward key at the
+/// post-call version of the token. Similar content and an id from the
+/// untrusted result prove nothing, so no other input counts.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> bool {
+    match provenance {
+        Provenance::KeyName => name_keyed,
+        Provenance::KeyStamp => stamp_at_post,
+        Provenance::None => false,
+    }
+}
+
+/// The verdict that the harness keeps for the reconcile of a compensable
+/// call (V19, issue #3042).
+///
+/// `NotLanded` stays only with a strong lookup, and only when the reconcile
+/// read the target at its pre-call state: `version == v0`, or the key name
+/// absent. Each other `NotLanded` gives `Unknowable`, so an eventually
+/// consistent placement never gives `NotLanded`. No input lifts a verdict
+/// to `Landed`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> Verdict {
+    match verdict {
+        Verdict::Landed => Verdict::Landed,
+        Verdict::NotLanded => {
+            if strong_lookup(lookup) && at_v0 {
+                Verdict::NotLanded
+            } else {
+                Verdict::Unknowable
+            }
+        }
+        Verdict::Unknowable => Verdict::Unknowable,
+    }
+}
+
+/// The `IfPresent` rule: whether the token of a reconcile may compensate
+/// (V19, issue #3042).
+///
+/// It holds only for a kept `Landed`, a strong lookup and a proof by key.
+/// Any other reconcile keeps no token. The call then has no undo, so its
+/// outcome role is P, and an unknown outcome stays pending for a person.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> bool {
+    strong_lookup(lookup)
+        && proved
+        && match verdict {
+            Verdict::Landed => true,
+            Verdict::NotLanded | Verdict::Unknowable => false,
+        }
+}
+
+/// Whether a compensation `status` schedules a readback (issue #3042).
+///
+/// A `NotLanded` of a token with no remote fence proves nothing for good. A
+/// late forward can still land, because a tool can spawn a detached task.
+/// So the workflow reads the target again later. A fenced token gives
+/// `Fenced`, so it needs no readback.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn readback_due(status: Compensation, fenced: bool) -> bool {
+    !fenced
+        && match status {
+            Compensation::NotLanded => true,
+            Compensation::Restored
+            | Compensation::AlreadyRestored
+            | Compensation::Fenced
+            | Compensation::Expired
+            | Compensation::Conflict
+            | Compensation::Erased
+            | Compensation::NeedsAuthorization
+            | Compensation::Refused
+            | Compensation::RefusedOpen
+            | Compensation::Unsupported
+            | Compensation::InDoubt
+            | Compensation::Unknown => false,
+        }
+}
+
+/// The bound of a token that the harness keeps, in milliseconds (V24,
+/// issues #3033 and #3047).
+///
+/// `tool` is the bound that the tool set, if any. `anchor` is the clock
+/// of the activity that checks the token, and `window` is the undo window
+/// of the worker. The bound is the lower of the tool bound and `anchor +
+/// window`, so the clamp never raises a tool bound. A window of zero or
+/// less keeps no token. A sum past the range saturates.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn undo_valid_until(tool: Option<i64>, anchor: i64, window: i64) -> Option<i64> {
+    if window <= 0 {
+        return None;
+    }
+    let horizon = if anchor > i64::MAX - window {
+        i64::MAX
+    } else {
+        anchor + window
+    };
+    match tool {
+        Some(bound) if bound < horizon => Some(bound),
+        Some(_) | None => Some(horizon),
+    }
+}
+
+/// Whether a token keeps a `Remote` copy that expires at `expiry`, under its
+/// bound `valid_until`, in milliseconds (V24, issue #3047).
+///
+/// A copy with no expiry, or one that outlives the token, is not kept. The
+/// target would hold it past the time at which the token can use it.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn remote_expiry_kept(expiry: Option<i64>, valid_until: i64) -> bool {
+    match expiry {
+        Some(at) => at <= valid_until,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
-        fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, leq, open_unit,
-        opened, outcome_role, phase_rank, pivot_gate, receiver_refuses, record, resumed, role,
-        role_of, role_rank, scope_rank, settle, speculative_refuses, stricter, strike, table,
-        trusted_retriable, verified, violate, violated,
+        Cell, Gate, Gated, KeyPurpose, Landed, Ledger, advance, boundary, cell_gate, clamp, emit,
+        exceeds, fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, key_preimage,
+        leq, open_unit, opened, outcome_role, phase_rank, pivot_gate, receiver_refuses, record,
+        resumed, role, role_of, role_rank, scope_rank, settle, speculative_refuses, stricter,
+        strike, table, trusted_retriable, verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
     use crate::tool::ToolEffect;
+
+    /// Issue #3035 (K6). Two tuples that join to the same text with `:`
+    /// give different preimages, so their keys differ.
+    #[test]
+    fn two_tuples_that_join_alike_give_different_preimages() {
+        let naive = |run: &str, step: u32, call: &str| format!("{run}:{step}:{call}");
+        assert_eq!(naive("r", 2, "3:c"), naive("r:2", 3, "c"));
+        assert_ne!(
+            key_preimage(KeyPurpose::Forward, b"r", 2, b"3:c"),
+            key_preimage(KeyPurpose::Forward, b"r:2", 3, b"c")
+        );
+    }
 
     /// Issue #3006. `Enforce` caps the fan-out bound at 1, so each
     /// delegation runs inline on the shared tree. A recorded `Unknown` mode
@@ -2824,5 +3664,222 @@ mod unknown_tests {
         assert!(cleared.ask_once);
         let released = fold_pending(cleared, PendingEvent::Approved);
         assert!(!gates(&released));
+    }
+}
+
+/// The pass kernel of a live undo (V22, issue #3041). Section 7 of
+/// `docs/design/DESIGN-2972-3-compensation.md` states V22.
+#[cfg(test)]
+mod pass_tests {
+    use super::{Compensation, Pass, compensated, pass_runs, pass_step, undo_allowed};
+    use crate::reversibility::Phase;
+
+    /// Each status, in the order of the enum.
+    const STATUSES: [Compensation; 13] = [
+        Compensation::Restored,
+        Compensation::AlreadyRestored,
+        Compensation::Fenced,
+        Compensation::NotLanded,
+        Compensation::Expired,
+        Compensation::Conflict,
+        Compensation::Erased,
+        Compensation::NeedsAuthorization,
+        Compensation::Refused,
+        Compensation::RefusedOpen,
+        Compensation::Unsupported,
+        Compensation::InDoubt,
+        Compensation::Unknown,
+    ];
+
+    /// Only the four statuses that leave the effect gone or fenced out are
+    /// a success. `InDoubt` and an unknown status are not.
+    #[test]
+    fn only_a_gone_or_fenced_effect_is_a_success() {
+        let successes: Vec<Compensation> = STATUSES
+            .into_iter()
+            .filter(|status| compensated(*status))
+            .collect();
+        assert_eq!(
+            successes,
+            [
+                Compensation::Restored,
+                Compensation::AlreadyRestored,
+                Compensation::Fenced,
+                Compensation::NotLanded,
+            ]
+        );
+    }
+
+    /// The pass runs while each status is a success, stops at the first
+    /// other status, and never runs again after it.
+    #[test]
+    fn the_pass_stops_at_the_first_failure_for_good() {
+        for first in STATUSES {
+            for second in STATUSES {
+                let pass = pass_step(pass_step(Pass::Running, first), second);
+                assert_eq!(
+                    pass_runs(pass),
+                    compensated(first) && compensated(second),
+                    "{first:?} {second:?}"
+                );
+                assert_eq!(pass_step(Pass::Stopped, first), Pass::Stopped);
+            }
+        }
+        assert!(pass_runs(Pass::Running));
+        assert!(!pass_runs(Pass::Stopped));
+    }
+
+    /// Only an open unit admits a backward undo, and only of its own steps.
+    #[test]
+    fn no_backward_undo_follows_a_pivot() {
+        for phase in [Phase::Open, Phase::Committed, Phase::Breached] {
+            for step_unit in 0..3 {
+                for unit in 0..3 {
+                    assert_eq!(
+                        undo_allowed(step_unit, unit, phase),
+                        step_unit == unit && phase == Phase::Open,
+                        "{step_unit} {unit} {phase:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The undo window kernel (V24, issues #3033 and #3047).
+#[cfg(test)]
+mod window_tests {
+    use super::{remote_expiry_kept, undo_valid_until};
+
+    /// The clamp keeps the lower bound and never raises the tool bound.
+    #[test]
+    fn the_clamp_never_raises_a_tool_bound() {
+        assert_eq!(undo_valid_until(None, 100, 50), Some(150));
+        assert_eq!(undo_valid_until(Some(120), 100, 50), Some(120));
+        assert_eq!(undo_valid_until(Some(200), 100, 50), Some(150));
+        assert_eq!(undo_valid_until(Some(200), 100, 0), None);
+        assert_eq!(undo_valid_until(None, 100, -1), None);
+        assert_eq!(undo_valid_until(None, i64::MAX - 1, 50), Some(i64::MAX));
+        assert_eq!(undo_valid_until(None, i64::MIN, 1), Some(i64::MIN + 1));
+        for tool in [None, Some(-5), Some(0), Some(149), Some(151)] {
+            let kept = undo_valid_until(tool, 100, 50).expect("a positive window");
+            assert!(kept <= 150);
+            assert!(tool.is_none_or(|bound| kept <= bound));
+        }
+    }
+
+    /// A remote copy is kept only with an expiry at or before the bound.
+    #[test]
+    fn a_kept_copy_never_outlives_its_token() {
+        assert!(remote_expiry_kept(Some(10), 10));
+        assert!(remote_expiry_kept(Some(9), 10));
+        assert!(!remote_expiry_kept(Some(11), 10));
+        assert!(!remote_expiry_kept(None, 10));
+    }
+}
+
+#[cfg(test)]
+mod lift_tests {
+    use super::{
+        Role, accepted_class, clamp, harness_verified, lift, lifted_role, rev_at, role, verified,
+    };
+    use crate::reversibility::{Basis, Reversibility};
+    use crate::tool::ToolEffect;
+
+    const CLASSES: [Reversibility; 4] = [
+        Reversibility::Clean,
+        Reversibility::Residue,
+        Reversibility::Irreversible,
+        Reversibility::Unknown,
+    ];
+
+    /// Issue #3052. The lift keeps a class below `Irreversible` for a held
+    /// undo or a tool that compensates. Without either it is the clamp.
+    #[test]
+    fn the_lift_is_the_clamp_without_a_held_undo() {
+        for class in CLASSES {
+            assert_eq!(lift(class, false, false), clamp(class, false));
+            assert_eq!(lift(class, true, false), class);
+            assert_eq!(lift(class, false, true), class);
+        }
+        assert_eq!(
+            lift(Reversibility::Residue, false, false),
+            Reversibility::Irreversible
+        );
+    }
+
+    /// V23. Only an enforced precondition lowers a class, never below what
+    /// the capture saw, and never from `Unknown`.
+    #[test]
+    fn only_an_enforced_precondition_lowers_a_class() {
+        for bound in CLASSES {
+            for captured in CLASSES {
+                assert_eq!(accepted_class(bound, captured, false), bound);
+                let accepted = accepted_class(bound, captured, true);
+                if matches!(bound, Reversibility::Unknown) {
+                    assert_eq!(accepted, bound);
+                } else {
+                    assert!(accepted.rank() <= bound.rank());
+                    assert!(accepted == bound || accepted == captured);
+                }
+            }
+        }
+        assert_eq!(
+            accepted_class(Reversibility::Residue, Reversibility::Clean, true),
+            Reversibility::Clean
+        );
+    }
+
+    /// V23. A workspace tool is `HarnessVerified` only when confined. A
+    /// listed tool outside the workspace is verified by its list entry.
+    #[test]
+    fn an_unconfined_workspace_tool_is_not_harness_verified() {
+        assert!(!harness_verified(true, false, true));
+        assert!(!harness_verified(false, false, true));
+        assert!(!harness_verified(false, false, false));
+        assert!(harness_verified(true, false, false));
+        assert!(harness_verified(false, true, true));
+        assert!(verified(&Basis::HarnessVerified));
+    }
+
+    /// The lifted role is the clamped role when the run is not lifted.
+    #[test]
+    fn the_lifted_role_is_the_role_of_an_unlifted_run() {
+        for scope in [ToolEffect::Internal, ToolEffect::Write] {
+            for class in CLASSES {
+                for flags in 0..8_u8 {
+                    let (verified, confined, retriable) =
+                        (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                    assert_eq!(
+                        lifted_role(scope, class, verified, false, confined, retriable),
+                        role(scope, class, verified, confined, retriable),
+                    );
+                }
+            }
+        }
+        let held = lifted_role(
+            ToolEffect::Write,
+            Reversibility::Residue,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(held, Role::C);
+    }
+
+    /// V24. The class of a token is its own until `valid_until`, then
+    /// `Irreversible`. It never falls as time passes.
+    #[test]
+    fn the_class_at_a_time_never_falls() {
+        for class in CLASSES {
+            assert_eq!(rev_at(class, Some(10), 9), class);
+            let late = rev_at(class, Some(10), 10);
+            assert_eq!(late, clamp(class, false));
+            assert_eq!(rev_at(class, None, 0), clamp(class, false));
+            for t in -2..12 {
+                assert!(rev_at(class, Some(10), t).rank() <= rev_at(class, Some(10), t + 1).rank());
+            }
+        }
     }
 }

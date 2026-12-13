@@ -25,6 +25,9 @@ Some changes have their own guide:
 - [Agent tool calls with an unknown outcome](agent-unknown-outcome.md): the
   changes of phase 2 of issue #2972, such as `ErrorKind::Refused`. It lands
   after 0.11.0.
+- [Compensation of agent writes](agent-compensation.md): the changes of
+  phase 3 of issue #2972, such as the undo source and the lift of the class
+  clamp. It lands after 0.11.0.
 
 Read [Lock-safe online migrations](online-migrations.md) before you write a
 migration.

@@ -79,6 +79,45 @@
 //!   `ClearAll`. A person's `NotLanded` sets `ask_once`, which only an
 //!   approval clears. The fold keeps at most four entries.
 //!
+//! Phase 3 adds V17, V18, V20, V22, V23 and V24 of section 7 of
+//! `docs/design/DESIGN-2972-3-compensation.md` (issue #3035):
+//!
+//! - V17. The effect key preimage `key_preimage` is injective over
+//!   `(purpose, run_id, step, call_id)`. A forward preimage never equals
+//!   an undo preimage. The engine hashes the preimage with SHA-256, which
+//!   adds collision resistance only.
+//! - V18. The fence branch of `VersionCas` and `KeyedCreate` (issue
+//!   #3039). Under a write counter that only goes up, `fence_step`
+//!   restores or deletes only at the post-call version and bumps only at
+//!   `v0`. `fence_guard` guards each write by that state, so the branch
+//!   never overwrites a concurrent write. In every branch the counter ends
+//!   above `v0`, so a late forward never lands. `fenced_class` keeps a
+//!   remote target `Clean` only with a remote fence.
+//! - V20. A token compensates at most once, for recorded statuses (issue
+//!   #3038). `fold_token` never goes back, so one settling status of any
+//!   earlier run settles the whole fold. A continue-as-new that carries
+//!   the fold reads the same state. `may_compensate` refuses a settled
+//!   token, and a re-run of an inverse that is not idempotent.
+//!   `after_failure` retries only a transient failure of an idempotent
+//!   inverse. Issue #2975 owns an attempt with no recorded result.
+//! - V22. A compensation pass is newest first and stops at the first
+//!   status that is not a success (issue #3041). `pass_step` never runs
+//!   again after a stop, so a step runs only after a success of each newer
+//!   step. `undo_allowed` admits a backward undo only in an open unit and
+//!   only for its own steps, so no backward compensation follows a pivot.
+//! - V23. The lift `lift` is the clamp without a held undo and without a
+//!   tool that compensates. `accepted_class` accepts a class at most at
+//!   the bound, and only an enforced precondition lowers it.
+//!   `harness_verified` never verifies an unconfined workspace tool.
+//!   `lifted_role` reads each role as before phase 3 in a run that is not
+//!   lifted (issue #3052).
+//! - V24. The clamp `undo_valid_until` never raises a tool bound and never
+//!   passes `anchor + window` (issue #3033). `remote_expiry_kept` keeps a
+//!   copy only at or before the bound, so the window bounds the life of
+//!   each kept remote copy (issue #3047). From the bound of its token on,
+//!   `rev_at` reads a known class as `Irreversible`. So the class of a call
+//!   never falls as time passes (issue #3052).
+//!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
 //! moves the phase as the kernel composes it. The model of a run is a
@@ -3020,6 +3059,1739 @@ pub proof fn theorem_an_overflow_gates_until_clear_all<E>(
         assert forall|i: int| 0 <= i < rest.len() implies rest[i] == events[i + 1] by {}
         theorem_an_overflow_gates_until_clear_all(spec_fold(tool, events[0]), rest);
     }
+}
+
+/// `crate::reversibility::kernel::KeyPurpose`: the purpose of an effect
+/// key (issue #3035).
+pub enum KeyPurpose {
+    Forward,
+    Undo,
+    Fence,
+}
+
+impl Clone for KeyPurpose {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for KeyPurpose {}
+
+/// The preimage byte of a purpose.
+pub open spec fn spec_purpose_byte(purpose: KeyPurpose) -> u8 {
+    match purpose {
+        KeyPurpose::Forward => 0,
+        KeyPurpose::Undo => 1,
+        KeyPurpose::Fence => 2,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs purpose_byte
+pub fn purpose_byte(purpose: KeyPurpose) -> (r: u8)
+    ensures
+        r == spec_purpose_byte(purpose),
+{
+    match purpose {
+        KeyPurpose::Forward => 0,
+        KeyPurpose::Undo => 1,
+        KeyPurpose::Fence => 2,
+    }
+}
+
+/// Eight big-endian bytes of a `u64`.
+pub open spec fn spec_be64(value: u64) -> Seq<u8> {
+    seq![
+        (value >> 56u64) as u8,
+        (value >> 48u64) as u8,
+        (value >> 40u64) as u8,
+        (value >> 32u64) as u8,
+        (value >> 24u64) as u8,
+        (value >> 16u64) as u8,
+        (value >> 8u64) as u8,
+        value as u8,
+    ]
+}
+
+/// Four big-endian bytes of a `u32`.
+pub open spec fn spec_be32(value: u32) -> Seq<u8> {
+    seq![
+        (value >> 24u32) as u8,
+        (value >> 16u32) as u8,
+        (value >> 8u32) as u8,
+        value as u8,
+    ]
+}
+
+/// The preimage of an effect key (V17).
+pub open spec fn spec_preimage(purpose: KeyPurpose, run_id: Seq<u8>, step: u32, call_id: Seq<u8>) -> Seq<u8> {
+    seq![0x41u8, 0x48u8, 1u8, spec_purpose_byte(purpose)]
+        + spec_be64(run_id.len() as u64)
+        + run_id
+        + spec_be32(step)
+        + spec_be64(call_id.len() as u64)
+        + call_id
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs push_u64
+fn push_u64(out: &mut Vec<u8>, value: u64)
+    ensures
+        final(out)@ == old(out)@ + spec_be64(value),
+{
+    out.push((value >> 56) as u8);
+    out.push((value >> 48) as u8);
+    out.push((value >> 40) as u8);
+    out.push((value >> 32) as u8);
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+    proof {
+        assert(out@ =~= old(out)@ + spec_be64(value));
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs push_u32
+fn push_u32(out: &mut Vec<u8>, value: u32)
+    ensures
+        final(out)@ == old(out)@ + spec_be32(value),
+{
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+    proof {
+        assert(out@ =~= old(out)@ + spec_be32(value));
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs push_bytes
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures
+        final(out)@ == old(out)@ + bytes@,
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant
+            i <= bytes.len(),
+            out@ == old(out)@ + bytes@.subrange(0, i as int),
+        decreases bytes.len() - i,
+    {
+        out.push(bytes[i]);
+        proof {
+            assert(bytes@.subrange(0, i + 1) =~= bytes@.subrange(0, i as int).push(bytes@[i as int]));
+        }
+        i += 1;
+    }
+    proof {
+        assert(bytes@.subrange(0, bytes@.len() as int) =~= bytes@);
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs key_preimage
+pub fn key_preimage(purpose: KeyPurpose, run_id: &[u8], step: u32, call_id: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@ == spec_preimage(purpose, run_id@, step, call_id@),
+{
+    let mut out = Vec::new();
+    out.push(0x41);
+    out.push(0x48);
+    out.push(1);
+    out.push(purpose_byte(purpose));
+    push_u64(&mut out, run_id.len() as u64);
+    push_bytes(&mut out, run_id);
+    push_u32(&mut out, step);
+    push_u64(&mut out, call_id.len() as u64);
+    push_bytes(&mut out, call_id);
+    proof {
+        assert(out@ =~= spec_preimage(purpose, run_id@, step, call_id@));
+    }
+    out
+}
+
+/// Eight big-endian bytes give back their `u64`.
+proof fn lemma_be64_injective(a: u64, b: u64)
+    requires
+        spec_be64(a) == spec_be64(b),
+    ensures
+        a == b,
+{
+    assert(spec_be64(a)[0] == spec_be64(b)[0]);
+    assert(spec_be64(a)[1] == spec_be64(b)[1]);
+    assert(spec_be64(a)[2] == spec_be64(b)[2]);
+    assert(spec_be64(a)[3] == spec_be64(b)[3]);
+    assert(spec_be64(a)[4] == spec_be64(b)[4]);
+    assert(spec_be64(a)[5] == spec_be64(b)[5]);
+    assert(spec_be64(a)[6] == spec_be64(b)[6]);
+    assert(spec_be64(a)[7] == spec_be64(b)[7]);
+    assert(a == b) by (bit_vector)
+        requires
+            (a >> 56u64) as u8 == (b >> 56u64) as u8,
+            (a >> 48u64) as u8 == (b >> 48u64) as u8,
+            (a >> 40u64) as u8 == (b >> 40u64) as u8,
+            (a >> 32u64) as u8 == (b >> 32u64) as u8,
+            (a >> 24u64) as u8 == (b >> 24u64) as u8,
+            (a >> 16u64) as u8 == (b >> 16u64) as u8,
+            (a >> 8u64) as u8 == (b >> 8u64) as u8,
+            a as u8 == b as u8,
+    ;
+}
+
+/// Four big-endian bytes give back their `u32`.
+proof fn lemma_be32_injective(a: u32, b: u32)
+    requires
+        spec_be32(a) == spec_be32(b),
+    ensures
+        a == b,
+{
+    assert(spec_be32(a)[0] == spec_be32(b)[0]);
+    assert(spec_be32(a)[1] == spec_be32(b)[1]);
+    assert(spec_be32(a)[2] == spec_be32(b)[2]);
+    assert(spec_be32(a)[3] == spec_be32(b)[3]);
+    assert(a == b) by (bit_vector)
+        requires
+            (a >> 24u32) as u8 == (b >> 24u32) as u8,
+            (a >> 16u32) as u8 == (b >> 16u32) as u8,
+            (a >> 8u32) as u8 == (b >> 8u32) as u8,
+            a as u8 == b as u8,
+    ;
+}
+
+/// V17. The preimage is injective over `(purpose, run_id, step, call_id)`.
+/// Each variable part carries its length, so two tuples that join alike
+/// with `:` still differ.
+pub proof fn theorem_the_key_preimage_is_injective(
+    p1: KeyPurpose, r1: Seq<u8>, s1: u32, c1: Seq<u8>,
+    p2: KeyPurpose, r2: Seq<u8>, s2: u32, c2: Seq<u8>,
+)
+    requires
+        r1.len() <= u64::MAX,
+        c1.len() <= u64::MAX,
+        r2.len() <= u64::MAX,
+        c2.len() <= u64::MAX,
+        spec_preimage(p1, r1, s1, c1) == spec_preimage(p2, r2, s2, c2),
+    ensures
+        p1 == p2,
+        r1 == r2,
+        s1 == s2,
+        c1 == c2,
+{
+    let a = spec_preimage(p1, r1, s1, c1);
+    let b = spec_preimage(p2, r2, s2, c2);
+    assert(a[3] == spec_purpose_byte(p1));
+    assert(b[3] == spec_purpose_byte(p2));
+    assert(a.subrange(4, 12) =~= spec_be64(r1.len() as u64));
+    assert(b.subrange(4, 12) =~= spec_be64(r2.len() as u64));
+    lemma_be64_injective(r1.len() as u64, r2.len() as u64);
+    let n = r1.len() as int;
+    assert(a.subrange(12, 12 + n) =~= r1);
+    assert(b.subrange(12, 12 + n) =~= r2);
+    assert(a.subrange(12 + n, 16 + n) =~= spec_be32(s1));
+    assert(b.subrange(12 + n, 16 + n) =~= spec_be32(s2));
+    lemma_be32_injective(s1, s2);
+    assert(a.subrange(16 + n, 24 + n) =~= spec_be64(c1.len() as u64));
+    assert(b.subrange(16 + n, 24 + n) =~= spec_be64(c2.len() as u64));
+    lemma_be64_injective(c1.len() as u64, c2.len() as u64);
+    let m = c1.len() as int;
+    assert(a.subrange(24 + n, 24 + n + m) =~= c1);
+    assert(b.subrange(24 + n, 24 + n + m) =~= c2);
+}
+
+/// V17. A forward preimage never equals an undo preimage, whatever the two
+/// tuples are.
+pub proof fn theorem_a_forward_key_never_equals_an_undo_key(
+    r1: Seq<u8>, s1: u32, c1: Seq<u8>, r2: Seq<u8>, s2: u32, c2: Seq<u8>,
+)
+    ensures
+        spec_preimage(KeyPurpose::Forward, r1, s1, c1) != spec_preimage(KeyPurpose::Undo, r2, s2, c2),
+{
+    assert(spec_preimage(KeyPurpose::Forward, r1, s1, c1)[3] != spec_preimage(KeyPurpose::Undo, r2, s2, c2)[3]);
+}
+
+/// `crate::reversibility::kernel::Compensation`: a recorded compensation
+/// status. `RefusedOpen` is a source that no reader could read. `Unknown`
+/// is the catch-all of the wire.
+pub enum Compensation {
+    Restored,
+    AlreadyRestored,
+    Fenced,
+    NotLanded,
+    Expired,
+    Conflict,
+    Erased,
+    NeedsAuthorization,
+    Refused,
+    RefusedOpen,
+    Unsupported,
+    InDoubt,
+    Unknown,
+}
+
+impl Clone for Compensation {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Compensation {}
+
+/// `crate::reversibility::kernel::TokenState`: the state of one undo token
+/// in the compensation fold.
+pub enum TokenState {
+    Open,
+    Settled,
+}
+
+impl Clone for TokenState {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for TokenState {}
+
+/// `crate::reversibility::kernel::AfterFailure`: what a compensate does
+/// after its inverse failed.
+pub enum AfterFailure {
+    Retry,
+    InDoubt,
+}
+
+impl Clone for AfterFailure {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for AfterFailure {}
+
+/// A recorded status settles its token (V20): every status but a source
+/// read failure and an authorization ask.
+pub open spec fn spec_settles(status: Compensation) -> bool {
+    !(status == Compensation::NeedsAuthorization || status == Compensation::RefusedOpen)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs settles
+pub fn settles(status: Compensation) -> (r: bool)
+    ensures
+        r == spec_settles(status),
+{
+    match status {
+        Compensation::NeedsAuthorization | Compensation::RefusedOpen => false,
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded
+        | Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::Refused
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => true,
+    }
+}
+
+/// The state of a token after one more recorded status (V20).
+pub open spec fn spec_fold_token(state: TokenState, status: Compensation) -> TokenState {
+    if state == TokenState::Settled || spec_settles(status) {
+        TokenState::Settled
+    } else {
+        TokenState::Open
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fold_token
+pub fn fold_token(state: TokenState, status: Compensation) -> (r: TokenState)
+    ensures
+        r == spec_fold_token(state, status),
+{
+    match state {
+        TokenState::Settled => TokenState::Settled,
+        TokenState::Open => {
+            if settles(status) {
+                TokenState::Settled
+            } else {
+                TokenState::Open
+            }
+        }
+    }
+}
+
+/// A compensate of a token may run on this claim (V20).
+pub open spec fn spec_may_compensate(
+    state: TokenState,
+    earlier_starts: u32,
+    inverse_idempotent: bool,
+) -> bool {
+    state == TokenState::Open && spec_may_execute(earlier_starts, false, false, inverse_idempotent)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs may_compensate
+pub fn may_compensate(state: TokenState, earlier_starts: u32, inverse_idempotent: bool) -> (r:
+    bool)
+    ensures
+        r == spec_may_compensate(state, earlier_starts, inverse_idempotent),
+{
+    match state {
+        TokenState::Open => may_execute(earlier_starts, false, false, inverse_idempotent),
+        TokenState::Settled => false,
+    }
+}
+
+/// What a compensate does after its inverse failed (V20).
+pub open spec fn spec_after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFailure {
+    if retryable && inverse_idempotent {
+        AfterFailure::Retry
+    } else {
+        AfterFailure::InDoubt
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs after_failure
+pub fn after_failure(retryable: bool, inverse_idempotent: bool) -> (r: AfterFailure)
+    ensures
+        r == spec_after_failure(retryable, inverse_idempotent),
+{
+    if retryable && inverse_idempotent {
+        AfterFailure::Retry
+    } else {
+        AfterFailure::InDoubt
+    }
+}
+
+/// The state of a token after each recorded status in order. The statuses
+/// of every earlier run of a tree come first, then those of this run.
+pub open spec fn spec_fold_tokens(state: TokenState, statuses: Seq<Compensation>) -> TokenState
+    decreases statuses.len(),
+{
+    if statuses.len() == 0 {
+        state
+    } else {
+        spec_fold_tokens(spec_fold_token(state, statuses[0]), statuses.drop_first())
+    }
+}
+
+/// The rank of a token state. The fold never lowers it.
+pub open spec fn spec_token_rank(state: TokenState) -> int {
+    match state {
+        TokenState::Open => 0,
+        TokenState::Settled => 1,
+    }
+}
+
+/// V20. `InDoubt`, an unknown status and every terminal status settle
+/// their token. Only a source read failure and an authorization ask leave
+/// it open.
+pub proof fn theorem_in_doubt_and_each_terminal_status_settle(status: Compensation)
+    ensures
+        spec_settles(Compensation::InDoubt),
+        spec_settles(Compensation::Unknown),
+        spec_settles(Compensation::Restored),
+        spec_settles(Compensation::Expired),
+        spec_settles(Compensation::Erased),
+        spec_settles(Compensation::Refused),
+        !spec_settles(Compensation::RefusedOpen),
+        !spec_settles(Compensation::NeedsAuthorization),
+        spec_settles(status) ==> spec_fold_token(TokenState::Open, status) == TokenState::Settled,
+{
+}
+
+/// V20. A settled token never schedules a second compensate, on any claim
+/// and for any inverse.
+pub proof fn theorem_a_settled_token_never_compensates_again(
+    earlier_starts: u32,
+    inverse_idempotent: bool,
+)
+    ensures
+        !spec_may_compensate(TokenState::Settled, earlier_starts, inverse_idempotent),
+{
+}
+
+/// V20. The fold never goes back: one step never lowers the rank, and a
+/// settled token stays settled whatever status follows.
+pub proof fn theorem_the_fold_never_goes_back(state: TokenState, status: Compensation)
+    ensures
+        spec_token_rank(spec_fold_token(state, status)) >= spec_token_rank(state),
+        spec_fold_token(TokenState::Settled, status) == TokenState::Settled,
+{
+}
+
+/// V20. A settled token stays settled after any run of statuses.
+pub proof fn lemma_a_settled_fold_stays_settled(statuses: Seq<Compensation>)
+    ensures
+        spec_fold_tokens(TokenState::Settled, statuses) == TokenState::Settled,
+    decreases statuses.len(),
+{
+    if statuses.len() > 0 {
+        lemma_a_settled_fold_stays_settled(statuses.drop_first());
+    }
+}
+
+/// V20, across a restart of `agent_compensation`. When any recorded status
+/// of any earlier run settles the token, the fold over all of them is
+/// settled. A later status, a reset or a continue-as-new cannot reopen it.
+pub proof fn theorem_one_settling_status_settles_the_whole_fold(
+    state: TokenState,
+    statuses: Seq<Compensation>,
+    i: int,
+)
+    requires
+        0 <= i < statuses.len(),
+        spec_settles(statuses[i]),
+    ensures
+        spec_fold_tokens(state, statuses) == TokenState::Settled,
+        !spec_may_compensate(spec_fold_tokens(state, statuses), 0, true),
+    decreases statuses.len(),
+{
+    let next = spec_fold_token(state, statuses[0]);
+    if i == 0 {
+        lemma_a_settled_fold_stays_settled(statuses.drop_first());
+    } else {
+        assert(statuses.drop_first()[i - 1] == statuses[i]);
+        theorem_one_settling_status_settles_the_whole_fold(next, statuses.drop_first(), i - 1);
+    }
+}
+
+/// V20, across a continue-as-new. A run that carries the folded state of
+/// the earlier statuses reads the same state as a fold over all of them.
+pub proof fn theorem_a_carried_fold_equals_the_whole_fold(
+    state: TokenState,
+    earlier: Seq<Compensation>,
+    later: Seq<Compensation>,
+)
+    ensures
+        spec_fold_tokens(spec_fold_tokens(state, earlier), later) == spec_fold_tokens(state, earlier + later),
+    decreases earlier.len(),
+{
+    if earlier.len() == 0 {
+        assert(earlier + later =~= later);
+    } else {
+        let next = spec_fold_token(state, earlier[0]);
+        assert((earlier + later).drop_first() =~= earlier.drop_first() + later);
+        theorem_a_carried_fold_equals_the_whole_fold(next, earlier.drop_first(), later);
+    }
+}
+
+/// V20, across a re-dispatch and a retry after the inverse landed. An
+/// inverse that is not idempotent never runs again after an earlier start,
+/// and none of its failures retries. The first start of an open token runs.
+pub proof fn theorem_a_plain_inverse_runs_at_most_once(earlier_starts: u32, retryable: bool)
+    ensures
+        earlier_starts > 0 ==> !spec_may_compensate(TokenState::Open, earlier_starts, false),
+        spec_may_compensate(TokenState::Open, 0, false),
+        spec_after_failure(retryable, false) == AfterFailure::InDoubt,
+        spec_after_failure(retryable, true) == AfterFailure::Retry ==> retryable,
+{
+}
+
+
+/// `crate::reversibility::kernel::Pass`: the state of one newest-first
+/// compensation pass.
+pub enum Pass {
+    Running,
+    Stopped,
+}
+
+impl Clone for Pass {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Pass {}
+
+/// A status is a success of a pass (V22): the effect of its call is gone
+/// or fenced out.
+pub open spec fn spec_compensated(status: Compensation) -> bool {
+    status == Compensation::Restored || status == Compensation::AlreadyRestored
+        || status == Compensation::Fenced || status == Compensation::NotLanded
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs compensated
+pub fn compensated(status: Compensation) -> (r: bool)
+    ensures
+        r == spec_compensated(status),
+{
+    match status {
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded => true,
+        Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::NeedsAuthorization
+        | Compensation::Refused
+        | Compensation::RefusedOpen
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => false,
+    }
+}
+
+/// The state of a pass after the status of one more step (V22).
+pub open spec fn spec_pass_step(pass: Pass, status: Compensation) -> Pass {
+    if pass == Pass::Running && spec_compensated(status) {
+        Pass::Running
+    } else {
+        Pass::Stopped
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs pass_step
+pub fn pass_step(pass: Pass, status: Compensation) -> (r: Pass)
+    ensures
+        r == spec_pass_step(pass, status),
+{
+    match pass {
+        Pass::Stopped => Pass::Stopped,
+        Pass::Running => {
+            if compensated(status) {
+                Pass::Running
+            } else {
+                Pass::Stopped
+            }
+        }
+    }
+}
+
+/// A pass in this state compensates its next older step (V22).
+pub open spec fn spec_pass_runs(pass: Pass) -> bool {
+    pass == Pass::Running
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs pass_runs
+pub fn pass_runs(pass: Pass) -> (r: bool)
+    ensures
+        r == spec_pass_runs(pass),
+{
+    match pass {
+        Pass::Running => true,
+        Pass::Stopped => false,
+    }
+}
+
+/// A backward undo back to a step of `step_unit` is admitted in the
+/// current unit (V22).
+pub open spec fn spec_undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool {
+    step_unit == unit && phase == Phase::Open
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs undo_allowed
+pub fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> (r: bool)
+    ensures
+        r == spec_undo_allowed(step_unit, unit, phase),
+{
+    step_unit == unit && match phase {
+        Phase::Open => true,
+        Phase::Committed | Phase::Breached => false,
+    }
+}
+
+/// The state of a pass after the statuses of its steps, newest first.
+pub open spec fn spec_pass(pass: Pass, statuses: Seq<Compensation>) -> Pass
+    decreases statuses.len(),
+{
+    if statuses.len() == 0 {
+        pass
+    } else {
+        spec_pass(spec_pass_step(pass, statuses[0]), statuses.drop_first())
+    }
+}
+
+/// V22. A stopped pass stays stopped after any run of statuses.
+pub proof fn lemma_a_stopped_pass_stays_stopped(statuses: Seq<Compensation>)
+    ensures
+        spec_pass(Pass::Stopped, statuses) == Pass::Stopped,
+    decreases statuses.len(),
+{
+    if statuses.len() > 0 {
+        lemma_a_stopped_pass_stays_stopped(statuses.drop_first());
+    }
+}
+
+/// V22. Only the four statuses that leave the effect gone or fenced out
+/// are a success. `InDoubt`, a source failure and an unknown status are
+/// not.
+pub proof fn theorem_only_a_gone_or_fenced_effect_is_a_success()
+    ensures
+        spec_compensated(Compensation::Restored),
+        spec_compensated(Compensation::NotLanded),
+        !spec_compensated(Compensation::InDoubt),
+        !spec_compensated(Compensation::Conflict),
+        !spec_compensated(Compensation::Expired),
+        !spec_compensated(Compensation::RefusedOpen),
+        !spec_compensated(Compensation::NeedsAuthorization),
+        !spec_compensated(Compensation::Unknown),
+{
+}
+
+/// V22. The pass reaches the step at index `i` of its newest-first suffix
+/// only when every newer step gave a success.
+pub proof fn theorem_a_step_runs_only_after_newer_successes(
+    statuses: Seq<Compensation>,
+    i: int,
+    j: int,
+)
+    requires
+        0 <= j < i <= statuses.len(),
+        spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))),
+    ensures
+        spec_compensated(statuses[j]),
+    decreases i,
+{
+    let rest = statuses.drop_first();
+    assert(statuses.take(i).drop_first() =~= rest.take(i - 1));
+    if !spec_compensated(statuses[0]) {
+        lemma_a_stopped_pass_stays_stopped(rest.take(i - 1));
+    } else if j > 0 {
+        assert(rest[j - 1] == statuses[j]);
+        theorem_a_step_runs_only_after_newer_successes(rest, i - 1, j - 1);
+    }
+}
+
+/// V22. After the first status that is not a success, no older step of the
+/// suffix compensates.
+pub proof fn theorem_no_step_runs_after_a_failure(statuses: Seq<Compensation>, j: int, i: int)
+    requires
+        0 <= j < i <= statuses.len(),
+        !spec_compensated(statuses[j]),
+    ensures
+        !spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))),
+{
+    if spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))) {
+        theorem_a_step_runs_only_after_newer_successes(statuses, i, j);
+    }
+}
+
+/// V22. No backward compensation follows a pivot. A P or an R step commits
+/// an open unit, and an approved boundary opens a unit with a higher
+/// number. Either one refuses the undo of an earlier step.
+pub proof fn theorem_no_backward_undo_follows_a_pivot(
+    seq: u32,
+    pivot: Role,
+    violation: bool,
+)
+    requires
+        pivot == Role::P || pivot == Role::R,
+        seq < u32::MAX,
+    ensures
+        !spec_undo_allowed(seq, seq, spec_settle(Phase::Open, Some(pivot), violation)),
+        !spec_undo_allowed(seq, spec_strike(seq, true), Phase::Open),
+        spec_undo_allowed(seq, seq, Phase::Open),
+        !spec_undo_allowed(seq, seq, Phase::Committed),
+        !spec_undo_allowed(seq, seq, Phase::Breached),
+{
+}
+
+/// `crate::reversibility::Fence`: the fence of a target. `Unknown` is the
+/// catch-all of the wire.
+pub enum Fence {
+    None,
+    VersionCas,
+    KeyedCreate,
+    HarnessHistory,
+    Unknown,
+}
+
+impl Clone for Fence {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Fence {}
+
+/// `crate::reversibility::kernel::FenceStep`: the branch of a fenced
+/// compensation.
+pub enum FenceStep {
+    Undo,
+    Bump,
+    Conflict,
+}
+
+impl Clone for FenceStep {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for FenceStep {}
+
+/// `crate::reversibility::kernel::FenceGuard`: the guard of the write of a
+/// fence step.
+pub enum FenceGuard {
+    Post,
+    Before,
+}
+
+impl Clone for FenceGuard {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for FenceGuard {}
+
+/// Only `VersionCas` and `KeyedCreate` fence a remote target (O16).
+pub open spec fn spec_remote_fence(fence: Fence) -> bool {
+    fence == Fence::VersionCas || fence == Fence::KeyedCreate
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs remote_fence
+pub fn remote_fence(fence: Fence) -> (r: bool)
+    ensures
+        r == spec_remote_fence(fence),
+{
+    match fence {
+        Fence::VersionCas | Fence::KeyedCreate => true,
+        Fence::None | Fence::HarnessHistory | Fence::Unknown => false,
+    }
+}
+
+/// A remote target is `Clean` only with a remote fence, else `Residue`
+/// (V18).
+pub open spec fn spec_fenced_class(class: Reversibility, fence: Fence) -> Reversibility {
+    if class == Reversibility::Clean && !spec_remote_fence(fence) {
+        Reversibility::Residue
+    } else {
+        class
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fenced_class
+pub fn fenced_class(class: Reversibility, fence: Fence) -> (r: Reversibility)
+    ensures
+        r == spec_fenced_class(class, fence),
+{
+    match class {
+        Reversibility::Clean => {
+            if remote_fence(fence) {
+                Reversibility::Clean
+            } else {
+                Reversibility::Residue
+            }
+        }
+        Reversibility::Residue => Reversibility::Residue,
+        Reversibility::Irreversible => Reversibility::Irreversible,
+        Reversibility::Unknown => Reversibility::Unknown,
+    }
+}
+
+/// The branch of a fenced compensation from what the target holds (V18).
+pub open spec fn spec_fence_step(at_post: bool, at_before: bool) -> FenceStep {
+    if at_post && !at_before {
+        FenceStep::Undo
+    } else if at_before && !at_post {
+        FenceStep::Bump
+    } else {
+        FenceStep::Conflict
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fence_step
+pub fn fence_step(at_post: bool, at_before: bool) -> (r: FenceStep)
+    ensures
+        r == spec_fence_step(at_post, at_before),
+{
+    if at_post && !at_before {
+        FenceStep::Undo
+    } else if at_before && !at_post {
+        FenceStep::Bump
+    } else {
+        FenceStep::Conflict
+    }
+}
+
+/// The guard of the write of a fence step (V18).
+pub open spec fn spec_fence_guard(step: FenceStep) -> Option<FenceGuard> {
+    match step {
+        FenceStep::Undo => Some(FenceGuard::Post),
+        FenceStep::Bump => Some(FenceGuard::Before),
+        FenceStep::Conflict => None,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fence_guard
+pub fn fence_guard(step: FenceStep) -> (r: Option<FenceGuard>)
+    ensures
+        r == spec_fence_guard(step),
+{
+    match step {
+        FenceStep::Undo => Some(FenceGuard::Post),
+        FenceStep::Bump => Some(FenceGuard::Before),
+        FenceStep::Conflict => None,
+    }
+}
+
+/// The status of a fence step once its guarded write landed or not.
+pub open spec fn spec_fence_status(step: FenceStep, landed: bool) -> Compensation {
+    if step == FenceStep::Undo && landed {
+        Compensation::Restored
+    } else if step == FenceStep::Bump && landed {
+        Compensation::Fenced
+    } else {
+        Compensation::Conflict
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fence_status
+pub fn fence_status(step: FenceStep, landed: bool) -> (r: Compensation)
+    ensures
+        r == spec_fence_status(step, landed),
+{
+    match step {
+        FenceStep::Undo => {
+            if landed {
+                Compensation::Restored
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Bump => {
+            if landed {
+                Compensation::Fenced
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Conflict => Compensation::Conflict,
+    }
+}
+
+/// The write counter of a target after one write under `guard`. The
+/// target is at `ver`. A write that lands bumps the counter, and a failed
+/// guard changes nothing. `v0` is the pre-call state and `post` the
+/// post-call version. For `KeyedCreate`, `v0` is the absent name, and a
+/// delete or a tombstone leaves the name taken, at a higher version.
+pub open spec fn spec_guarded_write(ver: nat, guard: Option<FenceGuard>, v0: nat, post: nat) -> nat {
+    match guard {
+        Some(FenceGuard::Post) => if ver == post { ver + 1 } else { ver },
+        Some(FenceGuard::Before) => if ver == v0 { ver + 1 } else { ver },
+        None => ver,
+    }
+}
+
+/// The step that the compensation takes on a read of `read`.
+pub open spec fn spec_step_at(read: nat, v0: nat, post: nat) -> FenceStep {
+    spec_fence_step(read == post, read == v0)
+}
+
+/// The counter after the compensation: it read `read`, and its guarded
+/// write met `write`.
+pub open spec fn spec_after_compensation(read: nat, write: nat, v0: nat, post: nat) -> nat {
+    spec_guarded_write(write, spec_fence_guard(spec_step_at(read, v0, post)), v0, post)
+}
+
+/// V18. Under a monotonic counter, the fence branch restores or deletes
+/// only at the post-call version and bumps only at `v0`. Its write lands
+/// only where its read branched. Another writer may move the counter
+/// between the read and the write, and the branch still never overwrites
+/// that write. The counter after it is above `v0`, so the forward
+/// precondition is false. This holds for `VersionCas` and `KeyedCreate`.
+pub proof fn theorem_the_fence_branch_leaves_the_forward_precondition_false(
+    read: nat,
+    write: nat,
+    v0: nat,
+    post: nat,
+)
+    requires
+        v0 < post,
+        v0 <= read,
+        read <= write,
+    ensures
+        spec_step_at(read, v0, post) == FenceStep::Undo ==> read == post,
+        spec_step_at(read, v0, post) == FenceStep::Bump ==> read == v0,
+        spec_after_compensation(read, write, v0, post) != write ==> write == read,
+        spec_after_compensation(read, write, v0, post) != write ==> spec_step_at(read, v0, post)
+            != FenceStep::Conflict,
+        spec_after_compensation(read, write, v0, post) >= write,
+        spec_after_compensation(read, write, v0, post) > v0,
+{
+}
+
+/// V18. The status of the branch is `Restored` or `Fenced` only when its
+/// guarded write landed where the read branched. Each other case is
+/// `Conflict`, and then nothing was written.
+pub proof fn theorem_a_fence_status_reports_only_a_landed_write(
+    read: nat,
+    write: nat,
+    v0: nat,
+    post: nat,
+)
+    requires
+        v0 < post,
+        v0 <= read,
+        read <= write,
+    ensures
+        spec_fence_status(
+            spec_step_at(read, v0, post),
+            spec_after_compensation(read, write, v0, post) != write,
+        ) == Compensation::Restored ==> write == post,
+        spec_fence_status(
+            spec_step_at(read, v0, post),
+            spec_after_compensation(read, write, v0, post) != write,
+        ) == Compensation::Fenced ==> write == v0,
+        spec_fence_status(
+            spec_step_at(read, v0, post),
+            spec_after_compensation(read, write, v0, post) != write,
+        ) == Compensation::Conflict ==> spec_after_compensation(read, write, v0, post) == write,
+{
+}
+
+/// V18, for good. Each later write only raises the counter, so it stays
+/// above `v0`. A late forward guarded by the pre-call state then never
+/// lands, at any later version.
+pub proof fn theorem_a_late_forward_never_lands_after_a_compensation(
+    read: nat,
+    write: nat,
+    later: nat,
+    v0: nat,
+    post: nat,
+)
+    requires
+        v0 < post,
+        v0 <= read,
+        read <= write,
+        spec_after_compensation(read, write, v0, post) <= later,
+    ensures
+        later != v0,
+        spec_guarded_write(later, Some(FenceGuard::Before), v0, post) == later,
+{
+}
+
+/// V18. A remote target is `Clean` only with a remote fence. The cap never
+/// raises a class, and it leaves each class but `Clean` as it is.
+pub proof fn theorem_a_remote_target_is_clean_only_with_a_fence(class: Reversibility, fence: Fence)
+    ensures
+        spec_fenced_class(class, fence) == Reversibility::Clean ==> spec_remote_fence(fence),
+        spec_class_rank(spec_fenced_class(class, fence)) >= spec_class_rank(class),
+        class != Reversibility::Clean ==> spec_fenced_class(class, fence) == class,
+        !spec_remote_fence(Fence::None),
+        !spec_remote_fence(Fence::HarnessHistory),
+        !spec_remote_fence(Fence::Unknown),
+{
+}
+
+/// `crate::reversibility::kernel::Lookup`: how a tool finds a call by its
+/// effect key.
+pub enum Lookup {
+    None,
+    Eventual,
+    Strong,
+}
+
+impl Clone for Lookup {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Lookup {}
+
+/// `crate::reversibility::kernel::Provenance`: the proof of presence that a
+/// reconcile reports.
+pub enum Provenance {
+    None,
+    KeyName,
+    KeyStamp,
+}
+
+impl Clone for Provenance {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Provenance {}
+
+/// A lookup sees each write that landed (V19).
+pub open spec fn spec_strong_lookup(lookup: Lookup) -> bool {
+    lookup == Lookup::Strong
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs strong_lookup
+pub fn strong_lookup(lookup: Lookup) -> (r: bool)
+    ensures
+        r == spec_strong_lookup(lookup),
+{
+    match lookup {
+        Lookup::Strong => true,
+        Lookup::None | Lookup::Eventual => false,
+    }
+}
+
+/// A reconcile proved presence by key (V19): the object is at a key name,
+/// or the write that gave the post-call version stamped the key.
+pub open spec fn spec_key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> bool {
+    (provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp
+        && stamp_at_post)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs key_proved
+pub fn key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> (r: bool)
+    ensures
+        r == spec_key_proved(provenance, name_keyed, stamp_at_post),
+{
+    match provenance {
+        Provenance::KeyName => name_keyed,
+        Provenance::KeyStamp => stamp_at_post,
+        Provenance::None => false,
+    }
+}
+
+/// The verdict that the harness keeps for the reconcile of a compensable
+/// call (V19).
+pub open spec fn spec_kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> Verdict {
+    if verdict == Verdict::Landed {
+        Verdict::Landed
+    } else if verdict == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0 {
+        Verdict::NotLanded
+    } else {
+        Verdict::Unknowable
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs kept_verdict
+pub fn kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> (r: Verdict)
+    ensures
+        r == spec_kept_verdict(lookup, verdict, at_v0),
+{
+    match verdict {
+        Verdict::Landed => Verdict::Landed,
+        Verdict::NotLanded => {
+            if strong_lookup(lookup) && at_v0 {
+                Verdict::NotLanded
+            } else {
+                Verdict::Unknowable
+            }
+        }
+        Verdict::Unknowable => Verdict::Unknowable,
+    }
+}
+
+/// The `IfPresent` rule (V19): the token of a reconcile compensates only on
+/// a kept `Landed`, a strong lookup and a proof by key.
+pub open spec fn spec_if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> bool {
+    spec_strong_lookup(lookup) && proved && verdict == Verdict::Landed
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs if_present
+pub fn if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> (r: bool)
+    ensures
+        r == spec_if_present(lookup, verdict, proved),
+{
+    strong_lookup(lookup) && proved && match verdict {
+        Verdict::Landed => true,
+        Verdict::NotLanded | Verdict::Unknowable => false,
+    }
+}
+
+/// A compensation status schedules a readback: a `NotLanded` of a token
+/// with no remote fence.
+pub open spec fn spec_readback_due(status: Compensation, fenced: bool) -> bool {
+    !fenced && status == Compensation::NotLanded
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs readback_due
+pub fn readback_due(status: Compensation, fenced: bool) -> (r: bool)
+    ensures
+        r == spec_readback_due(status, fenced),
+{
+    !fenced && match status {
+        Compensation::NotLanded => true,
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::NeedsAuthorization
+        | Compensation::Refused
+        | Compensation::RefusedOpen
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => false,
+    }
+}
+
+/// V19. `IfPresent` lets a token compensate only on a key-provenance
+/// predicate. Similar content or an id from the result is no provenance, so
+/// a reconcile with no proof by key keeps no token.
+pub proof fn theorem_if_present_needs_a_proof_by_key(
+    lookup: Lookup,
+    verdict: Verdict,
+    provenance: Provenance,
+    name_keyed: bool,
+    stamp_at_post: bool,
+)
+    ensures
+        spec_if_present(lookup, verdict, spec_key_proved(provenance, name_keyed, stamp_at_post))
+            ==> spec_strong_lookup(lookup) && verdict == Verdict::Landed && (
+        (provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp
+            && stamp_at_post)),
+        !spec_if_present(lookup, verdict, spec_key_proved(Provenance::None, name_keyed, stamp_at_post)),
+        !spec_if_present(Lookup::Eventual, verdict, true),
+        !spec_if_present(Lookup::None, verdict, true),
+{
+}
+
+/// V19. A kept `NotLanded` needs a strong lookup at the pre-call state. An
+/// eventually consistent lookup never gives `NotLanded`, and no input lifts
+/// a verdict to `Landed`.
+pub proof fn theorem_a_kept_not_landed_needs_a_strong_lookup_at_v0(
+    lookup: Lookup,
+    verdict: Verdict,
+    at_v0: bool,
+)
+    ensures
+        spec_kept_verdict(lookup, verdict, at_v0) == Verdict::NotLanded ==> verdict
+            == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0,
+        spec_kept_verdict(Lookup::Eventual, verdict, at_v0) != Verdict::NotLanded,
+        spec_kept_verdict(lookup, verdict, at_v0) == Verdict::Landed ==> verdict
+            == Verdict::Landed,
+{
+}
+
+/// V19. An unknown reconcile gives P and escalation. The merge keeps the
+/// kind `Unknown`, which pends under `Enforce`. With no `HarnessVerified`
+/// basis, a shared call then takes the role P.
+pub proof fn theorem_an_unknown_reconcile_gives_p_and_escalation(
+    lookup: Lookup,
+    at_v0: bool,
+    bound: Role,
+    exec: Role,
+    token: bool,
+)
+    requires
+        bound != Role::Local,
+    ensures
+        spec_merge(OutcomeKind::Unknown, spec_kept_verdict(lookup, Verdict::Unknowable, at_v0))
+            == OutcomeKind::Unknown,
+        spec_pends(OutcomeKind::Unknown, RevMode::Enforce),
+        spec_outcome_role(Landed::Unknown, bound, exec, token, false) == Some(Role::P),
+{
+}
+
+/// V19. A landed reconcile that the `IfPresent` rule refuses keeps no
+/// token. With no `HarnessVerified` basis, its C execution role reads as P.
+pub proof fn theorem_a_landed_reconcile_without_a_proof_is_p(lookup: Lookup, bound: Role)
+    ensures
+        spec_outcome_role(
+            Landed::Effect,
+            bound,
+            Role::C,
+            spec_if_present(lookup, Verdict::Landed, false),
+            false,
+        ) == Some(Role::P),
+{
+}
+
+/// Issue #3042. Only a `NotLanded` of an unfenced token schedules a
+/// readback. A fenced token gives `Fenced`, so it needs none.
+pub proof fn theorem_only_an_unfenced_not_landed_schedules_a_readback(
+    status: Compensation,
+    fenced: bool,
+)
+    ensures
+        spec_readback_due(status, fenced) ==> status == Compensation::NotLanded && !fenced,
+        !spec_readback_due(status, true),
+{
+}
+
+/// V24. The bound of a token that the harness keeps (issues #3033 and
+/// #3047). It is the lower of the tool bound and `anchor + window`, and
+/// the sum saturates. A window of zero or less keeps no token.
+pub open spec fn spec_undo_valid_until(tool: Option<i64>, anchor: i64, window: i64) -> Option<i64> {
+    if window <= 0 {
+        None
+    } else {
+        let horizon: i64 = if anchor as int + window as int > i64::MAX as int {
+            i64::MAX
+        } else {
+            (anchor + window) as i64
+        };
+        match tool {
+            Some(bound) => if bound < horizon {
+                Some(bound)
+            } else {
+                Some(horizon)
+            },
+            None => Some(horizon),
+        }
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs undo_valid_until
+pub fn undo_valid_until(tool: Option<i64>, anchor: i64, window: i64) -> (r: Option<i64>)
+    ensures
+        r == spec_undo_valid_until(tool, anchor, window),
+{
+    if window <= 0 {
+        return None;
+    }
+    let horizon = if anchor > i64::MAX - window {
+        i64::MAX
+    } else {
+        anchor + window
+    };
+    match tool {
+        Some(bound) if bound < horizon => Some(bound),
+        Some(_) | None => Some(horizon),
+    }
+}
+
+/// V24. A token keeps a `Remote` copy only with an expiry at or before its
+/// bound (issue #3047).
+pub open spec fn spec_remote_expiry_kept(expiry: Option<i64>, valid_until: i64) -> bool {
+    match expiry {
+        Some(at) => at <= valid_until,
+        None => false,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs remote_expiry_kept
+pub fn remote_expiry_kept(expiry: Option<i64>, valid_until: i64) -> (r: bool)
+    ensures
+        r == spec_remote_expiry_kept(expiry, valid_until),
+{
+    match expiry {
+        Some(at) => at <= valid_until,
+        None => false,
+    }
+}
+
+/// V24. The clamp never raises a tool bound, and never passes `anchor +
+/// window`. A window of zero or less keeps no token (issue #3033).
+pub proof fn theorem_the_clamp_never_raises_a_tool_bound(
+    tool: Option<i64>,
+    anchor: i64,
+    window: i64,
+)
+    ensures
+        window <= 0 ==> spec_undo_valid_until(tool, anchor, window) == None::<i64>,
+        window > 0 ==> spec_undo_valid_until(tool, anchor, window) is Some,
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> kept as int
+            <= anchor as int + window as int,
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (tool matches Some(
+            bound,
+        ) ==> kept <= bound),
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (tool == Some(kept)
+            || kept == i64::MAX || kept as int == anchor as int + window as int),
+{
+}
+
+/// V24. A kept copy never outlives its token, and a copy with no expiry is
+/// never kept (issue #3047).
+pub proof fn theorem_a_kept_copy_never_outlives_its_token(expiry: Option<i64>, valid_until: i64)
+    ensures
+        spec_remote_expiry_kept(expiry, valid_until) ==> (expiry matches Some(at) && at
+            <= valid_until),
+        !spec_remote_expiry_kept(None, valid_until),
+{
+}
+
+/// V24. A copy that the clamped token keeps expires no later than `anchor +
+/// window`. So the undo window bounds the life of each remote copy. An
+/// erasure that cannot reach the copy waits at most that long (issues
+/// #3033 and #3047).
+pub proof fn theorem_the_window_bounds_each_kept_copy(
+    tool: Option<i64>,
+    anchor: i64,
+    window: i64,
+    expiry: Option<i64>,
+)
+    ensures
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (
+        spec_remote_expiry_kept(expiry, kept) ==> (expiry matches Some(at) && at as int
+            <= anchor as int + window as int)),
+{
+}
+
+/// A post-terminal undo may act on the tree of this root (V21, issue
+/// #3048).
+pub open spec fn spec_root_undoable(
+    terminal: bool,
+    continued: bool,
+    migrated: bool,
+    durable: bool,
+) -> bool {
+    terminal && !continued && !migrated && !durable
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs root_undoable
+pub fn root_undoable(terminal: bool, continued: bool, migrated: bool, durable: bool) -> (r: bool)
+    ensures
+        r == spec_root_undoable(terminal, continued, migrated, durable),
+{
+    terminal && !continued && !migrated && !durable
+}
+
+/// A post-terminal undo admits this token (V21, issue #3048).
+pub open spec fn spec_token_undoable(
+    unit_open: bool,
+    state: TokenState,
+    valid_until: Option<i64>,
+    now: i64,
+) -> bool {
+    unit_open && state == TokenState::Open && (valid_until matches Some(until) && until > now)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs token_undoable
+pub fn token_undoable(unit_open: bool, state: TokenState, valid_until_ms: Option<i64>, now_ms: i64) -> (r:
+    bool)
+    ensures
+        r == spec_token_undoable(unit_open, state, valid_until_ms, now_ms),
+{
+    unit_open && match state {
+        TokenState::Open => match valid_until_ms {
+            Some(until) => until > now_ms,
+            None => false,
+        },
+        TokenState::Settled => false,
+    }
+}
+
+/// V21. Admission refuses a root that is not terminal, a root that
+/// continued as new or moved shards, and a durable agent. Only a root that
+/// ended for good admits.
+pub proof fn theorem_admission_refuses_a_live_continued_or_durable_root(
+    terminal: bool,
+    continued: bool,
+    migrated: bool,
+    durable: bool,
+)
+    ensures
+        !spec_root_undoable(false, continued, migrated, durable),
+        !spec_root_undoable(terminal, true, migrated, durable),
+        !spec_root_undoable(terminal, continued, true, durable),
+        !spec_root_undoable(terminal, continued, migrated, true),
+        spec_root_undoable(true, false, false, false),
+{
+}
+
+/// V21. Admission refuses a token of a committed unit, a token whose bound
+/// is absent or past, and a token that an earlier status settled.
+pub proof fn theorem_admission_refuses_a_committed_unbounded_or_settled_token(
+    unit_open: bool,
+    state: TokenState,
+    valid_until: Option<i64>,
+    now: i64,
+)
+    ensures
+        !spec_token_undoable(false, state, valid_until, now),
+        !spec_token_undoable(unit_open, state, None, now),
+        !spec_token_undoable(unit_open, TokenState::Settled, valid_until, now),
+        valid_until matches Some(until) && until <= now ==> !spec_token_undoable(
+            unit_open,
+            state,
+            valid_until,
+            now,
+        ),
+        spec_token_undoable(unit_open, state, valid_until, now) ==> (valid_until matches Some(
+            until,
+        ) && until > now),
+{
+}
+
+/// V20 and V21. A token that admission takes after the fold of every
+/// earlier run is open in that fold. A token that any earlier status
+/// settled is never admitted again, so a restart of the compensation run
+/// compensates no token twice.
+pub proof fn theorem_a_restart_takes_no_settled_token(
+    earlier: Seq<Compensation>,
+    i: int,
+    valid_until: Option<i64>,
+    now: i64,
+)
+    requires
+        0 <= i < earlier.len(),
+        spec_settles(earlier[i]),
+    ensures
+        !spec_token_undoable(true, spec_fold_tokens(TokenState::Open, earlier), valid_until, now),
+{
+    theorem_one_settling_status_settles_the_whole_fold(TokenState::Open, earlier, i);
+}
+
+/// The class that the recorder keeps from phase 3 on (V23, issue #3052).
+/// A held undo or a tool that compensates keeps a class below
+/// `Irreversible`. Without either it is the clamp.
+pub open spec fn spec_lift(class: Reversibility, verified: bool, compensable: bool) -> Reversibility {
+    spec_clamp(class, verified || compensable)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs lift
+pub fn lift(class: Reversibility, verified: bool, compensable: bool) -> (r: Reversibility)
+    ensures
+        r == spec_lift(class, verified, compensable),
+{
+    clamp(class, verified || compensable)
+}
+
+/// The class that pivot accounting accepts for a captured call (V23,
+/// issue #3052). Only an enforced precondition lowers the bound, and
+/// only to the captured class.
+pub open spec fn spec_accepted_class(
+    bound: Reversibility,
+    captured: Reversibility,
+    enforced: bool,
+) -> Reversibility {
+    if enforced && bound != Reversibility::Unknown && spec_class_rank(captured)
+        < spec_class_rank(bound) {
+        captured
+    } else {
+        bound
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs accepted_class
+pub fn accepted_class(bound: Reversibility, captured: Reversibility, enforced: bool) -> (r:
+    Reversibility)
+    ensures
+        r == spec_accepted_class(bound, captured, enforced),
+{
+    let known = !matches!(bound, Reversibility::Unknown);
+    if enforced && known && captured.rank() < bound.rank() {
+        captured
+    } else {
+        bound
+    }
+}
+
+/// Whether a tool gets the basis `HarnessVerified` (V23, issue #3052).
+pub open spec fn spec_harness_verified(listed: bool, confined: bool, workspace: bool) -> bool {
+    confined || (listed && !workspace)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs harness_verified
+pub fn harness_verified(listed: bool, confined: bool, workspace: bool) -> (r: bool)
+    ensures
+        r == spec_harness_verified(listed, confined, workspace),
+{
+    confined || (listed && !workspace)
+}
+
+/// The class of a call with an undo bound at the time `t` (V24, issue
+/// #3052). From the bound on, and with no bound, a known class reads as
+/// `Irreversible`.
+pub open spec fn spec_rev_at(class: Reversibility, valid_until: Option<i64>, t: i64) -> Reversibility {
+    match valid_until {
+        Some(until) => if t < until {
+            class
+        } else {
+            spec_clamp(class, false)
+        },
+        None => spec_clamp(class, false),
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs rev_at
+pub fn rev_at(class: Reversibility, valid_until: Option<i64>, t: i64) -> (r: Reversibility)
+    ensures
+        r == spec_rev_at(class, valid_until, t),
+{
+    match valid_until {
+        Some(until) if t < until => class,
+        Some(_) | None => match class {
+            Reversibility::Unknown => Reversibility::Unknown,
+            Reversibility::Clean | Reversibility::Residue | Reversibility::Irreversible => {
+                Reversibility::Irreversible
+            }
+        },
+    }
+}
+
+/// The role of a recorded class in a run that read it under the lift or
+/// not (issue #3052). A lifted run reads the recorded bound with no second
+/// clamp. Local still needs a confined or a verified call.
+pub open spec fn spec_lifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    lifted: bool,
+    confined: bool,
+    retriable: bool,
+) -> Role {
+    let c = spec_clamp(class, verified || lifted);
+    if c == Reversibility::Unknown {
+        Role::P
+    } else if spec_local(scope, verified, confined) {
+        Role::Local
+    } else if c == Reversibility::Clean || c == Reversibility::Residue {
+        Role::C
+    } else if retriable {
+        Role::R
+    } else {
+        Role::P
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs lifted_role
+pub fn lifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    lifted: bool,
+    confined: bool,
+    retriable: bool,
+) -> (r: Role)
+    ensures
+        r == spec_lifted_role(scope, class, verified, lifted, confined, retriable),
+{
+    let local = scope_rank(scope) <= 1 && (confined || verified);
+    match clamp(class, verified || lifted) {
+        Reversibility::Unknown => Role::P,
+        Reversibility::Clean | Reversibility::Residue => {
+            if local {
+                Role::Local
+            } else {
+                Role::C
+            }
+        }
+        Reversibility::Irreversible => {
+            if local {
+                Role::Local
+            } else if retriable {
+                Role::R
+            } else {
+                Role::P
+            }
+        }
+    }
+}
+
+/// V23. The lift is the clamp without a held undo and without a tool that
+/// compensates. With either, it keeps the class as declared.
+pub proof fn theorem_the_lift_is_the_clamp_without_a_held_undo(
+    class: Reversibility,
+    verified: bool,
+    compensable: bool,
+)
+    ensures
+        spec_lift(class, verified, false) == spec_clamp(class, verified),
+        verified || compensable ==> spec_lift(class, verified, compensable) == class,
+        spec_class_rank(spec_lift(class, verified, compensable)) <= spec_class_rank(
+            spec_clamp(class, verified),
+        ),
+        spec_class_rank(class) <= spec_class_rank(spec_lift(class, verified, compensable)),
+{
+}
+
+/// V23. Pivot accounting accepts a class at most at the bound. Only an
+/// enforced precondition lowers it, only to the captured class, and never
+/// from `Unknown`.
+pub proof fn theorem_only_an_enforced_precondition_lowers_a_class(
+    bound: Reversibility,
+    captured: Reversibility,
+    enforced: bool,
+)
+    ensures
+        spec_class_rank(spec_accepted_class(bound, captured, enforced)) <= spec_class_rank(bound),
+        !enforced ==> spec_accepted_class(bound, captured, enforced) == bound,
+        spec_accepted_class(Reversibility::Unknown, captured, enforced) == Reversibility::Unknown,
+        spec_accepted_class(bound, captured, enforced) == bound || spec_accepted_class(
+            bound,
+            captured,
+            enforced,
+        ) == captured,
+{
+}
+
+/// V23. An unconfined workspace tool never gets `HarnessVerified`, so its
+/// class below `Irreversible` counts only through `compensates()`. A
+/// confined tool always gets it.
+pub proof fn theorem_an_unconfined_workspace_tool_is_not_harness_verified(listed: bool)
+    ensures
+        !spec_harness_verified(listed, false, true),
+        spec_harness_verified(listed, true, true),
+        spec_harness_verified(true, false, false),
+        !spec_harness_verified(false, false, false),
+{
+}
+
+/// V23. A run that is not lifted reads each role as before phase 3. In a
+/// lifted run, a C role needs a class below `Irreversible`. Without a held
+/// undo or `compensates()` the recorder raised that class, so the call
+/// reads as R or P.
+pub proof fn theorem_the_lift_changes_no_unlifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    compensable: bool,
+    confined: bool,
+    retriable: bool,
+)
+    ensures
+        spec_lifted_role(scope, class, verified, false, confined, retriable) == spec_role(
+            scope,
+            class,
+            verified,
+            confined,
+            retriable,
+        ),
+        spec_lifted_role(
+            scope,
+            spec_lift(class, verified, compensable),
+            verified,
+            true,
+            confined,
+            retriable,
+        ) == Role::C ==> (verified || compensable) && class != Reversibility::Unknown
+            && class != Reversibility::Irreversible,
+{
+}
+
+/// V24. The class of a token never falls as time passes. Before its bound
+/// it is its own class. From the bound on, and with no bound, a known
+/// class is `Irreversible`.
+pub proof fn theorem_the_class_at_a_time_never_falls(
+    class: Reversibility,
+    valid_until: Option<i64>,
+    t: i64,
+    u: i64,
+)
+    requires
+        t <= u,
+    ensures
+        spec_class_rank(spec_rev_at(class, valid_until, t)) <= spec_class_rank(
+            spec_rev_at(class, valid_until, u),
+        ),
+        valid_until matches Some(until) && t < until ==> spec_rev_at(class, valid_until, t)
+            == class,
+        valid_until matches Some(until) && until <= t ==> spec_rev_at(class, valid_until, t)
+            == spec_clamp(class, false),
+        spec_rev_at(class, None, t) == spec_clamp(class, false),
+{
 }
 
 } // verus!

@@ -420,6 +420,8 @@ fn turn(text: &str) -> Value {
         cost_usd_micros: None,
         classes: Vec::new(),
         waived: Vec::new(),
+        captures: Vec::new(),
+        compensates: Vec::new(),
     })
     .unwrap()
 }

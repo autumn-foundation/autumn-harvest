@@ -10,6 +10,7 @@ mod activity_ops;
 mod activity_pause;
 mod admin_status;
 mod agent_answers;
+mod agent_compensation;
 mod audit_export;
 mod audit_list;
 mod auth;
@@ -95,6 +96,11 @@ pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
 #[cfg(feature = "sqlite")]
 pub(crate) use agent_answers::{
     INVALID_IDEMPOTENCY_KEY, audited_route, bad_answer, decode_answer_payload, refuse_answer_kind,
+};
+pub use agent_compensation::INVALID_UNDO_REQUEST;
+#[cfg(feature = "sqlite")]
+pub(crate) use agent_compensation::{
+    bad_tree_request, compensation_input, decode_tree_request, not_a_root,
 };
 pub(crate) use audit_list::audit_context;
 pub use audit_list::run_batch_executor_once;

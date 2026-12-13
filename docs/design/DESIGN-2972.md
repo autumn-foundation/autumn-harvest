@@ -409,6 +409,14 @@ pub struct CallClass {
   `Irreversible`. The clamp covers the swarm `Residue` rows of the built-in
   declarations in the [phase 0 record][p0]. The clamp binds phases 0 to 2.
   The [phase 3 record][p3] lifts it.
+- Status (#3052): the clamp has lifted. The lift applies in a run that
+  passed the `agent_reversibility_compensation` patch, on a worker whose
+  undo window is above zero. Any other run keeps the clamp, so its bytes
+  stay as before. A kept class below `Irreversible` is a C step and
+  records no R eligibility. Only a precondition that the target enforced
+  lowers the class of a captured call (V23). A shared call that declared a
+  class below `Irreversible` that the lift did not keep, and ran with no
+  token, is a violation (R19). A read and a trusted R call claim no undo.
 - `HarnessVerified` needs `confinement().is_some()`, or a harness built-in
   on the fixed list of the built-in declarations in the
   [phase 0 record][p0]. An app tool never gets it.
@@ -462,8 +470,10 @@ its rows, defaults and notes:
 - [phase 2][p2]: `reconciles` and `reconcile`, `Reconciled`, the opaque
   `Classified` and `UndoToken`, `ErrorKind::Refused`, and
   `ToolContext.attempt` and `ToolContext.approval`;
-- [phase 3][p3]: `compensates`, `captures`, `classify`, `execute_effect` and
-  `compensate`, and the `ToolContext` precondition and keys.
+- [phase 3][p3]: `compensates`, `captures`, `classify`, `execute_effect`,
+  `compensate`, `key_placement`, `fence`, `fence_case`,
+  `discards_before_image` and `discard_before_image`, and the `ToolContext`
+  precondition, keys (`fence_key` included) and undo deadline.
 
 ### 1.3 Wire shapes
 
@@ -487,6 +497,8 @@ variant.
 | `ToolOutcome` | `kind: Option<OutcomeKind>`, `unknown: Option<UnknownOutcome>` | workflow | 2 |
 | `ToolOutcome` | `class: Option<CallClass>`, `residue: Vec<Residue>`, `irreversible: Vec<IrreversibleEffect>` | workflow | 1 |
 | `ToolOutcome` | `undo: Option<Box<UndoToken>>`; `Reconciled::Landed.undo` has the same type | workflow | 3 |
+| `ToolOutcome` | `violations: Vec<Violation>`, set only by `agent_tool_effect` (#3037) | workflow | 3 |
+| `ModelTurn` | `captures: Vec<u32>` (#3036), `compensates: Vec<u32>` (#3037) | workflow | 3 |
 | `ReconcileRequest` | `call`, `unknown` (phase 2); `capture: Option<Classified>` (phase 3) | `agent_tool_reconcile` | 2, 3 |
 | `AgentTask` | `attended: bool`, `reversibility: Option<RevMode>`, `waivers: Box<[Waiver]>` | workflow | 1 |
 | `AgentProfile` | `reversibility: Option<RevMode>`, `waivers: Vec<Waiver>` | profile read | 1 |
@@ -1536,7 +1548,7 @@ The mode rules of #2983:
 | Mode | Behaviour |
 |---|---|
 | `Off` | Today's behaviour. Every old history replays as `Off`. |
-| `Shadow` | Computes classes, cells, pivot state and the pending set. Records would-be Ask and Deny counts, violations and unclassified outcomes. Treats a would-be Ask as approved. Changes nothing. |
+| `Shadow` | Computes classes, cells, pivot state and the pending set. Records would-be Ask and Deny counts, violations and unclassified outcomes. Treats a would-be Ask as approved. Under the phase 3 patch it records the patch marker only: no capture, no guarded write, no token, no registry and no compensation, and its classes keep the clamp ([phase 3 record][p3], "Decision (Shadow mode)"). Changes no other decision. |
 | `Enforce` | Adds the table layer, the pivot rule, the pending gate, the reconcile, the fan-out bound of 1 and the speculative rule. Denies a turn with no `classes` with "call the tool again". |
 | `Unknown` | A mode of a newer release. It is never a ceiling. A recorded `Unknown` fails the workflow task through M7. An activity reads it as its strictest mode. |
 
@@ -1682,7 +1694,7 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 | 0 | [Agree the types][p0] | The types, the built-in declarations and the pure kernel | V1 to V6, the wire and kernel unit tests, the declaration table test and `reversibility_docs.rs` | ADR 0023, these records, a changelog fragment, the guide section, the phase 0 Tool API rows, the startup lint | landed |
 | 1 | [Shadow first][p1] | Classes, the table layer, the mode, units, waivers, `attended`, the fan-out bound and the speculative rule | V7 to V10 and the `Shadow` test rows of phase 1 | `ModelTurn.classes`, the activity re-check, the patch and vocab, unit state, the shadow counters and a guide section; `Shadow` only | landed |
 | 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | landed |
-| 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | not started |
+| 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | landed |
 | 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | not started |
 | 5 | [Write ledger export][p5] | The opt-in export, Postgres only | The phase 5 test row | The export, its own Postgres migration and its Ledger profiles | not started |
 
@@ -1704,7 +1716,8 @@ This record keeps the cross-cutting questions. The other questions keep
 their numbers and live in the phase records:
 
 - 1 to 7: the [phase 2 record][p2];
-- 9 to 15, 23 and 24: the [phase 3 record][p3];
+- 9 to 15, 23 and 24: the [phase 3 record][p3]. #3033 closed 10, and
+  #3034 closed 12;
 - 17, 18, 20 and 21: the [phase 1 record][p1]. #2981 closed 20, and
   #2982 closed 21 in [section 1.3](#13-wire-shapes). #2994 narrowed 18;
 - 19 and 22: the [phase 0 record][p0]. #2980 closed 22;

@@ -188,6 +188,25 @@ pub struct RevTurn {
     /// Whether the run is speculative. A default of `false` would be the
     /// lax reading, so the field is required.
     pub speculative: bool,
+    /// Whether phase 3 acts in the run: it passed the phase 3 patch under
+    /// `Enforce` (issues #3036 and #3052). The activity then lifts the
+    /// class clamp and records the calls whose tool captures, in
+    /// `ModelTurn.captures`.
+    ///
+    /// It is a later field, so it takes `serde(default)`. Any other run
+    /// writes no field, so its turn keeps its request bytes. A `Shadow` run
+    /// is one of them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compensation: bool,
+}
+
+/// Whether `value` is `false`. A field that is `false` writes no bytes.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the field by reference"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The phase of a unit, as a follow-up seed records it.
@@ -675,7 +694,23 @@ mod tests {
             attended: false,
             waivers: Box::new([]),
             speculative: false,
+            compensation: false,
         }
+    }
+
+    /// Issue #3036. The phase 3 flag is a later field. Unset, it writes no
+    /// bytes, and a turn with no field decodes it as `false`.
+    #[test]
+    fn the_compensation_flag_writes_only_when_set() {
+        let off = sample_turn();
+        assert!(encode(&off).get("compensation").is_none());
+        let on = RevTurn {
+            compensation: true,
+            ..sample_turn()
+        };
+        let wire = encode(&on);
+        assert_eq!(wire["compensation"], json!(true));
+        assert_eq!(decode::<RevTurn>(wire), on);
     }
 
     #[test]

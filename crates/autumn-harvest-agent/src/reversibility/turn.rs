@@ -27,7 +27,7 @@ use autumn_harvest::time::Timestamp;
 
 use super::kernel::{self, Gate, Gated};
 use super::{
-    Basis, CallClass, RevCounters, RevMode, RevRun, Reversibility, Waiver, declared_class,
+    Basis, CallClass, Fence, RevCounters, RevMode, RevRun, Reversibility, Waiver, declared_class,
     demoted_class, waiver_live,
 };
 use crate::harness::strictest;
@@ -77,6 +77,10 @@ pub struct Modifiers {
     pub waived: bool,
     /// A person attends the task.
     pub attended: bool,
+    /// Phase 3 acts in the run (`RevRun::acts`), so its recorder applied the lift
+    /// (issue #3052). The cell then reads the recorded class as the bound,
+    /// with no second clamp.
+    pub lifted: bool,
 }
 
 /// The class that the model-turn activity records for a call to `tool`.
@@ -84,8 +88,31 @@ pub struct Modifiers {
 ///
 /// The bound is the declared class after the kernel clamp. When the clamp
 /// raises it, `declared` keeps the declaration for the counters. Each value
-/// is then clamped to `vocab`.
+/// is then clamped to `vocab`. It is [`recorded_class_in`] with no lift.
 pub fn recorded_class(tool: Option<&dyn Tool>, vocab: u32) -> CallClass {
+    recorded_class_in(tool, vocab, false)
+}
+
+/// The class that an activity records for a call to `tool`, under the lift
+/// of phase 3 when `lift` holds (issue #3052).
+///
+/// `lift` holds in a run where phase 3 acts, on a worker whose
+/// undo window is above zero. A window of zero keeps the clamp.
+///
+/// - Without the lift the bound is the class after [`kernel::clamp`].
+/// - With it the bound is the class after [`kernel::lift`]. A class below
+///   `Irreversible` counts when the harness holds the undo, or when the
+///   tool compensates. Any other class reads as `Irreversible`.
+/// - A compensable target outside the workspace is `Clean` only with a
+///   remote fence that its capture can bind ([`kernel::fenced_class`]).
+///   Otherwise it reads as `Residue`.
+/// - A kept class below `Irreversible` is a C step, never an R step. So the
+///   class records no R eligibility. The memory store tool leaves the
+///   trusted R list this way (phase 0 record, section 5.4).
+///
+/// When the bound differs from the declaration, `declared` keeps the
+/// declaration for the counters. Each value is then clamped to `vocab`.
+pub fn recorded_class_in(tool: Option<&dyn Tool>, vocab: u32, lift: bool) -> CallClass {
     let Some(tool) = tool else {
         return emit_class(
             CallClass::new(
@@ -97,7 +124,28 @@ pub fn recorded_class(tool: Option<&dyn Tool>, vocab: u32) -> CallClass {
         );
     };
     let mut class = declared_class(tool);
-    let bound = kernel::clamp(class.class, kernel::verified(&class.basis));
+    let verified = kernel::verified(&class.basis);
+    let bound = if lift {
+        let compensable = tool.compensates();
+        let kept = kernel::lift(class.class, verified, compensable);
+        let remote = compensable && !verified && !tool.uses_workspace();
+        let fence = if tool.captures() {
+            tool.fence()
+        } else {
+            Fence::None
+        };
+        let bound = if remote {
+            kernel::fenced_class(kept, fence)
+        } else {
+            kept
+        };
+        if bound.rank() < Reversibility::Irreversible.rank() {
+            class.retriable = false;
+        }
+        bound
+    } else {
+        kernel::clamp(class.class, verified)
+    };
     if bound != class.class {
         class.declared = Some(class.class);
         class.class = bound;
@@ -147,7 +195,7 @@ fn known(class: &CallClass, vocab: u32) -> bool {
 /// Phase 1 has no operator Deny of a cell, so the term never denies yet.
 pub const fn table_term(class: &CallClass, modifiers: Modifiers) -> Gate {
     kernel::cell_gate(
-        kernel::gated_class(Some(class)),
+        kernel::gated_in(Some(class), modifiers.lifted),
         !modifiers.waived,
         !modifiers.attended,
         false,
@@ -164,15 +212,17 @@ pub const fn table_term(class: &CallClass, modifiers: Modifiers) -> Gate {
 ///   recorded answer, so replay never reads a clock.
 /// - The answer is true only when the waiver changes term 1 from Ask to
 ///   Allow. So `attended` that already lowers a cell leaves no index.
+/// - `lifted` holds in a run where phase 3 acts. The cell then
+///   reads the recorded class as the bound (issue #3052).
 pub fn waived(
     tool: &str,
     class: &CallClass,
     registered: bool,
     waivers: &[Waiver],
-    attended: bool,
+    (attended, lifted): (bool, bool),
     now: Timestamp,
 ) -> bool {
-    let gated = kernel::gated_class(Some(class));
+    let gated = kernel::gated_in(Some(class), lifted);
     let matched = registered
         && waivers
             .iter()
@@ -180,10 +230,12 @@ pub fn waived(
     let without = Modifiers {
         waived: false,
         attended,
+        lifted,
     };
     let with = Modifiers {
         waived: true,
         attended,
+        lifted,
     };
     matched && table_term(class, without) == Gate::Ask && table_term(class, with) == Gate::Allow
 }
@@ -197,8 +249,11 @@ pub fn waived(
 /// cell reads "an" (issue #3030). Only an `Enforce` turn records this text.
 /// No released ceiling allows `Enforce`, so no stored history holds the old
 /// text.
-pub fn table_decision(gate: Gate, class: &CallClass) -> ToolDecision {
-    let cell = match kernel::gated_class(Some(class)) {
+///
+/// `lifted` holds in a run where phase 3 acts, so the reason
+/// names the recorded bound (issue #3052).
+pub fn table_decision(gate: Gate, class: &CallClass, lifted: bool) -> ToolDecision {
+    let cell = match kernel::gated_in(Some(class), lifted) {
         Gated::Known(cell) => {
             let scope = cell.scope.as_str();
             let article = if scope.starts_with(['a', 'e', 'i', 'o', 'u']) {
@@ -248,7 +303,10 @@ pub fn with_table(
     modifiers: Modifiers,
 ) -> ToolDecision {
     match acting(mode) {
-        RevMode::Enforce => strictest(app, table_decision(table_term(class, modifiers), class)),
+        RevMode::Enforce => strictest(
+            app,
+            table_decision(table_term(class, modifiers), class, modifiers.lifted),
+        ),
         RevMode::Off | RevMode::Shadow | RevMode::Unknown => app,
     }
 }
@@ -390,27 +448,31 @@ pub fn read_turn(
         // reads the demoted class.
         rev.add_call(Some(read.base), attended);
         let class = read.gated();
-        let term = table_term(class, modifiers_at(turn, own.gates(), at, attended));
+        let lifted = run.acts();
+        let term = table_term(
+            class,
+            modifiers_at(turn, own.gates(), at, (attended, lifted)),
+        );
         let added = if enforce && !own.gates() {
-            term != Gate::Allow && recorded == table_decision(term, class)
+            term != Gate::Allow && recorded == table_decision(term, class, lifted)
         } else {
             term.rank() > gate_of(&recorded).rank()
         };
-        let refusal = Refusal::of(rules, &read);
+        let refusal = Refusal::of(rules, &read, lifted);
         // Under `Enforce` the activity denies a call of a speculative run
         // itself. That Deny is term 3, not an app Deny.
         let denied = gate_of(&recorded) == Gate::Deny && recorded != speculative_deny();
         if added && term == Gate::Deny {
-            rev.add_load(term, kernel::gated_class(Some(class)));
+            rev.add_load(term, kernel::gated_in(Some(class), lifted));
         } else if refusal.speculative && !denied {
             rev.speculative_refusals = rev.speculative_refusals.saturating_add(1);
         } else if refusal.receiver && !denied {
             rev.receiver_refusals = rev.receiver_refusals.saturating_add(1);
         } else if added {
-            rev.add_load(term, kernel::gated_class(Some(class)));
+            rev.add_load(term, kernel::gated_in(Some(class), lifted));
         }
         let decision = if own.gates() {
-            strictest(recorded, table_decision(term, class))
+            strictest(recorded, table_decision(term, class, lifted))
         } else {
             recorded
         };
@@ -445,14 +507,16 @@ impl Refusal {
     ///   before the demotion, which would refuse nothing.
     /// - The receiver rule reads the role of the gated class. A demoted tool
     ///   is P, so the rule refuses it when its own scope is `Internal`.
-    fn of(rules: RunRules, read: &Read<'_>) -> Self {
+    ///   `lifted` holds in a run where phase 3 acts (issue
+    ///   #3052).
+    fn of(rules: RunRules, read: &Read<'_>, lifted: bool) -> Self {
         let gated = read.gated();
         Self {
             speculative: speculative(rules.speculative, gated),
             receiver: kernel::receiver_refuses(
                 rules.read_only_mandate,
                 read.base.scope,
-                kernel::role_of(Some(gated)),
+                kernel::role_in(Some(gated), lifted),
             ),
         }
     }
@@ -499,14 +563,19 @@ impl Refusal {
 /// in a run with `rules`, or `None` (issues #3007 and #3008).
 ///
 /// `demoted` holds for a call of a demoted tool. Its rules then read as
-/// [`read_turn`] reads them.
+/// [`read_turn`] reads them. `lifted` holds in a run that passed the phase
+/// 3 patch (issue #3052).
 #[must_use]
-pub fn run_rule(rules: RunRules, class: &CallClass, demoted: bool) -> Option<&'static str> {
+pub fn run_rule(
+    rules: RunRules,
+    class: &CallClass,
+    (demoted, lifted): (bool, bool),
+) -> Option<&'static str> {
     let read = Read {
         base: class,
         demoted: demoted.then(|| demoted_class(Some(class))),
     };
-    Refusal::of(rules, &read).reason()
+    Refusal::of(rules, &read, lifted).reason()
 }
 
 /// What the workflow knows of one call beyond the record of the turn.
@@ -562,9 +631,18 @@ impl<'a> Read<'a> {
 ///
 /// The activity matches no waiver for a call that the workflow gates
 /// itself, so an index there lowers nothing.
-fn modifiers_at(turn: &ModelTurn, own: bool, at: usize, attended: bool) -> Modifiers {
+fn modifiers_at(
+    turn: &ModelTurn,
+    own: bool,
+    at: usize,
+    (attended, lifted): (bool, bool),
+) -> Modifiers {
     let waived = !own && u32::try_from(at).is_ok_and(|index| turn.waived.contains(&index));
-    Modifiers { waived, attended }
+    Modifiers {
+        waived,
+        attended,
+        lifted,
+    }
 }
 
 /// The bound of one call of a recorded turn: what the pivot rule reads
@@ -605,15 +683,19 @@ pub fn bounds(
         .enumerate()
         .map(|(at, own)| {
             let read = Read::at(turn, own, classified, at);
+            let lifted = run.acts();
             let table = read.as_ref().map_or(Gate::Ask, |read| {
-                table_term(read.gated(), modifiers_at(turn, own.gates(), at, attended))
+                table_term(
+                    read.gated(),
+                    modifiers_at(turn, own.gates(), at, (attended, lifted)),
+                )
             });
             Bound {
                 class: read.as_ref().map(|read| read.gated().clone()),
                 table,
                 refused: read
                     .as_ref()
-                    .is_some_and(|read| Refusal::of(rules, read).any()),
+                    .is_some_and(|read| Refusal::of(rules, read, lifted).any()),
             }
         })
         .collect()
@@ -653,12 +735,14 @@ mod tests {
         mode: RevMode::Shadow,
         vocab: 1,
         unknown_outcome: false,
+        compensation: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
         unknown_outcome: false,
+        compensation: false,
     };
 
     /// The table of section 1.4 of the hub, as data. Rows are the known
@@ -784,7 +868,7 @@ mod tests {
                             "{call:?} {gate:?}"
                         );
                         let want = if table.rank() > gate.rank() {
-                            table_decision(table, &call)
+                            table_decision(table, &call, false)
                         } else {
                             app(gate)
                         };
@@ -914,7 +998,7 @@ mod tests {
         assert_eq!(
             out,
             Some(vec![
-                table_decision(Gate::Ask, &durable),
+                table_decision(Gate::Ask, &durable, false),
                 ToolDecision::Allow
             ])
         );
@@ -935,7 +1019,7 @@ mod tests {
         );
         assert_eq!(
             out.and_then(|decisions| decisions.into_iter().next()),
-            Some(table_decision(Gate::Ask, &durable))
+            Some(table_decision(Gate::Ask, &durable, false))
         );
         assert_eq!(rev.would_ask, cells("internal_irreversible"));
     }
@@ -985,7 +1069,7 @@ mod tests {
     fn the_table_reason_takes_the_article_of_the_scope() {
         let reason = |scope, gate| {
             let class = CallClass::new(scope, Reversibility::Irreversible, Basis::Declared);
-            match table_decision(gate, &class) {
+            match table_decision(gate, &class, false) {
                 ToolDecision::RequireApproval { reason } | ToolDecision::Deny { reason } => reason,
                 ToolDecision::Allow => String::new(),
             }
@@ -1236,16 +1320,21 @@ mod tests {
             Basis::HarnessVerified,
         );
         let none: [Waiver; 0] = [];
+        // The waiver of `save` on `class`, read with no lift.
+        let save = |class: &CallClass, registered: bool, list: &[Waiver], person: bool| {
+            waived("save", class, registered, list, (person, false), now)
+        };
         let unattended = Modifiers::default();
         let attended = Modifiers {
             waived: false,
             attended: true,
+            lifted: false,
         };
 
         // Attended `(Write, Residue)` is Allow, unattended is Ask.
         assert_eq!(table_term(&residue, unattended), Gate::Ask);
         assert_eq!(table_term(&residue, attended), Gate::Allow);
-        assert!(!waived("save", &residue, true, &none, true, now));
+        assert!(!save(&residue, true, &none, true));
         // Attended `(Write, Irreversible)` stays Ask.
         assert_eq!(table_term(&irreversible, attended), Gate::Ask);
         let enforce = with_table(
@@ -1254,7 +1343,7 @@ mod tests {
             &irreversible,
             attended,
         );
-        assert_eq!(enforce, table_decision(Gate::Ask, &irreversible));
+        assert_eq!(enforce, table_decision(Gate::Ask, &irreversible, false));
 
         // A waiver on the exact gated cell lowers it, attended or not.
         let own = [native(
@@ -1263,11 +1352,12 @@ mod tests {
             Reversibility::Irreversible,
         )];
         for person in [false, true] {
-            assert!(waived("save", &irreversible, true, &own, person, now));
+            assert!(save(&irreversible, true, &own, person));
         }
         let lowered = Modifiers {
             waived: true,
             attended: true,
+            lifted: false,
         };
         assert_eq!(table_term(&irreversible, lowered), Gate::Allow);
         assert_eq!(
@@ -1282,8 +1372,8 @@ mod tests {
         // Attended already lowers the `Residue` cell, so a waiver there
         // lowers nothing more, and the turn records no index for it.
         let residue_waiver = [native("save", ToolEffect::Write, Reversibility::Residue)];
-        assert!(!waived("save", &residue, true, &residue_waiver, true, now));
-        assert!(waived("save", &residue, true, &residue_waiver, false, now));
+        assert!(!save(&residue, true, &residue_waiver, true));
+        assert!(save(&residue, true, &residue_waiver, false));
 
         // A waiver on another cell, another tool or an unregistered tool
         // lowers nothing.
@@ -1292,8 +1382,8 @@ mod tests {
             native("save", ToolEffect::External, Reversibility::Irreversible),
             native("send", ToolEffect::Write, Reversibility::Irreversible),
         ];
-        assert!(!waived("save", &irreversible, true, &other, false, now));
-        assert!(!waived("save", &irreversible, false, &own, false, now));
+        assert!(!save(&irreversible, true, &other, false));
+        assert!(!save(&irreversible, false, &own, false));
 
         // An operator Deny stays Deny when attended and waived.
         let gated = crate::reversibility::kernel::gated_class(Some(&irreversible));
@@ -1333,7 +1423,7 @@ mod tests {
             &call,
             true,
             &waivers,
-            false,
+            (false, false),
             at("2026-12-31T23:59:59Z")
         ));
         assert!(!waived(
@@ -1341,7 +1431,7 @@ mod tests {
             &call,
             true,
             &waivers,
-            false,
+            (false, false),
             at("2027-01-01T00:00:00Z")
         ));
         assert!(!waived(
@@ -1349,7 +1439,7 @@ mod tests {
             &call,
             true,
             &waivers,
-            false,
+            (false, false),
             at("2027-06-01T00:00:00Z")
         ));
 
@@ -1358,7 +1448,7 @@ mod tests {
             native("email", ToolEffect::External, Reversibility::Unknown),
             Waiver::Unknown,
         ];
-        assert!(!waived("email", &call, true, &unknown, false, now));
+        assert!(!waived("email", &call, true, &unknown, (false, false), now));
         let top = [native(
             "email",
             ToolEffect::External,
@@ -1366,8 +1456,8 @@ mod tests {
         )];
         let mut odd = call.clone();
         odd.class = Reversibility::Unknown;
-        assert!(!waived("email", &odd, true, &top, false, now));
-        assert!(!waived("email", &call, false, &top, false, now));
+        assert!(!waived("email", &odd, true, &top, (false, false), now));
+        assert!(!waived("email", &call, false, &top, (false, false), now));
         let mcp = [Waiver::Mcp {
             server: "mail".to_owned(),
             tool: "email".to_owned(),
@@ -1378,7 +1468,7 @@ mod tests {
             expires_at: None,
         }];
         assert!(
-            !waived("email", &call, true, &mcp, false, now),
+            !waived("email", &call, true, &mcp, (false, false), now),
             "no native tool matches an mcp waiver"
         );
     }
@@ -1487,12 +1577,14 @@ mod speculative_tests {
         mode: RevMode::Shadow,
         vocab: 1,
         unknown_outcome: false,
+        compensation: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
         unknown_outcome: false,
+        compensation: false,
     };
 
     const DRAW: RunRules = RunRules {

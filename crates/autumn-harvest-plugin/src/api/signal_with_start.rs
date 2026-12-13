@@ -39,7 +39,6 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::RunQueryDsl;
 use serde_json::Value;
 
-#[allow(clippy::too_many_lines)]
 pub async fn signal_with_start_workflow(
     Extension(api_state): Extension<HarvestApiState>,
     Path(workflow_name): Path<String>,
@@ -115,29 +114,80 @@ pub async fn signal_with_start_workflow(
         return AutumnError::unauthorized_msg("authentication required").into_response();
     }
 
+    let (actor, source, request_id) = audit_context(&headers, &api_state);
+    let audit = SwsAudit {
+        actor: &actor,
+        source: &source,
+        request_id: request_id.as_deref(),
+        operation: OP_WORKFLOW_SIGNAL_WITH_START,
+        route,
+    };
+    signal_with_start_checked(&api_state, workflow_name, request, audit).await
+}
+
+/// The audit fields of one signal-with-start.
+///
+/// The generic route audits under `workflow.signal_with_start`. The
+/// post-terminal undo route audits under `workflow.agent_answer` (issue
+/// #3049).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SwsAudit<'a> {
+    /// The caller.
+    pub(super) actor: &'a str,
+    /// The source of the request, such as `api` or `ui`.
+    pub(super) source: &'a str,
+    /// The request id, if any.
+    pub(super) request_id: Option<&'a str>,
+    /// The audit operation of each row.
+    pub(super) operation: &'a str,
+    /// The route template of each row.
+    pub(super) route: &'static str,
+}
+
+/// Run a signal-with-start whose reserved-name checks already ran.
+///
+/// The generic route calls it after it refused each reserved signal name
+/// and workflow type. The post-terminal undo route calls it with the fixed
+/// reserved type and signal of a compensation (issue #3049). No caller
+/// input names that type or signal, so the generic handler keeps no bypass
+/// flag. Each request writes one audit row under `audit`.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn signal_with_start_checked(
+    api_state: &HarvestApiState,
+    workflow_name: String,
+    request: SignalWithStartRequest,
+    audit: SwsAudit<'_>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    let SwsAudit {
+        actor,
+        source,
+        request_id,
+        operation,
+        route,
+    } = audit;
     let runtime = match api_state.runtime() {
         Ok(r) => r,
         Err(e) => return map_error(e).into_response(),
     };
-
-    let (actor, source, request_id) = audit_context(&headers, &api_state);
 
     if !runtime.registry.workflows.contains_key(&workflow_name) {
         if let Ok(pool) = api_state.storage_pool()
             && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
         {
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(workflow_name.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_FAILED,
                 error_summary: Some("workflow not registered"),
                 shard_id: None,
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
         }
@@ -148,19 +198,19 @@ pub async fn signal_with_start_workflow(
             && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
         {
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(workflow_name.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_FAILED,
                 error_summary: Some(
                     "registered DAG cannot receive signal-with-start via workflow route",
                 ),
                 shard_id: None,
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
         }
@@ -188,17 +238,17 @@ pub async fn signal_with_start_workflow(
                 && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
             {
                 let ar = NewAuditRecord {
-                    actor: &actor,
-                    operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                    actor,
+                    operation,
                     target_type: TARGET_WORKFLOW,
                     target_id: Some(workflow_name.as_str()),
                     route_or_command: route,
-                    request_id: request_id.as_deref(),
+                    request_id,
                     idempotency_key: request.idempotency_key.as_deref(),
                     status: STATUS_FAILED,
                     error_summary: Some("invalid id_reuse_policy"),
                     shard_id: None,
-                    source: &source,
+                    source,
                 };
                 let _ = audit::insert_audit(&mut conn, &ar).await;
             }
@@ -241,13 +291,13 @@ pub async fn signal_with_start_workflow(
     if !promise_signal
         && let Some(key) = request.idempotency_key.as_deref()
         && let Some(resp) = probe_committed_sws_replay(
-            &api_state,
+            api_state,
             &workflow_name,
             &workflow_id,
             key,
-            &actor,
-            &source,
-            request_id.as_deref(),
+            actor,
+            source,
+            request_id,
             route,
         )
         .await
@@ -265,17 +315,17 @@ pub async fn signal_with_start_workflow(
             && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
         {
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(workflow_name.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_FAILED,
                 error_summary: Some("empty workflow_id"),
                 shard_id: None,
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
         }
@@ -466,7 +516,7 @@ pub async fn signal_with_start_workflow(
     let (shard, mut conn, exec_id, _will_attach) = if let Some(tuple) = found_shard {
         tuple
     } else {
-        let conn = match db_conn_for_shard(&api_state, canonical_shard).await {
+        let conn = match db_conn_for_shard(api_state, canonical_shard).await {
             Ok(c) => c,
             Err(e) => return e.into_response(),
         };
@@ -505,17 +555,17 @@ pub async fn signal_with_start_workflow(
                 .record_admission_blocked(scope_kind, reason_label);
             {
                 let ar = NewAuditRecord {
-                    actor: &actor,
-                    operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                    actor,
+                    operation,
                     target_type: TARGET_WORKFLOW,
                     target_id: Some(workflow_name.as_str()),
                     route_or_command: route,
-                    request_id: request_id.as_deref(),
+                    request_id,
                     idempotency_key: None,
                     status: STATUS_FAILED,
                     error_summary: Some("admission blocked by gate"),
                     shard_id: None,
-                    source: &source,
+                    source,
                 };
                 let _ = audit::insert_audit(&mut conn, &ar).await;
             }
@@ -646,17 +696,17 @@ pub async fn signal_with_start_workflow(
     if let Err(HarvestError::DebounceFreshStart { .. }) = &result {
         // Failed-start audit (parity with the match arms below).
         let ar = NewAuditRecord {
-            actor: &actor,
-            operation: OP_WORKFLOW_SIGNAL_WITH_START,
+            actor,
+            operation,
             target_type: TARGET_WORKFLOW,
             target_id: Some(workflow_name.as_str()),
             route_or_command: route,
-            request_id: request_id.as_deref(),
+            request_id,
             idempotency_key: request.idempotency_key.as_deref(),
             status: STATUS_FAILED,
             error_summary: Some("debounced workflow: fresh start rejected"),
             shard_id: Some(shard.as_i32()),
-            source: &source,
+            source,
         };
         let _ = audit::insert_audit(&mut conn, &ar).await;
         return AutumnError::bad_request_msg(format!(
@@ -674,17 +724,17 @@ pub async fn signal_with_start_workflow(
         }) => {
             let exec_id_str = existing_exec_id.to_string();
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(exec_id_str.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_FAILED,
                 error_summary: Some("workflow already exists"),
                 shard_id: Some(shard.as_i32()),
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
             (
@@ -701,17 +751,17 @@ pub async fn signal_with_start_workflow(
         // since start_input is never validated there.
         Err(HarvestError::InputValidationFailed { violations }) => {
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: None,
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_FAILED,
                 error_summary: Some("input validation failed"),
                 shard_id: Some(shard.as_i32()),
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
             (
@@ -736,17 +786,17 @@ pub async fn signal_with_start_workflow(
             current,
         }) => {
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(workflow_name.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_FAILED,
                 error_summary: Some("quota exceeded"),
                 shard_id: Some(shard.as_i32()),
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
             (
@@ -764,17 +814,17 @@ pub async fn signal_with_start_workflow(
         Err(e) => {
             let err_str = e.to_string();
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: None,
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_FAILED,
                 error_summary: Some(err_str.as_str()),
                 shard_id: Some(shard.as_i32()),
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
             start_error_response(e)
@@ -787,17 +837,17 @@ pub async fn signal_with_start_workflow(
                 axum::http::StatusCode::OK
             };
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL_WITH_START,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(exec_id_str.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
+                request_id,
                 idempotency_key: request.idempotency_key.as_deref(),
                 status: STATUS_SUCCEEDED,
                 error_summary: None,
                 shard_id: Some(shard.as_i32()),
-                source: &source,
+                source,
             };
             if let Err(audit_err) = audit::insert_audit(&mut conn, &ar).await {
                 tracing::error!(

@@ -20,7 +20,8 @@ upgrade. Send its answer to the new route after the upgrade.
 
 **What changed.** Seven prefixes are reserved. Issue #3005 adds the
 seventh, `tool_demotion:`. Issue #3029 adds the `reconcile` route for
-`tool_reconcile:`. The match is exact: it is
+`tool_reconcile:`, and issue #3045 adds the `undo` route for
+`tool_undo:`. The match is exact: it is
 case-sensitive, it includes the colon, and it does not trim the name.
 
 | Prefix | Answer kind | Answer route accepts it |
@@ -29,9 +30,13 @@ case-sensitive, it includes the colon, and it does not trim the name.
 | `tool_authorization:` | `authorization` | yes |
 | `undo_authorization:` | `authorization` | yes |
 | `tool_reconcile:` | `reconcile` | yes |
-| `tool_undo:` | none yet | no |
+| `tool_undo:` | `undo` | yes |
 | `undo_request:` | none | no |
 | `tool_demotion:` | `demotion` | yes |
+
+No answer route accepts `undo_request:`. Issue #3049 adds
+`POST /workflows/{id}/agent-compensation`, which sends it to the
+compensation run of a run tree under the same grant.
 
 `autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES` holds the list. Each
 generic signal ingress refuses a name under one of them with `403`:

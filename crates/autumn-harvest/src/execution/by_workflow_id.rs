@@ -154,6 +154,57 @@ pub async fn resolve_execution_id_by_workflow_id(
     }))
 }
 
+/// The largest page that [`list_runs_by_workflow_id`] returns.
+pub const MAX_RUNS_BY_WORKFLOW_ID: u32 = 1000;
+
+/// List the runs of `(workflow_name, workflow_id)` in any state, oldest
+/// start first, on ONE shard (issue #3048).
+///
+/// A page holds at most `limit` rows, capped at [`MAX_RUNS_BY_WORKFLOW_ID`].
+/// The non-partial index `idx_harvest_wfx_workflow_identity` serves the
+/// filter. A reconciled `MIGRATED` seal is left out, because its copy on
+/// the target shard is the same run.
+///
+/// The agent crate reads the earlier runs of one compensation tree with it.
+/// Each run of `agent_compensation:<root>` records the statuses that it
+/// folded, so a restart never compensates a token twice.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Database`] when the query fails.
+pub async fn list_runs_by_workflow_id(
+    conn: &mut AsyncPgConnection,
+    workflow_name: &str,
+    workflow_id: &str,
+    limit: u32,
+) -> HarvestResult<Vec<ResolvedRun>> {
+    let rows = harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::workflow_name.eq(workflow_name))
+        .filter(harvest_workflow_executions::workflow_id.eq(workflow_id))
+        .filter(harvest_workflow_executions::migrated_run_terminal_at.is_null())
+        .order((
+            harvest_workflow_executions::started_at.asc(),
+            harvest_workflow_executions::id.asc(),
+        ))
+        .limit(i64::from(limit.min(MAX_RUNS_BY_WORKFLOW_ID)))
+        .select((
+            harvest_workflow_executions::id,
+            harvest_workflow_executions::state,
+            harvest_workflow_executions::started_at,
+        ))
+        .load::<(Uuid, String, crate::time::sql::SqlTimestamp)>(conn)
+        .await
+        .map_err(database_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, state, started_at)| ResolvedRun {
+            exec_id: ExecutionId::from_uuid(id),
+            state,
+            started_at: started_at.to_jiff(),
+        })
+        .collect())
+}
+
 /// The largest page that [`list_running_with_search_attrs`] returns.
 pub const MAX_SEARCH_ATTR_PAGE: u32 = 1000;
 

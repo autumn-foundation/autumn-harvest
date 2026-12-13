@@ -183,6 +183,8 @@ async fn the_tool_handler_runs_the_named_tool_with_its_context() {
         authorization_waits: 0,
         rev: None,
         approval: None,
+        precondition: None,
+        undo_intent: None,
     };
 
     let info = agent_tool_call_info();
@@ -218,6 +220,8 @@ fn tool_request(name: &str) -> ToolCallRequest {
         authorization_waits: 0,
         rev: None,
         approval: None,
+        precondition: None,
+        undo_intent: None,
     }
 }
 
@@ -430,7 +434,7 @@ fn the_engine_registration_builds() {
         .build();
     // The `eval` feature adds the refine run `agent_refine` (issue #2380).
     let refine = usize::from(cfg!(feature = "eval"));
-    assert_eq!(built.workflow_count(), 8 + refine);
+    assert_eq!(built.workflow_count(), 9 + refine);
     assert!(built.state::<AgentHarness>().is_some());
     let names: Vec<&str> = activities().iter().map(|a| a.name).collect();
     let refine_steps = [
@@ -449,6 +453,11 @@ fn the_engine_registration_builds() {
             "agent_model_turn",
             "agent_tool_call",
             "agent_tool_reconcile",
+            "agent_tool_capture",
+            "agent_tool_effect",
+            "agent_tool_compensate",
+            "agent_compensation_admit",
+            "agent_compensation_close",
             "agent_memory_snapshot",
             "agent_deliver",
             "agent_approval_notice",
@@ -497,6 +506,7 @@ fn the_engine_registration_builds() {
             autumn_harvest_agent::sampling::SWEEP_WORKFLOW_NAME,
             autumn_harvest_agent::CONSOLIDATE_WORKFLOW_NAME,
             autumn_harvest_agent::CONSOLIDATE_ALL_WORKFLOW_NAME,
+            autumn_harvest_agent::AGENT_COMPENSATION_WORKFLOW,
         ]
     );
 }
@@ -613,6 +623,8 @@ async fn a_huge_tool_error_still_fits_the_result_cap() {
             authorization_waits: 0,
             rev: None,
             approval: None,
+            precondition: None,
+            undo_intent: None,
         })
         .await
         .unwrap();
@@ -872,6 +884,8 @@ async fn a_read_only_call_refuses_a_write_tool_at_run_time() {
             authorization_waits: 0,
             rev: None,
             approval: None,
+            precondition: None,
+            undo_intent: None,
         })
         .await
         .unwrap();
@@ -1011,6 +1025,8 @@ async fn a_zero_result_cap_leaves_a_big_reply_and_a_big_tool_result_alone() {
             authorization_waits: 0,
             rev: None,
             approval: None,
+            precondition: None,
+            undo_intent: None,
         })
         .await
         .unwrap();

@@ -37,7 +37,9 @@ pub const TOOL_RECONCILE_PREFIX: &str = "tool_reconcile:";
 
 /// The prefix of an undo request, colon included.
 ///
-/// Phase 3 of issue #2972 sends it. No answer route accepts it yet.
+/// [`undo_signal`](crate::reversibility::undo_signal) builds each name
+/// under it. A live run drains each such name before its next turn. The
+/// `undo` route accepts it (issue #3045).
 pub const TOOL_UNDO_PREFIX: &str = "tool_undo:";
 
 /// The prefix of the authorization answer of an undo, colon included.
@@ -113,9 +115,9 @@ pub fn is_reserved_workflow_type(workflow_name: &str) -> bool {
 ///
 /// Each kind has one route pair. Its kind segment is a literal, so a custom
 /// role can name the routes of one kind only. Issue #3005 adds the
-/// `demotion` kind, and issue #3029 adds the `reconcile` kind. Phase 3 adds
-/// an `undo` kind. A match on this enum then fails to compile until each
-/// caller handles the new kind.
+/// `demotion` kind, issue #3029 adds the `reconcile` kind, and issue #3045
+/// adds the `undo` kind. A match on this enum fails to compile until each
+/// caller handles a new kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnswerKind {
     /// The answer to an approval wait. Its payload is
@@ -131,15 +133,20 @@ pub enum AnswerKind {
     /// payload is [`crate::reversibility::ReconcileAnswer`]. The route
     /// stamps its audit actor as `answered_by`.
     Reconcile,
+    /// A live undo of one call and the suffix after it (issue #3045). Its
+    /// payload is [`crate::reversibility::UndoRequest`]. The route stamps
+    /// its audit actor as `requested_by`.
+    Undo,
 }
 
 impl AnswerKind {
     /// Every answer kind that has a route today.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Approval,
         Self::Authorization,
         Self::Demotion,
         Self::Reconcile,
+        Self::Undo,
     ];
 
     /// The literal kind segment of the answer routes of this kind.
@@ -150,6 +157,7 @@ impl AnswerKind {
             Self::Authorization => "authorization",
             Self::Demotion => "demotion",
             Self::Reconcile => "reconcile",
+            Self::Undo => "undo",
         }
     }
 
@@ -161,6 +169,7 @@ impl AnswerKind {
             Self::Authorization => &[TOOL_AUTHORIZATION_PREFIX, UNDO_AUTHORIZATION_PREFIX],
             Self::Demotion => &[TOOL_DEMOTION_PREFIX],
             Self::Reconcile => &[TOOL_RECONCILE_PREFIX],
+            Self::Undo => &[TOOL_UNDO_PREFIX],
         }
     }
 
@@ -185,9 +194,9 @@ impl AnswerKind {
 
     /// The kind whose answer route accepts `signal_name`, if any.
     ///
-    /// Returns `None` for an unreserved name. It also returns `None` for a
-    /// reserved name that no route accepts today: `tool_undo:` and
-    /// `undo_request:`.
+    /// Returns `None` for an unreserved name. It also returns `None` for an
+    /// `undo_request:` name, which no answer route ever accepts. Only the
+    /// post-terminal route sends it.
     #[must_use]
     pub fn for_signal(signal_name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.accepts(signal_name))
@@ -266,7 +275,7 @@ mod tests {
             (TOOL_AUTHORIZATION_PREFIX, Some(AnswerKind::Authorization)),
             (UNDO_AUTHORIZATION_PREFIX, Some(AnswerKind::Authorization)),
             (TOOL_RECONCILE_PREFIX, Some(AnswerKind::Reconcile)),
-            (TOOL_UNDO_PREFIX, None),
+            (TOOL_UNDO_PREFIX, Some(AnswerKind::Undo)),
             (UNDO_REQUEST_PREFIX, None),
             (TOOL_DEMOTION_PREFIX, Some(AnswerKind::Demotion)),
         ];
@@ -296,6 +305,23 @@ mod tests {
         assert!(AnswerKind::Demotion.accepts("tool_demotion:clear"));
         assert!(!AnswerKind::Demotion.accepts("tool_approval:1:0:c"));
         assert!(!AnswerKind::Approval.accepts("tool_demotion:clear"));
+        assert!(AnswerKind::Undo.accepts("tool_undo:1:0:c"));
+        assert!(!AnswerKind::Undo.accepts("undo_request:tree"));
+        assert!(!AnswerKind::Undo.accepts("undo_authorization:1:0:c:0"));
+        assert!(!AnswerKind::Undo.accepts("tool_reconcile:1:0:c"));
+        assert!(!AnswerKind::Authorization.accepts("undo_request:tree"));
+        assert!(!AnswerKind::Authorization.accepts("tool_undo:1:0:c"));
+    }
+
+    /// No answer kind accepts an `undo_request:` name (issue #3045). Only
+    /// the post-terminal route sends it, through an engine call.
+    #[test]
+    fn no_answer_kind_accepts_an_undo_request() {
+        for kind in AnswerKind::ALL {
+            assert!(!kind.accepts("undo_request:tree"), "{kind}");
+            assert!(!kind.accepted_prefixes().contains(&UNDO_REQUEST_PREFIX));
+        }
+        assert_eq!(AnswerKind::for_signal("undo_request:tree"), None);
     }
 
     #[test]
@@ -321,7 +347,8 @@ mod tests {
         }
         assert_eq!(AnswerKind::from_route_segment("Approval"), None);
         assert_eq!(AnswerKind::from_route_segment("Reconcile"), None);
-        assert_eq!(AnswerKind::from_route_segment("undo"), None);
+        assert_eq!(AnswerKind::from_route_segment("Undo"), None);
+        assert_eq!(AnswerKind::from_route_segment("undo_request"), None);
     }
 
     #[test]

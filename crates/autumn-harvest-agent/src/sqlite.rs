@@ -57,7 +57,7 @@ use crate::mesh_control::{MESH_ATTR, MeshPause, MeshSpend, Spend};
 use crate::model::BoxFuture;
 use crate::refine::agent_refine_propose_info;
 use crate::refine::propose::run_stage_metered;
-use crate::reversibility::RevMode;
+use crate::reversibility::{RevMode, SourceRead, SourceRun, UndoSource};
 use crate::sampling::{
     DRAWS_WORKFLOW_NAME, DrawsInput, SAMPLE_WORKFLOW_NAME, SWEEP_WORKFLOW_NAME, SampleInput,
     SweepInput, SweepPage, VoteKeyRequest, agent_draws_info, agent_sample_info,
@@ -69,8 +69,9 @@ use crate::types::{AgentTask, ModelTurnRequest};
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_precheck_info, agent_tool_call_info, agent_tool_reconcile_info, tool_call_in,
-    tool_reconcile_in,
+    agent_precheck_info, agent_tool_call_info, agent_tool_capture_info, agent_tool_compensate_info,
+    agent_tool_effect_info, agent_tool_reconcile_info, tool_call_in, tool_capture_in,
+    tool_compensate_in, tool_effect_in, tool_reconcile_in,
 };
 
 /// Register the agent workflows and their activities against `harness`.
@@ -100,6 +101,7 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     register_sampling(rt, &harness);
     rt.register_workflow(&agent_consolidate_info());
     rt.register_workflow(&agent_consolidate_all_info());
+    register_compensation(rt, &harness);
     register_episodes(rt, &harness);
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_profile_info(), move |input| {
@@ -151,6 +153,9 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     });
     register_tool_call(rt, &harness);
     register_tool_reconcile(rt, &harness);
+    register_tool_capture(rt, &harness);
+    register_tool_effect(rt, &harness);
+    register_tool_compensate(rt, &harness);
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_memory_snapshot_info(), move |input| {
         call(input, |scope| h.memory_snapshot(scope))
@@ -215,6 +220,87 @@ fn register_tool_reconcile(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) 
             encode(tool_reconcile_in(&h, ctx, request).await?)
         })
     });
+}
+
+/// Register the capture activity against `harness` (issue #3036).
+///
+/// The body gets the `ActivityContext` of its attempt, whose deadline is
+/// the `start_to_close` of the attempt. It holds `harness`, as the tool
+/// call does.
+fn register_tool_capture(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    let h = Arc::clone(harness);
+    rt.register_activity_with_context(&agent_tool_capture_info(), move |ctx, input| {
+        let h = Arc::clone(&h);
+        Box::pin(async move {
+            let request = decode(input)?;
+            encode(tool_capture_in(&h, ctx, request).await?)
+        })
+    });
+}
+
+/// Register the effect activity against `harness` (issue #3037).
+///
+/// It runs a guarded write as the tool call does. The body gets the
+/// `ActivityContext` of its attempt, with its earlier starts and its
+/// deadline. It holds `harness` itself.
+fn register_tool_effect(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    let h = Arc::clone(harness);
+    rt.register_activity_with_context(&agent_tool_effect_info(), move |ctx, input| {
+        let h = Arc::clone(&h);
+        Box::pin(async move {
+            let request = decode(input)?;
+            encode(tool_effect_in(&h, ctx, request).await?)
+        })
+    });
+}
+
+/// Register the compensate activity against `harness` (issue #3038).
+///
+/// It runs the inverse of one undo token at most once. The body gets the
+/// `ActivityContext` of its attempt, with its earlier starts and its
+/// deadline. It holds `harness` itself.
+fn register_tool_compensate(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    let h = Arc::clone(harness);
+    rt.register_activity_with_context(&agent_tool_compensate_info(), move |ctx, input| {
+        let h = Arc::clone(&h);
+        Box::pin(async move {
+            let request = decode(input)?;
+            encode(tool_compensate_in(&h, ctx, request).await?)
+        })
+    });
+}
+
+/// Register the post-terminal undo run and its two activities (issue
+/// #3048). Each activity reads the tree through the undo source of the
+/// harness.
+fn register_compensation(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    rt.register_workflow(&crate::compensation::agent_compensation_info());
+    let h = Arc::clone(harness);
+    rt.register_activity_with_body(
+        &crate::compensation::agent_compensation_admit_info(),
+        move |input| {
+            call(input, |request| {
+                let h = Arc::clone(&h);
+                async move {
+                    h.compensation_admit(request, tokio_util::sync::CancellationToken::new(), None)
+                        .await
+                }
+            })
+        },
+    );
+    let h = Arc::clone(harness);
+    rt.register_activity_with_body(
+        &crate::compensation::agent_compensation_close_info(),
+        move |input| {
+            call(input, |request| {
+                let h = Arc::clone(&h);
+                async move {
+                    h.compensation_close(request, tokio_util::sync::CancellationToken::new(), None)
+                        .await
+                }
+            })
+        },
+    );
 }
 
 /// The input of an activity.
@@ -415,6 +501,8 @@ pub fn decide_refine(
 /// committed. SQLite has no fork, so a live re-probe returns
 /// [`LiveProbeError::Unsupported`](crate::refine::LiveProbeError::Unsupported).
 /// Install it with `AgentHarness::refine_sources`.
+/// It is also the undo source of a compensation (issue #3046). Install it
+/// for that with `AgentHarness::undo_source`.
 #[derive(Debug, Clone)]
 pub struct Sources {
     path: std::path::PathBuf,
@@ -431,22 +519,113 @@ impl Sources {
 
     fn read(&self, run: ExecutionId) -> SqliteResult<Option<crate::refine::SourceRecord>> {
         let reader = SqliteReader::open(&self.path)?;
-        let description = match reader.describe(run) {
-            Ok(description) => description,
-            Err(autumn_harvest_sqlite::SqliteError::ExecutionNotFound(_)) => return Ok(None),
-            Err(err) => return Err(err),
+        let Some((state, workflow_name, workflow_id)) = described(&reader, run)? else {
+            return Ok(None);
         };
-        let summary = description.summary;
-        let text = |value: Option<&String>| value.cloned().unwrap_or_default();
-        let state = text(summary.state.value());
         Ok(Some(crate::refine::SourceRecord {
-            workflow_name: text(summary.workflow_name.value()),
-            workflow_id: text(summary.workflow_id.value()),
+            workflow_name,
+            workflow_id,
             ended: !state.is_empty() && state != "RUNNING",
             events: reader.load_history(run)?,
         }))
     }
+
+    /// The stored run `run`, with its raw state and parent (issue #3046).
+    /// It uses the reads of the refine source, so no query is new.
+    fn stored(&self, run: ExecutionId) -> SqliteResult<Option<SourceRun>> {
+        let reader = SqliteReader::open(&self.path)?;
+        let Some((state, workflow_name, workflow_id)) = described(&reader, run)? else {
+            return Ok(None);
+        };
+        Ok(Some(SourceRun {
+            state,
+            workflow_name,
+            workflow_id,
+            parent: reader.parent(run)?,
+            events: reader.load_history(run)?,
+            // SQLite has no reset and no fork, so no run holds a copy.
+            copied: false,
+        }))
+    }
 }
+
+/// The state, the workflow name and the workflow id of the run `run`, or
+/// `None` when no such run exists.
+fn described(
+    reader: &SqliteReader,
+    run: ExecutionId,
+) -> SqliteResult<Option<(String, String, String)>> {
+    let description = match reader.describe(run) {
+        Ok(description) => description,
+        Err(autumn_harvest_sqlite::SqliteError::ExecutionNotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let summary = description.summary;
+    let text = |value: Option<&String>| value.cloned().unwrap_or_default();
+    Ok(Some((
+        text(summary.state.value()),
+        text(summary.workflow_name.value()),
+        text(summary.workflow_id.value()),
+    )))
+}
+
+impl SourceRead for Sources {
+    fn run(&self, exec: ExecutionId) -> BoxFuture<'_, Result<Option<SourceRun>, String>> {
+        Box::pin(std::future::ready(
+            self.stored(exec).map_err(|err| err.to_string()),
+        ))
+    }
+
+    fn runs<'a>(
+        &'a self,
+        workflow_name: &'a str,
+        workflow_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionId>, String>> {
+        Box::pin(std::future::ready(self.runs_of(workflow_name, workflow_id)))
+    }
+}
+
+impl Sources {
+    /// Each run of `workflow_name` under `workflow_id`, oldest start first
+    /// (issue #3048). It pages the execution list, so no query is new.
+    fn runs_of(&self, workflow_name: &str, workflow_id: &str) -> Result<Vec<ExecutionId>, String> {
+        let reader = SqliteReader::open(&self.path).map_err(|err| err.to_string())?;
+        let filter = ExecutionFilter::new()
+            .workflow_name(workflow_name)
+            .workflow_id(workflow_id);
+        let mut found = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page =
+                cursor.map_or_else(|| filter.clone(), |cursor| filter.clone().before(cursor));
+            let listed = reader
+                .list_executions(&page)
+                .map_err(|err| err.to_string())?;
+            for summary in &listed.executions {
+                // A run that the read cannot name could hold a status, so
+                // the read fails closed.
+                let exec = summary
+                    .execution_id()
+                    .ok_or_else(|| "a run of the tree has no readable id".to_owned())?;
+                let started = summary.started_at.value().copied();
+                found.push((started, exec));
+            }
+            match listed.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        found.sort_by_key(|(at, exec)| (*at, exec.as_uuid()));
+        Ok(found.into_iter().map(|(_at, exec)| exec).collect())
+    }
+}
+
+/// The undo source of a compensation, from a SQLite file (issue #3046).
+///
+/// Each read opens its own read-only handle, so it sees what the runtime
+/// committed. SQLite has no codec. An in-memory database has no file to
+/// open, so each read fails closed as `source_unreadable`.
+impl UndoSource for Sources {}
 
 impl crate::refine::RefineSources for Sources {
     fn source(
@@ -824,6 +1003,37 @@ fn signal(
         signal_name: ENTITY_OP_SIGNAL,
         signal_payload: payload,
         idempotency_key,
+    })
+}
+
+/// Ask the compensation run of the tree of `root` to undo the calls of
+/// `request` (issue #3048). Drive the run with
+/// `SqliteRuntime::run_until_blocked`.
+///
+/// It calls signal-with-start with the business id
+/// `agent_compensation:<root>` and `AllowDuplicate`. So a request attaches
+/// to the run that is in flight, and a request after its close starts a
+/// fresh run. The post-terminal route stamps `requested_by` from its audit
+/// actor. An embedder that calls this helper stamps it itself.
+///
+/// # Errors
+///
+/// Returns an error when the runtime cannot record the signal.
+pub fn undo_tree(
+    rt: &mut SqliteRuntime,
+    root: ExecutionId,
+    request: &crate::reversibility::TreeUndoRequest,
+) -> SqliteResult<SignalWithStartOutcome> {
+    let root = root.to_string();
+    let id = crate::reversibility::compensation_workflow_id(&root);
+    rt.signal_with_start(SignalWithStart {
+        workflow_name: crate::reserved::AGENT_COMPENSATION_WORKFLOW,
+        workflow_id: &id,
+        input: serde_json::to_value(crate::reversibility::CompensationInput::new(root))?,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        signal_name: crate::reversibility::UNDO_REQUEST_TREE,
+        signal_payload: serde_json::to_value(request)?,
+        idempotency_key: None,
     })
 }
 

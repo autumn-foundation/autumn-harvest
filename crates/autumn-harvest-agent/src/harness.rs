@@ -34,12 +34,18 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
-use crate::reversibility::kernel::{CallPath, may_execute, refused_path};
+use crate::reversibility::kernel::{self, CallPath, may_execute, refused_path};
+use crate::reversibility::landing::reported_class;
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
-    BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind,
-    ReconcileRequest, Reconciled, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
-    check_waiver, confined, recheck, recorded_class, waived, with_run_rules, with_table,
+    Against, BASE_VOCAB, BeforeImage, CAPTURE_FAILED, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED,
+    CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, CeilingRefused, Checked, Dropped,
+    EFFECT_NOT_OPTED_IN, Executed, Fence, IrreversibleEffect, Modifiers, OUTCOME_UNKNOWN,
+    OutcomeKind, Precondition, ReconcileRequest, Reconciled, RemoteCopy, Residue, RevMode, RevTurn,
+    UndoIntent, UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
+    check_capture, check_ceiling, check_reconciled, check_waiver, clamp_token, confined,
+    copy_in_time, echo_holds, effect_request_refusal, fence_capture, recheck, recorded_class,
+    recorded_class_in, routes_to_effect, token_copy, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -207,6 +213,13 @@ pub struct AgentHarness {
     proposer: Option<Arc<dyn OverlayProposer>>,
     proposer_timeout: Duration,
     refine_sources: Option<Arc<dyn crate::refine::RefineSources>>,
+    /// The finder of the forward call of a compensation (issue #3038).
+    /// [`AgentHarness::undo_source`] installs the sealed reader of issue
+    /// #3046 here. With none, each compensation gives `undo_source_missing`.
+    undo_source: Option<Arc<dyn crate::reversibility::FindForward>>,
+    /// The undo window of the tokens and the remote copies of this worker
+    /// (issues #3033 and #3047). It counts from the call.
+    undo_window: Duration,
     #[cfg(feature = "eval")]
     composer: Option<Arc<dyn crate::refine::OverlayComposer>>,
     #[cfg(feature = "eval")]
@@ -243,6 +256,8 @@ impl AgentHarness {
             proposer: None,
             proposer_timeout: DEFAULT_PROPOSER_TIMEOUT,
             refine_sources: None,
+            undo_source: None,
+            undo_window: crate::reversibility::DEFAULT_UNDO_WINDOW,
             #[cfg(feature = "eval")]
             composer: None,
             #[cfg(feature = "eval")]
@@ -440,6 +455,48 @@ impl AgentHarness {
     #[must_use]
     pub fn refine_sources(mut self, sources: Arc<dyn crate::refine::RefineSources>) -> Self {
         self.refine_sources = Some(sources);
+        self
+    }
+
+    /// Read the source of each undo token through `source` (issue #3046).
+    ///
+    /// The `agent_tool_compensate` activity reads the recorded forward call
+    /// of a token through it. Without one, each compensation gives
+    /// `undo_source_missing`, and the token stays open. Pass a
+    /// `postgres::Sources` or a `sqlite::Sources`. The slot is apart from
+    /// [`refine_sources`](Self::refine_sources), so one install never
+    /// grants the other.
+    #[must_use]
+    pub fn undo_source(mut self, source: Arc<dyn crate::reversibility::UndoSource>) -> Self {
+        self.undo_source = Some(Arc::new(crate::reversibility::InstalledSource(source)));
+        self
+    }
+
+    /// Set the undo window of this worker (issues #3033 and #3047).
+    ///
+    /// The window counts from the call. A token keeps the lower of its own
+    /// bound and the clock of its effect plus the window. A `Remote`
+    /// before-image must expire inside the window of its capture. The
+    /// default is [`DEFAULT_UNDO_WINDOW`](crate::reversibility::DEFAULT_UNDO_WINDOW).
+    ///
+    /// A value above [`MAX_UNDO_WINDOW`](crate::reversibility::MAX_UNDO_WINDOW)
+    /// is cut to it, with a warning at startup. Zero turns off every token
+    /// and every remote copy outside the workspace. The class clamp stays.
+    ///
+    /// Keep the history retention of the source workflow type, of
+    /// `agent_compensation` and of each tenant override at the window or
+    /// longer. A source that retention deleted gives `Expired`.
+    #[must_use]
+    pub fn undo_window(mut self, window: Duration) -> Self {
+        let max = crate::reversibility::MAX_UNDO_WINDOW;
+        if window > max {
+            tracing::warn!(
+                asked = ?window,
+                cap = ?max,
+                "the undo window is above its cap; the harness cuts it to the cap"
+            );
+        }
+        self.undo_window = window.min(max);
         self
     }
 
@@ -1384,6 +1441,13 @@ impl AgentHarness {
             if request.interruptible {
                 turn.interruptible = self.interruptible_calls(&turn, &builtins);
             }
+            // Only a run where phase 3 acts lists its captures,
+            // so any other turn keeps its bytes (issue #3036).
+            // The undo intents of issue #3037 follow the same rule.
+            if request.rev.as_ref().is_some_and(|rev| rev.compensation) {
+                turn.captures = self.capturing_calls(&turn, &builtins);
+                turn.compensates = self.listed_calls(&turn, &builtins, Tool::compensates);
+            }
             // The cache serves and keeps only an answer whose whole turn fits.
             // The check uses the turn before the cut below. A cached turn that
             // exceeds the cap would end every identical run as
@@ -1525,7 +1589,7 @@ impl AgentHarness {
             // list stays parallel to the decisions.
             let class = rev.map(|rev| {
                 let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
-                let class = recorded_class(tool, rev.vocab);
+                let class = recorded_class_in(tool, rev.vocab, self.lifts(rev.compensation));
                 turn.classes.push(class.clone());
                 (rev, class, tool.is_some_and(stand_in), tool.is_some())
             });
@@ -1592,6 +1656,38 @@ impl AgentHarness {
                     .is_some_and(Tool::interruptible)
             })
             .collect()
+    }
+
+    /// The indexes of the calls of `turn` whose tool captures its target
+    /// before it runs (issue #3036). An unknown tool does not capture.
+    ///
+    /// A workspace tool is never listed. Its before-image is the pre-call
+    /// head that the request carries, so it needs no capture activity.
+    fn capturing_calls(&self, turn: &ModelTurn, builtins: &[Arc<dyn Tool>]) -> Vec<u32> {
+        self.listed_calls(turn, builtins, |tool| {
+            tool.captures() && !tool.uses_workspace()
+        })
+    }
+
+    /// The indexes of the calls of `turn` whose visible tool passes `pick`.
+    /// An unknown tool is never listed.
+    fn listed_calls(
+        &self,
+        turn: &ModelTurn,
+        builtins: &[Arc<dyn Tool>],
+        pick: impl Fn(&dyn Tool) -> bool,
+    ) -> Vec<u32> {
+        let mut indexes = Vec::new();
+        for (index, call) in turn.calls().iter().enumerate() {
+            let listed = self
+                .visible(builtins)
+                .find(|tool| tool.name() == call.name)
+                .is_some_and(&pick);
+            if let (true, Ok(index)) = (listed, u32::try_from(index)) {
+                indexes.push(index);
+            }
+        }
+        indexes
     }
 
     /// Send `chat` to `client` within the model time budget, and send each
@@ -1797,6 +1893,10 @@ impl AgentHarness {
     /// same outcome. Only a confined tool or a trusted read keeps basis 1.
     /// [`rerun_in_doubt`](Self::rerun_in_doubt) turns the guard off.
     ///
+    /// A request with a precondition or an undo intent is refused before
+    /// the tool runs. Only [`tool_effect_with_starts`](Self::tool_effect_with_starts)
+    /// passes them to the tool (issue #3037).
+    ///
     /// # Errors
     ///
     /// The errors of [`tool_call`](Self::tool_call).
@@ -1807,6 +1907,62 @@ impl AgentHarness {
         deadline: Option<tokio::time::Instant>,
         earlier_starts: u32,
     ) -> Result<ToolOutcome, String> {
+        let started = Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        self.run_call(request, started, Route::Call).await
+    }
+
+    /// Run one guarded write after `earlier_starts` earlier starts of its
+    /// activity (issue #3037).
+    ///
+    /// `agent_tool_effect` calls it for a request with a capture, a
+    /// precondition or an undo intent. The call takes the path of
+    /// [`tool_call_with_starts`](Self::tool_call_with_starts), with three
+    /// changes:
+    ///
+    /// - The harness refuses some requests before the tool runs. It refuses
+    ///   a request that does not opt in, an `Unknown` precondition and an
+    ///   `Unknown` undo intent. It also refuses a precondition for a tool
+    ///   that does not capture or that uses the workspace. On a first start
+    ///   each refusal is `NoEffect`.
+    /// - The tool runs [`Tool::execute_effect`] with
+    ///   [`ToolContext::precondition`] set from the request.
+    /// - A result with a missing or different echo of the precondition
+    ///   records [`Violation::PreconditionEcho`]. The outcome keeps its live
+    ///   class and drops its undo token. A token stays only for a request
+    ///   with an undo intent and a tool that compensates.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`tool_call`](Self::tool_call).
+    pub async fn tool_effect_with_starts(
+        &self,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+        earlier_starts: u32,
+    ) -> Result<ToolOutcome, String> {
+        let started = Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        self.run_call(request, started, Route::Effect).await
+    }
+
+    /// The body of [`tool_call_with_starts`](Self::tool_call_with_starts)
+    /// and [`tool_effect_with_starts`](Self::tool_effect_with_starts), on
+    /// `route`.
+    async fn run_call(
+        &self,
+        request: ToolCallRequest,
+        started: Started,
+        route: Route,
+    ) -> Result<ToolOutcome, String> {
+        let earlier_starts = started.earlier_starts;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
             std::iter::empty(),
@@ -1833,19 +1989,21 @@ impl AgentHarness {
         };
         // An opted-in call records the live class on each outcome once the
         // tool resolves, a refusal and an error included (issue #3000). It
-        // uses the clamps of the model-turn activity.
+        // uses the clamps of the model-turn activity. Only a run where
+        // phase 3 acts routes to the effect, so only that route reads the
+        // lift (issue #3052).
         let live = request
             .rev
             .as_ref()
-            .map(|rev| recorded_class(Some(tool), rev.vocab));
-        let started = Started {
-            cancel,
-            deadline,
-            earlier_starts,
-        };
+            .map(|rev| recorded_class_in(Some(tool), rev.vocab, self.lifts(route.effect())));
+        // The effect route keeps the request, so the harness can delete a
+        // remote copy that no recorded token names (issue #3047).
+        let forward = route.effect().then(|| request.clone());
+        let deadline = started.deadline;
         let ended = self
-            .resolved_call(tool, live.as_ref(), request, started)
+            .resolved_call(tool, live.as_ref(), request, started, route)
             .await?;
+        let minted = ended.minted;
         let mut outcome = ended.outcome;
         // The timeout (P1, issue #3018), the failed save (P2, issue #3019)
         // and the refused re-run (P3, issue #3020) are fault paths. They
@@ -1871,9 +2029,36 @@ impl AgentHarness {
             outcome.kind = Some(kind);
             outcome.unknown = unknown;
         }
-        outcome.class = live;
+        // A report of the tool raises the class before the cap, so a
+        // dropped report still leaves its class (review fix of #3052).
+        outcome.class = live.map(|class| reported_class(class, &outcome));
         fit_recorded(&mut outcome, self.max_result_bytes);
+        if let Some((forward, minted)) = forward.zip(minted) {
+            self.discard_unrecorded(&forward, minted, outcome.undo.as_deref(), deadline)
+                .await;
+        }
         Ok(outcome)
+    }
+
+    /// Delete the remote copy `minted` of a token of `forward`, unless the
+    /// recorded token `kept` still names it (issue #3047).
+    ///
+    /// A dropped token records no copy, so erasure could not find it later.
+    /// A failed delete only logs a warning. The target still deletes the
+    /// copy at its expiry.
+    async fn discard_unrecorded(
+        &self,
+        forward: &ToolCallRequest,
+        minted: RemoteCopy,
+        kept: Option<&UndoToken>,
+        deadline: Option<tokio::time::Instant>,
+    ) {
+        if kept.and_then(token_copy).as_ref() == Some(&minted) {
+            return;
+        }
+        for left in self.discard_copies(forward, &[minted], deadline).await {
+            tracing::warn!(tool = %forward.call.name, reason = %left, "a dropped remote copy stays");
+        }
     }
 
     /// The outcome of a refusal of a call to `tool` before the tool
@@ -1924,12 +2109,17 @@ impl AgentHarness {
     /// change of the tool. The re-run guard then runs before the open of the
     /// workspace (issue #3020). The result names the arm that ended the call,
     /// for its outcome kind (issue #3017).
+    ///
+    /// On [`Route::Effect`] the checks of the effect request run right after
+    /// the second checks, and the tool runs [`Tool::execute_effect`] (issue
+    /// #3037).
     async fn resolved_call(
         &self,
         tool: &dyn Tool,
         live: Option<&CallClass>,
-        request: ToolCallRequest,
+        mut request: ToolCallRequest,
         started: Started,
+        route: Route,
     ) -> Result<Ended, String> {
         let Started {
             cancel,
@@ -1937,14 +2127,7 @@ impl AgentHarness {
             earlier_starts,
         } = started;
         let attempt = earlier_starts.saturating_add(1);
-        if let Some(refused) = self.second_checks(tool, live, &request) {
-            let class = live
-                .cloned()
-                .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
-            let doubted = self.doubted(earlier_starts);
-            if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
-                return Ok(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
-            }
+        if let Some(refused) = self.refusal(tool, live, &request, route, earlier_starts) {
             return Ok(refused);
         }
         let call = request.call;
@@ -1973,6 +2156,14 @@ impl AgentHarness {
         // activity still reaches it, as a parent.
         let budget = self.stage_budget(deadline, SAVE_RESERVE);
         let call_cancel = cancel.child_token();
+        // Only the effect route reads the precondition and the undo intent
+        // (M6). The plain route never passes them to the tool.
+        let sent = route
+            .effect()
+            .then(|| request.precondition.take())
+            .flatten();
+        let intent = route.effect().then_some(request.undo_intent).flatten();
+        let undo_deadline = self.effect_deadline(tool, request.rev.is_some(), route);
         let ctx = ToolContext {
             session_id: request.session_id,
             step: request.step,
@@ -1983,12 +2174,22 @@ impl AgentHarness {
             authorization_waits: request.authorization_waits,
             approval: request.approval,
             attempt,
+            precondition: sent.clone(),
+            undo_deadline,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
-        let ended = bounded(tool.execute(call.arguments, &ctx), budget, &call_cancel).await;
+        let ended = bounded(
+            route.invoke(tool, call.arguments, &ctx),
+            budget,
+            &call_cancel,
+        )
+        .await;
         let mut fault = false;
-        let (outcome, path) = match ended {
-            Ok(Ok(_)) if request.read_only && changed_workspace(handle.as_ref()) => {
+        let mut extras = None;
+        let (mut outcome, path) = match ended {
+            Ok(Ok(executed)) if request.read_only && changed_workspace(handle.as_ref()) => {
+                // A discarded call keeps no token, but its echo still counts.
+                extras = Some(EffectExtras::of(executed).without_undo());
                 // A read-only run never moves the head. A success result
                 // would hide the dropped change from the model (issue #2692).
                 // The tool returned a result, so this is the post-execute
@@ -1998,7 +2199,9 @@ impl AgentHarness {
                     CallPath::Discarded,
                 )
             }
-            Ok(Ok(output)) => {
+            Ok(Ok(mut executed)) => {
+                let output = std::mem::take(&mut executed.output);
+                extras = Some(EffectExtras::of(executed));
                 let saved = mount.as_ref().zip(handle.as_ref()).filter(|_| keep_files);
                 let kept = self.kept(&output, saved, deadline, confined(tool)).await?;
                 fault = kept.unsaved;
@@ -2028,12 +2231,44 @@ impl AgentHarness {
                 )
             }
         };
+        let minted = extras.filter(|_| route.effect()).and_then(|extras| {
+            self.apply_extras(extras, &mut outcome, sent.as_ref(), intent, tool, &ctx)
+        });
         Ok(Ended {
             outcome,
             path,
             attempt: ctx.attempt,
             fault,
+            minted,
         })
+    }
+
+    /// The refusal of `request` on `route` before the tool resolves, or
+    /// `None` when the call may run.
+    ///
+    /// The second checks run first, then the checks of the route (issue
+    /// #3037). A refusal after an earlier start is the fault path P3,
+    /// unless the class proves the repeat safe.
+    fn refusal(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        request: &ToolCallRequest,
+        route: Route,
+        earlier_starts: u32,
+    ) -> Option<Ended> {
+        let refused = self
+            .second_checks(tool, live, request)
+            .or_else(|| route.checks(tool, request, |text| self.error_outcome(text)))?;
+        let class = live
+            .cloned()
+            .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+        let doubted = self.doubted(earlier_starts);
+        if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
+            let attempt = earlier_starts.saturating_add(1);
+            return Some(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
+        }
+        Some(refused)
     }
 
     /// The second checks of the decision, in the tool-call activity. Each
@@ -2206,7 +2441,14 @@ impl AgentHarness {
     /// the tool name and the second checks. It then asks
     /// [`Tool::reconcile`] with the key of the call and the recorded attempt
     /// plus one. The reconcile gets no workspace, so it never moves the
-    /// head, and no capture in phase 2.
+    /// head. It gets the recorded capture of the call, if the request holds
+    /// one (issue #3042).
+    ///
+    /// A compensable call has a capture or an undo intent. Its answer goes
+    /// through the `IfPresent` rule (V19). A `NotLanded` stays only under a
+    /// strong [`KeyPlacement`](crate::reversibility::KeyPlacement) at the
+    /// pre-call state. A token stays only on a proof of presence by key, and
+    /// only when it names the forward key. Each other call keeps no token.
     ///
     /// The outcome kind carries the answer. `Landed` is `Effect`, with the
     /// output cut like any result. `NotLanded` is `NoEffect`. `Unknowable`,
@@ -2228,6 +2470,7 @@ impl AgentHarness {
         let ReconcileRequest {
             call: request,
             unknown,
+            capture,
         } = request;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
@@ -2251,10 +2494,13 @@ impl AgentHarness {
         if !tool.reconciles() {
             return unresolved("the tool does not reconcile");
         }
+        // A compensable call comes from a run that passed the phase 3
+        // patch, so it reads the lift (issue #3052).
+        let lifted = self.lifts(capture.is_some() || request.undo_intent.is_some());
         let live = request
             .rev
             .as_ref()
-            .map(|rev| recorded_class(Some(tool), rev.vocab));
+            .map(|rev| recorded_class_in(Some(tool), rev.vocab, lifted));
         if self.second_checks(tool, live.as_ref(), &request).is_some() {
             return unresolved("a harness check refused the call");
         }
@@ -2265,6 +2511,15 @@ impl AgentHarness {
         // not a timeout.
         let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
         let call_cancel = cancel.child_token();
+        // A compensable call keeps the answer of its reconcile only on proof
+        // by key (V19, issue #3042). Any other call keeps the phase 2
+        // contract, and its token goes.
+        let compensable = routes_to_effect(
+            capture.is_some(),
+            request.precondition.as_ref(),
+            request.undo_intent,
+        );
+        let wants_token = request.undo_intent == Some(UndoIntent::Token) && tool.compensates();
         let call = request.call;
         let ctx = ToolContext {
             session_id: request.session_id,
@@ -2275,25 +2530,35 @@ impl AgentHarness {
             authorization_waits: request.authorization_waits,
             approval: request.approval,
             attempt: unknown.attempt.saturating_add(1),
+            undo_deadline: compensable
+                .then(|| self.deadline_at(Timestamp::now()))
+                .flatten(),
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let answer = bounded(
-            tool.reconcile(call.arguments, None, &ctx),
+            tool.reconcile(call.arguments, capture.as_ref(), &ctx),
             budget,
             &call_cancel,
         )
         .await;
-        match answer {
-            Ok(Ok(Reconciled::Landed { output, .. })) => {
+        let forward_key = ctx.effect_key();
+        let against = compensable.then_some(Against {
+            placement: tool.key_placement(),
+            capture: capture.as_ref(),
+            forward_key: &forward_key,
+            wants_token,
+        });
+        match answer.map(|answer| answer.map(|reconciled| checked_answer(reconciled, against))) {
+            Ok(Ok(Checked::Landed { output, undo })) => {
                 let text = truncate(&output.to_string(), self.tool_output_limit);
                 let outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
-                Ok(self.reconciled(outcome, OutcomeKind::Effect))
+                Ok(self.landed(outcome, undo, tool, &ctx, deadline).await)
             }
-            Ok(Ok(Reconciled::NotLanded {})) => Ok(self.reconciled(
+            Ok(Ok(Checked::NotLanded)) => Ok(self.reconciled(
                 self.error_outcome("the call did not land"),
                 OutcomeKind::NoEffect,
             )),
-            Ok(Ok(Reconciled::Unknowable { reason })) => unresolved(&reason),
+            Ok(Ok(Checked::Unknowable { reason })) => unresolved(&reason),
             Ok(Err(err)) if err.kind().is_retryable() => Err(ActivityFailure::retryable(
                 RECONCILE_FAILED,
                 err.to_string(),
@@ -2315,6 +2580,147 @@ impl AgentHarness {
         outcome.kind = Some(kind);
         fit_recorded(&mut outcome, self.max_result_bytes);
         outcome
+    }
+
+    /// Capture one call before it runs (issue #3036).
+    ///
+    /// The activity repeats the harness checks of the call first: the
+    /// opt-in, the mandate, the tool name, the capture flag and the second
+    /// checks. Only then does it ask [`Tool::classify`], with the edited
+    /// arguments of the call. The capture gets no workspace and no
+    /// precondition.
+    ///
+    /// The result is a [`Captured`]. A refused check is a refusal with a
+    /// fixed code. So is a tool error that is not retryable. So is a capture
+    /// that breaks a rule of the shapes. A capture over [`capture_limit`] is
+    /// refused as [`CAPTURE_TOO_LARGE`], so its before-image is never
+    /// recorded. The workflow then runs nothing.
+    ///
+    /// # Errors
+    ///
+    /// A retryable [`ErrorKind`] and a capture past its budget return a
+    /// retryable error, so the retry policy of the activity runs it again.
+    /// The workflow reads a failed activity as a refusal.
+    pub async fn tool_capture(
+        &self,
+        request: CaptureRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Captured, String> {
+        let CaptureRequest { call: request } = request;
+        let mut builtins = self.builtins_labelled(
+            request.memory_scope.as_ref(),
+            std::iter::empty(),
+            &request.flow_labels,
+        );
+        if request.skill.is_some() {
+            builtins.push(Arc::new(SkillTool));
+        }
+        let name = request.call.name.clone();
+        let refused = |code: &str, why: &str| {
+            tracing::info!(tool = %name, reason = %why, code, "the capture was refused");
+            Ok(Captured::refused(code))
+        };
+        // Only an opted-in call is captured. The workflow sends the class
+        // bound of each such call.
+        let Some(rev) = request.rev.as_ref() else {
+            return refused(CAPTURE_REFUSED, "the call did not opt in");
+        };
+        if !permits(&builtins, request.allowed_tools.as_ref(), &name) {
+            return refused(CAPTURE_REFUSED, "the tool is not in the mandate");
+        }
+        let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
+            return refused(CAPTURE_REFUSED, "the tool is unknown");
+        };
+        // The turn listed the call, but the live tool can differ in a
+        // deploy. A tool that no longer captures runs nothing.
+        if !tool.captures() || tool.uses_workspace() {
+            return refused(CAPTURE_REFUSED, "the tool does not capture");
+        }
+        // Only a run where phase 3 acts captures, so the live
+        // class reads the lift (issue #3052).
+        let live = recorded_class_in(Some(tool), rev.vocab, self.lifts(true));
+        if self.second_checks(tool, Some(&live), &request).is_some() {
+            return refused(CAPTURE_REFUSED, "a harness check refused the call");
+        }
+        // The capture keeps the cancel grace and the report reserve of its
+        // own attempt, as a reconcile does. A capture that ignores its
+        // cancellation then still ends inside `start_to_close`.
+        let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
+        let call_cancel = cancel.child_token();
+        let call = request.call;
+        // The window counts from the call. A remote copy must expire by the
+        // deadline (issues #3033 and #3047).
+        let undo_deadline = self.deadline_at(Timestamp::now());
+        let ctx = ToolContext {
+            session_id: request.session_id,
+            step: request.step,
+            cancel: call_cancel.clone(),
+            deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
+            principal: request.principal,
+            authorization_waits: request.authorization_waits,
+            approval: request.approval,
+            undo_deadline,
+            ..ToolContext::new(RunId::new(request.run_id), call.id)
+        };
+        let answer = bounded(tool.classify(call.arguments, &ctx), budget, &call_cancel).await;
+        match answer {
+            Ok(Ok(classified)) => {
+                // A refused capture records nothing. So its remote copy
+                // would stay where erasure cannot find it, and the harness
+                // deletes it now (issue #3047).
+                let copy = classified.before().and_then(BeforeImage::remote_copy);
+                let refused_copy = async |code: &str, why: &str| {
+                    if let Some(copy) = &copy
+                        && let Err(left) = self.discard_one(tool, copy, &ctx, deadline).await
+                    {
+                        tracing::warn!(tool = %name, reason = %left, "a refused remote copy stays");
+                    }
+                    refused(code, why)
+                };
+                if let Err(code) = check_capture(&classified) {
+                    return refused_copy(code, "the capture breaks a rule of its shape").await;
+                }
+                if copy
+                    .as_ref()
+                    .is_some_and(|copy| !copy_in_time(copy, undo_deadline))
+                {
+                    return refused_copy(
+                        CAPTURE_LATE_EXPIRY,
+                        "the remote copy expires after the undo deadline",
+                    )
+                    .await;
+                }
+                // A target outside the workspace is `Clean` only with a fence
+                // that the forward carries. Otherwise it is `Residue` at most
+                // (issue #3039). The fence must be the one that the tool
+                // declares, so the lint sees it (issue #3040).
+                let mut classified = fence_capture(classified, &ctx.effect_key(), tool.fence());
+                // A tool that cannot delete its remote copy is `Residue` at
+                // most (issue #3047).
+                if copy.is_some() && !tool.discards_before_image() {
+                    let capped = kernel::fenced_class(classified.class(), Fence::None);
+                    classified = classified.with_class(capped);
+                }
+                let captured = Captured::classified(classified);
+                if crate::bounds::json_len(&captured) > capture_limit(self.max_result_bytes) {
+                    return refused_copy(CAPTURE_TOO_LARGE, "the capture does not fit its limit")
+                        .await;
+                }
+                Ok(captured)
+            }
+            Ok(Err(err)) if err.kind().is_retryable() => Err(ActivityFailure::retryable(
+                CAPTURE_FAILED_TYPE,
+                err.to_string(),
+            )
+            .into_error_payload()),
+            Ok(Err(err)) => refused(CAPTURE_FAILED, &err.to_string()),
+            Err(TimedOut) => Err(ActivityFailure::retryable(
+                CAPTURE_FAILED_TYPE,
+                format!("the capture did not finish within {budget:?}"),
+            )
+            .into_error_payload()),
+        }
     }
 
     #[cfg(feature = "eval")]
@@ -2449,6 +2855,7 @@ impl AgentHarness {
                 path: CallPath::Succeeded,
                 attempt: FIRST_ATTEMPT,
                 fault: false,
+                minted: None,
             },
             (SkillLookup::Missing, Some(name)) => Ended::refused(self.error_outcome(&format!(
                 "no skill named {:?}; the system prompt lists the skills",
@@ -2773,17 +3180,26 @@ impl Table<'_> {
         app: ToolDecision,
     ) -> ToolDecision {
         let attended = self.rev.attended;
+        let lifted = self.rev.compensation;
         let index = u32::try_from(turn.decisions.len());
         // An index that does not fit cannot be recorded, so it lowers
         // nothing.
-        let lowered =
-            index.is_ok() && waived(tool, class, registered, self.waivers, attended, self.now);
+        let lowered = index.is_ok()
+            && waived(
+                tool,
+                class,
+                registered,
+                self.waivers,
+                (attended, lifted),
+                self.now,
+            );
         if let (true, Ok(index)) = (lowered, index) {
             turn.waived.push(index);
         }
         let modifiers = Modifiers {
             waived: lowered,
             attended,
+            lifted,
         };
         let decision = with_table(self.rev.mode, app, class, modifiers);
         with_run_rules(self.rev.mode, decision, class, self.rev.speculative)
@@ -2960,6 +3376,13 @@ impl Live<'_> {
 /// `agent_tool_reconcile` runs it again.
 pub const RECONCILE_FAILED: &str = "ReconcileFailed";
 
+/// The error type of a transient capture failure (issue #3036).
+///
+/// A capture past its budget gives it too. The retry policy of
+/// `agent_tool_capture` runs it again. The workflow reads a capture that
+/// still fails as a refusal, so the call runs nothing.
+pub const CAPTURE_FAILED_TYPE: &str = "CaptureFailed";
+
 /// The retryable failure of a workspace load or save over its time budget.
 /// The error type of a tool call whose workspace store timed out (issue
 /// #2274). The workflow runs the call again from the same head.
@@ -3025,6 +3448,190 @@ struct Started {
     earlier_starts: u32,
 }
 
+/// The activity that runs a call (issue #3037).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `agent_tool_call`: the tool runs [`Tool::execute`].
+    Call,
+    /// `agent_tool_effect`: the tool runs [`Tool::execute_effect`] with the
+    /// precondition of the request.
+    Effect,
+}
+
+impl Route {
+    /// Whether this is the effect route.
+    const fn effect(self) -> bool {
+        matches!(self, Self::Effect)
+    }
+
+    /// Run `tool` on `input`: [`Tool::execute_effect`] on the effect route,
+    /// and [`Tool::execute`] on the plain route.
+    fn invoke<'a>(
+        self,
+        tool: &'a dyn Tool,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        if self.effect() {
+            return tool.execute_effect(input, ctx);
+        }
+        let run = tool.execute(input, ctx);
+        Box::pin(async move { run.await.map(Executed::new) })
+    }
+
+    /// The refusal of a request that the route may not run, or `None`.
+    /// `refuse` builds the outcome of a refusal text.
+    ///
+    /// The plain route refuses a precondition and an undo intent, which
+    /// only the effect route reads. Each refusal comes before the tool
+    /// runs, so it is basis 1.
+    fn checks(
+        self,
+        tool: &dyn Tool,
+        request: &ToolCallRequest,
+        refuse: impl FnOnce(&str) -> ToolOutcome,
+    ) -> Option<Ended> {
+        // A client-built request must pass the opt-in before any code acts
+        // on its precondition or its intent.
+        let refusal = if !self.effect() {
+            call_request_refusal(request.precondition.as_ref(), request.undo_intent)
+        } else if request.rev.is_none() {
+            Some(EFFECT_NOT_OPTED_IN)
+        } else {
+            effect_request_refusal(
+                request.precondition.as_ref(),
+                request.undo_intent,
+                tool.captures(),
+                tool.uses_workspace(),
+            )
+        };
+        refusal.map(|text| Ended::refused(refuse(text)))
+    }
+}
+
+/// The answer of a reconcile after the checks of the harness (issue
+/// #3042).
+///
+/// A compensable call, which has `against`, goes through the `IfPresent`
+/// rule (V19). Each other call keeps the phase 2 contract, and its token
+/// goes.
+fn checked_answer(reconciled: Reconciled, against: Option<Against<'_>>) -> Checked {
+    match (reconciled, against) {
+        (reconciled, Some(against)) => check_reconciled(reconciled, against),
+        (Reconciled::Landed { output, .. }, None) => Checked::Landed { output, undo: None },
+        (Reconciled::NotLanded { .. }, None) => Checked::NotLanded,
+        (Reconciled::Unknowable { reason }, None) => Checked::Unknowable { reason },
+    }
+}
+
+/// The parts of an [`Executed`] that the effect route reads after the call
+/// (issue #3037).
+struct EffectExtras {
+    /// The undo token that the tool returned.
+    undo: Option<Box<UndoToken>>,
+    /// The precondition that the tool echoed.
+    echo: Option<Precondition>,
+    /// The remote copy that the token of the tool named, kept after the
+    /// token goes (issue #3047).
+    minted: Option<RemoteCopy>,
+    /// The residues that the tool reports. They stay after a compensation.
+    residue: Vec<Residue>,
+    /// The irreversible effects that the tool reports.
+    irreversible: Vec<IrreversibleEffect>,
+}
+
+/// What the effect route sent, and what a kept token must match.
+struct Expect<'a> {
+    /// The precondition that the harness sent.
+    sent: Option<&'a Precondition>,
+    /// The undo intent of the request.
+    intent: Option<UndoIntent>,
+    /// Whether the tool compensates.
+    compensates: bool,
+    /// The fence that the tool declares.
+    declared: Fence,
+    /// The forward key of the call.
+    key: &'a str,
+}
+
+/// The clock of an effect and the undo window of its worker (issue
+/// #3033).
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    /// The clock of the activity.
+    now: Timestamp,
+    /// The undo window.
+    width: Duration,
+}
+
+impl EffectExtras {
+    /// The extras of `executed`.
+    fn of(executed: Executed) -> Self {
+        let minted = executed.undo.as_deref().and_then(token_copy);
+        Self {
+            undo: executed.undo,
+            echo: executed.precondition_echo,
+            minted,
+            residue: executed.residue,
+            irreversible: executed.irreversible,
+        }
+    }
+
+    /// The same extras with no undo token.
+    fn without_undo(self) -> Self {
+        Self { undo: None, ..self }
+    }
+
+    /// Apply the extras to `outcome` of a call that sent `sent`.
+    ///
+    /// A missing or different echo records [`Violation::PreconditionEcho`].
+    /// The write may then have run unguarded, so the token goes, and the
+    /// outcome keeps the live class: the bound. A token stays only for a
+    /// request with the intent [`UndoIntent::Token`] and a tool that
+    /// `compensates`. The result cap may still drop it, which fails closed.
+    ///
+    /// A kept token passes the checks of a reconcile token: a known
+    /// version, the forward key `expect.key` and a valid target. A remote
+    /// fence that it claims must equal the fence that the sent precondition
+    /// proves for the declared fence of the tool. Else the token goes, with
+    /// [`Violation::TokenRefused`]. So no token that can never compensate
+    /// keeps a unit open, and no claim skips a readback.
+    ///
+    /// A kept token takes the bound of `window` (issues #3033 and #3047).
+    /// A window of zero drops it. A token whose remote copy outlives its
+    /// bound is dropped, with [`Violation::LateExpiry`].
+    ///
+    /// The residue and the irreversible effects that the tool reports go
+    /// onto the outcome first (review fix of issue #3052). The tool ran, so
+    /// they hold for each outcome, a refused token or echo included.
+    fn apply(mut self, outcome: &mut ToolOutcome, expect: &Expect<'_>, window: Window) {
+        outcome.residue = std::mem::take(&mut self.residue);
+        outcome.irreversible = std::mem::take(&mut self.irreversible);
+        if !echo_holds(expect.sent, self.echo.as_ref()) {
+            outcome.violations.push(Violation::PreconditionEcho);
+            return;
+        }
+        let Some(token) = self
+            .undo
+            .filter(|_| expect.intent == Some(UndoIntent::Token) && expect.compensates)
+        else {
+            return;
+        };
+        let proved = crate::reversibility::sent_fence(expect.sent, expect.key, expect.declared);
+        let claimed = token.fence();
+        let fence_holds = !crate::reversibility::kernel::remote_fence(claimed) || claimed == proved;
+        if !(crate::reversibility::token_holds(&token, expect.key) && fence_holds) {
+            outcome.violations.push(Violation::TokenRefused);
+            return;
+        }
+        match clamp_token(*token, window.now, window.width) {
+            Ok(token) => outcome.undo = Some(Box::new(token)),
+            Err(Dropped::LateCopy) => outcome.violations.push(Violation::LateExpiry),
+            Err(Dropped::NoWindow) => {}
+        }
+    }
+}
+
 /// How one resolved call ended (issue #3017).
 ///
 /// The tool-call activity reads the kind of an opted-in call from `path`.
@@ -3038,6 +3645,10 @@ struct Ended {
     /// The call ended on a fault path: the timeout P1, the failed save P2
     /// or the refused re-run P3. Its kind is recorded in every mode (M9).
     fault: bool,
+    /// The remote copy that the token of the tool named, on the effect
+    /// route (issue #3047). The harness deletes it when the outcome keeps
+    /// no token that names it.
+    minted: Option<RemoteCopy>,
 }
 
 impl Ended {
@@ -3048,6 +3659,7 @@ impl Ended {
             path: CallPath::Refused,
             attempt: FIRST_ATTEMPT,
             fault: false,
+            minted: None,
         }
     }
 
@@ -3058,6 +3670,7 @@ impl Ended {
             path: CallPath::Rerun,
             attempt,
             fault: true,
+            minted: None,
         }
     }
 }
@@ -3183,9 +3796,44 @@ fn fit_result(text: String, cap: u64) -> String {
 /// also drops the kind and its facts. The workflow then maps the missing
 /// kind by `is_error`, which is the stricter reading (K3). The outcome
 /// fits, because its content fit before the class and the kind were added.
+///
+/// An undo token takes at most the share of one result (issue #3035). A
+/// larger token is dropped at once, and a cap too small for the token drops
+/// it before the class. A dropped token fails closed: the call has no
+/// undo, and the caller counts the missing token.
+///
+/// A reported violation is never dropped (issue #3037). Each entry is a
+/// fixed value of a few bytes, and a dropped entry would hide a breach.
+///
+/// A report of residues and irreversible effects keeps a compact form
+/// before any token, class or kind goes (review fix of issue #3052). The
+/// fold reads the floor of the report on the class. Only a cap too small
+/// for the kind also drops the compact form.
 fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
-    if cap == 0 || (outcome.class.is_none() && outcome.kind.is_none()) {
+    if cap == 0
+        || (outcome.class.is_none()
+            && outcome.kind.is_none()
+            && outcome.undo.is_none()
+            && outcome.residue.is_empty()
+            && outcome.irreversible.is_empty()
+            && outcome.violations.is_empty())
+    {
         return;
+    }
+    let share = u64::try_from(max_tool_result_bytes(cap)).unwrap_or(u64::MAX);
+    if outcome
+        .undo
+        .as_ref()
+        .is_some_and(|undo| crate::bounds::json_len(undo) > share)
+    {
+        outcome.undo = None;
+    }
+    // A report holds a code of the tool, so its length has no bound. A
+    // report over one share keeps one entry of each list, with no code.
+    let report =
+        crate::bounds::json_len(&outcome.residue) + crate::bounds::json_len(&outcome.irreversible);
+    if report > share {
+        compact_report(outcome);
     }
     loop {
         let excess = crate::bounds::json_len(outcome).saturating_sub(cap);
@@ -3193,11 +3841,22 @@ fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
             return;
         }
         if outcome.content.len() <= TRUNCATED.len() {
+            if compact_report(outcome) {
+                continue;
+            }
+            if outcome.undo.take().is_some() {
+                continue;
+            }
             if outcome.class.take().is_some() {
                 continue;
             }
             if outcome.kind.take().is_some() {
                 outcome.unknown = None;
+                continue;
+            }
+            if !(outcome.residue.is_empty() && outcome.irreversible.is_empty()) {
+                outcome.residue.clear();
+                outcome.irreversible.clear();
                 continue;
             }
             return;
@@ -3209,6 +3868,54 @@ fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
             .len()
             .saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX));
         outcome.content = cut_bytes(std::mem::take(&mut outcome.content), keep);
+    }
+}
+
+/// Cut the report of `outcome` to its compact form (review fix of issue
+/// #3052). Returns whether the report changed.
+///
+/// Each list that holds an entry keeps its first entry, with an empty code.
+/// The compact form is a few bytes. It keeps the floor that the report sets
+/// on the class, which the workflow fold reads after an accepted class.
+fn compact_report(outcome: &mut ToolOutcome) -> bool {
+    let residue: Vec<Residue> = outcome
+        .residue
+        .first()
+        .map(bare_residue)
+        .into_iter()
+        .collect();
+    let irreversible: Vec<IrreversibleEffect> = outcome
+        .irreversible
+        .first()
+        .map(bare_effect)
+        .into_iter()
+        .collect();
+    let changed = residue != outcome.residue || irreversible != outcome.irreversible;
+    outcome.residue = residue;
+    outcome.irreversible = irreversible;
+    changed
+}
+
+/// The residue `residue` with an empty code.
+fn bare_residue(residue: &Residue) -> Residue {
+    let code = String::new();
+    match residue {
+        Residue::Observation { .. } => Residue::Observation { code },
+        Residue::Interleaving { .. } => Residue::Interleaving { code },
+        Residue::Capture { .. } => Residue::Capture { code },
+        Residue::Capability { .. } => Residue::Capability { code },
+        Residue::SideChannel { .. } => Residue::SideChannel { code },
+        Residue::Unknown => Residue::Unknown,
+    }
+}
+
+/// The irreversible effect `effect` with an empty code.
+const fn bare_effect(effect: &IrreversibleEffect) -> IrreversibleEffect {
+    match effect {
+        IrreversibleEffect::Delivered { .. } => IrreversibleEffect::Delivered {
+            code: String::new(),
+        },
+        IrreversibleEffect::Unknown => IrreversibleEffect::Unknown,
     }
 }
 
@@ -3301,6 +4008,12 @@ pub(crate) fn truncate_flagged(text: &str, limit: usize) -> (String, bool) {
         Some((end, _)) => (format!("{}{TRUNCATED}", &text[..end]), true),
     }
 }
+
+mod admission;
+mod compensate;
+mod discard;
+
+pub(crate) use compensate::{Attempt, Caller};
 
 #[cfg(test)]
 mod tests {
@@ -3456,6 +4169,269 @@ mod tests {
         }
     }
 
+    /// A token whose post-version holds `n` copies of `unit`.
+    fn token_of(unit: &str, n: usize) -> crate::reversibility::UndoToken {
+        use crate::reversibility::{Fence, Inverse, TargetRef, UndoToken};
+
+        UndoToken::new(
+            "ah1f-0000000000000000000000000000000000000000000000000000000000000000",
+            TargetRef::new(unit.repeat(8)).expect("a short ref"),
+            Inverse::Restore,
+        )
+        .with_post_version(unit.repeat(n))
+        .with_fence(Fence::VersionCas)
+    }
+
+    /// An undo token must not push a fitted outcome over the cap (issue
+    /// #3035). A token that fits its share stays with the class and the
+    /// kind. A larger token, or one with no room left, is dropped, so the
+    /// call has no undo and the run goes on. Escape-heavy text makes each
+    /// part largest.
+    #[test]
+    fn an_outcome_with_an_undo_fits_the_result_cap() {
+        let mut class = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Residue,
+            Basis::Declared,
+        );
+        class.declared = Some(Reversibility::Clean);
+        for (kind, facts) in widest_kinds() {
+            for cap in [512, 1024, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+                let max = max_tool_result_bytes(cap);
+                for unit in ["x", "\u{0}", "\u{1f}", "é", "\"", "\\"] {
+                    for len in [max - 1, max, max + 1, 2 * max] {
+                        for n in [0, 4, max / 8, max, 4 * max] {
+                            let text: String = unit.repeat(len).chars().take(len).collect();
+                            let mut outcome = ToolOutcome::ok(fit_result(text, cap));
+                            outcome.class = Some(class.clone());
+                            outcome.kind = Some(kind);
+                            outcome.unknown = facts;
+                            let token = token_of(unit, n);
+                            let share = u64::try_from(max).unwrap_or(u64::MAX);
+                            let small = json_len(&token) <= share;
+                            outcome.undo = Some(Box::new(token.clone()));
+                            fit_recorded(&mut outcome, cap);
+                            let at = format!("{cap} {unit:?} {len} {n}");
+                            assert!(json_len(&outcome) <= cap, "{at}");
+                            if small {
+                                assert_eq!(outcome.undo.as_deref(), Some(&token), "{at}");
+                            } else {
+                                assert_eq!(outcome.undo, None, "{at}");
+                            }
+                            assert_eq!(outcome.class.as_ref(), Some(&class), "{at}");
+                            assert_eq!(outcome.kind, Some(kind), "{at}");
+                        }
+                    }
+                }
+            }
+        }
+        // A cap with no room for the token drops it before the class.
+        let mut tiny = ToolOutcome::ok("x".repeat(40));
+        tiny.class = Some(class);
+        tiny.undo = Some(Box::new(token_of("x", 0)));
+        fit_recorded(&mut tiny, 160);
+        assert!(json_len(&tiny) <= 160, "{}", json_len(&tiny));
+        assert_eq!(tiny.undo, None);
+        // A token alone, with no class and no kind, is fitted too.
+        let mut bare = ToolOutcome::ok("x".repeat(400));
+        bare.undo = Some(Box::new(token_of("\"", 2_000)));
+        fit_recorded(&mut bare, 512);
+        assert!(json_len(&bare) <= 512);
+        assert_eq!(bare.undo, None);
+    }
+
+    /// The residue and the irreversible effects that a tool reports must not
+    /// push a fitted outcome over the cap (review fix of issue #3052). A
+    /// report that fits one result share stays. A larger one keeps one
+    /// entry of each list, with an empty code. So the fold still reads the
+    /// floor that the report sets on the class.
+    #[test]
+    fn an_outcome_with_a_report_fits_the_result_cap() {
+        use crate::reversibility::{IrreversibleEffect, Residue};
+
+        let class = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        for cap in [512, 1024, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let max = max_tool_result_bytes(cap);
+            for unit in ["x", "\u{0}", "\"", "\\"] {
+                for n in [0, 4, max / 8, max, 4 * max] {
+                    let mut outcome = ToolOutcome::ok(fit_result(unit.repeat(max), cap));
+                    outcome.class = Some(class.clone());
+                    outcome.kind = Some(OutcomeKind::Effect);
+                    let residue = vec![Residue::Observation {
+                        code: unit.repeat(n),
+                    }];
+                    let delivered = vec![IrreversibleEffect::Delivered {
+                        code: unit.repeat(n),
+                    }];
+                    let share = u64::try_from(max).unwrap_or(u64::MAX);
+                    let small = json_len(&residue) + json_len(&delivered) <= share;
+                    outcome.residue.clone_from(&residue);
+                    outcome.irreversible.clone_from(&delivered);
+                    fit_recorded(&mut outcome, cap);
+                    let at = format!("{cap} {unit:?} {n}");
+                    assert!(json_len(&outcome) <= cap, "{at}: {}", json_len(&outcome));
+                    if small {
+                        assert_eq!(outcome.residue, residue, "{at}");
+                        assert_eq!(outcome.irreversible, delivered, "{at}");
+                    } else {
+                        let code = String::new();
+                        let bare = vec![Residue::Observation { code: code.clone() }];
+                        assert_eq!(outcome.residue, bare, "{at}");
+                        let bare = vec![IrreversibleEffect::Delivered { code }];
+                        assert_eq!(outcome.irreversible, bare, "{at}");
+                    }
+                    assert_eq!(outcome.class.as_ref(), Some(&class), "{at}");
+                    assert_eq!(outcome.kind, Some(OutcomeKind::Effect), "{at}");
+                }
+            }
+        }
+        // A long list keeps its first entry only.
+        let mut outcome = ToolOutcome::ok("done");
+        outcome.kind = Some(OutcomeKind::Effect);
+        for code in ["a", "b", "c"] {
+            outcome.residue.push(Residue::SideChannel {
+                code: code.repeat(400),
+            });
+        }
+        fit_recorded(&mut outcome, 1024);
+        let bare = vec![Residue::SideChannel {
+            code: String::new(),
+        }];
+        assert_eq!(outcome.residue, bare);
+        assert_eq!(outcome.irreversible, Vec::new());
+    }
+
+    /// A tool token counts only after the checks of a reconcile token: a
+    /// known version, the forward key and a valid target. A remote fence
+    /// claim must equal the fence that the sent precondition proves. Any
+    /// other token goes, with a violation, so it never keeps a unit open.
+    #[test]
+    fn a_tool_token_counts_only_after_the_checks_of_a_reconcile_token() {
+        use crate::reversibility::kernel::KeyPurpose;
+        use crate::reversibility::{
+            Fence, Inverse, Precondition, TargetRef, UndoIntent, UndoToken, Violation, effect_key,
+        };
+        let key = effect_key(KeyPurpose::Forward, "run-1", 1, "c1");
+        let target = || TargetRef::new("x").expect("a short ref");
+        let good = || UndoToken::new(key.clone(), target(), Inverse::Restore);
+        let unsupported = {
+            let mut raw = serde_json::to_value(good()).expect("encodes");
+            raw["v"] = serde_json::json!(99);
+            serde_json::from_value::<UndoToken>(raw).expect("decodes")
+        };
+        let cas = Precondition::IfMatch {
+            version: "3".to_owned(),
+        };
+        let at_key = Precondition::IfAbsent { name: key.clone() };
+        let cases = [
+            (good(), None, Fence::None, true),
+            (
+                UndoToken::new("wrong-key", target(), Inverse::Restore),
+                None,
+                Fence::None,
+                false,
+            ),
+            (unsupported, None, Fence::None, false),
+            (
+                good().with_fence(Fence::VersionCas),
+                Some(cas.clone()),
+                Fence::VersionCas,
+                true,
+            ),
+            (
+                good().with_fence(Fence::VersionCas),
+                None,
+                Fence::VersionCas,
+                false,
+            ),
+            (
+                good().with_fence(Fence::VersionCas),
+                Some(cas.clone()),
+                Fence::None,
+                false,
+            ),
+            (
+                good().with_fence(Fence::KeyedCreate),
+                Some(cas),
+                Fence::KeyedCreate,
+                false,
+            ),
+            (
+                good().with_fence(Fence::KeyedCreate),
+                Some(at_key),
+                Fence::KeyedCreate,
+                true,
+            ),
+        ];
+        let window = Window {
+            now: Timestamp::now(),
+            width: Duration::from_secs(3_600),
+        };
+        for (at, (token, sent, declared, kept)) in cases.into_iter().enumerate() {
+            let extras = EffectExtras {
+                undo: Some(Box::new(token)),
+                echo: sent.clone(),
+                minted: None,
+                residue: Vec::new(),
+                irreversible: Vec::new(),
+            };
+            let mut outcome = ToolOutcome::ok("done");
+            let expect = Expect {
+                sent: sent.as_ref(),
+                intent: Some(UndoIntent::Token),
+                compensates: true,
+                declared,
+                key: &key,
+            };
+            extras.apply(&mut outcome, &expect, window);
+            assert_eq!(outcome.undo.is_some(), kept, "case {at}");
+            let violations = if kept {
+                Vec::new()
+            } else {
+                vec![Violation::TokenRefused]
+            };
+            assert_eq!(outcome.violations, violations, "case {at}");
+        }
+    }
+
+    /// Issue #3037, lesson (a) of the phase 3 brief. A reported violation
+    /// fits the result cap with escape-heavy content, also at small caps.
+    /// The cut never drops it, so a breach is never hidden.
+    #[test]
+    fn an_outcome_with_a_violation_fits_the_result_cap() {
+        use crate::reversibility::Violation;
+        let class = CallClass::new(ToolEffect::Write, Reversibility::Residue, Basis::Declared);
+        for cap in [192, 512, 1024, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let max = max_tool_result_bytes(cap);
+            for unit in ["x", "\u{0}", "\u{1f}", "é", "\"", "\\"] {
+                for len in [0, max - 1, max, max + 1, 2 * max] {
+                    for classed in [false, true] {
+                        let text: String = unit.repeat(len).chars().take(len).collect();
+                        let mut outcome = ToolOutcome::ok(fit_result(text, cap));
+                        outcome.class = classed.then(|| class.clone());
+                        outcome.kind = Some(OutcomeKind::Effect);
+                        outcome.violations.push(Violation::PreconditionEcho);
+                        outcome.undo = Some(Box::new(token_of(unit, max)));
+                        fit_recorded(&mut outcome, cap);
+                        let at = format!("{cap} {unit:?} {len} {classed}");
+                        assert!(json_len(&outcome) <= cap, "{at} {}", json_len(&outcome));
+                        assert_eq!(outcome.violations, [Violation::PreconditionEcho], "{at}");
+                    }
+                }
+            }
+        }
+        // An outcome whose only recorded field is the violation is fitted.
+        let mut bare = ToolOutcome::ok("\"".repeat(400));
+        bare.violations.push(Violation::PreconditionEcho);
+        fit_recorded(&mut bare, 192);
+        assert!(json_len(&bare) <= 192, "{}", json_len(&bare));
+        assert_eq!(bare.violations, [Violation::PreconditionEcho]);
+    }
+
     #[test]
     fn a_zero_result_cap_is_no_cap() {
         // The engine reads a result cap of zero as no cap.
@@ -3549,6 +4525,8 @@ mod tests {
             interruptible: Vec::new(),
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 

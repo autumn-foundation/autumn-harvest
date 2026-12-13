@@ -19,7 +19,10 @@
 //! The fold calls the proved kernel unchanged, so it owes no Verus copy.
 
 use super::kernel::{self, Cell, Landed};
-use super::{CallClass, OutcomeKind, RevRun, Reversibility, Role, UnknownCause, UnknownOutcome};
+use super::{
+    CallClass, OutcomeKind, RevRun, Reversibility, Role, UnknownCause, UnknownOutcome, Violation,
+};
+use crate::tool::ToolEffect;
 use crate::types::ToolOutcome;
 
 /// How far a call got. The workflow knows the path, and the outcome alone
@@ -283,45 +286,188 @@ const fn landing(kind: OutcomeKind, classed: bool) -> Landed {
 /// - The landing comes from [`landed`] in a run of `run`. Under the phase
 ///   2 patch the `Enforce` refusal of that excess is `NoEffect`, so it
 ///   lands nothing and breaks no bound (issue #3022).
+/// - A violation that the activity reported on the outcome breaks it too,
+///   also when the call landed nothing (issue #3037).
+///
+/// It is [`fold_accepted`] with no capture. Only the tests call it.
 ///
 /// # Panics
 ///
-/// Panics on a catch-all kind or cause, as [`read_kind`] does.
+/// Panics on a catch-all kind or cause, as [`read_kind`] does, and on a
+/// catch-all violation.
+#[cfg(test)]
 pub fn fold(
     bound: Option<&CallClass>,
     reached: &Reached<'_>,
     unapproved: bool,
     run: RevRun,
 ) -> (Option<Role>, bool) {
-    let latest = match reached {
-        Reached::Ran(outcome) => outcome.class.as_ref().or(bound),
+    fold_accepted(bound, reached, unapproved, run, None, false)
+}
+
+/// [`fold`] for a call whose capture gave the class `accepted` (V23, issue
+/// #3052).
+///
+/// A run where phase 3 acts (`RevRun::acts`) reads its classes under the
+/// lift:
+///
+/// - Each recorded class is the bound that the recorder kept, so the fold
+///   reads it with no second clamp.
+/// - A ran outcome with a token keeps the C role. With no token, a class
+///   below `Irreversible` on a basis other than `HarnessVerified` is a
+///   violation (R19), and the call lands as P.
+/// - `accepted` is the class that [`kernel::accepted_class`] gave the
+///   capture. It is at most the bound, so it never breaks the bound. It
+///   replaces the class of a ran outcome for the role.
+/// - `compensates` holds when the turn listed the tool as one that
+///   compensates. Its recorded `Irreversible` comes from a worker with a
+///   window of zero, which keeps the clamp, so R19 does not apply.
+///
+/// Any other run folds as before: the clamp holds, and no token counts.
+///
+/// # Panics
+///
+/// Panics as [`fold`] does.
+pub fn fold_accepted(
+    bound: Option<&CallClass>,
+    reached: &Reached<'_>,
+    unapproved: bool,
+    run: RevRun,
+    accepted: Option<Reversibility>,
+    compensates: bool,
+) -> (Option<Role>, bool) {
+    let lifted = run.acts();
+    let ran = match reached {
+        Reached::Ran(outcome) => Some(*outcome),
         Reached::NotRun
         | Reached::Asked
         | Reached::Interrupted(_)
         | Reached::Own(_)
-        | Reached::Sent(_) => bound,
+        | Reached::Sent(_) => None,
     };
+    let mut latest = ran
+        .and_then(|outcome| outcome.class.as_ref())
+        .or(bound)
+        .cloned();
+    if let (Some(class), Some(accepted), true) = (latest.as_mut(), accepted, ran.is_some()) {
+        class.class = accepted;
+    }
+    // A report of the tool holds after the accepted class too. An enforced
+    // precondition proves the prior state, not that nothing escaped it.
+    if let Some(outcome) = ran {
+        latest = latest.map(|class| reported_class(class, outcome));
+    }
+    let latest = latest.as_ref();
+    let token = lifted && ran.is_some_and(|outcome| outcome.undo.is_some());
     let verified = latest.is_some_and(|class| kernel::verified(&class.basis));
-    let bound_role = kernel::role_of(bound);
+    let bound_role = kernel::role_in(bound, lifted);
     let role = kernel::outcome_role(
         landed(reached, run),
         bound_role,
-        kernel::role_of(latest),
-        false,
+        kernel::role_in(latest, lifted),
+        token,
         verified,
     );
     let Some(actual) = role else {
-        return (None, unapproved);
+        return (None, unapproved || reported(reached));
     };
     let bound_class = bound.map_or(Reversibility::Unknown, |class| {
-        kernel::clamp(class.class, kernel::verified(&class.basis))
+        kernel::clamp(class.class, kernel::verified(&class.basis) || lifted)
     });
     let class = latest.map_or(Reversibility::Unknown, |class| {
-        kernel::clamp(class.class, verified)
+        kernel::clamp(class.class, verified || lifted)
     });
-    let violation = kernel::violated(bound_role, actual, bound_class, class, verified, unapproved)
-        || excess(bound, reached);
+    let undo = verified || token;
+    let violation = kernel::violated(bound_role, actual, bound_class, class, undo, unapproved)
+        || (lifted && claims_undo(ran, latest, compensates) && !undo)
+        || excess(bound, reached)
+        || reported(reached);
     (role, violation)
+}
+
+/// The class `class` raised by the report of `outcome` (review fix of
+/// issue #3052).
+///
+/// A reported irreversible effect survives each compensation, so the class
+/// is at least `Irreversible`. A reported residue makes it at least
+/// `Residue`. The raise never lowers a class, and `Unknown` stays top.
+///
+/// The activity raises the live class before the result cap. The fold
+/// raises the accepted class again, because an enforced precondition may
+/// lower it. Each reads only whether a report is there, never a code.
+#[must_use]
+pub const fn reported_class(mut class: CallClass, outcome: &ToolOutcome) -> CallClass {
+    let floor = if !outcome.irreversible.is_empty() {
+        Reversibility::Irreversible
+    } else if !outcome.residue.is_empty() {
+        Reversibility::Residue
+    } else {
+        return class;
+    };
+    if class.class.rank() < floor.rank() {
+        class.class = floor;
+    }
+    class
+}
+
+/// Whether a call that ran declared a class below `Irreversible` that the
+/// lift did not keep (R19, issue #3052). `compensates` holds when the turn
+/// listed the tool as one that compensates.
+///
+/// The recorder keeps such a class only for a held undo or a tool that
+/// compensates. Any other tool reads as `Irreversible`, and `declared`
+/// keeps its declaration. So the declaration claims an undo that the tool
+/// cannot return, which is a violation when the call returned no token.
+/// A failed call claims nothing. A read changes nothing, so it needs no
+/// undo. A trusted R call holds its role by retry, not by a token, so it
+/// claims nothing either. The memory store tool on a store that does not
+/// compensate is such a call.
+fn claims_undo(ran: Option<&ToolOutcome>, latest: Option<&CallClass>, compensates: bool) -> bool {
+    // Under the lift, a tool that compensates keeps its declared class, a
+    // fence cap aside. A recorded `Irreversible` then comes from a worker
+    // with a window of zero, which keeps the clamp (issue #3033). That
+    // record claims no undo.
+    let clamped = latest.is_some_and(|class| class.class == Reversibility::Irreversible);
+    if compensates && clamped {
+        return false;
+    }
+    let landed = ran.is_some_and(|outcome| !outcome.is_error);
+    let declared = latest
+        .filter(|class| !class.retriable && class.scope != ToolEffect::ReadOnly)
+        .and_then(|class| class.declared);
+    landed && declared.is_some_and(|class| class.rank() < Reversibility::Irreversible.rank())
+}
+
+/// Whether the activity reported a violation on the outcome of a call that
+/// ran (issue #3037).
+///
+/// Only `agent_tool_effect` reports one, such as a missing echo of the
+/// precondition.
+///
+/// # Panics
+///
+/// Panics on an entry that this binary does not know, through the
+/// contained-panic path (hub M7). A newer worker then runs the task.
+fn reported(reached: &Reached<'_>) -> bool {
+    let Reached::Ran(outcome) = reached else {
+        return false;
+    };
+    for found in &outcome.violations {
+        match found {
+            Violation::PreconditionEcho | Violation::LateExpiry | Violation::TokenRefused => {}
+            Violation::Unknown => unknown_violation(),
+        }
+    }
+    !outcome.violations.is_empty()
+}
+
+/// Fail the workflow task on a recorded violation that this binary does not
+/// know. See [`reported`].
+#[cold]
+const fn unknown_violation() -> ! {
+    super::mode::contained_panic(
+        "history recorded a violation that this binary does not know; a newer worker must run it",
+    )
 }
 
 /// [`fold`] in a run without the phase 2 patch: the fold of phase 1.
@@ -380,6 +526,7 @@ mod tests {
             mode,
             vocab: 1,
             unknown_outcome: patched,
+            compensation: false,
         }
     }
 
@@ -446,6 +593,42 @@ mod tests {
         };
         outcome.class = class;
         outcome
+    }
+
+    /// Issue #3037. A violation that the effect activity reports counts,
+    /// also when the class stays at the bound. Only a call that ran carries
+    /// one. An unknown entry takes the contained-panic path (hub M7).
+    #[test]
+    fn a_reported_violation_counts_at_the_bound_class() {
+        use crate::reversibility::Violation;
+        for mode in [RevMode::Shadow, RevMode::Enforce] {
+            for bound in [pivot(), compensable(), retriable()] {
+                let plain = ran(Some(bound.clone()), false);
+                let (_, clean) = fold(Some(&bound), &Reached::Ran(&plain), false, run(mode, true));
+                assert!(!clean, "{bound:?}");
+                let mut breached = plain.clone();
+                breached.kind = Some(OutcomeKind::Effect);
+                breached.violations.push(Violation::PreconditionEcho);
+                let (_, violation) = fold(
+                    Some(&bound),
+                    &Reached::Ran(&breached),
+                    false,
+                    run(mode, true),
+                );
+                assert!(violation, "{bound:?}");
+                breached.violations.push(Violation::Unknown);
+                let caught = std::panic::catch_unwind(|| {
+                    fold(
+                        Some(&bound),
+                        &Reached::Ran(&breached),
+                        false,
+                        run(mode, true),
+                    )
+                });
+                assert!(caught.is_err(), "{bound:?}");
+            }
+        }
+        assert!(!super::reported(&Reached::NotRun));
     }
 
     /// The table of the record: each path and outcome maps to its landing.
@@ -910,6 +1093,200 @@ mod tests {
             landed(&Reached::Own(&refused), run(RevMode::Shadow, false)),
             Landed::Unknown,
             "without the patch an error of a workflow-run tool lands Unknown"
+        );
+    }
+
+    /// A `Residue` write of an app tool that compensates, as a lifted run
+    /// records it: kept below `Irreversible`, with no R eligibility.
+    fn held() -> CallClass {
+        CallClass::new(ToolEffect::Write, Reversibility::Residue, Basis::Declared)
+    }
+
+    /// A live undo token for the lift tests.
+    fn undo() -> Box<crate::reversibility::UndoToken> {
+        use crate::reversibility::kernel::KeyPurpose;
+        use crate::reversibility::{Inverse, TargetRef, UndoToken, effect_key};
+        let key = effect_key(KeyPurpose::Forward, "run-1", 1, "c1");
+        let target = TargetRef::new("x").expect("a short target");
+        Box::new(UndoToken::new(key, target, Inverse::Restore))
+    }
+
+    /// Issue #3052, phase 1 record row 7. In a lifted run a `Residue` bound
+    /// reads as C. A call that ran with a token keeps its class and is no
+    /// violation. With no token the class has no undo, so the call is a
+    /// violation (R19).
+    #[test]
+    fn a_lifted_c_step_is_a_violation_only_without_a_token() {
+        use super::fold_accepted;
+        let lifted = RevRun {
+            compensation: true,
+            ..run(RevMode::Enforce, true)
+        };
+        let mut with = ran(Some(held()), false);
+        with.undo = Some(undo());
+        let bare = ran(Some(held()), false);
+        let fold = |outcome: &ToolOutcome, run: RevRun| {
+            fold_accepted(
+                Some(&held()),
+                &Reached::Ran(outcome),
+                false,
+                run,
+                None,
+                false,
+            )
+        };
+        assert_eq!(fold(&with, lifted), (Some(Role::C), false));
+        let (_, violation) = fold(&bare, lifted);
+        assert!(violation, "a C step with no token violates R19");
+
+        // A run without the patch keeps the clamp: the class reads as
+        // `Irreversible`, so the token counts for nothing.
+        let clamped = run(RevMode::Enforce, true);
+        assert_eq!(fold(&with, clamped).0, Some(Role::P));
+    }
+
+    /// Issue #3052, V23. An enforced precondition lowers the class of a call
+    /// that ran to its captured class. The fold then reads the accepted
+    /// class in place of the recorded one.
+    #[test]
+    fn an_accepted_class_replaces_the_recorded_class_of_a_ran_call() {
+        use super::fold_accepted;
+        let lifted = RevRun {
+            compensation: true,
+            ..run(RevMode::Enforce, true)
+        };
+        let mut outcome = ran(Some(held()), false);
+        outcome.undo = Some(undo());
+        let reached = Reached::Ran(&outcome);
+        let fold =
+            |accepted| fold_accepted(Some(&held()), &reached, false, lifted, accepted, false);
+        assert_eq!(fold(None), (Some(Role::C), false));
+        assert_eq!(fold(Some(Reversibility::Clean)), (Some(Role::C), false));
+        let (_, violation) = fold(Some(Reversibility::Irreversible));
+        assert!(violation, "a class above the bound violates");
+    }
+
+    /// Review fix of issue #3052. A reported irreversible effect keeps the
+    /// class of a call that ran at `Irreversible`. An accepted class from an
+    /// enforced precondition never lowers it, so the call reads as P, token
+    /// or not. Above a lower bound it is also a violation. A cap that drops
+    /// the class keeps the floor of the report.
+    #[test]
+    fn a_reported_irreversible_effect_keeps_the_call_a_pivot() {
+        use super::fold_accepted;
+        use crate::reversibility::IrreversibleEffect;
+        let lifted = RevRun {
+            compensation: true,
+            ..run(RevMode::Enforce, true)
+        };
+        let top = CallClass::new(
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let mut outcome = ran(Some(held()), false);
+        outcome.undo = Some(undo());
+        outcome.irreversible.push(IrreversibleEffect::Delivered {
+            code: "mail_sent".into(),
+        });
+        let clean = Some(Reversibility::Clean);
+        let fold = |bound: &CallClass, outcome: &ToolOutcome| {
+            fold_accepted(
+                Some(bound),
+                &Reached::Ran(outcome),
+                false,
+                lifted,
+                clean,
+                false,
+            )
+        };
+        assert_eq!(fold(&top, &outcome), (Some(Role::P), false));
+        let (role, violation) = fold(&held(), &outcome);
+        assert_eq!(role, Some(Role::P));
+        assert!(violation, "an effect above the bound violates");
+        outcome.class = None;
+        assert_eq!(fold(&held(), &outcome).0, Some(Role::P));
+
+        // A reported residue alone keeps a C step.
+        outcome.irreversible.clear();
+        outcome.class = Some(held());
+        outcome
+            .residue
+            .push(crate::reversibility::Residue::SideChannel {
+                code: "audit_log".into(),
+            });
+        assert_eq!(fold(&held(), &outcome), (Some(Role::C), false));
+    }
+
+    /// Issue #3052, R19. In a lifted run, a call that ran with no token is
+    /// a violation when the lift did not keep its declared class. A read, a trusted R call, a failed call and a run with
+    /// no lift claim no undo.
+    #[test]
+    fn an_unkept_declaration_with_no_token_is_a_violation_only_under_the_lift() {
+        use super::fold_accepted;
+        let lifted = RevRun {
+            compensation: true,
+            ..run(RevMode::Enforce, true)
+        };
+        let clamped = |scope, retriable| CallClass {
+            retriable,
+            declared: Some(Reversibility::Residue),
+            ..CallClass::new(scope, Reversibility::Irreversible, Basis::Declared)
+        };
+        let fold = |class: CallClass, is_error: bool, run: RevRun| {
+            let outcome = ran(Some(class.clone()), is_error);
+            fold_accepted(
+                Some(&class),
+                &Reached::Ran(&outcome),
+                false,
+                run,
+                None,
+                false,
+            )
+            .1
+        };
+        assert!(fold(clamped(ToolEffect::Write, false), false, lifted));
+        assert!(!fold(clamped(ToolEffect::ReadOnly, false), false, lifted));
+        assert!(!fold(clamped(ToolEffect::Internal, true), false, lifted));
+        assert!(!fold(clamped(ToolEffect::Write, false), true, lifted));
+        let unlifted = run(RevMode::Enforce, true);
+        assert!(!fold(clamped(ToolEffect::Write, false), false, unlifted));
+    }
+
+    /// Issue #3033. A worker with an undo window of zero keeps the class
+    /// clamp, so it records a compensating tool as `Irreversible` with its
+    /// declaration. That record claims no undo, so it is no violation (R19).
+    /// The call still lands as P, as under the clamp.
+    #[test]
+    fn a_zero_window_clamp_of_a_compensating_tool_is_no_violation() {
+        use super::fold_accepted;
+        let lifted = RevRun {
+            compensation: true,
+            ..run(RevMode::Enforce, true)
+        };
+        let class = CallClass {
+            declared: Some(Reversibility::Residue),
+            ..CallClass::new(
+                ToolEffect::Write,
+                Reversibility::Irreversible,
+                Basis::Declared,
+            )
+        };
+        let outcome = ran(Some(class.clone()), false);
+        let fold = |compensates| {
+            fold_accepted(
+                Some(&class),
+                &Reached::Ran(&outcome),
+                false,
+                lifted,
+                None,
+                compensates,
+            )
+        };
+        assert_eq!(fold(true), (Some(Role::P), false));
+        assert!(
+            fold(false).1,
+            "a tool that does not compensate claims an undo"
         );
     }
 }

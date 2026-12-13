@@ -1,6 +1,7 @@
-//! Guards the docs of agent write reversibility (issues #2993, #3010 and
-//! #3032). They are ADR 0023 and its index row, the hub, each phase record,
-//! the guide sections, the phase 2 upgrade guide and the changelog entry.
+//! Guards the docs of agent write reversibility (issues #2993, #3010, #3032
+//! and #3052). They are ADR 0023 and its index row, the hub and each phase
+//! record. They are also the guide sections, the phase 2 and phase 3
+//! upgrade guides and the changelog entry.
 //!
 //! The design is in `docs/design/DESIGN-2972.md`. Section 9 of
 //! `docs/design/DESIGN-2972-0-types.md` names this guard.
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use autumn_harvest_agent::harness::NOT_SAVED_NOTE;
 use autumn_harvest_agent::reserved::TOOL_RECONCILE_PREFIX;
-use autumn_harvest_agent::reversibility::{Finding, OUTCOME_UNKNOWN, ReconcileVerdict};
+use autumn_harvest_agent::reversibility::{Fence, Finding, OUTCOME_UNKNOWN, ReconcileVerdict};
 use autumn_harvest_agent::{Reversibility, UNKNOWN_OUTCOME_ATTR};
 
 /// The guide that holds the section.
@@ -436,6 +437,9 @@ fn the_section_names_each_lint_code() {
             declared: Reversibility::Clean,
         },
         Finding::UnsafeRetriable,
+        Finding::NoFenceCase {
+            fence: Fence::VersionCas,
+        },
     ] {
         let code = finding.code();
         assert!(
@@ -568,6 +572,127 @@ fn phase_2_patch_ids() -> Vec<String> {
         "{PATCH_IDS} no longer gives `agent_reversibility_unknown` to phase 2; update this guard"
     );
     ids
+}
+
+/// The phase 3 record (issue #3052).
+const PHASE_3: &str = "DESIGN-2972-3-compensation.md";
+
+/// The anchor of the phase 3 gate.
+const PHASE_3_GATE: &str = "10-gate-and-what-it-ships";
+
+/// The phase 3 upgrade guide.
+const UPGRADE_3: &str = "docs/upgrading/agent-compensation.md";
+
+/// The path of the phase 3 upgrade guide from the guide.
+const UPGRADE_3_FROM_GUIDE: &str = "upgrading/agent-compensation.md";
+
+/// The guide subsection of the lift of the class clamp.
+const LIFT: &str = "### The lift of the class clamp (phase 3)";
+
+/// The patch ids of phase 3, read from the hub table.
+fn phase_3_patch_ids() -> Vec<String> {
+    let ids = patch_ids(&design(HUB_FILE), "3");
+    assert!(
+        ids.iter()
+            .any(|id| id == "agent_reversibility_compensation"),
+        "{PATCH_IDS} no longer gives `agent_reversibility_compensation` to phase 3; update this guard"
+    );
+    ids
+}
+
+/// Issue #3052. The phase 3 upgrade guide states the drain, the new
+/// registrations, the undo source, the lift and each struct literal that
+/// breaks. The upgrading README links it.
+#[test]
+fn the_phase_3_upgrade_guide_states_the_drain_the_source_and_the_lift() {
+    let readme = read("docs/upgrading/README.md");
+    assert!(
+        links_file(&readme, "agent-compensation.md"),
+        "the upgrading README must link {UPGRADE_3}"
+    );
+    let upgrade = read(UPGRADE_3);
+    assert!(
+        anchors(&upgrade)
+            .iter()
+            .any(|known| known == UPGRADE_DRAIN_ANCHOR),
+        "{UPGRADE_3} lacks the anchor `{UPGRADE_DRAIN_ANCHOR}`"
+    );
+    let drain = section(&upgrade, UPGRADE_DRAIN);
+    let link = format!("../design/{HUB_FILE}#{DRAIN}");
+    assert!(
+        drain.contains(&format!("]({link})")),
+        "{UPGRADE_DRAIN} of {UPGRADE_3} must link `{link}`"
+    );
+    let text = flat(drain);
+    for id in phase_3_patch_ids() {
+        assert!(
+            text.contains(&format!("`{id}`")),
+            "{UPGRADE_DRAIN} of {UPGRADE_3} must name the phase 3 patch id `{id}`"
+        );
+    }
+    let text = flat(&upgrade);
+    for fact in [
+        "`agent_tool_capture`",
+        "`agent_tool_effect`",
+        "`agent_tool_compensate`",
+        "`agent_compensation_admit`",
+        "`agent_compensation_close`",
+        "`agent_compensation`",
+        "`AgentHarness::undo_source`",
+        "`postgres::Discards`",
+        "`AgentHarness::undo_window`",
+        "`compensates()`",
+        "`clamped`",
+        "R19",
+        "`ToolCallRequest`",
+        "`ToolOutcome`",
+        "`AgentReport`",
+        "`MemoryBlock`",
+        "`NoFenceCase`",
+    ] {
+        assert!(text.contains(fact), "{UPGRADE_3} must state {fact}");
+    }
+}
+
+/// Issue #3052. The guide states the lift and names each phase 3 patch id.
+/// It links the drain of the phase 3 upgrade guide and the phase 3 gate.
+#[test]
+fn the_guide_states_the_lift_of_the_class_clamp() {
+    let guide = read(GUIDE);
+    let text = section(section(&guide, SECTION), LIFT);
+    for link in [
+        format!("{UPGRADE_3_FROM_GUIDE}#{UPGRADE_DRAIN_ANCHOR}"),
+        format!("design/{PHASE_3}#{PHASE_3_GATE}"),
+    ] {
+        assert!(
+            text.contains(&format!("]({link})")),
+            "{LIFT} must link `{link}`"
+        );
+    }
+    let text = flat(text);
+    for id in phase_3_patch_ids() {
+        assert!(
+            text.contains(&format!("`{id}`")),
+            "{LIFT} must name the phase 3 patch id `{id}`"
+        );
+    }
+    for fact in [
+        "`compensates()`",
+        "`clamped`",
+        "R19",
+        "`FnTool`",
+        "C step",
+        "precondition",
+    ] {
+        assert!(text.contains(fact), "{LIFT} must state {fact}");
+    }
+    let record = design(PHASE_3);
+    let gate = section(&record, "## 10. Gate and what it ships");
+    let target = format!("../{}", UPGRADE_3.trim_start_matches("docs/"));
+    assert!(
+        links(gate).contains(&target),
+        "the phase 3 gate must link `{target}`"
+    );
 }
 
 /// The heading of the rollback limit of the upgrade guide.

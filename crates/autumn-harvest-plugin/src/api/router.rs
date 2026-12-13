@@ -12,8 +12,10 @@ use super::admin_status::{
 };
 use super::agent_answers::{
     answer_approval, answer_approval_by_id, answer_authorization, answer_authorization_by_id,
-    answer_demotion, answer_demotion_by_id, answer_reconcile, answer_reconcile_by_id,
+    answer_demotion, answer_demotion_by_id, answer_reconcile, answer_reconcile_by_id, answer_undo,
+    answer_undo_by_id,
 };
+use super::agent_compensation::start_compensation;
 use super::audit_export::{
     audit_export_decommission_handler, audit_export_reactivate_handler,
     audit_export_redrive_handler, audit_export_status_handler,
@@ -265,6 +267,10 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
             post(answer_reconcile_by_id).route_layer(require_admin.clone()),
         )
         .route(
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}",
+            post(answer_undo_by_id).route_layer(require_admin.clone()),
+        )
+        .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}",
             get(query_workflow_by_id).post(query_workflow_post_by_id),
         )
@@ -425,6 +431,14 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
         .route(
             "/workflows/{id}/agent-answers/reconcile/{signal_name}",
             post(answer_reconcile).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/agent-answers/undo/{signal_name}",
+            post(answer_undo).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/agent-compensation",
+            post(start_compensation).route_layer(require_admin.clone()),
         )
         .route(
             "/workflows/{id}/query/{query_name}",
