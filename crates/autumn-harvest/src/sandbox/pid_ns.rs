@@ -27,6 +27,11 @@
 //! async-signal-safe system calls, and it allocates nothing.
 
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+use tokio::io::unix::AsyncFd;
+
+use super::error::SandboxError;
 
 /// The errno that the child setup reports when it cannot make the PID
 /// namespace. No other setup step returns it, so the parent can name the
@@ -48,10 +53,112 @@ fn failed() -> io::Error {
     io::Error::from_raw_os_error(PIDNS_FAILED)
 }
 
+/// The pipe on which the relay names the init to the executor.
+///
+/// A kill of the run kills the relay and the init together. The init then
+/// goes to the host PID 1, or to a subreaper. A worker that is PID 1 adopts
+/// it, but no `wait` of the executor names it. So the executor reaps it.
+#[derive(Debug)]
+pub(super) struct InitReport {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl InitReport {
+    /// A new pipe, close-on-exec.
+    ///
+    /// # Errors
+    ///
+    /// [`SandboxError::Unavailable`] when the pipe fails.
+    pub(super) fn new() -> Result<Self, SandboxError> {
+        let mut fds = [-1; 2];
+        // SAFETY: pipe2 writes two new descriptors into `fds`.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(SandboxError::Unavailable(format!(
+                "could not make the pipe for the init: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: the descriptors are new, and nothing else owns them.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        Ok(Self { read, write })
+    }
+
+    /// The end that the relay writes.
+    pub(super) fn write_fd(&self) -> libc::c_int {
+        self.write.as_raw_fd()
+    }
+
+    /// After the spawn: read the pid of the init, and open a pidfd of it.
+    ///
+    /// Call it while the relay runs. The relay reaps the init before it
+    /// exits, so a pid read later can name another process. `None` when
+    /// the relay sent no pid, or the kernel has no pidfd.
+    pub(super) fn into_init(self) -> Option<OwnedFd> {
+        drop(self.write);
+        let mut word = [0_u8; 4];
+        let mut got = 0;
+        while got < word.len() {
+            // SAFETY: read writes at most the free bytes of `word`.
+            let n = unsafe {
+                libc::read(
+                    self.read.as_raw_fd(),
+                    word[got..].as_mut_ptr().cast(),
+                    word.len() - got,
+                )
+            };
+            if n > 0 {
+                got += n.unsigned_abs();
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
+        let pid = libc::pid_t::from_ne_bytes(word);
+        // SAFETY: pidfd_open takes a pid and flags. It returns a new
+        // descriptor with close-on-exec, or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let fd = libc::c_int::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: the descriptor is new, and nothing else owns it.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+/// Reap the init of `init`, a pidfd, when it is a child of this process.
+///
+/// Call it after the kill of the run. `relay` is a pidfd of the relay, or
+/// `None` when the relay is reaped already. The wait for the relay comes
+/// first. Then the init is either reaped already, a child of another
+/// process, or a child of this one. Only the last case waits. The init has
+/// its kill, so the wait is short.
+pub(super) async fn reap_init(init: OwnedFd, relay: Option<AsyncFd<OwnedFd>>) {
+    if let Some(relay) = relay {
+        // A pidfd becomes readable when its process exits. The exit gives
+        // the children of the relay to their new parent first.
+        let _ = relay.readable().await;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(id) = libc::id_t::try_from(init.as_raw_fd()) else {
+            return;
+        };
+        loop {
+            // SAFETY: siginfo_t is plain data, and all zeros is a valid value.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waitid writes only into `info`. A pidfd of a process
+            // that is not a child gives `ECHILD`.
+            let rc = unsafe { libc::waitid(libc::P_PIDFD, id, &raw mut info, libc::WEXITED) };
+            if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
 /// Make a PID namespace, and continue as its first process.
 ///
 /// The calling process becomes the relay and never returns. Only the new
-/// first process returns.
+/// first process returns. `report` is the end of an [`InitReport`] that the
+/// relay writes, or -1.
 ///
 /// # Errors
 ///
@@ -60,7 +167,7 @@ fn failed() -> io::Error {
 /// # Safety
 ///
 /// Call it only between fork and exec, with one thread.
-pub(super) unsafe fn enter() -> io::Result<Init> {
+pub(super) unsafe fn enter(report: libc::c_int) -> io::Result<Init> {
     let mut fds = [-1; 2];
     // SAFETY: each call is an async-signal-safe system call on plain values.
     unsafe {
@@ -88,7 +195,14 @@ pub(super) unsafe fn enter() -> io::Result<Init> {
         }
         if init == 0 {
             libc::close(fds[0]);
+            if report >= 0 {
+                libc::close(report);
+            }
             return Ok(Init { status: fds[1] });
+        }
+        if report >= 0 {
+            let word = init.to_ne_bytes();
+            libc::write(report, word.as_ptr().cast(), word.len());
         }
         relay(init, fds[0])
     }
@@ -322,7 +436,7 @@ mod tests {
         unsafe {
             command.pre_exec(|| {
                 enter_user_namespace()?;
-                enter()?.start()
+                enter(-1)?.start()
             });
         }
         command.output()
@@ -386,7 +500,7 @@ mod tests {
         unsafe {
             command.pre_exec(|| {
                 enter_user_namespace()?;
-                let init = enter()?;
+                let init = enter(-1)?;
                 init.start()?;
                 Err(io::Error::from_raw_os_error(libc::EDOM))
             });

@@ -53,7 +53,7 @@ use super::outcome::{
     MAX_SKIP_REASON_BYTES, MISSING_OUTPUT_REASON, NOT_A_DIRECTORY_REASON, OutputFile, RunStatus,
     SandboxOutcome, SkippedOutput,
 };
-use super::pid_ns::{self, EXTRA_PROCESSES, PIDNS_FAILED};
+use super::pid_ns::{self, EXTRA_PROCESSES, InitReport, PIDNS_FAILED};
 use super::policy::{IsolationLevel, NetworkPolicy, SandboxLimits};
 use super::request::ExecPlan;
 use super::runtime::BoxFuture;
@@ -190,20 +190,9 @@ pub async fn execute_plan(
     write_files(work.path(), plan, run_as)?;
     work.hand_over(run_as)?;
 
-    let fs = fs_plan(options, &mut work, plan)?;
-    let setup = ChildSetup::new(
-        plan,
-        run_as,
-        cgroup.as_ref().map(|cgroup| cgroup.procs.as_raw_fd()),
-        fs,
-    );
-    let started = Instant::now();
-    let mut child = command(plan, work.path(), setup)
-        .spawn()
-        .map_err(|e| spawn_error(&plan.argv[0], &e))?;
-    let group = child.id().and_then(|pid| i32::try_from(pid).ok());
-    // A dropped run future kills the whole group, not only the main process.
-    let mut guard = GroupGuard(group);
+    let procs = cgroup.as_ref().map(|cgroup| cgroup.procs.as_raw_fd());
+    let (started, mut child, mut guard) = spawn_run(plan, options, run_as, procs, &mut work)?;
+    let group = guard.group;
 
     let stdin = plan.stdin.clone();
     if let Some(mut pipe) = child.stdin.take() {
@@ -231,7 +220,7 @@ pub async fn execute_plan(
     // Kill the group in every case: background processes must not outlive
     // the run, hold the pipes, or keep using the CPU. The cgroup also holds
     // each process that left the group.
-    if let Some(group) = guard.0.take() {
+    if let Some(group) = guard.group.take() {
         kill_group(group);
     }
     if let Some(cgroup) = &cgroup {
@@ -246,6 +235,11 @@ pub async fn execute_plan(
             other
         }
     };
+    // A worker that is PID 1, or a subreaper, adopts the init of a killed
+    // run. Without this wait, each such run leaves a zombie.
+    if let Some(init) = guard.init.take() {
+        pid_ns::reap_init(init, None).await;
+    }
     let duration = started.elapsed();
     let (stdout, stderr) = tokio::join!(stdout.finish(), stderr.finish());
     let cleaned = match cgroup.as_mut() {
@@ -309,6 +303,43 @@ enum End {
     CpuSpent,
     /// The run cgroup could not report its CPU time.
     CpuUnknown(String),
+}
+
+/// Spawn the code of `plan`, and guard its process group.
+///
+/// Returns the start time, the main process and the guard. A dropped run
+/// future kills the whole group, not only the main process.
+fn spawn_run(
+    plan: &ExecPlan,
+    options: &ExecOptions,
+    run_as: Option<(u32, u32)>,
+    procs: Option<libc::c_int>,
+    work: &mut WorkDir,
+) -> Result<(Instant, tokio::process::Child, GroupGuard), SandboxError> {
+    let fs = fs_plan(options, work, plan)?;
+    let report = fs
+        .as_ref()
+        .is_some_and(FsPlan::needs_pid_namespace)
+        .then(InitReport::new)
+        .transpose()?;
+    let setup = ChildSetup::new(
+        plan,
+        run_as,
+        procs,
+        fs,
+        report.as_ref().map(InitReport::write_fd),
+    );
+    let started = Instant::now();
+    let child = command(plan, work.path(), setup)
+        .spawn()
+        .map_err(|e| spawn_error(&plan.argv[0], &e))?;
+    let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+    // The pid of the init is sure only while the relay runs. After its exit,
+    // the relay has reaped the init, so nothing is left to reap.
+    let init = report
+        .and_then(InitReport::into_init)
+        .filter(|_| group.is_some_and(|relay| !has_exited(relay)));
+    Ok((started, child, GroupGuard { group, init }))
 }
 
 /// A pidfd of `pid`. It becomes readable when the process exits, and it
@@ -682,12 +713,34 @@ fn release_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
 /// Kills a process group when the run future is dropped. The run takes the
 /// group out after its own kill, because the id can be reused after the
 /// main process is reaped.
-struct GroupGuard(Option<i32>);
+///
+/// It also holds the pidfd of a pivot init. A drop reaps that init on a
+/// blocking task, because the kill makes it an orphan of this process.
+struct GroupGuard {
+    group: Option<i32>,
+    init: Option<OwnedFd>,
+}
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        if let Some(group) = self.0.take() {
+        let group = self.group.take();
+        let init = self.init.take();
+        // Open the pidfd of the relay before the kill. The relay is not reaped
+        // yet, so its pid is sure.
+        let reap = init
+            .zip(tokio::runtime::Handle::try_current().ok())
+            .map(|(init, runtime)| {
+                let relay = {
+                    let _context = runtime.enter();
+                    group.and_then(open_pidfd)
+                };
+                (runtime, init, relay)
+            });
+        if let Some(group) = group {
             kill_group(group);
+        }
+        if let Some((runtime, init, relay)) = reap {
+            drop(runtime.spawn(pid_ns::reap_init(init, relay)));
         }
     }
 }
@@ -765,6 +818,8 @@ struct ChildSetup {
     ids: (u32, u32),
     /// The private file system, or `None` for the file system of the worker.
     fs: Option<FsPlan>,
+    /// The end of the [`InitReport`] of a PID namespace, or -1.
+    init_report: libc::c_int,
 }
 
 impl ChildSetup {
@@ -773,6 +828,7 @@ impl ChildSetup {
         run_as: Option<(u32, u32)>,
         cgroup_procs: Option<i32>,
         fs: Option<FsPlan>,
+        init_report: Option<libc::c_int>,
     ) -> Self {
         let limits = &plan.limits;
         Self {
@@ -798,6 +854,7 @@ impl ChildSetup {
             // SAFETY: geteuid and getegid have no preconditions.
             ids: unsafe { (libc::geteuid(), libc::getegid()) },
             fs,
+            init_report: init_report.unwrap_or(-1),
         }
     }
 
@@ -854,7 +911,7 @@ impl ChildSetup {
                 // namespace. So its first process makes the mounts, and it
                 // then starts the code as its child.
                 let init = if fs.needs_pid_namespace() {
-                    Some(pid_ns::enter()?)
+                    Some(pid_ns::enter(self.init_report)?)
                 } else {
                     None
                 };

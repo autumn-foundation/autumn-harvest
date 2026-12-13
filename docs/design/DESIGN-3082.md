@@ -60,7 +60,7 @@ and `Shared` do not change.
 | The host refuses a new procfs (a masked `/proc` in a rootless container) | The code runs with an empty `/proc`, as before. No isolation is lost. `pivot_proc_available()` probes the host |
 | A handler of the worker runs in the relay or the init when the code signals them | Both start each signal at its default action |
 | The relay and the init pin the memory of the worker | They do not exec, so each page that the worker writes is copied. A later change can exec a small init. The docs name the cost |
-| A worker that is PID 1 does not reap the init after a kill | The docs ask for an init such as `tini`, as for any orphan of the code |
+| A worker that is PID 1 does not reap the init after a kill | The relay sends the pid of the init. The executor waits for the relay, then reaps the init through a pidfd |
 | The limit check does not count the relay and the init | `check_limits_for` adds them under a non-root worker |
 | A root worker lets the code write `/proc/sys` or `/proc/sysrq-trigger` | Under a root worker, mask the paths and make the paths read-only, as runc does |
 | A `read_only` entry names `/proc` | The walk stops at `/proc`, so it binds nothing there |

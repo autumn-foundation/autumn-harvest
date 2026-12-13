@@ -1299,7 +1299,7 @@ pub async fn pivot_proc_available() -> bool {
             if !root && libc::unshare(libc::CLONE_NEWUSER) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let init = super::pid_ns::enter()?;
+            let init = super::pid_ns::enter(-1)?;
             probe.apply(ids)?;
             init.start()
         });
@@ -2554,7 +2554,7 @@ mod tests {
                     return Err(io::Error::last_os_error());
                 }
                 // The procfs step needs the PID namespace, as in a run.
-                let init = crate::sandbox::pid_ns::enter()?;
+                let init = crate::sandbox::pid_ns::enter(-1)?;
                 plan.apply(ids)?;
                 init.start()
             });
@@ -2838,6 +2838,80 @@ mod tests {
         // The uid of the code alone also refuses this write. The `ro` flag
         // above is the proof that a uid mistake cannot reach `/proc/sys`.
         assert!(!lines.contains(&"rc=0"), "a write to /proc/sys fails");
+    }
+
+    /// The variable that lets [`a_killed_pivot_run_case`] run.
+    const ZOMBIE_CASE: &str = "HARVEST_TEST_ZOMBIE_CASE";
+
+    /// The processes whose parent is this process, in any state.
+    fn children() -> Vec<String> {
+        let me = std::process::id().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // The fields after the command name are the state and the parent.
+            let Some((_, rest)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let fields: Vec<&str> = rest.split(' ').collect();
+            if fields.get(1) == Some(&me.as_str()) {
+                found.push(stat);
+            }
+        }
+        found
+    }
+
+    /// A worker that is PID 1 adopts each orphan, so it must reap the init
+    /// of a killed run. A subreaper adopts orphans the same way. The flag
+    /// holds for the whole process, so a child process runs the case.
+    #[test]
+    fn a_killed_pivot_run_leaves_no_zombie_under_a_subreaper() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::fs_isolation::tests::a_killed_pivot_run_case",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(ZOMBIE_CASE, "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[tokio::test]
+    #[ignore = "a_killed_pivot_run_leaves_no_zombie_under_a_subreaper runs it in a child process"]
+    async fn a_killed_pivot_run_case() {
+        if std::env::var_os(ZOMBIE_CASE).is_none() || !needs_isolation().await {
+            return;
+        }
+        // SAFETY: prctl sets a flag of this process.
+        let set = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        let slow = SandboxRequest::new("sh", "sleep 30").with_timeout_ms(300);
+        for _ in 0..3 {
+            let out = try_run(FsIsolation::pivot(), &slow).await.unwrap();
+            assert_eq!(out.status, RunStatus::TimedOut);
+        }
+        // A dropped run future kills the run, and must reap the init too.
+        let long = SandboxRequest::new("sh", "sleep 30").with_timeout_ms(20_000);
+        let wait = std::time::Duration::from_millis(500);
+        for _ in 0..3 {
+            let run = try_run(FsIsolation::pivot(), &long);
+            assert!(tokio::time::timeout(wait, run).await.is_err());
+        }
+        // Give a late orphan time to arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let left = children();
+        assert!(left.is_empty(), "the run left a child: {left:?}");
     }
 
     #[tokio::test]

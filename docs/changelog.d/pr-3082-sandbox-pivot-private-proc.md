@@ -27,9 +27,9 @@ root: the rustup proxies, `rustc`, `rustdoc` and `clippy-driver` through
 - `exec::check_limits_for` checks the limits for the options, so the two
   extra processes count. `ProcessBackend` uses it.
 - Known cost: the relay and the init are copies of the worker that do not
-  exec, so each page that the worker writes during a run is copied. A
-  worker that is PID 1 must reap orphans, or a killed run leaves a zombie
-  init.
+  exec, so each page that the worker writes during a run is copied.
+- A worker that is PID 1 or a subreaper adopts the init of a killed run.
+  The executor reaps it through a pidfd, also after a dropped run future.
 
 No API change, no `WorkflowEvent` change and no migration. Design:
 `docs/design/DESIGN-3082.md`. Tests in `sandbox::fs_isolation` and
@@ -39,6 +39,7 @@ No API change, no `WorkflowEvent` change and no migration. Design:
 `a_pivot_proc_is_nosuid_nodev_noexec`,
 `root_a_pivot_proc_hides_the_kernel_controls`,
 `a_cancel_stops_each_process_of_a_pivot_run`,
+`a_killed_pivot_run_leaves_no_zombie_under_a_subreaper`,
 `a_pivot_keeps_the_process_budget_without_root`,
 `a_pivot_keeps_the_exit_status_of_the_code` (with `SIGXCPU` from the
 CPU limit),

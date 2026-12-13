@@ -252,9 +252,10 @@ let backend = ProcessBackend::new(ExecOptions {
 - Under a non-root worker, the process limit of the code adds two for the
   init and its parent. `ProcessBackend` checks the limits with them.
 - The init and its parent are copies of the worker that do not exec. Each
-  page that the worker writes during a run is copied for them. A worker
-  that is PID 1 must reap orphans, for example under `tini`, or each
-  killed run leaves a zombie init.
+  page that the worker writes during a run is copied for them.
+- A kill can make the init an orphan of a worker that is PID 1 or a
+  subreaper. The executor reaps that init after the run, and also after
+  a dropped run future.
 - **`Mask`** fails open. A directory lists as empty, and the code cannot
   write it. A file, or a socket, reads as `/dev/null`. A mask hides a
   path, not an inode, so a hard link or a second path still reaches the
