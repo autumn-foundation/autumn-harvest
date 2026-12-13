@@ -40717,7 +40717,7 @@ folds fragments in here.
     without the index. `terminal_key_read_probes_the_waiter_index` always
     runs and fails on a seq scan of the waiter heap.
 - **Performance** (implemented): The `SqliteRuntime` drive path costs 65% to 76% fewer instructions and syncs 27% less.
-  **Performance** (implemented): six changes to the decision cycle of `autumn-harvest-sqlite`. No stored format or public signature changed. One index of `harvest_tasks` changed, and `autumn-harvest` has one new entry point. `docs/performance-sqlite-hot-path.md` has each measurement, and [ADR 0019](../adr/0019-sqlite-drive-path.md) has each decision.
+  **Performance** (implemented): six changes to the decision cycle of `autumn-harvest-sqlite`. No stored format or public signature changed. One index of `harvest_tasks` changed, and `autumn-harvest` has one new entry point. `docs/performance-sqlite-hot-path.md` has each measurement, and [ADR 0019](adr/0019-sqlite-drive-path.md) has each decision.
 
   - **Statements stay compiled.** 58% of the instructions of a short run compiled SQL. The drive sent most statements through the uncached `execute` and `query_row`. The bundled `SQLite` also compiled a cached statement again on each parameter bind, because its planner reads bound values for an index range. The drive path now uses `prepare_cached` with a cache of 128 statements, and the runtime connection turns on `SQLITE_DBCONFIG_ENABLE_QPSG`. A run of 3 activities went from 5,322,065 to 2,214,132 instructions.
   - **The history stays warm.** Each cycle parsed the whole history of its run. The new `history_cache` module keeps the parsed history of each driven run within a byte budget (`DEFAULT_HISTORY_CACHE_BYTES`, 16 MiB). A cycle reads only the rows after the cached tail. The runtime connection only appends, a commit of another connection drops the cache through `PRAGMA data_version`, and each load checks the cached tail row. `SqliteRuntime::set_history_cache_bytes(0)` turns the cache off. A run of 160 activities went from 1,183,734,241 to 603,216,072 instructions.
@@ -40740,14 +40740,14 @@ folds fragments in here.
   - **Layouts.** `harvest partition enable` replays the index on the partitioned parent.
   - No column change, no data migration, no `WorkflowEvent` variant, no replay impact.
 
-  **Tests.** `activity_history_read_tests::the_pending_read_seeks_the_activity_pending_index` plans the exact statement text of the read and asserts that each scan of `harvest_events` seeks the index. It runs on the flat and the partitioned layout. Measurements: [`docs/performance-activity-pending-read.md`](../performance-activity-pending-read.md).
+  **Tests.** `activity_history_read_tests::the_pending_read_seeks_the_activity_pending_index` plans the exact statement text of the read and asserts that each scan of `harvest_events` seeks the index. It runs on the flat and the partitioned layout. Measurements: [`docs/performance-activity-pending-read.md`](performance-activity-pending-read.md).
 - **Feature** (implemented): Activity start and finish read their own events, not the full history — see issue #2784.
   **Performance** (implemented): the start, the completion and the failure of an activity no longer load and decode the full history of the run under the execution row lock.
 
   - **A narrow read.** A task row with an activity id reads the events of that id only, with their type and `name`, and `max(event_id)` of the run. No payload is decoded. A run of `n` sequential activities used to read about `3n²` rows across these writes. Each write now returns at most a few rows.
   - **The same answers.** `pending_activity_from_events` returns the id, the `None` and the errors of the full scan. A proptest checks the two over random histories, built from the stored JSON of each event.
   - **A task row with no activity id** still loads the full history, because it matches its schedule by name.
-  - **No migration, no new index.** Without an index the read still visits each heap page of the run. [`docs/performance-activity-pending-read.md`](../performance-activity-pending-read.md) measures a partial index that makes it flat, and its WAL cost.
+  - **No migration, no new index.** Without an index the read still visits each heap page of the run. [`docs/performance-activity-pending-read.md`](performance-activity-pending-read.md) measures a partial index that makes it flat, and its WAL cost.
   - **Not changed.** The timeout enforcer and the session paths keep their full history loads. The second full read of a cold decision (`DESIGN-2257` idea B12) is a separate change.
 
   **Tests.** `activity_history_read_tests` counts decodes with a counting codec. Before the change the start and the failure each decoded 42 payloads on a run with 20 completed activities. After it they decode none. The same suite pins the terminal, mismatched-name, unscheduled and by-name outcomes.
@@ -41060,7 +41060,7 @@ folds fragments in here.
 
   The build and clippy pass with each feature combination that CI builds.
 - **Feature** (implemented): An idle driver waits for its next deadline, not the tick.
-  **Performance and latency** (implemented): the SQLite driver task of `autumn-harvest-plugin` no longer polls on a fixed tick. [ADR 0021](../adr/0021-sqlite-driver-deadline-wait.md) has the decision.
+  **Performance and latency** (implemented): the SQLite driver task of `autumn-harvest-plugin` no longer polls on a fixed tick. [ADR 0021](adr/0021-sqlite-driver-deadline-wait.md) has the decision.
 
   - **A due item fires at its time.** After an idle pass, the driver reads `SqliteRuntime::next_wake_after(pass_started)`. It sleeps until that deadline, until the next retention pass, or until the ceiling, whichever comes first. A command still wakes it at once. A due timer, retry backoff, run backoff, run deadline or schedule slot thus fires at its time, not up to one tick (250 ms by default) late.
   - **An idle driver runs no pass between deadlines.** It used to run a full `poll_once` pass on each tick, four each second by default, even with no work due for hours.
@@ -41069,7 +41069,7 @@ folds fragments in here.
   - **No update hook and no `PRAGMA data_version` watch.** The writer lock refuses a second writer, and each write of this process is a driver command. A hook or a watch would have nothing to detect.
   - **`harvest.sqlite.tick_ms` changes meaning.** It now sets the wait after a failed pass and the interval of the tenant wake sweep. It no longer bounds how late a due item of an open file fires.
 
-  **Measurements.** [`docs/performance-sqlite-driver-idle.md`](../performance-sqlite-driver-idle.md) has the method and each number. The new harness `crates/autumn-harvest-plugin/benches/sqlite_driver_idle_profile.rs` ran on the base commit and on the change.
+  **Measurements.** [`docs/performance-sqlite-driver-idle.md`](performance-sqlite-driver-idle.md) has the method and each number. The new harness `crates/autumn-harvest-plugin/benches/sqlite_driver_idle_profile.rs` ran on the base commit and on the change.
 
   - An idle pass costs about 151,000 instructions for each parked run (callgrind). With 1,000 parked runs, the idle driver went from 604 million to 31 million instructions each second, and the idle app from 86.9 to 4.7 ms of CPU each second (−95%).
   - Under traffic, a durable timer of one second fired 99.2 ms late on average (p90 197 ms, max 250 ms) before, and 3.3 ms (p90 4 ms, max 5 ms) after.
@@ -41793,7 +41793,7 @@ folds fragments in here.
   `a_read_write_directory_outlives_the_run`,
   `a_read_write_directory_hides_its_siblings` and
   `a_read_write_path_must_stand_alone`, run as root and as a non-root user.
-- **Agents** (implemented): Act for an end user, and wait while the user connects an account — see issue #2954, PR #2955. A run of `autumn-harvest-agent` can now act for one end user. A tool can ask that user to connect an account. The call then waits durably and runs again after the user connects. [ADR 0022](../adr/0022-end-user-authorization.md) gives the decision. Section 5 of `docs/agent-adapter.md` shows the use.
+- **Agents** (implemented): Act for an end user, and wait while the user connects an account — see issue #2954, PR #2955. A run of `autumn-harvest-agent` can now act for one end user. A tool can ask that user to connect an account. The call then waits durably and runs again after the user connects. [ADR 0022](adr/0022-end-user-authorization.md) gives the decision. Section 5 of `docs/agent-adapter.md` shows the use.
 
   - **Principal.** `AgentTask::principal`, `ToolCallRequest::principal` and
     `ToolContext::principal` name the end user (`Principal`, `EndUserId`). A
@@ -41874,8 +41874,8 @@ folds fragments in here.
   refuses a name under a reserved prefix with `403` and the error code
   `reserved_signal_namespace`. A client that answers an approval or an
   authorization on a generic ingress moves to the answer route of its kind.
-  [The upgrade note](../upgrading/agent-answer-routes.md) gives the steps.
-  Section 1.6 of [`DESIGN-2972.md`](../design/DESIGN-2972.md) holds the design
+  [The upgrade note](upgrading/agent-answer-routes.md) gives the steps.
+  Section 1.6 of [`DESIGN-2972.md`](design/DESIGN-2972.md) holds the design
   and an "As built" record.
 
   These clients change:
@@ -42293,15 +42293,15 @@ folds fragments in here.
   `sandbox` feature, `the_startup_lint_skips_each_sandbox_builtin`.
 - **Agents** (implemented): Document phase 0 of write reversibility — see issue #2993. Part of epic #2972, phase 0 ("agree the types"). This change closes phase 0. It adds docs and a docs guard only.
 
-  - **Guide.** [Section 29 of the agent guide](../agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
+  - **Guide.** [Section 29 of the agent guide](agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
     shows an app author the new `Tool` methods, the `FnTool` setters and the
     startup lint codes. It links the built-in declaration table of the
-    [phase 0 record](../design/DESIGN-2972-0-types.md) and does not copy it.
+    [phase 0 record](design/DESIGN-2972-0-types.md) and does not copy it.
     Its Rust fence compiles under the guide doctest harness.
-  - **ADR.** [ADR 0023](../adr/0023-write-reversibility.md) now names its
+  - **ADR.** [ADR 0023](adr/0023-write-reversibility.md) now names its
     tracking issue, records that phase 0 has landed and links the guide
     section. It stays `Proposed`.
-  - **Records.** [The hub](../design/DESIGN-2972.md) links the guide section
+  - **Records.** [The hub](design/DESIGN-2972.md) links the guide section
     and marks phase 0 as landed. The phase 0 record names the three test
     cases of its section 9 that land in phase 1: `emit(c, vocab)` (#2999),
     the counter folds (#2998) and the waiver rows of the lint (#3001).
@@ -42874,7 +42874,7 @@ folds fragments in here.
 - **Agents** (implemented): Document the `Shadow` mode of write reversibility — see issue #3010. Part of epic #2972, phase 1 ("Shadow"). This change closes phase 1. An operator needs one guide to opt in to `Shadow` safely, and the drain precondition is easy to miss.
 
   - **The guide.** Section 29 of
-    [`docs/agent-adapter.md`](../agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
+    [`docs/agent-adapter.md`](agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
     gains a `Shadow` part. It covers the opt-in and the ceiling, the patch
     ids, the drain precondition and its order of steps, and why the harness
     allows `Shadow` only. It also covers the table layer, `attended` and the
@@ -42882,7 +42882,7 @@ folds fragments in here.
     demotions, durable peers and the receiver rule, the fan-out, the
     speculative rule, and the counters and their metrics. A compiled example
     sets the ceiling, a waiver and a task opt-in. The guide links the hub
-    and the [phase 1 record](../design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
+    and the [phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
     for each table, so it copies none.
   - **The record.** Section 9 row 5 of the phase 1 record (a memory write
     commits the unit, and a later suffix undo gets `unit_committed`) is now
@@ -44516,7 +44516,7 @@ folds fragments in here.
   history replays with `ReplaySucceeded` on `WorkflowReplayer`.
   `tests/sqlite_plugin/admission_parity.rs` covers the HTTP answers and the
   admin routes. The
-  planning record is [`DESIGN-2936.md`](../design/DESIGN-2936.md).
+  planning record is [`DESIGN-2936.md`](design/DESIGN-2936.md).
 - **Performance** (implemented): An agent model turn with no prefix moves its window. `AgentHarness::window` cloned the messages of a turn with no `PrefixRef` into the window, then dropped the originals. It now moves them. With a prefix, it moves the added messages onto the held window. The window and its digest stay the same. No behavior, event or API change.
 
   Measured by `agent_model_turn_profile` at T=200: the `full` total falls from
