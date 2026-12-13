@@ -15021,6 +15021,10 @@ fn a_claim_stores_its_lean_skip_in_the_loop_state() {
 
 #[test]
 fn a_worker_batches_only_with_the_knob_and_no_one_row_feature() {
+    // `Worker::new` reads the global dispatch slots. A test that installs a
+    // channel at the same time would make it refuse this config (issue #1431).
+    #[cfg(feature = "testing")]
+    let _serial = DISPATCH_INSTALL_TEST_SERIAL.blocking_lock();
     let build = |edit: fn(&mut WorkerRuntimeConfig)| {
         let mut cfg = default_runtime_config();
         cfg.max_concurrent_claims = 2;
@@ -15082,6 +15086,10 @@ fn a_worker_batches_only_with_the_knob_and_no_one_row_feature() {
 /// cap. `with_claim_batch_max(1)` gives one row per claim.
 #[test]
 fn a_worker_from_the_default_config_claims_in_batches() {
+    // `Worker::new` reads the global dispatch slots. A test that installs a
+    // channel at the same time would make it refuse this config (issue #1431).
+    #[cfg(feature = "testing")]
+    let _serial = DISPATCH_INSTALL_TEST_SERIAL.blocking_lock();
     let build = |config: WorkerConfig| {
         let cfg = WorkerRuntimeConfig::from(config);
         let shape = (
