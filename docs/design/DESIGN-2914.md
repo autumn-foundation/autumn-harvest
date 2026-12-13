@@ -135,7 +135,7 @@ the whole history. An entry larger than the whole budget is not kept.
 | G1.1, G1.7 | SQLite runtime tests count body runs and compare the stored history with a run that has the switch off. |
 | G1.3 | A write from another connection drops the resident. A cancel and an update after a park replay cold. |
 | G1.4 | A zero budget keeps no resident. A budget under the allowance keeps none. |
-| G1.5 | A run that ends leaves no entry. A failed commit keeps no resident. |
+| G1.5 | A run that ends leaves no entry, in its cycle or by a terminate or a cascade seal. A failed commit or a rolled-back seal keeps the state that the database holds. |
 | G1.6 | The switch is on by default, and off keeps no resident. |
 | G3.1 | `cache.rs` unit tests evict on the byte limit and on the entry limit. |
 | G3.2 | `tests/workflow_cache_entry_bytes.rs` measures the heap and bounds the estimate. |

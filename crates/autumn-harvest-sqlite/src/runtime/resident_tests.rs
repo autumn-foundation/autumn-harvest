@@ -478,3 +478,55 @@ async fn a_failed_commit_keeps_no_resident() {
         "the retry replayed, then each cycle resumed"
     );
 }
+
+/// A terminate ends the run outside its cycle. The parked workflow and the
+/// cached history go at once.
+#[tokio::test]
+async fn a_terminate_drops_the_resident() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir, "terminate.db");
+    let exec = rt.start_workflow("act_wait_act", json!(116)).unwrap();
+    let blocked = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
+    assert!(rt.history_cache.holds_resident(exec));
+    rt.terminate(exec, "stop").unwrap();
+    assert!(!rt.history_cache.holds_resident(exec));
+    assert!(!rt.history_cache.holds(exec));
+}
+
+/// A seal that a cascade writes on the connection drops the resident at the
+/// next sweep, as a cancel of another run does.
+#[tokio::test]
+async fn a_seal_on_the_connection_drops_the_resident() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir, "cascade.db");
+    let exec = rt.start_workflow("act_wait_act", json!(117)).unwrap();
+    let blocked = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
+    assert!(rt.history_cache.holds_resident(exec));
+    crate::composition::cancel_execution(&rt.conn, exec, "parent closed", 0).unwrap();
+    assert!(rt.history_cache.holds_resident(exec), "no sweep ran yet");
+    rt.forget_sealed_strikes().unwrap();
+    assert!(!rt.history_cache.holds_resident(exec));
+}
+
+/// A seal that rolls back leaves the resident in place.
+#[tokio::test]
+async fn a_rolled_back_seal_keeps_the_resident() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir, "rollback.db");
+    let exec = rt.start_workflow("act_wait_act", json!(118)).unwrap();
+    let blocked = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
+    {
+        let tx = rt.conn.transaction().unwrap();
+        crate::composition::cancel_execution(&tx, exec, "undone", 0).unwrap();
+        drop(tx);
+    }
+    rt.forget_sealed_strikes().unwrap();
+    assert!(rt.history_cache.holds_resident(exec));
+    rt.send_signal(exec, "go", json!("now")).unwrap();
+    let done = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+    assert_eq!(body_runs(118), 1, "the run resumed after the rollback");
+}

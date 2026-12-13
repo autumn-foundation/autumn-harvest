@@ -1484,14 +1484,19 @@ a delta that they do not cover replays cold, with the same result.
 - A pending cancel, an update, or a write of another connection replays cold.
 - A change of the shared state, the metrics recorder, a history cap, the log
   policy or a registered handler drops every parked workflow.
+- A run that ends outside its cycle loses its parked workflow at once. A
+  terminate, a timeout, a cancel from another run and a cascade to a child
+  are such ends. A trigger of the runtime connection records each run that
+  leaves `RUNNING`. It is a `TEMP` trigger, so the file never holds it.
 - Each parked workflow charges 8 KiB plus half its stored bytes against the
   cache budget. A budget that does not hold that keeps the history alone.
 - The `<db>.lock` holder is the single writer, so no other process can
   resume a run. No epoch fence is needed.
 
 `set_resident_workflows(false)` keeps the history cache and replays each
-decision. The runtime records one `harvest.workflow.resident` outcome for each
-decision on its metrics recorder.
+decision. While resident workflows are on and the cache budget is above
+zero, the runtime records one `harvest.workflow.resident` outcome for each
+cycle on its metrics recorder.
 
 ### Profile the SQL of the runtime
 

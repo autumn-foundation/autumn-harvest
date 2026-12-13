@@ -202,10 +202,28 @@ async fn a_cold_load_ingests_a_pending_signal_at_the_next_event_id() {
         "the signal is the last event: {:?}",
         history.events.last()
     );
-    // The byte sum covers the ingested event too.
+    // The byte sum covers every stored event, the ingested signal too.
     let stored = store::load_history_undecoded(&mut conn, exec_id)
         .await
         .expect("undecoded history");
     assert_eq!(stored.events.len(), history.events.len());
-    assert!(bytes > 0);
+    assert_eq!(bytes, stored_bytes(&mut conn, exec_id).await);
+}
+
+/// The sum of `pg_column_size(event_data)` over every stored event of the run.
+async fn stored_bytes(conn: &mut AsyncPgConnection, exec_id: ExecutionId) -> u64 {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        bytes: i64,
+    }
+    let row: Row = diesel::sql_query(
+        "SELECT COALESCE(SUM(pg_column_size(event_data)), 0)::bigint AS bytes \
+         FROM harvest_events WHERE workflow_exec_id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+    .get_result(conn)
+    .await
+    .expect("stored bytes");
+    u64::try_from(row.bytes).expect("a sum of sizes is not negative")
 }

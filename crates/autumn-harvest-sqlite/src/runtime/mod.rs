@@ -24,6 +24,7 @@ mod register;
 mod run_rows;
 mod schedule_activity;
 mod schedules;
+mod sealed_runs;
 mod sessions;
 mod signal;
 mod spec;

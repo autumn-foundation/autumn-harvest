@@ -161,6 +161,9 @@ impl SqliteRuntime {
         // introduced since the file was created (e.g. `harvest_tasks`'s freeze
         // columns) before any read or insert touches it. A no-op on a fresh file.
         schema::migrate(conn)?;
+        // Record each run that this connection seals, so the history cache
+        // can drop it. The objects are `TEMP`, so the file never holds them.
+        conn.execute_batch(super::sealed_runs::INSTALL)?;
         // Single-server crash recovery. A process that exited without finalizing
         // claimed each task left `RUNNING`. Flip it back to `PENDING` so its body
         // re-runs (at-least-once).

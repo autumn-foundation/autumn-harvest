@@ -58,8 +58,10 @@ measured heap plus the parked future.
    ratio is higher.
 2. **The parked future grows with the run.** A handler that keeps its
    results in local variables keeps them in the future. The bench workflow
-   keeps little, so its future grows slowly. The agent loop keeps each model
-   reply, so its future grows at about one quarter of the JSON rate.
+   keeps little, so its future grows slowly. The agent loop keeps the tool
+   results of each round in its transcript. Its replay state also grows by
+   five activities each round. So its future grows at about one quarter of
+   the JSON rate.
 3. **A fixed overhead matters only for short runs.** A 19-event run has a
    heap of about 3 KiB. Map entries, the LRU node and the residency state add
    a few hundred bytes.

@@ -6,9 +6,11 @@
   does not replay. The feature is on by default.
   `SqliteRuntime::set_resident_workflows(false)` turns it off. A resident
   counts against the history cache budget: 8 KiB plus half of its history
-  bytes. A cancel, an update, a write of another connection, a registry
-  change or a cap change drops the resident. The next cycle then replays
-  cold. Each cycle records `harvest.workflow.resident` with the outcome
+  bytes. A cancel, an update, a write of another connection, a failed
+  commit, a registry change or a cap change drops the resident. The next
+  cycle then replays cold. A run that ends outside its cycle, such as by a
+  terminate, a timeout or a cascade, loses its resident at once. A `TEMP`
+  trigger of the runtime connection records each run that leaves `RUNNING`. Each cycle records `harvest.workflow.resident` with the outcome
   (`hit`, `cold`, `declined`, or the reason that the run did not park), as on Postgres. The
   drive clock of a resumed cycle is the clock of that cycle.
 - **One cold history read on Postgres.** A worker with no cache entry
@@ -17,8 +19,10 @@
 - **Byte budget for `WorkflowCache`.** The cache now has a byte limit
   beside its entry limit. Each entry charges an estimate:
   `256 + 3 × history JSON bytes`, plus `8 KiB + half the JSON bytes`
-  when it holds a parked future. `WorkerTuning::with_workflow_cache_bytes`
-  sets the limit. `DEFAULT_WORKFLOW_CACHE_BYTES` is 256 MiB. The gauge
+  when it holds a parked future. `WorkerConfig::with_workflow_cache_bytes`
+  sets the limit. `DEFAULT_WORKFLOW_CACHE_BYTES` is 256 MiB. The heartbeat
+  cohort key holds the budget, so the outlier detector compares only
+  workers with the same budget. The gauge
   `harvest.workflow.cache_bytes` reports the charged total. The starter
   dashboard has a panel for it.
   `docs/rnd/2026-12-13-workflow-cache-entry-bytes.md` records the
@@ -26,9 +30,9 @@
 
 No new `WorkflowEvent` variant and no migration. Evidence:
 
-- `crates/autumn-harvest-sqlite/src/runtime/resident_tests.rs` (15 tests:
-  body runs, cold parity, outcomes, clock, cancel, foreign write, budget,
-  update, shared state).
+- `crates/autumn-harvest-sqlite/src/runtime/resident_tests.rs`: body runs,
+  cold parity, outcomes, clock, cancel, foreign write, budget, update,
+  shared state, failed commit, terminate, cascade seal and rollback.
 - `tests/integration/cold_history_read_tests.rs` (one full read on a cold
   start).
 - `cache.rs` unit tests, `tests/workflow_cache_entry_bytes.rs`, and the

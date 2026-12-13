@@ -1060,6 +1060,7 @@ impl Worker {
                     execution: crate::workers::ExecutionPolicy {
                         sticky_timeout: self.config.sticky_timeout,
                         workflow_cache_size: self.config.workflow_cache_size,
+                        workflow_cache_bytes: self.registry.workflow_cache_bytes(),
                         resident_workflows: self.config.resident_workflows,
                         workflow_task_timeout: self.config.workflow_task_timeout,
                         max_local_activity_start_to_close: self

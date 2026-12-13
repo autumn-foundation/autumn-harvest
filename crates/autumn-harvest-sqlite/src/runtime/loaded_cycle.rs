@@ -2,9 +2,7 @@
 
 use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES};
 use autumn_harvest::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES;
-use autumn_harvest::executor::{
-    LentCycle, run_workflow_lending_history_keep,
-};
+use autumn_harvest::executor::{LentCycle, run_workflow_lending_history_keep};
 use autumn_harvest::frame::boxed;
 use autumn_harvest::payload_depth::{
     MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE, nests_past_cap,
