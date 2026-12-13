@@ -1722,7 +1722,7 @@ their numbers and live in the phase records:
   #2982 closed 21 in [section 1.3](#13-wire-shapes). #2994 narrowed 18;
 - 19 and 22: the [phase 0 record][p0]. #2980 closed 22;
 - 26: the [phase 5 record][p5];
-- 27: the [phase 4 record][p4].
+- 27: the [phase 4 record][p4]. #3053 closed 27.
 
 This record keeps questions 8, 16, 25, 28, 29 and 30.
 

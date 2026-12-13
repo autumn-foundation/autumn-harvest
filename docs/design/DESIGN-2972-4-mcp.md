@@ -36,9 +36,17 @@ A short path is relative to `crates/autumn-harvest-plugin/src/`.
 - Both export routes publish `#[workflow(mcp)]` workflows as `start_{wf}`,
   `{wf}_status`, `signal_{wf}` and update tools, not agent tools. The Tasks
   route builds its catalog from `McpWorkflowDescriptor`
-  (`mcp_tasks.rs:774-790`). A workflow declares no reversibility class.
+  (`mcp_tasks.rs:844-882`). A workflow declares no reversibility class.
 - The Tasks route marks every tool `readOnlyHint: false`
-  (`crates/autumn-harvest-plugin/src/mcp_tasks.rs:1199-1212`).
+  (`crates/autumn-harvest-plugin/src/mcp_tasks.rs:1260-1274`).
+- The workflow-tool route gets its annotations from autumn-web. autumn-web
+  0.11.0 is the newest release. Its `annotations_for` sets `readOnlyHint`
+  from the verb. It sets `destructiveHint` only for a `DELETE` or an
+  `agent_authority` grant, and it never sets `idempotentHint`
+  (autumn-web-0.11.0 `src/mcp.rs:527-548`, `:817`). Its tool descriptor adds
+  `_meta` only to core tools (`src/mcp.rs:235-249`). `build_tool_api_doc`
+  sets no `agent_authority` (`mcp_tools.rs:839-874`). So each `start_{wf}`
+  there carries `title` and `readOnlyHint: false` only.
 - `signal_{wf}` and the Tasks answer `tasks/update` deliver a signal
   (`mcp_tools.rs:1227-1276`, `mcp_tasks.rs:1355`, `:1402-1426`). The
   [hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces) makes
@@ -153,13 +161,28 @@ today.
   a tool.
 - The descriptor publishes the class under the vendor `_meta` key
   `io.autumn-harvest/reversibility`, beside the existing
-  `io.autumn-harvest/idempotencyKey` (`mcp_tasks.rs:51`). A client that
+  `io.autumn-harvest/idempotencyKey` (`mcp_tasks.rs:54`). A client that
   reads the key gets the class. A client that does not read it sees only
   the conservative hints.
-- The Tasks route reads the descriptor (`mcp_tasks.rs:774-790`,
-  `1199-1212`). The workflow-tool route passes the hint to autumn-web only
-  if autumn-web's route API carries annotations.
-  [Open question 27](#11-open-questions) keeps that open.
+- The Tasks route reads the descriptor (`mcp_tasks.rs:844-882`,
+  `:1260-1274`). It emits both hints as literals, plus the `_meta` class
+  key.
+- The workflow-tool route emits what autumn-web 0.11.0 emits: `title` and
+  `readOnlyHint: false` on each `start_{wf}`, and no other hint or class
+  key.
+- MCP reads a missing `destructiveHint` as true and a missing
+  `idempotentHint` as false. So that route stays conservative. It loses only
+  `additive_only`, `idempotent` and the class key, and it never lowers a
+  hint.
+- A DAG start is not on the Tasks route (`mcp_tasks.rs:814-815`). So a DAG
+  start always shows only the default hints.
+- `build_tool_api_doc` keeps `..Default::default()` (`mcp_tools.rs:872`). A
+  later autumn-web field then compiles unchanged, and the bytes stay the
+  same until the plugin sets the field.
+- A static `agent_authority` is refused. autumn-web reports it as a proved
+  effect set, and no analyser proved one.
+- [Open question 27](#11-open-questions) holds the answer and the later
+  step (#3053).
 
 ## 6. Replay and upgrade
 
@@ -190,13 +213,15 @@ hold the two criteria that span every phase.
 | File | Case | Phase |
 |---|---|---|
 | MCP adapter unit tests | A missing entry fails closed. A changed definition demotes its pair. The adapter refuses a constant, model text or an unconfirmed `$.result` target. A digest mismatch refuses an undo. `readOnlyHint = true` with no entry gates as top. `idempotentHint = true` sets neither `idempotent()` nor `reconciles()`. A forward that was a no-op does not compensate. After drift, a waived tool asks again. | 4 |
-| `crates/autumn-harvest-plugin` tests | Each `start_{wf}` tool emits `destructiveHint: true` with no declared class. A declared class leaves both hints at their defaults and sets `_meta` `io.autumn-harvest/reversibility` on the Tasks route. Only `additive_only` sets `destructiveHint: false`. Only `idempotent` sets `idempotentHint: true`. | 4 |
+| `crates/autumn-harvest-plugin` tests | On the Tasks route, each `start_{wf}` tool emits `readOnlyHint: false`, `destructiveHint: true` and `idempotentHint: false` with no declared class, and no `_meta` class key. A declared class leaves both hints at those values and sets `_meta` `io.autumn-harvest/reversibility`. Only `additive_only` sets `destructiveHint: false`. Only `idempotent` sets `idempotentHint: true`. On the workflow-tool route, each `start_{wf}` tool has `readOnlyHint: false` and no `destructiveHint`, `idempotentHint` or class key, under every declaration. That row checks absence, so a dependency bump that emits a hint turns it red. | 4 |
 
 ## 10. Gate and what it ships
 
 - Ships: the import adapter and the manifest.
 - Ships: the `reversibility` argument of `#[workflow(mcp)]`, carried by
   `McpWorkflowDescriptor`, and the export hints that it sets.
+- Ships: the export hints on the Tasks route only. The workflow-tool route
+  keeps the gap of [question 27](#11-open-questions).
 - Gate: the phase 4 rows of [section 9](#9-tests).
 - Risk retired: an external tool enters at top, and only a person lowers it.
 
@@ -206,6 +231,31 @@ Phase 4 also passes the audits of the
 ## 11. Open questions
 
 The hub keeps the numbers of the open questions. This record owns this one.
+#3053 closed it.
 
 **27.** Does autumn-web's route API carry tool annotations, so that the
 workflow-tool route can emit `destructiveHint`?
+
+Closed by #3053: option C, the Tasks route only, with the gap documented.
+
+- No autumn-web release after 0.11.0 carries tool annotations. This phase
+  cannot publish one, so option A is the later step.
+- A static `agent_authority` reports provenance `provable` for effects that
+  nothing proved
+  (`autumn-web-0.11.0/src/agent_authority/manifest.rs:1207-1214`). A
+  `Reversible` grant would also clear `destructiveHint` with no proof. So
+  option B is a false proof claim.
+- The workflow-tool route carries `title` and `readOnlyHint: false` and no
+  other hint. MCP reads that as destructive and not idempotent, so the gap
+  fails safe. The class reaches a client on the Tasks route only.
+- The destructive test row asserts literal hints on the Tasks route. On the
+  workflow-tool route, it asserts that no `destructiveHint`,
+  `idempotentHint` or `_meta` class key exists.
+- The later step: an autumn-web issue asks for one optional `ApiDoc` field
+  that carries the two hints and `_meta` pairs. The verb floor stays, so a
+  declared `false` cannot clear a `DELETE`. Harvest then bumps
+  `crates/autumn-harvest-plugin/Cargo.toml:109` and `:210`, and fills the
+  field for start tools from the shipped descriptor.
+- At that step, the absence row goes, the hint rows cover both routes, and
+  `docs/mcp-tools.md` drops its gap bullet. This record links the
+  autumn-web issue once someone with access opens it.
