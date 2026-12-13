@@ -100,7 +100,9 @@ Server-Sent Events, so the text shows while the model writes it.
 | `tests/postgres.rs` | The agent loop on a Postgres worker. Three children of one turn overlap on the wall clock, and one slot runs them one after another (#2270). The live text of a turn reaches a progress listener while the turn runs (#2268). A durable peer on another shard gets one message and answers once (#2269). An erased agent keeps no memory, stream chunk or transcript text (#2267). |
 
 Run one seed of the sweep with `AGENT_MESH_SEED=<n>`. The Postgres suite
-starts a container, or uses `HARVEST_TEST_DATABASE_URL` when it is set.
+starts a container, or uses `HARVEST_TEST_DATABASE_URL` when it is set. A
+Docker request timeout on the container create gets up to two more attempts
+(#2970).
 
 ## Limits
 
