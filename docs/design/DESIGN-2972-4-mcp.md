@@ -149,8 +149,10 @@ Three other records read the manifest:
   hint raises nothing, because MCP reads a missing `destructiveHint` as
   true. No hint changes the class. MCP defines `destructiveHint` apart from
   compensation, as [section 5.2](#52-export-hints) says for export.
-- A `Residue` grant with no inverse gives `Irreversible`. The adapter does
-  not compensate yet, so the lift keeps every bound at `Irreversible`.
+- A `Residue` grant with no inverse gives `Irreversible`. The adapter did
+  not compensate then, so the lift kept every bound at `Irreversible`.
+  Issue #3063 adds the proof of an inverse. Only a proved inverse keeps
+  `Residue`.
 - The adapter type is the sealed pinned value. `declared_class` reads an
   adapter whose entry applies as the second trusted basis for R. A wrapper
   that forwards an adapter is another type, so it gains nothing.
@@ -234,7 +236,8 @@ Three other records read the manifest:
   missing echo.
 - The adapter does not capture yet, so the effect route refuses a
   precondition for it. The precondition fill therefore acts only once a
-  capture of an imported tool exists (#3063).
+  capture of an imported tool exists. The classify read of #3063 runs in
+  the effect activity, not as a capture, so it does not change this.
 - The fill and the refusal are not a decision of the mode. They make the
   call of the adapter, as the argument check of the client does. An
   imported tool is new surface, so they hold in every mode, `Off`
@@ -306,10 +309,9 @@ Three other records read the manifest:
   covers it.
 - The digests are part of the turn, so they count toward the result cap. A
   turn that does not fit with them becomes the oversized turn.
-- `Inverse::Mcp` already holds an `entry_digest` (phase 3). The adapter
-  does not compensate yet. The inverse of #3063 takes the digest from
-  `ToolContext::entry_digest`, and the undo of #3062 compares it with the
-  live entry.
+- `Inverse::Mcp` already holds an `entry_digest` (phase 3). The token of
+  #3063 takes the digest from `ToolContext::entry_digest`, and the undo of
+  #3062 compares it with the live entry.
 
 **As built (#3062).**
 
@@ -318,8 +320,8 @@ Three other records read the manifest:
   and the live digest of the tool. They must agree. A mismatch gives
   `Refused { code: "entry_digest_changed" }`, which settles the token, so
   the pass stops and escalates.
-- The check comes before the compensate flag. So it holds while the adapter
-  does not compensate yet, and a changed entry is named as such.
+- The check comes before the compensate flag. So it holds for an entry with
+  no proof too, and a changed entry is named as such.
 - A tool that is not an adapter has no live digest. So it refuses a forward
   or a token that names a digest. A wrapper is such a tool. A call with no
   digest anywhere keeps the checks of phase 3.
@@ -345,8 +347,63 @@ Three other records read the manifest:
   `InDoubt` (#2975).
 - The compensate context carries the recorded digest in
   `ToolContext::entry_digest`, so the inverse of #3063 can read it.
-- The adapter does not compensate yet. So the failed-inverse demotion is
-  wired but not reachable through the harness until #3063.
+- The failed-inverse demotion became reachable through the harness with
+  the inverse of #3063.
+
+**As built (#3063).**
+
+- `Entry::proof` gives what admits the inverse of an entry. An inverse of
+  `$.args` and `$.key` targets needs a classify read (`Proof::Classify`).
+  An inverse with a `$.result` target needs a key readback
+  (`Proof::Readback`). A classify read does not confirm a result target,
+  because it runs before the forward. Any other entry has `Proof::None`.
+- With `Proof::None`, the class reads as `Irreversible`, `compensates()` is
+  false, no token is minted, and an undo is `Unsupported`.
+- A proved entry keeps `Residue` at best. `compensates()` is true, so a run
+  where phase 3 acts lifts its bound and sets its undo intent.
+- A readback proof raises a scope below `Write` to `Write`. The result
+  target is unconfirmed at the decision, so the table asks for the forward
+  at any scope.
+- The classify read (`EntryConfig::classify`) names a read tool, its digest,
+  its params from `$.args` and `$.key`, and the `present` pointer of its
+  answer. The adapter runs it in `agent_tool_effect`, after the digest
+  check and before the send. The capture activity is not used, because its
+  before-image does not reach the effect route.
+- A read that answers `true` at `present` means that the target already
+  holds the effect. The forward still runs, and it mints no token. So the
+  no-op takes the role P, which only fails closed. A read that answers
+  `false` mints a token.
+- A read that fails, a read of another shape, and a re-run refuse the
+  forward before the send, as `NoEffect`. A re-run cannot read the prior
+  state, because an earlier attempt may have acted. The decision lowered the
+  class on the proof, so the forward never runs without it.
+- The key readback (`InverseConfig::readback`) names a read tool, its
+  digest and its params. One param at least maps from `$.key`. An `$.args`
+  param must also be the source of a target param, because the
+  compensation reads its value from the token.
+- The token is minted in `execute_effect`, only for a call that carries its
+  recorded entry digest. It holds `Inverse::Mcp` with that digest, the
+  inverse tool and the bound arguments. A `$.result` value reads the
+  structured result of the forward only. Arguments over
+  `MAX_INVERSE_ARGS`, 2048 bytes, mint no token, and the result cap can
+  still drop a token.
+- At compensation the adapter checks that the token names its digest, its
+  inverse tool and exactly its target params, and that a `$.key` param
+  holds the forward key. The transport may then ask for an authorization.
+- A readback proof reads the effect of the forward key. Each result target
+  binds only when the structured result of the read holds the same value at
+  the same pointer. A read that fails or finds nothing gives `Unsupported`.
+  A read that gives another value gives `Unsupported` and demotes the pair
+  with `UndoFault::Unconfirmed` (R28). A miss of an eventually consistent
+  read costs an escalation only.
+- The inverse then runs. A success gives `Restored`. An error and an
+  `isError` answer give a failed inverse, which demotes the pair (#3062).
+- Each read pins its definition. `Entry::check_reads` checks each read at
+  every recheck, so a read that drifts or goes missing demotes the pair.
+  Each read is part of the entry, so it changes the entry digest.
+- Every read, token and refusal of this block needs a recorded entry
+  digest. Only a run where phase 3 acts records one, so a `Shadow` run
+  changes no decision here.
 
 ### 5.2 Export hints
 

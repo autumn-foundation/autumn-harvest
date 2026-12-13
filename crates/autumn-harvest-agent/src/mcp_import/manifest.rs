@@ -120,6 +120,11 @@ pub struct EntryConfig {
     /// The inverse of the call, if the server has one.
     #[serde(default)]
     pub inverse: Option<InverseConfig>,
+    /// The read that captures the prior state of the target before the
+    /// forward runs (issue #3063). It proves an inverse whose targets come
+    /// from `$.args` or `$.key`.
+    #[serde(default)]
+    pub classify: Option<ClassifyConfig>,
 }
 
 impl EntryConfig {
@@ -145,6 +150,7 @@ impl EntryConfig {
             key_param: None,
             precondition_param: None,
             inverse: None,
+            classify: None,
         }
     }
 }
@@ -168,6 +174,10 @@ pub struct InverseConfig {
     /// Each param of the inverse call and its source, such as
     /// `"$.args.user"`. The inverse call sends these params only.
     pub target_params: BTreeMap<String, Value>,
+    /// The read by the forward key that confirms each `$.result` target
+    /// before the inverse runs (issue #3063).
+    #[serde(default)]
+    pub readback: Option<ReadbackConfig>,
 }
 
 impl InverseConfig {
@@ -185,6 +195,85 @@ impl InverseConfig {
             scope,
             requires_key_readback: false,
             target_params,
+            readback: None,
+        }
+    }
+}
+
+/// The operator config of a classify read (issue #3063).
+///
+/// The adapter calls the read on the server of the forward, before the
+/// forward runs. The read tells whether the target already holds the effect
+/// of the forward. A forward of such a target is a no-op, so it does not
+/// compensate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ClassifyConfig {
+    /// The name of the read tool on the server of the forward.
+    pub tool: String,
+    /// The digest of the canonical read definition.
+    pub read_digest: String,
+    /// Each param of the read and its source. A source is `$.args.<ptr>`
+    /// or `$.key`, because the read runs before the forward.
+    pub params: BTreeMap<String, Value>,
+    /// The pointer into the structured result of the read. It reads `true`
+    /// when the target already holds the effect, and `false` when it does
+    /// not.
+    pub present: String,
+}
+
+impl ClassifyConfig {
+    /// A classify read of `tool` with `params`, whose result holds the
+    /// answer at `present`.
+    #[must_use]
+    pub fn new(
+        tool: impl Into<String>,
+        read_digest: impl Into<String>,
+        params: BTreeMap<String, Value>,
+        present: impl Into<String>,
+    ) -> Self {
+        Self {
+            tool: tool.into(),
+            read_digest: read_digest.into(),
+            params,
+            present: present.into(),
+        }
+    }
+}
+
+/// The operator config of a key readback (issue #3063).
+///
+/// The adapter calls the read on the server of the forward, at
+/// compensation, before the inverse. The read finds the effect that the
+/// forward key made. Each `$.result` target binds only when the read gives
+/// the same value at the same pointer of its structured result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ReadbackConfig {
+    /// The name of the read tool on the server of the forward.
+    pub tool: String,
+    /// The digest of the canonical read definition.
+    pub read_digest: String,
+    /// Each param of the read and its source. At least one source is
+    /// `$.key`. An `$.args` source must also be the source of a target
+    /// param, so the token carries its value.
+    pub params: BTreeMap<String, Value>,
+}
+
+impl ReadbackConfig {
+    /// A key readback of `tool` with `params`.
+    #[must_use]
+    pub fn new(
+        tool: impl Into<String>,
+        read_digest: impl Into<String>,
+        params: BTreeMap<String, Value>,
+    ) -> Self {
+        Self {
+            tool: tool.into(),
+            read_digest: read_digest.into(),
+            params,
         }
     }
 }
@@ -302,6 +391,45 @@ pub enum Refusal {
     /// The inverse calls the forward tool but pins another digest for it.
     #[error("the inverse calls the forward tool with another digest")]
     InverseDigestConflict,
+    /// A read names the forward tool or the inverse tool, which write
+    /// (issue #3063).
+    #[error("the read {tool} is the forward or the inverse tool")]
+    ReadIsWrite {
+        /// The read tool.
+        tool: String,
+    },
+    /// A read param maps from `$.result` (issue #3063). A classify read
+    /// runs before the forward. A readback confirms the result, so it never
+    /// reads it.
+    #[error("the read param {param} maps from the result")]
+    ReadFromResult {
+        /// The param.
+        param: String,
+    },
+    /// A classify read names no param, so it cannot name the target.
+    #[error("the classify read names no param")]
+    NoReadParams,
+    /// No param of a readback maps from `$.key`, so the read is not by the
+    /// forward key (issue #3063).
+    #[error("no param of the readback maps from the forward key")]
+    ReadbackWithoutKey,
+    /// A readback param maps from an `$.args` value that no target param
+    /// carries, so the token does not hold it (issue #3063).
+    #[error("the readback param {param} maps from a value that no target param carries")]
+    UnboundReadParam {
+        /// The param.
+        param: String,
+    },
+    /// A readback on an inverse that has no `$.result` target or no
+    /// `requires_key_readback`. It would confirm nothing (issue #3063).
+    #[error("the readback confirms no result target")]
+    UnusedReadback,
+    /// A classify read on an entry with no inverse (issue #3063).
+    #[error("the classify read has no inverse to prove")]
+    ClassifyWithoutInverse,
+    /// The classify read and the readback call one tool with two digests.
+    #[error("the classify read and the readback pin two digests for one tool")]
+    ReadDigestConflict,
 }
 
 /// Why a live definition does not match the pin of its entry.
@@ -345,6 +473,32 @@ pub enum PinError {
         /// The param.
         param: String,
     },
+    /// The entry has a read, but the server lists no definition of it
+    /// (issue #3063).
+    #[error("the server lists no definition of the read {tool}")]
+    ReadMissing {
+        /// The read tool.
+        tool: String,
+    },
+    /// The live definition of a read has another digest (issue #3063).
+    #[error("the definition of the read {tool} changed: pinned {pinned}, live {live}")]
+    Read {
+        /// The read tool.
+        tool: String,
+        /// The pinned digest.
+        pinned: String,
+        /// The digest of the live definition.
+        live: String,
+    },
+    /// The schema of a read requires a param that no source fills (issue
+    /// #3063).
+    #[error("the read {tool} requires the param {param}, which has no source")]
+    ReadFreeParam {
+        /// The read tool.
+        tool: String,
+        /// The param.
+        param: String,
+    },
 }
 
 /// A path into an object: one or more segments, written with `.` between
@@ -380,6 +534,22 @@ impl Pointer {
     #[must_use]
     pub fn segments(&self) -> &[String] {
         &self.segments
+    }
+
+    /// The value at this pointer in `value`, or `None` when no value is
+    /// there (issue #3063). A segment of digits also indexes an array. A
+    /// JSON `null` reads as no value, so it never binds a target.
+    #[must_use]
+    pub fn lookup<'a>(&self, value: &'a Value) -> Option<&'a Value> {
+        let mut at = value;
+        for segment in &self.segments {
+            at = match at {
+                Value::Object(map) => map.get(segment)?,
+                Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return None,
+            };
+        }
+        (!at.is_null()).then_some(at)
     }
 }
 
@@ -474,6 +644,130 @@ fn parse_source(param: &str, value: &Value, rules: SourceRules) -> Result<Source
     }
 }
 
+/// What admits the inverse of an entry (issue #3063).
+///
+/// A target from `$.args` proves nothing about the prior state. A forward
+/// `add_member` can succeed for a user who was already a member. So the
+/// adapter admits an inverse only with one of two proofs. Without one, the
+/// forward gates as `Irreversible` and its compensation is `Unsupported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Proof {
+    /// No proof: no inverse, a classify read missing for an inverse of
+    /// `$.args` and `$.key` targets, or a readback missing for a `$.result`
+    /// target.
+    None,
+    /// A classify read captures the prior state before the forward. A
+    /// forward of a target that already holds the effect mints no token.
+    Classify,
+    /// A readback by the forward key confirms each `$.result` target before
+    /// the inverse. The target is unconfirmed at the decision, so the
+    /// forward is `Residue` at best and the table asks for it.
+    Readback,
+}
+
+/// One checked read of the server of the forward (issue #3063).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadEntry {
+    /// The read tool on the server of the forward.
+    tool: String,
+    /// The digest of the canonical read definition.
+    read_digest: String,
+    /// Each param of the read and its source. Never `$.result`.
+    params: BTreeMap<String, Source>,
+}
+
+impl ReadEntry {
+    /// The read tool on the server of the forward.
+    #[must_use]
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    /// The digest of the canonical read definition.
+    #[must_use]
+    pub fn read_digest(&self) -> &str {
+        &self.read_digest
+    }
+
+    /// Each param of the read and its source. Never `$.result`.
+    #[must_use]
+    pub const fn params(&self) -> &BTreeMap<String, Source> {
+        &self.params
+    }
+
+    /// The value that the entry digest hashes for this read.
+    fn hashed_value(&self) -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert("tool".to_owned(), Value::from(self.tool.as_str()));
+        map.insert(
+            "read_digest".to_owned(),
+            Value::from(self.read_digest.as_str()),
+        );
+        let mut params = Map::new();
+        for (param, source) in &self.params {
+            params.insert(param.clone(), Value::from(source.to_string()));
+        }
+        map.insert("params".to_owned(), Value::Object(params));
+        map
+    }
+
+    /// Check the live definition of the read against its pin.
+    fn check(&self, definition: Option<&Value>) -> Result<(), PinError> {
+        let definition = definition.ok_or_else(|| PinError::ReadMissing {
+            tool: self.tool.clone(),
+        })?;
+        check_name(definition, &self.tool)?;
+        let live = definition_digest(definition);
+        if live != self.read_digest {
+            return Err(PinError::Read {
+                tool: self.tool.clone(),
+                pinned: self.read_digest.clone(),
+                live,
+            });
+        }
+        let required = definition
+            .pointer("/inputSchema/required")
+            .and_then(Value::as_array);
+        for param in required.into_iter().flatten() {
+            let Some(param) = param.as_str() else {
+                continue;
+            };
+            if !self.params.contains_key(param) {
+                return Err(PinError::ReadFreeParam {
+                    tool: self.tool.clone(),
+                    param: param.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The checked classify read of an entry (issue #3063).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifyEntry {
+    /// The read.
+    read: ReadEntry,
+    /// The pointer of the answer in the structured result of the read.
+    present: Pointer,
+}
+
+impl ClassifyEntry {
+    /// The read.
+    #[must_use]
+    pub const fn read(&self) -> &ReadEntry {
+        &self.read
+    }
+
+    /// The pointer of the answer in the structured result of the read. It
+    /// reads `true` when the target already holds the effect.
+    #[must_use]
+    pub const fn present(&self) -> &Pointer {
+        &self.present
+    }
+}
+
 /// The checked inverse of an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InverseEntry {
@@ -487,6 +781,8 @@ pub struct InverseEntry {
     requires_key_readback: bool,
     /// Each param of the inverse call and its source. Never empty.
     target_params: BTreeMap<String, Source>,
+    /// The key readback that confirms each `$.result` target.
+    readback: Option<ReadEntry>,
 }
 
 impl InverseEntry {
@@ -521,6 +817,21 @@ impl InverseEntry {
         &self.target_params
     }
 
+    /// Whether a target param maps from `$.result` (issue #3063).
+    #[must_use]
+    pub fn binds_result(&self) -> bool {
+        self.target_params
+            .values()
+            .any(|source| matches!(source, Source::Result(_)))
+    }
+
+    /// The key readback that confirms each `$.result` target, if the entry
+    /// declares one (issue #3063).
+    #[must_use]
+    pub const fn readback(&self) -> Option<&ReadEntry> {
+        self.readback.as_ref()
+    }
+
     /// The value that the entry digest hashes for this inverse.
     fn hashed_value(&self) -> Value {
         let mut map = Map::new();
@@ -538,6 +849,12 @@ impl InverseEntry {
             params.insert(param.clone(), Value::from(source.to_string()));
         }
         map.insert("target_params".to_owned(), Value::Object(params));
+        if let Some(readback) = &self.readback {
+            map.insert(
+                "readback".to_owned(),
+                Value::Object(readback.hashed_value()),
+            );
+        }
         Value::Object(map)
     }
 }
@@ -573,6 +890,8 @@ pub struct Entry {
     precondition_param: Option<String>,
     /// The checked inverse.
     inverse: Option<InverseEntry>,
+    /// The checked classify read.
+    classify: Option<ClassifyEntry>,
     /// The digest of [`Entry::hashed_value`].
     digest: String,
 }
@@ -650,6 +969,35 @@ impl Entry {
         self.inverse.as_ref()
     }
 
+    /// The checked classify read, if the entry has one (issue #3063).
+    #[must_use]
+    pub const fn classify(&self) -> Option<&ClassifyEntry> {
+        self.classify.as_ref()
+    }
+
+    /// What admits the inverse of the entry (issue #3063).
+    ///
+    /// An inverse with a `$.result` target needs a readback. Any other
+    /// inverse needs a classify read. A classify read does not confirm a
+    /// result target, because it runs before the forward.
+    #[must_use]
+    pub fn proof(&self) -> Proof {
+        let Some(inverse) = &self.inverse else {
+            return Proof::None;
+        };
+        if inverse.binds_result() {
+            if inverse.readback.is_some() {
+                Proof::Readback
+            } else {
+                Proof::None
+            }
+        } else if self.classify.is_some() {
+            Proof::Classify
+        } else {
+            Proof::None
+        }
+    }
+
     /// The digest of the whole entry, as `sha256:<hex>`.
     ///
     /// It hashes the canonical text of [`Entry::hashed_value`]. So a change
@@ -698,7 +1046,38 @@ impl Entry {
         if let Some(inverse) = &self.inverse {
             map.insert("inverse".to_owned(), inverse.hashed_value());
         }
+        if let Some(classify) = &self.classify {
+            let mut read = classify.read.hashed_value();
+            read.insert(
+                "present".to_owned(),
+                Value::from(classify.present.to_string()),
+            );
+            map.insert("classify".to_owned(), Value::Object(read));
+        }
         Value::Object(map)
+    }
+
+    /// Check the live definitions of the reads of this entry against their
+    /// pins (issue #3063).
+    ///
+    /// `definition` gives the whole tool object of a name, as `tools/list`
+    /// returns it. An entry with no read passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PinError`] when a read is not listed, its name or digest
+    /// differs, or its schema requires a param with no source.
+    pub fn check_reads<'a>(
+        &self,
+        definition: impl Fn(&str) -> Option<&'a Value>,
+    ) -> Result<(), PinError> {
+        if let Some(classify) = &self.classify {
+            classify.read.check(definition(&classify.read.tool))?;
+        }
+        if let Some(readback) = self.inverse.as_ref().and_then(InverseEntry::readback) {
+            readback.check(definition(&readback.tool))?;
+        }
+        Ok(())
     }
 
     /// Check live definitions against the pins of this entry.
@@ -823,13 +1202,127 @@ fn check_inverse(entry: &EntryConfig, inverse: &InverseConfig) -> Result<Inverse
         let source = parse_source(param, value, rules)?;
         target_params.insert(param.clone(), source);
     }
+    let readback = match &inverse.readback {
+        Some(readback) => Some(check_readback(entry, inverse, readback, &target_params)?),
+        None => None,
+    };
     Ok(InverseEntry {
         tool: inverse.tool.clone(),
         inverse_digest: inverse.inverse_digest.clone(),
         scope: inverse.scope,
         requires_key_readback: inverse.requires_key_readback,
         target_params,
+        readback,
     })
+}
+
+/// Check the tool, the digest and the params of one read (issue #3063).
+///
+/// A read never names the forward tool or the inverse tool, because both
+/// write. A param maps from `$.args` or `$.key`, never from `$.result`.
+fn check_read(
+    entry: &EntryConfig,
+    tool: &str,
+    read_digest: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<ReadEntry, Refusal> {
+    check_name_text(tool)?;
+    check_digest(read_digest)?;
+    let inverse = entry.inverse.as_ref().map(|inverse| inverse.tool.as_str());
+    if tool == entry.tool || inverse == Some(tool) {
+        return Err(Refusal::ReadIsWrite {
+            tool: tool.to_owned(),
+        });
+    }
+    let rules = SourceRules {
+        key_sent: entry.key_param.is_some(),
+        readback: false,
+    };
+    let mut checked = BTreeMap::new();
+    for (param, value) in params {
+        check_name_text(param)?;
+        let text = value.as_str().unwrap_or_default();
+        if text == "$.result" || text.starts_with("$.result.") {
+            return Err(Refusal::ReadFromResult {
+                param: param.clone(),
+            });
+        }
+        checked.insert(param.clone(), parse_source(param, value, rules)?);
+    }
+    Ok(ReadEntry {
+        tool: tool.to_owned(),
+        read_digest: read_digest.to_owned(),
+        params: checked,
+    })
+}
+
+/// Check the key readback of an inverse whose checked targets are
+/// `targets` (issue #3063).
+///
+/// The readback confirms `$.result` targets only, so an inverse with none,
+/// or with no `requires_key_readback`, refuses it. One param at least maps
+/// from `$.key`, so the read finds the effect of the forward key. An
+/// `$.args` source must also be the source of a target param, because the
+/// compensation reads its value from the token.
+fn check_readback(
+    entry: &EntryConfig,
+    inverse: &InverseConfig,
+    readback: &ReadbackConfig,
+    targets: &BTreeMap<String, Source>,
+) -> Result<ReadEntry, Refusal> {
+    let binds_result = targets
+        .values()
+        .any(|source| matches!(source, Source::Result(_)));
+    if !(inverse.requires_key_readback && binds_result) {
+        return Err(Refusal::UnusedReadback);
+    }
+    let read = check_read(
+        entry,
+        &readback.tool,
+        &readback.read_digest,
+        &readback.params,
+    )?;
+    if !read.params.values().any(|source| *source == Source::Key) {
+        return Err(Refusal::ReadbackWithoutKey);
+    }
+    for (param, source) in &read.params {
+        let carried = *source == Source::Key || targets.values().any(|target| target == source);
+        if !carried {
+            return Err(Refusal::UnboundReadParam {
+                param: param.clone(),
+            });
+        }
+    }
+    Ok(read)
+}
+
+/// Check the classify read of `entry` (issue #3063).
+fn check_classify(
+    entry: &EntryConfig,
+    classify: &ClassifyConfig,
+) -> Result<ClassifyEntry, Refusal> {
+    let Some(inverse) = &entry.inverse else {
+        return Err(Refusal::ClassifyWithoutInverse);
+    };
+    if classify.params.is_empty() {
+        return Err(Refusal::NoReadParams);
+    }
+    let read = check_read(
+        entry,
+        &classify.tool,
+        &classify.read_digest,
+        &classify.params,
+    )?;
+    let present = Pointer::parse(&classify.present).ok_or_else(|| Refusal::BadPointer {
+        param: "present".to_owned(),
+    })?;
+    let conflict = inverse.readback.as_ref().is_some_and(|readback| {
+        readback.tool == classify.tool && readback.read_digest != classify.read_digest
+    });
+    if conflict {
+        return Err(Refusal::ReadDigestConflict);
+    }
+    Ok(ClassifyEntry { read, present })
 }
 
 /// Check one entry and give its checked form.
@@ -857,6 +1350,10 @@ fn check_entry(config: &EntryConfig) -> Result<Entry, Refusal> {
         Some(inverse) => Some(check_inverse(config, inverse)?),
         None => None,
     };
+    let classify = match &config.classify {
+        Some(classify) => Some(check_classify(config, classify)?),
+        None => None,
+    };
     let mut entry = Entry {
         server: config.server.clone(),
         tool: config.tool.clone(),
@@ -870,6 +1367,7 @@ fn check_entry(config: &EntryConfig) -> Result<Entry, Refusal> {
         key_param: config.key_param.clone(),
         precondition_param: config.precondition_param.clone(),
         inverse,
+        classify,
         digest: String::new(),
     };
     entry.digest = digest_of(canonical_json(&entry.hashed_value()).as_bytes());

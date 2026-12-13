@@ -19,6 +19,11 @@
 //!   `tools/list_changed` (issue #3057). Between a notification and its
 //!   recheck the definitions are unknown, so the pair reads as top. A diff
 //!   demotes the pair until a new pin ([`Demotions`]).
+//! - An entry keeps a class below `Irreversible` only with a proof of its
+//!   inverse ([`Proof`], issue #3063). A classify read captures the prior
+//!   state before the forward, and a readback by the forward key confirms
+//!   each `$.result` target before the inverse. The adapter then mints an
+//!   undo token on the effect route and runs the inverse at compensation.
 //! - The adapter type is the sealed pinned value. Only [`McpTool::new`]
 //!   builds one, from a checked entry whose pins match. The derivation of a
 //!   call class reads it as a trusted basis for R (hub section 1.5). A
@@ -30,13 +35,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
+use super::canonical::{canonical_json, digest_of};
 use super::client::{Bounds, ImportError, Listing, McpImportClient};
-use super::drift::{Demotions, Drift};
+use super::drift::{Demotions, Drift, UndoFault};
 use super::fill::{fill, model_schema};
-use super::manifest::{Entry, Manifest, PinError};
+use super::manifest::{ClassifyEntry, Entry, InverseEntry, Manifest, PinError, Proof};
+use super::proof::{self, Confirmation, Prior};
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
-use crate::reversibility::{Executed, Reversibility, mcp_key};
+use crate::reversibility::{
+    CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UndoToken, mcp_key,
+};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 
 /// The most bytes of a server description that the model sees.
@@ -126,6 +135,13 @@ struct Sent {
     output: Value,
     /// The precondition that the call carried, for the echo.
     precondition: Option<crate::reversibility::Precondition>,
+    /// The arguments that the call sent, after the fill.
+    arguments: Value,
+    /// Whether the call may mint a token: the entry that the decision
+    /// recorded applied before the send, and it has a proof (issue #3063).
+    minting: bool,
+    /// The prior state that a classify read gave before the send.
+    prior: Option<Prior>,
 }
 
 /// The [`Tool`] of one imported `(server, tool)` pair.
@@ -272,7 +288,8 @@ impl McpTool {
                 .definition(&self.tool)
                 .map_or(Err(PinError::ForwardMissing), |forward| {
                     entry.check_definitions(forward, inverse)
-                });
+                })
+                .and_then(|()| entry.check_reads(|tool| listing.definition(tool)));
             if let Err(err) = checked {
                 self.demotions().demote(entry, Drift::Definition(err));
             }
@@ -430,7 +447,12 @@ impl McpTool {
     /// after the recheck, and refuses the send when they differ. Then the
     /// decision read another entry, or the pair drifted. So the bound and
     /// the inverse of the call are not the ones that the decision saw.
-    async fn send(&self, input: Value, ctx: &ToolContext) -> Result<Sent, AgentError> {
+    ///
+    /// A call that may mint a token runs the classify read of its entry
+    /// after that check and before the send (issue #3063). Only
+    /// `execute_effect` asks for it, with `mint`. A read that proves no prior
+    /// state refuses the send.
+    async fn send(&self, input: Value, ctx: &ToolContext, mint: bool) -> Result<Sent, AgentError> {
         let filled = fill(self.pinned_entry.as_deref(), input, ctx)?;
         let bounds = Bounds::of(ctx);
         if let Some(request) = self
@@ -461,9 +483,17 @@ impl McpTool {
             ))
             .not_sent());
         }
+        let minting = mint && self.minting(ctx).is_some();
+        let prior = match self.minting(ctx).and_then(Entry::classify) {
+            Some(classify) if minting => Some(
+                self.classify(classify, &filled.arguments, ctx, &bounds)
+                    .await?,
+            ),
+            _ => None,
+        };
         let answer = match self
             .client
-            .call_tool(&self.tool, filled.arguments, &bounds)
+            .call_tool(&self.tool, filled.arguments.clone(), &bounds)
             .await
         {
             Ok(answer) => answer,
@@ -481,7 +511,226 @@ impl McpTool {
         Ok(Sent {
             output: answer.result,
             precondition: filled.precondition,
+            arguments: filled.arguments,
+            minting,
+            prior,
         })
+    }
+
+    /// The entry that may mint a token for the call of `ctx` (issue #3063).
+    ///
+    /// The call must carry the entry digest that its turn recorded, and the
+    /// entry that applies must have that digest and a proof. Only a run where
+    /// phase 3 acts records a digest, so no other run mints, reads or
+    /// refuses here (the mode rule of phase 3).
+    fn minting(&self, ctx: &ToolContext) -> Option<&Entry> {
+        let recorded = ctx.entry_digest.as_deref()?;
+        self.entry()
+            .filter(|entry| entry.entry_digest() == recorded && entry.proof() != Proof::None)
+    }
+
+    /// Run the classify read of `classify` before a forward that sends
+    /// `arguments` (issue #3063).
+    ///
+    /// The read gives the prior state of the target. A re-run cannot read
+    /// it, because an earlier attempt may have acted. A read that fails, or
+    /// whose answer is not a bool, proves nothing either. Each of these
+    /// refuses the forward before the send. The decision lowered the class
+    /// on the proof, so the forward never runs without it.
+    async fn classify(
+        &self,
+        classify: &ClassifyEntry,
+        arguments: &Value,
+        ctx: &ToolContext,
+        bounds: &Bounds,
+    ) -> Result<Prior, AgentError> {
+        let refused = |why: &str| {
+            AgentError::refused(format!("the MCP tool {} was not sent: {why}", self.tool))
+                .not_sent()
+        };
+        if ctx.attempt > 1 {
+            return Err(refused(
+                "an earlier attempt may have acted, so the prior state is unknown",
+            ));
+        }
+        let read = classify.read();
+        let Some(read_args) = proof::read_args(read.params(), arguments, &ctx.effect_key()) else {
+            return Err(refused("the classify read has no value for a param"));
+        };
+        match self
+            .client
+            .call_tool(read.tool(), Value::Object(read_args), bounds)
+            .await
+        {
+            Ok(answer) if !answer.is_error => proof::prior(classify.present(), &answer.result)
+                .ok_or_else(|| refused("the classify read gave no prior state")),
+            Ok(_) => Err(refused("the classify read reported an error")),
+            Err(err) => {
+                tracing::warn!(
+                    server = self.client.server(),
+                    tool = %self.tool,
+                    error = %err,
+                    "the classify read of an imported MCP tool failed",
+                );
+                Err(refused("the classify read failed"))
+            }
+        }
+    }
+
+    /// The undo token of the call `sent` of `ctx`, or `None` when the call
+    /// mints none (issue #3063).
+    ///
+    /// The entry is the pinned entry, whose digest the send checked against
+    /// the recorded digest before the call. A change after the send does
+    /// not move the token. The token names that digest, the inverse tool and
+    /// the bound arguments. A no-op, a missing value and arguments over
+    /// [`MAX_INVERSE_ARGS`](proof::MAX_INVERSE_ARGS) mint none.
+    fn mint(&self, sent: &Sent, ctx: &ToolContext) -> Option<UndoToken> {
+        if !sent.minting {
+            return None;
+        }
+        let entry = self.pinned_entry.as_deref()?;
+        let recorded = ctx.entry_digest.as_deref()?;
+        let inverse = entry.inverse()?;
+        if entry.entry_digest() != recorded || !proof::mints(entry.proof(), sent.prior) {
+            return None;
+        }
+        let key = ctx.effect_key();
+        let args = proof::bind(inverse, &sent.arguments, &key, &sent.output)?;
+        let args = Value::Object(args);
+        let target = TargetRef::new(digest_of(canonical_json(&args).as_bytes())).ok()?;
+        let token = UndoToken::new(
+            key,
+            target,
+            Inverse::Mcp {
+                entry_digest: recorded.to_owned(),
+                tool: inverse.tool().to_owned(),
+                args,
+            },
+        );
+        Some(match ctx.undo_deadline {
+            Some(until) => token.with_valid_until(until),
+            None => token,
+        })
+    }
+
+    /// Take back the effect of the forward of `ctx` with `token` (issue
+    /// #3063).
+    ///
+    /// The harness checked the digests and the bound of the token before.
+    /// The adapter then checks what only it knows:
+    ///
+    /// 1. The entry applies and has a proof, and the token names its digest
+    ///    and its inverse tool. The token names exactly the target params,
+    ///    and a `$.key` param holds the forward key. Else `Unsupported`.
+    /// 2. The transport may ask for an authorization, before any send.
+    /// 3. A readback proof reads the effect of the forward key. Each
+    ///    `$.result` target binds only when the read gives the same value.
+    ///    A read that fails or finds nothing gives `Unsupported`. A read
+    ///    that gives another value gives `Unsupported` and demotes the pair,
+    ///    because the server named a target that it denies (R28).
+    /// 4. The inverse runs. A success is `Restored`. A failure maps as the
+    ///    forward does, so the harness reads it as a failed inverse.
+    async fn undo(
+        &self,
+        token: &UndoToken,
+        ctx: &ToolContext,
+    ) -> Result<CompensationStatus, AgentError> {
+        let Some(entry) = self.entry() else {
+            return Ok(CompensationStatus::Unsupported);
+        };
+        let proof = entry.proof();
+        let (Some(inverse), true) = (entry.inverse(), proof != Proof::None) else {
+            return Ok(CompensationStatus::Unsupported);
+        };
+        let Inverse::Mcp {
+            entry_digest,
+            tool,
+            args,
+        } = token.inverse()
+        else {
+            return Ok(CompensationStatus::Unsupported);
+        };
+        if entry_digest != entry.entry_digest() || tool != inverse.tool() {
+            return Ok(CompensationStatus::Unsupported);
+        }
+        let key = ctx.effect_key();
+        let Some(args) = proof::recorded_args(inverse, args, &key) else {
+            return Ok(CompensationStatus::Unsupported);
+        };
+        let bounds = Bounds::of(ctx);
+        if let Some(request) = self
+            .client
+            .authorization(ctx.principal.as_ref(), &bounds)
+            .await?
+        {
+            return Err(AgentError::authorization_required(request));
+        }
+        if proof == Proof::Readback {
+            match self.readback(inverse, &args, &key, &bounds).await {
+                Confirmation::Confirmed => {}
+                Confirmation::Missing => return Ok(CompensationStatus::Unsupported),
+                Confirmation::Mismatch => {
+                    let _ = self.demote(Drift::Undo(UndoFault::Unconfirmed));
+                    return Ok(CompensationStatus::Unsupported);
+                }
+            }
+        }
+        let answer = match self
+            .client
+            .call_tool(inverse.tool(), Value::Object(args), &bounds)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(err) => return Err(self.failure(err)),
+        };
+        if answer.is_error {
+            let text = error_text(&answer.result);
+            return Err(AgentError::new(
+                ErrorKind::Tool,
+                format!(
+                    "the MCP inverse {} reported an error: {text}",
+                    inverse.tool()
+                ),
+            ));
+        }
+        Ok(CompensationStatus::Restored)
+    }
+
+    /// Read the effect of the forward `key` with the readback of `inverse`,
+    /// and compare its result targets with `args` (issue #3063).
+    ///
+    /// A read that cannot answer gives [`Confirmation::Missing`], so it
+    /// proves nothing and demotes nothing.
+    async fn readback(
+        &self,
+        inverse: &InverseEntry,
+        args: &serde_json::Map<String, Value>,
+        key: &str,
+        bounds: &Bounds,
+    ) -> Confirmation {
+        let (Some(readback), Some(read_args)) =
+            (inverse.readback(), proof::readback_args(inverse, args, key))
+        else {
+            return Confirmation::Missing;
+        };
+        match self
+            .client
+            .call_tool(readback.tool(), Value::Object(read_args), bounds)
+            .await
+        {
+            Ok(answer) if !answer.is_error => proof::confirm(inverse, args, &answer.result),
+            Ok(_) => Confirmation::Missing,
+            Err(err) => {
+                tracing::warn!(
+                    server = self.client.server(),
+                    tool = %self.tool,
+                    error = %err,
+                    "the key readback of an imported MCP tool failed",
+                );
+                Confirmation::Missing
+            }
+        }
     }
 
     /// The error of a call that the client could not complete (issue
@@ -511,14 +760,7 @@ impl McpTool {
     fn cell(&self) -> (ToolEffect, Reversibility) {
         self.entry().map_or(
             (ToolEffect::External, Reversibility::Irreversible),
-            |entry| {
-                granted(
-                    entry.scope(),
-                    entry.class(),
-                    entry.inverse().is_some(),
-                    self.hints,
-                )
-            },
+            |entry| granted(entry.scope(), entry.class(), entry.proof(), self.hints),
         )
     }
 }
@@ -528,8 +770,10 @@ impl McpTool {
 ///
 /// - The class is `Residue` at best, because MCP is never `Clean`. A class
 ///   that this binary does not know reads as `Irreversible`.
-/// - A grant below `Irreversible` with no inverse reads as `Irreversible`,
-///   because nothing compensates it.
+/// - A grant below `Irreversible` with no `proof` of its inverse reads as
+///   `Irreversible`, because nothing compensates it (issue #3063).
+/// - A readback proof raises a scope below `Write` to `Write`. The
+///   `$.result` target is unconfirmed at the decision, so the table asks.
 /// - `openWorldHint: true` raises the scope to `External`.
 /// - `readOnlyHint: false` or `destructiveHint: true` raises a scope below
 ///   `Write` to `Write`. Both say that the tool changes data.
@@ -540,17 +784,23 @@ impl McpTool {
 pub fn granted(
     scope: ToolEffect,
     class: Reversibility,
-    inverse: bool,
+    proof: Proof,
     hints: Hints,
 ) -> (ToolEffect, Reversibility) {
+    let proved = proof != Proof::None;
     let class = match class {
-        Reversibility::Clean | Reversibility::Residue if inverse => Reversibility::Residue,
+        Reversibility::Clean | Reversibility::Residue if proved => Reversibility::Residue,
         Reversibility::Clean
         | Reversibility::Residue
         | Reversibility::Irreversible
         | Reversibility::Unknown => Reversibility::Irreversible,
     };
     let mut scope = scope;
+    // A `$.result` target is unconfirmed at the decision. So the table asks
+    // for the forward at any scope, as for a write (issue #3063).
+    if proof == Proof::Readback {
+        scope = scope.max(ToolEffect::Write);
+    }
     if hints.read_only == Some(false) || hints.destructive == Some(true) {
         scope = scope.max(ToolEffect::Write);
     }
@@ -661,7 +911,7 @@ impl Tool for McpTool {
         input: Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(async move { self.send(input, ctx).await.map(|sent| sent.output) })
+        Box::pin(async move { self.send(input, ctx, false).await.map(|sent| sent.output) })
     }
 
     /// Call the tool as [`execute`](Tool::execute) does, and echo the
@@ -672,20 +922,45 @@ impl Tool for McpTool {
     /// server is untrusted, so the echo never proves that the server
     /// applied the precondition. A call that carried none echoes none, so
     /// the effect route records a missing echo for a sent precondition.
-    /// The adapter returns no undo token.
+    ///
+    /// A call that carries its recorded entry digest, of an entry with a
+    /// proof, returns an undo token (issue #3063). A classify proof reads
+    /// the prior state first, and a no-op mints no token.
     fn execute_effect<'a>(
         &'a self,
         input: Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Executed, AgentError>> {
         Box::pin(async move {
-            let sent = self.send(input, ctx).await?;
-            let executed = Executed::new(sent.output);
+            let sent = self.send(input, ctx, true).await?;
+            let token = self.mint(&sent, ctx);
+            let mut executed = Executed::new(sent.output);
+            if let Some(token) = token {
+                executed = executed.with_undo(token);
+            }
             Ok(match sent.precondition {
                 Some(precondition) => executed.with_precondition_echo(precondition),
                 None => executed,
             })
         })
+    }
+
+    /// Whether the entry that applies has a proof of its inverse (issue
+    /// #3063). With no proof, the class reads as `Irreversible` and an undo
+    /// is `Unsupported`.
+    fn compensates(&self) -> bool {
+        self.entry()
+            .is_some_and(|entry| entry.proof() != Proof::None)
+    }
+
+    /// Take back the effect of one call with the inverse of its entry
+    /// (issue #3063).
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        Box::pin(self.undo(token, ctx))
     }
 
     fn effect(&self) -> ToolEffect {

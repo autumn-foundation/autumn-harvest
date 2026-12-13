@@ -2,8 +2,9 @@
 //! manifest (issue #3054), the client of a server (issue #3055) and the
 //! adapter of a tool (issue #3056). They also cover the drift of a pair
 //! (issue #3057) and the params that the harness fills (issue #3059). The
-//! later cases cover the failure map (issue #3060), the recorded entry
-//! digest (issue #3061) and the undo check (issue #3062).
+//! later cases cover the failure map (issue #3060) and the recorded entry
+//! digest (issue #3061). The last cases cover the undo check (issue #3062)
+//! and the proof of an inverse target (issue #3063).
 //!
 //! Sections 3, 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md` hold the
 //! rules that these cases check.
@@ -12,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::canonical::{canonical_json, definition_digest};
 use super::{
-    Entry, EntryConfig, InverseConfig, Manifest, ManifestConfig, ManifestError, PinError, Refusal,
-    Source,
+    ClassifyConfig, Entry, EntryConfig, InverseConfig, Manifest, ManifestConfig, ManifestError,
+    PinError, Proof, ReadbackConfig, Refusal, Source,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1640,21 +1641,22 @@ async fn an_imported_tool_is_never_clean() {
     let none = Hints::default();
     for scope in ToolEffect::ALL {
         assert_eq!(
-            granted(scope, Reversibility::Clean, true, none),
+            granted(scope, Reversibility::Clean, Proof::Classify, none),
             (scope, Reversibility::Residue)
         );
         assert_eq!(
-            granted(scope, Reversibility::Residue, false, none),
+            granted(scope, Reversibility::Residue, Proof::None, none),
             (scope, Reversibility::Irreversible)
         );
         assert_eq!(
-            granted(scope, Reversibility::Unknown, true, none),
+            granted(scope, Reversibility::Unknown, Proof::Classify, none),
             (scope, Reversibility::Irreversible)
         );
     }
 
     let definition = hinted("add_member", &json!({}));
     let inverse_def = hinted("remove_member", &json!({}));
+    let read_def = hinted("get_member", &json!({}));
     let mut entry = entry_at(ToolEffect::Write, Reversibility::Residue);
     entry.key_param = Some("key".to_owned());
     entry.inverse = Some(InverseConfig::new(
@@ -1663,19 +1665,35 @@ async fn an_imported_tool_is_never_clean() {
         ToolEffect::Write,
         BTreeMap::from([("team".to_owned(), json!("$.args.team"))]),
     ));
+    entry.classify = Some(ClassifyConfig::new(
+        "get_member",
+        definition_digest(&read_def),
+        BTreeMap::from([("team".to_owned(), json!("$.args.team"))]),
+        "member",
+    ));
     let manifest = pinning(&definition, entry);
-    let tool = adapter(vec![definition, inverse_def], "add_member", &manifest).await;
+    let tool = adapter(
+        vec![definition, inverse_def, read_def],
+        "add_member",
+        &manifest,
+    )
+    .await;
     assert!(tool.entry().is_some());
     assert_eq!(tool.reversibility(), Reversibility::Residue);
+    assert!(tool.compensates(), "a classify read proves the inverse");
     for lift in [false, true] {
         let class = recorded_class_in(Some(&tool), 1, lift);
         assert_eq!(class.basis, Basis::Declared, "lift {lift}");
         assert_ne!(class.class, Reversibility::Clean, "lift {lift}");
-        // The adapter does not compensate yet, so the bound is the top
-        // class, and the declaration stays for the counters.
-        assert_eq!(class.class, Reversibility::Irreversible, "lift {lift}");
-        assert_eq!(class.declared, Some(Reversibility::Residue), "lift {lift}");
     }
+    // Without the lift nothing compensates, so the bound is the top class,
+    // and the declaration stays for the counters. With it the proved
+    // inverse keeps `Residue`, never `Clean` (issue #3063).
+    let clamped = recorded_class_in(Some(&tool), 1, false);
+    assert_eq!(clamped.class, Reversibility::Irreversible);
+    assert_eq!(clamped.declared, Some(Reversibility::Residue));
+    let lifted = recorded_class_in(Some(&tool), 1, true);
+    assert_eq!(lifted.class, Reversibility::Residue);
 
     let definition = hinted("add_member", &json!({}));
     let manifest = pinning(
@@ -3380,7 +3398,7 @@ fn changed() -> crate::reversibility::CompensationStatus {
 
 /// The undo checks three digests before its inverse: the one that the
 /// forward recorded, the one that its token names and the live one. When
-/// they agree, the check passes. The adapter does not compensate yet, so
+/// they agree, the check passes. The entry has no proof of its inverse, so
 /// the status is then `Unsupported` (#3063). When the forward recorded
 /// another digest, or none, the undo is refused, and the live pin is not
 /// the forward's pair, so nothing is demoted. A token pinned to another
@@ -3591,4 +3609,865 @@ async fn a_failed_undo_demotes_the_pair() {
     ] {
         assert!(!failed_status(&status), "{status:?}");
     }
+}
+
+// The proof of an inverse target (issue #3063). Section 5.1 of the phase 4
+// record: the adapter admits an inverse only with a key-confirmed readback
+// or an operator-declared classify read. Without one, the compensation
+// status is `Unsupported` and the forward gates as `Irreversible`. An
+// inverse bound by an unconfirmed `$.result` is Ask-gated and `Residue` at
+// best. A forward that was a no-op does not compensate.
+
+/// A forward definition with no hints, so a pinned scope stays as granted.
+fn plain_forward() -> Value {
+    let mut forward = definition();
+    if let Some(definition) = forward.as_object_mut() {
+        definition.remove("annotations");
+    }
+    forward
+}
+
+/// The inverse of a membership that the forward made, by its id.
+fn membership_inverse() -> Value {
+    json!({
+        "name": "delete_membership",
+        "description": "Delete one membership.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "membership": { "type": "string" } },
+            "required": ["membership"]
+        }
+    })
+}
+
+/// The read of the membership that a forward key made.
+fn readback_definition() -> Value {
+    json!({
+        "name": "find_membership",
+        "description": "Find the membership that an idempotency key made.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "key": { "type": "string" } },
+            "required": ["key"]
+        }
+    })
+}
+
+/// The read of whether a user is a member of a team.
+fn classify_definition() -> Value {
+    json!({
+        "name": "get_member",
+        "description": "Tell whether a user is a member of a team.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "team": { "type": "string" },
+                "user": { "type": "string" }
+            },
+            "required": ["team", "user"]
+        }
+    })
+}
+
+/// Every definition of the cases of issue #3063.
+fn proof_definitions() -> Vec<Value> {
+    vec![
+        plain_forward(),
+        inverse_definition(),
+        membership_inverse(),
+        readback_definition(),
+        classify_definition(),
+    ]
+}
+
+/// A forward entry of [`plain_forward`] at `(scope, Residue)` with a key
+/// param and no inverse.
+fn proof_forward(scope: ToolEffect) -> EntryConfig {
+    let mut entry = entry_at(scope, Reversibility::Residue);
+    entry.forward_digest = definition_digest(&plain_forward());
+    entry.key_param = Some("idempotency_key".to_owned());
+    entry
+}
+
+/// The inverse of a `$.result` target, with a readback by the forward key
+/// when `readback` holds.
+fn result_inverse(scope: ToolEffect, readback: bool) -> InverseConfig {
+    let mut inverse = InverseConfig::new(
+        "delete_membership",
+        definition_digest(&membership_inverse()),
+        scope,
+        BTreeMap::from([("membership".to_owned(), json!("$.result.membership_id"))]),
+    );
+    inverse.requires_key_readback = true;
+    if readback {
+        inverse.readback = Some(ReadbackConfig::new(
+            "find_membership",
+            definition_digest(&readback_definition()),
+            BTreeMap::from([("key".to_owned(), json!("$.key"))]),
+        ));
+    }
+    inverse
+}
+
+/// The entry of a `$.result` target that a key readback confirms.
+fn result_entry(scope: ToolEffect) -> EntryConfig {
+    let mut entry = proof_forward(scope);
+    entry.inverse = Some(result_inverse(scope, true));
+    entry
+}
+
+/// The classify read of [`classify_definition`].
+fn classify_read() -> ClassifyConfig {
+    ClassifyConfig::new(
+        "get_member",
+        definition_digest(&classify_definition()),
+        BTreeMap::from([
+            ("team".to_owned(), json!("$.args.team")),
+            ("user".to_owned(), json!("$.args.user")),
+        ]),
+        "member",
+    )
+}
+
+/// The entry of `$.args` targets, with a classify read when `classify`
+/// holds.
+fn args_entry(scope: ToolEffect, classify: bool) -> EntryConfig {
+    let mut entry = proof_forward(scope);
+    entry.inverse = Some(InverseConfig::new(
+        "remove_member",
+        definition_digest(&inverse_definition()),
+        scope,
+        BTreeMap::from([
+            ("team".to_owned(), json!("$.args.team")),
+            ("user".to_owned(), json!("$.args.user")),
+        ]),
+    ));
+    if classify {
+        entry.classify = Some(classify_read());
+    }
+    entry
+}
+
+/// A fake that lists [`proof_definitions`], and the adapter of
+/// `add_member` under `entry`, whose pins match.
+async fn proof_pair(entry: EntryConfig) -> (FakeServer, McpTool) {
+    let server = FakeServer::new(proof_definitions(), 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(entry)).await;
+    assert!(tool.entry().is_some(), "the pins match");
+    (server, tool)
+}
+
+/// The context of the forward `c1` of `run-1` on the effect route, with the
+/// recorded entry digest `digest` and an undo window of one hour.
+fn effect_ctx(digest: &str) -> ToolContext {
+    let mut ctx = ToolContext::new(RunId::new("run-1"), "c1");
+    ctx.entry_digest = Some(digest.to_owned());
+    ctx.undo_deadline = Some(
+        autumn_harvest::jiff::Timestamp::now()
+            + autumn_harvest::jiff::SignedDuration::from_hours(1),
+    );
+    ctx
+}
+
+/// The forward arguments of the cases of issue #3063.
+fn member_args() -> Value {
+    json!({"team": "ops", "user": "ann"})
+}
+
+/// A success of the server whose structured result is `structured`.
+fn structured(structured: Value) -> Answer {
+    let mut result = json!({"content": [{"type": "text", "text": "ok"}]});
+    result["structuredContent"] = structured;
+    Answer::Result(result)
+}
+
+/// The `tools/call` requests of `server` for the tool `name`.
+fn calls_of(server: &FakeServer, name: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for received in server.received_of("tools/call") {
+        if received.params.get("name").and_then(Value::as_str) == Some(name) {
+            out.push(
+                received
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+    }
+    out
+}
+
+/// The token that `tool` mints for one forward call whose server answers
+/// `answer`, after the answers in `before`.
+async fn minted(
+    server: &FakeServer,
+    tool: &McpTool,
+    before: Vec<Answer>,
+    answer: Answer,
+) -> Option<crate::reversibility::UndoToken> {
+    for early in before {
+        server.answer_call(early);
+    }
+    server.answer_call(answer);
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    let executed = tool
+        .execute_effect(member_args(), &effect_ctx(&digest))
+        .await
+        .expect("the forward succeeds");
+    executed.undo.map(|token| *token)
+}
+
+/// The status of one undo of `forward` with `token` by a harness that holds
+/// `tool`. A case whose first run demotes the pair runs one entry point
+/// only, because the second run would then read the demotion.
+async fn undo_once(
+    tool: &Arc<dyn Tool>,
+    forward: &crate::types::ToolCallRequest,
+    token: &crate::reversibility::UndoToken,
+) -> crate::reversibility::CompensationStatus {
+    AgentHarness::new(Arc::new(Calls(Vec::new())))
+        .tool(Arc::clone(tool))
+        .compensate_call_with_starts(
+            forward,
+            token,
+            CancellationToken::new(),
+            Some(Instant::now() + Duration::from_secs(30)),
+            0,
+        )
+        .await
+        .expect("a status")
+        .status
+}
+
+/// The forward key of `c1` of `run-1` at step 0.
+fn forward_key() -> String {
+    use crate::reversibility::effect_key;
+    use crate::reversibility::kernel::KeyPurpose;
+    effect_key(KeyPurpose::Forward, "run-1", 0, "c1")
+}
+
+/// R28 and section 5.1. A `$.result` target is unconfirmed at the decision.
+/// So the forward is `Residue` at best, and the table asks for it. It asks
+/// even at a scope where a proved `Residue` call is allowed. At
+/// compensation the target binds only after a readback by the forward key
+/// gives the same target. Another target refuses the undo with
+/// `Unsupported` and demotes the pair, and no inverse is sent. A readback
+/// that finds nothing by the key also gives `Unsupported`, with no
+/// demotion: the forward made no such target.
+#[tokio::test]
+async fn an_unconfirmed_result_target_is_refused() {
+    use crate::reversibility::{CompensationStatus, Inverse};
+    let (server, tool) = proof_pair(result_entry(ToolEffect::Internal)).await;
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    assert_eq!(
+        tool.entry().map(Entry::proof),
+        Some(Proof::Readback),
+        "a readback proves a result target"
+    );
+    assert!(tool.compensates());
+    assert_eq!(tool.reversibility(), Reversibility::Residue);
+    assert_eq!(
+        tool.effect(),
+        ToolEffect::Write,
+        "an unconfirmed result target raises the scope to where the table asks"
+    );
+    let lifted = recorded_class_in(Some(&tool), 1, true);
+    assert_eq!(
+        (lifted.scope, lifted.class),
+        (ToolEffect::Write, Reversibility::Residue)
+    );
+    let turn = calls_turn(&tool, vec!["add_member"], acting_request("enforce", true)).await;
+    let [decision] = turn.decisions.as_slice() else {
+        panic!("one decision: {:?}", turn.decisions);
+    };
+    assert!(asks_for_the_table(decision), "{decision:?}");
+
+    let (_other, proved) = proof_pair(args_entry(ToolEffect::Internal, true)).await;
+    assert_eq!(proved.effect(), ToolEffect::Internal);
+    assert_eq!(proved.reversibility(), Reversibility::Residue);
+    let turn = calls_turn(&proved, vec!["add_member"], acting_request("enforce", true)).await;
+    assert!(
+        !asks_for_the_table(&turn.decisions[0]),
+        "a proved Residue call at Internal is allowed: {:?}",
+        turn.decisions
+    );
+
+    let token = minted(
+        &server,
+        &tool,
+        Vec::new(),
+        structured(json!({"membership_id": "m-1"})),
+    )
+    .await
+    .expect("a readback proof mints a token");
+    assert_eq!(token.key(), forward_key());
+    assert_eq!(
+        token.inverse(),
+        &Inverse::Mcp {
+            entry_digest: digest.clone(),
+            tool: "delete_membership".to_owned(),
+            args: json!({"membership": "m-1"}),
+        }
+    );
+    let shared = tool.clone().shared();
+    let forward = undo_forward(Some(&digest));
+
+    for _ in 0..2 {
+        server.answer_call(structured(json!({})));
+    }
+    let nothing = undo_status(&shared, &forward, &token, 0).await;
+    assert_eq!(
+        nothing,
+        CompensationStatus::Unsupported,
+        "nothing by the key"
+    );
+    assert!(tool.demotion().is_none(), "a miss proves no lie");
+    assert_eq!(
+        calls_of(&server, "find_membership"),
+        vec![json!({"key": forward_key()}); 2],
+        "the readback reads by the forward key"
+    );
+
+    for _ in 0..2 {
+        server.answer_call(structured(json!({"membership_id": "m-1"})));
+        server.answer_call(structured(json!({})));
+    }
+    let confirmed = undo_status(&shared, &forward, &token, 0).await;
+    assert_eq!(confirmed, CompensationStatus::Restored);
+    assert_eq!(
+        calls_of(&server, "delete_membership"),
+        vec![json!({"membership": "m-1"}); 2],
+        "a confirmed target binds"
+    );
+
+    // The mismatch demotes the pair, so one entry point runs here.
+    server.answer_call(structured(json!({"membership_id": "m-9"})));
+    let unconfirmed = undo_once(&shared, &forward, &token).await;
+    assert_eq!(unconfirmed, CompensationStatus::Unsupported);
+    assert_eq!(
+        calls_of(&server, "delete_membership").len(),
+        2,
+        "an unconfirmed target sends no inverse"
+    );
+    assert_eq!(
+        tool.demotion(),
+        Some(Drift::Undo(super::UndoFault::Unconfirmed))
+    );
+    assert_top(&tool);
+}
+
+/// A readback that cannot answer proves nothing. These are a transport
+/// fault, a server error, an `isError` result and a result with no
+/// structured content. Each gives `Unsupported`, with no inverse sent and no
+/// demotion.
+/// The status settles the token, so a person must look.
+#[tokio::test]
+async fn a_failed_readback_gives_unsupported() {
+    use crate::reversibility::CompensationStatus;
+    let failures = [
+        Answer::Fault(TransportFault::NoAnswer("down".to_owned())),
+        Answer::Fault(TransportFault::Rpc {
+            code: -32603,
+            message: "internal".to_owned(),
+        }),
+        Answer::Result(json!({"content": [{"type": "text", "text": "no"}], "isError": true})),
+        Answer::Result(json!({"content": [{"type": "text", "text": "m-1"}]})),
+    ];
+    let (server, tool) = proof_pair(result_entry(ToolEffect::Write)).await;
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    let token = minted(
+        &server,
+        &tool,
+        Vec::new(),
+        structured(json!({"membership_id": "m-1"})),
+    )
+    .await
+    .expect("a token");
+    let shared = tool.clone().shared();
+    for failure in failures {
+        for _ in 0..2 {
+            server.answer_call(failure.clone());
+        }
+        let status = undo_status(&shared, &undo_forward(Some(&digest)), &token, 0).await;
+        assert_eq!(status, CompensationStatus::Unsupported, "{failure:?}");
+        assert!(status.settles(), "{failure:?}");
+        assert!(tool.demotion().is_none(), "{failure:?}");
+    }
+    assert_eq!(calls_of(&server, "delete_membership"), Vec::<Value>::new());
+}
+
+/// No proof source gates the forward as `Irreversible`, and its
+/// compensation is `Unsupported`. These are an inverse of `$.args` targets
+/// with no classify read, and a `$.result` target with no readback, even
+/// with a classify read. No token is minted, and no read is sent.
+#[tokio::test]
+async fn an_inverse_with_no_proof_is_unsupported() {
+    use crate::reversibility::CompensationStatus;
+    let mut no_readback = proof_forward(ToolEffect::Write);
+    no_readback.inverse = Some(result_inverse(ToolEffect::Write, false));
+    let mut classify_only = no_readback.clone();
+    classify_only.classify = Some(classify_read());
+    for (what, entry) in [
+        (
+            "args targets, no classify read",
+            args_entry(ToolEffect::Write, false),
+        ),
+        ("a result target, no readback", no_readback),
+        ("a result target, a classify read only", classify_only),
+    ] {
+        let (server, tool) = proof_pair(entry).await;
+        assert_eq!(tool.entry().map(Entry::proof), Some(Proof::None), "{what}");
+        assert!(!tool.compensates(), "{what}");
+        assert_eq!(tool.reversibility(), Reversibility::Irreversible, "{what}");
+        for lift in [false, true] {
+            let class = recorded_class_in(Some(&tool), 1, lift);
+            assert_eq!(
+                class.class,
+                Reversibility::Irreversible,
+                "{what}: lift {lift}"
+            );
+        }
+        let token = minted(
+            &server,
+            &tool,
+            Vec::new(),
+            structured(json!({"membership_id": "m-1"})),
+        )
+        .await;
+        assert!(token.is_none(), "{what}: no token");
+        let digest = tool.entry_digest().expect("the entry applies").to_owned();
+        let status = undo_status(
+            &tool.clone().shared(),
+            &undo_forward(Some(&digest)),
+            &undo_token(Some(&digest)),
+            0,
+        )
+        .await;
+        assert_eq!(status, CompensationStatus::Unsupported, "{what}");
+        assert_eq!(
+            server.received_of("tools/call").len(),
+            1,
+            "{what}: only the forward is sent"
+        );
+    }
+}
+
+/// A forward that was a no-op does not compensate. The classify read runs
+/// before the forward. A target that already holds the effect mints no
+/// token, and a target that does not mints one whose inverse takes the
+/// effect back. A read that fails, a read of another shape and a re-run
+/// prove no prior state, so the forward is refused before the send. A call
+/// with no recorded digest wants no token, so it sends no read.
+#[tokio::test]
+async fn a_no_op_forward_does_not_compensate() {
+    use crate::reversibility::{CompensationStatus, Inverse};
+    let (server, tool) = proof_pair(args_entry(ToolEffect::Write, true)).await;
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    assert_eq!(tool.entry().map(Entry::proof), Some(Proof::Classify));
+    assert!(tool.compensates());
+
+    let noop = minted(
+        &server,
+        &tool,
+        vec![structured(json!({"member": true}))],
+        structured(member_args()),
+    )
+    .await;
+    assert!(noop.is_none(), "a no-op forward mints no token");
+    assert_eq!(calls_of(&server, "get_member"), vec![member_args()]);
+    assert_eq!(
+        calls_of(&server, "add_member").len(),
+        1,
+        "the forward still runs"
+    );
+
+    let token = minted(
+        &server,
+        &tool,
+        vec![structured(json!({"member": false}))],
+        structured(member_args()),
+    )
+    .await
+    .expect("a forward that changes the target mints a token");
+    assert_eq!(
+        token.inverse(),
+        &Inverse::Mcp {
+            entry_digest: digest.clone(),
+            tool: "remove_member".to_owned(),
+            args: member_args(),
+        }
+    );
+    let status = undo_status(
+        &tool.clone().shared(),
+        &undo_forward(Some(&digest)),
+        &token,
+        0,
+    )
+    .await;
+    assert_eq!(status, CompensationStatus::Restored);
+    assert_eq!(calls_of(&server, "remove_member"), vec![member_args(); 2]);
+
+    let forwards = calls_of(&server, "add_member").len();
+    for (what, answer) in [
+        (
+            "a failed read",
+            Answer::Fault(TransportFault::NoAnswer("down".to_owned())),
+        ),
+        (
+            "an isError read",
+            Answer::Result(json!({"content": [], "isError": true})),
+        ),
+        (
+            "a read of another shape",
+            structured(json!({"member": "yes"})),
+        ),
+    ] {
+        server.answer_call(answer);
+        let err = tool
+            .execute_effect(member_args(), &effect_ctx(&digest))
+            .await
+            .expect_err(what);
+        assert_eq!(err.kind(), ErrorKind::Refused, "{what}: {err}");
+        assert!(err.was_not_sent(), "{what}");
+    }
+    let mut rerun = effect_ctx(&digest);
+    rerun.attempt = 2;
+    let reads = calls_of(&server, "get_member").len();
+    let err = tool
+        .execute_effect(member_args(), &rerun)
+        .await
+        .expect_err("a re-run knows no prior state");
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+    assert_eq!(
+        calls_of(&server, "get_member").len(),
+        reads,
+        "a re-run reads nothing"
+    );
+    assert_eq!(
+        calls_of(&server, "add_member").len(),
+        forwards,
+        "a refused forward is not sent"
+    );
+
+    let mut plain = effect_ctx(&digest);
+    plain.entry_digest = None;
+    let executed = tool
+        .execute_effect(member_args(), &plain)
+        .await
+        .expect("a call with no recorded digest");
+    assert!(executed.undo.is_none());
+    assert_eq!(calls_of(&server, "get_member").len(), reads, "no read");
+}
+
+/// The effect route keeps the token of a proved imported call, and drops
+/// it for a no-op. The token of an untrusted result fits under each small
+/// cap or the cap drops it, so the outcome never overflows (lesson a).
+#[tokio::test]
+async fn the_effect_route_keeps_an_imported_token_under_the_cap() {
+    use crate::reversibility::UndoIntent;
+    let (server, tool) = proof_pair(args_entry(ToolEffect::Write, true)).await;
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    let request = || {
+        let mut request = undo_forward(Some(&digest));
+        request.undo_intent = Some(UndoIntent::Token);
+        request
+    };
+
+    server.answer_call(structured(json!({"member": false})));
+    let outcome = effect_outcome(tool.clone().shared(), request()).await;
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert!(
+        outcome.undo.is_some(),
+        "the route keeps the token: {outcome:?}"
+    );
+
+    server.answer_call(structured(json!({"member": true})));
+    let outcome = effect_outcome(tool.clone().shared(), request()).await;
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert!(outcome.undo.is_none(), "a no-op keeps no token");
+
+    let (server, tool) = proof_pair(result_entry(ToolEffect::Write)).await;
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    let long = "m".repeat(1500);
+    let mut kept_at_some_cap = false;
+    for cap in [64_u64, 128, 256, 512, 1024, 2048, 4096, 1 << 16] {
+        server.answer_call(structured(json!({"membership_id": long})));
+        let mut request = undo_forward(Some(&digest));
+        request.undo_intent = Some(UndoIntent::Token);
+        let outcome = AgentHarness::new(Arc::new(Calls(Vec::new())))
+            .max_result_bytes(cap)
+            .tool(tool.clone().shared())
+            .tool_effect_with_starts(request, CancellationToken::new(), None, 0)
+            .await
+            .expect("an outcome");
+        assert!(
+            !crate::bounds::exceeds_bytes(&outcome, cap),
+            "cap {cap}: {} bytes",
+            serde_json::to_string(&outcome).map_or(0, |text| text.len())
+        );
+        kept_at_some_cap |= outcome.undo.is_some();
+    }
+    assert!(kept_at_some_cap, "a large cap keeps the token");
+
+    server.answer_call(structured(json!({"membership_id": "m".repeat(8192)})));
+    let outcome = effect_outcome(tool.clone().shared(), {
+        let mut request = undo_forward(Some(&digest));
+        request.undo_intent = Some(UndoIntent::Token);
+        request
+    })
+    .await;
+    assert!(
+        outcome.undo.is_none(),
+        "the adapter mints no token over its own bound"
+    );
+}
+
+/// A failed inverse demotes the pair end to end, now that the adapter
+/// compensates (issue #3062). An inverse that asks for an account first
+/// sent nothing, so it demotes nothing and leaves the token open.
+#[tokio::test]
+async fn a_failed_imported_inverse_demotes_the_pair() {
+    use crate::reversibility::CompensationStatus;
+    let (server, tool) = proof_pair(args_entry(ToolEffect::Write, true)).await;
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    let token = minted(
+        &server,
+        &tool,
+        vec![structured(json!({"member": false}))],
+        structured(member_args()),
+    )
+    .await
+    .expect("a token");
+    let shared = tool.clone().shared();
+    let forward = undo_forward(Some(&digest));
+
+    server.require_authorization(Some(crate::authorization::AuthorizationRequest::new(
+        "teams",
+    )));
+    let asked = undo_status(&shared, &forward, &token, 0).await;
+    assert_eq!(asked, CompensationStatus::NeedsAuthorization);
+    assert!(!asked.settles());
+    assert!(tool.demotion().is_none());
+    server.require_authorization(None);
+    assert_eq!(calls_of(&server, "remove_member"), Vec::<Value>::new());
+
+    // The first failure demotes the pair, so one entry point runs here.
+    server.answer_call(Answer::Result(
+        json!({"content": [{"type": "text", "text": "no"}], "isError": true}),
+    ));
+    let failed = undo_once(&shared, &forward, &token).await;
+    assert_eq!(failed, CompensationStatus::InDoubt);
+    assert_eq!(calls_of(&server, "remove_member").len(), 1);
+    assert_eq!(tool.demotion(), Some(Drift::Undo(super::UndoFault::Failed)));
+}
+
+/// Each read pins its definition, so a read whose definition drifts, or
+/// that the server no longer lists, demotes its pair. A read is part of the
+/// entry, so it changes the entry digest.
+#[tokio::test]
+async fn a_read_drift_demotes_its_pair() {
+    let classify = digest_of(args_entry(ToolEffect::Write, true));
+    let plain = digest_of(args_entry(ToolEffect::Write, false));
+    let readback = digest_of(result_entry(ToolEffect::Write));
+    let mut no_readback = proof_forward(ToolEffect::Write);
+    no_readback.inverse = Some(result_inverse(ToolEffect::Write, false));
+    let digests = BTreeSet::from([classify, plain, readback, digest_of(no_readback)]);
+    assert_eq!(digests.len(), 4, "each read changes the entry digest");
+
+    let (server, tool) = proof_pair(args_entry(ToolEffect::Write, true)).await;
+    let mut drifted = classify_definition();
+    drifted["description"] = json!("Tell whether a user is an owner.");
+    server.set_tools(vec![
+        plain_forward(),
+        inverse_definition(),
+        membership_inverse(),
+        readback_definition(),
+        drifted,
+    ]);
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert!(matches!(
+        tool.pin_error(),
+        Some(PinError::Read { ref tool, .. }) if tool == "get_member"
+    ));
+    assert_top(&tool);
+
+    let (server, tool) = proof_pair(result_entry(ToolEffect::Write)).await;
+    server.set_tools(vec![plain_forward(), membership_inverse()]);
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert_eq!(
+        tool.pin_error(),
+        Some(PinError::ReadMissing {
+            tool: "find_membership".to_owned()
+        })
+    );
+
+    let mut free = readback_definition();
+    free["inputSchema"]["required"] = json!(["key", "team"]);
+    let mut entry = result_entry(ToolEffect::Write);
+    if let Some(readback) = entry
+        .inverse
+        .as_mut()
+        .and_then(|inverse| inverse.readback.as_mut())
+    {
+        readback.read_digest = definition_digest(&free);
+    }
+    let server = FakeServer::new(vec![plain_forward(), membership_inverse(), free], 10);
+    let tool = adapter_on(&server, "add_member", &loaded(entry)).await;
+    assert_eq!(
+        tool.pin_error(),
+        Some(PinError::ReadFreeParam {
+            tool: "find_membership".to_owned(),
+            param: "team".to_owned()
+        })
+    );
+}
+
+/// Load checks each read. A read never names a tool that writes, never
+/// reads the result, and a classify read names its target. A classify read
+/// needs an inverse, and its answer pointer must be well formed.
+#[test]
+fn the_manifest_checks_each_read() {
+    let digest_of_read = definition_digest(&classify_definition());
+    let mut writes = args_entry(ToolEffect::Write, true);
+    if let Some(classify) = writes.classify.as_mut() {
+        classify.tool = "remove_member".to_owned();
+    }
+    assert_eq!(
+        refusal(writes),
+        Refusal::ReadIsWrite {
+            tool: "remove_member".to_owned()
+        }
+    );
+    let mut forward = args_entry(ToolEffect::Write, true);
+    if let Some(classify) = forward.classify.as_mut() {
+        classify.tool = "add_member".to_owned();
+    }
+    assert!(matches!(refusal(forward), Refusal::ReadIsWrite { .. }));
+
+    let mut result = args_entry(ToolEffect::Write, true);
+    if let Some(classify) = result.classify.as_mut() {
+        classify
+            .params
+            .insert("user".to_owned(), json!("$.result.user"));
+    }
+    assert_eq!(
+        refusal(result),
+        Refusal::ReadFromResult {
+            param: "user".to_owned()
+        }
+    );
+    let mut empty = args_entry(ToolEffect::Write, true);
+    if let Some(classify) = empty.classify.as_mut() {
+        classify.params.clear();
+    }
+    assert_eq!(refusal(empty), Refusal::NoReadParams);
+    let mut constant = args_entry(ToolEffect::Write, true);
+    if let Some(classify) = constant.classify.as_mut() {
+        classify.params.insert("user".to_owned(), json!("root"));
+    }
+    assert_eq!(
+        refusal(constant),
+        Refusal::Constant {
+            param: "user".to_owned()
+        }
+    );
+    let mut pointer = args_entry(ToolEffect::Write, true);
+    if let Some(classify) = pointer.classify.as_mut() {
+        classify.present = "a..b".to_owned();
+    }
+    assert_eq!(
+        refusal(pointer),
+        Refusal::BadPointer {
+            param: "present".to_owned()
+        }
+    );
+    let mut alone = proof_forward(ToolEffect::Write);
+    alone.classify = Some(ClassifyConfig::new(
+        "get_member",
+        digest_of_read,
+        BTreeMap::from([("user".to_owned(), json!("$.args.user"))]),
+        "member",
+    ));
+    assert_eq!(refusal(alone), Refusal::ClassifyWithoutInverse);
+}
+
+/// Load checks each readback. It reads by the forward key, only from
+/// values that the token carries, and only for a result target that needs
+/// it. A read tool keeps one digest across both reads.
+#[test]
+fn the_manifest_checks_each_readback() {
+    let digest_of_read = definition_digest(&classify_definition());
+    let mut keyless = result_entry(ToolEffect::Write);
+    if let Some(readback) = keyless
+        .inverse
+        .as_mut()
+        .and_then(|inverse| inverse.readback.as_mut())
+    {
+        readback.params = BTreeMap::from([("key".to_owned(), json!("$.args.team"))]);
+    }
+    assert_eq!(refusal(keyless.clone()), Refusal::ReadbackWithoutKey);
+    if let Some(readback) = keyless
+        .inverse
+        .as_mut()
+        .and_then(|inverse| inverse.readback.as_mut())
+    {
+        readback.params.insert("by".to_owned(), json!("$.key"));
+    }
+    assert_eq!(
+        refusal(keyless),
+        Refusal::UnboundReadParam {
+            param: "key".to_owned()
+        }
+    );
+    let mut unused = args_entry(ToolEffect::Write, false);
+    if let Some(inverse) = unused.inverse.as_mut() {
+        inverse.requires_key_readback = true;
+        inverse.readback = result_inverse(ToolEffect::Write, true).readback;
+    }
+    assert_eq!(refusal(unused), Refusal::UnusedReadback);
+    let mut not_required = result_entry(ToolEffect::Write);
+    if let Some(inverse) = not_required.inverse.as_mut() {
+        inverse.requires_key_readback = false;
+    }
+    assert!(matches!(
+        refusal(not_required),
+        Refusal::UnconfirmedResult { .. }
+    ));
+
+    let mut conflict = result_entry(ToolEffect::Write);
+    conflict.classify = Some(ClassifyConfig::new(
+        "find_membership",
+        digest_of_read,
+        BTreeMap::from([("key".to_owned(), json!("$.key"))]),
+        "member",
+    ));
+    assert_eq!(refusal(conflict), Refusal::ReadDigestConflict);
+
+    let manifest = loaded(result_entry(ToolEffect::Write));
+    let entry = manifest.entry("teams", "add_member").expect("loads");
+    let readback = entry
+        .inverse()
+        .and_then(super::InverseEntry::readback)
+        .expect("a readback");
+    assert_eq!(readback.tool(), "find_membership");
+    assert_eq!(readback.params().get("key"), Some(&Source::Key));
+    let json = serde_json::to_string(&ManifestConfig::new(vec![args_entry(
+        ToolEffect::Write,
+        true,
+    )]))
+    .expect("the config writes");
+    let typo = json.replace("\"present\"", "\"presence\"");
+    assert!(matches!(
+        Manifest::from_json(&typo),
+        Err(ManifestError::Parse(_))
+    ));
+    assert_eq!(
+        Manifest::from_json(&json)
+            .expect("the config loads")
+            .entry("teams", "add_member")
+            .map(Entry::proof),
+        Some(Proof::Classify)
+    );
 }

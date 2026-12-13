@@ -51,6 +51,10 @@ pub enum UndoFault {
     /// The inverse call failed, so the inverse of the entry did not take the
     /// effect back.
     Failed,
+    /// The key readback gave another target than the result of the forward
+    /// (issue #3063). The server named a target that its own read by the
+    /// forward key does not confirm (R28).
+    Unconfirmed,
 }
 
 impl std::fmt::Display for UndoFault {
@@ -58,6 +62,7 @@ impl std::fmt::Display for UndoFault {
         f.write_str(match self {
             Self::Mismatch => "an undo token names another entry than its forward call",
             Self::Failed => "the inverse call of an undo failed",
+            Self::Unconfirmed => "the key readback of an undo gave another target",
         })
     }
 }

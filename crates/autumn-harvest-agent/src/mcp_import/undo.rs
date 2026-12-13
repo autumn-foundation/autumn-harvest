@@ -5,9 +5,9 @@
 //! (issue #3061). An undo runs the inverse of that entry, so the harness
 //! checks the entry again before the inverse runs.
 //!
-//! - [`check_undo`] compares three digests: the one that the forward
-//!   recorded, the one that the token names in an `Inverse::Mcp`, and the
-//!   live one of the tool. They must agree. A tool that is not an adapter
+//! - [`check_undo`] compares three digests. These are the one that the
+//!   forward recorded, the one that the token names in an `Inverse::Mcp`,
+//!   and the live one of the tool. They must agree. A tool that is not an adapter
 //!   has no live digest, so it refuses a forward or a token that names one.
 //! - A mismatch demotes the pair that the forward recorded, when the adapter
 //!   still pins it. A forward of another pin demotes nothing, because the

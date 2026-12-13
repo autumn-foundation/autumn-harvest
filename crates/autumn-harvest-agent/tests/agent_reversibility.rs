@@ -13059,9 +13059,11 @@ mod mcp_entry {
 
     use autumn_harvest::remote_task::RemoteFuture;
     use autumn_harvest_agent::mcp_import::canonical::definition_digest;
+    use std::collections::BTreeMap;
+
     use autumn_harvest_agent::mcp_import::{
-        Bounds, EntryConfig, ImportTransport, Manifest, ManifestConfig, McpImportClient, McpTool,
-        TransportFault,
+        Bounds, ClassifyConfig, EntryConfig, ImportTransport, InverseConfig, Manifest,
+        ManifestConfig, McpImportClient, McpTool, TransportFault,
     };
     use autumn_harvest_agent::reversibility::Reversibility;
     use autumn_harvest_agent::{AgentHarness, AgentTask, RevMode, Rule, ToolEffect, ToolRules};
@@ -13264,6 +13266,215 @@ mod mcp_entry {
         let effects = inputs(&events, EFFECT);
         assert_eq!(effects.len(), 1, "{:?}", scheduled(&events));
         assert_eq!(effects[0]["entry_digest"], json!(new), "{}", effects[0]);
+    }
+
+    /// The definitions that [`ProofServer`] lists: the forward, its inverse
+    /// and the classify read.
+    fn proof_definitions() -> Vec<Value> {
+        let inverse = json!({
+            "name": "remove_member",
+            "description": "Remove a user from a team.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"team": {"type": "string"}, "user": {"type": "string"}},
+                "required": ["team", "user"],
+            },
+        });
+        let read = json!({
+            "name": "get_member",
+            "description": "Tell whether a user is a member of a team.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"team": {"type": "string"}, "user": {"type": "string"}},
+                "required": ["team", "user"],
+            },
+        });
+        vec![definition(), inverse, read]
+    }
+
+    /// An in-process MCP server with a forward, its inverse and a classify
+    /// read. The read answers that the user is not a member yet. It records
+    /// the name and the arguments of each call.
+    #[derive(Debug, Default)]
+    struct ProofServer {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl ProofServer {
+        fn calls_of(&self, name: &str) -> Vec<Value> {
+            let calls = self
+                .calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let mut out = Vec::new();
+            for (called, arguments) in &calls {
+                if called == name {
+                    out.push(arguments.clone());
+                }
+            }
+            out
+        }
+    }
+
+    impl ImportTransport for ProofServer {
+        fn tools_list<'a>(
+            &'a self,
+            _server: &'a str,
+            _params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            Box::pin(std::future::ready(Ok(
+                json!({"tools": proof_definitions()}),
+            )))
+        }
+
+        fn tools_call<'a>(
+            &'a self,
+            _server: &'a str,
+            params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            let name = params["name"].as_str().unwrap_or_default().to_owned();
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((name.clone(), params["arguments"].clone()));
+            let structured = if name == "get_member" {
+                json!({"member": false})
+            } else {
+                json!({"ok": true})
+            };
+            Box::pin(std::future::ready(Ok(json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "structuredContent": structured,
+            }))))
+        }
+    }
+
+    /// The manifest of `add_member` at `(Write, Residue)` with the inverse
+    /// `remove_member` of `$.args` targets, proved by the classify read
+    /// `get_member` (issue #3063).
+    fn proved_manifest() -> Manifest {
+        let definitions = proof_definitions();
+        let mut entry = EntryConfig::new(
+            "teams",
+            "add_member",
+            definition_digest(&definitions[0]),
+            ToolEffect::Write,
+            Reversibility::Residue,
+        );
+        let targets = BTreeMap::from([
+            ("team".to_owned(), json!("$.args.team")),
+            ("user".to_owned(), json!("$.args.user")),
+        ]);
+        entry.inverse = Some(InverseConfig::new(
+            "remove_member",
+            definition_digest(&definitions[1]),
+            ToolEffect::Write,
+            targets.clone(),
+        ));
+        entry.classify = Some(ClassifyConfig::new(
+            "get_member",
+            definition_digest(&definitions[2]),
+            targets,
+            "member",
+        ));
+        Manifest::load(&ManifestConfig::new(vec![entry])).expect("the entry loads")
+    }
+
+    /// Issue #3063 end to end. In an `Enforce` run where phase 3 acts, the
+    /// turn lists the proved imported call as compensable and records its
+    /// class as `Residue`. The effect route runs the classify read before
+    /// the forward and records a token whose inverse names the entry digest.
+    /// The undo of the recorded call runs the bound inverse once. The
+    /// history replays strictly, and the replay calls nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proved_imported_call_records_a_token_and_compensates() {
+        use autumn_harvest_agent::ToolCallRequest;
+        use autumn_harvest_agent::reversibility::{CompensationStatus, UndoToken};
+
+        let server = Arc::new(ProofServer::default());
+        let manifest = proved_manifest();
+        let digest = digest(&manifest);
+        let transport: Arc<dyn ImportTransport> = Arc::clone(&server) as Arc<dyn ImportTransport>;
+        let client = Arc::new(McpImportClient::shared("teams", transport));
+        let bounds = Bounds::new(
+            Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+            CancellationToken::new(),
+        );
+        let listing = client.list_tools(&bounds).await.expect("a listing");
+        let tool = McpTool::new(client, &listing, "add_member", &manifest).expect("listed");
+        assert!(tool.entry().is_some(), "the pins match");
+
+        let (_dir, db) = fresh_db();
+        let (exec, results, events) = run(&db, harness(model(), tool.clone()), &task()).await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        let turns = outputs(&events, TURN);
+        assert_eq!(
+            turns[0]["entry_digests"],
+            json!({"0": digest}),
+            "{}",
+            turns[0]
+        );
+        assert_eq!(
+            turns[0]["classes"][0]["class"],
+            json!("residue"),
+            "{}",
+            turns[0]
+        );
+        assert_eq!(
+            server.calls_of("get_member").len(),
+            1,
+            "the read runs first"
+        );
+        assert_eq!(server.calls_of("add_member").len(), 1);
+
+        let requests = inputs(&events, EFFECT);
+        assert_eq!(requests.len(), 1, "{:?}", scheduled(&events));
+        let request: ToolCallRequest =
+            serde_json::from_value(requests[0].clone()).expect("a request");
+        let effects = outputs(&events, EFFECT);
+        let token: UndoToken =
+            serde_json::from_value(effects[0]["undo"].clone()).expect("a recorded token");
+        let inverse = serde_json::to_value(token.inverse()).expect("it encodes");
+        assert_eq!(
+            inverse,
+            json!({
+                "kind": "mcp",
+                "entry_digest": digest,
+                "tool": "remove_member",
+                "args": {"team": "ops", "user": "ann"},
+            })
+        );
+
+        let replay = AgentHarness::new(ScriptedModel::new(Vec::new()))
+            .tool(tool.clone().shared())
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed");
+        assert_replays(replay, exec, events).await;
+        assert_eq!(
+            server.calls_of("add_member").len(),
+            1,
+            "a replay calls nothing"
+        );
+
+        let undo = harness(ScriptedModel::new(Vec::new()), tool)
+            .compensate_call_with_starts(
+                &request,
+                &token,
+                CancellationToken::new(),
+                Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+                0,
+            )
+            .await
+            .expect("a status");
+        assert_eq!(undo.status, CompensationStatus::Restored);
+        assert_eq!(
+            server.calls_of("remove_member"),
+            vec![json!({"team": "ops", "user": "ann"})]
+        );
     }
 
     /// A run with no opt-in, and a `Shadow` run, record no entry digest. An

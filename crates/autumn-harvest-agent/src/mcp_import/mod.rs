@@ -3,8 +3,8 @@
 //! This module holds the operator manifest (issue #3054), the client (issue
 //! #3055) and the adapter (issue #3056). It also holds the drift of a pair
 //! (issue #3057), the filled params (issue #3059) and the failure map (issue
-//! #3060). The recorded entry digest is issue #3061, and the undo check is
-//! issue #3062.
+//! #3060). The recorded entry digest is issue #3061, the undo check is
+//! issue #3062, and the proof of an inverse target is issue #3063.
 //!
 //! Phase 4 of issue #2972 imports the tools of an MCP server. The server is
 //! untrusted, so its hints can only raise the class of a tool. Only an
@@ -52,6 +52,11 @@
 //! - An undo checks the recorded digest, the digest of its token and the
 //!   live digest before its inverse (issue #3062). A mismatch or a failed
 //!   inverse demotes the recorded pair ([`UndoFault`]).
+//! - The adapter admits an inverse only with a proof ([`Proof`], issue
+//!   #3063). A classify read captures the prior state before the forward,
+//!   so a no-op mints no token. A readback by the forward key confirms each
+//!   `$.result` target before the inverse. Without a proof, the forward
+//!   gates as `Irreversible` and its undo is `Unsupported`.
 
 pub mod adapter;
 pub mod canonical;
@@ -59,6 +64,7 @@ pub mod client;
 pub mod drift;
 pub mod fill;
 mod manifest;
+pub mod proof;
 pub(crate) mod undo;
 
 pub use adapter::{
@@ -72,8 +78,9 @@ pub use client::{
 pub use drift::{Demotions, Drift, UndoFault};
 pub use fill::{FillError, Filled};
 pub use manifest::{
-    Entry, EntryConfig, InverseConfig, InverseEntry, MODEL_TEXT_ROOTS, Manifest, ManifestConfig,
-    ManifestError, PinError, Pointer, Refusal, Source,
+    ClassifyConfig, ClassifyEntry, Entry, EntryConfig, InverseConfig, InverseEntry,
+    MODEL_TEXT_ROOTS, Manifest, ManifestConfig, ManifestError, PinError, Pointer, Proof, ReadEntry,
+    ReadbackConfig, Refusal, Source,
 };
 
 #[cfg(test)]
