@@ -362,8 +362,7 @@ impl BuiltHarvest {
             self.worker_config.owner_disk_cache.clone(),
             self.worker_config.owner_disk_cache_min_events,
         )
-        .with_owner_entity_sql(self.worker_config.owner_entity_sql)
-        .with_workflow_cache_bytes(self.worker_config.workflow_cache_bytes);
+        .with_owner_entity_sql(self.worker_config.owner_entity_sql);
         #[cfg(feature = "wasm-activities")]
         if let Some(store) = self.wasm_store {
             registry = registry.with_wasm_activities(
@@ -470,8 +469,7 @@ impl BuiltHarvest {
             self.worker_config.owner_disk_cache.clone(),
             self.worker_config.owner_disk_cache_min_events,
         )
-        .with_owner_entity_sql(self.worker_config.owner_entity_sql)
-        .with_workflow_cache_bytes(self.worker_config.workflow_cache_bytes);
+        .with_owner_entity_sql(self.worker_config.owner_entity_sql);
         #[cfg(feature = "wasm-activities")]
         if let Some(store) = self.wasm_store {
             registry = registry.with_wasm_activities(

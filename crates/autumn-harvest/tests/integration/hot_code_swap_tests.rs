@@ -2201,6 +2201,7 @@ mod one_worker_process {
                     build_id: "host-1".to_string(),
                     deployment_name: None,
                     workflow_cache_size: 1000,
+                    workflow_cache_bytes: autumn_harvest::builder::DEFAULT_WORKFLOW_CACHE_BYTES,
                     resident_workflows: true,
                     priority_aging_secs: None,
                     unknown_target_grace_window: Duration::from_secs(5),

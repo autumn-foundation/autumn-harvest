@@ -20,7 +20,9 @@
   beside its entry limit. Each entry charges an estimate:
   `256 + 3 × history JSON bytes`, plus `8 KiB + half the JSON bytes`
   when it holds a parked future. `WorkerConfig::with_workflow_cache_bytes`
-  sets the limit. `DEFAULT_WORKFLOW_CACHE_BYTES` is 256 MiB. The heartbeat
+  sets the limit. The new field `WorkerRuntimeConfig::workflow_cache_bytes`
+  carries it to `Worker::new`, so an embedder that builds a
+  `WorkerRuntimeConfig` by hand must set it. `DEFAULT_WORKFLOW_CACHE_BYTES` is 256 MiB. The heartbeat
   cohort key holds the budget, so the outlier detector compares only
   workers with the same budget. The gauge
   `harvest.workflow.cache_bytes` reports the charged total. The starter

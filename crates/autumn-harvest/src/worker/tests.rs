@@ -1857,6 +1857,7 @@ fn default_runtime_config() -> WorkerRuntimeConfig {
         build_id: String::new(),
         deployment_name: None,
         workflow_cache_size: 1000,
+        workflow_cache_bytes: crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES,
         resident_workflows: true,
         priority_aging_secs: None,
         unknown_target_grace_window: Duration::from_secs(5),
@@ -1907,6 +1908,23 @@ fn runtime_config_dedupes_directly_set_shard_assignments() {
         vec![crate::types::ShardId::new(0), crate::types::ShardId::new(1)],
         "a duplicate shard must not reach the per-shard monitor fan-out, \
              which spawns one control-loop set per assignment entry",
+    );
+}
+
+/// The conversion copies the workflow cache byte budget. An embedder that
+/// calls `Worker::new` with a converted config keeps its budget.
+#[test]
+fn runtime_config_carries_the_workflow_cache_bytes() {
+    let worker_config = crate::builder::WorkerConfig::default().with_workflow_cache_bytes(1 << 20);
+    assert_eq!(
+        WorkerRuntimeConfig::from(worker_config).workflow_cache_bytes,
+        1 << 20
+    );
+    let zero = crate::builder::WorkerConfig::default().with_workflow_cache_bytes(0);
+    assert_eq!(WorkerRuntimeConfig::from(zero).workflow_cache_bytes, 0);
+    assert_eq!(
+        WorkerRuntimeConfig::from(crate::builder::WorkerConfig::default()).workflow_cache_bytes,
+        crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES
     );
 }
 
@@ -14894,16 +14912,20 @@ impl crate::telemetry::MetricsRecorder for CacheBytesSamples {
     }
 }
 
-/// The registry byte budget reaches the worker cache. The slot sampler
-/// reads the cache gauge and records it.
+/// The runtime config byte budget reaches the worker cache. The slot
+/// sampler reads the cache gauge and records it.
 #[tokio::test(start_paused = true)]
 async fn the_slot_sampler_records_the_workflow_cache_bytes() {
     let interval = Duration::from_millis(20);
-    let registry = Arc::new(HandlerRegistry::new(vec![], vec![]).with_workflow_cache_bytes(4096));
-    let worker = Worker::new(default_runtime_config(), registry).expect("valid config");
+    let registry = Arc::new(HandlerRegistry::new(vec![], vec![]));
+    let config = WorkerRuntimeConfig {
+        workflow_cache_bytes: 4096,
+        ..default_runtime_config()
+    };
+    let worker = Worker::new(config, registry).expect("valid config");
     let gauge = {
         let cache = worker.workflow_cache.lock().await;
-        assert_eq!(cache.byte_budget(), 4096, "the registry sets the budget");
+        assert_eq!(cache.byte_budget(), 4096, "the config sets the budget");
         cache.bytes_gauge()
     };
     assert!(

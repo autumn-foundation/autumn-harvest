@@ -167,6 +167,11 @@ pub struct WorkerRuntimeConfig {
     /// Maximum number of entries in the per-worker in-process LRU workflow
     /// state cache (issue #235). Defaults to 1000.
     pub workflow_cache_size: usize,
+    /// The byte budget of the workflow cache. The cache evicts the least
+    /// recently used entry when its estimated bytes pass this budget. Zero
+    /// keeps no entry. Defaults to
+    /// [`DEFAULT_WORKFLOW_CACHE_BYTES`](crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES).
+    pub workflow_cache_bytes: u64,
     /// Whether cache entries keep the suspended workflow resident (issue
     /// #1798). Defaults to `true`. It has no effect when sticky routing is off.
     pub resident_workflows: bool,
@@ -486,6 +491,7 @@ impl From<WorkerConfig> for WorkerRuntimeConfig {
             build_id: cfg.build_id,
             deployment_name: cfg.deployment_name,
             workflow_cache_size: cfg.workflow_cache_size,
+            workflow_cache_bytes: cfg.workflow_cache_bytes,
             resident_workflows: cfg.resident_workflows,
             priority_aging_secs: cfg.priority_aging_secs,
             dr,

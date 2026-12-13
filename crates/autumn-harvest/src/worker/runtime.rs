@@ -606,7 +606,7 @@ impl Worker {
             build_dispatch_semaphore(config.max_concurrent_activities, config.slot_tuner.as_ref());
         let workflow_cache = crate::cache::WorkflowCache::new(config.workflow_cache_size)
             .with_resident(config.resident_workflows)
-            .with_byte_budget(registry.workflow_cache_bytes);
+            .with_byte_budget(config.workflow_cache_bytes);
         // Issue #2258: the owner-local disk tier. The open wipes its directory.
         #[cfg(feature = "owner-disk-cache")]
         let workflow_cache =
