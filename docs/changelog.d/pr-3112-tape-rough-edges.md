@@ -7,7 +7,10 @@ no event, no migration and no query.
 - The shed tape and the breaker tape no longer panic on a far offset. The
   new `autumn_harvest_cli::tape_clock` module holds `TAPE_HORIZON`, the last
   instant that the engine timestamps hold. Each tape clamps its offsets to
-  it before the replay, so all three tapes saturate at the same point.
+  it before the replay, so all three tapes saturate at the same point. A
+  platform clock that cannot hold the horizon gets a shorter one. Far events
+  keep the order of their raw offsets. An outage end does not saturate, so an
+  outage that ends past the horizon covers the far calls.
 - The shed tape states its tie rule. Samples at the same offset keep their
   tape order, so the last one decides the gate.
 - The debounce tape models poll lag. `replay_with_lag` and `sweep_with_lag`
@@ -15,8 +18,8 @@ no event, no migration and no query.
   claim joins the row, as the production upsert does. A lag of zero gives
   the old result. `TapeReport::claim_lag` records the lag.
 - The debounce tape rejects a key longer than `DEBOUNCE_KEY_MAX_BYTES`, as
-  admission does. `TapeReport::rejected` counts those triggers. They start
-  no run, and `collapsed` does not count them.
+  admission does. `TapeReport::rejected` and `SweepRow::rejected` count
+  those triggers. They start no run, and `collapsed` does not count them.
 - A far debounce run no longer reports a start before its trigger.
   `capped` now compares the engine deadline with the engine trailing edge.
   So a run at the horizon is not capped.

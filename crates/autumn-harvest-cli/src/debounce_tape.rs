@@ -106,7 +106,7 @@ pub struct TapeRun {
     pub fires_at: Duration,
     /// The number of triggers that the run collapses.
     pub triggers: usize,
-    /// True when `max_wait` fired the run before the trailing edge.
+    /// True when `max_wait` sets the deadline before the trailing edge.
     pub capped: bool,
 }
 
@@ -142,7 +142,9 @@ impl TapeReport {
     /// starting a run.
     #[must_use]
     pub const fn collapsed(&self) -> usize {
-        self.triggers - self.rejected - self.runs.len()
+        self.triggers
+            .saturating_sub(self.rejected)
+            .saturating_sub(self.runs.len())
     }
 
     /// The longest time from a first trigger to the start of its run.
@@ -151,7 +153,8 @@ impl TapeReport {
         self.runs.iter().map(TapeRun::delay).max()
     }
 
-    /// The number of runs that `max_wait` fired before the trailing edge.
+    /// The number of runs whose deadline `max_wait` sets before the trailing
+    /// edge.
     #[must_use]
     pub fn capped_runs(&self) -> usize {
         self.runs.iter().filter(|run| run.capped).count()
@@ -167,9 +170,12 @@ pub struct SweepRow {
     pub runs: usize,
     /// The number of triggers that join an earlier trigger.
     pub collapsed: usize,
+    /// The triggers that admission rejects, because the key is too long.
+    pub rejected: usize,
     /// The longest time from a first trigger to the start of its run.
     pub worst_delay: Option<Duration>,
-    /// The number of runs that `max_wait` fired before the trailing edge.
+    /// The number of runs whose deadline `max_wait` sets before the trailing
+    /// edge.
     pub capped_runs: usize,
 }
 
@@ -186,7 +192,7 @@ struct OpenRow {
 
 /// Replays `tape` through `policy`.
 ///
-/// The order of `tape` does not matter. Triggers at the same offset keep their
+/// The replay sorts `tape` by offset. Triggers at the same offset keep their
 /// order on the tape. A policy with no `max_wait` uses
 /// [`DEFAULT_DEBOUNCE_MAX_WAIT`], as a worker with the default config does.
 #[must_use]
@@ -199,7 +205,7 @@ pub fn replay(policy: &DebouncePolicy, tape: &[Trigger]) -> TapeReport {
 /// The poller claims each row `claim_lag` after its deadline. A trigger
 /// before the claim joins the row, as the production upsert does. A trigger
 /// at the claim opens a new row. A real poller claims a row up to one poll
-/// interval late. So a lag of one poll interval gives the longest delays.
+/// interval late. So a lag of one poll interval bounds the worst delay.
 #[must_use]
 pub fn replay_with_lag(
     policy: &DebouncePolicy,
@@ -209,12 +215,13 @@ pub fn replay_with_lag(
     let window = policy.window;
     let max_wait = policy.max_wait.unwrap_or(DEFAULT_DEBOUNCE_MAX_WAIT);
 
-    let mut order: Vec<(Duration, &Trigger)> = tape
-        .iter()
-        .map(|trigger| (saturate(trigger.at), trigger))
-        .collect();
-    // A stable sort keeps the tape order of triggers at the same offset.
-    order.sort_by_key(|&(at, _)| at);
+    // Sort by the raw offset before the clamp. So far triggers keep their time
+    // order. A stable sort keeps the tape order of triggers at one offset.
+    let mut order: Vec<&Trigger> = tape.iter().collect();
+    order.sort_by_key(|trigger| trigger.at);
+    let order = order
+        .into_iter()
+        .map(|trigger| (saturate(trigger.at), trigger));
 
     let mut open: HashMap<String, OpenRow> = HashMap::new();
     let mut runs = Vec::new();
@@ -304,6 +311,7 @@ pub fn sweep_with_lag(
                 window,
                 runs: report.runs.len(),
                 collapsed: report.collapsed(),
+                rejected: report.rejected,
                 worst_delay: report.worst_delay(),
                 capped_runs: report.capped_runs(),
             }

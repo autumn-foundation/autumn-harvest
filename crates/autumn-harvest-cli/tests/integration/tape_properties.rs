@@ -79,6 +79,8 @@ proptest! {
             prop_assert!(end.is_some_and(|end| end <= pair[1].tripped_at));
         }
         for (i, episode) in report.episodes.iter().enumerate() {
+            prop_assert!(episode.tripped_at <= TAPE_HORIZON);
+            prop_assert!(episode.ended_at.is_none_or(|end| episode.tripped_at <= end));
             prop_assert_eq!(episode.ended_at.is_none(), episode.end == EpisodeEnd::Open);
             prop_assert!(episode.end != EpisodeEnd::Open || i + 1 == report.episodes.len());
         }
@@ -88,9 +90,10 @@ proptest! {
     fn shed_input_order_does_not_matter_when_offsets_differ(
         policy in shed_policy(),
         interval in secs(1..10),
-        samples in samples(near()),
+        samples in samples(offset()),
         starts in prop::collection::vec(offset(), 0..40),
     ) {
+        // Far samples saturate to one offset. Their raw order still decides.
         let mut samples = samples;
         samples.sort_by_key(|sample| sample.at);
         samples.dedup_by_key(|sample| sample.at);
@@ -100,6 +103,21 @@ proptest! {
         reversed_starts.reverse();
         let backward = shed_tape::replay(policy, interval, &samples, &reversed_starts);
         prop_assert_eq!(forward, backward);
+    }
+
+    #[test]
+    fn shed_samples_at_one_offset_keep_their_tape_order(
+        policy in shed_policy(),
+        samples in samples(secs(0..4)),
+        starts in prop::collection::vec(secs(0..6), 0..10),
+    ) {
+        let mut sorted = samples.clone();
+        sorted.sort_by_key(|sample| sample.at);
+        let interval = Duration::from_secs(1);
+        prop_assert_eq!(
+            shed_tape::replay(policy, interval, &samples, &starts),
+            shed_tape::replay(policy, interval, &sorted, &starts)
+        );
     }
 
     #[test]
@@ -126,6 +144,7 @@ proptest! {
             prop_assert_eq!(flag, healthy);
         }
         for score in &report.outages {
+            prop_assert!(score.outage.start <= TAPE_HORIZON);
             let inside = report
                 .steps
                 .iter()
@@ -163,10 +182,16 @@ proptest! {
         let report = debounce_tape::replay_with_lag(&policy, lag, &tape);
         let joined: usize = report.runs.iter().map(|run| run.triggers).sum();
         prop_assert_eq!(joined + report.rejected, tape.len());
+        let too_long = tape
+            .iter()
+            .filter(|t| t.input["k"].as_str().is_some_and(|k| k.len() > DEBOUNCE_KEY_MAX_BYTES))
+            .count();
+        prop_assert_eq!(report.rejected, too_long);
         prop_assert_eq!(report.collapsed(), joined - report.runs.len());
         for run in &report.runs {
             prop_assert!(run.first_seen <= run.last_seen);
             prop_assert!(run.last_seen <= run.fires_at);
+            prop_assert!(run.key.as_ref().is_none_or(|k| k.len() <= DEBOUNCE_KEY_MAX_BYTES));
             if run.key.is_none() {
                 prop_assert_eq!(run.fires_at, run.last_seen);
                 continue;
@@ -199,6 +224,8 @@ proptest! {
             prop_assert!(run.first_seen <= run.last_seen);
             prop_assert!(run.last_seen <= run.fires_at);
             prop_assert!(run.fires_at <= TAPE_HORIZON);
+            // A run at the horizon saturates its deadline and its trailing edge alike.
+            prop_assert!(run.last_seen < TAPE_HORIZON || !run.capped);
         }
     }
 }

@@ -49,7 +49,9 @@ The tapes live in the CLI crate. They are pure and in-memory.
 | # | How to make it harmful | Mitigation |
 |---|------------------------|------------|
 | R1 | Clamp the instant but not the reported offset. The shedder then sees a fresh sample, and the tracker sees a stale one. | Clamp the offset once, at input. The tracker and the engine read the same value. |
-| R2 | A horizon instant overflows on some platform. | The clock halves the horizon until it fits, and saturates there. No add panics. |
+| R2 | A horizon instant overflows on some platform. | The clock halves the horizon until it fits. The shed and breaker tapes clamp to that horizon, so the tape and the engine agree on each platform. No add panics. |
+| R7 | Far events land in input order after the clamp. | Each tape sorts by the raw offset first, then clamps. |
+| R8 | A clamped outage end heals a far outage. | Only the outage start saturates. An outage that ends past the horizon covers the far calls. |
 | R3 | A claim lag changes the result for a lag of zero. | `replay` and `sweep` call the lagged forms with zero. The old unit tests stay unchanged. |
 | R4 | A rejected trigger counts as collapsed. | `collapsed` subtracts the rejected count. A property checks the sum. |
 | R5 | `capped` changes for a normal run. | Both forms agree below the horizon. A property checks `capped` against the trailing edge. |
@@ -70,9 +72,9 @@ The tapes live in the CLI crate. They are pure and in-memory.
 
 ## 1. Change
 
-- New `tape_clock` module: `TAPE_HORIZON`, `saturate` and `TapeClock`.
-- Shed tape: clamp each offset. State the tie rule.
-- Breaker tape: clamp each offset and each outage bound.
+- New `tape_clock` module: `TAPE_HORIZON` and a `TapeClock` that holds the horizon of the platform clock.
+- Shed tape: sort by raw offset, then clamp. State the tie rule.
+- Breaker tape: clamp each call offset and each outage start.
 - Debounce tape: clamp each offset. Add `replay_with_lag` and
   `sweep_with_lag`. Add `TapeReport::claim_lag` and `TapeReport::rejected`.
   Compute `capped` from the engine deadline.
@@ -81,7 +83,7 @@ The tapes live in the CLI crate. They are pure and in-memory.
 
 | Edge | Test |
 |------|------|
-| 1 | `far_offsets_saturate_at_the_horizon` in the shed and breaker tapes. |
+| 1 | `far_offsets_saturate_at_the_horizon` in the shed and breaker tapes, `far_samples_keep_their_raw_order`, `a_far_outage_covers_far_calls`. |
 | 2 | `samples_at_one_offset_keep_their_tape_order` |
 | 3 | `a_claim_lag_joins_a_late_trigger`, `a_zero_lag_matches_replay` |
 | 4 | `an_over_long_key_is_rejected` |
