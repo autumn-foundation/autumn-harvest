@@ -232,6 +232,90 @@ async fn an_operator_can_reveal_the_scores() {
     );
 }
 
+/// Issue #2917: a member that follows the conflict hint merges. The hint
+/// says to claim again. The claim checks out the current main, so the
+/// change, made again on it, merges.
+#[tokio::test]
+async fn the_conflict_hint_leads_to_a_merge() {
+    let shared = swarm(SwarmPolicy::default()).await;
+    let tools = SwarmTools::new(shared.clone());
+    let (ada, bob) = (Some("coder/ada"), Some("coder/bob"));
+    let (wa, wb) = (
+        WorkspaceHandle::new(Workspace::default()),
+        WorkspaceHandle::new(Workspace::default()),
+    );
+    let claim = tool(&tools, CLAIM_TOOL);
+    let submit = tool(&tools, SUBMIT_TOOL);
+    assert!(
+        claim.description().contains("current main"),
+        "{}",
+        claim.description()
+    );
+    let first = claim
+        .execute(json!({"item": "one"}), &ctx(ada, "h1", Some(&wa)))
+        .await
+        .unwrap();
+    let epoch = first["item"]["epoch"].as_u64().unwrap();
+    claim
+        .execute(json!({"item": "two"}), &ctx(bob, "h2", Some(&wb)))
+        .await
+        .unwrap();
+    wb.with(|ws| ws.write("a.txt", "good bob")).unwrap();
+    let merged = submit
+        .execute(
+            json!({"item": "two", "epoch": 1}),
+            &ctx(bob, "h3", Some(&wb)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged["verdict"], "merged");
+    wa.with(|ws| ws.write("a.txt", "good ada")).unwrap();
+    let conflict = submit
+        .execute(
+            json!({"item": "one", "epoch": epoch}),
+            &ctx(ada, "h4", Some(&wa)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict["verdict"], "conflict");
+    assert_eq!(conflict["detail"], "a.txt");
+    let hint = conflict["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("claim the item again") && hint.contains("current main"),
+        "the hint names the recovery: {hint}"
+    );
+    let kept = claim
+        .execute(json!({"item": "one"}), &ctx(ada, "h5", Some(&wa)))
+        .await
+        .unwrap();
+    assert_eq!(kept["verdict"], "kept");
+    assert_eq!(kept["item"]["epoch"], epoch, "the claim keeps its epoch");
+    assert_eq!(
+        kept["item"]["base_version"], 2,
+        "the base is the current main"
+    );
+    assert_eq!(
+        wa.with(|ws| ws.read_text("a.txt").map(str::to_owned))
+            .as_deref(),
+        Some("good bob"),
+        "the workspace holds the current main"
+    );
+    wa.with(|ws| {
+        ws.write("a.txt", "good bob, good ada").unwrap();
+        ws.write("b.txt", "good").unwrap();
+    });
+    let done = submit
+        .execute(
+            json!({"item": "one", "epoch": epoch}),
+            &ctx(ada, "h6", Some(&wa)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["verdict"], "merged", "{done}");
+    assert_eq!(done["main_version"], 3);
+    assert_eq!(shared.main().await.unwrap().unwrap().version, 3);
+}
+
 fn fresh_db() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("agent.db");

@@ -85,8 +85,8 @@ impl NewItem {
 pub enum ClaimOutcome {
     /// The member took the item at a new epoch. Main is in its workspace.
     Claimed(ItemRow),
-    /// The member already held the item. The lease is renewed, and the base
-    /// of the claim is back in its workspace.
+    /// The member already held the item. The lease is renewed. The current
+    /// main is the new base, and it is in the workspace.
     Kept(ItemRow),
     /// The claim took nothing.
     Refused {
@@ -474,12 +474,13 @@ impl Swarm {
 
     /// Claim `item` for `member`, and check out its base into `workspace`.
     ///
-    /// A take checks out the current main and records it as the base. A
-    /// member that already holds the item keeps its epoch. Its lease is
-    /// renewed, and its base is checked out again. So a claim that runs
-    /// again after a crash leaves the same files. A take counts the items of
-    /// the member again after its write. A take that sees the cap broken
-    /// gives its item back and returns [`ClaimRefusal::AtCap`].
+    /// Each claim checks out the current main and records it as the base.
+    /// So the files under the root always equal the base. A member that
+    /// already holds the item keeps its epoch, and its lease is renewed.
+    /// Its changes are dropped. So a re-claim after a conflict starts from
+    /// the current main (issue #2917). A take counts the items of the
+    /// member again after its write. A take that sees the cap broken gives
+    /// its item back and returns [`ClaimRefusal::AtCap`].
     ///
     /// # Errors
     ///
@@ -506,8 +507,7 @@ impl Swarm {
                 held
             };
             let others = u32::try_from(others).unwrap_or(u32::MAX);
-            let lease = lease_end(now, self.policy.lease_ms());
-            let (next, base) = match decide_claim(
+            let epoch = match decide_claim(
                 status,
                 mine,
                 live,
@@ -518,47 +518,23 @@ impl Swarm {
                 ClaimDecision::Refuse(refusal) => {
                     return Ok(ClaimOutcome::Refused { refusal, item: row });
                 }
-                ClaimDecision::Keep => match self.load(&parse_ref(&row.base_snapshot)?).await {
-                    Ok(base) => {
-                        let next = ItemRow {
-                            lease_until_ms: lease,
-                            updated_at_ms: now,
-                            ..row.clone()
-                        };
-                        (next, base)
-                    }
-                    // The base is gone, for example after a late write of a
-                    // stale attempt. A keep drops the changes of the member
-                    // all the same, so it takes the current main as the base.
-                    Err(SwarmError::Workspace(_)) => {
-                        let main = self.require_main().await?;
-                        let base = self.load(&parse_ref(&main.snapshot)?).await?;
-                        let next = ItemRow {
-                            lease_until_ms: lease,
-                            base_version: main.version,
-                            base_snapshot: main.snapshot.clone(),
-                            updated_at_ms: now,
-                            ..row.clone()
-                        };
-                        (next, base)
-                    }
-                    Err(err) => return Err(err),
-                },
-                ClaimDecision::Take { epoch } => {
-                    let main = self.require_main().await?;
-                    let base = self.load(&parse_ref(&main.snapshot)?).await?;
-                    let next = ItemRow {
-                        status: ItemStatus::Claimed.as_str().to_owned(),
-                        holder: Some(member.to_owned()),
-                        epoch,
-                        lease_until_ms: lease,
-                        base_version: main.version,
-                        base_snapshot: main.snapshot.clone(),
-                        updated_at_ms: now,
-                        ..row.clone()
-                    };
-                    (next, base)
-                }
+                ClaimDecision::Keep => row.epoch,
+                ClaimDecision::Take { epoch } => epoch,
+            };
+            // A keep takes the current main as its base too (issue #2917).
+            // A conflict keeps the base, so a keep of the old base makes
+            // each new submit conflict again. A lost base needs no other
+            // path, because no claim loads it.
+            let (main, base) = self.main_files().await?;
+            let next = ItemRow {
+                status: ItemStatus::Claimed.as_str().to_owned(),
+                holder: Some(member.to_owned()),
+                epoch,
+                lease_until_ms: lease_end(now, self.policy.lease_ms()),
+                base_version: main.version,
+                base_snapshot: main.snapshot,
+                updated_at_ms: now,
+                ..row.clone()
             };
             if self.store.swap_item(self.name(), row.rev, &next).await? {
                 let took = !(mine && status == ItemStatus::Claimed);

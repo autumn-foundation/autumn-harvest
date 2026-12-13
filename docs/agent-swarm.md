@@ -164,9 +164,9 @@ names are `taken`, `closed`, `at_cap` and `epoch_full` for a claim, and
 `not_claimed`, `not_holder` and `stale_epoch` for the fence.
 
 A second `swarm_claim` of an item that the member holds keeps its epoch. It
-renews the lease and checks out the **base** of the claim again, so it drops
-the changes of the member. That makes a claim that runs again after a crash
-leave the same files.
+renews the lease, checks out the **current main**, and records it as the new
+base. It drops the changes of the member. So the files under the root always
+equal the base of the claim (issue #2917).
 
 ## 6. The gate
 
@@ -192,8 +192,14 @@ A submit runs these steps:
 A merge checks the current main out into the workspace of the member. A
 replayed verdict does the same. The current main holds the merge, so a
 replay works after `Swarm::prune` deleted the snapshot of the merge. A
-`rejected` or `conflict` verdict keeps the claim and the files, so the member
-can improve its change and submit again.
+`rejected` verdict keeps the claim and the files, so the member can improve
+its change and submit again.
+
+A `conflict` verdict keeps the claim and the files too. But a conflict comes
+from a change of main since the base, and a submit on the same base conflicts
+again. So the member claims the item again, which checks out the current
+main, and makes its change again on it. The next submit conflicts only when
+another merge changes the same paths again. The conflict hint says this.
 
 ## 7. The fence
 
@@ -236,8 +242,8 @@ item. It deletes a snapshot only when a newer main has held for
 `prune_grace`. A claim reads main and then writes its item within one tool
 call, so a claim in flight has written its base before a prune can delete
 it. A gate in flight saves above the main that it read, so a prune never
-deletes it either. If a base is lost all the same, a second claim of the item
-by its holder takes the current main as its new base.
+deletes it either. A lost base does not block the holder: its next claim of the
+item takes the current main as its new base.
 
 ## 9. Hosts that sleep
 
