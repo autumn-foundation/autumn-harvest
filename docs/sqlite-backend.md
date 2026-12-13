@@ -281,15 +281,16 @@ it. A task that a gate holds back stays `PENDING` and spends no attempt.
 |---|---|
 | `heartbeat_timeout` | An attempt that sends no heartbeat in the window fails with `timeout: Heartbeat for <name>`. It retries per the policy and keeps its last checkpoint. When no attempt is left, the activity ends with `ActivityTimedOut { Heartbeat }`. |
 | `schedule_to_start` | A task that does not start in time ends with `ActivityTimedOut { ScheduleToStart }`. Each retry and each circuit defer moves the start. A rate-limit wait does not. `schedule_to_start_override` wins over the default. |
-| `circuit_breaker` | The core `CircuitBreakerRegistry` admits each attempt. An open circuit defers the task, or fails it fast with `ActivityFailure::circuit_open`. A local activity is not tracked. |
-| `rate_limit_*` | A token bucket per key, in `harvest_rate_limit_buckets`. A task with no token waits for the next token. A dynamic key reads the workflow input, as on Postgres. |
-| `max_concurrent` | A task waits while its `concurrency_key` has a full count of `RUNNING` tasks, across runs and activity names. |
+| `circuit_breaker` | The core `CircuitBreakerRegistry` admits each attempt. An open circuit defers the task, or fails it fast with `ActivityFailure::circuit_open`. A rate-limited task takes its token only after the breaker allows the call. A local activity is not tracked. |
+| `rate_limit_*` | A token bucket per key, in `harvest_rate_limit_buckets`. A task with no token waits for the next token. A dynamic key reads the workflow input, as on Postgres. The burst must be at least one token. |
+| `max_concurrent` | A task waits while its `concurrency_key` has a full count of `RUNNING` tasks, across runs and activity names. With no key, the key is the activity name. A key with no `max_concurrent` is refused. |
 | `requires` | A task waits until the worker labels meet it. Set them with `rt.set_worker_labels(..)`. `HarvestPlugin` passes `WorkerConfig::labels`. |
 | `max_input_bytes`, `max_result_bytes` | The larger of the declared and the global cap applies. A declared cap never lowers the global cap. |
 
 The registration panics on an invalid option, as the Postgres builder
 refuses it. Examples are a zero `max_concurrent`, a `requires` that does not
-parse, and two activities that share a key with different limits.
+parse, a burst below one token, a `concurrency_key` with no `max_concurrent`,
+and two activities that share a key with different limits.
 
 A drain runs one task at a time, so a cap above one does not add
 parallelism. The cap and the bucket still hold across runs of the file.
@@ -1613,6 +1614,8 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
+- The circuit breaker and rate limit admin routes, which answer `501`:
+  #2937.
 - Pause and resume of a run, an activity type and a queue: #2938.
 - Reset, fork and batch operations: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule

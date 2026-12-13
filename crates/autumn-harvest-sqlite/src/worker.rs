@@ -125,13 +125,22 @@ pub async fn drain_ready(
         // transaction makes that state unreachable. Either both commit, or the
         // row stays `PENDING` and unfrozen until its first real claim.
         //
-        // The transaction covers only the spec lookup and the freeze, one
-        // `UPDATE`. It commits BEFORE the body runs. So the write lock lasts
-        // microseconds, and the body stays at-least-once, outside any
-        // transaction.
+        // The transaction covers the claim scan, its gate writes and the
+        // freeze. It commits BEFORE the body runs. So the write lock stays
+        // short, and the body stays at-least-once, outside any transaction.
         //
         // `claim_sync` says whether that commit is synced. See [`ClaimSync`].
-        let Some((task, spec)) = claim_ready(conn, exec_id, now, activities, owner, claim_sync)?
+        //
+        // Read a fresh clock here, not the cycle-start `now` (#1069). An
+        // earlier body in this pass can use real time, so this task's deadline
+        // can elapse while it waits. With the stale `now`, the body would run,
+        // and the finalize recheck would catch it only after the side effect.
+        // A token debit at the stale `now` would also refill the bucket too
+        // early. In `_as_of` simulation `failure_now() == now`, so nothing
+        // changes. A clock that steps back never reads before `now`.
+        let claim_now = failure_now().max(now);
+        let Some((task, spec)) =
+            claim_ready(conn, exec_id, now, claim_now, activities, owner, claim_sync)?
         else {
             break;
         };
@@ -152,14 +161,8 @@ pub async fn drain_ready(
         // Postgres timeout scanner does the same for a `PENDING` row. Seal it
         // `ActivityTimedOut { ScheduleToClose }` and move on. The retry path
         // in `finalize_within_tx` covers a body that keeps failing past the
-        // deadline.
-        //
-        // Read a fresh clock here, not the cycle-start `now` (#1069). An
-        // earlier body in this pass can use real time, so this task's deadline
-        // can elapse while it waits. With the stale `now`, the body would run,
-        // and the finalize recheck would catch it only after the side effect.
-        // In `_as_of` simulation `failure_now() == now`, so nothing changes.
-        let claim_now = failure_now();
+        // deadline. The claim read `claim_now`, so the gates and this check
+        // see one clock.
         if let Some(bound) = passed_bound(&task, claim_now) {
             finalize_activity_timeout(conn, exec_id, &task, bound)?;
             produced = true;
@@ -171,7 +174,7 @@ pub async fn drain_ready(
 
         // Ask the breaker after the deadline checks, as Postgres does. An open
         // breaker runs no body. See [`breaker_admit`].
-        let ticket = match breaker_admit(conn, exec_id, &task, owner.breakers, claim_now)? {
+        let ticket = match breaker_admit(conn, exec_id, &task, spec, owner.breakers, claim_now)? {
             BreakerAdmit::Run(ticket) => ticket,
             BreakerAdmit::Deferred => continue,
             BreakerAdmit::Failed => {
@@ -354,16 +357,17 @@ fn resolved_max_attempts(task: &ClaimedTask, spec: &ActivitySpec) -> u32 {
 
 /// The deadline that a claimed task passed before its body runs, if any.
 ///
-/// The total deadline comes first. A task that no worker started in its
-/// start budget times out with `ScheduleToStart`, once, as on Postgres. A
+/// The start deadline comes first, as in the Postgres timeout scan. A task
+/// that no worker started in its start budget times out with
+/// `ScheduleToStart`, once. A
 /// session acquire has no spec, so `session::acquire` checks its start
 /// bound before this check runs.
 fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
-    if schedule_to_close_exceeded(claim_now, task.schedule_to_close_at) {
-        return Some(TimeoutType::ScheduleToClose);
+    if schedule_to_close_exceeded(claim_now, task.schedule_to_start_at) {
+        return Some(TimeoutType::ScheduleToStart);
     }
-    schedule_to_close_exceeded(claim_now, task.schedule_to_start_at)
-        .then_some(TimeoutType::ScheduleToStart)
+    schedule_to_close_exceeded(claim_now, task.schedule_to_close_at)
+        .then_some(TimeoutType::ScheduleToClose)
 }
 
 /// Meet a claimed task with its session before anything runs.
@@ -394,10 +398,16 @@ fn session_gate(
 /// Under [`ClaimSync::Deferred`] the first claim runs with no commit sync and
 /// takes only a frozen task. An unfrozen task rolls that claim back, and a
 /// synced claim takes it.
+///
+/// `now` is the start of the cycle. It selects the due tasks, so an
+/// immediate retry is due in the same pass. `claim_now` is the clock at the
+/// claim. The gates read it, so a token and a deadline use the real time.
+#[allow(clippy::too_many_arguments)]
 fn claim_ready<'a>(
     conn: &mut Connection,
     exec_id: ExecutionId,
     now: i64,
+    claim_now: i64,
     activities: &'a HashMap<String, ActivitySpec>,
     owner: &RunOwner<'_>,
     claim_sync: ClaimSync,
@@ -405,8 +415,10 @@ fn claim_ready<'a>(
     let scan = ClaimScan {
         exec_id,
         now,
+        claim_now,
         activities,
         labels: owner.labels,
+        breakers: owner.breakers,
     };
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
@@ -428,9 +440,15 @@ fn claim_ready<'a>(
 /// The inputs of one claim scan.
 struct ClaimScan<'a, 'b> {
     exec_id: ExecutionId,
+    /// The start of the cycle. A task due at it is ready.
     now: i64,
+    /// The clock at the claim. The gates read it.
+    claim_now: i64,
     activities: &'a HashMap<String, ActivitySpec>,
     labels: &'b HashMap<String, String>,
+    /// The breakers of this worker. A task with a breaker takes its token
+    /// at the breaker admission.
+    breakers: &'b CircuitBreakerRegistry,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -485,7 +503,12 @@ fn claim_in_tx<'a>(
             return Ok(Claimed::NeedsSync);
         }
         task.dispatch.max_result_bytes = spec.dispatch.max_result_bytes;
-        match dispatch::gate(&tx, &task, scan.labels, scan.now)? {
+        let gates = dispatch::Gates {
+            labels: scan.labels,
+            rate: spec.dispatch.rate_limit.as_ref(),
+            take_token: !scan.breakers.has_policy(&task.name),
+        };
+        match dispatch::gate(&tx, &task, &gates, scan.claim_now)? {
             dispatch::Verdict::Take => {
                 queue::mark_running(&tx, &task.task_id)?;
                 tx.commit()?;
@@ -831,10 +854,16 @@ impl Drop for BreakerTicket<'_> {
 ///   deadline. The start budget starts again, as on Postgres.
 /// - `FailFast` fails the task with the non-retryable `CircuitOpen` failure
 ///   of the core.
+///
+/// The claim takes no token for an activity with a breaker. An allowed call
+/// takes it here, as on Postgres. So a short circuit spends no token. With
+/// no token the task waits for the next one, and the breaker hears that the
+/// call did not start.
 fn breaker_admit<'a>(
     conn: &mut Connection,
     exec_id: ExecutionId,
     task: &ClaimedTask,
+    spec: &ActivitySpec,
     breakers: &'a CircuitBreakerRegistry,
     claim_now: i64,
 ) -> SqliteResult<BreakerAdmit<'a>> {
@@ -847,11 +876,30 @@ fn breaker_admit<'a>(
         return Ok(BreakerAdmit::Run(untracked));
     };
     match breakers.on_dispatch(&task.name, std::time::Instant::now()) {
-        DispatchDecision::Allow { token } => Ok(BreakerAdmit::Run(BreakerTicket {
-            breakers,
-            name: task.name.clone(),
-            token: Some(token),
-        })),
+        DispatchDecision::Allow { token } => {
+            let ticket = BreakerTicket {
+                breakers,
+                name: task.name.clone(),
+                token: Some(token),
+            };
+            if let Some(key) = &task.dispatch.rate_limit_key {
+                let rate = spec.dispatch.rate_limit.as_ref();
+                if let dispatch::Token::NextAt(at) =
+                    dispatch::take_token(conn, key, rate, claim_now)?
+                {
+                    // Dropping the ticket tells the breaker that the call did
+                    // not start.
+                    drop(ticket);
+                    queue::defer_task(
+                        conn,
+                        &task.task_id,
+                        dispatch::capped_by_deadlines(task, at),
+                    )?;
+                    return Ok(BreakerAdmit::Deferred);
+                }
+            }
+            Ok(BreakerAdmit::Run(ticket))
+        }
         DispatchDecision::ShortCircuit {
             opened_at,
             retry_after,
@@ -864,7 +912,8 @@ fn breaker_admit<'a>(
                     .schedule_to_close_at
                     .filter(|at| *at > 0)
                     .map_or(run_at, |at| run_at.min(at));
-                queue::defer_task_to_new_start(conn, &task.task_id, run_at)?;
+                let start_at = task.dispatch.restarted_start(run_at);
+                queue::defer_task_to_new_start(conn, &task.task_id, run_at, start_at)?;
                 Ok(BreakerAdmit::Deferred)
             }
             autumn_harvest::policy::CircuitOpenMode::FailFast => {
@@ -1474,8 +1523,8 @@ pub fn finalize_within_tx(
     // (`with_payload_caps(.., 0 /*result*/, ..)`). The cap is the larger of
     // the declared `max_result_bytes` and the global
     // `DEFAULT_MAX_ACTIVITY_RESULT_BYTES` (2 MiB), as on Postgres. So a
-    // declared cap raises the global cap and never lowers it. A zero cap
-    // means no cap.
+    // declared cap raises the global cap and never lowers it. The cap is
+    // never zero, so the check always runs.
     //
     // A result nested past the depth cap fails the same way (issue #2216).
     // Check the depth first, because the size check serializes the whole value.
@@ -1523,6 +1572,7 @@ pub fn finalize_within_tx(
                     now,
                     failure_now,
                     &previous,
+                    TimeoutType::ScheduleToClose,
                 )
             } else {
                 // Terminal (attempts exhausted or non-retryable): the failure
@@ -1588,8 +1638,8 @@ async fn run_body(
     // its result. The Postgres worker contains handler panics the same way.
     //
     // `Instant` measures the real runtime of the body, not the logical
-    // `now`. Start-to-close is a real budget, so an overrun records a
-    // timeout below.
+    // `now`. Start-to-close is a real budget. The caller compares `elapsed`
+    // with it, see [`start_to_close_exceeded`].
     //
     // The LLM calls of the attempt (issue #2275) come from a ledger
     // closure or from the `ActivityContext`. Only a completion writes them.
@@ -1662,8 +1712,11 @@ async fn run_body(
 /// Requeue `task` for attempt `attempt_num + 1`, or seal it when the retry
 /// would land at or past its total deadline.
 ///
-/// The failed attempt is already recorded. Returns `true` when it sealed
-/// the task, so a terminal event was appended.
+/// The failed attempt is already recorded. A seal records
+/// `ActivityTimedOut` with `seal` as its type. Postgres records the type of
+/// the timeout that failed the attempt, so a heartbeat timeout passes
+/// `Heartbeat`. Returns `true` when it sealed the task and appended the
+/// terminal event.
 #[allow(clippy::too_many_arguments)]
 fn requeue_for_retry(
     conn: &Connection,
@@ -1673,6 +1726,7 @@ fn requeue_for_retry(
     now: i64,
     failure_now: i64,
     previous: &str,
+    seal: TimeoutType,
 ) -> SqliteResult<bool> {
     // Retryable: bump the attempt counter and requeue with the
     // backoff of the whole stored retry policy, through
@@ -1726,7 +1780,7 @@ fn requeue_for_retry(
             exec_id,
             &WorkflowEvent::ActivityTimedOut {
                 activity_id: task.activity_id,
-                timeout_type: TimeoutType::ScheduleToClose,
+                timeout_type: seal,
             },
         )?;
         queue::finish_task(conn, &task.task_id)?;
@@ -1746,10 +1800,15 @@ fn requeue_for_retry(
     //   Outside a race there are no siblings, so the move is harmless.
     // - BACKOFF (`run_at > now`): the future `run_at` already keeps
     //   the task out of this pass, so its `seq` does not change.
+    //
+    // The new start budget counts from the later of `run_at` and the
+    // failure. An immediate retry keeps the stale cycle `now` as its
+    // `run_at`, so a start deadline from `run_at` could pass at once.
+    let start_at = task.dispatch.restarted_start(run_at.max(failure_now));
     if run_at <= now {
-        queue::requeue_task_to_back(conn, &task.task_id, attempt_num, run_at, previous)?;
+        queue::requeue_task_to_back(conn, &task.task_id, attempt_num, run_at, start_at, previous)?;
     } else {
-        queue::requeue_task(conn, &task.task_id, attempt_num, run_at, previous)?;
+        queue::requeue_task(conn, &task.task_id, attempt_num, run_at, start_at, previous)?;
     }
     Ok(false)
 }
@@ -1875,7 +1934,16 @@ pub fn finalize_heartbeat_timeout(
         .as_ref()
         .is_some_and(|p| p.is_non_retryable(None, &error));
     let produced = if attempt_num < max_attempts && !non_retryable {
-        requeue_for_retry(&tx, exec_id, task, attempt_num, now, failure_now, &error)?
+        requeue_for_retry(
+            &tx,
+            exec_id,
+            task,
+            attempt_num,
+            now,
+            failure_now,
+            &error,
+            TimeoutType::Heartbeat,
+        )?
     } else {
         store::append_event(
             &tx,
@@ -4017,6 +4085,7 @@ mod tests {
             &mut conn,
             exec,
             0,
+            0,
             &activities,
             &test_owner(),
             ClaimSync::Deferred,
@@ -4038,8 +4107,10 @@ mod tests {
         let scan = super::ClaimScan {
             exec_id: exec,
             now: 0,
+            claim_now: 0,
             activities: &activities,
             labels: &TEST_LABELS,
+            breakers: &TEST_BREAKERS,
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));
@@ -4052,6 +4123,7 @@ mod tests {
         let claimed = super::claim_ready(
             &mut conn,
             exec,
+            0,
             0,
             &activities,
             &test_owner(),
@@ -4073,6 +4145,7 @@ mod tests {
         let claimed = super::claim_ready(
             &mut conn,
             exec,
+            0,
             0,
             &no_activities,
             &test_owner(),
@@ -4096,6 +4169,7 @@ mod tests {
         let claimed = super::claim_ready(
             &mut conn,
             exec,
+            0,
             0,
             &activities,
             &test_owner(),
@@ -4128,6 +4202,7 @@ mod tests {
         let claimed = super::claim_ready(
             &mut conn,
             exec,
+            0,
             0,
             &activities,
             &test_owner(),

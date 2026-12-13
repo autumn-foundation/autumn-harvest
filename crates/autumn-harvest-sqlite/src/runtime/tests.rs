@@ -162,14 +162,15 @@ mod activity_audit {
             None,
             "queue is recorded (single-writer routing is a no-op)",
         );
-        // INERT: a lone concurrency_key groups a cap that is not set.
+        // This audit passes a lone concurrency_key. The dispatch checks at
+        // registration refuse it, as the Postgres builder does.
         assert_eq!(
             rejected_feature(&ActivityInfo {
                 concurrency_key: Some("tenant"),
                 ..base_info()
             }),
             None,
-            "a lone concurrency_key (no max_concurrent) is inert",
+            "the feature audit passes a lone concurrency_key",
         );
     }
 

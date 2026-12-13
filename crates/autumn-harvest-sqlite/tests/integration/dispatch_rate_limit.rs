@@ -127,6 +127,52 @@ async fn the_first_schedule_creates_a_full_bucket() {
     assert!((tokens - 3.0).abs() < 1e-9, "one token is spent: {tokens}");
 }
 
+#[activity(
+    rate_limit_rps = 0.001,
+    rate_limit_burst = 4.0,
+    rate_limit_key = "four"
+)]
+async fn bursty(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn bursty_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&bursty_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A full bucket admits a burst of tasks at one instant. The task after the
+/// burst waits for the next token.
+#[tokio::test]
+async fn a_burst_of_four_runs_four_tasks_and_holds_the_fifth() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    TestClock::install(&mut rt, T0);
+    rt.register_workflow(&bursty_wf_info());
+    rt.register_activity(&bursty_info());
+
+    for n in 1..=4 {
+        let exec = rt.start_workflow("bursty_wf", json!(n)).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert_completed(&state, &json!(n), "the burst admits it");
+        assert_replays(
+            "bursty_wf",
+            bursty_wf_info().handler,
+            rt.load_history(exec).unwrap(),
+        )
+        .await;
+    }
+    let fifth = rt.start_workflow("bursty_wf", json!(5)).unwrap();
+    assert_waiting(
+        &rt.run_until_blocked(fifth).await.unwrap(),
+        "the burst is spent",
+    );
+    assert_eq!(task_states(&path, fifth), ["PENDING"]);
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 1_000_000));
+}
+
 #[activity(rate_limit(key = "input.tenant_id", rps = 1, burst = 1))]
 async fn tenant_call(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
@@ -228,6 +274,7 @@ async fn a_waiting_task_does_not_block_the_task_behind_it() {
 #[activity(
     schedule_to_start = "2s",
     rate_limit_rps = 0.001,
+    rate_limit_burst = 1.0,
     rate_limit_key = "slow"
 )]
 async fn rare(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -273,6 +320,65 @@ async fn a_rate_limit_wait_never_passes_the_start_deadline() {
         )),
         1
     );
+    assert_replays("rare_wf", rare_wf_info().handler, history).await;
+}
+
+#[activity(rate_limit_rps = 1.0, rate_limit_key = "stamp")]
+async fn stamped(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[activity]
+async fn long_call(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn stamp_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let (long_info, stamped_info) = (long_call_info(), stamped_info());
+    let long = ctx.execute_activity::<_, i64>(&long_info, n);
+    let stamped = ctx.execute_activity::<_, i64>(&stamped_info, n);
+    let (a, b) = tokio::join!(long, stamped);
+    Ok(a.map_err(|e| e.to_string())? + b.map_err(|e| e.to_string())?)
+}
+
+/// A claim takes its token at the clock of the claim, not at the start of
+/// the cycle. A token stamped too early would refill the bucket too soon.
+#[tokio::test]
+async fn a_token_is_taken_at_the_time_of_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&stamp_wf_info());
+    rt.register_activity(&stamped_info());
+    let moved = clock.clone();
+    rt.register_activity_with_body(&long_call_info(), move |input| {
+        moved.advance(5_000);
+        Ok(input)
+    });
+    let exec = rt.start_workflow("stamp_wf", json!(1)).unwrap();
+    assert_completed(&rt.run_until_blocked(exec).await.unwrap(), &json!(2), "");
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let (tokens, stamped_at): (f64, i64) = raw
+        .query_row(
+            "SELECT tokens, last_refilled_at FROM harvest_rate_limit_buckets \
+             WHERE bucket_key = 'stamp'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stamped_at, T0 + 5_000, "the debit reads the claim clock");
+    assert!(
+        tokens.abs() < 1e-9,
+        "the claim took the one token: {tokens}"
+    );
+    assert_replays(
+        "stamp_wf",
+        stamp_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
 }
 
 /// Register `info` and return the panic message, if any.
@@ -351,6 +457,23 @@ fn registration_refuses_an_invalid_rate_limit() {
                 ..base()
             }],
             "rps",
+        ),
+        (
+            "a sub-unit rate with no burst",
+            vec![ActivityInfo {
+                rate_limit_rps: Some(0.5),
+                ..base()
+            }],
+            "one token",
+        ),
+        (
+            "a burst below one token",
+            vec![ActivityInfo {
+                rate_limit_rps: Some(5.0),
+                rate_limit_burst: Some(0.5),
+                ..base()
+            }],
+            "one token",
         ),
         (
             "a rate that is not finite",

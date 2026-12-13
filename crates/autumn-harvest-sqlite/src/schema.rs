@@ -1057,11 +1057,12 @@ fn add_session_task_columns(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
-/// Add the dispatch option columns of `harvest_tasks`, then the index of the
-/// `RUNNING` rows of each concurrency key.
+/// Add the dispatch option columns of `harvest_tasks`, then two partial
+/// indexes.
 ///
-/// The index is partial, so it holds only `RUNNING` rows. A claim counts them,
-/// and the finished rows of a long history stay out of the count.
+/// The first holds the `RUNNING` rows of each concurrency key. A claim counts
+/// them, and the finished rows of a long history stay out of the count. The
+/// second holds the parked rows, so a label change does not scan the table.
 fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
     for (column, ddl) in [
         ("heartbeat_timeout_ms", "INTEGER"),
@@ -1079,9 +1080,13 @@ fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
             &format!("ALTER TABLE harvest_tasks ADD COLUMN {column} {ddl}"),
         )?;
     }
+    // The first index serves the count of the concurrency gate. The second
+    // keeps the unpark of a label change to the parked rows.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_harvest_tasks_running_key \
-         ON harvest_tasks (concurrency_key) WHERE state = 'RUNNING' AND concurrency_key IS NOT NULL",
+         ON harvest_tasks (concurrency_key) WHERE state = 'RUNNING' AND concurrency_key IS NOT NULL; \
+         CREATE INDEX IF NOT EXISTS idx_harvest_tasks_parked \
+         ON harvest_tasks (task_id) WHERE parked = 1;",
     )?;
     Ok(())
 }
@@ -1775,10 +1780,33 @@ mod tests {
             task_indexes(&conn),
             [
                 "idx_harvest_tasks_exec_state_seq",
+                "idx_harvest_tasks_parked",
                 "idx_harvest_tasks_running_key",
                 "idx_harvest_tasks_seq"
             ],
         );
+        for column in [
+            "heartbeat_timeout_ms",
+            "schedule_to_start_ms",
+            "concurrency_key",
+            "concurrency_cap",
+            "rate_limit_key",
+            "required_capabilities",
+            "parked",
+        ] {
+            assert!(
+                column_exists(&conn, "harvest_tasks", column).unwrap(),
+                "the migration adds {column}"
+            );
+        }
+        let parked: i64 = conn
+            .query_row(
+                "SELECT parked FROM harvest_tasks WHERE task_id = 't1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked, 0, "a stored task is not parked");
         let found: String = conn
             .query_row(
                 "SELECT task_id FROM harvest_tasks INDEXED BY idx_harvest_tasks_exec_state_seq \

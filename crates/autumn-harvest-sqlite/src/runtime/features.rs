@@ -74,8 +74,7 @@ pub(super) const fn command_name(cmd: &WorkflowCommand) -> &'static str {
 ///     that the Postgres worker refuses at start.
 /// - **REFUSED** (reported here): `default_schedule_to_close` on a local
 ///   activity, as on Postgres.
-/// - **ACCEPTED, inert**: `name`, `module`, and a lone `concurrency_key` (it
-///   groups a cap that is not set). Also `input_schema` and
+/// - **ACCEPTED, inert**: `name` and `module`. Also `input_schema` and
 ///   `output_schema`: only the schema contract reads them (issue #1994).
 ///
 /// The chain is EXHAUSTIVE by intent: adding an execution-affecting field to core

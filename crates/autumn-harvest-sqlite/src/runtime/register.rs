@@ -150,14 +150,14 @@ impl SqliteRuntime {
     /// - **REJECTED** at registration (setup-time panic, mirroring
     ///   [`register_workflow`]): only what Postgres refuses, which is
     ///   `schedule_to_close` on a local activity.
-    /// - **ACCEPTED, inert**: `name` (registration key), `module` (diagnostics),
-    ///   and a lone `concurrency_key` (groups a cap that is not set).
+    /// - **ACCEPTED, inert**: `name` (registration key) and `module`
+    ///   (diagnostics).
     ///
     /// # Panics
     ///
-    /// Panics (setup-time) if `info` declares an unsupported `ActivityInfo`-level
-    /// feature (see the list above). The panic names the feature and points at the
-    /// supported alternative. Registering it anyway would silently drop the
+    /// Panics (setup-time) if `info` declares an option that Postgres refuses,
+    /// which is `schedule_to_close` on a local activity. The panic names the
+    /// feature and points at the supported alternative. Registering it anyway would silently drop the
     /// setting and diverge from the declared `#[activity(...)]` contract. It
     /// also panics on an invalid dispatch option, as the Postgres builder
     /// refuses it. Examples are a zero `max_concurrent`, a `requires` that does
@@ -280,12 +280,18 @@ impl SqliteRuntime {
         }
         // A local activity runs inline, so no breaker tracks it, as on
         // Postgres.
-        match info.circuit_breaker.filter(|_| !info.is_local) {
+        //
+        // The registry builds its breakers once, from all policies. So a new
+        // registry comes only when a policy changes, and a registration with
+        // the same policy keeps the state of each breaker.
+        let previous = match info.circuit_breaker.filter(|_| !info.is_local) {
             Some(policy) => self.breaker_policies.insert(info.name.to_string(), policy),
             None => self.breaker_policies.remove(info.name),
         };
-        self.breakers =
-            std::sync::Arc::new(CircuitBreakerRegistry::new(self.breaker_policies.clone()));
+        if previous != info.circuit_breaker.filter(|_| !info.is_local) {
+            self.breakers =
+                std::sync::Arc::new(CircuitBreakerRegistry::new(self.breaker_policies.clone()));
+        }
         match info.max_input_bytes {
             Some(bytes) => self
                 .activity_input_caps

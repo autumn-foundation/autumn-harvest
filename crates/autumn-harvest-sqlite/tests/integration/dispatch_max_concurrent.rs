@@ -70,15 +70,19 @@ type BodyFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
 >;
 
-/// A `charge` body that waits until `release` is set, then returns `outcome`.
+/// A body that counts its start in `started`, waits until `release` is set,
+/// then succeeds or fails.
 fn held(
     release: &Arc<AtomicBool>,
+    started: &Arc<AtomicU32>,
     succeed: bool,
 ) -> impl for<'a> Fn(&'a ActivityContext, serde_json::Value) -> BodyFuture<'a> + Send + Sync + 'static
 {
     let release = Arc::clone(release);
+    let started = Arc::clone(started);
     move |_ctx, input| {
         let release = Arc::clone(&release);
+        started.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             while !release.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -92,6 +96,29 @@ fn held(
     }
 }
 
+/// Drive `exec` until `started` reaches `count`, then drop the drive. The
+/// held body leaves its task `RUNNING`, so it holds a slot of its key.
+async fn hold(
+    rt: &mut SqliteRuntime,
+    exec: autumn_harvest::ExecutionId,
+    started: &AtomicU32,
+    count: u32,
+) {
+    let drive = rt.run_until_blocked(exec);
+    tokio::pin!(drive);
+    let begun = async {
+        while started.load(Ordering::SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        state = &mut drive => panic!("the held body ended: {state:?}"),
+        waited = tokio::time::timeout(Duration::from_secs(30), begun) => {
+            waited.expect("the held body starts");
+        }
+    }
+}
+
 /// A full key holds a task of another activity with the same key. A task
 /// with no key still runs. When the slot frees, the held task runs.
 #[tokio::test]
@@ -102,7 +129,8 @@ async fn a_full_key_holds_tasks_of_every_activity_that_shares_it() {
     rt.register_workflow(&refund_wf_info());
     rt.register_workflow(&audit_wf_info());
     let release = Arc::new(AtomicBool::new(false));
-    rt.register_activity_with_context(&charge_info(), held(&release, true));
+    let started = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_context(&charge_info(), held(&release, &started, true));
     let refunds = Arc::new(AtomicU32::new(0));
     let seen = Arc::clone(&refunds);
     rt.register_activity_with_body(&refund_info(), move |input| {
@@ -112,9 +140,7 @@ async fn a_full_key_holds_tasks_of_every_activity_that_shares_it() {
     rt.register_activity(&audit_info());
 
     let holder = rt.start_workflow("charge_wf", json!(1)).unwrap();
-    let dropped =
-        tokio::time::timeout(Duration::from_millis(50), rt.run_until_blocked(holder)).await;
-    assert!(dropped.is_err(), "the held body keeps the drive busy");
+    hold(&mut rt, holder, &started, 1).await;
     assert_eq!(task_states(&path, holder), ["RUNNING"]);
 
     let waiter = rt.start_workflow("refund_wf", json!(2)).unwrap();
@@ -162,11 +188,12 @@ async fn a_failed_task_frees_its_slot() {
     rt.register_workflow(&charge_wf_info());
     rt.register_workflow(&refund_wf_info());
     let release = Arc::new(AtomicBool::new(false));
-    rt.register_activity_with_context(&charge_info(), held(&release, false));
+    let started = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_context(&charge_info(), held(&release, &started, false));
     rt.register_activity(&refund_info());
 
     let holder = rt.start_workflow("charge_wf", json!(1)).unwrap();
-    let _ = tokio::time::timeout(Duration::from_millis(50), rt.run_until_blocked(holder)).await;
+    hold(&mut rt, holder, &started, 1).await;
     let waiter = rt.start_workflow("refund_wf", json!(2)).unwrap();
     assert_waiting(&rt.run_until_blocked(waiter).await.unwrap(), "");
 
@@ -176,6 +203,89 @@ async fn a_failed_task_frees_its_slot() {
         matches!(state, RunState::Completed(ref v) if v.as_str().unwrap().starts_with("failed")),
         "{state:?}"
     );
+    assert_completed(&rt.run_until_blocked(waiter).await.unwrap(), &json!(2), "");
+}
+
+#[activity(max_concurrent = 2, concurrency_key = "pair")]
+async fn paired(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn paired_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&paired_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A cap of two runs two tasks of the key at once. The third waits until a
+/// slot frees.
+#[tokio::test]
+async fn a_cap_of_two_runs_two_tasks_and_holds_the_third() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    rt.register_workflow(&paired_wf_info());
+    let release = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_context(&paired_info(), held(&release, &started, true));
+
+    let first = rt.start_workflow("paired_wf", json!(1)).unwrap();
+    hold(&mut rt, first, &started, 1).await;
+    let second = rt.start_workflow("paired_wf", json!(2)).unwrap();
+    hold(&mut rt, second, &started, 2).await;
+    assert_eq!(task_states(&path, first), ["RUNNING"]);
+    assert_eq!(task_states(&path, second), ["RUNNING"]);
+
+    let third = rt.start_workflow("paired_wf", json!(3)).unwrap();
+    assert_waiting(
+        &rt.run_until_blocked(third).await.unwrap(),
+        "the key is full",
+    );
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        2,
+        "the third body did not start"
+    );
+    assert_eq!(task_states(&path, third), ["PENDING"]);
+
+    release.store(true, Ordering::SeqCst);
+    assert_completed(&rt.run_until_blocked(first).await.unwrap(), &json!(1), "");
+    assert_completed(&rt.run_until_blocked(third).await.unwrap(), &json!(3), "");
+    assert_completed(&rt.run_until_blocked(second).await.unwrap(), &json!(2), "");
+}
+
+#[activity(max_concurrent = 1)]
+async fn solo(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn solo_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&solo_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// With no `concurrency_key`, the activity name is the key, as on Postgres.
+#[tokio::test]
+async fn the_activity_name_is_the_implicit_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    rt.register_workflow(&solo_wf_info());
+    let release = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_context(&solo_info(), held(&release, &started, true));
+
+    let holder = rt.start_workflow("solo_wf", json!(1)).unwrap();
+    hold(&mut rt, holder, &started, 1).await;
+    assert_eq!(
+        task_column(&path, holder, "concurrency_key"),
+        [Some("solo".to_owned())]
+    );
+    let waiter = rt.start_workflow("solo_wf", json!(2)).unwrap();
+    assert_waiting(&rt.run_until_blocked(waiter).await.unwrap(), "solo is full");
+    release.store(true, Ordering::SeqCst);
+    assert_completed(&rt.run_until_blocked(holder).await.unwrap(), &json!(1), "");
     assert_completed(&rt.run_until_blocked(waiter).await.unwrap(), &json!(2), "");
 }
 
@@ -202,6 +312,16 @@ fn registration_refuses_an_invalid_concurrency_cap() {
     };
     let message = registration_panic(vec![zero]).expect("a zero cap panics");
     assert!(message.contains("max_concurrent"), "{message}");
+
+    let lone = ActivityInfo {
+        concurrency_key: Some("stripe"),
+        ..base()
+    };
+    let message = registration_panic(vec![lone]).expect("a key with no cap panics");
+    assert!(
+        message.contains("concurrency_key") && message.contains("max_concurrent"),
+        "{message}"
+    );
 
     let mismatch = vec![
         ActivityInfo {

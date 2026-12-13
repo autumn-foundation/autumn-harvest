@@ -22,6 +22,9 @@
 //!
 //! The claim takes the token in its own transaction. So a claim that rolls
 //! back takes no token.
+//!
+//! The worker applies the circuit breaker. A breaker activity takes its token
+//! only after the breaker allows the call. The executor applies the input cap.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -102,14 +105,22 @@ impl DispatchSpec {
     /// # Errors
     ///
     /// Returns the message of each option that the Postgres worker refuses
-    /// at start. That is a bad rate limit, a cap of zero or a `requires` that
-    /// does not parse. A lone `concurrency_key` is inert here.
+    /// at start. That is a bad rate limit, a cap of zero, a `concurrency_key`
+    /// with no `max_concurrent`, or a `requires` that does not parse.
     pub fn of(info: &ActivityInfo) -> Result<Self, String> {
         autumn_harvest::builder::validate_activity_rate_limits(std::iter::once(info))
             .map_err(|error| error.to_string())?;
         if info.max_concurrent == Some(0) {
             return Err(format!(
                 "activity '{}' has max_concurrent = 0. Use max_concurrent >= 1, or omit it.",
+                info.name
+            ));
+        }
+        // A key with no cap would bypass the cap. The Postgres builder
+        // refuses it too.
+        if let (Some(key), None) = (info.concurrency_key, info.max_concurrent) {
+            return Err(format!(
+                "activity '{}' declares concurrency_key '{key}' without max_concurrent",
                 info.name
             ));
         }
@@ -267,6 +278,16 @@ impl TaskDispatch {
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis)
     }
+
+    /// The new start deadline of a requeued task, counted from `anchor`.
+    /// `None` when the task has no start budget.
+    #[must_use]
+    pub const fn restarted_start(&self, anchor: i64) -> Option<i64> {
+        match self.schedule_to_start_ms {
+            Some(ms) => Some(anchor.saturating_add(ms)),
+            None => None,
+        }
+    }
 }
 
 /// Add the bucket of `key` with a full balance, if it is absent.
@@ -300,14 +321,19 @@ pub enum Token {
 /// Take one token from the bucket of `key` at `now`.
 ///
 /// The balance refills at `refill_rate` tokens per second, up to `burst`.
-/// A bucket that does not exist gives a token, so a row from a file with no
-/// bucket still runs.
+/// A missing bucket comes back full from `rate`, the declared limit, as a
+/// new schedule adds it. With no declared limit, the task runs unlimited.
 ///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when a read or
 /// a write fails.
-pub fn take_token(conn: &Connection, key: &str, now: i64) -> SqliteResult<Token> {
+pub fn take_token(
+    conn: &Connection,
+    key: &str,
+    rate: Option<&RateLimit>,
+    now: i64,
+) -> SqliteResult<Token> {
     let bucket: Option<(f64, f64, f64, i64)> = conn
         .prepare_cached(
             "SELECT tokens, refill_rate, burst, last_refilled_at \
@@ -318,7 +344,13 @@ pub fn take_token(conn: &Connection, key: &str, now: i64) -> SqliteResult<Token>
         })
         .optional()?;
     let Some((tokens, rate, burst, last)) = bucket else {
-        return Ok(Token::Taken);
+        return match rate {
+            Some(declared) => {
+                ensure_bucket(conn, key, declared, now)?;
+                take_token(conn, key, None, now)
+            }
+            None => Ok(Token::Taken),
+        };
     };
     #[allow(clippy::cast_precision_loss)]
     let elapsed_secs = (now.saturating_sub(last)).max(0) as f64 / 1000.0;
@@ -382,9 +414,10 @@ pub enum Verdict {
 pub fn gate<S: std::hash::BuildHasher>(
     conn: &Connection,
     task: &ClaimedTask,
-    labels: &HashMap<String, String, S>,
+    gates: &Gates<'_, S>,
     now: i64,
 ) -> SqliteResult<Verdict> {
+    let labels = gates.labels;
     let start_by = task.schedule_to_start_at.filter(|at| *at > 0);
     let close_by = task.schedule_to_close_at.filter(|at| *at > 0);
     if start_by.is_some_and(|at| now >= at) || close_by.is_some_and(|at| now >= at) {
@@ -404,24 +437,50 @@ pub fn gate<S: std::hash::BuildHasher>(
     {
         return Ok(Verdict::Skip);
     }
-    if let Some(key) = &dispatch.rate_limit_key
-        && let Token::NextAt(at) = take_token(conn, key, now)?
+    if let Some(key) = dispatch
+        .rate_limit_key
+        .as_ref()
+        .filter(|_| gates.take_token)
+        && let Token::NextAt(at) = take_token(conn, key, gates.rate, now)?
     {
-        let at = [Some(at), start_by, close_by]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(at);
-        return Ok(Verdict::Defer(at));
+        return Ok(Verdict::Defer(capped_by_deadlines(task, at)));
     }
     Ok(Verdict::Take)
+}
+
+/// `at`, or the earlier start or total deadline of `task`. A wait never
+/// passes a deadline.
+#[must_use]
+pub fn capped_by_deadlines(task: &ClaimedTask, at: i64) -> i64 {
+    [
+        Some(at),
+        task.schedule_to_start_at.filter(|at| *at > 0),
+        task.schedule_to_close_at.filter(|at| *at > 0),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(at)
+}
+
+/// What a claim gates a task with, beside the task row.
+pub struct Gates<'a, S> {
+    /// The capability labels of this worker.
+    pub labels: &'a HashMap<String, String, S>,
+    /// The declared rate limit of the activity. A missing bucket comes back
+    /// from it.
+    pub rate: Option<&'a RateLimit>,
+    /// `false` leaves the token to the breaker admission. Postgres takes the
+    /// token of an activity with a breaker only after the breaker allows the
+    /// call.
+    pub take_token: bool,
 }
 
 /// The defer of a short-circuited task under a `Defer` breaker, as on
 /// Postgres.
 ///
-/// It is the time to the next probe, or the cooldown when no probe time is
-/// known. The delay is at least 100 ms and at most 30 s. Postgres adds a
+/// It is the time to the next probe, or the cooldown, at least 5 s, when no
+/// probe time is known. The delay is at least 100 ms and at most 30 s. Postgres adds a
 /// jitter. One writer has no herd to spread, so this backend adds none.
 #[must_use]
 pub fn circuit_defer(retry_after: Option<Duration>, cooldown: Duration) -> Duration {
@@ -448,29 +507,197 @@ mod tests {
     #[test]
     fn an_empty_bucket_names_the_time_of_its_next_token() {
         let conn = bucket_conn(0.0, 4.0, 4.0, 1_000);
-        assert_eq!(take_token(&conn, "k", 1_000).unwrap(), Token::NextAt(1_250));
-        assert_eq!(take_token(&conn, "k", 1_100).unwrap(), Token::NextAt(1_250));
-        assert_eq!(take_token(&conn, "k", 1_250).unwrap(), Token::Taken);
-        assert_eq!(take_token(&conn, "k", 1_250).unwrap(), Token::NextAt(1_500));
+        assert_eq!(
+            take_token(&conn, "k", None, 1_000).unwrap(),
+            Token::NextAt(1_250)
+        );
+        assert_eq!(
+            take_token(&conn, "k", None, 1_100).unwrap(),
+            Token::NextAt(1_250)
+        );
+        assert_eq!(take_token(&conn, "k", None, 1_250).unwrap(), Token::Taken);
+        assert_eq!(
+            take_token(&conn, "k", None, 1_250).unwrap(),
+            Token::NextAt(1_500)
+        );
     }
 
     #[test]
     fn a_bucket_refills_only_up_to_its_burst() {
         let conn = bucket_conn(0.0, 10.0, 2.0, 0);
         for _ in 0..2 {
-            assert_eq!(take_token(&conn, "k", 60_000).unwrap(), Token::Taken);
+            assert_eq!(take_token(&conn, "k", None, 60_000).unwrap(), Token::Taken);
         }
         assert_eq!(
-            take_token(&conn, "k", 60_000).unwrap(),
+            take_token(&conn, "k", None, 60_000).unwrap(),
             Token::NextAt(60_100)
         );
     }
 
     #[test]
-    fn a_missing_bucket_gives_a_token() {
+    fn a_missing_bucket_comes_back_from_the_declared_limit() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::schema::SCHEMA).unwrap();
-        assert_eq!(take_token(&conn, "absent", 0).unwrap(), Token::Taken);
+        assert_eq!(
+            take_token(&conn, "absent", None, 0).unwrap(),
+            Token::Taken,
+            "with no declared limit the task runs unlimited"
+        );
+        let rate = RateLimit {
+            key: RateKey::Static("lost".to_owned()),
+            rps: 1.0,
+            burst: 1.0,
+        };
+        assert_eq!(
+            take_token(&conn, "lost", Some(&rate), 0).unwrap(),
+            Token::Taken
+        );
+        assert_eq!(
+            take_token(&conn, "lost", Some(&rate), 0).unwrap(),
+            Token::NextAt(1_000),
+            "the new bucket holds the declared burst"
+        );
+    }
+
+    /// A ready task with the given snapshot and deadlines.
+    fn ready(dispatch: TaskDispatch, start_by: Option<i64>, close_by: Option<i64>) -> ClaimedTask {
+        ClaimedTask {
+            task_id: "t".to_owned(),
+            activity_id: autumn_harvest::ActivityExecId::new(),
+            name: "act".to_owned(),
+            input: serde_json::Value::Null,
+            attempt: 0,
+            max_attempts: Some(1),
+            retry_policy: None,
+            start_to_close_ms: None,
+            scheduled_at: 0,
+            schedule_to_close_at: close_by,
+            defaults_frozen: true,
+            queue: "default".to_owned(),
+            heartbeat_details: None,
+            last_error: None,
+            session_id: None,
+            session_worker_id: None,
+            schedule_to_start_at: start_by,
+            reclaims: 0,
+            dispatch,
+        }
+    }
+
+    /// The gates of a worker with `labels` that takes its tokens at the claim.
+    fn gates(labels: &HashMap<String, String>) -> Gates<'_, std::hash::RandomState> {
+        Gates {
+            labels,
+            rate: None,
+            take_token: true,
+        }
+    }
+
+    #[test]
+    fn the_gate_parks_an_unmet_or_damaged_requirement() {
+        let conn = bucket_conn(0.0, 1.0, 1.0, 0);
+        let none = HashMap::new();
+        for raw in ["gpu = true", "not ( a parse"] {
+            let task = ready(
+                TaskDispatch {
+                    required_capabilities: Some(raw.to_owned()),
+                    ..TaskDispatch::default()
+                },
+                None,
+                None,
+            );
+            assert_eq!(
+                gate(&conn, &task, &gates(&none), 0).unwrap(),
+                Verdict::Park,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gate_skips_a_full_key() {
+        let conn = bucket_conn(0.0, 1.0, 1.0, 0);
+        conn.execute(
+            "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+             state, attempt, run_at, seq, scheduled_at, concurrency_key) \
+             VALUES ('busy', 'e', 'a', 'act', 'null', 'default', 'RUNNING', 0, 0, 0, 0, 'k')",
+            [],
+        )
+        .unwrap();
+        let task = ready(
+            TaskDispatch {
+                concurrency_key: Some("k".to_owned()),
+                concurrency_cap: Some(1),
+                ..TaskDispatch::default()
+            },
+            None,
+            None,
+        );
+        let none = HashMap::new();
+        assert_eq!(gate(&conn, &task, &gates(&none), 0).unwrap(), Verdict::Skip);
+    }
+
+    #[test]
+    fn the_gate_defers_to_the_next_token_but_never_past_a_deadline() {
+        let conn = bucket_conn(0.0, 1.0, 1.0, 0);
+        let limited = TaskDispatch {
+            rate_limit_key: Some("k".to_owned()),
+            ..TaskDispatch::default()
+        };
+        let none = HashMap::new();
+        let task = ready(limited.clone(), None, None);
+        assert_eq!(
+            gate(&conn, &task, &gates(&none), 0).unwrap(),
+            Verdict::Defer(1_000)
+        );
+        let task = ready(limited.clone(), Some(400), Some(700));
+        assert_eq!(
+            gate(&conn, &task, &gates(&none), 0).unwrap(),
+            Verdict::Defer(400)
+        );
+        let task = ready(limited, None, Some(700));
+        assert_eq!(
+            gate(&conn, &task, &gates(&none), 0).unwrap(),
+            Verdict::Defer(700)
+        );
+    }
+
+    #[test]
+    fn the_gate_leaves_the_token_of_a_breaker_activity() {
+        let conn = bucket_conn(0.0, 1.0, 1.0, 0);
+        let task = ready(
+            TaskDispatch {
+                rate_limit_key: Some("k".to_owned()),
+                ..TaskDispatch::default()
+            },
+            None,
+            None,
+        );
+        let none = HashMap::new();
+        let breaker = Gates {
+            labels: &none,
+            rate: None,
+            take_token: false,
+        };
+        assert_eq!(gate(&conn, &task, &breaker, 0).unwrap(), Verdict::Take);
+    }
+
+    #[test]
+    fn a_passed_deadline_takes_the_task_past_every_gate() {
+        let conn = bucket_conn(0.0, 1.0, 1.0, 0);
+        let blocked = TaskDispatch {
+            required_capabilities: Some("gpu = true".to_owned()),
+            rate_limit_key: Some("k".to_owned()),
+            ..TaskDispatch::default()
+        };
+        let none = HashMap::new();
+        for (start_by, close_by) in [(Some(100), None), (None, Some(100))] {
+            let task = ready(blocked.clone(), start_by, close_by);
+            assert_eq!(
+                gate(&conn, &task, &gates(&none), 100).unwrap(),
+                Verdict::Take
+            );
+        }
     }
 
     #[test]
@@ -483,7 +710,7 @@ mod tests {
             burst: 3.0,
         };
         ensure_bucket(&conn, "k", &rate, 0).unwrap();
-        assert_eq!(take_token(&conn, "k", 0).unwrap(), Token::Taken);
+        assert_eq!(take_token(&conn, "k", None, 0).unwrap(), Token::Taken);
         ensure_bucket(&conn, "k", &rate, 0).unwrap();
         let tokens: f64 = conn
             .query_row("SELECT tokens FROM harvest_rate_limit_buckets", [], |r| {

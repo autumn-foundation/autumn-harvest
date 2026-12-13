@@ -31,6 +31,11 @@ async fn lowered_result(_ctx: &ActivityContext, _n: i64) -> Result<String, Strin
     Ok(String::new())
 }
 
+#[activity(max_result_bytes = "4MiB")]
+async fn over_result(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    Ok(String::new())
+}
+
 #[activity]
 async fn plain_result(_ctx: &ActivityContext, _n: i64) -> Result<String, String> {
     Ok(String::new())
@@ -64,8 +69,9 @@ async fn result_of(rt: &mut SqliteRuntime, name: &str) -> Value {
     value
 }
 
-/// A raised result cap takes a result over the global cap. A lower one does
-/// not lower the global cap. With no override the global cap applies.
+/// A raised result cap takes a result over the global cap, and it is still a
+/// ceiling. A lower one does not lower the global cap. With no override the
+/// global cap applies.
 #[tokio::test]
 async fn a_declared_result_cap_raises_and_never_lowers_the_global_cap() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
@@ -73,6 +79,7 @@ async fn a_declared_result_cap_raises_and_never_lowers_the_global_cap() {
     rt.register_activity_with_body(&big_result_info(), sized(3 * MIB));
     rt.register_activity_with_body(&lowered_result_info(), sized(3 * MIB / 2));
     rt.register_activity_with_body(&plain_result_info(), sized(3 * MIB));
+    rt.register_activity_with_body(&over_result_info(), sized(5 * MIB));
 
     let raised = result_of(&mut rt, "big_result").await;
     assert_eq!(raised, json!(format!("completed {}", 3 * MIB)));
@@ -85,10 +92,12 @@ async fn a_declared_result_cap_raises_and_never_lowers_the_global_cap() {
     );
 
     let plain = result_of(&mut rt, "plain_result").await;
+    assert!(plain.as_str().unwrap().contains("exceeds cap"), "{plain}");
+
+    let over = result_of(&mut rt, "over_result").await;
     assert!(
-        plain.as_str().unwrap().contains("PayloadTooLarge")
-            || plain.as_str().unwrap().contains("exceeds cap"),
-        "{plain}"
+        over.as_str().unwrap().contains("exceeds cap"),
+        "a raised cap is still a ceiling: {over}"
     );
 }
 
@@ -112,6 +121,7 @@ async fn input_wf(ctx: &WorkflowContext, which: String) -> Result<String, String
     let (info, bytes) = match which.as_str() {
         "big" => (big_input_info(), 3 * MIB),
         "lowered" => (lowered_input_info(), 3 * MIB / 2),
+        "over" => (big_input_info(), 5 * MIB),
         _ => (plain_input_info(), 3 * MIB),
     };
     match ctx
@@ -124,8 +134,8 @@ async fn input_wf(ctx: &WorkflowContext, which: String) -> Result<String, String
 }
 
 /// A raised input cap lets the workflow schedule an input over the global
-/// cap. A lower one does not lower the global cap. With no override the
-/// workflow sees `PayloadTooLarge`.
+/// cap. A lower one does not lower the global cap. With no override, or
+/// over the raised cap, the workflow sees `PayloadTooLarge`.
 #[tokio::test]
 async fn a_declared_input_cap_raises_and_never_lowers_the_global_cap() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
@@ -138,6 +148,7 @@ async fn a_declared_input_cap_raises_and_never_lowers_the_global_cap() {
         ("big", Some(3 * MIB)),
         ("lowered", Some(3 * MIB / 2)),
         ("plain", None),
+        ("over", None),
     ] {
         let exec = rt.start_workflow("input_wf", json!(which)).unwrap();
         let RunState::Completed(value) = rt.run_until_blocked(exec).await.unwrap() else {

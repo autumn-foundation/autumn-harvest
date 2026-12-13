@@ -155,3 +155,90 @@ async fn a_retry_starts_a_new_budget_at_its_due_time() {
     )
     .await;
 }
+
+#[activity(
+    schedule_to_start = "1s",
+    retry = RetryPolicy::fixed(2, Duration::from_millis(0))
+)]
+async fn slow_fail(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn slow_fail_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx.execute_activity::<_, i64>(&slow_fail_info(), n).await {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// An immediate retry counts its new start budget from the failure, not
+/// from the start of the cycle. A first attempt that runs longer than the
+/// budget then still gets its retry.
+#[tokio::test]
+async fn an_immediate_retry_counts_its_start_budget_from_the_failure() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&slow_fail_wf_info());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = std::sync::Arc::clone(&calls);
+    let moved = clock.clone();
+    rt.register_activity_with_body(&slow_fail_info(), move |input| {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            moved.advance(2_000);
+            Err("transient".to_owned())
+        } else {
+            Ok(input)
+        }
+    });
+    let exec = rt.start_workflow("slow_fail_wf", json!(4)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert_completed(&state, &json!("completed 4"), "");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_replays(
+        "slow_fail_wf",
+        slow_fail_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+}
+
+#[activity(
+    schedule_to_start = "1s",
+    schedule_to_close = "2s",
+    requires = "gpu = true"
+)]
+async fn both_bounds(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn both_bounds_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx.execute_activity::<_, i64>(&both_bounds_info(), n).await {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// When both deadlines have passed, the start deadline wins, as in the
+/// Postgres timeout scan.
+#[tokio::test]
+async fn the_start_deadline_wins_when_both_deadlines_passed() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&both_bounds_wf_info());
+    rt.register_activity(&both_bounds_info());
+    let exec = rt.start_workflow("both_bounds_wf", json!(1)).unwrap();
+    assert_waiting(&rt.run_until_blocked(exec).await.unwrap(), "");
+    clock.advance(3_000);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert_completed(&state, &json!("timed out ScheduleToStart"), "");
+    assert_replays(
+        "both_bounds_wf",
+        both_bounds_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+}

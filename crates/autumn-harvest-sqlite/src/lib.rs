@@ -534,7 +534,7 @@
 //! its issue. It fails on a field that it does not list. See "The parity
 //! guard" in `docs/sqlite-backend.md`.
 //!
-//! ## Unsupported `ActivityInfo`-level features — honored or rejected at registration
+//! ## `ActivityInfo`-level features — honored, or refused as on Postgres
 //!
 //! This closes the **third** author-declared-feature ingress surface (issue
 //! #1069), after the `ScheduleActivity` command fields and the `WorkflowInfo`
@@ -581,16 +581,17 @@
 //!     - `rate_limit_*`: a token bucket per key. A task with no token waits
 //!       for the next token.
 //!     - `max_concurrent`: a task waits while its key has a full count of
-//!       running tasks.
+//!       running tasks. A `concurrency_key` with no `max_concurrent` is
+//!       refused, as on Postgres.
 //!     - `requires`: a task waits until the worker labels meet it. Set them
 //!       with [`set_worker_labels`](crate::SqliteRuntime::set_worker_labels).
 //!     - A raised `max_input_bytes` / `max_result_bytes`: the larger of the
 //!       declared and the global cap applies.
 //! - **REJECTED:** only what Postgres refuses.
 //!   - `default_schedule_to_close` on a local activity.
-//! - **ACCEPTED, inert:** `name` (registration key), `module` (diagnostics), and a lone
-//!   `concurrency_key` (groups a cap that is not set). Also `input_schema` and
-//!   `output_schema`: only the schema contract reads them (issue #1994).
+//! - **ACCEPTED, inert:** `name` (registration key) and `module` (diagnostics).
+//!   Also `input_schema` and `output_schema`: only the schema contract reads
+//!   them (issue #1994).
 //! - **RUN:** `handler`. `register_activity` awaits the `#[activity]` body with a
 //!   real `ActivityContext` (issue #2024). `register_activity_with_body` runs a
 //!   synchronous closure in its place, after the same audit.

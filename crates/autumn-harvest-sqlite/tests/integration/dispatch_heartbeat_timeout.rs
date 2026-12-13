@@ -40,9 +40,12 @@ fn with_heartbeat(info: ActivityInfo, ms: u64) -> ActivityInfo {
     }
 }
 
-/// `beating` with a heartbeat timeout of 100 ms.
+/// `beating` with a heartbeat timeout of 500 ms.
+///
+/// The keep-alive tests beat at a quarter of it or less, so a slow host does
+/// not time them out.
 fn beating_spec() -> ActivityInfo {
-    with_heartbeat(beating_info(), 100)
+    with_heartbeat(beating_info(), 500)
 }
 
 #[workflow]
@@ -80,7 +83,7 @@ async fn a_silent_attempt_retries_and_keeps_its_heartbeat_details() {
                 previous: ctx.previous_failure().map(str::to_owned),
             });
             ctx.heartbeat(json!({ "step": 1 })).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
             Ok(json!(0))
         })
     });
@@ -131,7 +134,7 @@ async fn regular_heartbeats_keep_a_long_attempt_alive() {
         Box::pin(async move {
             for step in 0..10 {
                 ctx.heartbeat(json!({ "step": step })).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
             }
             Ok(json!(7))
         })
@@ -152,9 +155,9 @@ async fn the_auto_heartbeat_keeps_a_quiet_body_alive() {
     rt.register_activity_with_context(&beating_spec(), |ctx, _input| {
         Box::pin(async move {
             let _guard = ctx
-                .start_auto_heartbeat(Duration::from_millis(20))
+                .start_auto_heartbeat(Duration::from_millis(100))
                 .map_err(|e| e.to_string())?;
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
             Ok(json!(8))
         })
     });
@@ -253,4 +256,52 @@ async fn a_fresh_heartbeat_does_not_defeat_start_to_close() {
         &json!("timed out StartToClose"),
         "",
     );
+}
+
+#[activity(
+    schedule_to_close = "2s",
+    retry = RetryPolicy::fixed(3, Duration::from_secs(5))
+)]
+async fn bounded_beat(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// `bounded_beat` with a heartbeat timeout of 50 ms.
+fn bounded_beat_spec() -> ActivityInfo {
+    with_heartbeat(bounded_beat_info(), 50)
+}
+
+#[workflow]
+async fn bounded_beat_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx
+        .execute_activity::<_, i64>(&bounded_beat_spec(), n)
+        .await
+    {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// A heartbeat timeout whose retry would land past the total deadline
+/// records `Heartbeat`, as on Postgres. The type names the timeout that
+/// failed the attempt.
+#[tokio::test]
+async fn a_heartbeat_retry_past_the_total_deadline_records_heartbeat() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&bounded_beat_wf_info());
+    rt.register_activity_with_body(&bounded_beat_spec(), |input| {
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(input)
+    });
+    let exec = rt.start_workflow("bounded_beat_wf", json!(1)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert_completed(&state, &json!("timed out Heartbeat"), "");
+    assert_eq!(rt.activity_attempts(exec, "bounded_beat").unwrap().len(), 1);
+    assert_replays(
+        "bounded_beat_wf",
+        bounded_beat_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
 }

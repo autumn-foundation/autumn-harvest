@@ -374,28 +374,29 @@ pub fn postpone_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteRes
     Ok(())
 }
 
-/// Put a claimed task back at `run_at`, spend no attempt, and start its
-/// start budget again from `run_at`.
+/// Put a claimed task back at `run_at`, spend no attempt, and set its new
+/// start deadline.
 ///
 /// A short-circuit of a `Defer` breaker calls it. Postgres requeues such a
-/// task with a new `scheduled_at`, so its start deadline moves too.
-pub fn defer_task_to_new_start(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
+/// task with a new `scheduled_at`, so its start deadline moves too. See
+/// [`TaskDispatch::restarted_start`].
+pub fn defer_task_to_new_start(
+    conn: &Connection,
+    task_id: &str,
+    run_at: i64,
+    schedule_to_start_at: Option<i64>,
+) -> SqliteResult<()> {
     conn.prepare_cached(&format!(
         "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, {RESTART_START_BUDGET} \
          WHERE task_id = ?1"
     ))?
-    .execute(params![task_id, run_at])?;
+    .execute(params![task_id, run_at, schedule_to_start_at])?;
     Ok(())
 }
 
-/// The assignment that starts the start budget of a task again from its
-/// new `run_at`. A row with no stored budget keeps its deadline.
-///
-/// `SQLite` reads each right-hand side from the old row. So the expression
-/// uses `?2`, the new `run_at`, and not the column.
-const RESTART_START_BUDGET: &str = "schedule_to_start_at = CASE \
-     WHEN schedule_to_start_ms IS NULL THEN schedule_to_start_at \
-     ELSE ?2 + schedule_to_start_ms END";
+/// The assignment of a new start deadline in `?3`. A `NULL` keeps the stored
+/// deadline, so a task with no start budget keeps its own.
+const RESTART_START_BUDGET: &str = "schedule_to_start_at = COALESCE(?3, schedule_to_start_at)";
 
 /// Defer a claimed task to `run_at` and spend no attempt.
 ///
@@ -741,20 +742,28 @@ pub fn pending_tasks(
 /// `last_error` is the failed attempt's message. The next attempt reads it as
 /// `ActivityContext::previous_failure` (issue #2024).
 ///
-/// A task with a start budget gets a new start deadline at `run_at`, as on
-/// Postgres, where a retry gets a new `scheduled_at`.
+/// `schedule_to_start_at` is the new start deadline of a task with a start
+/// budget, as on Postgres, where a retry gets a new `scheduled_at`. `None`
+/// keeps the stored deadline.
 pub fn requeue_task(
     conn: &Connection,
     task_id: &str,
     attempt: u32,
     run_at: i64,
+    schedule_to_start_at: Option<i64>,
     last_error: &str,
 ) -> SqliteResult<()> {
     conn.prepare_cached(&format!(
-        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?3, run_at = ?2, last_error = ?4, \
+        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?4, run_at = ?2, last_error = ?5, \
          {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
-    .execute(params![task_id, run_at, i64::from(attempt), last_error])?;
+    .execute(params![
+        task_id,
+        run_at,
+        schedule_to_start_at,
+        i64::from(attempt),
+        last_error
+    ])?;
     Ok(())
 }
 
@@ -782,16 +791,18 @@ pub fn requeue_task_to_back(
     task_id: &str,
     attempt: u32,
     run_at: i64,
+    schedule_to_start_at: Option<i64>,
     last_error: &str,
 ) -> SqliteResult<()> {
     let seq = next_task_seq(conn)?;
     conn.prepare_cached(&format!(
-        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?3, run_at = ?2, seq = ?4, \
-         last_error = ?5, {RESTART_START_BUDGET} WHERE task_id = ?1"
+        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?4, run_at = ?2, seq = ?5, \
+         last_error = ?6, {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
     .execute(params![
         task_id,
         run_at,
+        schedule_to_start_at,
         i64::from(attempt),
         seq,
         last_error
@@ -1269,7 +1280,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        requeue_task(&conn, &task_id, 1, 0, "boom").unwrap();
+        requeue_task(&conn, &task_id, 1, 0, None, "boom").unwrap();
         assert_eq!(reclaims(&conn, "stranded"), 2);
     }
 
@@ -1383,7 +1394,7 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(task.name, "retried");
 
-        requeue_task_to_back(&conn, &task.task_id, 1, 0, "boom").unwrap();
+        requeue_task_to_back(&conn, &task.task_id, 1, 0, None, "boom").unwrap();
 
         assert_eq!(claim_name(&mut conn, exec, 0).as_deref(), Some("sibling"));
         assert_eq!(claim_name(&mut conn, exec, 0).as_deref(), Some("retried"));

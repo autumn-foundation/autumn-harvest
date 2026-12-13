@@ -128,6 +128,7 @@ fn activity_census() -> Vec<(&'static str, Field)> {
         default_schedule_to_start => Honored,
         default_queue => Ignored,
         max_concurrent => Honored,
+        // Honored with `max_concurrent`. A lone key is refused.
         concurrency_key => Honored,
         default_schedule_to_close => Honored,
         is_local => Honored,

@@ -24,7 +24,8 @@ use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::json;
 
 use super::dispatch_support::{
-    assert_completed, assert_replays, assert_waiting, count, file_runtime, task_column, task_states,
+    T0, TestClock, assert_completed, assert_replays, assert_waiting, count, file_runtime,
+    task_column, task_states,
 };
 
 #[activity(circuit_breaker = CircuitBreakerPolicy::new(
@@ -265,4 +266,104 @@ async fn a_local_activity_breaker_is_not_tracked() {
         rt.run_until_blocked(exec).await.unwrap();
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3, "a local body always runs");
+}
+
+#[activity(
+    circuit_breaker = CircuitBreakerPolicy::new(
+        2,
+        Duration::from_secs(30),
+        Duration::from_secs(60)
+    ).with_open_mode(CircuitOpenMode::FailFast),
+    rate_limit_rps = 0.001,
+    rate_limit_burst = 3.0,
+    rate_limit_key = "metered"
+)]
+async fn metered(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn metered_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx.execute_activity::<_, i64>(&metered_info(), n).await {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(e) => Ok(format!("failed: {e}")),
+    }
+}
+
+/// The token balance of the `metered` bucket.
+fn metered_tokens(path: &std::path::Path) -> f64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT tokens FROM harvest_rate_limit_buckets WHERE bucket_key = 'metered'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// An activity with a breaker takes its token only when the breaker allows
+/// the call, as on Postgres. A short circuit spends no token.
+#[tokio::test]
+async fn a_short_circuit_spends_no_rate_limit_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    TestClock::install(&mut rt, T0);
+    rt.register_workflow(&metered_wf_info());
+    let failing = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_body(&metered_info(), switchable(&failing, &calls));
+    for n in 0..2 {
+        let exec = rt.start_workflow("metered_wf", json!(n)).unwrap();
+        rt.run_until_blocked(exec).await.unwrap();
+    }
+    assert!(
+        (metered_tokens(&path) - 1.0).abs() < 1e-9,
+        "two calls took two tokens"
+    );
+
+    for n in 2..5 {
+        let exec = rt.start_workflow("metered_wf", json!(n)).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(
+            matches!(state, RunState::Completed(ref v) if v.as_str().unwrap().starts_with("failed")),
+            "{state:?}"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the open breaker ran no body"
+    );
+    assert!(
+        (metered_tokens(&path) - 1.0).abs() < 1e-9,
+        "a short circuit takes no token: {}",
+        metered_tokens(&path)
+    );
+}
+
+/// A second registration with the same policy keeps the state of the
+/// breaker. An open breaker stays open.
+#[tokio::test]
+async fn a_registration_with_the_same_policy_keeps_an_open_breaker() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&charge_fast_wf_info());
+    let failing = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_body(&charge_fast_info(), switchable(&failing, &calls));
+    for n in 0..2 {
+        let exec = rt.start_workflow("charge_fast_wf", json!(n)).unwrap();
+        rt.run_until_blocked(exec).await.unwrap();
+    }
+    failing.store(false, Ordering::SeqCst);
+    rt.register_activity_with_body(&charge_fast_info(), switchable(&failing, &calls));
+    rt.register_workflow(&charge_wf_info());
+
+    let exec = rt.start_workflow("charge_fast_wf", json!(9)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v.as_str().unwrap().contains("circuit")),
+        "the breaker is still open: {state:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the body did not run");
 }

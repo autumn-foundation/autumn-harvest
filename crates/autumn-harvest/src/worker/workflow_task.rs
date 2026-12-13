@@ -599,6 +599,13 @@ pub(super) async fn process_workflow_task(
                 cutoff: workflow_task_deadline,
                 run_first,
             });
+            // A declared input cap of an activity raises the global cap. It
+            // never lowers it. The SQLite runtime applies the same caps.
+            let ctx = registry
+                .declared_activity_input_caps()
+                .fold(ctx, |ctx, (name, bytes)| {
+                    ctx.with_activity_input_override(name, bytes)
+                });
             ctx.lend_history();
             Ok(crate::executor::drive_workflow_keep(
                 ctx,

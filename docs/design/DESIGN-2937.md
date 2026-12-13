@@ -128,9 +128,10 @@ to the context. The cap is `max(declared, global)`, as the core resolves it.
 `register_activity` panics on the inputs that Postgres refuses at build or
 at worker start:
 
-- `max_concurrent = 0`, or two caps for one concurrency key;
-- a rate of zero or less, a key or a burst with no rate, a reserved key
-  prefix, a key expression on a local activity, or two rates for one key;
+- `max_concurrent = 0`, two caps for one concurrency key, or a
+  `concurrency_key` with no `max_concurrent`;
+- a rate of zero or less, a key or a burst with no rate, a burst below one
+  token, a reserved key prefix, a key expression on a local activity, or two rates for one key;
 - a `requires` string that does not parse.
 
 `SqliteRuntime::set_worker_labels` sets the labels. The plugin passes
