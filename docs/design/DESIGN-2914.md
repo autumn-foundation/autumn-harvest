@@ -67,7 +67,7 @@ G3, the byte cap:
 | Keep an entry after another connection wrote. | The resident lives in the history cache entry, so the `data_version` clear drops it. |
 | Keep an entry after an update or a signal on the same connection. `data_version` does not change for those. | The update and signal events reach the delta. The resume rules decline an unexpected event. |
 | Keep an entry after a setter changes the context inputs, such as the metrics recorder or a handler. | Each such setter drops every resident entry. |
-| Let resident memory grow without a bound. | The history budget bounds the entries. Each resident entry also counts a fixed allowance. |
+| Let resident memory grow without a bound. | The history budget bounds the entries. Each resident entry also counts an allowance that grows with its history. |
 | Ingest at a stale next event id on the cold path. | The probe reads the index under the same transaction rules as before. A conflict re-drives the task, as today. |
 | Count the bytes of a history without its ingested events. | The single full read runs after the ingest, so its byte sum covers them. |
 | Let one large run push out every other run. | A history over the whole budget stays out of the cache, as today. |
@@ -112,14 +112,19 @@ read, so the cold path now has the same order.
   error, drops the resident.
 - `SqliteRuntime::set_resident_workflows(bool)` is the switch. It is on by
   default.
-- Each resident entry counts a fixed allowance in the history budget.
+- Each resident entry counts an allowance in the history budget: 8 KiB,
+  plus half the JSON bytes of its history. An entry over the budget keeps
+  its history and drops the resident.
 - The metrics recorder of the runtime gets one resident outcome per
   decision, as on Postgres.
 
-**G3.** Option 1. An entry costs its stored history bytes times an inflate
-factor, plus a fixed allowance when it holds a parked future. The factor
-and the allowance come from the measurement in `docs/rnd/`. Walking or
-serializing each entry costs more than the cache saves.
+**G3.** Option 1. An entry costs an estimate from the JSON size of its
+events. The charge is 256 bytes, plus 3 times the JSON bytes. A parked
+future adds 8 KiB plus half the JSON bytes. The factors come from
+[`2026-12-13-workflow-cache-entry-bytes.md`](../rnd/2026-12-13-workflow-cache-entry-bytes.md).
+The cache counts the JSON bytes into a counting writer, with no allocation.
+A delta store counts the new events only, so a warm decision does not walk
+the whole history. An entry larger than the whole budget is not kept.
 
 ## Test plan
 
@@ -133,4 +138,5 @@ serializing each entry costs more than the cache saves.
 | G1.5 | A run that ends leaves no entry. A failed commit keeps no resident. |
 | G1.6 | The switch is on by default, and off keeps no resident. |
 | G3.1 | `cache.rs` unit tests evict on the byte limit and on the entry limit. |
+| G3.2 | `tests/workflow_cache_entry_bytes.rs` measures the heap and bounds the estimate. |
 | G3.3 | A gauge test reads the bytes that the cache holds. |

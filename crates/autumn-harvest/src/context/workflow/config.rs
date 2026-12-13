@@ -15,8 +15,13 @@ use crate::types::ActivityExecId;
 use crate::types::{ExecutionId, StartProvenance};
 use jiff::Timestamp;
 use serde_json::Value;
+use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::{Arc, Mutex};
+
+/// The value of `drive_clock_ms` when no cycle fixes the clock. A live clock
+/// read then reads the wall clock. No `Timestamp` has this millisecond value.
+pub const NO_DRIVE_CLOCK: i64 = i64::MIN;
 
 impl WorkflowContext {
     /// Enable the advancing virtual clock (issue #526, test harness only).
@@ -69,9 +74,9 @@ impl WorkflowContext {
     /// The live value of a clock read: the virtual time in a simulation run.
     pub(super) fn live_now_millis(&self) -> i64 {
         self.seeded_draw().map_or_else(
-            || {
-                self.drive_clock_ms
-                    .unwrap_or_else(|| Timestamp::now().as_millisecond())
+            || match self.drive_clock_ms.load(Ordering::Relaxed) {
+                NO_DRIVE_CLOCK => Timestamp::now().as_millisecond(),
+                fixed => fixed,
             },
             |(_, now)| now,
         )
@@ -84,9 +89,18 @@ impl WorkflowContext {
     /// wall clock. The SQLite runtime sets it on each cycle.
     #[doc(hidden)]
     #[must_use]
-    pub fn with_drive_clock(mut self, now: Option<Timestamp>) -> Self {
-        self.drive_clock_ms = now.map(Timestamp::as_millisecond);
+    pub fn with_drive_clock(self, now: Option<Timestamp>) -> Self {
+        self.set_drive_clock(now);
         self
+    }
+
+    /// Fix the clock of the next cycle of a parked context.
+    ///
+    /// A resident workflow keeps its context between cycles. Without this
+    /// call, a resumed cycle reads the clock of the cycle that parked it.
+    pub(crate) fn set_drive_clock(&self, now: Option<Timestamp>) {
+        let millis = now.map_or(NO_DRIVE_CLOCK, Timestamp::as_millisecond);
+        self.drive_clock_ms.store(millis, Ordering::Relaxed);
     }
 
     /// The live value of `new_uuid`. In a simulation run it is a seeded v7

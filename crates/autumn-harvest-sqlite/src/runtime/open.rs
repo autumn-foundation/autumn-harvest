@@ -224,6 +224,7 @@ impl SqliteRuntime {
             local_activities: HashSet::new(),
             claim_sync,
             history_cache: HistoryCache::new(DEFAULT_HISTORY_CACHE_BYTES),
+            resident_workflows: true,
             metrics: std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             worker_id: uuid::Uuid::new_v4().to_string(),
             max_sessions: u32::MAX,
@@ -320,6 +321,8 @@ impl SqliteRuntime {
     /// `HarvestBuilder::state` values in the same way. The default map is
     /// empty, so `ctx.state::<T>()` returns `None`.
     pub fn set_shared_state(&mut self, state: SharedState) {
+        // A parked context holds the old map.
+        self.history_cache.drop_residents();
         self.shared_state = state;
     }
 
@@ -333,6 +336,8 @@ impl SqliteRuntime {
         &mut self,
         metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     ) {
+        // A parked context holds the old recorder.
+        self.history_cache.drop_residents();
         self.metrics = metrics;
     }
 
@@ -352,6 +357,9 @@ impl SqliteRuntime {
         &mut self,
         value: T,
     ) -> Result<(), T> {
+        // A parked context holds a clone of the map, so the map is shared
+        // until the parked contexts go.
+        self.history_cache.drop_residents();
         let Some(map) = std::sync::Arc::get_mut(&mut self.shared_state) else {
             return Err(value);
         };
@@ -377,6 +385,8 @@ impl SqliteRuntime {
     /// A cap at or below the soft threshold of `should_continue_as_new` logs a
     /// warning. A run that waits for that advice then fails before it gets it.
     pub fn set_history_event_hard_cap(&mut self, cap: Option<u64>) {
+        // A parked context holds the old policy.
+        self.history_cache.drop_residents();
         self.history_policy = match cap {
             Some(cap) => self.history_policy.with_event_hard_cap(cap),
             None => self.history_policy.without_event_hard_cap(),
@@ -412,6 +422,27 @@ impl SqliteRuntime {
         self.history_cache.set_budget(bytes);
     }
 
+    /// Whether a parked workflow stays resident between decision cycles.
+    #[must_use]
+    pub const fn resident_workflows(&self) -> bool {
+        self.resident_workflows
+    }
+
+    /// Keep a parked workflow resident between decision cycles, or not.
+    ///
+    /// On by default. A resident workflow resumes with the events that its
+    /// last cycle did not see, so a decision does not run the body again.
+    /// It needs the history cache, so a zero
+    /// [`set_history_cache_bytes`](Self::set_history_cache_bytes) keeps none.
+    /// Each parked workflow charges an allowance against that budget. A
+    /// delta that the resume rules decline replays cold, as with this off.
+    pub fn set_resident_workflows(&mut self, enabled: bool) {
+        if !enabled {
+            self.history_cache.drop_residents();
+        }
+        self.resident_workflows = enabled;
+    }
+
     /// Set the stored-history byte cap per run (issue #2023). `None` removes
     /// the cap.
     ///
@@ -421,7 +452,9 @@ impl SqliteRuntime {
     /// [`HistoryCapReason::HistoryBytesCapExceeded`](crate::HistoryCapReason::HistoryBytesCapExceeded).
     /// The Postgres builder spells this `history_byte_hard_cap(n)` and
     /// `history_byte_hard_cap_unlimited()`.
-    pub const fn set_history_byte_hard_cap(&mut self, cap: Option<u64>) {
+    pub fn set_history_byte_hard_cap(&mut self, cap: Option<u64>) {
+        // A parked context holds the old policy.
+        self.history_cache.drop_residents();
         self.history_policy = match cap {
             Some(cap) => self.history_policy.with_byte_hard_cap(cap),
             None => self.history_policy.without_byte_hard_cap(),
