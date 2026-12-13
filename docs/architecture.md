@@ -1806,7 +1806,7 @@ Enable the `schema` Cargo feature and derive `JsonSchema` on your types:
 
 ```toml
 # In your Cargo.toml:
-autumn-harvest = { version = "0.11", features = ["schema"] }
+autumn-harvest = { version = "0.12", features = ["schema"] }
 schemars = "1.2"
 ```
 

@@ -113,7 +113,7 @@ directories are never removed.
 
 ```toml
 [dev-dependencies]
-autumn-harvest = { version = "0.11", features = ["testing"] }
+autumn-harvest = { version = "0.12", features = ["testing"] }
 ```
 
 ```rust

@@ -859,7 +859,9 @@ Redis built on OpenSSL 3.5 or later accept `X25519MLKEM768`.
 
 An application that installs its own process provider before Harvest is not
 covered. Harvest logs an error when the policy is `require-pq` and the
-process provider is not the Harvest one.
+process provider is not the Harvest one. That includes the provider of
+autumn-web 0.12, which its mail, ACME and Redis clients install. It prefers
+`X25519MLKEM768`, but it accepts a classical group (issue #2868).
 
 ### Changing the policy of a running fleet (issue #2920)
 
@@ -895,6 +897,50 @@ An embedder that runs no `HarvestPlugin` reads the row with
 `autumn_harvest::pq_tls::store::refresh`. Call it every
 `store::REFRESH_TTL`.
 
+### Post-quantum inbound TLS (issue #2868)
+
+autumn-web terminates inbound TLS: `[server.tls]`, the management API on
+it, mTLS client auth and HTTP/3. From autumn-web 0.12 its listener uses the
+`aws-lc-rs` provider with `X25519MLKEM768` first (autumn#3881). Harvest
+0.12 needs autumn-web 0.12, so each HTTPS listener of a Harvest app offers
+post-quantum key exchange with no config change.
+
+`[server.tls] key_exchange` chooses the groups of the listener:
+
+```toml
+[server.tls]
+cert_path = "/etc/harvest/tls/cert.pem"
+key_path = "/etc/harvest/tls/key.pem"
+key_exchange = "post_quantum_only"   # or "hybrid", the default
+```
+
+The environment variable is `AUTUMN_SERVER__TLS__KEY_EXCHANGE`.
+
+- `hybrid` offers `X25519MLKEM768`, `MLKEM1024` and `SECP256R1MLKEM768`
+  first, then `X25519`, `secp256r1` and `secp384r1`. A client without
+  ML-KEM still connects.
+- `post_quantum_only` offers only the three ML-KEM groups. A client that
+  offers no ML-KEM group cannot complete a handshake. Use it for NSA CNSA
+  2.0. Check each client first. The `harvest` CLI and current Chrome and
+  Firefox offer `X25519MLKEM768`. An older client fails the handshake.
+
+`[harvest.tls] key_exchange` and `[server.tls] key_exchange` are two
+settings. The first covers each client that Harvest opens. The second
+covers the listener. The fleet route `PUT /admin/tls/key-exchange-policy`
+changes only the first. A deployment that must refuse every classical
+exchange sets `require-pq` and `post_quantum_only`.
+
+`crates/autumn-harvest-plugin/tests/inbound_pq_tls.rs` proves it. It serves
+the `HarvestPlugin` router through the autumn-web `TlsListener`, built the
+way autumn-web builds it for `[server.tls]`. A Harvest client negotiates
+`X25519MLKEM768` under `prefer-hybrid` and under `require-pq`. A classical
+client connects to a `hybrid` listener, and a `post_quantum_only` listener
+refuses it.
+
+A TLS proxy in front of Harvest terminates the client handshake itself. It
+then needs its own ML-KEM support, for example nginx with OpenSSL 3.5 or
+Envoy with BoringSSL.
+
 ### Crypto inventory (issue #2869)
 
 This table records each public surface, its algorithm, and its quantum
@@ -903,7 +949,7 @@ status. Update it when a surface or an algorithm changes.
 | Surface | Algorithm | Quantum status | Tracking |
 |---|---|---|---|
 | Outbound TLS (Postgres, Redis, HTTP, model providers, CLI) | Hybrid `X25519MLKEM768`, classical fallback | Safe when the peer supports ML-KEM | #2865, policy in #2866 and #2920 |
-| Inbound TLS (autumn-web `[server.tls]`, mTLS) | ECDHE through `ring` | Broken by a quantum adversary | #2868, needs autumn-web |
+| Inbound TLS (autumn-web `[server.tls]`, mTLS, HTTP/3) | Hybrid `X25519MLKEM768` through `aws-lc-rs`, classical fallback | Safe when the client supports ML-KEM, and safe for every connection under `post_quantum_only` | #2868, autumn-web 0.12 |
 | WASM module publisher signatures | Ed25519, ML-DSA-87 (FIPS 204), or both | Safe under a `ml-dsa` or `composite` requirement | #2867 |
 | OIDC and JWT verification | RS256, ES256 or EdDSA, as the identity provider chooses | Broken by a quantum adversary | No change until providers ship ML-DSA for JOSE |
 | Release signing (Sigstore keyless, GitHub attestations) | ECDSA P-256 | Broken by a quantum adversary | Owned by Sigstore |
@@ -915,9 +961,8 @@ status. Update it when a surface or an algorithm changes.
 Grover's algorithm halves the effective key length of a symmetric cipher.
 AES-256 and HMAC-SHA-256 therefore keep about 128 bits of security.
 
-Inbound TLS is not covered yet. autumn-web terminates `[server.tls]` with the
-`ring` provider (issue #2868). A deployment that needs a post-quantum
-management API terminates TLS at a proxy that supports `X25519MLKEM768`.
+Inbound TLS offers post-quantum key exchange from autumn-web 0.12. See
+[Post-quantum inbound TLS](#post-quantum-inbound-tls-issue-2868).
 
 ## API rate limiting
 
@@ -1913,7 +1958,7 @@ credentials. The plugin re-exports `aws_sdk_kms`.
 
 ```toml
 [dependencies]
-autumn-harvest-plugin = { version = "0.11", features = ["aws-kms"] }
+autumn-harvest-plugin = { version = "0.12", features = ["aws-kms"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 ```
 
@@ -1958,7 +2003,7 @@ path "transit/decrypt/harvest" { capabilities = ["update"] }
 
 ```toml
 [dependencies]
-autumn-harvest-plugin = { version = "0.11", features = ["vault-transit"] }
+autumn-harvest-plugin = { version = "0.12", features = ["vault-transit"] }
 ```
 
 ```rust,ignore
@@ -2110,10 +2155,10 @@ Verify the signature. Replace the version in each name:
 
 ```sh
 cosign verify-blob \
-  --bundle harvest-0.11.0-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
-  --certificate-identity https://github.com/autumn-foundation/autumn-harvest/.github/workflows/release.yml@refs/tags/v0.11.0 \
+  --bundle harvest-0.12.0-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
+  --certificate-identity https://github.com/autumn-foundation/autumn-harvest/.github/workflows/release.yml@refs/tags/v0.12.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  harvest-0.11.0-x86_64-unknown-linux-gnu.tar.gz
+  harvest-0.12.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Verify the build provenance and the SBOM attestation. Always pass the tag
@@ -2121,13 +2166,13 @@ and the workflow. `--repo` alone accepts an attestation from any workflow
 run of this repository.
 
 ```sh
-gh attestation verify harvest-0.11.0-x86_64-unknown-linux-gnu.tar.gz \
+gh attestation verify harvest-0.12.0-x86_64-unknown-linux-gnu.tar.gz \
   --repo autumn-foundation/autumn-harvest \
-  --source-ref refs/tags/v0.11.0 \
+  --source-ref refs/tags/v0.12.0 \
   --signer-workflow autumn-foundation/autumn-harvest/.github/workflows/release.yml
-gh attestation verify harvest-0.11.0-x86_64-unknown-linux-gnu.tar.gz \
+gh attestation verify harvest-0.12.0-x86_64-unknown-linux-gnu.tar.gz \
   --repo autumn-foundation/autumn-harvest \
-  --source-ref refs/tags/v0.11.0 \
+  --source-ref refs/tags/v0.12.0 \
   --signer-workflow autumn-foundation/autumn-harvest/.github/workflows/release.yml \
   --predicate-type https://cyclonedx.org/bom
 ```

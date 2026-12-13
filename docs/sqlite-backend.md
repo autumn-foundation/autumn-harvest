@@ -85,8 +85,8 @@ them.
 
 ```toml
 [dependencies]
-autumn-harvest = { version = "0.11", default-features = false }
-autumn-harvest-sqlite = "0.11"
+autumn-harvest = { version = "0.12", default-features = false }
+autumn-harvest-sqlite = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

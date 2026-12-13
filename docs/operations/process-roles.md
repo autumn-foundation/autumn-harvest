@@ -419,6 +419,11 @@ See [`kubernetes-probes.md`](kubernetes-probes.md).
 
 ## Upgrade note
 
+Harvest 0.12.0 needs `autumn-web` 0.12. Read
+[`autumn-web` 0.12](../upgrading/autumn-web-0.12.md) and the
+[0.12.0 upgrade guide](../upgrading/0.12.0.md) first. Process roles do not
+change in 0.12.0.
+
 Harvest 0.11.0 needs `autumn-web` 0.11, and Autumn places each Harvest
 runtime. Read [`autumn-web` 0.11](../upgrading/autumn-web-0.11.md) and the
 [0.11.0 upgrade guide](../upgrading/0.11.0.md) first.
