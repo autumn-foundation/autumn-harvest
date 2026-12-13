@@ -187,8 +187,33 @@ pub(super) fn apply_schedule_activity(
     if session_id.is_some() || session_worker_id.is_some() {
         queue::set_session_fields(conn, &task_id, *session_id, session_worker_id.as_deref())?;
     }
+    stamp_dispatch(
+        conn,
+        activities,
+        exec,
+        name,
+        &task_id,
+        *schedule_to_start_override,
+        now,
+    )?;
+    Ok(true)
+}
+
+/// Resolve the dispatch snapshot of a new task and store it on its row.
+///
+/// The command override of the start budget wins over the declared one. The
+/// first schedule of a bucket key adds the bucket.
+fn stamp_dispatch(
+    conn: &Connection,
+    activities: &HashMap<String, ActivitySpec>,
+    exec: ExecutionId,
+    name: &str,
+    task_id: &str,
+    schedule_to_start_override: Option<std::time::Duration>,
+    now: i64,
+) -> SqliteResult<()> {
     let spec = activities
-        .get(name.as_str())
+        .get(name)
         .filter(|_| !autumn_harvest::is_reserved_session_activity_name(name));
     let mut dispatch = match spec {
         Some(spec) => TaskDispatch::resolve(&spec.dispatch, || store::execution_input(conn, exec))?,
@@ -196,13 +221,13 @@ pub(super) fn apply_schedule_activity(
     };
     // The command override of the start budget wins over the declared one.
     if let Some(budget) = schedule_to_start_override {
-        dispatch.schedule_to_start_ms = Some(duration_to_millis_saturating(*budget));
+        dispatch.schedule_to_start_ms = Some(duration_to_millis_saturating(budget));
     }
     if !dispatch.stores_nothing() {
         let schedule_to_start_at = dispatch
             .schedule_to_start_ms
             .map(|ms| now.saturating_add(ms));
-        queue::set_dispatch_fields(conn, &task_id, &dispatch, schedule_to_start_at)?;
+        queue::set_dispatch_fields(conn, task_id, &dispatch, schedule_to_start_at)?;
     }
     if let (Some(key), Some(rate)) = (
         &dispatch.rate_limit_key,
@@ -210,5 +235,5 @@ pub(super) fn apply_schedule_activity(
     ) {
         dispatch::ensure_bucket(conn, key, rate, now)?;
     }
-    Ok(true)
+    Ok(())
 }

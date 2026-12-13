@@ -142,12 +142,14 @@ impl SqliteRuntime {
     ///   `start_to_close_override`, and the RAW path uses the same claim-time
     ///   registry fallback. `default_queue` is recorded. Its routing is a gap,
     ///   because one writer drains every queue.
+    ///   The dispatch options are honored as on Postgres:
+    ///   `default_heartbeat_timeout`, `default_schedule_to_start`,
+    ///   `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, and
+    ///   a raised `max_input_bytes` / `max_result_bytes`. `is_local` is
+    ///   honored too (issue #2029).
     /// - **REJECTED** at registration (setup-time panic, mirroring
-    ///   [`register_workflow`]): `default_heartbeat_timeout`,
-    ///   `default_schedule_to_start`, `circuit_breaker`, `rate_limit_*`,
-    ///   `max_concurrent`, `requires`, a raised `max_input_bytes` /
-    ///   `max_result_bytes`, and `schedule_to_close` on a local activity.
-    ///   `is_local` itself is honored (issue #2029).
+    ///   [`register_workflow`]): only what Postgres refuses, which is
+    ///   `schedule_to_close` on a local activity.
     /// - **ACCEPTED, inert**: `name` (registration key), `module` (diagnostics),
     ///   and a lone `concurrency_key` (groups a cap that is not set).
     ///
@@ -156,7 +158,10 @@ impl SqliteRuntime {
     /// Panics (setup-time) if `info` declares an unsupported `ActivityInfo`-level
     /// feature (see the list above). The panic names the feature and points at the
     /// supported alternative. Registering it anyway would silently drop the
-    /// setting and diverge from the declared `#[activity(...)]` contract. Use
+    /// setting and diverge from the declared `#[activity(...)]` contract. It
+    /// also panics on an invalid dispatch option, as the Postgres builder
+    /// refuses it. Examples are a zero `max_concurrent`, a `requires` that does
+    /// not parse, or a rate limit that conflicts with another activity. Use
     /// [`register_activity_raw`](Self::register_activity_raw) for a hand-made body
     /// that carries no declared defaults.
     pub fn register_activity(&mut self, info: &ActivityInfo) {

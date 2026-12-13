@@ -65,18 +65,17 @@ async fn audit_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The future of a context body.
+type BodyFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
+>;
+
 /// A `charge` body that waits until `release` is set, then returns `outcome`.
 fn held(
     release: &Arc<AtomicBool>,
     succeed: bool,
-) -> impl for<'a> Fn(
-    &'a ActivityContext,
-    serde_json::Value,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
-> + Send
-+ Sync
-+ 'static {
+) -> impl for<'a> Fn(&'a ActivityContext, serde_json::Value) -> BodyFuture<'a> + Send + Sync + 'static
+{
     let release = Arc::clone(release);
     move |_ctx, input| {
         let release = Arc::clone(&release);

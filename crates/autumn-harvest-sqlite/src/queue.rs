@@ -514,14 +514,7 @@ pub fn next_ready_task(
                     row.get::<_, Option<String>>(15)?,
                     row.get::<_, Option<i64>>(16)?,
                 ),
-                (
-                    row.get::<_, Option<i64>>(19)?,
-                    row.get::<_, Option<i64>>(20)?,
-                    row.get::<_, Option<String>>(21)?,
-                    row.get::<_, Option<i64>>(22)?,
-                    row.get::<_, Option<String>>(23)?,
-                    row.get::<_, Option<String>>(24)?,
-                ),
+                dispatch_columns(row)?,
             ))
         })
         .optional()?;
@@ -542,14 +535,7 @@ pub fn next_ready_task(
         ),
         (queue, heartbeat_json, last_error, reclaims, seq),
         (session_s, session_worker_id, schedule_to_start_at),
-        (
-            heartbeat_timeout_ms,
-            schedule_to_start_ms,
-            concurrency_key,
-            concurrency_cap,
-            rate_limit_key,
-            required_capabilities,
-        ),
+        dispatch,
     )) = row
     else {
         return Ok(None);
@@ -571,9 +557,6 @@ pub fn next_ready_task(
         .transpose()?;
     let session_id = session_s
         .map(|s| s.parse().map_err(|_| SqliteError::corrupt("session_id")))
-        .transpose()?;
-    let concurrency_cap = concurrency_cap
-        .map(|cap| u32::try_from(cap).map_err(|_| SqliteError::corrupt("concurrency_cap")))
         .transpose()?;
 
     let task = ClaimedTask {
@@ -597,17 +580,55 @@ pub fn next_ready_task(
         session_worker_id,
         schedule_to_start_at,
         reclaims: u32::try_from(reclaims).map_err(|_| SqliteError::corrupt("reclaims"))?,
-        dispatch: TaskDispatch {
-            heartbeat_timeout_ms,
-            schedule_to_start_ms,
-            concurrency_key,
-            concurrency_cap,
-            rate_limit_key,
-            required_capabilities,
-            max_result_bytes: None,
-        },
+        dispatch: task_dispatch(dispatch)?,
     };
     Ok(Some((seq, task)))
+}
+
+/// The dispatch columns of a claim row, in `SELECT` order.
+type DispatchColumns = (
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Read the dispatch columns of a claim row. They follow the other columns.
+fn dispatch_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchColumns> {
+    Ok((
+        row.get(19)?,
+        row.get(20)?,
+        row.get(21)?,
+        row.get(22)?,
+        row.get(23)?,
+        row.get(24)?,
+    ))
+}
+
+/// Build the dispatch snapshot of a claimed task from its columns.
+fn task_dispatch(columns: DispatchColumns) -> SqliteResult<TaskDispatch> {
+    let (
+        heartbeat_timeout_ms,
+        schedule_to_start_ms,
+        concurrency_key,
+        concurrency_cap,
+        rate_limit_key,
+        required_capabilities,
+    ) = columns;
+    let concurrency_cap = concurrency_cap
+        .map(|cap| u32::try_from(cap).map_err(|_| SqliteError::corrupt("concurrency_cap")))
+        .transpose()?;
+    Ok(TaskDispatch {
+        heartbeat_timeout_ms,
+        schedule_to_start_ms,
+        concurrency_key,
+        concurrency_cap,
+        rate_limit_key,
+        required_capabilities,
+        max_result_bytes: None,
+    })
 }
 
 /// Flip a task that [`next_ready_task`] read to `RUNNING`, in the claim
@@ -663,8 +684,8 @@ pub fn task_state(conn: &Connection, task_id: &str) -> SqliteResult<Option<Strin
 /// The driver's [`classify_block`](crate::SqliteRuntime) calls it when the
 /// workflow suspended and no command or drain made progress this cycle. Any
 /// `PENDING` task is then one BACKING OFF with a future `run_at`. This cycle's
-/// `drain_ready` pass already ran each task with `run_at <= now` through
-/// [`claim_next_ready_task_tx`].
+/// `drain_ready` pass already offered each task with `run_at <= now` to the
+/// claim scan. A task that a dispatch gate holds back stays `PENDING` too.
 ///
 /// A delayed retry (`run_at = now + backoff`, issue #1069) is therefore a real
 /// time-based block. The driver returns [`RunState::WaitingTimer`](crate::RunState),
@@ -713,7 +734,7 @@ pub fn pending_tasks(
 ///
 /// The task keeps its `seq`, the ready-queue ordering key. Use this for a
 /// FUTURE-`run_at` back-off retry. Its future `run_at` keeps it out of the
-/// `run_at <= now` window of `claim_next_ready_task_tx`, so it yields to siblings.
+/// `run_at <= now` window of [`next_ready_task`], so it yields to siblings.
 /// Its low `seq` then leaves the existing order undisturbed. For an IMMEDIATE
 /// (zero-delay) retry, use [`requeue_task_to_back`] instead.
 ///
@@ -742,7 +763,7 @@ pub fn requeue_task(
 ///
 /// This is the fairness variant of [`requeue_task`], for an IMMEDIATE (zero-delay)
 /// retry. Its `run_at <= now`, so the failed task is claimable again in the SAME
-/// drain pass. [`claim_next_ready_task_tx`] selects the oldest ready task
+/// drain pass. [`next_ready_task`] selects the oldest ready task
 /// (`ORDER BY seq LIMIT 1`). With its ORIGINAL lower `seq`, the task would select
 /// itself again before any ready SIBLING. A low-index `ctx.race()` branch that
 /// retries with zero delay could then monopolize the drain. It could settle the
@@ -797,7 +818,7 @@ pub fn record_heartbeat(conn: &Connection, task_id: &str, details: &Value) -> Sq
 /// An activity whose real completion beat the cancellation is already `DONE`. It
 /// matches nothing and returns `false`, so no synthetic event shadows its real
 /// terminal event. A `CANCELLED` row is terminal for this queue:
-/// [`claim_next_ready_task_tx`] only selects `state = 'PENDING'`, so a cancelled
+/// [`next_ready_task`] only selects `state = 'PENDING'`, so a cancelled
 /// loser never runs again.
 pub fn cancel_activity_task(
     conn: &Connection,

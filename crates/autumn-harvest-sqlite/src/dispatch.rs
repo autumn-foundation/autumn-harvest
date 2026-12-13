@@ -192,7 +192,7 @@ impl DispatchSpec {
 }
 
 /// The dispatch fields of one task row.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskDispatch {
     /// The heartbeat timeout, in milliseconds.
     pub heartbeat_timeout_ms: Option<i64>,
@@ -250,7 +250,7 @@ impl TaskDispatch {
 
     /// True when the row stores no dispatch field.
     #[must_use]
-    pub fn stores_nothing(&self) -> bool {
+    pub const fn stores_nothing(&self) -> bool {
         self.heartbeat_timeout_ms.is_none()
             && self.schedule_to_start_ms.is_none()
             && self.concurrency_key.is_none()

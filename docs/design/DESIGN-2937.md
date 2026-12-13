@@ -43,7 +43,7 @@ and finalizes it. A body runs between two transactions.
 | Failure | Guard |
 |---|---|
 | A gated task blocks the ready tasks behind it. | The claim scans past a gated task. |
-| A parked task makes a fleet host wake at once, for ever. | A parked task moves its `run_at` to its start deadline, or to the far future. |
+| A parked task makes a fleet host wake at once, for ever. | `next_wake_at` reads the deadline of a parked task, not its `run_at`. A parked task with no deadline adds no wake. |
 | A task waits past its start deadline because a gate holds it. | A task past a deadline skips every gate, and the drain times it out. A deferral never moves `run_at` past a deadline. |
 | A rate-limit token is spent on a task that a later gate refuses. | The bucket debit is the last gate. |
 | A heartbeat in the channel does not wake the drain. | The drain polls the heartbeat channel, so each send wakes it. |
@@ -92,11 +92,14 @@ file.
 
 ### Claim
 
-The claim reads the ready tasks of a run in `seq` order. For each task:
+The claim reads the ready tasks of a run in `seq` order, one row at a
+time. Each read starts after the `seq` of the last row. The read leaves out
+a parked task until one of its deadlines passes. For each task:
 
 1. A task at or past its start or total deadline is claimed. The drain
    times it out.
-2. A task whose requirements the labels do not meet is parked.
+2. A task whose requirements the labels do not meet is parked. The
+   claim sets `parked = 1` only. `set_worker_labels` clears each park.
 3. A task whose concurrency group is full is skipped, and nothing changes.
 4. A task with no token is deferred to its next token. The deferral never
    passes a deadline.

@@ -287,6 +287,14 @@ fn registration_panic(infos: Vec<ActivityInfo>) -> Option<String> {
     .map(autumn_harvest::error::panic_message)
 }
 
+/// Assert that each case panics at registration with its needle.
+fn assert_each_refused(cases: Vec<(&str, Vec<ActivityInfo>, &str)>) {
+    for (case, infos, needle) in cases {
+        let message = registration_panic(infos).unwrap_or_else(|| panic!("{case}: no panic"));
+        assert!(message.contains(needle), "{case}: {message}");
+    }
+}
+
 /// Registration refuses each rate limit that the Postgres worker refuses at
 /// start.
 #[test]
@@ -352,6 +360,16 @@ fn registration_refuses_an_invalid_rate_limit() {
             }],
             "rps",
         ),
+    ];
+    assert_each_refused(cases);
+}
+
+/// Registration refuses two activities that share a key with different
+/// rates, as the Postgres worker does at start.
+#[test]
+fn registration_refuses_two_rates_for_one_key() {
+    let base = unlimited_info;
+    let cases: Vec<(&str, Vec<ActivityInfo>, &str)> = vec![
         (
             "two rates for one key expression",
             vec![
@@ -389,10 +407,7 @@ fn registration_refuses_an_invalid_rate_limit() {
             "shared",
         ),
     ];
-    for (case, infos, needle) in cases {
-        let message = registration_panic(infos).unwrap_or_else(|| panic!("{case}: no panic"));
-        assert!(message.contains(needle), "{case}: {message}");
-    }
+    assert_each_refused(cases);
     assert_eq!(
         registration_panic(vec![ActivityInfo {
             name: "a",

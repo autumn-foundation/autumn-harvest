@@ -187,81 +187,12 @@ pub async fn drain_ready(
         // it, so resolve it before the body runs.
         let max_attempts = resolved_max_attempts(&task, spec);
 
-        // The body runs OUTSIDE any transaction, at-least-once (see module docs).
-        //
-        // Contain a panicking body (issue #782 analog). An unwind would skip the
-        // finalize and requeue step and leave the row `RUNNING`. The claim
-        // query selects only `PENDING`, and one process has no live-peer
-        // poison-pill net, so the run would wedge. A caught panic takes the
-        // normal `Err(msg)` path: `finalize_activity_result` records the attempt
-        // and follows the retry policy. `AssertUnwindSafe` is sound: the closure
-        // only reads `spec.body` and `task.input`, and a caught panic discards
-        // its result. The Postgres worker contains handler panics the same way.
-        //
-        // `Instant` measures the real runtime of the body, not the logical
-        // `now`. Start-to-close is a real budget, so an overrun records a
-        // timeout below.
-        //
-        // The LLM calls of the attempt (issue #2275) come from a ledger
-        // closure or from the `ActivityContext`. Only a completion writes them.
-        let started = std::time::Instant::now();
-        let mut llm_calls = Vec::new();
-        let mut silent = false;
-        let result = match &spec.body {
-            ActivityRunner::Closure(body) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(task.input.clone())))
-                    .unwrap_or_else(|payload| {
-                        // Encode the panic as the typed `harvest_activity_failure_v1`
-                        // envelope with `error_type = "HandlerPanic"` (issue #782,
-                        // #1069), not as a plain string. The finalize path reads both
-                        // the retry class (`parse_typed_payload`) and the terminal
-                        // `ActivityFailed` metadata (`parse_error_payload_full`) from
-                        // it. So a policy that marks `HandlerPanic` non-retryable
-                        // fails the task after ONE attempt. The terminal event matches
-                        // the Postgres caught-panic path byte for byte. Otherwise the
-                        // panic follows the retry policy as `Err(String)` does. The
-                        // message is the raw panic message, as in the core envelope.
-                        Err(handler_panic_activity_envelope(
-                            autumn_harvest::error::panic_message(payload),
-                        ))
-                    })
-            }
-            ActivityRunner::Ledger(body) => {
-                let (result, calls) = run_ledger_body(body, &task.input, claim_now);
-                llm_calls = calls;
-                result
-            }
-            ActivityRunner::Handler(handler) => {
-                let ctx = activity_context(exec_id, owner, &task, claim_now, max_attempts);
-                let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
-                let run = run_handler(conn, handler, ctx, &task).await;
-                llm_calls = run.llm_calls;
-                silent = run.silent;
-                run.result
-            }
-            ActivityRunner::Context(body) => {
-                let ctx = activity_context(exec_id, owner, &task, claim_now, max_attempts);
-                let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
-                let run = run_handler(conn, body.as_ref(), ctx, &task).await;
-                llm_calls = run.llm_calls;
-                silent = run.silent;
-                run.result
-            }
-        };
-        let elapsed = started.elapsed();
-        let llm_calls = crate::llm_ledger::fill_unset_latency(llm_calls, elapsed);
-
-        // A closure body sends no heartbeat. So it is silent for its whole
-        // run, and the timeout is checked when it returns.
-        if matches!(
-            spec.body,
-            ActivityRunner::Closure(_) | ActivityRunner::Ledger(_)
-        ) {
-            silent = task
-                .dispatch
-                .heartbeat_timeout()
-                .is_some_and(|timeout| elapsed > timeout);
-        }
+        let BodyRun {
+            result,
+            llm_calls,
+            elapsed,
+            silent,
+        } = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
         // [`finalize_heartbeat_timeout`].
@@ -1623,6 +1554,111 @@ pub fn finalize_within_tx(
     }
 }
 
+/// The outcome of one run of an activity body.
+struct BodyRun {
+    /// The body result, or the encoded failure.
+    result: Result<Value, String>,
+    /// The LLM calls of the attempt, with their latency filled.
+    llm_calls: Vec<LlmCall>,
+    /// The real runtime of the body.
+    elapsed: std::time::Duration,
+    /// `true` when the attempt broke its heartbeat timeout.
+    silent: bool,
+}
+
+/// Run the body of a claimed task once, outside any transaction.
+async fn run_body(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    owner: &RunOwner<'_>,
+    task: &ClaimedTask,
+    spec: &ActivitySpec,
+    claim_now: i64,
+    max_attempts: u32,
+) -> SqliteResult<BodyRun> {
+    // The body runs OUTSIDE any transaction, at-least-once (see module docs).
+    //
+    // Contain a panicking body (issue #782 analog). An unwind would skip the
+    // finalize and requeue step and leave the row `RUNNING`. The claim
+    // query selects only `PENDING`, and one process has no live-peer
+    // poison-pill net, so the run would wedge. A caught panic takes the
+    // normal `Err(msg)` path: `finalize_activity_result` records the attempt
+    // and follows the retry policy. `AssertUnwindSafe` is sound: the closure
+    // only reads `spec.body` and `task.input`, and a caught panic discards
+    // its result. The Postgres worker contains handler panics the same way.
+    //
+    // `Instant` measures the real runtime of the body, not the logical
+    // `now`. Start-to-close is a real budget, so an overrun records a
+    // timeout below.
+    //
+    // The LLM calls of the attempt (issue #2275) come from a ledger
+    // closure or from the `ActivityContext`. Only a completion writes them.
+    let started = std::time::Instant::now();
+    let mut llm_calls = Vec::new();
+    let mut silent = false;
+    let result = match &spec.body {
+        ActivityRunner::Closure(body) => {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(task.input.clone())))
+                .unwrap_or_else(|payload| {
+                    // Encode the panic as the typed `harvest_activity_failure_v1`
+                    // envelope with `error_type = "HandlerPanic"` (issue #782,
+                    // #1069), not as a plain string. The finalize path reads both
+                    // the retry class (`parse_typed_payload`) and the terminal
+                    // `ActivityFailed` metadata (`parse_error_payload_full`) from
+                    // it. So a policy that marks `HandlerPanic` non-retryable
+                    // fails the task after ONE attempt. The terminal event matches
+                    // the Postgres caught-panic path byte for byte. Otherwise the
+                    // panic follows the retry policy as `Err(String)` does. The
+                    // message is the raw panic message, as in the core envelope.
+                    Err(handler_panic_activity_envelope(
+                        autumn_harvest::error::panic_message(payload),
+                    ))
+                })
+        }
+        ActivityRunner::Ledger(body) => {
+            let (result, calls) = run_ledger_body(body, &task.input, claim_now);
+            llm_calls = calls;
+            result
+        }
+        ActivityRunner::Handler(handler) => {
+            let ctx = activity_context(exec_id, owner, task, claim_now, max_attempts);
+            let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
+            let run = run_handler(conn, handler, ctx, task).await;
+            llm_calls = run.llm_calls;
+            silent = run.silent;
+            run.result
+        }
+        ActivityRunner::Context(body) => {
+            let ctx = activity_context(exec_id, owner, task, claim_now, max_attempts);
+            let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
+            let run = run_handler(conn, body.as_ref(), ctx, task).await;
+            llm_calls = run.llm_calls;
+            silent = run.silent;
+            run.result
+        }
+    };
+    let elapsed = started.elapsed();
+    let llm_calls = crate::llm_ledger::fill_unset_latency(llm_calls, elapsed);
+
+    // A closure body sends no heartbeat. So it is silent for its whole
+    // run, and the timeout is checked when it returns.
+    if matches!(
+        spec.body,
+        ActivityRunner::Closure(_) | ActivityRunner::Ledger(_)
+    ) {
+        silent = task
+            .dispatch
+            .heartbeat_timeout()
+            .is_some_and(|timeout| elapsed > timeout);
+    }
+    Ok(BodyRun {
+        result,
+        llm_calls,
+        elapsed,
+        silent,
+    })
+}
+
 /// Requeue `task` for attempt `attempt_num + 1`, or seal it when the retry
 /// would land at or past its total deadline.
 ///
@@ -1649,7 +1685,7 @@ fn requeue_for_retry(
     // not from the cycle-start `now` (#1069). Postgres also computes
     // the delay after it handles the result. The cycle `now` made a
     // retry ready too early, or at once after a long body. A delayed
-    // `run_at` is in the future, so `claim_next_ready_task_tx`
+    // `run_at` is in the future, so `queue::next_ready_task`
     // (`run_at <= now`) skips it until the driver advances the clock.
     // The workflow blocks on the backoff (see `classify_block`) and
     // does not busy-retry.
@@ -1701,7 +1737,7 @@ fn requeue_for_retry(
     // - IMMEDIATE (`run_at <= now`, zero delay or no policy): this
     //   pass could re-claim the task. Move it to the BACK of the
     //   ready queue (a new highest `seq`). Then
-    //   `claim_next_ready_task_tx` (`ORDER BY seq`) serves each ready
+    //   `queue::next_ready_task` (`ORDER BY seq`) serves each ready
     //   sibling first. Else a low-`seq` race branch that keeps
     //   failing re-selects itself on each retry. It can exhaust its
     //   attempts and settle the race before a faster sibling runs.
@@ -3013,7 +3049,7 @@ mod tests {
     }
 
     // The no-policy path still requeues at the cycle-start `now` and ignores
-    // `failure_now`. So `claim_next_ready_task_tx` re-claims it in the SAME
+    // `failure_now`. So `queue::next_ready_task` re-claims it in the SAME
     // drain pass, and the retry sequence converges in one cycle. Under the wall
     // clock `failure_now >= now`, so it would push `run_at` past `now`. Then
     // `run_until_blocked` would return `WaitingTimer` early.

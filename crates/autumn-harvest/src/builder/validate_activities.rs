@@ -229,6 +229,10 @@ pub const RESERVED_RATE_LIMIT_KEY_PREFIXES: [&str; 2] = ["dyn-rate:", "start-thr
 /// any two disagreeing configs reject. So the registry's non-deterministic
 /// iteration order cannot change whether a conflicting set is rejected. It
 /// changes only the order of the error's contributor list.
+///
+/// # Errors
+///
+/// Returns the first [`HarvestBuilderError`] of the checks above.
 pub fn validate_activity_rate_limits<'a>(
     activities: impl IntoIterator<Item = &'a crate::info::ActivityInfo>,
 ) -> Result<(), HarvestBuilderError> {
