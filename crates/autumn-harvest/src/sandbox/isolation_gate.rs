@@ -252,9 +252,13 @@ mod tests {
 
     /// Tests that check for root, but are not `root_` tests.
     ///
-    /// `the_process_limit_holds_without_root` skips as root on purpose. The
-    /// non-root job runs it, and a `root_` test covers a root worker.
-    const ALLOWED: [&str; 1] = ["the_process_limit_holds_without_root"];
+    /// Each one skips as root on purpose, and the non-root job runs it.
+    /// `the_process_limit_holds_without_root` has a `root_` twin. The
+    /// budget of a pivot adds processes only under a non-root worker.
+    const ALLOWED: [&str; 2] = [
+        "the_process_limit_holds_without_root",
+        "a_pivot_keeps_the_process_budget_without_root",
+    ];
 
     /// Whether `body` holds `ident` as a whole identifier.
     fn mentions(body: &str, ident: &str) -> bool {

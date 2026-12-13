@@ -20,15 +20,17 @@
 //! - a dedicated uid and gid when the executor runs as root, or else a new
 //!   user namespace, so the process limit counts only this run;
 //! - with [`ExecOptions::fs`], a private mount namespace that hides paths, or
-//!   a new root. See [`FsIsolation`].
+//!   a new root. See [`FsIsolation`];
+//! - with a new root, a PID namespace and a procfs that shows only the run.
+//!   The kill of the run then kills each of its processes.
 //!
 //! With [`ExecOptions::cgroup_root`], each run also gets its own cgroup. It
 //! bounds the CPU time of the whole run, and the end of the run kills each
 //! process in it.
 //!
-//! Without a cgroup, a process that calls `setsid` leaves the group, and the
-//! host executor cannot kill it. On a root host, concurrent runs share the uid `nobody`
-//! unless `run_as` names another. Inside a microVM, neither matters: the
+//! Without a cgroup or a new root, a process that calls `setsid` leaves the
+//! group, and the host executor cannot kill it. On a root host, concurrent
+//! runs share the uid `nobody` unless `run_as` names another. Inside a microVM, neither matters: the
 //! microVM ends after one run.
 
 use std::io::{self, Read as _, Write as _};
@@ -51,6 +53,7 @@ use super::outcome::{
     MAX_SKIP_REASON_BYTES, MISSING_OUTPUT_REASON, NOT_A_DIRECTORY_REASON, OutputFile, RunStatus,
     SandboxOutcome, SkippedOutput,
 };
+use super::pid_ns::{self, EXTRA_PROCESSES, InitReport, PIDNS_FAILED};
 use super::policy::{IsolationLevel, NetworkPolicy, SandboxLimits};
 use super::request::ExecPlan;
 use super::runtime::BoxFuture;
@@ -187,20 +190,9 @@ pub async fn execute_plan(
     write_files(work.path(), plan, run_as)?;
     work.hand_over(run_as)?;
 
-    let fs = fs_plan(options, &mut work, plan)?;
-    let setup = ChildSetup::new(
-        plan,
-        run_as,
-        cgroup.as_ref().map(|cgroup| cgroup.procs.as_raw_fd()),
-        fs,
-    );
-    let started = Instant::now();
-    let mut child = command(plan, work.path(), setup)
-        .spawn()
-        .map_err(|e| spawn_error(&plan.argv[0], &e))?;
-    let group = child.id().and_then(|pid| i32::try_from(pid).ok());
-    // A dropped run future kills the whole group, not only the main process.
-    let mut guard = GroupGuard(group);
+    let procs = cgroup.as_ref().map(|cgroup| cgroup.procs.as_raw_fd());
+    let (started, mut child, mut guard) = spawn_run(plan, options, run_as, procs, &mut work)?;
+    let group = guard.group;
 
     let stdin = plan.stdin.clone();
     if let Some(mut pipe) = child.stdin.take() {
@@ -228,7 +220,7 @@ pub async fn execute_plan(
     // Kill the group in every case: background processes must not outlive
     // the run, hold the pipes, or keep using the CPU. The cgroup also holds
     // each process that left the group.
-    if let Some(group) = guard.0.take() {
+    if let Some(group) = guard.group.take() {
         kill_group(group);
     }
     if let Some(cgroup) = &cgroup {
@@ -243,6 +235,11 @@ pub async fn execute_plan(
             other
         }
     };
+    // A worker that is PID 1, or a subreaper, adopts the init of a killed
+    // run. Without this wait, each such run leaves a zombie.
+    if let Some(init) = guard.init.take() {
+        pid_ns::reap_init(init, None).await;
+    }
     let duration = started.elapsed();
     let (stdout, stderr) = tokio::join!(stdout.finish(), stderr.finish());
     let cleaned = match cgroup.as_mut() {
@@ -306,6 +303,43 @@ enum End {
     CpuSpent,
     /// The run cgroup could not report its CPU time.
     CpuUnknown(String),
+}
+
+/// Spawn the code of `plan`, and guard its process group.
+///
+/// Returns the start time, the main process and the guard. A dropped run
+/// future kills the whole group, not only the main process.
+fn spawn_run(
+    plan: &ExecPlan,
+    options: &ExecOptions,
+    run_as: Option<(u32, u32)>,
+    procs: Option<libc::c_int>,
+    work: &mut WorkDir,
+) -> Result<(Instant, tokio::process::Child, GroupGuard), SandboxError> {
+    let fs = fs_plan(options, work, plan)?;
+    let report = fs
+        .as_ref()
+        .is_some_and(FsPlan::needs_pid_namespace)
+        .then(InitReport::new)
+        .transpose()?;
+    let setup = ChildSetup::new(
+        plan,
+        run_as,
+        procs,
+        fs,
+        report.as_ref().map(InitReport::write_fd),
+    );
+    let started = Instant::now();
+    let child = command(plan, work.path(), setup)
+        .spawn()
+        .map_err(|e| spawn_error(&plan.argv[0], &e))?;
+    let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+    // The pid of the init is sure only while the relay runs. After its exit,
+    // the relay has reaped the init, so nothing is left to reap.
+    let init = report
+        .and_then(InitReport::into_init)
+        .filter(|_| group.is_some_and(|relay| !has_exited(relay)));
+    Ok((started, child, GroupGuard { group, init }))
 }
 
 /// A pidfd of `pid`. It becomes readable when the process exits, and it
@@ -679,12 +713,34 @@ fn release_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
 /// Kills a process group when the run future is dropped. The run takes the
 /// group out after its own kill, because the id can be reused after the
 /// main process is reaped.
-struct GroupGuard(Option<i32>);
+///
+/// It also holds the pidfd of a pivot init. A drop reaps that init on a
+/// blocking task, because the kill makes it an orphan of this process.
+struct GroupGuard {
+    group: Option<i32>,
+    init: Option<OwnedFd>,
+}
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        if let Some(group) = self.0.take() {
+        let group = self.group.take();
+        let init = self.init.take();
+        // Open the pidfd of the relay before the kill. The relay is not reaped
+        // yet, so its pid is sure.
+        let reap = init
+            .zip(tokio::runtime::Handle::try_current().ok())
+            .map(|(init, runtime)| {
+                let relay = {
+                    let _context = runtime.enter();
+                    group.and_then(open_pidfd)
+                };
+                (runtime, init, relay)
+            });
+        if let Some(group) = group {
             kill_group(group);
+        }
+        if let Some((runtime, init, relay)) = reap {
+            drop(runtime.spawn(pid_ns::reap_init(init, relay)));
         }
     }
 }
@@ -698,8 +754,14 @@ pub(super) fn spawn_error(command: &str, err: &io::Error) -> SandboxError {
                 .into(),
         ),
         Some(FS_FAILED) => SandboxError::Unavailable(
-            "the options ask for a private file system, and this host does not allow the mount \
-             namespace or one of its mounts; the run fails closed"
+            "the options ask for a private file system. This host does not allow the mount \
+             namespace or one of its mounts, such as the procfs of a new root. The run fails \
+             closed"
+                .into(),
+        ),
+        Some(PIDNS_FAILED) => SandboxError::Unavailable(
+            "the options ask for a new root with a private /proc, and this host does not allow \
+             a PID namespace; the run fails closed"
                 .into(),
         ),
         Some(CGROUP_FAILED) => SandboxError::Unavailable(
@@ -747,12 +809,17 @@ struct ChildSetup {
     file_bytes: libc::rlim_t,
     open_files: libc::rlim_t,
     processes: libc::rlim_t,
+    /// The relay and the init of a PID namespace. Under a non-root worker
+    /// they have the uid of the code, so its process limit adds them.
+    extra_processes: libc::rlim_t,
     /// The soft and hard stack limits of the child.
     stack: Option<(libc::rlim_t, libc::rlim_t)>,
     /// The uid and gid of the executor, for the map of its user namespace.
     ids: (u32, u32),
     /// The private file system, or `None` for the file system of the worker.
     fs: Option<FsPlan>,
+    /// The end of the [`InitReport`] of a PID namespace, or -1.
+    init_report: libc::c_int,
 }
 
 impl ChildSetup {
@@ -761,6 +828,7 @@ impl ChildSetup {
         run_as: Option<(u32, u32)>,
         cgroup_procs: Option<i32>,
         fs: Option<FsPlan>,
+        init_report: Option<libc::c_int>,
     ) -> Self {
         let limits = &plan.limits;
         Self {
@@ -774,10 +842,19 @@ impl ChildSetup {
             file_bytes: limits.max_file_bytes,
             open_files: libc::rlim_t::from(limits.max_open_files),
             processes: libc::rlim_t::from(limits.max_processes),
+            // SAFETY: geteuid has no preconditions.
+            extra_processes: if fs.as_ref().is_some_and(FsPlan::needs_pid_namespace)
+                && unsafe { libc::geteuid() } != 0
+            {
+                libc::rlim_t::from(EXTRA_PROCESSES)
+            } else {
+                0
+            },
             stack: stack_hard_limit().map(|hard| (child_stack_limit(hard), hard)),
             // SAFETY: geteuid and getegid have no preconditions.
             ids: unsafe { (libc::geteuid(), libc::getegid()) },
             fs,
+            init_report: init_report.unwrap_or(-1),
         }
     }
 
@@ -830,7 +907,18 @@ impl ChildSetup {
             // The mounts need the rights of the executor, so they run before
             // the code uid below.
             if let Some(fs) = &self.fs {
+                // The procfs of a pivot needs a mount from the new PID
+                // namespace. So its first process makes the mounts, and it
+                // then starts the code as its child.
+                let init = if fs.needs_pid_namespace() {
+                    Some(pid_ns::enter(self.init_report)?)
+                } else {
+                    None
+                };
                 fs.apply((!self.root).then_some(self.ids))?;
+                if let Some(init) = init {
+                    init.start()?;
+                }
             }
             set_limit(libc::RLIMIT_CORE, 0, 0)?;
             set_limit(
@@ -849,7 +937,8 @@ impl ChildSetup {
             // Linux counts processes per uid in each user namespace, from
             // 5.14 on. So the limit is exact for a dedicated uid, and for a
             // non-root run in its own user namespace.
-            set_limit(libc::RLIMIT_NPROC, self.processes, self.processes)?;
+            let processes = self.processes.saturating_add(self.extra_processes);
+            set_limit(libc::RLIMIT_NPROC, processes, processes)?;
             if let Some((uid, gid)) = self.run_as
                 && (libc::setgroups(0, std::ptr::null()) != 0
                     || libc::setgid(gid) != 0
@@ -953,19 +1042,41 @@ pub(crate) fn hard_limit(resource: Resource) -> Option<libc::rlim_t> {
 /// child cannot raise it. Each run with such a limit would fail at
 /// `setrlimit`, and a retry cannot help.
 pub fn check_limits(max: &SandboxLimits) -> Result<(), SandboxError> {
+    check_limits_for(max, &ExecOptions::default())
+}
+
+/// [`check_limits`] for runs with `options`.
+///
+/// A pivot adds a relay and an init. Under a non-root worker, they count
+/// against the process limit of the code, so the check adds them.
+///
+/// # Errors
+///
+/// As for [`check_limits`].
+pub fn check_limits_for(max: &SandboxLimits, options: &ExecOptions) -> Result<(), SandboxError> {
+    // SAFETY: geteuid has no preconditions.
+    let extra = if options.fs.needs_root() && unsafe { libc::geteuid() } != 0 {
+        EXTRA_PROCESSES
+    } else {
+        0
+    };
     check_limits_with(
         max,
         can_raise_hard_limits(),
         crate::sandbox::firecracker::jailer::host_nr_open(),
+        extra,
         hard_limit,
     )
 }
 
 /// [`check_limits`] with the facts of a worker, so a test can set them.
+/// `extra` is the number of processes that the setup adds to the uid of the
+/// code.
 fn check_limits_with(
     max: &SandboxLimits,
     raise: bool,
     nr_open: u64,
+    extra: u32,
     hard: impl Fn(Resource) -> Option<libc::rlim_t>,
 ) -> Result<(), SandboxError> {
     let open_files = u64::from(max.max_open_files);
@@ -995,7 +1106,7 @@ fn check_limits_with(
         (
             "max_processes",
             libc::RLIMIT_NPROC,
-            u64::from(max.max_processes),
+            u64::from(max.max_processes.saturating_add(extra)),
         ),
     ] {
         // getrlimit does not fail for these resources. A failure leaves the
@@ -1860,7 +1971,7 @@ mod tests {
     fn each_limit_must_fit_the_hard_limit_of_the_worker() {
         let max = SandboxPolicy::default().max_limits;
         let roomy = |_: Resource| Some(libc::RLIM_INFINITY);
-        check_limits_with(&max, false, 1 << 20, roomy).unwrap();
+        check_limits_with(&max, false, 1 << 20, 0, roomy).unwrap();
         // Each hard value that the child sets, one over the worker limit.
         for (resource, field, hard) in [
             (libc::RLIMIT_CPU, "cpu_seconds", max.cpu_seconds + 1),
@@ -1882,19 +1993,39 @@ mod tests {
             ),
         ] {
             let tight = |r: Resource| Some(if r == resource { hard - 1 } else { u64::MAX });
-            let err = check_limits_with(&max, false, 1 << 20, tight).expect_err(field);
+            let err = check_limits_with(&max, false, 1 << 20, 0, tight).expect_err(field);
             assert!(
                 matches!(&err, SandboxError::Config(m) if m.contains(field)),
                 "{err:?}"
             );
             // Root with CAP_SYS_RESOURCE raises the hard limit.
-            check_limits_with(&max, true, 1 << 20, tight).unwrap();
+            check_limits_with(&max, true, 1 << 20, 0, tight).unwrap();
             let exact = |r: Resource| Some(if r == resource { hard } else { u64::MAX });
-            check_limits_with(&max, false, 1 << 20, exact).unwrap();
+            check_limits_with(&max, false, 1 << 20, 0, exact).unwrap();
         }
+        // The relay and the init of a pivot need two more processes.
+        let nproc = u64::from(max.max_processes);
+        let exact = |r: Resource| {
+            Some(if r == libc::RLIMIT_NPROC {
+                nproc
+            } else {
+                u64::MAX
+            })
+        };
+        let err = check_limits_with(&max, false, 1 << 20, EXTRA_PROCESSES, exact)
+            .expect_err("the pivot adds two");
+        assert!(matches!(&err, SandboxError::Config(m) if m.contains("max_processes")));
+        let room = |r: Resource| {
+            Some(if r == libc::RLIMIT_NPROC {
+                nproc + 2
+            } else {
+                u64::MAX
+            })
+        };
+        check_limits_with(&max, false, 1 << 20, EXTRA_PROCESSES, room).unwrap();
         // No one can pass fs.nr_open.
         let nr_open = u64::from(max.max_open_files) - 1;
-        let err = check_limits_with(&max, true, nr_open, roomy).expect_err("nr_open");
+        let err = check_limits_with(&max, true, nr_open, 0, roomy).expect_err("nr_open");
         assert!(matches!(&err, SandboxError::Config(m) if m.contains("nr_open")));
     }
 
