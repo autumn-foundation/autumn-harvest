@@ -19,6 +19,9 @@ SQLite.
   open, so an older file gets it. Each term of the count seeks on an index
   with the state, so a tick does not read the closed history of the type.
   `operator::count` now scans this index, not the table.
+  The index is not partial. A partial `RUNNING` index would stop serving
+  the count once issue #2938 adds `PAUSED`. Each insert and each state
+  change updates it. The first open of an older file builds it once.
 - **Ledger.** The census holds the new statement and the new index. It
   also gains the three `harvest_start_throttle` statements of
   `runtime/open.toml`, which the plan of the count reads. The plan pages
