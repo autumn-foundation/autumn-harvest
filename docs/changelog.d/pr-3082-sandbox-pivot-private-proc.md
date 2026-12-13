@@ -28,7 +28,7 @@ No API change, no `WorkflowEvent` change and no migration. Design:
 `a_pivot_proc_is_nosuid_nodev_noexec`,
 `root_a_pivot_proc_hides_the_kernel_controls`,
 `a_cancel_stops_each_process_of_a_pivot_run`,
-`a_pivot_keeps_the_process_budget_of_the_code`,
+`a_pivot_keeps_the_process_budget_without_root`,
 `a_pivot_keeps_the_exit_status_of_the_code`,
 `a_pivot_runs_cargo_through_the_rustup_proxies` (`cargo build`, `cargo
 test` with a doc test and `cargo clippy`), and the relay and init tests.

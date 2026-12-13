@@ -281,6 +281,21 @@ mod tests {
 
     use super::*;
 
+    /// Enter a user namespace under a non-root worker, as a run does.
+    ///
+    /// # Safety
+    ///
+    /// Call it only between fork and exec.
+    unsafe fn enter_user_namespace() -> io::Result<()> {
+        // SAFETY: geteuid and unshare are async-signal-safe system calls.
+        unsafe {
+            if libc::geteuid() != 0 && libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     /// Run `sh -c code` as the third process of a new PID namespace.
     fn spawn(code: &str) -> io::Result<std::process::Output> {
         let mut command = Command::new("/bin/sh");
@@ -292,9 +307,7 @@ mod tests {
         // SAFETY: the closure makes async-signal-safe system calls only.
         unsafe {
             command.pre_exec(|| {
-                if libc::geteuid() != 0 && libc::unshare(libc::CLONE_NEWUSER) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                enter_user_namespace()?;
                 enter()?.start()
             });
         }
@@ -358,9 +371,7 @@ mod tests {
         // SAFETY: the closure makes async-signal-safe system calls only.
         unsafe {
             command.pre_exec(|| {
-                if libc::geteuid() != 0 && libc::unshare(libc::CLONE_NEWUSER) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                enter_user_namespace()?;
                 let init = enter()?;
                 init.start()?;
                 Err(io::Error::from_raw_os_error(libc::EDOM))

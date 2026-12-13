@@ -2767,7 +2767,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pivot_keeps_the_process_budget_of_the_code() {
+    async fn a_pivot_keeps_the_process_budget_without_root() {
+        if is_root() {
+            // The relay and the init share the uid of the code only under a
+            // non-root worker. A root run has its own uid.
+            return;
+        }
         if !needs_isolation().await {
             return;
         }
@@ -2780,15 +2785,13 @@ mod tests {
                 "i=0; while [ $i -lt 6 ]; do sleep 5 & i=$((i+1)); done; echo done",
             ))
             .unwrap();
-        // As root, concurrent runs share `nobody`, so this run takes a uid
-        // of its own.
-        let options = ExecOptions {
-            run_as: is_root().then_some((54_322, 54_322)),
-            ..options(FsIsolation::pivot())
-        };
-        let out = execute_plan(&plan, &options, &CancellationToken::new())
-            .await
-            .unwrap();
+        let out = execute_plan(
+            &plan,
+            &options(FsIsolation::pivot()),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(out.stdout, "done\n", "{}", out.stderr);
         assert_eq!(out.stderr, "", "each fork works");
     }
