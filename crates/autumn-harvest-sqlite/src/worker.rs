@@ -710,7 +710,8 @@ struct HandlerRun {
 ///
 /// Each heartbeat carries its send time. A body that blocks in a poll delivers
 /// its heartbeats late. The watchdog and the silent check use the send times,
-/// so the late drain does not hide a silent span.
+/// so the late drain does not hide a silent span. A silent span drops a
+/// pending body at once.
 ///
 /// It also returns the LLM calls that the body recorded on its context
 /// (issue #2275). The finalize writes them only for a completion.
@@ -765,7 +766,9 @@ async fn run_handler(
             Ok(Poll::Ready(result)) => Poll::Ready(Some(result)),
             Err(payload) => Poll::Ready(Some(panicked(payload))),
             Ok(Poll::Pending) => {
-                if watchdog.as_mut().is_some_and(|dog| dog.fired(cx)) {
+                // A silent span ends the attempt at once. A later heartbeat
+                // does not keep it alive.
+                if *gapped || watchdog.as_mut().is_some_and(|dog| dog.fired(cx)) {
                     Poll::Ready(None)
                 } else {
                     Poll::Pending
@@ -1019,8 +1022,8 @@ fn run_ledger_body(
 /// heartbeat wakes the drive, and the watchdog moves at once.
 ///
 /// Returns the send time of each heartbeat, in arrival order. A body that
-/// blocks after a heartbeat delivers it late, so the drain must not read the
-/// time of the drain as the time of the heartbeat.
+/// blocks after a heartbeat delivers it late. So the time of the drain is not
+/// the time of the heartbeat.
 fn persist_heartbeats(
     conn: &Connection,
     task_id: &str,

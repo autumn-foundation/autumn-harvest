@@ -372,3 +372,26 @@ async fn a_heartbeat_before_a_block_does_not_hide_the_silent_span() {
 async fn a_heartbeat_after_a_block_does_not_hide_the_silent_span() {
     assert_eq!(run_stalled(false).await, "timed out Heartbeat");
 }
+
+/// A body that goes silent, then beats again, stops at once. Its later
+/// heartbeats do not keep the timed-out attempt alive.
+#[tokio::test]
+async fn a_silent_span_stops_a_body_that_beats_again() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&stalled_wf_info());
+    rt.register_activity_with_context(&stalled_spec(), |ctx, _input| {
+        Box::pin(async move {
+            std::thread::sleep(Duration::from_millis(150));
+            loop {
+                ctx.heartbeat(json!("alive")).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    });
+    let exec = rt.start_workflow("stalled_wf", json!(1)).unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(10), rt.run_until_blocked(exec))
+        .await
+        .expect("the silent attempt stops")
+        .unwrap();
+    assert_completed(&state, &json!("timed out Heartbeat"), "");
+}
