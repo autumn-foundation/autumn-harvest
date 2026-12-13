@@ -1104,7 +1104,8 @@ mod undo {
     }
 
     /// A durable agent with the confined sandbox, the read tool and the
-    /// pause tool, under a ceiling of `Shadow`.
+    /// pause tool, under a ceiling of `Enforce`. Phase 3 acts only under
+    /// `Enforce` (issue #3052).
     fn harness(model: Arc<ScriptedModel>, store: WorkspaceStore) -> AgentHarness {
         harness_with(model, store, AgentProfile::new("coder"))
     }
@@ -1117,7 +1118,7 @@ mod undo {
     ) -> AgentHarness {
         let (tool, _runs) = sandbox();
         let mut profile = profile.workspace();
-        profile.reversibility = Some(RevMode::Shadow);
+        profile.reversibility = Some(RevMode::Enforce);
         AgentHarness::new(model)
             .tool(tool)
             .tool(read_tool())
@@ -1125,19 +1126,33 @@ mod undo {
             .policy(Arc::new(ToolRules::new().tool("pause", Rule::Ask)))
             .workspace(store)
             .agent(profile)
-            .reversibility_ceiling(RevMode::Shadow)
+            .reversibility_ceiling(RevMode::Enforce)
             .expect("the ceiling is allowed")
     }
 
     /// Send `text`, and wait until the op waits on the pause. Returns the
     /// approval signal.
+    ///
+    /// The table of `Enforce` can ask for a sandbox call first. Each such
+    /// wait is approved, so the op reaches the pause. Each pause call id
+    /// starts with `p`.
     async fn until_paused(rt: &mut SqliteRuntime, agent: &AgentId, text: Option<&str>) -> String {
         if let Some(text) = text {
             sqlite::send(rt, agent, &AgentOp::message(text), None).unwrap();
         }
-        match sqlite::drive(rt, agent).await.unwrap() {
-            Some(RunState::WaitingSignal(signal)) if signal.starts_with("tool_approval:") => signal,
-            other => panic!("the op waits on the pause, got {other:?}"),
+        loop {
+            let signal = match sqlite::drive(rt, agent).await.unwrap() {
+                Some(RunState::WaitingSignal(signal)) if signal.starts_with("tool_approval:") => {
+                    signal
+                }
+                other => panic!("the op waits on the pause, got {other:?}"),
+            };
+            let call = signal.rsplit(':').next().unwrap_or_default();
+            if call.starts_with('p') {
+                return signal;
+            }
+            let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+            sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
         }
     }
 
@@ -1164,9 +1179,17 @@ mod undo {
         sqlite::decide(rt, exec, signal, &no).unwrap();
     }
 
-    /// Drive the agent until it is idle, and read its state.
+    /// Drive the agent until it is idle, and read its state. The table of
+    /// `Enforce` can ask for a later call, so each approval wait is
+    /// approved.
     async fn idle(rt: &mut SqliteRuntime, agent: &AgentId) -> AgentState {
-        sqlite::drive(rt, agent).await.unwrap();
+        while let Some(RunState::WaitingSignal(signal)) = sqlite::drive(rt, agent).await.unwrap() {
+            if !signal.starts_with("tool_approval:") {
+                break;
+            }
+            let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+            sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+        }
         sqlite::state(rt, agent).await.unwrap().unwrap()
     }
 

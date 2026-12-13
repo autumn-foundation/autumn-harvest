@@ -904,7 +904,8 @@ A struct literal breaks each time a field is added.
 
 ### Undo a call of a live run (issue #3045)
 
-A run that passed the phase 3 patch can undo a call while it is live. The
+An `Enforce` run that passed the phase 3 patch can undo a call while it is
+live. A `Shadow` run reads no undo signal (issue #3052). The
 signal is `reversibility::undo_signal(round, position, call_id)`, which
 gives `tool_undo:<round>:<position>:<call_id>`. The round and the position
 place the call in the run tree, as for an approval. The payload is an
@@ -4647,6 +4648,12 @@ agent kind before any behaviour changes. The
 [gate of the phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
 lists what phase 1 ships.
 
+`Shadow` still only records under the phase 3 patch (issue #3052). It
+schedules no capture and sends no guarded write, so each call mints no
+token. It keeps no registry, so it compensates nothing and reads no
+`tool_undo`. Its classes keep the clamp, so its counters equal those of
+phase 2.
+
 **The ceilings.** `AgentHarness::reversibility_ceiling` accepts `Off`,
 `Shadow` and `Enforce`. Phase 1 refused `Enforce`, because outcome kinds
 first exist in phase 2. Issue #3031 lifted that refusal when the phase 2
@@ -5004,8 +5011,9 @@ writes.
 
 ### Live undo and the registry (phase 3)
 
-A run that passed the phase 3 patch keeps a registry of each call whose
-recorded outcome holds an undo token (issue #3041). The workflow rebuilds
+An `Enforce` run that passed the phase 3 patch keeps a registry of each
+call whose recorded outcome holds an undo token (issue #3041). A `Shadow`
+run keeps none (issue #3052). The workflow rebuilds
 it from history, so nothing new is recorded for it.
 
 - Undo one call of a live run with the signal
@@ -5321,10 +5329,10 @@ an older call gets `unit_committed`.
 
 Until phase 3 the harness read each class below `Irreversible` as
 `Irreversible`, unless its basis was `HarnessVerified` (issue #3052).
-Phase 3 lifts that clamp in a run that passed the patch
+Phase 3 lifts that clamp in an `Enforce` run that passed the patch
 `agent_reversibility_compensation`, on a worker whose undo window is above
-zero. Any other run keeps the clamp, so it records the same bytes as
-before. Section 5.5 of
+zero. Any other run keeps the clamp, a `Shadow` run included, so it
+records the same bytes as before. Section 5.5 of
 [DESIGN-2972-3-compensation.md](design/DESIGN-2972-3-compensation.md#55-memory-compensation-and-legacy-keys)
 records the rules as built.
 

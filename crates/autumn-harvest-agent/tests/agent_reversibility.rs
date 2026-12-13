@@ -2312,9 +2312,11 @@ mod table_layer {
         /// call commits unit 1. Each later call asks under the pivot rule,
         /// and its assumed or real approval opens the next unit (issue
         /// #3002). The table or the app already asks for each of them, so
-        /// none counts in `pivot_asks`. Each shared call that declares
-        /// `Clean` and runs with no token is a violation (R19, issue #3052).
-        /// The read `lookup` claims no undo, so three calls violate.
+        /// none counts in `pivot_asks`.
+        ///
+        /// Phase 3 acts only under `Enforce` (issue #3052). A `Shadow` run
+        /// reads its classes under the clamp, so the R19 rule of the lift
+        /// counts no violation here. `enforce_run` keeps that case.
         #[tokio::test(flavor = "multi_thread")]
         async fn reachable_cells_record_would_be_decisions() {
             let dir = tempfile::tempdir().unwrap();
@@ -2335,7 +2337,6 @@ mod table_layer {
                     },
                     "shadow_starts": 1,
                     "units": 4,
-                    "violations": 3,
                 }),
                 "{output}"
             );
@@ -7238,6 +7239,9 @@ mod enforce_ceiling {
 
 /// The capture of a before-image (issue #3036, phase 3 record sections 5.4
 /// and 6).
+///
+/// Phase 3 acts only under `Enforce` (issue #3052). So each case that
+/// captures runs there, and a `Shadow` case checks that nothing is captured.
 #[cfg(feature = "sqlite")]
 mod capture {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -7548,16 +7552,17 @@ mod capture {
     /// the target loses nothing. The resumed run reads the recorded
     /// capture, with the state before the write, and never captures again.
     /// A capture inside the call would have read the state after the write
-    /// (O10).
+    /// (O10). Phase 3 captures only under `Enforce` (issue #3052).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_capture_is_recorded_before_dispatch_and_survives_a_crash_after_execute() {
         let (_dir, db) = fresh_db();
         let captor = Captor::new(Mode::HangAfterWrite);
         let script = model();
         let exec = {
-            let worker = harness_on(Arc::clone(&script), &captor, RevMode::Shadow, Rule::Allow);
+            let worker = harness_on(Arc::clone(&script), &captor, RevMode::Enforce, Rule::Allow);
             let mut rt = runtime(&db, worker);
-            let exec = sqlite::start(&mut rt, &task(Some(RevMode::Shadow))).unwrap();
+            let exec = sqlite::start(&mut rt, &task(Some(RevMode::Enforce))).unwrap();
+            approve_waits(&mut rt, exec).await;
             // The tool writes the target, then hangs. Dropping the drive
             // leaves its task running, as a crash of the process does.
             let drive = tokio::time::timeout(Duration::from_secs(2), rt.run_until_blocked(exec));
@@ -7569,7 +7574,7 @@ mod capture {
 
         // A new process opens the database, reclaims the call and resumes.
         captor.set_mode(Mode::Plain);
-        let worker = harness_on(script, &captor, RevMode::Shadow, Rule::Allow);
+        let worker = harness_on(script, &captor, RevMode::Enforce, Rule::Allow);
         let mut rt: SqliteRuntime = runtime(&db, worker);
         let state = rt.run_until_blocked(exec).await.unwrap();
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
@@ -7612,30 +7617,65 @@ mod capture {
             "{}",
             called[0]
         );
-        assert_replays(harness(&captor, RevMode::Shadow, Rule::Allow), exec, events).await;
+        assert_replays(
+            harness(&captor, RevMode::Enforce, Rule::Allow),
+            exec,
+            events,
+        )
+        .await;
+    }
+
+    /// Approve each approval wait that `exec` meets before the tool call
+    /// starts, such as the table Ask of `Enforce`. The drive stops short of
+    /// the call, so a hanging call is not driven here.
+    async fn approve_waits(rt: &mut SqliteRuntime, exec: ExecutionId) {
+        let drive = tokio::time::timeout(Duration::from_secs(2), rt.run_until_blocked(exec));
+        if let Ok(Ok(RunState::WaitingSignal(signal))) = drive.await {
+            assert!(signal.starts_with("tool_approval:"), "{signal}");
+            sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+        }
     }
 
     /// Issue #3036. A capture that fails runs nothing. The call ends as
-    /// `NoEffect`, and the model reads a fixed refusal.
+    /// `NoEffect`, and the model reads a fixed refusal. Only `Enforce`
+    /// captures (issue #3052).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_capture_runs_nothing() {
         let (_dir, db) = fresh_db();
         let captor = Captor::new(Mode::FailingCapture);
-        for ceiling in [RevMode::Shadow, RevMode::Enforce] {
-            let worker = harness(&captor, ceiling, Rule::Allow);
-            let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
-            assert_eq!(captor.executed(), 0, "{ceiling:?}");
-            assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
-            assert_eq!(scheduled_count(&events, EFFECT), 0, "{ceiling:?}");
-            let captured = outputs(&events, CAPTURE);
-            assert_eq!(
-                captured,
-                [json!({"kind": "refused", "code": "capture_failed"})],
-                "{ceiling:?}"
-            );
-            assert!(results[0].contains("capture_failed"), "{results:?}");
-            assert_replays(harness(&captor, ceiling, Rule::Allow), exec, events).await;
-        }
+        let ceiling = RevMode::Enforce;
+        let worker = harness(&captor, ceiling, Rule::Allow);
+        let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
+        assert_eq!(captor.executed(), 0, "{ceiling:?}");
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
+        assert_eq!(scheduled_count(&events, EFFECT), 0, "{ceiling:?}");
+        let captured = outputs(&events, CAPTURE);
+        assert_eq!(
+            captured,
+            [json!({"kind": "refused", "code": "capture_failed"})],
+            "{ceiling:?}"
+        );
+        assert!(results[0].contains("capture_failed"), "{results:?}");
+        assert_replays(harness(&captor, ceiling, Rule::Allow), exec, events).await;
+    }
+
+    /// Issue #3052. `Shadow` only records under the phase 3 patch. The run
+    /// schedules no capture, so a capture that would fail refuses nothing.
+    /// The call takes the plain path of phase 2, and the tool runs once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_a_failed_capture_refuses_nothing() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::FailingCapture);
+        let worker = harness(&captor, RevMode::Shadow, Rule::Allow);
+        let (exec, results, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        assert_eq!(scheduled_count(&events, CAPTURE), 0);
+        assert_eq!(scheduled_count(&events, EFFECT), 0);
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 1);
+        assert_eq!((captor.classified(), captor.executed()), (0, 1));
+        assert_eq!(captor.state(), 7, "the write landed");
+        assert!(!results[0].contains("capture_failed"), "{results:?}");
+        assert_replays(harness(&captor, RevMode::Shadow, Rule::Allow), exec, events).await;
     }
 
     /// Issue #3036, lesson (a). A capture that does not fit the cap runs
@@ -7648,11 +7688,11 @@ mod capture {
         for (cap, bytes) in cases {
             let (_dir, db) = fresh_db();
             let captor = Captor::new(Mode::Huge(bytes));
-            let mut worker = harness(&captor, RevMode::Shadow, Rule::Allow);
+            let mut worker = harness(&captor, RevMode::Enforce, Rule::Allow);
             if cap > 0 {
                 worker = worker.max_result_bytes(cap);
             }
-            let (_, results, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+            let (_, results, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
             assert_eq!(captor.executed(), 0, "cap {cap}");
             assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "cap {cap}");
             assert_eq!(scheduled_count(&events, EFFECT), 0, "cap {cap}");
@@ -7671,8 +7711,8 @@ mod capture {
     async fn a_workspace_tool_gets_no_capture() {
         let (_dir, db) = fresh_db();
         let captor = Captor::new(Mode::Workspace);
-        let worker = harness(&captor, RevMode::Shadow, Rule::Allow);
-        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+        let worker = harness(&captor, RevMode::Enforce, Rule::Allow);
+        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
         assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
         assert_eq!(scheduled_count(&events, CAPTURE), 0);
         assert_eq!(captor.classified(), 0);
@@ -7711,8 +7751,8 @@ mod capture {
     async fn the_capture_runs_after_the_approval_gate() {
         let (_dir, db) = fresh_db();
         let captor = Captor::new(Mode::Plain);
-        let mut rt = runtime(&db, harness(&captor, RevMode::Shadow, Rule::Ask));
-        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Shadow))).unwrap();
+        let mut rt = runtime(&db, harness(&captor, RevMode::Enforce, Rule::Ask));
+        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Enforce))).unwrap();
         let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
             panic!("the run waits on its approval");
         };
@@ -7727,7 +7767,7 @@ mod capture {
         assert_eq!(captor.state(), 9);
         let events = rt.load_history(exec).unwrap();
         assert_eq!(scheduled_count(&events, CAPTURE), 1);
-        assert_replays(harness(&captor, RevMode::Shadow, Rule::Ask), exec, events).await;
+        assert_replays(harness(&captor, RevMode::Enforce, Rule::Ask), exec, events).await;
     }
 
     /// Issue #3036. A durable agent op reads the phase 3 patch at its start,
@@ -7739,8 +7779,8 @@ mod capture {
         let (_dir, db) = fresh_db();
         let captor = Captor::new(Mode::Plain);
         let mut profile = AgentProfile::new("captor");
-        profile.reversibility = Some(RevMode::Shadow);
-        let worker = harness(&captor, RevMode::Shadow, Rule::Allow).agent(profile);
+        profile.reversibility = Some(RevMode::Enforce);
+        let worker = harness(&captor, RevMode::Enforce, Rule::Allow).agent(profile);
         let mut rt = runtime(&db, worker);
         let agent = AgentId::new("captor", "acct-1").unwrap();
         sqlite::send(
@@ -7750,7 +7790,14 @@ mod capture {
             None,
         )
         .unwrap();
-        sqlite::drive(&mut rt, &agent).await.unwrap();
+        // The table of `Enforce` asks for the write first.
+        if let Some(RunState::WaitingSignal(signal)) = sqlite::drive(&mut rt, &agent).await.unwrap()
+        {
+            assert!(signal.starts_with("tool_approval:"), "{signal}");
+            let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+            sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+            sqlite::drive(&mut rt, &agent).await.unwrap();
+        }
         let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
         let events = rt.load_history(exec).unwrap();
         assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
@@ -7766,6 +7813,9 @@ mod capture {
 
 /// Guarded writes through `agent_tool_effect` (issue #3037, phase 3 record
 /// sections 4, 5.4 and 6).
+///
+/// Phase 3 acts only under `Enforce` (issue #3052). So each case that
+/// sends a guarded write runs there.
 #[cfg(feature = "sqlite")]
 mod effect {
     use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -8030,9 +8080,15 @@ mod effect {
     async fn an_old_fleet_never_runs_a_request_with_a_precondition() {
         let (_dir, db) = fresh_db();
         let tool = Guarded::new(Echo::Same);
-        let mut rt = old_fleet(&db, harness(&tool, RevMode::Shadow));
-        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Shadow))).unwrap();
-        let drive = rt.run_until_blocked(exec).await;
+        let mut rt = old_fleet(&db, harness(&tool, RevMode::Enforce));
+        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Enforce))).unwrap();
+        // The table of `Enforce` asks for the write first.
+        let mut drive = rt.run_until_blocked(exec).await;
+        if let Ok(autumn_harvest_sqlite::RunState::WaitingSignal(signal)) = &drive {
+            let approve = &autumn_harvest_agent::Approval::Approve;
+            sqlite::decide(&mut rt, exec, signal, approve).unwrap();
+            drive = rt.run_until_blocked(exec).await;
+        }
         let err = drive.expect_err("the old fleet cannot run the guarded write");
         assert!(err.to_string().contains(EFFECT), "{err}");
         assert_eq!((tool.unguarded(), tool.guarded()), (0, 0));
@@ -8047,30 +8103,29 @@ mod effect {
     /// plain effect with no violation.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_guarded_write_runs_through_the_effect_activity() {
-        for ceiling in [RevMode::Shadow, RevMode::Enforce] {
-            let (_dir, db) = fresh_db();
-            let tool = Guarded::new(Echo::Same);
-            let worker = harness(&tool, ceiling);
-            let (exec, _, events) = run(&db, worker, &task(Some(ceiling))).await;
-            assert_eq!((tool.unguarded(), tool.guarded()), (0, 1), "{ceiling:?}");
-            assert_eq!(tool.value(), 7);
-            let if_match = Precondition::IfMatch {
-                version: "0".to_owned(),
-            };
-            assert_eq!(tool.seen(), [Some(if_match)], "{ceiling:?}");
-            assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
-            let sent = requests(&events, EFFECT);
-            assert_eq!(sent.len(), 1, "{ceiling:?}");
-            assert_eq!(
-                sent[0]["precondition"],
-                json!({"kind": "if_match", "version": "0"})
-            );
-            assert!(sent[0].get("undo_intent").is_none(), "{}", sent[0]);
-            let outcome = &outputs(&events, EFFECT)[0];
-            assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
-            assert!(outcome.get("violations").is_none(), "{outcome}");
-            assert_replays(harness(&tool, ceiling), exec, events).await;
-        }
+        let ceiling = RevMode::Enforce;
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::new(Echo::Same);
+        let worker = harness(&tool, ceiling);
+        let (exec, _, events) = run(&db, worker, &task(Some(ceiling))).await;
+        assert_eq!((tool.unguarded(), tool.guarded()), (0, 1), "{ceiling:?}");
+        assert_eq!(tool.value(), 7);
+        let if_match = Precondition::IfMatch {
+            version: "0".to_owned(),
+        };
+        assert_eq!(tool.seen(), [Some(if_match)], "{ceiling:?}");
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
+        let sent = requests(&events, EFFECT);
+        assert_eq!(sent.len(), 1, "{ceiling:?}");
+        assert_eq!(
+            sent[0]["precondition"],
+            json!({"kind": "if_match", "version": "0"})
+        );
+        assert!(sent[0].get("undo_intent").is_none(), "{}", sent[0]);
+        let outcome = &outputs(&events, EFFECT)[0];
+        assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
+        assert!(outcome.get("violations").is_none(), "{outcome}");
+        assert_replays(harness(&tool, ceiling), exec, events).await;
     }
 
     /// Issue #3037 (R24). A concurrent write lands between the capture and
@@ -8078,19 +8133,18 @@ mod effect {
     /// concurrent value stays.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_concurrent_write_after_the_capture_gives_no_effect() {
-        for ceiling in [RevMode::Shadow, RevMode::Enforce] {
-            let (_dir, db) = fresh_db();
-            let tool = Guarded::with(Echo::Same, true, false, true);
-            let worker = harness(&tool, ceiling);
-            let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
-            assert_eq!((tool.unguarded(), tool.guarded()), (0, 0), "{ceiling:?}");
-            assert_eq!(tool.value(), -1, "the concurrent write stays");
-            let outcome = &outputs(&events, EFFECT)[0];
-            assert_eq!(outcome["kind"], json!("no_effect"), "{outcome}");
-            assert_eq!(outcome["is_error"], json!(true));
-            assert!(results[0].contains("the version moved"), "{results:?}");
-            assert_replays(harness(&tool, ceiling), exec, events).await;
-        }
+        let ceiling = RevMode::Enforce;
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::with(Echo::Same, true, false, true);
+        let worker = harness(&tool, ceiling);
+        let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
+        assert_eq!((tool.unguarded(), tool.guarded()), (0, 0), "{ceiling:?}");
+        assert_eq!(tool.value(), -1, "the concurrent write stays");
+        let outcome = &outputs(&events, EFFECT)[0];
+        assert_eq!(outcome["kind"], json!("no_effect"), "{outcome}");
+        assert_eq!(outcome["is_error"], json!(true));
+        assert!(results[0].contains("the version moved"), "{results:?}");
+        assert_replays(harness(&tool, ceiling), exec, events).await;
     }
 
     /// Issue #3037. A missing or different echo is an effect plus a
@@ -8099,22 +8153,21 @@ mod effect {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_missing_echo_halts_with_a_violation() {
         for echo in [Echo::Missing, Echo::Different] {
-            for ceiling in [RevMode::Shadow, RevMode::Enforce] {
-                let (_dir, db) = fresh_db();
-                let tool = Guarded::new(echo);
-                let worker = harness(&tool, ceiling);
-                let mut rt = crate::common::runtime(&db, worker);
-                let exec = sqlite::start(&mut rt, &task(Some(ceiling))).unwrap();
-                let report = drive(&mut rt, exec).await;
-                assert_eq!(tool.guarded(), 1, "{echo:?} {ceiling:?}");
-                let events = rt.load_history(exec).unwrap();
-                let outcome = &outputs(&events, EFFECT)[0];
-                assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
-                assert_eq!(outcome["violations"], json!(["precondition_echo"]));
-                let counters = report.reversibility.expect("the run is on");
-                assert_eq!(counters.violations, 1, "{echo:?} {ceiling:?}");
-                assert_replays(harness(&tool, ceiling), exec, events).await;
-            }
+            let ceiling = RevMode::Enforce;
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::new(echo);
+            let worker = harness(&tool, ceiling);
+            let mut rt = crate::common::runtime(&db, worker);
+            let exec = sqlite::start(&mut rt, &task(Some(ceiling))).unwrap();
+            let report = drive(&mut rt, exec).await;
+            assert_eq!(tool.guarded(), 1, "{echo:?} {ceiling:?}");
+            let events = rt.load_history(exec).unwrap();
+            let outcome = &outputs(&events, EFFECT)[0];
+            assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
+            assert_eq!(outcome["violations"], json!(["precondition_echo"]));
+            let counters = report.reversibility.expect("the run is on");
+            assert_eq!(counters.violations, 1, "{echo:?} {ceiling:?}");
+            assert_replays(harness(&tool, ceiling), exec, events).await;
         }
     }
 
@@ -8148,22 +8201,52 @@ mod effect {
         for (captures, compensates, intent, precondition) in cases {
             let (_dir, db) = fresh_db();
             let tool = Guarded::with(Echo::Same, captures, compensates, false);
-            let worker = harness(&tool, RevMode::Shadow);
-            let (exec, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+            let worker = harness(&tool, RevMode::Enforce);
+            let (exec, _, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
             let sent = requests(&events, EFFECT);
             assert_eq!(sent.len(), 1, "{captures} {compensates}");
             assert_eq!(sent[0].get("undo_intent").cloned(), intent);
             assert_eq!(sent[0].get("precondition").is_some(), precondition);
             assert_eq!(tool.guarded(), 1);
-            assert_replays(harness(&tool, RevMode::Shadow), exec, events).await;
+            assert_replays(harness(&tool, RevMode::Enforce), exec, events).await;
         }
         let (_dir, db) = fresh_db();
         let tool = Guarded::with(Echo::Same, false, false, false);
-        let worker = harness(&tool, RevMode::Shadow);
-        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+        let worker = harness(&tool, RevMode::Enforce);
+        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Enforce))).await;
         assert_eq!(scheduled_count(&events, EFFECT), 0);
         assert_eq!(scheduled_count(&events, TOOL_CALL), 1);
         assert_eq!((tool.unguarded(), tool.guarded()), (1, 0));
+    }
+
+    /// Issue #3052. Under `Shadow` a tool that captures and compensates
+    /// takes the plain path of phase 2. Its request holds no precondition
+    /// and no undo intent. The request bytes are those of a tool that does
+    /// neither, and the outcome holds no undo token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_a_guarded_write_takes_the_plain_path() {
+        let mut sent = Vec::new();
+        for (captures, compensates) in [(true, true), (false, false)] {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::with(Echo::Same, captures, compensates, false);
+            let worker = harness(&tool, RevMode::Shadow);
+            let (exec, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+            assert_eq!(scheduled_count(&events, "agent_tool_capture"), 0);
+            assert_eq!(scheduled_count(&events, EFFECT), 0);
+            assert_eq!((tool.unguarded(), tool.guarded()), (1, 0));
+            let outcome = &outputs(&events, TOOL_CALL)[0];
+            assert!(!outcome.to_string().contains("\"undo\""), "{outcome}");
+            let mut request = requests(&events, TOOL_CALL).remove(0);
+            assert!(request.get("precondition").is_none(), "{request}");
+            assert!(request.get("undo_intent").is_none(), "{request}");
+            if let Some(fields) = request.as_object_mut() {
+                fields.remove("run_id");
+                fields.remove("session_id");
+            }
+            sent.push(request);
+            assert_replays(harness(&tool, RevMode::Shadow), exec, events).await;
+        }
+        assert_eq!(sent[0], sent[1], "phase 3 leaves the request bytes");
     }
 
     /// Hub section 5, criterion 1, and M5 (issue #3037). A run that is off
@@ -8384,7 +8467,7 @@ mod compensate {
                 "scope": "write",
                 "retriable": false,
                 "speculative": false,
-                "mode": "shadow",
+                "mode": "enforce",
                 "vocab": 0
             },
             "undo_intent": "token"
@@ -9234,7 +9317,7 @@ mod fence {
                 "scope": "write",
                 "retriable": false,
                 "speculative": false,
-                "mode": "shadow",
+                "mode": "enforce",
                 "vocab": 1
             }
         }))
@@ -10475,7 +10558,7 @@ mod live_undo {
                     .effect(ToolEffect::Write, Rule::Allow)
                     .tool("pause", Rule::Ask),
             ))
-            .reversibility_ceiling(RevMode::Shadow)
+            .reversibility_ceiling(RevMode::Enforce)
             .expect("the ceiling is allowed")
     }
 
@@ -10498,7 +10581,11 @@ mod live_undo {
     }
 
     /// Run the task, send `tool_undo` for `w1` while the run waits on the
-    /// approval of `p1`, then approve it. Returns the history.
+    /// approval of `p1`, and approve each approval wait. Returns the
+    /// history.
+    ///
+    /// Under `Enforce` the table asks for the write first. That wait comes
+    /// before the undo, so the second turn still reads no note.
     async fn run_with_undo(
         db: &std::path::Path,
         harness: AgentHarness,
@@ -10509,16 +10596,23 @@ mod live_undo {
     ) {
         let mut rt = runtime(db, harness);
         let exec = sqlite::start(&mut rt, task).unwrap();
-        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
-            panic!("the run waits on the approval of the pause");
-        };
-        assert!(signal.starts_with("tool_approval:"), "{signal}");
-        let request = serde_json::to_value(UndoRequest::new().requested_by("ops")).unwrap();
-        rt.send_signal(exec, &undo_signal(0, 0, "w1"), request)
-            .unwrap();
-        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
-        let state = rt.run_until_blocked(exec).await.unwrap();
-        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let mut sent = false;
+        loop {
+            let state = rt.run_until_blocked(exec).await.unwrap();
+            let RunState::WaitingSignal(signal) = state else {
+                assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+                break;
+            };
+            assert!(signal.starts_with("tool_approval:"), "{signal}");
+            if !sent && signal.ends_with(":p1") {
+                let request = serde_json::to_value(UndoRequest::new().requested_by("ops")).unwrap();
+                rt.send_signal(exec, &undo_signal(0, 0, "w1"), request)
+                    .unwrap();
+                sent = true;
+            }
+            sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        }
+        assert!(sent, "the run waited on the approval of the pause");
         (exec, rt.load_history(exec).unwrap())
     }
 
@@ -10534,7 +10628,7 @@ mod live_undo {
         let (_dir, db) = fresh_db();
         let model = model();
         let tool = Arc::new(Undoable::default());
-        let task = task(Some(RevMode::Shadow));
+        let task = task(Some(RevMode::Enforce));
         let (exec, events) = run_with_undo(&db, harness(&model, &tool), &task).await;
         let requests = model.requests();
         assert_eq!(requests.len(), 3, "three turns ran");
@@ -11214,14 +11308,14 @@ mod undo_source {
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
             ))
-            .reversibility_ceiling(RevMode::Shadow)
+            .reversibility_ceiling(RevMode::Enforce)
             .expect("the ceiling is allowed")
             .undo_source(Arc::new(sqlite::Sources::open(db)))
     }
 
     pub fn task() -> AgentTask {
         let mut task = AgentTask::new("write the record");
-        task.reversibility = Some(RevMode::Shadow);
+        task.reversibility = Some(RevMode::Enforce);
         task
     }
 
@@ -11305,7 +11399,7 @@ mod undo_source {
         let mut runs = Vec::new();
         for _ in 0..2 {
             let exec = sqlite::start(&mut rt, &task()).unwrap();
-            let state = rt.run_until_blocked(exec).await.unwrap();
+            let state = crate::common::run_approving(&mut rt, exec).await;
             assert!(matches!(state, RunState::Completed(_)), "{state:?}");
             let events = rt.load_history(exec).unwrap();
             runs.push((exec, write_ref(&events, exec)));
@@ -11341,7 +11435,7 @@ mod undo_source {
         let model = model();
         let mut rt = runtime(&db, harness(&model, &tool, &db));
         let exec = sqlite::start(&mut rt, &task()).unwrap();
-        let state = rt.run_until_blocked(exec).await.unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
         let call = write_ref(&rt.load_history(exec).unwrap(), exec);
 
@@ -11529,7 +11623,7 @@ mod undo_authorization {
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
             ))
-            .reversibility_ceiling(RevMode::Shadow)
+            .reversibility_ceiling(RevMode::Enforce)
             .expect("the ceiling is allowed")
             .undo_source(Arc::new(sqlite::Sources::open(db)))
     }
@@ -11537,9 +11631,9 @@ mod undo_authorization {
     /// Run one forward write for [`USER`]. Returns its run and its ref.
     async fn forward(rt: &mut SqliteRuntime) -> (ExecutionId, CallRef) {
         let mut task = AgentTask::new("write the record").principal(Principal::end_user(USER));
-        task.reversibility = Some(RevMode::Shadow);
+        task.reversibility = Some(RevMode::Enforce);
         let exec = sqlite::start(rt, &task).expect("it starts");
-        let state = rt.run_until_blocked(exec).await.expect("it drives");
+        let state = crate::common::run_approving(rt, exec).await;
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
         let events = rt.load_history(exec).expect("the history loads");
         (exec, write_ref(&events, exec))
@@ -11688,14 +11782,14 @@ mod remote_copy {
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
             ))
-            .reversibility_ceiling(RevMode::Shadow)
+            .reversibility_ceiling(RevMode::Enforce)
             .expect("the ceiling is allowed")
             .undo_source(Arc::new(sqlite::Sources::open(db)))
     }
 
     fn task() -> AgentTask {
         let mut task = AgentTask::new("write the record");
-        task.reversibility = Some(RevMode::Shadow);
+        task.reversibility = Some(RevMode::Enforce);
         task
     }
 
@@ -11743,7 +11837,7 @@ mod remote_copy {
         let worker = harness(&model, &tool, &db);
         let mut rt = runtime(&db, harness(&model, &tool, &db));
         let exec = sqlite::start(&mut rt, &task()).unwrap();
-        let state = rt.run_until_blocked(exec).await.unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
         assert!(tool.deleted().is_empty(), "the run keeps its copy");
         let events = rt.load_history(exec).unwrap();
@@ -11794,7 +11888,7 @@ mod remote_copy {
         let worker = harness(&model, &tool, &db);
         let mut rt = runtime(&db, harness(&model, &tool, &db));
         let exec = sqlite::start(&mut rt, &task()).unwrap();
-        let state = rt.run_until_blocked(exec).await.unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
         let events = rt.load_history(exec).unwrap();
         let call = crate::undo_source::write_ref(&events, exec);
@@ -11820,7 +11914,7 @@ mod remote_copy {
         let model = model();
         let mut rt = runtime(&db, harness(&model, &tool, &db));
         let exec = sqlite::start(&mut rt, &task()).unwrap();
-        let state = rt.run_until_blocked(exec).await.unwrap();
+        let state = crate::common::run_approving(&mut rt, exec).await;
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
         assert_eq!(
             tool.executed.load(Ordering::SeqCst),
@@ -11882,7 +11976,7 @@ mod compensation_run {
     /// write.
     async fn run_write(rt: &mut SqliteRuntime) -> (ExecutionId, CallRef) {
         let exec = sqlite::start(rt, &task()).expect("the run starts");
-        let state = rt.run_until_blocked(exec).await.expect("the run drives");
+        let state = crate::common::run_approving(rt, exec).await;
         assert!(matches!(state, RunState::Completed(_)), "{state:?}");
         let events = rt.load_history(exec).expect("the history loads");
         (exec, write_ref(&events, exec))
@@ -12099,9 +12193,9 @@ mod legacy_keys {
             "rev": {
                 "bound": "irreversible",
                 "scope": "internal",
-                "retriable": true,
+                "retriable": false,
                 "speculative": false,
-                "mode": "shadow",
+                "mode": "enforce",
                 "vocab": 1
             },
             "undo_intent": "token"
@@ -12392,10 +12486,10 @@ mod legacy_keys {
             ]);
             AgentHarness::new(model)
                 .memory(Arc::clone(store) as Arc<dyn MemoryStore>)
-                .reversibility_ceiling(RevMode::Shadow)
+                .reversibility_ceiling(RevMode::Enforce)
                 .expect("the ceiling is allowed")
         };
-        for opted in [Some(RevMode::Shadow), None] {
+        for opted in [Some(RevMode::Enforce), None] {
             let (_dir, db) = fresh_db();
             let store = Arc::new(InMemoryMemoryStore::new());
             let mut task = AgentTask::new("remember tea").memory(scope());
@@ -12480,7 +12574,7 @@ mod legacy_keys {
                 "scope": "write",
                 "retriable": false,
                 "speculative": false,
-                "mode": "shadow",
+                "mode": "enforce",
                 "vocab": 1
             },
             "undo_intent": "token"
@@ -12668,11 +12762,12 @@ mod lift {
         .shared()
     }
 
-    /// A model-turn request of a `Shadow` run, with the phase 3 patch when
-    /// `patched` holds.
+    /// A model-turn request of an `Enforce` run, with the phase 3 patch
+    /// when `patched` holds. Phase 3 acts only under `Enforce` (issue
+    /// #3052).
     fn request(patched: bool) -> ModelTurnRequest {
         let mut rev = json!({
-            "mode": "shadow",
+            "mode": "enforce",
             "vocab": 1,
             "attended": false,
             "waivers": [],
@@ -12753,6 +12848,15 @@ mod lift {
     /// An `Enforce` harness with `tools`. Each `Internal` call runs, so
     /// only the pivot rule can park a call.
     fn enforce(model: &Arc<ScriptedModel>, tools: Vec<Arc<dyn Tool>>) -> AgentHarness {
+        harness_in(model, tools, RevMode::Enforce)
+    }
+
+    /// [`enforce`] under a ceiling of `ceiling`.
+    fn harness_in(
+        model: &Arc<ScriptedModel>,
+        tools: Vec<Arc<dyn Tool>>,
+        ceiling: RevMode,
+    ) -> AgentHarness {
         tools
             .into_iter()
             .fold(
@@ -12762,7 +12866,7 @@ mod lift {
                     )),
                 AgentHarness::tool,
             )
-            .reversibility_ceiling(RevMode::Enforce)
+            .reversibility_ceiling(ceiling)
             .expect("the ceiling is allowed")
     }
 
@@ -12903,5 +13007,41 @@ mod lift {
             rt.load_history(exec).unwrap(),
         )
         .await;
+    }
+
+    /// Issue #3052. Phase 3 acts only under `Enforce`, so a `Shadow` call
+    /// takes the plain path and holds no token. The run then reads its
+    /// classes under the clamp, as under phase 2. A lifted bound with no
+    /// token would count a violation and demote the tool. A durable agent
+    /// keeps a demotion, so it would gate the tool in a later `Enforce` op.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_a_compensating_tool_reads_the_clamp_and_counts_no_violation() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![internal("jot", true), internal("note", true)];
+        let mut rt = runtime(&db, harness_in(&model, tools(), RevMode::Shadow));
+        let mut task = task();
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("a `Shadow` run parks no call: {state:?}");
+        };
+        let report: Value = report;
+        let counters = &report["reversibility"];
+        assert!(counters.get("violations").is_none(), "{report}");
+        assert_eq!(report.get("open_undos"), None, "{report}");
+        let events = rt.load_history(exec).unwrap();
+        let turns = crate::capture::outputs(&events, "agent_model_turn");
+        for turn in &turns {
+            for class in turn["classes"].as_array().into_iter().flatten() {
+                assert_eq!(class["class"], json!("irreversible"), "{turn}");
+            }
+            assert!(turn.get("captures").is_none(), "{turn}");
+            assert!(turn.get("compensates").is_none(), "{turn}");
+        }
+        let replay = ScriptedModel::new(Vec::new());
+        let worker = harness_in(&replay, tools(), RevMode::Shadow);
+        assert_replays(worker, exec, events).await;
     }
 }

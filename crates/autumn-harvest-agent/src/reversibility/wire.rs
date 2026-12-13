@@ -188,11 +188,14 @@ pub struct RevTurn {
     /// Whether the run is speculative. A default of `false` would be the
     /// lax reading, so the field is required.
     pub speculative: bool,
-    /// Whether the run passed the phase 3 patch (issue #3036). The activity
-    /// then records the calls whose tool captures, in `ModelTurn.captures`.
+    /// Whether phase 3 acts in the run: it passed the phase 3 patch under
+    /// `Enforce` (issues #3036 and #3052). The activity then lifts the
+    /// class clamp and records the calls whose tool captures, in
+    /// `ModelTurn.captures`.
     ///
-    /// It is a later field, so it takes `serde(default)`. A run that did not
-    /// pass the patch writes no field, so its turn keeps its request bytes.
+    /// It is a later field, so it takes `serde(default)`. Any other run
+    /// writes no field, so its turn keeps its request bytes. A `Shadow` run
+    /// is one of them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub compensation: bool,
 }

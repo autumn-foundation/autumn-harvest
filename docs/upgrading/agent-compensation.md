@@ -28,10 +28,12 @@ the previous release does not ask it, so it cannot replay such a history.
 Under a ceiling of `Off` the run asks no phase 3 patch, and it records the
 same bytes as before.
 
-`Shadow` under the phase 3 patch is not record-only. It refuses a call
-whose capture failed, sends a guarded write through `agent_tool_effect`
-and runs end compensation, the same as `Enforce`. Raise a ceiling to
-`Shadow` only where those acts are acceptable.
+`Shadow` under the phase 3 patch only records. It asks the patch, but it
+schedules no capture and sends no guarded write, so each call takes the
+plain path of phase 2 and mints no token. It keeps no registry, so it runs
+no end compensation and no readback, and a live `tool_undo` never acts.
+Its classes keep the clamp, so its counters equal those of phase 2. Only
+`Enforce` captures, guards, compensates and lifts the clamp.
 
 A request with a precondition or an undo intent travels only to
 `agent_tool_effect`. A worker that does not register that activity
@@ -87,8 +89,8 @@ workspace, and it keeps the class clamp below.
 
 Until phase 3 the harness read each class below `Irreversible` as
 `Irreversible`, unless its basis was `HarnessVerified`. Phase 3 lifts that
-clamp in a run that passed the patch, on a worker whose undo window is
-above zero (issue #3052).
+clamp in an `Enforce` run that passed the patch, on a worker whose undo
+window is above zero (issue #3052). A `Shadow` run keeps the clamp.
 
 - A class below `Irreversible` counts when the harness holds the undo, or
   when the tool returns `true` from `compensates()`. Any other class still

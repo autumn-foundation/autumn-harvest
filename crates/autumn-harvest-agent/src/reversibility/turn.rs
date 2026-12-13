@@ -77,7 +77,7 @@ pub struct Modifiers {
     pub waived: bool,
     /// A person attends the task.
     pub attended: bool,
-    /// The run passed the phase 3 patch, so its recorder applied the lift
+    /// Phase 3 acts in the run (`RevRun::acts`), so its recorder applied the lift
     /// (issue #3052). The cell then reads the recorded class as the bound,
     /// with no second clamp.
     pub lifted: bool,
@@ -96,7 +96,7 @@ pub fn recorded_class(tool: Option<&dyn Tool>, vocab: u32) -> CallClass {
 /// The class that an activity records for a call to `tool`, under the lift
 /// of phase 3 when `lift` holds (issue #3052).
 ///
-/// `lift` holds in a run that passed the phase 3 patch, on a worker whose
+/// `lift` holds in a run where phase 3 acts, on a worker whose
 /// undo window is above zero. A window of zero keeps the clamp.
 ///
 /// - Without the lift the bound is the class after [`kernel::clamp`].
@@ -212,7 +212,7 @@ pub const fn table_term(class: &CallClass, modifiers: Modifiers) -> Gate {
 ///   recorded answer, so replay never reads a clock.
 /// - The answer is true only when the waiver changes term 1 from Ask to
 ///   Allow. So `attended` that already lowers a cell leaves no index.
-/// - `lifted` holds in a run that passed the phase 3 patch. The cell then
+/// - `lifted` holds in a run where phase 3 acts. The cell then
 ///   reads the recorded class as the bound (issue #3052).
 pub fn waived(
     tool: &str,
@@ -250,7 +250,7 @@ pub fn waived(
 /// No released ceiling allows `Enforce`, so no stored history holds the old
 /// text.
 ///
-/// `lifted` holds in a run that passed the phase 3 patch, so the reason
+/// `lifted` holds in a run where phase 3 acts, so the reason
 /// names the recorded bound (issue #3052).
 pub fn table_decision(gate: Gate, class: &CallClass, lifted: bool) -> ToolDecision {
     let cell = match kernel::gated_in(Some(class), lifted) {
@@ -448,7 +448,7 @@ pub fn read_turn(
         // reads the demoted class.
         rev.add_call(Some(read.base), attended);
         let class = read.gated();
-        let lifted = run.compensation;
+        let lifted = run.acts();
         let term = table_term(
             class,
             modifiers_at(turn, own.gates(), at, (attended, lifted)),
@@ -507,7 +507,7 @@ impl Refusal {
     ///   before the demotion, which would refuse nothing.
     /// - The receiver rule reads the role of the gated class. A demoted tool
     ///   is P, so the rule refuses it when its own scope is `Internal`.
-    ///   `lifted` holds in a run that passed the phase 3 patch (issue
+    ///   `lifted` holds in a run where phase 3 acts (issue
     ///   #3052).
     fn of(rules: RunRules, read: &Read<'_>, lifted: bool) -> Self {
         let gated = read.gated();
@@ -683,7 +683,7 @@ pub fn bounds(
         .enumerate()
         .map(|(at, own)| {
             let read = Read::at(turn, own, classified, at);
-            let lifted = run.compensation;
+            let lifted = run.acts();
             let table = read.as_ref().map_or(Gate::Ask, |read| {
                 table_term(
                     read.gated(),

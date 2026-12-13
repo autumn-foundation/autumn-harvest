@@ -1548,7 +1548,7 @@ The mode rules of #2983:
 | Mode | Behaviour |
 |---|---|
 | `Off` | Today's behaviour. Every old history replays as `Off`. |
-| `Shadow` | Computes classes, cells, pivot state and the pending set. Records would-be Ask and Deny counts, violations and unclassified outcomes. Treats a would-be Ask as approved. Under the phase 3 patch it also refuses a call on a failed capture, sends a guarded write through `agent_tool_effect` and runs end compensation ([phase 3 record][p3], "Decision (Shadow mode)"). Changes no other decision. |
+| `Shadow` | Computes classes, cells, pivot state and the pending set. Records would-be Ask and Deny counts, violations and unclassified outcomes. Treats a would-be Ask as approved. Under the phase 3 patch it records the patch marker only: no capture, no guarded write, no token, no registry and no compensation, and its classes keep the clamp ([phase 3 record][p3], "Decision (Shadow mode)"). Changes no other decision. |
 | `Enforce` | Adds the table layer, the pivot rule, the pending gate, the reconcile, the fan-out bound of 1 and the speculative rule. Denies a turn with no `classes` with "call the tool again". |
 | `Unknown` | A mode of a newer release. It is never a ceiling. A recorded `Unknown` fails the workflow task through M7. An activity reads it as its strictest mode. |
 

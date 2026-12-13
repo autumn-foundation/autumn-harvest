@@ -169,7 +169,8 @@ fn pause() -> Arc<dyn Tool> {
 }
 
 /// The durable agent kind of every case: state memory, progress notes,
-/// follow-ups and an inline peer, under a ceiling of `Shadow`.
+/// follow-ups and an inline peer, under a ceiling of `Enforce`. Phase 3
+/// acts only under `Enforce` (issue #3052).
 fn harness(model: Arc<Script>, notices: Arc<Notices>) -> AgentHarness {
     let mut profile = AgentProfile::new("desk")
         .approval_timeout(PAUSE)
@@ -177,14 +178,14 @@ fn harness(model: Arc<Script>, notices: Arc<Notices>) -> AgentHarness {
         .context_reset(ContextReset::new(2, 80))
         .followups(Followups::new(Duration::from_secs(3_600)))
         .mandate(Mandate::new("desk").peers(["helper"]));
-    profile.reversibility = Some(RevMode::Shadow);
+    profile.reversibility = Some(RevMode::Enforce);
     AgentHarness::new(model)
         .tool(pause())
         .peer(Peer::new("helper", "Helps."))
         .policy(Arc::new(ToolRules::new().tool("pause", Rule::Ask)))
         .delivery(notices)
         .agent(profile)
-        .reversibility_ceiling(RevMode::Shadow)
+        .reversibility_ceiling(RevMode::Enforce)
         .expect("the ceiling is allowed")
 }
 

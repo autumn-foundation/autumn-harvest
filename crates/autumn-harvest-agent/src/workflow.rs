@@ -720,7 +720,7 @@ fn rev_turn(run: Run<'_>, mode: RevRun) -> Option<RevTurn> {
             run.agent.and_then(|agent| agent.mandate.tools.as_ref()),
         ),
         speculative: speculative(task),
-        compensation: mode.compensation,
+        compensation: mode.acts(),
     })
 }
 
@@ -886,15 +886,16 @@ async fn drive_tree(
         };
         // A probe end and a fork end compensate each open token of the tree,
         // newest first (issue #3041). A cancel never reaches this point, so a
-        // cancel alone compensates nothing.
+        // cancel alone compensates nothing. Only `Enforce` compensates (issue
+        // #3052).
         let ends = stop != AgentStop::Completed || progress.followup.is_none();
-        if ends && speculative(task) && tree.mode.compensation {
+        if ends && speculative(task) && tree.mode.acts() {
             end_compensation(ctx, tree, progress, UndoWaits::of(run)).await?;
         }
         // A `NotLanded` of an unfenced token reads its target again before
         // the run ends (issue #3042). A run with no such status waits on no
         // timer, so it records nothing new.
-        if ends && tree.mode.compensation && tree.registry.readback_due() {
+        if ends && tree.mode.acts() && tree.registry.readback_due() {
             readbacks(ctx, tree, &progress.run_id).await?;
         }
         let mut report = progress.report(stop, tree);
@@ -2901,7 +2902,7 @@ fn edited_bound(
         read_only_mandate: read_only_mandate(run.task),
         speculative: speculative(run.task),
     };
-    let lifted = tree.mode.compensation;
+    let lifted = tree.mode.acts();
     let refusal = run_rule(rules, &class, (demoted, lifted)).filter(|_| !bound.refused);
     if demoted {
         let refused = Bound {
@@ -2913,7 +2914,7 @@ fn edited_bound(
     let modifiers = Modifiers {
         waived: false,
         attended: run.task.attended,
-        lifted: tree.mode.compensation,
+        lifted,
     };
     let edited = Bound {
         table: table_term(&class, modifiers),
@@ -3218,9 +3219,10 @@ async fn run_tool(
     }
     // A run that passed the phase 3 patch records the capture after the
     // approval gate and before the dispatch (issue #3036). A refused capture
-    // runs nothing, so the call takes no effect.
+    // runs nothing, so the call takes no effect. Only `Enforce` captures, so
+    // a `Shadow` call takes the plain path of phase 2 (issue #3052).
     let mut capture = None;
-    if tree.mode.compensation && slot.captures {
+    if tree.mode.acts() && slot.captures {
         match capture_call(ctx, &request).await? {
             Ok(classified) => {
                 // The capture binds the precondition, never the before-image
@@ -3233,8 +3235,9 @@ async fn run_tool(
             }
         }
     }
-    // Only a tool that compensates gets an undo intent (issue #3037).
-    if tree.mode.compensation && slot.compensates {
+    // Only a tool that compensates gets an undo intent (issue #3037). A
+    // `Shadow` call gets none, so it mints no token (issue #3052).
+    if tree.mode.acts() && slot.compensates {
         request.undo_intent = Some(UndoIntent::Token);
     }
     // The capture gives its class to pivot accounting, which a precondition
@@ -3310,7 +3313,7 @@ fn accepted(
 /// workspace head. `called` holds the step and the id of the call, and the
 /// mount of its request, which records the head before the call. That head
 /// is the before-image of the workspace token. Only a run that passed the
-/// phase 3 patch adds an entry.
+/// phase 3 patch under `Enforce` adds an entry (issue #3052).
 fn note_entry(
     tree: &mut Tree,
     progress: &Progress,
@@ -3318,7 +3321,7 @@ fn note_entry(
     called: (u32, String, Option<WorkspaceMount>),
     outcome: &ToolOutcome,
 ) {
-    if !tree.mode.compensation {
+    if !tree.mode.acts() {
         return;
     }
     let (step, call_id, before) = called;
@@ -3363,8 +3366,9 @@ fn book_followup(
 }
 
 /// Apply the state memory edit `call` to the blocks of `progress` (issue
-/// #2273). Only a run that passed the phase 3 patch keeps the blocks from
-/// before the edit as its before-image (issue #3044).
+/// #2273). Only a run that passed the phase 3 patch under `Enforce` keeps
+/// the blocks from before the edit as its before-image (issues #3044 and
+/// #3052).
 fn edit_state_memory(
     progress: &mut Progress,
     tree: &mut Tree,
@@ -3374,7 +3378,7 @@ fn edit_state_memory(
     let Some(blocks) = progress.memory.as_mut() else {
         return ToolOutcome::error("the memory is not in this run");
     };
-    let before = tree.mode.compensation.then(|| blocks.clone());
+    let before = tree.mode.acts().then(|| blocks.clone());
     let outcome = state_memory_edit(blocks, call, &tree.exercised);
     if let Some(before) = before.filter(|_| !outcome.is_error) {
         note_held(tree, progress, slot, &call.id, Held::Memory(before));
@@ -3386,8 +3390,9 @@ fn edit_state_memory(
 /// harness holds as `before`, to the registry of `tree` (issue #3044).
 ///
 /// The entry goes at the end, in the current unit. Only a run that passed
-/// the phase 3 patch adds an entry. Nothing is recorded: replay runs the
-/// same call again, so it rebuilds the same before-image.
+/// the phase 3 patch under `Enforce` adds an entry (issue #3052). Nothing
+/// is recorded: replay runs the same call again, so it rebuilds the same
+/// before-image.
 fn note_held(tree: &mut Tree, progress: &Progress, slot: Slot<'_>, call_id: &str, before: Held) {
     let at = (tree.unit.seq, usize::MAX);
     note_held_at(tree, progress, slot, call_id, (before, at));
@@ -3403,7 +3408,7 @@ fn note_held_at(
     call_id: &str,
     (before, (unit, index)): (Held, (u32, usize)),
 ) {
-    if !tree.mode.compensation {
+    if !tree.mode.acts() {
         return;
     }
     let step = progress.step_base.saturating_add(slot.step);
@@ -3754,7 +3759,8 @@ async fn reconcile_call(
 /// A run that passed the phase 3 patch reads the undo signal of each entry
 /// of its registry before a turn (issue #3041). The note of an undo then
 /// reaches the model in this turn. An empty registry reads no signal, so a
-/// run with no token records nothing new.
+/// run with no token records nothing new. A `Shadow` run keeps no registry
+/// and reads no signal, so its undo never acts (issue #3052).
 ///
 /// # Errors
 ///
@@ -3765,7 +3771,7 @@ async fn add_undo_note(
     progress: &mut Progress,
     tree: &mut Tree,
 ) -> Result<(), String> {
-    if tree.mode.compensation
+    if tree.mode.acts()
         && !tree.registry.is_empty()
         && let Some(note) = live_undo(ctx, tree, progress, waits).await?
     {

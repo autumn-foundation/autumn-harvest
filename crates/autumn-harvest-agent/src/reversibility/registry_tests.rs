@@ -128,6 +128,11 @@ pub(super) struct Ledger {
     /// any id here, the tool declares `VersionCas` and captures each call
     /// with an `IfMatch`, so the claim of the token has its predicate.
     pub(super) fenced: Vec<&'static str>,
+    /// The tool is `Internal`, not `Write`. Under `Enforce` a probe or a
+    /// draw dispatches only a verified `Clean` call at or below `Internal`
+    /// (V10). Phase 3 acts only under `Enforce` (issue #3052), so each
+    /// speculative case sets it.
+    pub(super) internal: bool,
 }
 
 impl Ledger {
@@ -160,7 +165,11 @@ impl Tool for Ledger {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Write
+        if self.internal {
+            ToolEffect::Internal
+        } else {
+            ToolEffect::Write
+        }
     }
 
     fn reversibility(&self) -> Reversibility {
@@ -295,8 +304,21 @@ impl Tool for Pause {
 }
 
 /// A harness with `ledger`, the pause tool and the memory tool, under a
-/// ceiling of `Shadow`. The source reader reads `db`.
+/// ceiling of `Enforce`. The source reader reads `db`.
+///
+/// Phase 3 acts only under `Enforce` (issue #3052). So each case that
+/// compensates runs there.
 pub(super) fn harness(model: &Arc<Script>, ledger: &Arc<Ledger>, db: &Path) -> AgentHarness {
+    harness_in(model, ledger, db, RevMode::Enforce)
+}
+
+/// [`harness`] under a ceiling of `ceiling`.
+pub(super) fn harness_in(
+    model: &Arc<Script>,
+    ledger: &Arc<Ledger>,
+    db: &Path,
+    ceiling: RevMode,
+) -> AgentHarness {
     AgentHarness::new(Arc::clone(model) as Arc<dyn AgentModel>)
         .tool(Arc::clone(ledger) as Arc<dyn Tool>)
         .tool(Arc::new(Pause))
@@ -306,14 +328,20 @@ pub(super) fn harness(model: &Arc<Script>, ledger: &Arc<Ledger>, db: &Path) -> A
                 .effect(ToolEffect::Write, Rule::Allow)
                 .tool("pause", Rule::Ask),
         ))
-        .reversibility_ceiling(RevMode::Shadow)
+        .reversibility_ceiling(ceiling)
         .expect("the ceiling is allowed")
         .undo_source(Arc::new(sqlite::Sources::open(db)))
 }
 
+/// A task that opts in to `Enforce`.
 pub(super) fn task() -> AgentTask {
+    task_in(RevMode::Enforce)
+}
+
+/// [`task`] with an opt-in of `mode`.
+pub(super) fn task_in(mode: RevMode) -> AgentTask {
     let mut task = AgentTask::new("write the ledger");
-    task.reversibility = Some(RevMode::Shadow);
+    task.reversibility = Some(mode);
     task.memory_scope = Some(MemoryScope::new("agent"));
     task
 }
@@ -360,26 +388,37 @@ impl Rig {
     }
 }
 
-/// Run `task` until it waits on the approval of the pause. Then send an
-/// undo of the first call `w1`, and approve the pause. Returns the history
-/// of the run.
+/// Run `task` until it waits on its first approval, such as the approval
+/// of the pause. Then send an undo of the call `named`, and approve each
+/// approval wait. Returns the history of the run.
+///
+/// Under `Enforce` a call before the pause can wait on an approval too.
+/// The undo then arrives in the same round, so the next turn still reads
+/// it.
 async fn run_with_undo(
     rt: &mut SqliteRuntime,
     task: &AgentTask,
     named: (u32, usize, &str),
 ) -> (ExecutionId, Vec<WorkflowEvent>) {
     let exec = sqlite::start(rt, task).expect("it starts");
-    let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.expect("it drives")
+    let RunState::WaitingSignal(mut signal) = rt.run_until_blocked(exec).await.expect("it drives")
     else {
-        panic!("the run waits on the approval of the pause");
+        panic!("the run waits on an approval");
     };
-    assert!(signal.starts_with("tool_approval:"), "{signal}");
     let request = serde_json::to_value(UndoRequest::new().requested_by("ops")).expect("encodes");
     rt.send_signal(exec, &undo_signal(named.0, named.1, named.2), request)
         .expect("the undo is sent");
-    sqlite::decide(rt, exec, &signal, &Approval::Approve).expect("the approval is sent");
-    let state = rt.run_until_blocked(exec).await.expect("it drives");
-    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    loop {
+        assert!(signal.starts_with("tool_approval:"), "{signal}");
+        sqlite::decide(rt, exec, &signal, &Approval::Approve).expect("the approval is sent");
+        match rt.run_until_blocked(exec).await.expect("it drives") {
+            RunState::WaitingSignal(next) => signal = next,
+            state => {
+                assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+                break;
+            }
+        }
+    }
     (exec, rt.load_history(exec).expect("the history loads"))
 }
 
@@ -593,7 +632,10 @@ async fn a_probe_end_compensates_newest_first() {
         calls(&[("w2", "ledger", json!({}))]),
         answer(),
     ]);
-    let ledger = Arc::new(Ledger::default());
+    let ledger = Arc::new(Ledger {
+        internal: true,
+        ..Ledger::default()
+    });
     let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
     let mut task = task();
     task.probe = Some(Probe::new(ToolEffect::ALL));
@@ -604,6 +646,63 @@ async fn a_probe_end_compensates_newest_first() {
     let events = rt.load_history(exec).expect("the history loads");
     let replay = Script::new(Vec::new());
     assert_replays(harness(&replay, &ledger, &rig.db), exec, events).await;
+}
+
+/// Issue #3052. `Shadow` only records under the phase 3 patch. Its calls
+/// take the plain path and hold no token, so a probe end compensates
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_shadow_a_probe_end_compensates_nothing() {
+    let rig = Rig::new();
+    let model = Script::new(vec![
+        calls(&[("w1", "ledger", json!({}))]),
+        calls(&[("w2", "ledger", json!({}))]),
+        answer(),
+    ]);
+    let ledger = Arc::new(Ledger::default());
+    let mut rt = rig.runtime(harness_in(&model, &ledger, &rig.db, RevMode::Shadow));
+    let mut task = task_in(RevMode::Shadow);
+    task.probe = Some(Probe::new(ToolEffect::ALL));
+    let exec = sqlite::start(&mut rt, &task).expect("it starts");
+    let state = rt.run_until_blocked(exec).await.expect("it drives");
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let undone: Vec<String> = ledger
+        .log()
+        .into_iter()
+        .filter(|line| line.starts_with("undo:"))
+        .collect();
+    assert!(undone.is_empty(), "{undone:?}");
+    let events = rt.load_history(exec).expect("the history loads");
+    assert_eq!(scheduled(&events, COMPENSATE), 0);
+    let replay = Script::new(Vec::new());
+    let worker = harness_in(&replay, &ledger, &rig.db, RevMode::Shadow);
+    assert_replays(worker, exec, events).await;
+}
+
+/// Issue #3052. Under `Shadow` a live `tool_undo` never acts. The run
+/// mints no token and keeps no registry, so it reads no undo signal. No
+/// inverse runs, and the model reads no note.
+///
+/// The signal stays unread in history, as for a run with no opt-in. So
+/// this case checks the recorded commands, not a strict replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_shadow_a_live_undo_never_acts() {
+    let rig = Rig::new();
+    let model = ledger_then_memory();
+    let ledger = Arc::new(Ledger::default());
+    let mut rt = rig.runtime(harness_in(&model, &ledger, &rig.db, RevMode::Shadow));
+    let shadow = task_in(RevMode::Shadow);
+    let (_exec, events) = run_with_undo(&mut rt, &shadow, (0, 0, "w1")).await;
+    let undone: Vec<String> = ledger
+        .log()
+        .into_iter()
+        .filter(|line| line.starts_with("undo:"))
+        .collect();
+    assert!(undone.is_empty(), "{undone:?}");
+    assert_eq!(scheduled(&events, COMPENSATE), 0);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(last_user_text(&requests[2].messages), None);
 }
 
 /// A fork end, the end of a draw, compensates each open token newest
@@ -619,6 +718,7 @@ async fn a_fork_end_compensates_newest_first_and_stops_at_a_failure() {
     ]);
     let ledger = Arc::new(Ledger {
         ends: vec![("w2", CompensationStatus::InDoubt)],
+        internal: true,
         ..Ledger::default()
     });
     let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
@@ -646,7 +746,10 @@ async fn a_cancel_compensates_nothing() {
         calls(&[("p1", "pause", json!({}))]),
         answer(),
     ]);
-    let ledger = Arc::new(Ledger::default());
+    let ledger = Arc::new(Ledger {
+        internal: true,
+        ..Ledger::default()
+    });
     let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
     let mut task = task();
     task.probe = Some(Probe::new(ToolEffect::ALL));
@@ -711,6 +814,7 @@ async fn an_unfenced_not_landed_schedules_a_readback_that_compensates_a_late_lan
     let rig = Rig::new();
     let ledger = Arc::new(Ledger {
         late: vec!["w1"],
+        internal: true,
         ..Ledger::default()
     });
     let (exec, events) = probe(&rig, &ledger, &["w1"]).await;
@@ -733,6 +837,7 @@ async fn a_fenced_not_landed_and_a_restore_schedule_no_readback() {
     let ledger = Arc::new(Ledger {
         late: vec!["w1"],
         fenced: vec!["w1"],
+        internal: true,
         ..Ledger::default()
     });
     let (_, events) = probe(&rig, &ledger, &["w1", "w2"]).await;

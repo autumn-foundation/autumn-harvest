@@ -1440,7 +1440,7 @@ impl AgentHarness {
             if request.interruptible {
                 turn.interruptible = self.interruptible_calls(&turn, &builtins);
             }
-            // Only a run that passed the phase 3 patch lists its captures,
+            // Only a run where phase 3 acts lists its captures,
             // so any other turn keeps its bytes (issue #3036).
             // The undo intents of issue #3037 follow the same rule.
             if request.rev.as_ref().is_some_and(|rev| rev.compensation) {
@@ -1988,9 +1988,9 @@ impl AgentHarness {
         };
         // An opted-in call records the live class on each outcome once the
         // tool resolves, a refusal and an error included (issue #3000). It
-        // uses the clamps of the model-turn activity. Only a run that
-        // passed the phase 3 patch routes to the effect, so only that route
-        // reads the lift (issue #3052).
+        // uses the clamps of the model-turn activity. Only a run where
+        // phase 3 acts routes to the effect, so only that route reads the
+        // lift (issue #3052).
         let live = request
             .rev
             .as_ref()
@@ -2634,7 +2634,7 @@ impl AgentHarness {
         if !tool.captures() || tool.uses_workspace() {
             return refused(CAPTURE_REFUSED, "the tool does not capture");
         }
-        // Only a run that passed the phase 3 patch captures, so the live
+        // Only a run where phase 3 acts captures, so the live
         // class reads the lift (issue #3052).
         let live = recorded_class_in(Some(tool), rev.vocab, self.lifts(true));
         if self.second_checks(tool, Some(&live), &request).is_some() {

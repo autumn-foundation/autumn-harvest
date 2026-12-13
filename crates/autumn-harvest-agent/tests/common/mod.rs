@@ -314,6 +314,21 @@ pub fn runtime(db: &Path, harness: AgentHarness) -> SqliteRuntime {
 }
 
 #[cfg(feature = "sqlite")]
+/// Drive `exec` until it blocks on anything but a tool approval. Each
+/// approval wait, such as the table Ask of `Enforce`, is approved.
+pub async fn run_approving(rt: &mut SqliteRuntime, exec: autumn_harvest::ExecutionId) -> RunState {
+    loop {
+        match rt.run_until_blocked(exec).await.expect("the run drives") {
+            RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                let approve = &autumn_harvest_agent::Approval::Approve;
+                sqlite::decide(rt, exec, &signal, approve).expect("the approval is sent");
+            }
+            state => return state,
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
 /// Decode the report of a completed run.
 pub fn report(state: RunState) -> AgentReport {
     match state {

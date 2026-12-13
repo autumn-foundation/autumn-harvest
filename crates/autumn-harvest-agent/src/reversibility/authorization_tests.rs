@@ -55,6 +55,10 @@ const INTEGRATION: &str = "ledger-app";
 struct Gated {
     connected: AtomicBool,
     inverses: Mutex<Vec<(Option<String>, u32)>>,
+    /// The tool is `Internal`, not `Write`. Under `Enforce` a probe
+    /// dispatches only a verified `Clean` call at or below `Internal`
+    /// (V10). Phase 3 acts only under `Enforce` (issue #3052).
+    internal: bool,
 }
 
 impl Gated {
@@ -84,7 +88,11 @@ impl Tool for Gated {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Write
+        if self.internal {
+            ToolEffect::Internal
+        } else {
+            ToolEffect::Write
+        }
     }
 
     fn reversibility(&self) -> Reversibility {
@@ -174,7 +182,8 @@ impl Delivery for Notices {
 }
 
 /// A harness with the gated tool and the pause tool, under a ceiling of
-/// `Shadow`. The source reader reads `db`.
+/// `Enforce`, where phase 3 acts (issue #3052). The source reader reads
+/// `db`.
 fn harness(
     model: &Arc<Script>,
     tool: &Arc<Gated>,
@@ -190,7 +199,7 @@ fn harness(
                 .effect(ToolEffect::Write, Rule::Allow)
                 .tool("pause", Rule::Ask),
         ))
-        .reversibility_ceiling(RevMode::Shadow)
+        .reversibility_ceiling(RevMode::Enforce)
         .expect("the ceiling is allowed")
         .undo_source(Arc::new(sqlite::Sources::open(db)))
 }
@@ -198,7 +207,7 @@ fn harness(
 /// A task that acts for [`USER`].
 fn task() -> AgentTask {
     let mut task = AgentTask::new("write the ledger app").principal(Principal::end_user(USER));
-    task.reversibility = Some(RevMode::Shadow);
+    task.reversibility = Some(RevMode::Enforce);
     task
 }
 
@@ -334,7 +343,10 @@ async fn a_declined_live_wait_records_needs_authorization() {
 async fn an_unattended_end_records_needs_authorization_under_the_forward_principal() {
     let rig = Rig::new();
     let model = Script::new(vec![calls(&[("w1", "gated", json!({}))]), answer()]);
-    let tool = Arc::new(Gated::default());
+    let tool = Arc::new(Gated {
+        internal: true,
+        ..Gated::default()
+    });
     let notices = Arc::new(Notices::default());
     let mut rt = rig.runtime(harness(&model, &tool, &notices, &rig.db));
     let mut task = task();

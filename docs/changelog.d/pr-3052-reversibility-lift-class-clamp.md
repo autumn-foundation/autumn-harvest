@@ -5,12 +5,24 @@ and 10 of `docs/design/DESIGN-2972-3-compensation.md`, and hub sections 1.1
 and 6.2 of `docs/design/DESIGN-2972.md`.
 
 **The lift.** Until now the harness read each class below `Irreversible`
-as `Irreversible`, unless its basis was `HarnessVerified`. In a run that
-passed the `agent_reversibility_compensation` patch, on a worker whose undo
-window is above zero, a class below `Irreversible` now counts when the
-harness holds the undo or the tool returns `true` from `compensates()`.
+as `Irreversible`, unless its basis was `HarnessVerified`. In an `Enforce`
+run that passed the `agent_reversibility_compensation` patch, on a worker
+whose undo window is above zero, a class below `Irreversible` now counts
+when the harness holds the undo or the tool returns `true` from
+`compensates()`.
 Such a call is a C step. A C step with no token is a violation, so the unit
 commits or breaches and the tool is demoted.
+
+**`Shadow` only records.** A `Shadow` run asks the phase 3 patch in the
+same place, but no phase 3 command acts in it (`RevRun::acts`). It
+schedules no capture, so a failed capture refuses nothing. Each call takes
+the plain path of phase 2, with no precondition and no undo intent, so it
+mints no token. The run keeps no registry, so end compensation, the
+readback and a live `tool_undo` never act. Its classes keep the clamp, so
+the lift adds no R19 violation and no demotion, and its counters equal
+those of phase 2. Phase 3 is not on `trunk-dev` and not in a release. So a
+history that a `Shadow` run of this branch recorded with a phase 3
+activity needs no versioning patch.
 
 **R19.** A tool that declares a class below `Irreversible` and does not
 compensate still reads as `Irreversible`. A call of it that runs with no
@@ -75,7 +87,8 @@ failed before it.
 - A reset or fork copy refuses each copied token with `copied_token`.
 - The agent-compensation route lists its 200, 409 and 429 answers in the
   OpenAPI spec.
-- `Shadow` acts under the phase 3 patch. The record and the upgrade guide
-  now say so. V22 is narrowed to one run, with a known limit across runs.
+- `Shadow` only records under the phase 3 patch. The tests of each acting
+  path run under `Enforce`. V22 is narrowed to one run, with a known limit
+  across runs.
 
 No migration, no new query and no new `WorkflowEvent` variant.

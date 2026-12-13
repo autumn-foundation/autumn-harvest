@@ -38,7 +38,7 @@ pub struct UnitState {
     /// The run treats a pivot-rule Ask as approved, so no call parks for
     /// the rule. It holds under each mode but `Enforce`.
     pub shadow: bool,
-    /// The run passed the phase 3 patch, so the gate reads each recorded
+    /// Phase 3 acts in the run (`RevRun::acts`), so the gate reads each recorded
     /// class as the lifted bound (issue #3052).
     pub lifted: bool,
 }
@@ -65,7 +65,7 @@ impl UnitState {
             shared_steps: 0,
             violations: 0,
             shadow: !matches!(run.mode, RevMode::Enforce),
-            lifted: run.compensation,
+            lifted: run.acts(),
         }
     }
 
@@ -92,7 +92,7 @@ impl UnitState {
             shared_steps: 0,
             violations: 0,
             shadow,
-            lifted: run.compensation,
+            lifted: run.acts(),
         }
     }
 

@@ -278,9 +278,9 @@ fn one_run() -> [ChatResponse; 3] {
     ]
 }
 
-/// An agent under a `Shadow` ceiling with the write and a pause that a
+/// An agent under an `Enforce` ceiling with the write and a pause that a
 /// person approves. The run waits on the pause, so an undo can arrive
-/// while it is live.
+/// while it is live. Phase 3 acts only under `Enforce` (issue #3052).
 ///
 /// The pause compensates too. So the pause is a C step, and the unit stays
 /// open until the undo drains before the next turn (issue #3052). The
@@ -296,14 +296,18 @@ fn undo_harness(model: Arc<NoteModel>, tool: &Arc<Undoable>, pg: &PostgresAgents
                 .effect(ToolEffect::Write, Rule::Allow)
                 .tool("pause", Rule::Ask),
         ))
-        .reversibility_ceiling(RevMode::Shadow)
+        .reversibility_ceiling(RevMode::Enforce)
         .expect("the ceiling is allowed")
 }
 
 /// Start one run of the write and the pause, and wait on the pause.
+///
+/// A person attends the task. So the table of `Enforce` allows each
+/// `Residue` call, and only the pause waits.
 async fn start_paused(pg: &PostgresAgents) -> (ExecutionId, String) {
     let mut task = AgentTask::new("Write the record.");
-    task.reversibility = Some(RevMode::Shadow);
+    task.reversibility = Some(RevMode::Enforce);
+    task.attended = true;
     let exec_id = agents::start(pg, &task).await.expect("the run starts");
     let wait = next_wait(pg, exec_id, None).await;
     (exec_id, wait)

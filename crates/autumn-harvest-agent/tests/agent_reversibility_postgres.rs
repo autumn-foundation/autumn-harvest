@@ -597,6 +597,33 @@ impl autumn_harvest_agent::Tool for Counter {
     }
 }
 
+/// Wait until `exec` completes. Each approval wait, such as the table Ask
+/// of `Enforce`, is approved once. Phase 3 acts only under `Enforce`
+/// (issue #3052), so each phase 3 case here runs there.
+async fn complete_approving(pg: &PostgresAgents, exec: ExecutionId) {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let mut decided = std::collections::BTreeSet::new();
+    loop {
+        match postgres::wait_run(pg, exec, LIMIT).await.unwrap() {
+            RunState::Completed(_) => return,
+            RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                if decided.insert(signal.clone()) {
+                    postgres::decide(pg, exec, &signal, &Approval::Approve)
+                        .await
+                        .unwrap();
+                }
+            }
+            RunState::WaitingSignal(_) | RunState::Running => {}
+            other => panic!("the run should complete: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run did not end"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// Issue #3036. On a Postgres worker, an opted-in run records the
 /// `agent_tool_capture` result before it dispatches the call. The capture
 /// holds the counter before the write.
@@ -620,25 +647,13 @@ async fn a_capture_is_recorded_before_the_dispatch_on_postgres() {
         .policy(Arc::new(
             ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
         ))
-        .reversibility_ceiling(RevMode::Shadow)
-        .expect("a Shadow ceiling");
+        .reversibility_ceiling(RevMode::Enforce)
+        .expect("an Enforce ceiling");
     let _worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], harness);
     let mut task = AgentTask::new("Set the counter.");
-    task.reversibility = Some(RevMode::Shadow);
+    task.reversibility = Some(RevMode::Enforce);
     let exec = postgres::start(&pg, &task).await.unwrap();
-    let deadline = tokio::time::Instant::now() + LIMIT;
-    loop {
-        match postgres::wait_run(&pg, exec, LIMIT).await.unwrap() {
-            RunState::Completed(_) => break,
-            RunState::WaitingSignal(_) | RunState::Running => {}
-            other => panic!("the run should complete: {other:?}"),
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the run did not end"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    complete_approving(&pg, exec).await;
     assert_eq!(counter.captures.load(Ordering::SeqCst), 1);
     assert_eq!(counter.value.load(Ordering::SeqCst), 5);
 
@@ -793,8 +808,8 @@ async fn an_old_fleet_releases_a_guarded_write_on_postgres() {
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
             ))
-            .reversibility_ceiling(RevMode::Shadow)
-            .expect("a Shadow ceiling")
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("an Enforce ceiling")
     };
     let old = run_old_worker(
         &url,
@@ -802,8 +817,17 @@ async fn an_old_fleet_releases_a_guarded_write_on_postgres() {
         harness(Arc::clone(&script)),
     );
     let mut task = AgentTask::new("Set the counter.");
-    task.reversibility = Some(RevMode::Shadow);
+    task.reversibility = Some(RevMode::Enforce);
     let exec = postgres::start(&pg, &task).await.unwrap();
+
+    // The table of `Enforce` asks for the write first.
+    let RunState::WaitingSignal(signal) = postgres::wait_run(&pg, exec, LIMIT).await.unwrap()
+    else {
+        panic!("the run should wait for an approval");
+    };
+    postgres::decide(&pg, exec, &signal, &Approval::Approve)
+        .await
+        .unwrap();
 
     // The workflow task that would schedule the guarded write needs a
     // handler of `agent_tool_effect`. The old worker releases that task by
@@ -846,19 +870,7 @@ async fn an_old_fleet_releases_a_guarded_write_on_postgres() {
         &[&queue, ACTIVITY_QUEUE],
         harness(Arc::clone(&script)),
     );
-    let deadline = tokio::time::Instant::now() + LIMIT;
-    loop {
-        match postgres::wait_run(&pg, exec, LIMIT).await.unwrap() {
-            RunState::Completed(_) => break,
-            RunState::WaitingSignal(_) | RunState::Running => {}
-            other => panic!("the run should complete: {other:?}"),
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the run did not end"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    complete_approving(&pg, exec).await;
     assert_eq!(counter.writes.load(Ordering::SeqCst), 1);
     assert_eq!(counter.value.load(Ordering::SeqCst), 5);
     let events = store::load_history(&mut conn, exec).await.unwrap().events;
@@ -983,27 +995,26 @@ fn run_coded_worker(
     Running { worker, handle }
 }
 
-/// A harness with the undoable tool, under a ceiling of `Shadow`.
+/// A harness with the undoable tool, under a ceiling of `Enforce`.
 fn undo_harness(model: Arc<ScriptedModel>, tool: &Arc<Undoable>) -> AgentHarness {
     AgentHarness::new(model)
         .tool(Arc::clone(tool) as Arc<dyn autumn_harvest_agent::Tool>)
         .policy(Arc::new(
             ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
         ))
-        .reversibility_ceiling(RevMode::Shadow)
-        .expect("a Shadow ceiling")
+        .reversibility_ceiling(RevMode::Enforce)
+        .expect("an Enforce ceiling")
 }
 
 /// Run `runs` tasks to completion on `pg`, each one write of `w1` and an
 /// answer. Returns their execution ids.
 async fn written_runs(pg: &PostgresAgents, runs: usize) -> Vec<ExecutionId> {
     let mut task = AgentTask::new("Write the record.");
-    task.reversibility = Some(RevMode::Shadow);
+    task.reversibility = Some(RevMode::Enforce);
     let mut execs = Vec::new();
     for _ in 0..runs {
         let exec = postgres::start(pg, &task).await.unwrap();
-        let state = postgres::wait_run(pg, exec, LIMIT).await.unwrap();
-        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        complete_approving(pg, exec).await;
         execs.push(exec);
     }
     execs
@@ -1240,15 +1251,15 @@ async fn a_source_read_with_the_wrong_codecs_is_unreadable_and_stays_open() {
     assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
 }
 
-/// A harness with the copier tool, under a ceiling of `Shadow`.
+/// A harness with the copier tool, under a ceiling of `Enforce`.
 fn copier_harness(model: Arc<ScriptedModel>, tool: &Arc<common::Copier>) -> AgentHarness {
     AgentHarness::new(model)
         .tool(Arc::clone(tool) as Arc<dyn autumn_harvest_agent::Tool>)
         .policy(Arc::new(
             ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
         ))
-        .reversibility_ceiling(RevMode::Shadow)
-        .expect("a Shadow ceiling")
+        .reversibility_ceiling(RevMode::Enforce)
+        .expect("an Enforce ceiling")
 }
 
 /// The acceptance row of issue #3047. A Postgres erasure discards the

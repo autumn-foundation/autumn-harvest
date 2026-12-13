@@ -87,9 +87,10 @@ pub struct RevRun {
     /// the run reads it. It is `false` when the mode is `Off`, and for a
     /// run that read its mode before phase 2.
     pub unknown_outcome: bool,
-    /// Whether the run passed [`COMPENSATION_PATCH`]. Each phase 3 command
-    /// of the run reads it. It is `true` only when `unknown_outcome` is
-    /// `true`. It is `false` for a run that read its mode before phase 3.
+    /// Whether the run passed [`COMPENSATION_PATCH`]. It is `true` only
+    /// when `unknown_outcome` is `true`. It is `false` for a run that read
+    /// its mode before phase 3. A phase 3 command reads [`RevRun::acts`],
+    /// never this field alone.
     pub compensation: bool,
 }
 
@@ -105,6 +106,25 @@ impl RevRun {
     /// Whether the run tracks reversibility at all.
     pub const fn is_on(self) -> bool {
         !matches!(self.mode, RevMode::Off)
+    }
+
+    /// Whether the phase 3 commands act in the run: the run passed
+    /// [`COMPENSATION_PATCH`] and its mode is `Enforce` (issue #3052).
+    ///
+    /// `Shadow` changes no decision and touches no target. So under
+    /// `Shadow` the run schedules no capture, sends no guarded write and
+    /// mints no token. It keeps no registry, so it compensates nothing and
+    /// reads no `tool_undo`.
+    ///
+    /// The lift of the class clamp also follows this rule. The lift holds
+    /// only where a token holds the undo. A `Shadow` call takes the plain
+    /// path and holds no token. A lifted bound would then disagree with its
+    /// clamped live class, and the landing would count a violation that
+    /// demotes the tool. A demotion stays in the state of a durable agent,
+    /// so it would gate the tool in a later `Enforce` op. So a `Shadow` run
+    /// reads its classes under the clamp, as it did under phase 2.
+    pub const fn acts(self) -> bool {
+        self.compensation && matches!(self.mode, RevMode::Enforce)
     }
 
     /// The mode that a task of the run carries: the mode when it is not
@@ -294,6 +314,28 @@ mod tests {
             RevMode::Shadow
         );
         assert_eq!(effective(RevMode::Shadow, RevMode::Off), RevMode::Off);
+    }
+
+    /// Issue #3052. Phase 3 acts only in a run that passed the patch under
+    /// `Enforce`. `Shadow` with the patch only records.
+    #[test]
+    fn phase_3_acts_only_under_enforce_with_the_patch() {
+        let cases = [
+            (RevMode::Off, false, false),
+            (RevMode::Shadow, false, false),
+            (RevMode::Shadow, true, false),
+            (RevMode::Enforce, false, false),
+            (RevMode::Enforce, true, true),
+        ];
+        for (mode, compensation, acts) in cases {
+            let run = RevRun {
+                mode,
+                unknown_outcome: compensation,
+                compensation,
+                ..RevRun::OFF
+            };
+            assert_eq!(run.acts(), acts, "{mode:?} {compensation}");
+        }
     }
 
     #[test]

@@ -308,7 +308,8 @@ pub fn fold(
 /// [`fold`] for a call whose capture gave the class `accepted` (V23, issue
 /// #3052).
 ///
-/// A run that passed the phase 3 patch reads its classes under the lift:
+/// A run where phase 3 acts (`RevRun::acts`) reads its classes under the
+/// lift:
 ///
 /// - Each recorded class is the bound that the recorder kept, so the fold
 ///   reads it with no second clamp.
@@ -335,7 +336,7 @@ pub fn fold_accepted(
     accepted: Option<Reversibility>,
     compensates: bool,
 ) -> (Option<Role>, bool) {
-    let lifted = run.compensation;
+    let lifted = run.acts();
     let ran = match reached {
         Reached::Ran(outcome) => Some(*outcome),
         Reached::NotRun

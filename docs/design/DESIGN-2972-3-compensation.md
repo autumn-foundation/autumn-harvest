@@ -347,8 +347,9 @@ of `AuthorizationRequest`.
 
 **As built (#3036).**
 
-- The workflow learns `captures()` from the recorded model turn. A run that
-  passed the patch sets `RevTurn.compensation`. The model-turn activity then
+- The workflow learns `captures()` from the recorded model turn. An
+  `Enforce` run that passed the patch sets `RevTurn.compensation` (issue
+  #3052). The model-turn activity then
   lists each capturing call in `ModelTurn.captures`.
 - The activity repeats the harness checks before `classify`. A refused
   check, a failed `classify`, an invalid capture and a capture over
@@ -523,7 +524,8 @@ again, or escalates it.
   strongly_consistent: true }` are a strong lookup. Eventually consistent
   metadata, no placement and the catch-all `Unknown` are not.
 - `ReconcileRequest.capture` carries the recorded capture. The workflow
-  sets it in a run that passed the compensation patch. A request with no
+  sets it in an `Enforce` run that passed the compensation patch. A
+  `Shadow` run never reconciles. A request with no
   capture writes no field, so a phase 2 request keeps its bytes.
 - The activity passes the capture to `Tool::reconcile`. A tool applies its
   fencing write under `ToolContext::fence_key`, the `ah1x-` key.
@@ -640,8 +642,8 @@ again, or escalates it.
   on replay.
 - A link that does not chain gives `Refused { code: "not_tail" }`. The
   head then stays, and the pass stops. The suffix rule of #3041 already
-  sends each newer call with a named one, and every head move of a run
-  that passed the patch adds a link. So no live path reaches `not_tail`
+  sends each newer call with a named one, and every head move of an
+  `Enforce` run that passed the patch adds a link. So no live path reaches `not_tail`
   today. The unit tests of `registry.rs` prove the guard.
 - A link alone gives `Restored`. An entry with a link and a token restores
   its link only when its inverse succeeds.
@@ -1221,12 +1223,29 @@ requests arrive. A fan-out of children, or a parent and a child, can then
 compensate an older effect of one run before a newer effect of another. A
 later ticket can order the calls of a tree by their landing time.
 
-Decision (Shadow mode). The hub plan let `Shadow` only record. As built,
-`Shadow` under the phase 3 patch also acts, the same as `Enforce`. It
-refuses a call on a failed capture, sends a guarded write through
-`agent_tool_effect` and runs end compensation. The tests of each phase 3
-path run in `Shadow`. A person should confirm this choice, or gate the
-three acts on `Enforce` in a later ticket.
+Decision (Shadow mode). `Shadow` only records, as the hub plan says. A
+`Shadow` run still asks the phase 3 patch in the same place, so replay
+stays deterministic. The patch acts only under `Enforce`
+(`RevRun::acts`, issue #3052):
+
+- A `Shadow` run schedules no capture. So a capture that would fail
+  refuses nothing.
+- A `Shadow` call takes the plain path of phase 2. Its request holds no
+  precondition and no undo intent, so it mints no token.
+- A `Shadow` run keeps no registry. So end compensation, the readback and a
+  live `tool_undo` never act. The run reads no undo signal, as a run with
+  no opt-in does. A post-terminal undo finds no token and gives
+  `no_token`.
+- A `Shadow` run reads its classes under the clamp, as under phase 2. The
+  model turn then lists no captures and no compensating calls. The lift
+  holds only where a token holds the undo. A lifted bound with no token
+  would count an R19 violation and demote the tool. A durable agent keeps
+  a demotion, so it would gate the tool in a later `Enforce` op.
+
+So the `Shadow` counters of phase 3 equal those of phase 2. They do not
+preview the lift. No counter counts a would-be compensation, because a
+`Shadow` run holds no token to count. The tests of each acting path run
+under `Enforce`, which phase 2 allows as a ceiling.
 
 ### 5.5 Memory compensation and legacy keys
 
@@ -1325,10 +1344,10 @@ unit. No migration, no new query and no new `WorkflowEvent` variant.
 no new `WorkflowEvent` variant and no new patch.
 
 - `kernel::lift(class, verified, compensable)` is the clamp of the
-  `verified || compensable` basis. The recorder applies it only in a run
-  that passed the `agent_reversibility_compensation` patch, on a worker
-  whose undo window is above zero. Any other run keeps the clamp, so a
-  run with no opt-in records the same bytes. A window of zero keeps the
+  `verified || compensable` basis. The recorder applies it only in an
+  `Enforce` run that passed the `agent_reversibility_compensation` patch,
+  on a worker whose undo window is above zero. Any other run keeps the
+  clamp, so a run with no opt-in records the same bytes. A window of zero keeps the
   clamp too, because no token outside the workspace can exist.
 - A compensable target outside the workspace that is not
   `HarnessVerified` is `Clean` only with a remote fence that its capture
