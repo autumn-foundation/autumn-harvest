@@ -3,23 +3,26 @@
 On SQLite, `max_active_runs` counted only the runs that the schedule
 started. A run that `start_workflow` or `POST /workflows/{name}/start`
 started did not count. So a DAG at `max_active_runs = 1` with an active
-direct run still took a `trigger_dag`. A schedule tick under `skip` and
+direct run still accepted a `trigger_dag`. A schedule tick under `skip` and
 `trigger_schedule` had the same gap.
 
 `schedule::active_runs` now counts as the Postgres
 `schedule_running_basis` does. A `RUNNING` run counts when its type or its
 schedule name is the schedule name. One `COUNT(*)` reads each row once, so
-a scheduled run of the type counts once. A cross-type successor keeps the
-schedule name, so it counts too. Postgres also counts `PAUSED`. SQLite gets
-that state with issue #2938.
+a scheduled run of the type counts once. SQLite refuses a cross-type
+successor until issue #2943. That successor keeps the schedule name, so it
+counts. Postgres also counts `PAUSED`. Issue #2938 adds that state to
+SQLite.
 
 - **Index.** `idx_harvest_executions_type_state` on
   `harvest_executions (workflow_name, state)`. `migrate` builds it on each
   open, so an older file gets it. Each term of the count seeks on an index
   with the state, so a tick does not read the closed history of the type.
   `operator::count` now scans this index, not the table.
-- **Ledger.** The census holds the new statement and the new index. The
-  plan pages of `schedule` and `operator` are regenerated.
+- **Ledger.** The census holds the new statement and the new index. It
+  also gains the three `harvest_start_throttle` statements of
+  `runtime/open.toml`, which the plan of the count reads. The plan pages
+  of `schedule` and `operator` are regenerated.
 - **Behavior change.** An active direct run now fills a slot of the
   schedule of its type. This matches Postgres.
 - **No migration.** No `WorkflowEvent` variant and no Postgres change.

@@ -691,8 +691,9 @@ use crate::error::SqliteResult;
 ///   time that retention reads. The column is nullable, so an old row is not
 ///   a scheduled run. The indexes are built here, because the base
 ///   [`SCHEMA`] runs before an old table has the columns.
-/// - **issue #2951** — `idx_harvest_executions_type_state`. It counts the
-///   active runs of a schedule by type. It is built with the schedule index.
+/// - **issue #2951** — `idx_harvest_executions_type_state`. The active-run
+///   count of a schedule seeks on it by type and state. It is built with the
+///   schedule index.
 /// - **issue #2390** — `harvest_schedules.code_json`, the code value of a
 ///   schedule. It is nullable. The next upsert of an old row fills it, and an
 ///   override of a row without it is refused. The override table is new, so
