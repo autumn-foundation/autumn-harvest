@@ -205,6 +205,9 @@ struct Inner {
     // discards both of them.
     notify_send_failures: Gauge,
     notify_queue_usage: Gauge,
+    // The slot sampler sets the estimated heap bytes of the workflow cache.
+    // The starter dashboard reads this gauge.
+    workflow_cache_bytes: Gauge,
     // Issue #2920: the sampler sets the TLS key exchange totals here.
     tls_key_exchange: Counter,
     // Issue #1815: the DB-pool sampler runs under the same is_enabled() gate,
@@ -480,6 +483,11 @@ impl MetricsRecorder for HarvestMetricsRecorder {
 
     fn record_notify_queue_usage(&self, ratio: f64) {
         self.0.notify_queue_usage.set(Vec::new(), ratio);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn record_workflow_cache_bytes(&self, bytes: u64) {
+        self.0.workflow_cache_bytes.set(Vec::new(), bytes as f64);
     }
 
     fn record_schedule_run(&self, kind: &str, name: &str) {
@@ -932,6 +940,13 @@ fn push_sampler_adjacent_metrics(families: &mut Vec<MetricFamily>, inner: &Inner
         "Largest Postgres notification queue usage a live notify sender read last (0 to 1)",
         &[],
         inner.notify_queue_usage.snapshot(),
+    );
+    push_gauge(
+        families,
+        "harvest_workflow_cache_bytes",
+        "Estimated heap bytes that the in-process workflow cache holds",
+        &[],
+        inner.workflow_cache_bytes.snapshot(),
     );
 }
 
@@ -1538,6 +1553,22 @@ mod tests {
         assert_eq!(f.samples.len(), 1);
         assert_eq!(f.samples[0].labels.len(), 0);
         assert_eq!(f.samples[0].value, 0.5);
+    }
+
+    /// The built-in scrape renders the workflow cache bytes. A later sample
+    /// replaces the earlier one.
+    #[test]
+    fn workflow_cache_bytes_reach_the_built_in_scrape_endpoint() {
+        let recorder = HarvestMetricsRecorder::new();
+        recorder.record_workflow_cache_bytes(1024);
+        recorder.record_workflow_cache_bytes(4096);
+
+        let families = recorder.collect();
+        let f = family(&families, "harvest_workflow_cache_bytes");
+        assert_eq!(f.kind, MetricKind::Gauge);
+        assert_eq!(f.samples.len(), 1);
+        assert_eq!(f.samples[0].labels.len(), 0);
+        assert_eq!(f.samples[0].value, 4096.0);
     }
 
     #[test]
