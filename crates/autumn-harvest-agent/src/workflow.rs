@@ -895,8 +895,8 @@ async fn drive_tree(
         // A `NotLanded` of an unfenced token reads its target again before
         // the run ends (issue #3042). A run with no such status waits on no
         // timer, so it records nothing new.
-        if ends && tree.mode.acts() && tree.registry.readback_due() {
-            readbacks(ctx, tree, &progress.run_id).await?;
+        if ends {
+            end_readbacks(ctx, tree, &progress.run_id).await?;
         }
         let mut report = progress.report(stop, tree);
         // A probe sends no report (issue #2378). Its answer is for the
@@ -3876,6 +3876,27 @@ async fn end_compensation(
             status = ?line.status,
             "the end of a speculative run compensated a call"
         );
+    }
+    Ok(())
+}
+
+/// Run the queued readbacks of `tree` at the end of a run or of a durable op.
+///
+/// Only a tree that acts keeps a registry, so only `Enforce` with the phase
+/// 3 patch runs one. A tree with no queued readback starts no timer. A
+/// durable op calls this before its tree folds into the state, because the
+/// fold drops the queue.
+///
+/// # Errors
+///
+/// Returns the engine error of the timer or of a cancel.
+pub(crate) async fn end_readbacks(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    run_id: &str,
+) -> Result<(), String> {
+    if tree.mode.acts() && tree.registry.readback_due() {
+        readbacks(ctx, tree, run_id).await?;
     }
     Ok(())
 }

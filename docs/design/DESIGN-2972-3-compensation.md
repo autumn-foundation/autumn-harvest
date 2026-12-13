@@ -556,6 +556,8 @@ again, or escalates it.
   person.
 - The readback does not change the fold of the token, so no pass runs the
   token again. A failed run and a cancel run no readback.
+- A durable op runs its readbacks at its end, before its tree folds into
+  the state. The fold drops the queue.
 
 **Registry and triggers.**
 
@@ -1255,6 +1257,29 @@ defects. Each fix has a test that failed before it.
   tests are `an_unfenced_not_landed_reads_back_before_the_close`,
   `a_fenced_not_landed_reads_nothing_back` and
   `the_readback_waits_inside_the_undo_window`.
+
+**As built (durable op readback, #3105).** A live undo in a durable op
+queued its readback, but the op never ran it. `run_segment_as` folded the
+tree and dropped the queue. So a late forward could land after the undo
+and stay. The op now calls `end_readbacks` before `fold_segment`. The run
+end calls the same function.
+
+- It acts only under `Enforce` with the phase 3 patch (`RevRun::acts`).
+- The wait is `READBACK_SECS`, as at a run end. The harness gives
+  `Expired` after the bound of a token, so the readback stays inside the
+  undo window.
+- It adds no `WorkflowEvent` and no migration. Phase 3 is not in a
+  release, so the new timer needs no versioning patch.
+- The timer waits inside the op. An op signal waits in the inbox, and
+  the checkpoint comes after the op. An interrupt during the wait stops
+  no readback, and the next op drops it.
+- A failed op runs no readback, as a failed run does.
+
+The tests are
+`a_durable_op_reads_back_an_unfenced_not_landed_before_it_ends`,
+`a_durable_op_reads_nothing_back_for_a_fenced_not_landed`,
+`under_shadow_a_durable_op_reads_nothing_back` and
+`an_op_sent_during_a_readback_runs_after_it`.
 
 Known limit (V22 across runs). V22 holds within one run. A tree has one
 serializer, but it compensates the runs of the tree in the order that their

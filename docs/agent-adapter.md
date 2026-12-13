@@ -5183,6 +5183,15 @@ queues one readback. The run waits 1260 s before it ends, then compensates
 the call again. A late landing is restored. Any other status logs a
 warning for a person.
 
+A durable op does the same before it ends, so a live undo in an op gets
+its readback too. The op commits its state after the readback.
+
+- An op that arrives during the wait stays in the inbox. It runs after
+  the readback.
+- The wait ends inside the op, so no checkpoint comes before it.
+- An interrupt during the wait stops no readback. The next op drops it.
+- A failed op runs no readback, as a failed run does.
+
 ### Remote fences (phase 3)
 
 A tool that writes a target outside the workspace gets the class `Clean`

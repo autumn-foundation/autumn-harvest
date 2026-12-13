@@ -77,8 +77,8 @@ use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
 use crate::workflow::{
-    Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver, discover, harness,
-    rev_ceiling,
+    Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver, discover,
+    end_readbacks, harness, rev_ceiling,
 };
 use crate::workspace::{WorkspaceMount, WorkspaceRef};
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
@@ -2719,6 +2719,7 @@ impl AgentRun<'_> {
             live: true,
         };
         let result = boxed_run_segment(self.ctx, run, &mut progress, &mut tree, input).await;
+        let result = Box::pin(op_readbacks(self.ctx, &mut tree, &run_id, result)).await;
         // The tree of the op ends here, a failed op included (issue #3009).
         metrics::emit(self.ctx, tree.mode.mode, &tree.rev);
         let seed = fold_segment(&mut state, &mut progress, tree);
@@ -3140,6 +3141,27 @@ fn segment_tree(
         ),
         accepted: None,
     }
+}
+
+/// Run the queued readbacks of the tree of an op, before the tree folds.
+///
+/// The fold drops the readback queue, so the op runs it first. A failed op
+/// runs none, as a failed run does. The timer waits inside the op, so no
+/// checkpoint comes before the op ends.
+///
+/// # Errors
+///
+/// Returns the error of a failed op, or the engine error of the timer or of
+/// a cancel.
+async fn op_readbacks(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    run_id: &str,
+    result: Result<AgentStop, String>,
+) -> Result<AgentStop, String> {
+    let stop = result?;
+    end_readbacks(ctx, tree, run_id).await?;
+    Ok(stop)
 }
 
 /// Keep what a segment did in the state, whether it failed or not.
