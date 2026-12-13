@@ -44,6 +44,7 @@ pub mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use autumn_harvest::entity::{ENTITY_OP_SIGNAL, Entity, EntityMessage, Wake};
@@ -77,8 +78,8 @@ use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
 use crate::workflow::{
-    Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver, discover,
-    end_readbacks, harness, rev_ceiling,
+    DueReadbacks, Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver,
+    discover, harness, readbacks, rev_ceiling,
 };
 use crate::workspace::{WorkspaceMount, WorkspaceRef};
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
@@ -121,8 +122,8 @@ const STORE_COUNTS_PATCH: &str = "agent_store_counts";
 
 /// The signal that interrupts the op that an agent runs (issue #2265).
 ///
-/// Its payload is an [`Interrupt`]. An interrupt that arrives while no op
-/// runs is dropped when the next op starts.
+/// Its payload is an [`Interrupt`]. The next op drops an interrupt that
+/// arrives while no op runs or while an op waits on its readback.
 pub const INTERRUPT_SIGNAL: &str = "agent.interrupt";
 
 /// The signal that adds a message to the op that an agent runs (issue
@@ -1546,6 +1547,9 @@ struct AgentRun<'a> {
     overlays: bool,
     /// The mandate and the peers of the agent, when the profile has a mandate.
     member: Option<Member>,
+    /// The readbacks that the segments of the op in flight queued. The op
+    /// runs them after its reply and its delivery.
+    readbacks: Mutex<DueReadbacks>,
 }
 
 /// Read the profile of `id` and discover its peers, through recorded
@@ -1580,6 +1584,7 @@ async fn load_run(ctx: &WorkflowContext, id: Result<AgentId, String>) -> AgentRu
         profile,
         overlays,
         member,
+        readbacks: Mutex::default(),
     }
 }
 
@@ -1594,6 +1599,11 @@ fn boxed_load_run(
     id: Result<AgentId, String>,
 ) -> Pin<Box<impl Future<Output = AgentRun<'_>>>> {
     Box::pin(load_run(ctx, id))
+}
+
+/// Lock the readbacks of an op. A poisoned lock still holds a whole set.
+fn lock_readbacks(readbacks: &Mutex<DueReadbacks>) -> MutexGuard<'_, DueReadbacks> {
+    readbacks.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The durable agent workflow. The workflow id is the [`AgentId`].
@@ -1721,6 +1731,13 @@ impl AgentRun<'_> {
             }
             Admit::Skip => {}
         }
+        // The readbacks wait after the reply and the delivery of the op, so
+        // no sender waits on them. The snapshot of the state comes after
+        // them.
+        let due = std::mem::take(&mut *lock_readbacks(&self.readbacks));
+        if let Err(err) = Box::pin(readbacks(self.ctx, &due)).await {
+            fail(&mut state, &err);
+        }
         // A tick books the next tick from its own end. A tick that runs
         // longer than the interval then never makes the next one due at
         // once, so waiting ops run first.
@@ -1756,6 +1773,11 @@ impl AgentRun<'_> {
         state.last_active_ms = Some(now);
         self.publish(&state, profile, state.status.name(), now);
         Ok(state)
+    }
+
+    /// Keep the readbacks `due` of a segment until the op ends.
+    fn queue_readbacks(&self, due: DueReadbacks) {
+        lock_readbacks(&self.readbacks).append(due);
     }
 
     /// Read the profile of the kind again, as the next run reads it. A
@@ -2719,7 +2741,9 @@ impl AgentRun<'_> {
             live: true,
         };
         let result = boxed_run_segment(self.ctx, run, &mut progress, &mut tree, input).await;
-        let result = Box::pin(op_readbacks(self.ctx, &mut tree, &run_id, result)).await;
+        // The fold drops the readback queue, so the op takes it first. A
+        // failed op takes it too, because the agent lives on.
+        self.queue_readbacks(DueReadbacks::take(&mut tree, &run_id));
         // The tree of the op ends here, a failed op included (issue #3009).
         metrics::emit(self.ctx, tree.mode.mode, &tree.rev);
         let seed = fold_segment(&mut state, &mut progress, tree);
@@ -3141,27 +3165,6 @@ fn segment_tree(
         ),
         accepted: None,
     }
-}
-
-/// Run the queued readbacks of the tree of an op, before the tree folds.
-///
-/// The fold drops the readback queue, so the op runs it first. A failed op
-/// runs none, as a failed run does. The timer waits inside the op, so no
-/// checkpoint comes before the op ends.
-///
-/// # Errors
-///
-/// Returns the error of a failed op, or the engine error of the timer or of
-/// a cancel.
-async fn op_readbacks(
-    ctx: &WorkflowContext,
-    tree: &mut Tree,
-    run_id: &str,
-    result: Result<AgentStop, String>,
-) -> Result<AgentStop, String> {
-    let stop = result?;
-    end_readbacks(ctx, tree, run_id).await?;
-    Ok(stop)
 }
 
 /// Keep what a segment did in the state, whether it failed or not.

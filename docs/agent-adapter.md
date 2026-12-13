@@ -2512,6 +2512,7 @@ What an interrupt does to the work in flight:
 | Any other tool call | It runs to its end. No later call of the round runs. |
 | An approval wait | It ends as a rejection. The tool does not run. |
 | An approval notice | It runs to its end. The wait then ends at once as a rejection. |
+| A readback wait at the end of the op | It runs to its end. The next op drops the interrupt. |
 
 The race records its winner, so replay takes the same branch and asks no
 model again. An interrupt that arrives while no op runs is stale, and the
@@ -5184,13 +5185,17 @@ the call again. A late landing is restored. Any other status logs a
 warning for a person.
 
 A durable op does the same before it ends, so a live undo in an op gets
-its readback too. The op commits its state after the readback.
+its readback too. The op then takes 1260 s longer.
 
+- The op sends its peer reply and delivers its answer first. So no sender
+  waits on the readback.
+- The op commits its state after the readback. The checkpoint comes after
+  it too.
 - An op that arrives during the wait stays in the inbox. It runs after
   the readback.
-- The wait ends inside the op, so no checkpoint comes before it.
-- An interrupt during the wait stops no readback. The next op drops it.
-- A failed op runs no readback, as a failed run does.
+- An interrupt during the wait stops no readback. The next op drops the
+  interrupt.
+- A failed op runs its readback too, because the agent lives on.
 
 ### Remote fences (phase 3)
 
