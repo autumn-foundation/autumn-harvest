@@ -190,7 +190,7 @@ impl SqliteRuntime {
         request: WorkflowResetRequest,
     ) -> SqliteResult<ResetPlan> {
         self.seal_if_overdue(exec)?;
-        let checked = check_reset(&self.conn, exec, request)?;
+        let checked = check_reset(&self.conn, exec, request, MutexCheck::BeforePoint)?;
         let mut plan = checked.plan;
         count_open_work(&self.conn, exec, checked.request.signal_reapply, &mut plan)?;
         Ok(plan)
@@ -241,13 +241,7 @@ impl SqliteRuntime {
             events,
             request,
             plan,
-        } = check_reset(&tx, exec, request)?;
-        if let Some(key) = stored::held_mutex(&tx, exec)? {
-            return Err(SqliteError::Reset(WorkflowResetError::HolderHoldsMutex {
-                exec_id: exec,
-                key,
-            }));
-        }
+        } = check_reset(&tx, exec, request, MutexCheck::AfterPoint)?;
         let reset_to = request.reset_to_event_id.unwrap_or(0);
         let open = stored::open_work(&tx, exec)?;
 
@@ -374,10 +368,21 @@ fn append_fork_tail(
 
 /// Run the checks of a reset of `exec` in `conn`: the source gates, the
 /// point resolution and the boundary rules.
+/// When a reset check refuses a held mutex.
+///
+/// The order follows Postgres. A preview refuses the mutex before it reads
+/// the point. A reset refuses it after it validates the point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MutexCheck {
+    BeforePoint,
+    AfterPoint,
+}
+
 fn check_reset(
     conn: &rusqlite::Connection,
     exec: ExecutionId,
     request: WorkflowResetRequest,
+    mutex: MutexCheck,
 ) -> SqliteResult<CheckedReset> {
     let mut request = request.normalized();
     let source = stored::source_row(conn, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
@@ -388,6 +393,9 @@ fn check_reset(
         }));
     }
     check_fork_lineage(conn, exec, &source)?;
+    if mutex == MutexCheck::BeforePoint {
+        refuse_held_mutex(conn, exec)?;
+    }
     let rows = stored::event_rows(conn, exec)?;
     let events = rows
         .iter()
@@ -400,12 +408,25 @@ fn check_reset(
     }
     let plan = validate_reset_point(&events, request.reset_to_event_id.unwrap_or(0))
         .map_err(|invalid| SqliteError::Reset(invalid.into()))?;
+    if mutex == MutexCheck::AfterPoint {
+        refuse_held_mutex(conn, exec)?;
+    }
     Ok(CheckedReset {
         source,
         rows,
         events,
         request,
         plan,
+    })
+}
+
+/// Refuses a reset of a run that holds a durable mutex.
+fn refuse_held_mutex(conn: &rusqlite::Connection, exec: ExecutionId) -> SqliteResult<()> {
+    stored::held_mutex(conn, exec)?.map_or(Ok(()), |key| {
+        Err(SqliteError::Reset(WorkflowResetError::HolderHoldsMutex {
+            exec_id: exec,
+            key,
+        }))
     })
 }
 
