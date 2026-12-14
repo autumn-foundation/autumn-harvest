@@ -203,9 +203,9 @@ impl SqliteRuntime {
     /// Resume `exec`.
     ///
     /// One transaction appends `WorkflowExecutionResumed`, moves the run back
-    /// to `RUNNING` and clears the pause record. The run deadline and the
-    /// deadlines of the open activity and external tasks move later by the
-    /// pause span, so paused time does not count against them. Signals that
+    /// to `RUNNING` and clears the pause record. The run deadline moves later
+    /// by the pause span. So do the deadlines of the open activity and
+    /// external tasks. Thus paused time does not count against them. Signals that
     /// arrived in the pause reach the body at the next drive, in order.
     ///
     /// A resume of a run that is not paused, terminal included, changes
