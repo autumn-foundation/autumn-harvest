@@ -34,7 +34,7 @@ pub fn routes(flags: &crate::api::HarvestApiState) -> Router<ApiState> {
 
 /// The query of `GET /admin/schedules/decisions`, as on Postgres.
 #[derive(Debug, Deserialize)]
-struct FleetDecisionsQuery {
+struct SqliteFleetDecisionsQuery {
     schedule_name: Option<String>,
     since: Option<String>,
     decision: Option<String>,
@@ -44,7 +44,7 @@ struct FleetDecisionsQuery {
 
 /// The query of `GET /admin/schedules/{id}/decisions`, as on Postgres.
 #[derive(Debug, Deserialize)]
-struct DecisionsQuery {
+struct SqliteDecisionsQuery {
     since: Option<String>,
     decision: Option<String>,
     reason: Option<String>,
@@ -108,7 +108,7 @@ async fn read(
 /// `GET /admin/schedules/decisions`: the decisions of every schedule.
 async fn fleet_decisions(
     State(state): State<ApiState>,
-    Query(query): Query<FleetDecisionsQuery>,
+    Query(query): Query<SqliteFleetDecisionsQuery>,
 ) -> Result<Json<Vec<ScheduleDecision>>, AutumnError> {
     let mut filter = filter_of(
         query.since.as_deref(),
@@ -128,7 +128,7 @@ async fn fleet_decisions(
 async fn schedule_decisions(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(query): Query<DecisionsQuery>,
+    Query(query): Query<SqliteDecisionsQuery>,
 ) -> Result<Json<Vec<ScheduleDecision>>, AutumnError> {
     let id = crate::api::parse_uuid(&id, "schedule id")?;
     let filter = filter_of(
