@@ -40,11 +40,12 @@ A short path is relative to `crates/autumn-harvest-plugin/src/`.
 - The Tasks route marks every tool `readOnlyHint: false`
   (`crates/autumn-harvest-plugin/src/mcp_tasks.rs:1260-1274`).
 - The workflow-tool route gets its annotations from autumn-web. autumn-web
-  0.11.0 is the newest release. Its `annotations_for` sets `readOnlyHint`
+  0.12.0 is the newest release, and 0.11.0 is the same here. Its
+  `annotations_for` sets `readOnlyHint`
   from the verb. It sets `destructiveHint` only for a `DELETE` or an
   `agent_authority` grant, and it never sets `idempotentHint`
-  (autumn-web-0.11.0 `src/mcp.rs:527-548`, `:817`). Its tool descriptor adds
-  `_meta` only to core tools (`src/mcp.rs:235-249`). `build_tool_api_doc`
+  (autumn-web-0.12.0 `src/mcp.rs:533-554`, `:832`). Its tool descriptor adds
+  `_meta` only to core tools (`src/mcp.rs:238-250`). `build_tool_api_doc`
   sets no `agent_authority` (`mcp_tools.rs:839-874`). So each `start_{wf}`
   there carries `title` and `readOnlyHint: false` only.
 - `signal_{wf}` and the Tasks answer `tasks/update` deliver a signal
@@ -468,7 +469,7 @@ today.
 - The Tasks route reads the descriptor (`mcp_tasks.rs:844-882`,
   `:1260-1274`). It emits both hints as literals, plus the `_meta` class
   key.
-- The workflow-tool route emits what autumn-web 0.11.0 emits: `title` and
+- The workflow-tool route emits what autumn-web 0.12.0 emits: `title` and
   `readOnlyHint: false` on each `start_{wf}`, and no other hint or class
   key.
 - MCP reads a missing `destructiveHint` as true and a missing
@@ -670,11 +671,11 @@ workflow-tool route can emit `destructiveHint`?
 
 Closed by #3053: option C, the Tasks route only, with the gap documented.
 
-- No autumn-web release after 0.11.0 carries tool annotations. This phase
+- No autumn-web release up to 0.12.0 carries tool annotations. This phase
   cannot publish one, so option A is the later step.
 - A static `agent_authority` reports provenance `provable` for effects that
   nothing proved
-  (`autumn-web-0.11.0/src/agent_authority/manifest.rs:1207-1214`). A
+  (`autumn-web-0.12.0/src/agent_authority/manifest.rs:1211-1220`). A
   `Reversible` grant would also clear `destructiveHint` with no proof. So
   option B is a false proof claim.
 - The workflow-tool route carries `title` and `readOnlyHint: false` and no

@@ -2857,6 +2857,60 @@ fn builder_rejects_rate_limit_key_without_cap() {
     );
 }
 
+/// An activity with a rate limit and the given rate and burst.
+fn rated_activity(rps: f64, burst: Option<f64>) -> ActivityInfo {
+    ActivityInfo {
+        name: "slow",
+        module: "test",
+        default_retry_policy: None,
+        default_start_to_close: None,
+        default_heartbeat_timeout: None,
+        default_schedule_to_start: None,
+        default_schedule_to_close: None,
+        default_queue: None,
+        max_concurrent: None,
+        concurrency_key: None,
+        rate_limit_rps: Some(rps),
+        rate_limit_burst: burst,
+        rate_limit_key: None,
+        rate_limit_key_expr: None,
+        circuit_breaker: None,
+        is_local: false,
+        max_input_bytes: None,
+        max_result_bytes: None,
+        requires: None,
+        handler: |_ctx, input| Box::pin(async move { Ok(input) }),
+        input_schema: None,
+        output_schema: None,
+    }
+}
+
+/// A claim debits one whole token. A bucket that holds less never admits a
+/// task, so the builder refuses it. The burst defaults to the rate.
+#[test]
+fn builder_rejects_a_burst_below_one_token() {
+    for (rps, burst) in [(0.5, None), (5.0, Some(0.5))] {
+        let result = HarvestBuilder::new()
+            .activities(vec![rated_activity(rps, burst)])
+            .try_build();
+        assert!(
+            matches!(
+                result,
+                Err(HarvestBuilderError::RateLimitBurstBelowOne { ref activity })
+                    if activity == "slow"
+            ),
+            "rps {rps}, burst {burst:?}: expected RateLimitBurstBelowOne, got: {result:?}"
+        );
+    }
+    let slow_but_whole = HarvestBuilder::new()
+        .activities(vec![rated_activity(0.5, Some(1.0))])
+        .try_build();
+    assert!(
+        slow_but_whole.is_ok(),
+        "a sub-unit rate with a whole burst builds: {slow_but_whole:?}"
+    );
+}
+
 #[test]
 fn builder_rejects_static_rate_limit_key_with_reserved_dyn_rate_prefix() {
     // A static `rate_limit_key` must not squat the `dyn-rate:` namespace

@@ -63,6 +63,8 @@
 //! - `harvest_debounce`, `harvest_event_batches`, `harvest_start_throttle`
 //!   and `harvest_start_throttle_buckets` — the deferred starts of the
 //!   admission options. See [`admission`](crate::runtime::admission).
+//! - `harvest_rate_limit_buckets` — the token buckets of the activity rate
+//!   limits. See [`dispatch`](crate::dispatch).
 //!
 //! Two triggers keep `harvest_events` append-only (issue #2031). They refuse
 //! every `UPDATE`, and an `INSERT` over a stored `(exec_id, seq)`. See
@@ -307,13 +309,31 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     schedule_to_start_at INTEGER,          -- The epoch millisecond after which a task that
                                            -- never started times out. The acquire of a
                                            -- session sets it. NULL = no bound.
-    reclaims INTEGER NOT NULL DEFAULT 0    -- How many times a reclaim put this row back
+    reclaims INTEGER NOT NULL DEFAULT 0,   -- How many times a reclaim put this row back
                                            -- from RUNNING to PENDING (issue #3016). A
                                            -- reclaimed body may have run, and a reclaim
                                            -- consumes no attempt. So the worker reports
                                            -- `attempt + reclaims` as
                                            -- `ActivityContext::earlier_starts`. The count
                                            -- only grows.
+    heartbeat_timeout_ms INTEGER,          -- The frozen heartbeat timeout. An attempt
+                                           -- that sends no heartbeat in it times out.
+                                           -- NULL = no heartbeat timeout.
+    schedule_to_start_ms INTEGER,          -- The frozen start budget. Each requeue for a
+                                           -- retry sets `schedule_to_start_at` again from
+                                           -- it. NULL = the bound does not move.
+    concurrency_key TEXT,                  -- The key of a concurrency cap. NULL = no cap.
+    concurrency_cap INTEGER,               -- The most RUNNING rows of the key, across all
+                                           -- runs.
+    rate_limit_key TEXT,                   -- The key of the token bucket in
+                                           -- `harvest_rate_limit_buckets`. NULL = no limit.
+    required_capabilities TEXT,            -- The `requires` string of the activity. A
+                                           -- worker runs the row only when its labels
+                                           -- meet it. NULL = any worker.
+    parked INTEGER NOT NULL DEFAULT 0      -- 1 = the labels of this worker do not meet
+                                           -- `required_capabilities`. A claim then skips
+                                           -- the row until its start or close deadline.
+                                           -- A change of labels clears it.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -597,6 +617,16 @@ CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_bucket
     ON harvest_start_throttle (bucket_key, deferred_at, id);
 CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_id
     ON harvest_start_throttle (workflow_name, workflow_id);
+
+-- The token buckets of the activity rate limits, as on Postgres. The first
+-- schedule of a key adds its row with a full bucket. A claim takes one token.
+CREATE TABLE IF NOT EXISTS harvest_rate_limit_buckets (
+    bucket_key       TEXT    PRIMARY KEY,
+    tokens           REAL    NOT NULL,
+    refill_rate      REAL    NOT NULL,          -- tokens per second
+    burst            REAL    NOT NULL,
+    last_refilled_at INTEGER NOT NULL           -- epoch milliseconds
+);
 "
 );
 
@@ -660,6 +690,12 @@ use crate::error::SqliteResult;
 ///   [`SCHEMA`] adds it.
 /// - **issue #3016** — `harvest_tasks.reclaims`, the count of reclaims of a
 ///   task. It defaults to 0, so an old row has no counted reclaim.
+/// - **activity dispatch options** — `harvest_tasks.heartbeat_timeout_ms`,
+///   `schedule_to_start_ms`, `concurrency_key`, `concurrency_cap`,
+///   `rate_limit_key`, `required_capabilities` and `parked`. Each is nullable
+///   or defaults to 0, so an old row has no dispatch option. The index of the
+///   `RUNNING` rows of a concurrency key is built here, after its column. The
+///   bucket table is new, so the base [`SCHEMA`] adds it.
 /// - **issue #2026** — `harvest_executions.parent_exec_id` and
 ///   `parent_close_policy` link a child to its parent. `harvest_signals.idempotency_key`
 ///   holds the dedup key of an external signal. All are nullable. Their indexes
@@ -691,6 +727,9 @@ use crate::error::SqliteResult;
 ///   time that retention reads. The column is nullable, so an old row is not
 ///   a scheduled run. The indexes are built here, because the base
 ///   [`SCHEMA`] runs before an old table has the columns.
+/// - **issue #2951** — `idx_harvest_executions_type_state`. The active-run
+///   count of a schedule seeks on it by type and state. It is built with the
+///   schedule index.
 /// - **issue #2390** — `harvest_schedules.code_json`, the code value of a
 ///   schedule. It is nullable. The next upsert of an old row fills it, and an
 ///   override of a row without it is refused. The override table is new, so
@@ -734,6 +773,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_tasks ADD COLUMN last_error TEXT",
     )?;
     add_session_task_columns(conn)?;
+    add_dispatch_task_columns(conn)?;
     // issue #3016: the reclaim count that `earlier_starts` reads.
     add_column_if_absent(
         conn,
@@ -801,8 +841,8 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
             &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
         )?;
     }
-    // issue #2031: the schedule of a run, and the two indexes that schedules
-    // and retention read.
+    // issues #2031 and #2951: the schedule of a run, and the indexes that
+    // schedules and retention read.
     add_column_if_absent(
         conn,
         "harvest_executions",
@@ -952,13 +992,16 @@ fn add_signal_key(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
-/// The two `harvest_executions` indexes of issue #2031. The first counts the
-/// active runs of a schedule. The second finds the runs that retention can
-/// remove, in cursor order. Both are partial, so a row that is not scheduled
-/// or not closed costs nothing.
+/// The `harvest_executions` indexes of issues #2031 and #2951. The first two
+/// count the active runs of a schedule, by schedule name and by type. The
+/// third finds the runs that retention can remove, in cursor order. The
+/// schedule and the retention indexes are partial, so a row that is not
+/// scheduled or not closed costs nothing in them.
 const SCHEDULE_AND_RETENTION_INDEXES: &str = "\
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_schedule \
         ON harvest_executions (schedule_name, state) WHERE schedule_name IS NOT NULL; \
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_type_state \
+        ON harvest_executions (workflow_name, state); \
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_closed \
         ON harvest_executions (closed_at, exec_id) WHERE closed_at IS NOT NULL;";
 
@@ -1017,6 +1060,40 @@ fn add_session_task_columns(conn: &Connection) -> SqliteResult<()> {
             &format!("ALTER TABLE harvest_tasks ADD COLUMN {column} {ddl}"),
         )?;
     }
+    Ok(())
+}
+
+/// Add the dispatch option columns of `harvest_tasks`, then two partial
+/// indexes.
+///
+/// The first holds the `RUNNING` rows of each concurrency key. A claim counts
+/// them, and the finished rows of a long history stay out of the count. The
+/// second holds the parked rows, so a label change does not scan the table.
+fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("heartbeat_timeout_ms", "INTEGER"),
+        ("schedule_to_start_ms", "INTEGER"),
+        ("concurrency_key", "TEXT"),
+        ("concurrency_cap", "INTEGER"),
+        ("rate_limit_key", "TEXT"),
+        ("required_capabilities", "TEXT"),
+        ("parked", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_tasks",
+            column,
+            &format!("ALTER TABLE harvest_tasks ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    // The first index serves the count of the concurrency gate. The second
+    // keeps the unpark of a label change to the parked rows.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_harvest_tasks_running_key \
+         ON harvest_tasks (concurrency_key) WHERE state = 'RUNNING' AND concurrency_key IS NOT NULL; \
+         CREATE INDEX IF NOT EXISTS idx_harvest_tasks_parked \
+         ON harvest_tasks (task_id) WHERE parked = 1;",
+    )?;
     Ok(())
 }
 
@@ -1683,7 +1760,8 @@ mod tests {
     }
 
     /// An older file has the task index on `exec_id` alone. An open replaces
-    /// it with the claim index and keeps each stored task.
+    /// it with the claim index and keeps each stored task. The migration also
+    /// adds the index of the `RUNNING` rows of a concurrency key.
     #[test]
     fn the_schema_replaces_the_task_index_of_an_older_file() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1706,8 +1784,35 @@ mod tests {
 
         assert_eq!(
             task_indexes(&conn),
-            ["idx_harvest_tasks_exec_state_seq", "idx_harvest_tasks_seq"],
+            [
+                "idx_harvest_tasks_exec_state_seq",
+                "idx_harvest_tasks_parked",
+                "idx_harvest_tasks_running_key",
+                "idx_harvest_tasks_seq"
+            ],
         );
+        for column in [
+            "heartbeat_timeout_ms",
+            "schedule_to_start_ms",
+            "concurrency_key",
+            "concurrency_cap",
+            "rate_limit_key",
+            "required_capabilities",
+            "parked",
+        ] {
+            assert!(
+                column_exists(&conn, "harvest_tasks", column).unwrap(),
+                "the migration adds {column}"
+            );
+        }
+        let parked: i64 = conn
+            .query_row(
+                "SELECT parked FROM harvest_tasks WHERE task_id = 't1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked, 0, "a stored task is not parked");
         let found: String = conn
             .query_row(
                 "SELECT task_id FROM harvest_tasks INDEXED BY idx_harvest_tasks_exec_state_seq \

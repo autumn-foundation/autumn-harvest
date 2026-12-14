@@ -178,7 +178,8 @@ impl ActivityContext {
     /// Build a context for an embedded backend, such as `autumn-harvest-sqlite`
     /// (issue #2024).
     ///
-    /// The backend drains `heartbeat_tx` and persists each payload.
+    /// The backend drains `heartbeat_tx` and persists each payload. A channel
+    /// of [`StampedHeartbeat`](super::StampedHeartbeat) also gives the send time.
     /// `heartbeat_details` is the checkpoint of the previous attempt. The
     /// idempotency key derives from `identity.activity_id`, as in the
     /// Postgres worker. The cancellation token never fires.
@@ -190,7 +191,7 @@ impl ActivityContext {
     pub fn new_embedded(
         state: SharedState,
         identity: ActivityIdentity,
-        heartbeat_tx: tokio::sync::mpsc::Sender<serde_json::Value>,
+        heartbeat_tx: impl Into<super::HeartbeatSink>,
         heartbeat_details: Option<serde_json::Value>,
     ) -> Self {
         let key = IdempotencyKey::from_activity_exec_id(identity.activity_id);

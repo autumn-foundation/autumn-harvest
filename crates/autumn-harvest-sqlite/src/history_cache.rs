@@ -29,16 +29,28 @@
 //! after them could include a commit that those rows do not show, and a
 //! later check would then miss that commit.
 //!
+//! # Resident workflows
+//!
+//! An entry can also hold the parked handler future of its run. The next
+//! cycle then resumes it with the new events and does not run the body
+//! again. The three rules above apply to the parked future too: a load that
+//! drops the history drops the future with it. The resume rules of
+//! `autumn_harvest::resident` decide each delta, and a decline replays cold.
+//!
 //! # Memory
 //!
 //! The cache holds at most a byte budget of stored event JSON. The parsed
-//! events take a few times that in memory. When a new entry passes the
-//! budget, the entries that were used least recently go first. A run that
-//! ends leaves the cache. A lost entry costs one full load and nothing else.
+//! events take a few times that in memory. A parked future adds an allowance
+//! of [`RESIDENT_BASE_BYTES`] plus half the stored bytes, as the Postgres
+//! cache charges it. When a new entry passes the budget, the entries that
+//! were used least recently go first. A run that ends leaves the cache. A
+//! lost entry costs one full load and nothing else.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use autumn_harvest::resident::ResidentWorkflow;
+use autumn_harvest::telemetry::ResidentOutcome;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::{Connection, params};
 
@@ -46,6 +58,42 @@ use crate::error::SqliteResult;
 
 /// The default byte budget of the cache: 16 MiB of stored event JSON.
 pub const DEFAULT_HISTORY_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The fixed part of the allowance of a parked future: 8 KiB.
+pub const RESIDENT_BASE_BYTES: u64 = 8 * 1024;
+
+/// The budget charge of a parked future over a history of `bytes`.
+const fn resident_allowance(bytes: u64) -> u64 {
+    RESIDENT_BASE_BYTES.saturating_add(bytes / 2)
+}
+
+/// What the last cycle of a run left for the next one.
+///
+/// The parked variant is large. A box would add one allocation to each
+/// parked cycle, and each run holds one value at most.
+#[allow(clippy::large_enum_variant)]
+pub enum Residence {
+    /// The parked workflow.
+    Parked {
+        /// The parked handler future and its context.
+        workflow: ResidentWorkflow,
+        /// The length of the history that the parked drive saw. The events
+        /// after it are the delta of the next cycle.
+        seen: usize,
+    },
+    /// The last cycle did not stay resident, for this reason.
+    Missed(ResidentOutcome),
+}
+
+impl Residence {
+    /// The outcome that a decision reports before its drive.
+    pub const fn outcome(&self) -> ResidentOutcome {
+        match self {
+            Self::Parked { .. } => ResidentOutcome::Hit,
+            Self::Missed(reason) => *reason,
+        }
+    }
+}
 
 /// The rows of one run from `seq` on, in order. A cold load passes the lowest
 /// `seq`.
@@ -79,6 +127,20 @@ struct Entry {
     tail: Tail,
     /// The value of the cache clock at the last use.
     used: u64,
+    /// What the last cycle left. A parked future charges an allowance.
+    residence: Option<Residence>,
+}
+
+impl Entry {
+    /// The budget charge of this entry.
+    const fn charge(&self) -> u64 {
+        match self.residence {
+            Some(Residence::Parked { .. }) => {
+                self.bytes.saturating_add(resident_allowance(self.bytes))
+            }
+            _ => self.bytes,
+        }
+    }
 }
 
 /// The history of one run, as a decision cycle reads it.
@@ -95,6 +157,9 @@ pub struct LoadedHistory {
     tail: Option<Tail>,
     /// How many of `events` came from the database.
     stored: usize,
+    /// What the last cycle left. A warm load hands it to the cycle. The cycle
+    /// sets it again before [`HistoryCache::keep`].
+    pub residence: Option<Residence>,
 }
 
 /// The warm histories of one runtime. See the module docs.
@@ -132,16 +197,43 @@ impl HistoryCache {
         self.entries.contains_key(&exec_id)
     }
 
+    /// True when the cache holds a resident workflow of `exec_id`.
+    #[cfg(test)]
+    pub fn holds_resident(&self, exec_id: ExecutionId) -> bool {
+        self.entries
+            .get(&exec_id)
+            .is_some_and(|entry| matches!(entry.residence, Some(Residence::Parked { .. })))
+    }
+
+    /// True when the cache can keep a history, so a cycle can ask the
+    /// executor to keep its workflow.
+    pub const fn is_on(&self) -> bool {
+        self.budget > 0
+    }
+
     /// Drop every entry.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.held = 0;
     }
 
+    /// Drop every parked workflow and keep the histories.
+    ///
+    /// A parked context holds the shared state, the policies and the handlers
+    /// of its runtime. A change of any of them calls this, so no warm cycle
+    /// runs under the old values.
+    pub fn drop_residents(&mut self) {
+        for entry in self.entries.values_mut() {
+            let before = entry.charge();
+            entry.residence = None;
+            self.held = self.held.saturating_sub(before - entry.charge());
+        }
+    }
+
     /// Drop the entry of `exec_id`, if any.
     pub fn forget(&mut self, exec_id: ExecutionId) {
         if let Some(entry) = self.entries.remove(&exec_id) {
-            self.held = self.held.saturating_sub(entry.bytes);
+            self.held = self.held.saturating_sub(entry.charge());
         }
     }
 
@@ -157,7 +249,7 @@ impl HistoryCache {
             return read_from(conn, exec_id, None);
         }
         if let Some(entry) = self.entries.remove(&exec_id) {
-            self.held = self.held.saturating_sub(entry.bytes);
+            self.held = self.held.saturating_sub(entry.charge());
             let warm = read_from(conn, exec_id, Some(entry))?;
             // Read the version after the delta rows. An equal value proves
             // that no other connection changed the cached prefix.
@@ -174,7 +266,8 @@ impl HistoryCache {
     /// Cache `loaded` for the next cycle of `exec_id`.
     ///
     /// A history over the whole budget is not cached, so it cannot push every
-    /// other run out.
+    /// other run out. A parked workflow whose allowance does not fit with its
+    /// history is dropped, and the history is kept alone.
     pub fn keep(&mut self, exec_id: ExecutionId, mut loaded: LoadedHistory) {
         let Some(tail) = loaded.tail else {
             return;
@@ -185,16 +278,18 @@ impl HistoryCache {
         loaded.events.truncate(loaded.stored);
         self.forget(exec_id);
         self.clock += 1;
-        self.held = self.held.saturating_add(loaded.bytes);
-        self.entries.insert(
-            exec_id,
-            Entry {
-                events: loaded.events,
-                bytes: loaded.bytes,
-                tail,
-                used: self.clock,
-            },
-        );
+        let mut entry = Entry {
+            events: loaded.events,
+            bytes: loaded.bytes,
+            tail,
+            used: self.clock,
+            residence: loaded.residence,
+        };
+        if entry.charge() > self.budget {
+            entry.residence = None;
+        }
+        self.held = self.held.saturating_add(entry.charge());
+        self.entries.insert(exec_id, entry);
         self.evict_to_budget();
     }
 
@@ -239,9 +334,9 @@ fn read_from(
     exec_id: ExecutionId,
     warm: Option<Entry>,
 ) -> SqliteResult<LoadedHistory> {
-    let (mut events, mut bytes, cached_tail) = match warm {
-        Some(entry) => (entry.events, entry.bytes, Some(entry.tail)),
-        None => (Vec::new(), 0, None),
+    let (mut events, mut bytes, cached_tail, residence) = match warm {
+        Some(entry) => (entry.events, entry.bytes, Some(entry.tail), entry.residence),
+        None => (Vec::new(), 0, None, None),
     };
     let from = cached_tail.map_or(i64::MIN, |tail| tail.seq);
     let mut tail = None;
@@ -258,6 +353,7 @@ fn read_from(
                 bytes: 0,
                 tail: None,
                 stored: 0,
+                residence: None,
             });
         }
         tail = found;
@@ -276,6 +372,7 @@ fn read_from(
         bytes,
         tail,
         stored,
+        residence,
     })
 }
 

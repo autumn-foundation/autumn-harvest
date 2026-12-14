@@ -70,9 +70,23 @@ async fn an_embedded_context_heartbeats_and_resumes() {
     ctx.check_cancellation().await.unwrap();
 }
 
+/// A stamped sink carries the send time with each heartbeat.
+#[tokio::test]
+async fn an_embedded_context_stamps_each_heartbeat_at_send() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let ctx =
+        ActivityContext::new_embedded(empty_shared_state(), ActivityIdentity::for_test(), tx, None);
+    let before = std::time::Instant::now();
+    ctx.heartbeat(serde_json::json!({"done": 1})).await.unwrap();
+    let after = std::time::Instant::now();
+    let beat: super::activity::StampedHeartbeat = rx.recv().await.unwrap();
+    assert_eq!(beat.details, serde_json::json!({"done": 1}));
+    assert!(before <= beat.sent_order && beat.sent_order <= after);
+}
+
 #[tokio::test]
 async fn an_embedded_context_reports_a_closed_sink_as_cancelled() {
-    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let (tx, rx) = tokio::sync::mpsc::channel::<super::activity::StampedHeartbeat>(1);
     drop(rx);
     let ctx =
         ActivityContext::new_embedded(empty_shared_state(), ActivityIdentity::for_test(), tx, None);
@@ -88,7 +102,7 @@ async fn an_embedded_context_reports_a_closed_sink_as_cancelled() {
 /// An embedded backend stores no run tenant. Every other context does.
 #[test]
 fn only_an_embedded_context_keeps_no_run_tenant() {
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (tx, _rx) = tokio::sync::mpsc::channel::<Value>(1);
     let embedded =
         ActivityContext::new_embedded(empty_shared_state(), ActivityIdentity::for_test(), tx, None);
     assert!(!embedded.keeps_run_tenant());

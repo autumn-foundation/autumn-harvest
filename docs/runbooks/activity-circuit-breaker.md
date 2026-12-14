@@ -194,6 +194,10 @@ Rules of thumb:
   rate-limited activities without a breaker are unaffected — they still gate and
   debit at claim time.
 
+To test a policy against recorded traffic before it ships, replay the trace
+with `breaker_tape`. See
+[Policy tapes](../dag-and-retry-analyses.md#breaker-tape-breaker_tape).
+
 ## Observability
 
 Each shard / worker process tracks its own breaker state in-process (per the

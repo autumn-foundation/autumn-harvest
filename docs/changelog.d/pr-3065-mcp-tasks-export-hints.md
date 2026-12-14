@@ -24,7 +24,7 @@ sent `readOnlyHint: false` only.
 `McpHints::DEFAULT`.
 
 **Scope.** The workflow-tool route on `/mcp` is unchanged: autumn-web
-0.11.0 builds its annotations, so each `start_{wf}` there still carries
+0.12.0 builds its annotations, so each `start_{wf}` there still carries
 `title` and `readOnlyHint: false` only. MCP reads that as destructive and
 not idempotent, so the gap fails safe. #3066 asserts it. No
 `WorkflowEvent` variant, migration, patch id, SQL or OpenAPI change.
@@ -33,7 +33,7 @@ not idempotent, so the gap fails safe. #3066 asserts it. No
 the plugin must add `mcp_hints: McpHints::DEFAULT`.
 
 **Docs.** `docs/mcp-tools.md` has a new "Export hints (issue #3065)" block
-in its Tasks section. Its Annotations bullet now names autumn-web 0.11.0
+in its Tasks section. Its Annotations bullet now names autumn-web 0.12.0
 and links the Tasks route.
 
 **Tests.** `mcp_tasks_http_tests.rs`: `a_start_tool_with_no_class_is_destructive`,

@@ -5,7 +5,7 @@ sections 5.2 and 11 of `docs/design/DESIGN-2972-4-mcp.md`.
 
 **Decision.** #3053 chose option C. The MCP Tasks route emits the export
 hints (#3065). The workflow-tool route on `/mcp` emits none, because
-autumn-web 0.11.0 builds its annotations and its route API carries no hint
+autumn-web 0.12.0 builds its annotations and its route API carries no hint
 field. Each `start_{wf}` there carries `title` and `readOnlyHint: false`
 only. MCP reads a missing `destructiveHint` as true and a missing
 `idempotentHint` as false, so the gap fails safe.

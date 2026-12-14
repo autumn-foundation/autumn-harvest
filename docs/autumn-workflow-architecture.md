@@ -5,7 +5,7 @@
 *Version 0.1 — Draft*
 *March 2026*
 
-**Release status note (0.11.0):** DAG scheduling, signals, queries, the
+**Release status note (0.12.0):** DAG scheduling, signals, queries, the
 management API, dead-letter list/replay endpoints, durable workflow
 cancellation, pause/resume controls, DLQ aggregation, DAG retry from failed
 nodes, timezone-aware cron schedules, scaling signals, and metrics endpoints
@@ -74,8 +74,8 @@ Workflow orchestration is a heavyweight dependency. Many Autumn users will never
 ```toml
 # Cargo.toml — only when you need workflows
 [dependencies]
-autumn-web = "0.11"
-autumn-harvest = "0.11"
+autumn-web = "0.12"
+autumn-harvest = "0.12"
 ```
 
 The `autumn-harvest-macros` crate is separate from `autumn-macros` because proc-macro crates cannot export non-macro items. Harvest macros generate different companion functions (`__autumn_workflow_info_*`, `__autumn_activity_info_*`) that need their own expansion logic.
@@ -1469,7 +1469,7 @@ An unset `worker_enabled` or `scheduler_enabled` follows the Autumn process role
 
 `harvest.retention.run_on` places the retention janitor. `scheduler` follows an explicit `scheduler_enabled`, else `harvest.maintenance`, so a `web` role runs none by default. A named role follows its Harvest capabilities. See [Harvest capabilities](operations/process-roles.md#harvest-capabilities). `all` runs it on each process. The retention policy itself stays Rust-only. See [`docs/operations/process-roles.md`](operations/process-roles.md#background-runtimes).
 
-`harvest.tls.key_exchange` sets the TLS key exchange policy of every client that Harvest opens. `prefer-hybrid`, the default, offers the hybrid post-quantum `X25519MLKEM768` group first and accepts a classical group. `require-pq` refuses each classical group. See [`docs/security-posture.md`](security-posture.md#requiring-post-quantum-key-exchange-issue-2866).
+`harvest.tls.key_exchange` sets the TLS key exchange policy of every client that Harvest opens. `prefer-hybrid`, the default, offers the hybrid post-quantum `X25519MLKEM768` group first and accepts a classical group. `require-pq` refuses each classical group. See [`docs/security-posture.md`](security-posture.md#requiring-post-quantum-key-exchange-issue-2866). It does not cover the HTTPS listener. autumn-web terminates `[server.tls]`, and `[server.tls] key_exchange = "post_quantum_only"` refuses a classical client there. See [`docs/security-posture.md`](security-posture.md#post-quantum-inbound-tls-issue-2868).
 
 Setting `harvest.redis.url` needs the `redis` cargo feature of `autumn-harvest-plugin`. A build without that feature carries no channel implementation, so it rejects the URL at load rather than ignoring it. Validation also rejects an empty `key_prefix` or `consumer_group`, a `poll_interval_ms` outside 1 to 5000, and a `visibility_timeout_ms` below 1000. See [`docs/operations/redis-dispatch.md`](operations/redis-dispatch.md).
 

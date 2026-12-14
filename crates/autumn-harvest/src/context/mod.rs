@@ -473,7 +473,9 @@ pub struct WorkflowContext {
     /// The clock of the decision cycle in epoch milliseconds, when the
     /// runtime fixes one (issue #2276). A live clock read then returns it.
     /// The SQLite runtime sets it, so its timers and clock reads agree.
-    drive_clock_ms: Option<i64>,
+    /// [`NO_DRIVE_CLOCK`] means no fixed clock. A resident workflow keeps its
+    /// context, so each resumed cycle sets its own clock here.
+    drive_clock_ms: std::sync::atomic::AtomicI64,
     /// Metrics recorder for user-emitted custom business metrics (issue #532).
     /// Defaults to [`NoOpMetrics`](crate::telemetry::NoOpMetrics) when the
     /// worker has no telemetry configured.  Workflow metrics are replay-safe:

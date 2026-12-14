@@ -46,6 +46,13 @@ pub struct StickyRoutingConfig {
 /// #2258).
 pub const DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS: usize = 100;
 
+/// The default of [`WorkerConfig::workflow_cache_bytes`]: 256 MiB.
+///
+/// `docs/rnd/2026-12-13-workflow-cache-entry-bytes.md` measures the entry
+/// size. A full default cache of 1000 bench runs of 200 events charges
+/// about 90 MiB, so this budget acts only on long histories.
+pub const DEFAULT_WORKFLOW_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Worker concurrency and queue configuration.
 ///
 /// Each boolean is an independent switch of one feature. The switches are
@@ -127,6 +134,12 @@ pub struct WorkerConfig {
     pub shutdown_timeout: Duration,
     /// Maximum cached in-memory workflow states (LRU eviction).
     pub workflow_cache_size: usize,
+    /// The estimated heap bytes that the workflow cache can hold.
+    ///
+    /// Default: [`DEFAULT_WORKFLOW_CACHE_BYTES`]. The cache evicts the least
+    /// recently used entry when it passes this limit or
+    /// [`Self::workflow_cache_size`]. See [`Self::with_workflow_cache_bytes`].
+    pub workflow_cache_bytes: u64,
     /// Whether a cache entry keeps the suspended workflow resident, so a warm
     /// decision skips replay (issue #1798).
     ///
@@ -706,6 +719,7 @@ impl Default for WorkerConfig {
             claim_lean: true,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             workflow_cache_size: 1000,
+            workflow_cache_bytes: DEFAULT_WORKFLOW_CACHE_BYTES,
             resident_workflows: true,
             owner_disk_cache: None,
             owner_disk_cache_min_events: DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS,

@@ -2,11 +2,13 @@
 
 use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES};
 use autumn_harvest::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES;
-use autumn_harvest::executor::{LentCycle, run_workflow_lending_history};
+use autumn_harvest::executor::{LentCycle, run_workflow_lending_history_keep};
 use autumn_harvest::frame::boxed;
 use autumn_harvest::payload_depth::{
     MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE, nests_past_cap,
 };
+use autumn_harvest::resident::{Residency, ResumeDeclined};
+use autumn_harvest::telemetry::ResidentOutcome;
 use autumn_harvest::{
     ExecutionId, QueryHandlerInfo, UpdateHandlerInfo, WorkflowCommand, WorkflowEvent,
     WorkflowOutcome,
@@ -14,7 +16,7 @@ use autumn_harvest::{
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::history_cache::LoadedHistory;
+use crate::history_cache::{LoadedHistory, Residence};
 use crate::history_cap::CapCheck;
 use crate::{composition, queue, store, worker};
 
@@ -131,8 +133,15 @@ impl SqliteRuntime {
         // A cached event always came from a committed row, so the cache stays
         // right after a failed or a discarded cycle too.
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        // The cycle sets the residence again only when its suspension
+        // commits. Every other outcome keeps the history alone.
+        let residence = loaded.residence.take();
         let result =
-            boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded)).await;
+            boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded, residence))
+                .await;
+        if result.is_err() {
+            loaded.residence = None;
+        }
         // A child over its quota rolls the cycle back. The run waits a short,
         // jittered backoff, then the cycle runs again, as on Postgres.
         let result = match result {
@@ -168,6 +177,9 @@ impl SqliteRuntime {
     ///
     /// The cycle adds its planned signal events to `loaded.events`. The
     /// caller removes them again before it caches the history.
+    ///
+    /// `residence` is what the last cycle left. A parked workflow resumes
+    /// with the new events. A decline replays cold.
     #[allow(clippy::too_many_lines)] // one arm per `WorkflowOutcome` variant
     async fn drive_loaded_cycle(
         &mut self,
@@ -176,6 +188,7 @@ impl SqliteRuntime {
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
         row: store::CycleRow,
         loaded: &mut LoadedHistory,
+        residence: Option<Residence>,
     ) -> SqliteResult<RunState> {
         let store::CycleRow {
             config,
@@ -248,60 +261,121 @@ impl SqliteRuntime {
         );
         // Issue #2029: `ctx.deadline()` reports the stored deadline.
         (span_meta.execution_timeout, span_meta.deadline_at) = config.context_deadline();
-        let declarative = self.declarative_updates(&workflow_name);
-        let declarative: Vec<&UpdateHandlerInfo> = declarative.iter().collect();
-        let input_cap = self.input_cap(&workflow_name);
-        let queries = self
-            .query_handlers
-            .get(&workflow_name)
-            .cloned()
-            .unwrap_or_default();
-        let queries: Vec<&QueryHandlerInfo> = queries.iter().collect();
         // The workflow drive and the suspension below go on the heap, so this
         // frame holds no copy of them in a debug build (issue #2752).
         // The executor reads the history and gives it back. So the cycle
         // makes no copy of it for the checks below. The planned signal events
         // are in the lent history, as the replay must see them.
-        let lent = std::mem::take(&mut loaded.events);
-        let cycle = boxed(|| {
-            run_workflow_lending_history(
-                exec,
-                lent,
-                handler,
-                input,
-                self.shared_state.clone(),
-                // Issue #2023: the soft threshold for `should_continue_as_new`.
-                self.history_policy,
-                Some(&span_meta), // the sole seam carrying business workflow_id → ctx.info()
-                &queries,         // declarative query handlers (issue #2468)
-                &declarative,     // declarative update handlers (issue #2025)
-                &workflow_name,   // the load-bearing name → ctx.info().workflow_type
-                DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
-                DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
-                // The declared cap of the type raises the global cap.
-                input_cap,
-                DEFAULT_CURRENT_DETAILS_CAP_BYTES,
-                // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
-                // tracing only.
-                self.log_policy,
-                std::collections::HashMap::new(), // context headers (none)
-                None,                             // payload offload threshold (none)
-                // Issue #3009: workflow metrics go to the recorder of the runtime.
-                std::sync::Arc::clone(&self.metrics),
-                // Issue #620: builder-level default activity retry/timeout floor. This
-                // lightweight SQLite driver has no `HarvestBuilder` behind it, so there
-                // is no fleet-wide default to thread. `None`/`None` keep the "no floor"
-                // behavior; call-site and activity-level defaults still apply.
-                None,
-                None,
-            )
-        })
-        .await;
+        let keep = self.resident_workflows && self.history_cache.is_on();
+        let mut outcome_label = keep.then(|| {
+            residence
+                .as_ref()
+                .map_or(ResidentOutcome::Cold, Residence::outcome)
+        });
+        // The length of the history that this drive sees. The next cycle
+        // resumes with the events after it.
+        let seen = loaded.events.len();
+        let mut cycle = None;
+        if let Some(Residence::Parked {
+            workflow,
+            seen: parked_seen,
+        }) = residence.filter(|_| keep)
+        {
+            let mut history = std::mem::take(&mut loaded.events);
+            // The cold drive passes no context headers, so the key has none.
+            let headers = std::collections::HashMap::new();
+            let resumed = boxed(|| {
+                workflow.resume_lending_cycle(
+                    &mut history,
+                    parked_seen,
+                    handler,
+                    Some(&span_meta),
+                    &headers,
+                )
+            })
+            .await;
+            match resumed {
+                Ok(resumed) => cycle = Some(resumed),
+                // The history did not come back whole. Read it again, with
+                // the same planned events on top.
+                Err(ResumeDeclined::HistoryNotReturned) => {
+                    outcome_label = Some(ResidentOutcome::Declined);
+                    *loaded = self.history_cache.load(&self.conn, exec)?;
+                    loaded.events.extend(ingest.events().cloned());
+                }
+                Err(reason) => {
+                    outcome_label = Some(ResidentOutcome::Declined);
+                    tracing::debug!(%exec, ?reason, "resident workflow declined; replaying cold");
+                    loaded.events = history;
+                }
+            }
+        }
+        let (cycle, seen) = if let Some(cycle) = cycle {
+            (cycle, seen)
+        } else {
+            // A reload above can change the history, so count it again.
+            let seen = loaded.events.len();
+            let declarative = self.declarative_updates(&workflow_name);
+            let declarative: Vec<&UpdateHandlerInfo> = declarative.iter().collect();
+            let input_cap = self.input_cap(&workflow_name);
+            let queries = self
+                .query_handlers
+                .get(&workflow_name)
+                .cloned()
+                .unwrap_or_default();
+            let queries: Vec<&QueryHandlerInfo> = queries.iter().collect();
+            let lent = std::mem::take(&mut loaded.events);
+            // The closure reads the fields of `self` before the drive starts.
+            // So the future holds no `&self`, and it stays `Send`.
+            let cycle = boxed(|| {
+                run_workflow_lending_history_keep(
+                    exec,
+                    lent,
+                    handler,
+                    input,
+                    self.shared_state.clone(),
+                    // Issue #2023: the soft threshold for `should_continue_as_new`.
+                    self.history_policy,
+                    Some(&span_meta), // the sole seam carrying business workflow_id → ctx.info()
+                    &queries,         // declarative query handlers (issue #2468)
+                    &declarative,     // declarative update handlers (issue #2025)
+                    &workflow_name,   // the load-bearing name → ctx.info().workflow_type
+                    DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+                    // A declared input cap of an activity raises the global cap.
+                    &self.activity_input_caps,
+                    DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
+                    // The declared cap of the type raises the global cap.
+                    input_cap,
+                    DEFAULT_CURRENT_DETAILS_CAP_BYTES,
+                    // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
+                    // tracing only.
+                    self.log_policy,
+                    std::collections::HashMap::new(), // context headers (none)
+                    None,                             // payload offload threshold (none)
+                    // Issue #3009: workflow metrics go to the recorder of the runtime.
+                    std::sync::Arc::clone(&self.metrics),
+                    // Issue #620: builder-level default activity retry/timeout floor. This
+                    // lightweight SQLite driver has no `HarvestBuilder` behind it, so there
+                    // is no fleet-wide default to thread. `None`/`None` keep the "no floor"
+                    // behavior; call-site and activity-level defaults still apply.
+                    None,
+                    None,
+                    keep,
+                )
+            })
+            .await;
+            (cycle, seen)
+        };
+        if let Some(label) = outcome_label {
+            self.metrics
+                .record_workflow_resident(&workflow_name, "", label);
+        }
         let LentCycle {
             outcome,
             pending,
             span: _span,
             history: returned,
+            residency,
             ..
         } = cycle;
         self.take_back_history(exec, loaded, returned, &ingest)?;
@@ -564,6 +638,9 @@ impl SqliteRuntime {
                 let shared_state = self.shared_state.clone();
                 // A copy of the worker id, so the drive can borrow `self` mutably.
                 let worker_id = self.worker_id.clone();
+                // Clones of the `Arc`s, so the drive can borrow `self` mutably.
+                let labels = std::sync::Arc::clone(&self.worker_labels);
+                let breakers = std::sync::Arc::clone(&self.breakers);
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -576,8 +653,16 @@ impl SqliteRuntime {
                         .workflow_policies
                         .get(&workflow_name)
                         .and_then(|p| p.admission.quota),
+                    labels: &labels,
+                    breakers: &breakers,
                 };
-                boxed(|| {
+                let mut kept = None;
+                let parking = Parking {
+                    residency,
+                    seen,
+                    kept: &mut kept,
+                };
+                let state = boxed(|| {
                     self.drive_suspension(
                         exec,
                         &owner,
@@ -588,9 +673,12 @@ impl SqliteRuntime {
                         CycleClock { now, decided_at },
                         failure_now,
                         cancel_reason.as_deref(),
+                        parking,
                     )
                 })
-                .await
+                .await;
+                loaded.residence = kept;
+                state
             }
         }
     }
@@ -644,6 +732,7 @@ impl SqliteRuntime {
         clock: CycleClock,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
         cancel_reason: Option<&str>,
+        parking: Parking<'_>,
     ) -> SqliteResult<RunState> {
         let now = clock.now;
         let applied = match self.apply_commands(exec, ingest, history, commands, caps, clock)? {
@@ -656,7 +745,12 @@ impl SqliteRuntime {
                     .await?;
                 return Ok(terminal.unwrap_or(RunState::InProgress));
             }
-            Applied::Committed { produced, .. } => produced,
+            // The batch committed, so the next cycle may resume the parked
+            // workflow. A local activity replays the run, so it keeps none.
+            Applied::Committed { produced, .. } => {
+                parking.fill();
+                produced
+            }
             Applied::CapReached(reason) => {
                 // Issue #2021: a pending cancel wins over a cap that its
                 // cleanup reaches. The seal adds only `WorkflowCancelled`.
@@ -713,6 +807,31 @@ impl SqliteRuntime {
             return self.seal_cancelled(exec, reason, None, failure_now());
         }
         self.classify_block(exec, commands)
+    }
+}
+
+/// The parked workflow of a suspended cycle, and where it goes once the
+/// batch of the cycle commits.
+pub(super) struct Parking<'slot> {
+    /// What the drive kept, or why it kept nothing.
+    pub(super) residency: Residency,
+    /// The length of the history that the drive saw.
+    pub(super) seen: usize,
+    /// The residence of the next cycle. It stays `None` until the commit.
+    pub(super) kept: &'slot mut Option<Residence>,
+}
+
+impl Parking<'_> {
+    /// Move the residency into the slot. Call it only after the commit.
+    fn fill(self) {
+        *self.kept = match self.residency {
+            Residency::Parked(workflow) => Some(Residence::Parked {
+                workflow,
+                seen: self.seen,
+            }),
+            Residency::Missed(reason) => Some(Residence::Missed(reason)),
+            Residency::Unknown => None,
+        };
     }
 }
 

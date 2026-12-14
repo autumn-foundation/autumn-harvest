@@ -310,16 +310,34 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
                         id,
                         name,
                         arguments,
-                    } => json!({"type": "tool_use", "id": id, "name": name, "input": arguments}),
+                    } => object([
+                        ("type", "tool_use".into()),
+                        ("id", id.as_str().into()),
+                        ("name", name.as_str().into()),
+                        ("input", arguments.clone()),
+                    ]),
                     ContentPart::ToolResult {
                         tool_call_id,
                         content,
                     } => json!({"type": "tool_result", "tool_use_id": tool_call_id, "content": content}),
                 })
                 .collect();
-            json!({"role": role, "content": content})
+            object([("role", role.into()), ("content", Value::Array(content))])
         })
         .collect()
+}
+
+/// A JSON object of `entries`, in order. Each value moves in.
+///
+/// `json!` takes each value by reference and serializes a copy of it. A
+/// `Value` that the caller owns needs no copy.
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
 }
 
 /// The JSON body of one Messages API request.
@@ -373,21 +391,30 @@ fn body_with(
     let keyed = turn_context(request);
     let mut prefix = KeyPrefix::new();
     prefix.push(&keyed[0]);
-    let messages: Vec<Value> = keyed[1..]
+    // A replay needs the whole context before its turn. So the raw blocks
+    // come first, and each message moves into the wire after the last one.
+    let raws: Vec<Option<Vec<Value>>> = keyed[1..]
         .iter()
         .enumerate()
         .map(|(index, message)| {
-            let wire = if message["role"] == "assistant" {
-                let shown = message["content"].as_array().map_or(&[][..], Vec::as_slice);
-                replay(&keyed[..=index], &prefix, shown).map_or_else(
-                    || message.clone(),
-                    |raw| json!({"role": "assistant", "content": raw}),
-                )
-            } else {
-                message.clone()
-            };
+            let raw = (message["role"] == "assistant")
+                .then(|| {
+                    let shown = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+                    replay(&keyed[..=index], &prefix, shown)
+                })
+                .flatten();
             prefix.push(message);
-            wire
+            raw
+        })
+        .collect();
+    let messages: Vec<Value> = keyed
+        .into_iter()
+        .skip(1)
+        .zip(raws)
+        .map(|(message, raw)| {
+            raw.map_or(message, |raw| {
+                object([("role", "assistant".into()), ("content", Value::Array(raw))])
+            })
         })
         .collect();
     let tools: Vec<Value> = request
@@ -403,12 +430,15 @@ fn body_with(
         .collect();
     // No `temperature`: the API version refuses sampling settings. The
     // top-level `cache_control` caches the growing transcript.
-    let mut body = json!({
-        "model": model,
-        "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-        "messages": messages,
-        "cache_control": {"type": "ephemeral"},
-    });
+    let mut body = object([
+        ("model", model.into()),
+        (
+            "max_tokens",
+            request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).into(),
+        ),
+        ("messages", Value::Array(messages)),
+        ("cache_control", json!({"type": "ephemeral"})),
+    ]);
     wire::apply_settings(&mut body, model);
     if fallbacks {
         wire::apply_fallbacks(&mut body, model);
@@ -417,7 +447,7 @@ fn body_with(
         body["system"] = json!(system.join("\n\n"));
     }
     if !tools.is_empty() {
-        body["tools"] = json!(tools);
+        body["tools"] = Value::Array(tools);
     }
     (body, prefix)
 }
@@ -663,6 +693,38 @@ mod tests {
         assert_eq!(by_context.borrow().len(), 3, "three assistant turns");
         assert_eq!(by_key, by_context);
         assert_eq!(keyed.0, plain);
+    }
+
+    /// The body moves each message in place of a copy. Its JSON text is the
+    /// text of a body that `json!` builds from copies, with one turn
+    /// replayed and two sent as they are.
+    #[test]
+    fn the_moved_body_has_the_text_of_the_copied_body() {
+        let request = awkward_request();
+        let raw = vec![
+            json!({"type": "thinking", "thinking": "Hm \u{1F33E}", "signature": "c2ln"}),
+            json!({"type": "text", "text": "Reading."}),
+        ];
+        let body = request_body(&request, DEFAULT_MODEL, true, |before, _| {
+            (before.len() == 2).then(|| raw.clone())
+        });
+        let mut messages = wire_messages(&request);
+        messages[1] = json!({"role": "assistant", "content": raw});
+        let mut copied = json!({
+            "model": DEFAULT_MODEL,
+            "max_tokens": DEFAULT_MAX_TOKENS,
+            "messages": messages,
+            "cache_control": {"type": "ephemeral"},
+        });
+        wire::apply_settings(&mut copied, DEFAULT_MODEL);
+        wire::apply_fallbacks(&mut copied, DEFAULT_MODEL);
+        copied["system"] = json!(system_text(&request).join("\n\n"));
+        copied["tools"] = json!([{
+            "name": "read_file",
+            "description": "Read a file.",
+            "input_schema": {"type": "object"},
+        }]);
+        assert_eq!(body.to_string(), copied.to_string());
     }
 
     /// The running hash that the keyed body returns gives each answer the

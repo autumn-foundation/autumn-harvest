@@ -11,15 +11,19 @@ from a unit test, a CI check or a build script.
 | Which DAG task should get faster first? | `dag_leverage` | `DagLeverage::rank` |
 | What is the cheapest way to meet a DAG deadline? | `dag_crash` | `DagCrashPlanner::plan` |
 | How many worker slots does one DAG run need? | `dag_concurrency` | `profile`, `peak_bounds` |
+| How long does a DAG run take on a fixed slot count? | `dag_slot_schedule` | `DagSlotScheduler` |
 | How long can a DAG run take when every task retries? | `dag_retry_envelope` | `DagRetryEnvelope::analyze` |
 | Which configured attempts can a deadline let run? | `retry_envelope` | `analyze`, `analyze_defaults` |
 | How much load does an outage add to a dependency? | `retry_storm` | `simulate` |
+| How long an outage can one retrying call survive? | `retry_ride_through` | `profile` |
 | How late does a throttled burst of starts run? | `throttle_forecast` | `forecast`, `forecast_schedules`, `steady_state` |
 | Which run shapes are usual, and which are rare? | `shape_census` | `ShapeCensus` |
 | Which schedules fire at the same moment? | `schedule_herd` | `forecast`, `forecast_shifted` |
+| What would a breaker, debounce, limit, shed or cost policy do to a recorded trace? | `autumn_harvest_cli::*_tape` | `replay`, `sweep` |
 
 Each module is public in the `autumn_harvest` crate and needs no cargo
-feature. The schedule herd forecast also has a management route and a CLI
+feature. The policy tapes are in the `autumn_harvest_cli` crate. See
+[Policy tapes](#policy-tapes). The schedule herd forecast also has a management route and a CLI
 command. See [Schedule herds](#schedule-herds-schedule_herd).
 
 ## DAG analyses
@@ -389,6 +393,60 @@ assert_eq!(report.peak_ratio(), 5.0);
 The alert `harvest_activity_retry_storm` watches the live retry rate. See
 [its runbook](runbooks/harvest-alerts.md#harvest_activity_retry_storm).
 
+### Outage ride-through (`retry_ride_through`)
+
+`retry_storm` asks how much load an outage adds over many calls.
+`retry_envelope` asks which attempts a deadline lets start.
+`retry_ride_through` joins the two questions for one call. It asks whether
+the call still succeeds when its dependency is down for a given time.
+
+`profile(&policy, failure_cost, schedule_to_close)` builds a
+`RideThroughProfile`. `failure_cost` is the time that one failed attempt
+takes. Use zero for a refused connection, and `start_to_close` for a hang.
+Pass `None` for `schedule_to_close` when the activity sets no deadline.
+
+The model:
+
+- The outage starts at the schedule time and lasts `outage`.
+- An attempt fails when it starts inside the outage. Any other attempt
+  succeeds.
+- An attempt after the first starts only before `schedule_to_close`, as in
+  `retry_envelope`.
+
+Each start time is a window, from the shortest jitter delay to the longest.
+So each bound holds for every jitter seed, and the report needs no sampling.
+
+| Method | Meaning |
+|---|---|
+| `recovery(outage)` | The outcome of one call through an outage of that length. |
+| `guaranteed_ride_through()` | The longest outage that every jitter seed survives. Zero when no retry is sure to start before the deadline. |
+| `worst_recovery_lag()` | The longest time that a healed dependency can wait for the next try, over the outages that every seed survives. |
+
+`recovery` returns one of four values:
+
+| `Recovery` | Meaning |
+|---|---|
+| `Guaranteed { earliest, latest }` | Every jitter seed gives a healthy attempt before the deadline. |
+| `Possible { earliest }` | Some seeds give a healthy attempt. Others use up the attempts or reach the deadline first. |
+| `Exhausted` | No seed gives a healthy attempt. The call fails. |
+| `BeyondHorizon` | The outage outlasts the listed attempts, but the policy has more. The list stops at `MAX_LISTED_ATTEMPTS`. |
+
+```rust
+use std::time::Duration;
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
+use autumn_harvest::retry_ride_through::{Recovery, profile};
+
+let policy = RetryPolicy::fixed(4, Duration::from_secs(10)).with_jitter(JitterPolicy::None);
+let ride = profile(&policy, Duration::ZERO, Some(Duration::from_secs(60)));
+// The fourth attempt starts at 30 s, so a 30 s outage is always survived.
+assert_eq!(ride.guaranteed_ride_through(), Duration::from_secs(30));
+// A 31 s outage outlasts every attempt.
+assert_eq!(ride.recovery(Duration::from_secs(31)), Recovery::Exhausted);
+```
+
+The `ActivityFailure::with_retry_after` limit of the retry envelope applies
+here too.
+
 ## Throttle forecast (`throttle_forecast`)
 
 A `ThrottlePolicy` paces workflow starts with a token bucket. Many schedules
@@ -562,3 +620,175 @@ Limits:
 
 The slot walk parses each cron expression once per walk. See
 [`performance-schedule-slot-walk.md`](performance-schedule-slot-walk.md).
+
+
+## Policy tapes
+
+A policy tape replays a recorded trace through the production code of one
+policy, not a copy of its rules. So a tape shows what the policy would have
+done to real traffic before it ships. Each tape is a module of the
+`autumn_harvest_cli` crate. Each one is pure. It sends no SQL, and its
+results do not depend on the clock. The breaker, debounce and shed tapes
+clamp each offset to `tape_clock::TAPE_HORIZON`, the last instant that the
+engine timestamps hold, so a far offset saturates and never panics.
+
+| Tape | Policy | The trace | The report answers |
+|---|---|---|---|
+| `breaker_tape` | `CircuitBreakerPolicy` | Call times and outages | How fast the breaker trips and recovers, the calls that it wastes and shields, and the healthy calls that it blocks. |
+| `debounce_tape` | `DebouncePolicy` | Triggers with their inputs | How many runs each key starts, how long the first trigger of a burst waits, and how often `max_wait` caps a run. |
+| `limit_tape` | `AdaptiveLimitPolicy` | Phases of dependency capacity | How the cap follows each change of capacity, how long it takes to settle, and how many attempts fail on the way. |
+| `shed_tape` | `LoadShedPolicy` | Backlog ages and start times | Each shed episode, the starts that it sheds, and the starts that a stale sample leaks. |
+| `cost_tape` | `CostHold` | Cost samples and task arrivals | The cost that a threshold avoids, and the held tasks that it loses. See [Cost-aware deferral](cost-deferral.md#pick-a-threshold-from-a-real-trace). |
+
+Each tape has `replay` for one policy. `debounce_tape`, `limit_tape`,
+`shed_tape` and `cost_tape` also have `sweep`, which replays a list of
+policies or knob values.
+
+### Breaker tape (`breaker_tape`)
+
+`replay(policy, &calls, &outages)` drives the production
+`CircuitBreakerRegistry`, with its generation fence and its rolling window.
+A call that starts inside an outage fails with a retryable error. Any other
+call succeeds. `steady_calls(start, end, every)` builds an even call trace.
+
+Each `OutageScore` of `TapeReport::outages` holds `detection_lag` (from the
+outage start to the trip), `recovery_lag` (from the outage end to the
+close), `wasted` and `shielded`. `TapeReport` also counts `trips()` and
+`blocked_healthy()`, the healthy calls that an open breaker refused. Sparse
+traffic makes each recovery slower, because only a call can probe.
+
+```rust
+use std::time::Duration;
+use autumn_harvest_cli::breaker_tape::{Outage, replay};
+use autumn_harvest::policy::CircuitBreakerPolicy;
+
+let s = Duration::from_secs;
+let policy = CircuitBreakerPolicy::new(3, s(60), s(5));
+let calls: Vec<Duration> = (0..60).map(s).collect();
+let report = replay(policy, &calls, &[Outage::new(s(10), s(30))]);
+let score = &report.outages[0];
+// Calls at 10 s, 11 s and 12 s fail, so the breaker trips at 12 s.
+assert_eq!(score.detection_lag, Some(s(2)));
+// The first probe after the outage runs at 32 s and closes the breaker.
+assert_eq!(score.recovery_lag, Some(s(2)));
+```
+
+### Debounce tape (`debounce_tape`)
+
+[Debounced workflow starts](debounce.md) describes the policy that this
+tape replays.
+
+`replay(&policy, &triggers)` takes the key of each trigger from the
+production key resolver, and each deadline from the production deadline
+functions. A trigger with no key starts its own run at once. A key longer
+than `DEBOUNCE_KEY_MAX_BYTES` is rejected, as admission rejects it, and
+starts no run. `replay` fires each row exactly at its deadline. A real
+poller adds up to one poll interval. `replay_with_lag` and `sweep_with_lag`
+take that claim lag. A trigger that arrives after the deadline but before
+the claim joins the row, as the production upsert does.
+
+Each `TapeRun` holds `key`, `first_seen`, `last_seen`, `fires_at`,
+`triggers` and `capped`. `TapeReport` holds `claim_lag` and `rejected`, and
+gives `worst_delay()` and `capped_runs()`.
+`sweep(&policy, &windows, &triggers)` returns one `SweepRow` per window,
+with `runs`, `collapsed`, `worst_delay`, `capped_runs` and `rejected`.
+
+```rust
+use std::time::Duration;
+use autumn_harvest::debounce::DebouncePolicy;
+use autumn_harvest_cli::debounce_tape::{Trigger, replay};
+use serde_json::json;
+
+let s = Duration::from_secs;
+let policy = DebouncePolicy {
+    key_expr: "input.user_id",
+    window: s(30),
+    max_wait: Some(s(300)),
+};
+// A user saves five times, ten seconds apart.
+let tape: Vec<Trigger> = (0..5)
+    .map(|i| Trigger::new(s(10 * i), json!({ "user_id": "u1" })))
+    .collect();
+let report = replay(&policy, &tape);
+assert_eq!(report.runs.len(), 1);
+assert_eq!(report.runs[0].triggers, 5);
+// The last save is at 40 s, so the run starts at 70 s.
+assert_eq!(report.runs[0].fires_at, s(70));
+assert_eq!(report.worst_delay(), Some(s(70)));
+```
+
+### Limit tape (`limit_tape`)
+
+The adaptive limit proves one fixed point: against a dependency whose
+latency grows above a knee, the cap settles near
+`tolerance * knee + QUEUE_SIZE`. The fixed point does not say how long the
+cap takes to get there, or how many attempts fail on the way. The limit
+tape answers both.
+
+`replay(policy, slots, &phases, horizon)` drives the production
+`AdaptiveLimitRegistry`. Each `Phase` holds from its offset until the next
+one starts. In a phase, the dependency answers in `base` up to `knee`
+concurrent calls, and slower in proportion above it. A phase can also fail
+each attempt above its knee, for a hard limit such as a connection pool.
+Demand never runs out, and the model has no noise, so a replay is
+reproducible.
+
+Each `PhaseReport` holds the `fixed_point`, `answered` and `overloaded`
+counts, `min_cap`, `max_cap`, `cap_at_end`, `settled_cap` and
+`reached_band_after`, the time that the cap took to reach the band of the
+fixed point. `goodput()` and `overload_share()` summarize a phase.
+`fixed_point(&policy, knee)` computes the fixed point alone.
+
+```rust
+use std::time::Duration;
+use autumn_harvest::policy::AdaptiveLimitPolicy;
+use autumn_harvest_cli::limit_tape::{Phase, replay};
+
+let ms = Duration::from_millis;
+let policy = AdaptiveLimitPolicy::new(1, 200);
+// The dependency serves 40 calls at once, then loses three quarters of it.
+let phases = [Phase::new(ms(0), ms(10), 40), Phase::new(ms(20_000), ms(10), 10)];
+let report = replay(policy, 500, &phases, ms(40_000)).unwrap();
+assert_eq!(report.phases.len(), 2);
+// The cap follows the knee down.
+assert!(report.phases[0].cap_at_end > report.phases[1].cap_at_end);
+assert!(report.phases[1].reached_band_after.is_some());
+```
+
+### Shed tape (`shed_tape`)
+
+A load-shed gate has a trip age and a clear age. A narrow band between them
+reacts fast but can flap on a noisy sample. A wide band holds the gate shut
+long after the backlog drains. A gate also fails open when its last sample
+is older than `stale_after`, so a slow sampler leaks starts into a
+saturated queue.
+
+`replay(policy, sample_interval, &samples, &starts)` drives the production
+`LoadShedder`. Each sample carries the age of the oldest claimable task. A
+sample at the same time as a start lands first. Samples at the same offset
+keep their tape order, so the last one decides the gate.
+`periodic_samples(every, &ages)` builds an even sample trace.
+
+Each `Episode` holds `tripped_at`, `ended_at`, `end` (`EpisodeEnd`) and
+`peak_age`. `ShedReport` counts `shed()`, `admitted()` and `leaked()`, and
+sums `shedding_time()`. `sweep` replays a list of policies.
+
+```rust
+use std::time::Duration;
+use autumn_harvest::load_shed::LoadShedPolicy;
+use autumn_harvest_cli::shed_tape::{EpisodeEnd, periodic_samples, replay};
+
+let s = Duration::from_secs;
+let policy = LoadShedPolicy::new(s(60), s(20), s(5)).unwrap();
+let ages = [s(0), s(70), s(90), s(40), s(10), s(0)];
+let samples = periodic_samples(s(5), &ages);
+let starts = [s(2), s(7), s(12), s(17), s(22), s(27)];
+let report = replay(policy, s(5), &samples, &starts);
+// The sample at 5 s trips the gate. The sample at 20 s clears it.
+assert_eq!(report.episodes.len(), 1);
+assert_eq!(report.episodes[0].tripped_at, s(5));
+assert_eq!(report.episodes[0].ended_at, Some(s(20)));
+assert_eq!(report.episodes[0].end, EpisodeEnd::Cleared);
+// The starts at 7 s, 12 s and 17 s are shed.
+assert_eq!(report.shed(), 3);
+```

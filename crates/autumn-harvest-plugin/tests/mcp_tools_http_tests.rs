@@ -320,7 +320,7 @@ fn build_hinted_client() -> TestClient {
 /// The workflow-tool route emits no export hint (issue #3066, option C of
 /// #3053).
 ///
-/// autumn-web 0.11.0 builds the annotations of this route, and its route API
+/// autumn-web 0.12.0 builds the annotations of this route, and its route API
 /// carries no hint field. So each `start_{wf}` carries `readOnlyHint: false`
 /// and no `destructiveHint`, `idempotentHint` or class key, under every
 /// declaration. MCP reads a missing `destructiveHint` as true and a missing

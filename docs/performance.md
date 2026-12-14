@@ -3163,6 +3163,11 @@ standalone note rather than part of the claim-path attribution table above:
   and re-hashed the whole context that the body had just hashed: `replayable`
   was 25.10% of all `Ir` at T=100. The body now returns its running hash:
   -33.69% `Ir` at T=100, -34.05% at T=200, with the same keys.
+* [`docs/performance-anthropic-body-copy.md`](performance-anthropic-body-copy.md)
+  — the copies in the request body of `ClaudeModel`. `json!` serialized a
+  deep copy of each owned `Value` it took: 14.94% of all `Ir` at T=100. The
+  body now moves each tree in: -23.68% `Ir` and -57.27% allocations at T=100,
+  with the same JSON text.
 * [`docs/performance-agent-loop-replay.md`](performance-agent-loop-replay.md)
   — the replay of a recorded `agent_loop` run, the workflow side of the
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each

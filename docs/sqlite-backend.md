@@ -85,8 +85,8 @@ them.
 
 ```toml
 [dependencies]
-autumn-harvest = { version = "0.11", default-features = false }
-autumn-harvest-sqlite = "0.11"
+autumn-harvest = { version = "0.12", default-features = false }
+autumn-harvest-sqlite = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -154,8 +154,8 @@ async fn reserve_inventory(ctx: &ActivityContext, order: Order) -> Result<String
 >   (issue #3015).
 > - `ctx.state::<T>()` is always `None`, `ctx.headers()` is empty, and
 >   `ctx.metrics()` records nothing.
-> - `heartbeat_timeout` is rejected at registration. No scanner times out a
->   silent attempt here.
+> - `heartbeat_timeout` is honored. See
+>   [Activity dispatch options](#activity-dispatch-options).
 
 ---
 
@@ -204,11 +204,12 @@ rt.register_activity(&reserve_inventory_info());
   `#[activity]` body with an `ActivityContext`. It honors the
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
   `retry` policy — `max_attempts` + backoff + non-retryable classification —
-  `start_to_close`) and records `queue`, with no routing. It **panics** for one it cannot
-  (`heartbeat_timeout`, `schedule_to_start`, `circuit_breaker`, `rate_limit_*`,
-  `max_concurrent`, …). This keeps a declared setting from taking
-  silently-wrong effect. A `local = true` activity runs inline as a local
-  activity (issue #2029). Like Postgres, it cannot declare `schedule_to_close`.
+  `start_to_close`, and each
+  [dispatch option](#activity-dispatch-options)) and records `queue`, with no
+  routing. It **panics** only for what Postgres refuses too. This keeps a
+  declared setting from taking silently-wrong effect. A `local = true`
+  activity runs inline as a local activity (issue #2029). Like Postgres, it
+  cannot declare `schedule_to_close`.
   A call to `ctx.record_llm_call` writes a cost ledger row when the attempt
   completes (issue #2275).
 - **`register_activity_with_body(&ActivityInfo, body)`** runs the same audit,
@@ -269,6 +270,31 @@ rt.register_activity_raw(
     }),
 );
 ```
+
+### Activity dispatch options
+
+`register_activity` honors each dispatch option of `#[activity(...)]`, as
+the Postgres worker does. The drain checks each ready task before it runs
+it. A task that a gate holds back stays `PENDING` and spends no attempt.
+
+| Option | Effect on SQLite |
+|---|---|
+| `heartbeat_timeout` | An attempt that sends no heartbeat in the window fails with `timeout: Heartbeat for <name>`. It retries per the policy and keeps its last checkpoint. When no attempt is left, the activity ends with `ActivityTimedOut { Heartbeat }`. |
+| `schedule_to_start` | A task that does not start in time ends with `ActivityTimedOut { ScheduleToStart }`. Each retry and each circuit defer moves the start. A rate-limit wait does not. `schedule_to_start_override` wins over the default. |
+| `circuit_breaker` | The core `CircuitBreakerRegistry` admits each attempt. An open circuit defers the task, or fails it fast with `ActivityFailure::circuit_open`. A rate-limited task takes its token only after the breaker allows the call. A local activity is not tracked. |
+| `rate_limit_*` | A token bucket per key, in `harvest_rate_limit_buckets`. A task with no token waits for the next token. A dynamic key reads the workflow input, as on Postgres. The burst must be at least one token. |
+| `max_concurrent` | A task waits while its `concurrency_key` has a full count of `RUNNING` tasks, across runs and activity names. With no key, the key is the activity name. A key with no `max_concurrent` is refused. |
+| `requires` | A task waits until the worker labels meet it. Set them with `rt.set_worker_labels(..)`. `HarvestPlugin` passes `WorkerConfig::labels`. |
+| `max_input_bytes`, `max_result_bytes` | The larger of the declared and the global cap applies. A declared cap never lowers the global cap. |
+
+The registration panics on an invalid option, as the Postgres builder
+refuses it. Examples are a zero `max_concurrent`, a `requires` that does not
+parse, a burst below one token, a `concurrency_key` with no `max_concurrent`,
+and two activities that share a key with different limits.
+
+A drain runs one task at a time, so a cap above one does not add
+parallelism. The cap and the bucket still hold across runs of the file.
+`register_activity_raw` sets no dispatch option.
 
 ---
 
@@ -342,7 +368,7 @@ does.
 | `concurrency` | A start stores the key on the run. Under `cancel_running`, a new run asks the oldest open runs of its type and key to cancel, until the limit holds. The quota does not count a run that the start supersedes. An attach, a child and a successor never supersede. A `defer` limit always holds, because one workflow task runs at a time. |
 | `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock is zero: this backend has no dead letter queue. The LLM caps bound each activity attempt. A held start that a quota refuses at its fire waits 5 s. A schedule slot that a quota refuses stays due. |
 | `max_input_bytes` | Raises the input cap of the type. It never lowers the global cap. Each start path, the workflow context and replay use it. |
-| `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. |
+| `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. See [Debounced workflow starts](debounce.md). |
 | `batch` | `admit_start` adds the payload to the open batch of its key. The run gets a JSON array of the payloads, and its keys come from the first payload. A full batch starts its run at once. `max_size` must be 1 to 1000, and `max_wait` at most 24 hours. |
 | `throttle` | `admit_start` takes a token, or holds the start in order until a token is free. A schedule slot and a manual trigger take a token too. A held slot counts toward the run limit of its schedule. |
 
@@ -719,8 +745,10 @@ loop {
   `sched:<workflow>:<slot seconds>`.
 - Catch-up is off. After a gap, a schedule fires one run, then counts its
   next slot from now.
-- `Skip` drops a slot while `max_active_runs` runs of the schedule are
-  `RUNNING`. A continue-as-new or retry successor counts. A run past its
+- `Skip` drops a slot while `max_active_runs` runs are active. A
+  `RUNNING` run counts when its type or its schedule is the schedule
+  name, as on Postgres (issue #2951). So a run that `start_workflow`
+  started counts. A continue-as-new or retry successor counts. A run past its
   deadline, or with a pending cancel, does not: Postgres has already ended
   it. `AllowAll` starts a run for every slot.
 - `run_until_idle` fires on its first pass only. So a slow pass cannot meet
@@ -1339,7 +1367,8 @@ rt.run_until_blocked(exec).await?;
   fails its build on the same definitions. `HarvestPlugin::dags` calls it.
 - `trigger_dag` is the Postgres trigger contract. The run's `workflow_id` is
   `<dag>-<uuid>`. A paused DAG schedule refuses the trigger, and so does a
-  schedule at its `max_active_runs` under `skip`. Both are
+  schedule at its `max_active_runs` under `skip`. A run that
+  `start_workflow` started counts too (issue #2951). Both are
   `SqliteError::DagTriggerRejected`. A DAG with no schedule row gets a
   `Manual` row at its first trigger, as on Postgres. That row holds the
   `max_active_runs` and the `AllowAll` choice of the DAG, and never fires.
@@ -1473,6 +1502,32 @@ file costs speed, not correctness.
 [`performance-sqlite-hot-path.md`](performance-sqlite-hot-path.md) has the
 measured costs.
 
+The cache also keeps the parked workflow of each run, as the Postgres worker
+does ([Resident workflows](sticky-routing.md#resident-workflows)). The next
+decision then resumes the parked body with the new events. It does not run
+the body from the top again. The resume rules are the same as on Postgres, so
+a delta that they do not cover replays cold, with the same result.
+
+- The runtime keeps a parked workflow only after the transaction of its cycle
+  commits. Any other outcome, and any error, keeps the history alone.
+- A pending cancel, an update, or a write of another connection replays cold.
+- A change of the shared state, the metrics recorder, a history cap, an
+  activity input cap, the log policy or a registered handler drops every
+  parked workflow.
+- A run that ends outside its cycle loses its parked workflow at once. A
+  terminate, a timeout, a cancel from another run and a cascade to a child
+  are such ends. A trigger of the runtime connection records each run that
+  leaves `RUNNING`. It is a `TEMP` trigger, so the file never holds it.
+- Each parked workflow charges 8 KiB plus half its stored bytes against the
+  cache budget. A budget that does not hold that keeps the history alone.
+- The `<db>.lock` holder is the single writer, so no other process can
+  resume a run. No epoch fence is needed.
+
+`set_resident_workflows(false)` keeps the history cache and replays each
+decision. While resident workflows are on and the cache budget is above
+zero, the runtime records one `harvest.workflow.resident` outcome for each
+cycle on its metrics recorder.
+
 ### Profile the SQL of the runtime
 
 The connection of a runtime is private. An embedder that profiles its own SQL
@@ -1588,9 +1643,8 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- Activity dispatch options (`heartbeat_timeout`, `schedule_to_start`,
-  `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, raised
-  caps): #2937.
+- The circuit breaker and rate limit admin routes, which answer `501`:
+  #2937.
 - Pause and resume of a run, an activity type and a queue: #2938.
 - Reset, fork and batch operations: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule

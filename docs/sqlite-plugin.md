@@ -28,9 +28,9 @@ is [`DESIGN-2471.md`](design/DESIGN-2471.md).
 
 ```toml
 [dependencies]
-autumn-web = { version = "0.11", features = ["sqlite"] }
-autumn-harvest = { version = "0.11", default-features = false }
-autumn-harvest-plugin = { version = "0.11", features = ["sqlite"] }
+autumn-web = { version = "0.12", features = ["sqlite"] }
+autumn-harvest = { version = "0.12", default-features = false }
+autumn-harvest-plugin = { version = "0.12", features = ["sqlite"] }
 ```
 
 The feature is a backend flip, like `autumn-web/sqlite`, which it turns on.
@@ -428,6 +428,9 @@ flowchart LR
   `WorkerConfig::max_concurrent_sessions` caps the sessions of each file,
   and its default turns them off. See
   [the backend guide](sqlite-backend.md#9c-worker-sessions).
+- **Worker labels.** `WorkerConfig::labels` are the labels of each file. An
+  activity with `requires` runs only when they meet it. See
+  [the backend guide](sqlite-backend.md#activity-dispatch-options).
 
 ## App state in activities
 
@@ -1032,7 +1035,7 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions`, `load_shed`, `ramp_guard`,
+`max_concurrent_sessions` and `labels`, `load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 

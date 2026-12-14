@@ -2099,6 +2099,23 @@ pub struct LentCycle {
     /// could not give it back whole. The caller then reads it again from its
     /// store.
     pub history: Option<Vec<WorkflowEvent>>,
+    /// The parked workflow when the cycle stays resident, or why it does
+    /// not. [`Residency::Unknown`](crate::resident::Residency::Unknown) when
+    /// the caller did not ask to keep it.
+    pub residency: crate::resident::Residency,
+}
+
+impl LentCycle {
+    pub(crate) fn from_drive(drive: DriveResult, history: Option<Vec<WorkflowEvent>>) -> Self {
+        Self {
+            outcome: drive.outcome,
+            pending: drive.pending,
+            span: drive.span,
+            router: drive.router,
+            history,
+            residency: drive.resident,
+        }
+    }
 }
 
 /// [`run_workflow_with_state_history_policy_and_caps`], for a driver that
@@ -2109,6 +2126,10 @@ pub struct LentCycle {
 /// reads it and returns it in [`LentCycle::history`]. The replay is the same.
 /// Its one difference is internal: it copies the output of each matched
 /// activity out of the history, where the other entry point moves it out.
+///
+/// `activity_input_caps` holds the declared input cap of each activity, by
+/// name. The cap of a schedule is the larger of it and
+/// `max_activity_input_bytes`.
 #[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub async fn run_workflow_lending_history(
     exec_id: ExecutionId,
@@ -2122,6 +2143,7 @@ pub async fn run_workflow_lending_history(
     declarative_update_handlers: &[&UpdateHandlerInfo],
     workflow_name: &str,
     max_activity_input_bytes: u64,
+    activity_input_caps: &std::collections::HashMap<String, u64>,
     max_signal_payload_bytes: u64,
     max_workflow_input_bytes: u64,
     max_current_details_bytes: usize,
@@ -2132,7 +2154,76 @@ pub async fn run_workflow_lending_history(
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
 ) -> LentCycle {
-    let ctx = build_task_context(
+    run_workflow_lending_history_keep(
+        exec_id,
+        history,
+        handler,
+        input,
+        state,
+        history_policy,
+        span_meta,
+        declarative_query_handlers,
+        declarative_update_handlers,
+        workflow_name,
+        max_activity_input_bytes,
+        activity_input_caps,
+        max_signal_payload_bytes,
+        max_workflow_input_bytes,
+        max_current_details_bytes,
+        workflow_log_policy,
+        context_headers,
+        payload_offload_threshold,
+        metrics,
+        default_activity_retry_policy,
+        default_activity_start_to_close,
+        false,
+    )
+    .await
+}
+
+/// [`run_workflow_lending_history`] that can keep a suspended cycle
+/// resident.
+///
+/// With `keep` set, a suspension that the resident path accepts returns its
+/// parked workflow in [`LentCycle::residency`]. The cycle is otherwise the
+/// same. Resume the workflow with
+/// [`ResidentWorkflow::resume_lending_cycle`](crate::resident::ResidentWorkflow::resume_lending_cycle).
+///
+/// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
+#[doc(hidden)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::implicit_hasher,
+    clippy::fn_params_excessive_bools
+)]
+pub async fn run_workflow_lending_history_keep(
+    exec_id: ExecutionId,
+    history: Vec<WorkflowEvent>,
+    handler: WorkflowHandlerFn,
+    input: Value,
+    state: SharedState,
+    history_policy: WorkflowHistoryPolicy,
+    span_meta: Option<&WorkflowExecuteSpanMeta>,
+    declarative_query_handlers: &[&QueryHandlerInfo],
+    declarative_update_handlers: &[&UpdateHandlerInfo],
+    workflow_name: &str,
+    max_activity_input_bytes: u64,
+    activity_input_caps: &std::collections::HashMap<String, u64>,
+    max_signal_payload_bytes: u64,
+    max_workflow_input_bytes: u64,
+    max_current_details_bytes: usize,
+    workflow_log_policy: Option<crate::context::WorkflowLogPolicy>,
+    context_headers: std::collections::HashMap<String, String>,
+    payload_offload_threshold: Option<u64>,
+    metrics: std::sync::Arc<dyn MetricsRecorder>,
+    default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
+    default_activity_start_to_close: Option<std::time::Duration>,
+    keep: bool,
+) -> LentCycle {
+    // The key holds the inputs that the parked context depends on. A resume
+    // under another key declines.
+    let key = keep.then(|| crate::resident::ResidentKey::new(handler, span_meta, &context_headers));
+    let mut ctx = build_task_context(
         exec_id,
         history,
         state,
@@ -2152,18 +2243,18 @@ pub async fn run_workflow_lending_history(
         default_activity_retry_policy,
         default_activity_start_to_close,
     );
+    // A declared cap of an activity raises the global input cap. It never
+    // lowers it.
+    for (name, bytes) in activity_input_caps {
+        ctx = ctx.with_activity_input_override(name, *bytes);
+    }
     ctx.lend_history();
     // The keep future holds the context by value. On the heap, it adds only a
     // pointer to each caller frame in a debug build (issue #2752).
-    let result =
-        crate::frame::boxed(|| drive_workflow_keep(ctx, handler, input, span_meta, None)).await;
-    LentCycle {
-        outcome: result.outcome,
-        pending: result.pending,
-        span: result.span,
-        router: result.router,
-        history: result.history,
-    }
+    let mut result =
+        crate::frame::boxed(|| drive_workflow_keep(ctx, handler, input, span_meta, key)).await;
+    let history = result.history.take();
+    LentCycle::from_drive(result, history)
 }
 
 /// The context of [`run_workflow`]: default caps, state and policy.
@@ -2433,6 +2524,9 @@ pub(crate) async fn drive_resumed(
     span_meta: Option<&WorkflowExecuteSpanMeta>,
     key: crate::resident::ResidentKey,
 ) -> DriveResult {
+    // The context keeps the clock of the cycle that parked it. A runtime
+    // that fixes the clock fixes it again for this cycle.
+    ctx.set_drive_clock(span_meta.and_then(|m| m.drive_clock));
     crate::frame::boxed(|| drive_cycle(ctx, future, span_meta, Some(false), Some(key))).await
 }
 
@@ -2864,6 +2958,7 @@ mod tests {
             &[],
             "",
             crate::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+            &std::collections::HashMap::new(),
             crate::builder::DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
             crate::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
             crate::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES,

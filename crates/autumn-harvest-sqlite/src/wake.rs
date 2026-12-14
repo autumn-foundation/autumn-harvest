@@ -7,7 +7,9 @@
 //!
 //! - an unfired timer of a running run, an external task deadline included;
 //! - the slot of an unpaused schedule, while the scheduler is on;
-//! - the retry backoff of a pending activity task of a running run;
+//! - the retry backoff or rate limit wait of a pending activity task of a
+//!   running run;
+//! - the start or close deadline of a parked activity task;
 //! - the deadline of a running run;
 //! - the backoff of a running run (`start_at` and `local_retry_at`);
 //! - the fire of a held debounce or batch start;
@@ -40,6 +42,11 @@ use crate::error::SqliteResult;
 /// finished task stay until retention, so a scan from that side grows with
 /// history. The task index holds the state too, so the read takes only the
 /// `PENDING` tasks of a run.
+///
+/// A parked task waits for a worker with other labels, not for a time. So
+/// only its start or close deadline counts. A parked task with neither is
+/// no deadline. `MIN` with a `NULL` argument is `NULL`, so each argument
+/// falls back to the other one.
 const NEXT_WAKE_AT_SQL: &str = "\
 WITH running AS MATERIALIZED (
     SELECT exec_id, deadline_at, start_at, local_retry_at FROM harvest_executions
@@ -50,7 +57,9 @@ SELECT MIN(at) FROM (
       FROM running r CROSS JOIN harvest_timers t ON t.exec_id = r.exec_id
      WHERE t.fired = 0
     UNION ALL
-    SELECT k.run_at
+    SELECT CASE WHEN k.parked = 0 THEN k.run_at
+                ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
+                         COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
      WHERE k.state = 'PENDING'
     UNION ALL

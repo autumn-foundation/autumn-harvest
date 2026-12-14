@@ -134,11 +134,14 @@ pub enum ResumeDeclined {
 ///
 /// The cache keeps it with the snapshot. The next decision reads it to
 /// resume the workflow, or to report why the decision replays.
+///
+/// `#[doc(hidden)]`: the `SQLite` runtime reads it. Not a stable API.
+#[doc(hidden)]
 #[derive(Debug, Default)]
 // A cache entry holds one value per run. A box would add an allocation to
 // each suspension.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum Residency {
+pub enum Residency {
     /// No capture ran, for example on a terminal cycle or with resident
     /// state off.
     #[default]
@@ -147,15 +150,13 @@ pub(crate) enum Residency {
     Parked(ResidentWorkflow),
     /// The suspension did not stay resident, for this reason. The reason is
     /// never `Hit` or `Cold`.
-    Missed(
-        // Only the db-gated worker reads the reason.
-        #[cfg_attr(not(feature = "db"), allow(dead_code))] ResidentOutcome,
-    ),
+    Missed(ResidentOutcome),
 }
 
 impl Residency {
     /// The parked workflow, if any.
-    pub(crate) fn into_workflow(self) -> Option<ResidentWorkflow> {
+    #[must_use]
+    pub fn into_workflow(self) -> Option<ResidentWorkflow> {
         match self {
             Self::Parked(workflow) => Some(workflow),
             Self::Unknown | Self::Missed(_) => None,
@@ -163,7 +164,8 @@ impl Residency {
     }
 
     /// Whether the suspension stayed resident.
-    pub(crate) const fn is_parked(&self) -> bool {
+    #[must_use]
+    pub const fn is_parked(&self) -> bool {
         matches!(self, Self::Parked(_))
     }
 }
@@ -186,6 +188,9 @@ pub(crate) struct ResidentKey {
     parent_execution_id: Option<ExecutionId>,
     start_provenance: crate::types::StartProvenance,
     context_headers: HashMap<String, String>,
+    /// A pending cancel request. A parked context never holds one, so a
+    /// request after the park declines, and the body sees it in a replay.
+    cancellation_reason: Option<String>,
 }
 
 impl ResidentKey {
@@ -209,6 +214,7 @@ impl ResidentKey {
             parent_execution_id: span_meta.and_then(|m| m.parent_execution_id),
             start_provenance: span_meta.map(|m| m.start_provenance).unwrap_or_default(),
             context_headers: context_headers.clone(),
+            cancellation_reason: span_meta.and_then(|m| m.cancellation_reason.clone()),
         }
     }
 }
@@ -228,6 +234,7 @@ impl PartialEq for ResidentKey {
             && self.parent_execution_id == other.parent_execution_id
             && self.start_provenance == other.start_provenance
             && self.context_headers == other.context_headers
+            && self.cancellation_reason == other.cancellation_reason
     }
 }
 
@@ -841,6 +848,39 @@ impl ResidentWorkflow {
         }
         *history = whole;
         result
+    }
+
+    /// [`Self::resume_lending_with`] for a driver outside this crate.
+    ///
+    /// The key of this decision comes from `handler`, `span_meta` and
+    /// `context_headers`, as the cold drive of
+    /// [`run_workflow_lending_history_keep`](crate::executor::run_workflow_lending_history_keep)
+    /// builds it. On success the returned cycle holds the whole history in
+    /// [`LentCycle::history`](crate::executor::LentCycle::history), and
+    /// `history` is empty. On a decline `history` holds the whole history,
+    /// except after [`ResumeDeclined::HistoryNotReturned`].
+    ///
+    /// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason of the decline. The driver then runs a cold cycle.
+    #[doc(hidden)]
+    #[allow(clippy::implicit_hasher)]
+    pub async fn resume_lending_cycle(
+        self,
+        history: &mut Vec<WorkflowEvent>,
+        delta_start: usize,
+        handler: WorkflowHandlerFn,
+        span_meta: Option<&WorkflowExecuteSpanMeta>,
+        context_headers: &HashMap<String, String>,
+    ) -> Result<crate::executor::LentCycle, ResumeDeclined> {
+        let key = ResidentKey::new(handler, span_meta, context_headers);
+        let drive = self
+            .resume_lending_with(history, delta_start, Some(&key), span_meta)
+            .await?;
+        let whole = std::mem::take(history);
+        Ok(crate::executor::LentCycle::from_drive(drive, Some(whole)))
     }
 
     /// Runs one cycle that delivers the results in `delta`.

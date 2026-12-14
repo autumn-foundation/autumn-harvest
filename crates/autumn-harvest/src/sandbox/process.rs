@@ -54,7 +54,7 @@ impl SandboxBackend for ProcessBackend {
     /// A child cannot raise a hard rlimit above the one of the worker
     /// without root and `CAP_SYS_RESOURCE`.
     fn check_limits(&self, max: &SandboxLimits) -> Result<(), SandboxError> {
-        super::exec::check_limits(max)
+        super::exec::check_limits_for(max, &self.options)
     }
 
     fn execute(

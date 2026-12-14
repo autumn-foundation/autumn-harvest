@@ -845,6 +845,10 @@ fn the_cohort_key_includes_the_execution_policy() {
             ..base
         },
         ExecutionPolicy {
+            workflow_cache_bytes: 1,
+            ..base
+        },
+        ExecutionPolicy {
             resident_workflows: true,
             ..base
         },

@@ -182,7 +182,7 @@ const RECONCILE_FITS: &str = "agent.reversibility.reconcile_fits";
 
 /// The id prefix of the timer before a readback (issue #3042). The id ends
 /// with the run id.
-const READBACK_TIMER: &str = "agent.reversibility.readback";
+pub(crate) const READBACK_TIMER: &str = "agent.reversibility.readback";
 
 /// The side effect that records whether the input of a capture fits the
 /// caps (issue #3036). It keeps the choice the same on each replay, as
@@ -895,8 +895,8 @@ async fn drive_tree(
         // A `NotLanded` of an unfenced token reads its target again before
         // the run ends (issue #3042). A run with no such status waits on no
         // timer, so it records nothing new.
-        if ends && tree.mode.acts() && tree.registry.readback_due() {
-            readbacks(ctx, tree, &progress.run_id).await?;
+        if ends {
+            end_readbacks(ctx, tree, &progress.run_id).await?;
         }
         let mut report = progress.report(stop, tree);
         // A probe sends no report (issue #2378). Its answer is for the
@@ -3902,7 +3902,65 @@ async fn end_compensation(
     Ok(())
 }
 
-/// Run each readback that the registry of `tree` queued (issue #3042).
+/// Run the queued readbacks of `tree` at the end of a run, and record the
+/// status of each one in its registry.
+///
+/// # Errors
+///
+/// Returns the engine error of the timer or of a cancel.
+async fn end_readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Result<(), String> {
+    let due = DueReadbacks::take(tree, run_id);
+    for (index, status) in readbacks(ctx, &due).await? {
+        tree.registry.record_readback(index, &status);
+    }
+    Ok(())
+}
+
+/// The readbacks that the registry of a tree queued, taken out of it.
+///
+/// A durable op takes them before its tree folds, because the fold drops
+/// the queue. The op runs them after its reply and its delivery, before
+/// the snapshot of its state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DueReadbacks {
+    /// The run id of the first take. It names the timer.
+    run_id: String,
+    /// The registry index and the entry of each readback, in queue order.
+    due: Vec<(usize, RegistryEntry)>,
+}
+
+impl DueReadbacks {
+    /// Take the queued readbacks of `tree`, the tree of the run `run_id`.
+    ///
+    /// Only a tree that acts gives a readback: `Enforce` with the phase 3
+    /// patch.
+    pub(crate) fn take(tree: &mut Tree, run_id: &str) -> Self {
+        if !tree.mode.acts() || !tree.registry.readback_due() {
+            return Self::default();
+        }
+        let due = tree
+            .registry
+            .take_readbacks()
+            .into_iter()
+            .filter_map(|index| Some((index, tree.registry.entry(index)?.clone())))
+            .collect();
+        Self {
+            run_id: run_id.to_owned(),
+            due,
+        }
+    }
+
+    /// Add the readbacks of `other` after these. An empty set takes the run
+    /// id of `other`.
+    pub(crate) fn append(&mut self, mut other: Self) {
+        if self.due.is_empty() {
+            self.run_id = std::mem::take(&mut other.run_id);
+        }
+        self.due.append(&mut other.due);
+    }
+}
+
+/// Run each readback of `due` (issue #3042).
 ///
 /// A `NotLanded` of a token with no remote fence proves nothing for good,
 /// because a late forward can still land. The workflow waits one durable
@@ -3911,25 +3969,27 @@ async fn end_compensation(
 /// compensated. Any status that is not a success escalates: the run logs it
 /// as a warning for a person.
 ///
-/// The fold of the token does not change, so no pass compensates it again.
+/// An empty set starts no timer. Returns the registry index and the status
+/// of each readback. The fold of the token does not change, so no pass
+/// compensates it again.
 ///
 /// # Errors
 ///
 /// Returns the engine error of the timer or of a cancel.
-async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Result<(), String> {
-    let due = tree.registry.take_readbacks();
-    if due.is_empty() {
-        return Ok(());
+pub(crate) async fn readbacks(
+    ctx: &WorkflowContext,
+    due: &DueReadbacks,
+) -> Result<Vec<(usize, CompensationStatus)>, String> {
+    if due.due.is_empty() {
+        return Ok(Vec::new());
     }
-    ctx.timer(&format!("{READBACK_TIMER}:{run_id}"), READBACK_SECS)
+    ctx.timer(&format!("{READBACK_TIMER}:{}", due.run_id), READBACK_SECS)
         .await
         .map_err(|err| err.to_string())?;
     let root = ctx.execution_id().to_string();
-    for index in due {
-        let Some(entry) = tree.registry.entry(index).cloned() else {
-            continue;
-        };
-        let status = compensate_entry(ctx, &root, &entry).await?;
+    let mut settled = Vec::with_capacity(due.due.len());
+    for (index, entry) in &due.due {
+        let status = compensate_entry(ctx, &root, entry).await?;
         if kernel::compensated(status.kernel()) {
             tracing::info!(call = %entry.call_id, status = ?status, "a readback settled a call");
         } else {
@@ -3939,9 +3999,9 @@ async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Resu
                 "a readback needs a person: a late landing may stay"
             );
         }
-        tree.registry.record_readback(index, &status);
+        settled.push((*index, status));
     }
-    Ok(())
+    Ok(settled)
 }
 
 /// Run the newest-first pass of an undo back to the entry at `named` (V22,

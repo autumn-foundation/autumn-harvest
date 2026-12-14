@@ -159,7 +159,8 @@ struct RateLimitKeyEntry {
 }
 
 /// Reject an activity whose `rate_limit_rps` or `rate_limit_burst` is not
-/// finite and strictly greater than zero (issue #699).
+/// finite and strictly greater than zero (issue #699), or whose effective
+/// burst is below one token.
 ///
 /// Applies to static AND dynamic rate limits. The `#[activity]` macro rejects
 /// `n <= 0.0` at parse time. A hand-built `ActivityInfo` in a direct
@@ -186,6 +187,15 @@ fn check_rate_limit_positive(
             field: "rate_limit_burst",
         });
     }
+    // A claim debits one whole token, and the burst caps the balance. So a
+    // burst below one never admits a task. The burst defaults to the rate.
+    if let Some(rps) = activity.rate_limit_rps
+        && activity.rate_limit_burst.unwrap_or(rps) < 1.0
+    {
+        return Err(HarvestBuilderError::RateLimitBurstBelowOne {
+            activity: activity.name.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -200,12 +210,12 @@ pub const RESERVED_RATE_LIMIT_KEY_PREFIXES: [&str; 2] = ["dyn-rate:", "start-thr
 /// Validate every activity's rate-limit configuration (issue #699).
 ///
 /// This is the single, comprehensive rate-limit gate. It is called from
-/// [`HarvestBuilder::try_build`] (the builder path) **and** from
-/// [`crate::worker::Worker::new`] (the direct-`HandlerRegistry` / worker-startup
+/// `HarvestBuilder::try_build` (the builder path) **and** from
+/// `Worker::new` (the direct-`HandlerRegistry` / worker-startup
 /// path). So a worker constructed without the builder still fails loud, once,
 /// before its poll loop and first enqueue. It does not slip an invalid config
 /// past the piecemeal schedule-time guards in `persist_scheduled_activities`
-/// (issue #699).
+/// (issue #699). The `SQLite` runtime calls it for each registered activity.
 ///
 /// Checks, per activity:
 /// - a dynamic `rate_limit(key = …)` on a **local** activity. Local activities
@@ -229,6 +239,10 @@ pub const RESERVED_RATE_LIMIT_KEY_PREFIXES: [&str; 2] = ["dyn-rate:", "start-thr
 /// any two disagreeing configs reject. So the registry's non-deterministic
 /// iteration order cannot change whether a conflicting set is rejected. It
 /// changes only the order of the error's contributor list.
+///
+/// # Errors
+///
+/// Returns the first [`HarvestBuilderError`] of the checks above.
 pub fn validate_activity_rate_limits<'a>(
     activities: impl IntoIterator<Item = &'a crate::info::ActivityInfo>,
 ) -> Result<(), HarvestBuilderError> {

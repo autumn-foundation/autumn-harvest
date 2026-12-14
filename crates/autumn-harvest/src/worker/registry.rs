@@ -1362,6 +1362,16 @@ impl HandlerRegistry {
             })
     }
 
+    /// The declared `max_input_bytes` of each activity that sets one.
+    ///
+    /// The decision context applies each one as an input cap override, so a
+    /// raised cap admits a larger input to `ctx.execute_activity`.
+    pub fn declared_activity_input_caps(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.activities
+            .iter()
+            .filter_map(|(name, info)| info.max_input_bytes.map(|bytes| (name.as_str(), bytes)))
+    }
+
     /// Resolve the declared `execution_timeout`/`sla`/ceiling for a
     /// scheduler-initiated start of `name` (issue #1412).
     ///

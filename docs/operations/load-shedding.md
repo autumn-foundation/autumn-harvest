@@ -180,3 +180,6 @@ warning and writes no row.
 - Set `retry_after` near the time the queue needs to drain from `trip_age`
   to `clear_age`.
 - Keep `sample_interval` well below `clear_age`.
+- Replay a recorded trace of backlog ages with `shed_tape` before you ship
+  the thresholds. See
+  [Policy tapes](../dag-and-retry-analyses.md#shed-tape-shed_tape).

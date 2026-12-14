@@ -262,7 +262,10 @@ At 160 activities, after these changes:
 
 - **The replay.** A replay from the start is the execution model. Its cost
   here includes the copy of each recorded output. The resident workflow of
-  the Postgres worker (issue #1798) avoids the replay there.
+  the Postgres worker (issue #1798) avoids the replay there. The runtime now
+  keeps a workflow resident too, so a warm decision of a parked run skips the
+  replay. The figures above predate that change. See
+  [What the runtime keeps in memory](sqlite-backend.md#what-the-runtime-keeps-in-memory).
 
 ## Reproduce
 

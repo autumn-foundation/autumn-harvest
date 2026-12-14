@@ -48,6 +48,8 @@ pub mod guest;
 #[cfg(all(test, target_os = "linux"))]
 mod isolation_gate;
 pub mod outcome;
+#[cfg(target_os = "linux")]
+mod pid_ns;
 pub mod policy;
 #[cfg(target_os = "linux")]
 pub mod process;

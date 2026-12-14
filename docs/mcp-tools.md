@@ -227,7 +227,7 @@ An already-terminal run yields the result frame immediately.
 - **Annotations.** Read tools (`_status`) carry `readOnlyHint: true`; the
   mutating tools carry `readOnlyHint: false`. Known gap: the mutating
   workflow tools carry no literal `destructiveHint`. autumn-web (still as of
-  0.11.0) derives it from the HTTP verb unless a route carries an
+  0.12.0) derives it from the HTTP verb unless a route carries an
   `#[agent_operable]` authority grant. Without a grant, only DELETE routes
   get `destructiveHint: true`. The generated tool routes are POST and attach
   no grant: `ApiDoc::agent_authority` stays `None`. A `compensable` or
