@@ -16,9 +16,14 @@ async fn tick(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+#[workflow]
+async fn tock(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
 fn base() -> HarvestPlugin {
     HarvestPlugin::new()
-        .workflows(workflows![tick])
+        .workflows(workflows![tick, tock])
         .api("/harvest")
 }
 
@@ -487,4 +492,218 @@ async fn a_code_schedule_patch_overrides_the_input() {
     let patched: Value = patched.json();
     assert_eq!(patched["workflow_input"], 6, "{patched}");
     assert_eq!(patched["max_runs"], 100);
+}
+
+/// Create an API schedule of `workflow` at 09:00 each day, with no jitter.
+async fn daily(client: &TestClient, workflow: &str, extra: &Value) -> String {
+    let mut body = json!({
+        "workflow_name": workflow,
+        "schedule_expr": "cron:0 9 * * *",
+        "jitter_secs": 0,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    let created = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&body)
+        .send()
+        .await;
+    created.assert_status(201);
+    created.json::<Value>()["id"].as_str().unwrap().to_owned()
+}
+
+/// The preview of a stored schedule lists its next fires in the Postgres
+/// shape. A calendar exclusion suppresses a fire, and a paused schedule
+/// previews nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_of_a_stored_schedule_lists_its_next_fires() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+    let id = daily(&client, "tick", &json!({ "calendar": "weekends-off" })).await;
+
+    // 2026-03-06 is a Friday, so the second fire falls on a Saturday.
+    let preview = client
+        .get(&format!(
+            "/harvest/admin/schedules/{id}/preview?count=3&from=2026-03-06T00:00:00Z"
+        ))
+        .send()
+        .await;
+    preview.assert_ok();
+    let preview: Value = preview.json();
+    assert_eq!(preview["count_requested"], 3, "{preview}");
+    assert_eq!(preview["is_paused"], false);
+    let entries = preview["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{preview}");
+    assert_eq!(entries[0]["scheduled_at"], "2026-03-06T09:00:00Z");
+    assert_eq!(entries[0]["reason"], "cron");
+    assert_eq!(entries[0]["effective_at"], "2026-03-06T09:00:00Z");
+    assert_eq!(entries[0]["would_skip_if_active"], true);
+    assert_eq!(entries[1]["scheduled_at"], "2026-03-07T09:00:00Z");
+    assert_eq!(entries[1]["reason"], "skipped:calendar-excluded");
+    assert!(entries[1].get("effective_at").is_none(), "{preview}");
+
+    client
+        .post(&format!("/harvest/admin/schedules/{id}/pause"))
+        .json(&json!({ "reason": "freeze" }))
+        .send()
+        .await
+        .assert_ok();
+    let paused: Value = client
+        .get(&format!("/harvest/admin/schedules/{id}/preview"))
+        .send()
+        .await
+        .json();
+    assert_eq!(paused["entries"], json!([]), "{paused}");
+    assert_eq!(paused["is_paused"], true);
+    assert_eq!(paused["pause_reason"], "freeze");
+    assert_eq!(paused["count_requested"], 10);
+
+    client
+        .get(&format!(
+            "/harvest/admin/schedules/{}/preview",
+            uuid::Uuid::new_v4()
+        ))
+        .send()
+        .await
+        .assert_status(404);
+    client
+        .get(&format!("/harvest/admin/schedules/{id}/preview?from=soon"))
+        .send()
+        .await
+        .assert_status(400);
+}
+
+/// The candidate preview validates a body and lists its fires. It writes
+/// nothing. Each refusal names its field, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_candidate_preview_validates_and_lists_the_fires() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+    let preview = client
+        .post("/harvest/admin/schedules/preview")
+        .json(&json!({
+            "schedule_expr": "interval:60",
+            "jitter_secs": 0,
+            "count": 3,
+            "from": "2026-03-06T00:00:00Z",
+        }))
+        .send()
+        .await;
+    preview.assert_ok();
+    let preview: Value = preview.json();
+    let at: Vec<&str> = preview["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["scheduled_at"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        at,
+        [
+            "2026-03-06T00:01:00Z",
+            "2026-03-06T00:02:00Z",
+            "2026-03-06T00:03:00Z"
+        ],
+        "{preview}"
+    );
+    assert_eq!(preview["is_paused"], false);
+    assert_eq!(preview["count_requested"], 3);
+
+    let paused: Value = client
+        .post("/harvest/admin/schedules/preview")
+        .json(&json!({ "schedule_expr": "interval:60", "paused": true }))
+        .send()
+        .await
+        .json();
+    assert_eq!(paused["entries"], json!([]), "{paused}");
+    assert_eq!(paused["is_paused"], true);
+
+    for (body, field) in [
+        (json!({ "schedule_expr": "every day" }), "schedule_expr"),
+        (
+            json!({ "schedule_expr": "interval:60", "skip_policy": "never" }),
+            "skip_policy",
+        ),
+        (
+            json!({ "schedule_expr": "interval:60", "calendar": "nope" }),
+            "calendar",
+        ),
+        (
+            json!({ "schedule_expr": "interval:60", "jitter_secs": 600 }),
+            "jitter_secs",
+        ),
+    ] {
+        let refused = client
+            .post("/harvest/admin/schedules/preview")
+            .json(&body)
+            .send()
+            .await;
+        refused.assert_status(400);
+        assert_eq!(refused.json::<Value>()["field"], field, "{body}");
+    }
+    let listed: Value = client.get("/harvest/admin/schedules").send().await.json();
+    assert_eq!(listed, json!([]), "a preview writes nothing");
+}
+
+/// The herd report finds two schedules that fire at the same moment, in
+/// the Postgres shape. One file is one shard, so the report is complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_herd_report_finds_schedules_that_fire_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+    let tick = daily(&client, "tick", &json!({})).await;
+    let tock = daily(&client, "tock", &json!({})).await;
+
+    let report = client
+        .get("/harvest/admin/schedules/herd?hours=48")
+        .send()
+        .await;
+    report.assert_ok();
+    let report: Value = report.json();
+    assert_eq!(report["status"], "complete", "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]));
+    assert_eq!(report["min_herd"], 2);
+    assert_eq!(report["bucket_secs"], 60);
+    assert!(report["spot_count"].as_u64().unwrap() >= 1, "{report}");
+    let spot = &report["spots"][0];
+    assert_eq!(spot["size"], 2, "{report}");
+    assert!(
+        spot["at"].as_str().unwrap().ends_with("T09:00:00Z"),
+        "{spot}"
+    );
+    let mut ids: Vec<&str> = spot["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    let mut want = [tick.as_str(), tock.as_str()];
+    want.sort_unstable();
+    assert_eq!(ids, want);
+    for field in [
+        "from",
+        "until",
+        "fires",
+        "offenders",
+        "unanchored",
+        "inactive",
+        "truncated",
+    ] {
+        assert!(report.get(field).is_some(), "{field}: {report}");
+    }
+
+    client
+        .post(&format!("/harvest/admin/schedules/{tock}/pause"))
+        .send()
+        .await
+        .assert_ok();
+    let report: Value = client
+        .get("/harvest/admin/schedules/herd?hours=48")
+        .send()
+        .await
+        .json();
+    assert_eq!(report["spot_count"], 0, "{report}");
+    assert_eq!(report["inactive"][0]["name"], "tock");
 }
