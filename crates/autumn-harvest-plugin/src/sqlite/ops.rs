@@ -80,9 +80,8 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
 
 /// One schedule in the Postgres `ScheduleEntry` shape.
 ///
-/// The fields that this backend does not store are left out. A calendar,
-/// a run budget and catch-up do not exist here, so the values that say
-/// "none" are fixed.
+/// It carries a subset of the Postgres fields. Each value comes from the
+/// stored schedule. The other Postgres fields are left out.
 #[derive(Debug, Serialize)]
 struct Entry {
     id: uuid::Uuid,
@@ -116,11 +115,11 @@ impl Entry {
             next_run_at: row.next_run_at,
             last_run_at: row.last_run_at,
             max_active_runs: row.max_active_runs,
-            catchup: false,
+            catchup: row.catchup,
             workflow_input: row.input.clone(),
-            jitter_secs: 0,
+            jitter_secs: row.jitter.as_secs(),
             overlap_policy: row.overlap_policy.as_str(),
-            catchup_policy_effective: "skip_all",
+            catchup_policy_effective: row.catchup_policy.as_str(),
         }
     }
 }
@@ -215,20 +214,27 @@ struct PatchBody {
     retry_policy: Option<Value>,
 }
 
+/// Whether `field` is set to a value other than `keep`.
+fn set_to(field: Option<&Value>, keep: &Value) -> bool {
+    field.is_some_and(|v| v != keep)
+}
+
 impl PatchBody {
     /// Refuse each field that this backend cannot honour. A value that `GET`
-    /// shows, such as `catchup: false`, changes nothing, so it passes. A
-    /// read-modify-write client can then send the body back.
+    /// shows, such as `queue_name: "default"`, changes nothing, so it passes.
+    /// A read-modify-write client can then send the body back.
     fn refuse_unsupported(&self) -> Result<(), AutumnError> {
-        let set_to =
-            |field: &Option<Value>, keep: &Value| field.as_ref().is_some_and(|v| v != keep);
         unsupported(&[
-            ("catchup", set_to(&self.catchup, &json!(false))),
-            ("queue_name", set_to(&self.queue_name, &json!("default"))),
-            ("jitter_secs", set_to(&self.jitter_secs, &json!(0))),
+            (
+                "queue_name",
+                set_to(self.queue_name.as_ref(), &json!("default")),
+            ),
             ("buffer_all_max", self.buffer_all_max.is_some()),
             ("calendar", self.calendar.is_some()),
-            ("skip_policy", set_to(&self.skip_policy, &json!("skip"))),
+            (
+                "skip_policy",
+                set_to(self.skip_policy.as_ref(), &json!("skip")),
+            ),
             (
                 "consecutive_failure_limit",
                 self.consecutive_failure_limit.is_some(),
@@ -238,6 +244,22 @@ impl PatchBody {
             ("catchup_policy", self.catchup_policy.is_some()),
             ("catchup_window_secs", self.catchup_window_secs.is_some()),
             ("retry_policy", self.retry_policy.is_some()),
+        ])
+    }
+
+    /// Refuse a `catchup` or `jitter_secs` that differs from the stored
+    /// value of `stored`. The admin routes do not change those fields yet.
+    /// The value that `GET` shows passes.
+    fn refuse_changed_timing(&self, stored: &ScheduleSummary) -> Result<(), AutumnError> {
+        unsupported(&[
+            (
+                "catchup",
+                set_to(self.catchup.as_ref(), &json!(stored.catchup)),
+            ),
+            (
+                "jitter_secs",
+                set_to(self.jitter_secs.as_ref(), &json!(stored.jitter.as_secs())),
+            ),
         ])
     }
 
@@ -724,6 +746,7 @@ async fn patch_inner(
     request.refuse_unsupported()?;
     let handle = state.handle()?;
     let stored = load_one(&handle, id).await?;
+    request.refuse_changed_timing(&stored)?;
     let name = stored.workflow_name.clone();
     let is_code = is_code_schedule(&handle, &name);
     request.check_override_fields(is_code, schedule_id(&name))?;
