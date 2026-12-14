@@ -840,6 +840,11 @@ jobs:
       - name: Run no-db tests
         if: needs.changes.outputs.code == 'true'
         run: cargo test -p autumn-harvest --no-default-features
+      # The workflow cache entry measurement drives a parked workflow, which
+      # needs the `testing` feature. The step above builds without it.
+      - name: Run the workflow cache entry measurement
+        if: needs.changes.outputs.code == 'true'
+        run: cargo test -p autumn-harvest --no-default-features --features testing --test workflow_cache_entry_bytes
       - name: Run classic (non-unified) DAG tests
         if: needs.changes.outputs.code == 'true'
         run: cargo test -p autumn-harvest --no-default-features --features db --lib

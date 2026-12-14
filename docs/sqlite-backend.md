@@ -1502,6 +1502,32 @@ file costs speed, not correctness.
 [`performance-sqlite-hot-path.md`](performance-sqlite-hot-path.md) has the
 measured costs.
 
+The cache also keeps the parked workflow of each run, as the Postgres worker
+does ([Resident workflows](sticky-routing.md#resident-workflows)). The next
+decision then resumes the parked body with the new events. It does not run
+the body from the top again. The resume rules are the same as on Postgres, so
+a delta that they do not cover replays cold, with the same result.
+
+- The runtime keeps a parked workflow only after the transaction of its cycle
+  commits. Any other outcome, and any error, keeps the history alone.
+- A pending cancel, an update, or a write of another connection replays cold.
+- A change of the shared state, the metrics recorder, a history cap, an
+  activity input cap, the log policy or a registered handler drops every
+  parked workflow.
+- A run that ends outside its cycle loses its parked workflow at once. A
+  terminate, a timeout, a cancel from another run and a cascade to a child
+  are such ends. A trigger of the runtime connection records each run that
+  leaves `RUNNING`. It is a `TEMP` trigger, so the file never holds it.
+- Each parked workflow charges 8 KiB plus half its stored bytes against the
+  cache budget. A budget that does not hold that keeps the history alone.
+- The `<db>.lock` holder is the single writer, so no other process can
+  resume a run. No epoch fence is needed.
+
+`set_resident_workflows(false)` keeps the history cache and replays each
+decision. While resident workflows are on and the cache budget is above
+zero, the runtime records one `harvest.workflow.resident` outcome for each
+cycle on its metrics recorder.
+
 ### Profile the SQL of the runtime
 
 The connection of a runtime is private. An embedder that profiles its own SQL

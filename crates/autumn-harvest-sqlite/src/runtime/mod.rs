@@ -24,6 +24,7 @@ mod register;
 mod run_rows;
 mod schedule_activity;
 mod schedules;
+mod sealed_runs;
 mod sessions;
 mod signal;
 mod spec;
@@ -35,6 +36,8 @@ mod updates;
 
 #[cfg(test)]
 mod parity;
+#[cfg(test)]
+mod resident_tests;
 #[cfg(test)]
 mod tests;
 
@@ -153,6 +156,9 @@ pub struct SqliteRuntime {
     /// The warm history of each run that a drive read last. See
     /// [`history_cache`](crate::history_cache).
     history_cache: HistoryCache,
+    /// Whether a parked workflow stays resident between decision cycles.
+    /// See [`SqliteRuntime::set_resident_workflows`].
+    resident_workflows: bool,
     /// The metrics recorder of workflow code (issue #3009). The default
     /// drops every sample.
     metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,

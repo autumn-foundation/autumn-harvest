@@ -672,6 +672,7 @@ name = "autumn-harvest-sqlite"
 version = "0.11.0"
 dependencies = [
  "autumn-harvest",
+ "futures",
  "jiff 1.1.0",
  "rusqlite",
  "serde",

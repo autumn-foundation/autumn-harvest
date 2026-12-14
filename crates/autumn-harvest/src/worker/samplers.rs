@@ -11,7 +11,7 @@ use crate::queue;
 use crate::telemetry::SlotType;
 use diesel_async::AsyncPgConnection;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -870,17 +870,26 @@ pub(super) fn spawn_worker_slot_sampler(
     activity_semaphore: Arc<Semaphore>,
     activity_slot_target: Arc<AtomicUsize>,
     poll_held: crate::slot_tuner::PollHeldPermits,
+    workflow_cache_bytes: Arc<AtomicU64>,
     cancel: CancellationToken,
     telemetry: Arc<crate::telemetry::TelemetryConfig>,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Workers that share a recorder publish the sum of their caches. The
+        // guard drops with the task, so a stopped worker leaves the sum.
+        let cache = super::cache_gauge::CacheGaugeGuard::join(
+            Arc::clone(&telemetry.metrics),
+            workflow_cache_bytes,
+        );
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 () = tokio::time::sleep(interval) => {}
             }
+
+            cache.sample();
 
             // UFCS form, so a diesel `RunQueryDsl::load` import can never
             // shadow `AtomicUsize::load` here.

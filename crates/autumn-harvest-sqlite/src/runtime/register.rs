@@ -76,6 +76,8 @@ impl SqliteRuntime {
                  and `.mcp_tools()`. The workflow still runs."
             );
         }
+        // A parked context holds the handler and the caps of its type.
+        self.history_cache.drop_residents();
         self.workflows.insert(info.name.to_string(), info.handler);
         self.workflow_infos
             .insert(info.name.to_string(), info.clone());
@@ -292,12 +294,16 @@ impl SqliteRuntime {
             self.breakers =
                 std::sync::Arc::new(CircuitBreakerRegistry::new(self.breaker_policies.clone()));
         }
-        match info.max_input_bytes {
+        let previous = match info.max_input_bytes {
             Some(bytes) => self
                 .activity_input_caps
                 .insert(info.name.to_string(), bytes),
             None => self.activity_input_caps.remove(info.name),
         };
+        // A parked context holds the activity caps that it was built with.
+        if previous != info.max_input_bytes {
+            self.history_cache.drop_residents();
+        }
         // Derive the fallback attempt cap from the declared retry policy. On the
         // TYPED `execute_activity` path the WHOLE policy also reaches the worker in
         // the command's `retry_policy_override`, which wins over this fallback. On
@@ -413,6 +419,8 @@ impl SqliteRuntime {
     /// The handler serves only runs of `info.workflow`. The runtime keeps the
     /// first handler for a name and ignores a later one, as the core does.
     pub fn register_update(&mut self, info: &UpdateHandlerInfo) {
+        // A parked context holds the update handlers of its type.
+        self.history_cache.drop_residents();
         let handlers = self
             .update_handlers
             .entry(info.workflow.to_string())
@@ -428,6 +436,8 @@ impl SqliteRuntime {
     /// answers when the body registers no handler with the same name, as on
     /// Postgres. The runtime keeps the first handler for a name.
     pub fn register_query(&mut self, info: &QueryHandlerInfo) {
+        // A parked context holds the query handlers of its type.
+        self.history_cache.drop_residents();
         let handlers = self
             .query_handlers
             .entry(info.workflow.to_string())
@@ -442,7 +452,9 @@ impl SqliteRuntime {
     /// With a policy, each `ctx.log_*` line goes to `harvest_workflow_logs`.
     /// The cap and the truncation marker follow Postgres (issue #790). `None`
     /// is the default, and it stores no line.
-    pub const fn set_workflow_log_policy(&mut self, policy: Option<WorkflowLogPolicy>) {
+    pub fn set_workflow_log_policy(&mut self, policy: Option<WorkflowLogPolicy>) {
+        // A parked context holds the log policy.
+        self.history_cache.drop_residents();
         self.log_policy = policy;
     }
 }
