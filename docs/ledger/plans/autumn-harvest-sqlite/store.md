@@ -41,7 +41,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_executions SET (memo, search_attrs, schedule_name) = (SELECT memo, search_attrs, s...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 1 | `UPDATE harvest_executions SET (memo, search_attrs, schedule_name, concurrency_key, quota_key, sched...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `cycle_row`
 
@@ -298,6 +298,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `UPDATE harvest_executions SET schedule_name = ?2 WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `set_schedule_run`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_executions SET schedule_name = ?2, schedule_origin = ?3, scheduled_for = ?4 WHERE exe...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `set_start_fields`
 

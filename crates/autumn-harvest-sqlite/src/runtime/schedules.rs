@@ -51,6 +51,39 @@ impl SqliteRuntime {
         schedule::upsert(&self.conn, schedule, now)
     }
 
+    /// The runs of the schedule `schedule`, newest slot first, as the
+    /// Postgres run history route lists them.
+    ///
+    /// The list returns one row past `filter.limit`, so a caller sees a next
+    /// page. A DAG schedule names its DAG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_runs(
+        &self,
+        schedule: &str,
+        filter: &crate::ScheduleRunFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleRun>> {
+        crate::schedule_runs::list(&self.conn, schedule, filter)
+    }
+
+    /// The scheduled runs of `schedule` by state, as on Postgres. A backfill
+    /// or a manual trigger run is not counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_run_summary(
+        &self,
+        schedule: &str,
+        since: Option<jiff::Timestamp>,
+        until: Option<jiff::Timestamp>,
+    ) -> SqliteResult<Vec<crate::ScheduleRunCount>> {
+        crate::schedule_runs::summary(&self.conn, schedule, since, until)
+    }
+
     /// Remove the schedule of `workflow_name` (issue #2031). Its runs keep
     /// running.
     ///
@@ -266,7 +299,11 @@ impl SqliteRuntime {
             workflow_name,
             &workflow_id,
             &manual.input,
-            None,
+            admission::SlotRun {
+                retry: None,
+                origin: schedule::ORIGIN_MANUAL_TRIGGER,
+                scheduled_for: None,
+            },
             now,
         )?;
         if matches!(gate, SlotGate::Held) {
@@ -289,7 +326,13 @@ impl SqliteRuntime {
             StartMatrix::Plain,
             fresh,
         )?;
-        store::set_schedule_name(&tx, outcome.exec_id, workflow_name)?;
+        store::set_schedule_run(
+            &tx,
+            outcome.exec_id,
+            workflow_name,
+            schedule::ORIGIN_MANUAL_TRIGGER,
+            None,
+        )?;
         tx.commit()?;
         Ok(ScheduleTrigger::Fired {
             exec_id: outcome.exec_id,

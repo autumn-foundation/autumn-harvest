@@ -73,7 +73,11 @@ impl Launcher<'_> {
             name,
             &slot_id,
             &due.cfg.input,
-            due.cfg.retry_policy.as_ref(),
+            admission::SlotRun {
+                retry: due.cfg.retry_policy.as_ref(),
+                origin: schedule::ORIGIN_SCHEDULED,
+                scheduled_for: Some(slot.saturating_mul(1000)),
+            },
             self.now,
         )?;
         let SlotGate::Open(bucket) = gate else {

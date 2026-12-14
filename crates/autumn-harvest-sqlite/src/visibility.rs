@@ -514,6 +514,36 @@ impl SqliteReader {
         crate::schedule::decisions(&self.conn, filter)
     }
 
+    /// The runs of the schedule `schedule`. See
+    /// [`SqliteRuntime::schedule_runs`](crate::SqliteRuntime::schedule_runs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_runs(
+        &self,
+        schedule: &str,
+        filter: &crate::ScheduleRunFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleRun>> {
+        crate::schedule_runs::list(&self.conn, schedule, filter)
+    }
+
+    /// The scheduled runs of `schedule` by state. See
+    /// [`SqliteRuntime::schedule_run_summary`](crate::SqliteRuntime::schedule_run_summary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_run_summary(
+        &self,
+        schedule: &str,
+        since: Option<jiff::Timestamp>,
+        until: Option<jiff::Timestamp>,
+    ) -> SqliteResult<Vec<crate::ScheduleRunCount>> {
+        crate::schedule_runs::summary(&self.conn, schedule, since, until)
+    }
+
     /// Every stored schedule, by workflow name (issue #2471). See
     /// [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules).
     ///

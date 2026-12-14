@@ -201,8 +201,13 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- is not PAUSED.
     start_source TEXT,                     -- how the run started: `reset`, `fork`
                                            -- or `batch`. NULL for an ordinary start.
-    start_source_ref TEXT                  -- the run that this run started from. NULL
+    start_source_ref TEXT,                 -- the run that this run started from. NULL
                                            -- for an ordinary start.
+    schedule_origin TEXT,                  -- how a schedule started this run:
+                                           -- `scheduled`, `backfill` or
+                                           -- `manual_trigger`. NULL for another run.
+    scheduled_for INTEGER                  -- the slot of a schedule run in epoch
+                                           -- microseconds. NULL for a manual trigger.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -866,6 +871,8 @@ use crate::error::SqliteResult;
 /// - **workflow reset** — `harvest_executions.start_source` and
 ///   `start_source_ref`. Each is nullable, so an old row is an ordinary
 ///   start.
+/// - **schedule origin** — `harvest_executions.schedule_origin` and
+///   `scheduled_for`. Each is nullable, so an old row has no origin.
 /// - **schedule fields** — the tick state columns of `harvest_schedules`.
 ///   Each is nullable or has a default, so an old row is a plain schedule.
 ///   The decision and calendar tables are new, so the base [`SCHEMA`] adds
@@ -983,6 +990,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_signal_key(conn)?;
     add_pause_columns(conn)?;
     add_start_source_columns(conn)?;
+    add_schedule_origin_columns(conn)?;
     widen_ledger_model_check(conn)
 }
 
@@ -1013,6 +1021,20 @@ fn add_start_source_columns(conn: &Connection) -> SqliteResult<()> {
             "harvest_executions",
             column,
             &format!("ALTER TABLE harvest_executions ADD COLUMN {column} TEXT"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Add the schedule origin and slot of a run to an older file. An old row
+/// reads NULL in each, as a Postgres row from before the origin column does.
+fn add_schedule_origin_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [("schedule_origin", "TEXT"), ("scheduled_for", "INTEGER")] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
         )?;
     }
     Ok(())
@@ -1764,6 +1786,37 @@ mod tests {
         let fresh = Connection::open_in_memory().unwrap();
         fresh.execute_batch(SCHEMA).unwrap();
         for column in ["start_source", "start_source_ref"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // The schedule origin columns reach an older file. An old row reads NULL
+    // in both, as a Postgres row from before the origin column does.
+    #[test]
+    fn migrate_adds_the_schedule_origin_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT schedule_origin, scheduled_for FROM harvest_executions \
+                 WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["schedule_origin", "scheduled_for"] {
             assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
         }
     }

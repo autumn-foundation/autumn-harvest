@@ -193,7 +193,13 @@ pub(super) fn start_slot(
         fresh,
     ) {
         Ok(outcome) => {
-            store::set_schedule_name(conn, outcome.exec_id, workflow_name)?;
+            store::set_schedule_run(
+                conn,
+                outcome.exec_id,
+                workflow_name,
+                schedule::ORIGIN_SCHEDULED,
+                Some(slot.saturating_mul(1000)),
+            )?;
             Ok(SlotStart {
                 exec_id: outcome.exec_id,
                 state: "RUNNING".to_string(),

@@ -689,8 +689,9 @@ pub fn set_start_fields(
 /// Copy the fields a successor inherits from `from` to `to`.
 ///
 /// They are the memo and the search attributes (issue #2027), the schedule
-/// (issue #2031), and the concurrency and quota keys. A continue-as-new and
-/// a workflow retry are the same logical run.
+/// (issue #2031) with its origin and slot, and the concurrency and quota
+/// keys. A continue-as-new and a workflow retry are the same logical run,
+/// as on Postgres.
 pub fn copy_inherited_fields(
     conn: &Connection,
     from: ExecutionId,
@@ -698,12 +699,39 @@ pub fn copy_inherited_fields(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
-           (memo, search_attrs, schedule_name, concurrency_key, quota_key) = \
-           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key \
+           (memo, search_attrs, schedule_name, concurrency_key, quota_key, \
+            schedule_origin, scheduled_for) = \
+           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key, \
+                   schedule_origin, scheduled_for \
               FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?
     .execute(params![from.to_string(), to.to_string()])?;
+    Ok(())
+}
+
+/// Mark `exec_id` as a run of the schedule `schedule`, started by `origin`
+/// for the slot `scheduled_for`, in epoch microseconds.
+///
+/// The origin is `scheduled`, `backfill` or `manual_trigger`, as on
+/// Postgres. A manual trigger has no slot.
+pub fn set_schedule_run(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    schedule: &str,
+    origin: &str,
+    scheduled_for: Option<i64>,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET schedule_name = ?2, schedule_origin = ?3, \
+           scheduled_for = ?4 WHERE exec_id = ?1",
+    )?
+    .execute(params![
+        exec_id.to_string(),
+        schedule,
+        origin,
+        scheduled_for
+    ])?;
     Ok(())
 }
 

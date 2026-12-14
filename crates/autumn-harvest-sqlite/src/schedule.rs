@@ -34,6 +34,11 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::refusal::{Refusal, first};
 use crate::schedule_tick::catchup_of;
 
+/// The origin of a run that a fire starts, as on Postgres.
+pub const ORIGIN_SCHEDULED: &str = "scheduled";
+/// The origin of a run that a manual trigger starts, as on Postgres.
+pub const ORIGIN_MANUAL_TRIGGER: &str = "manual_trigger";
+
 /// One stored schedule, as [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules)
 /// returns it.
 ///
@@ -1447,9 +1452,9 @@ pub fn cleanup_targets(
 
 /// Count the close of `exec` against the failure limit of its schedule.
 ///
-/// Only a run that a fire started counts, as on Postgres: a manual trigger
-/// run does not. A failed or timed-out run adds one failure, and pauses the
-/// schedule at its limit. A completed run clears the count and the auto
+/// Only a run that a fire started counts, as on Postgres. A manual trigger
+/// run and a backfill run do not. A failed or timed-out run adds one
+/// failure, and pauses the schedule at its limit. A completed run clears the count and the auto
 /// pause. A failure that schedules a workflow retry never closes the run,
 /// so it never counts.
 pub fn on_run_closed(
@@ -1457,18 +1462,22 @@ pub fn on_run_closed(
     exec: autumn_harvest::ExecutionId,
     now: i64,
 ) -> SqliteResult<()> {
-    let row: Option<(Option<String>, String, String)> = conn
+    let row: Option<(Option<String>, String, String, Option<String>)> = conn
         .prepare_cached(
-            "SELECT schedule_name, workflow_id, state FROM harvest_executions WHERE exec_id = ?1",
+            "SELECT schedule_name, workflow_id, state, schedule_origin FROM harvest_executions \
+             WHERE exec_id = ?1",
         )?
         .query_row([exec.to_string()], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .optional()?;
-    let Some((Some(schedule), workflow_id, state)) = row else {
+    let Some((Some(schedule), workflow_id, state, origin)) = row else {
         return Ok(());
     };
-    if workflow_id.starts_with("manual-") {
+    // A run with no origin predates the column. Its business id still tells
+    // a manual trigger apart.
+    if workflow_id.starts_with("manual-") || origin.is_some_and(|origin| origin != ORIGIN_SCHEDULED)
+    {
         return Ok(());
     }
     match state.as_str() {

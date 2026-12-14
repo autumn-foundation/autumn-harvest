@@ -919,6 +919,7 @@ mod reset;
 mod retention;
 mod runtime;
 mod schedule;
+mod schedule_runs;
 mod schedule_tick;
 mod schema;
 mod session;
@@ -979,6 +980,7 @@ pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
     schedule_id,
 };
+pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;

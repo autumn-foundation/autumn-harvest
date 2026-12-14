@@ -35,6 +35,13 @@ pub(super) struct StoredOptions {
     /// the type policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
+    /// How the schedule started a held slot start. The fire marks its run.
+    /// A row held before this field has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) schedule_origin: Option<String>,
+    /// The slot of a held slot start, in epoch microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scheduled_for: Option<i64>,
 }
 
 /// The timestamp of `ms` epoch milliseconds, clamped to the `jiff` range.

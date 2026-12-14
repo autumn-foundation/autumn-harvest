@@ -48,6 +48,8 @@ impl From<StartOptions> for StoredOptions {
             schedule: None,
             batch: false,
             retry_policy: None,
+            schedule_origin: None,
+            scheduled_for: None,
         }
     }
 }
@@ -100,7 +102,16 @@ fn start_held(
     if outcome.created
         && let Some(schedule) = &options.schedule
     {
-        store::set_schedule_name(tx, outcome.exec_id, schedule)?;
+        match &options.schedule_origin {
+            Some(origin) => store::set_schedule_run(
+                tx,
+                outcome.exec_id,
+                schedule,
+                origin,
+                options.scheduled_for,
+            )?,
+            None => store::set_schedule_name(tx, outcome.exec_id, schedule)?,
+        }
     }
     if outcome.created && options.batch {
         crate::batch::stamp_batch_source(tx, outcome.exec_id)?;
@@ -687,9 +698,20 @@ pub(in crate::runtime) enum SlotGate {
     Held,
 }
 
+/// The schedule fields that a held slot start keeps for its run.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct SlotRun<'a> {
+    /// The retry policy of the schedule. It wins over the type policy.
+    pub(in crate::runtime) retry: Option<&'a RetryPolicy>,
+    /// How the schedule starts the run: a fire, a backfill or a trigger.
+    pub(in crate::runtime) origin: &'static str,
+    /// The slot of the run in epoch microseconds. A trigger has none.
+    pub(in crate::runtime) scheduled_for: Option<i64>,
+}
+
 /// Apply the start throttle of `policy` to the slot run `workflow_id`,
-/// inside the fire transaction `tx`. A held start keeps `retry`, the retry
-/// policy of the schedule, so its run starts as the fire would.
+/// inside the fire transaction `tx`. A held start keeps the fields of
+/// `run`, so its run starts as the fire would.
 ///
 /// # Errors
 ///
@@ -701,7 +723,7 @@ pub(in crate::runtime) fn gate_slot(
     workflow_name: &str,
     workflow_id: &str,
     input: &Value,
-    retry: Option<&RetryPolicy>,
+    run: SlotRun<'_>,
     now: i64,
 ) -> SqliteResult<SlotGate> {
     let Some((throttle_policy, key)) =
@@ -723,7 +745,9 @@ pub(in crate::runtime) fn gate_slot(
     let options = StoredOptions {
         reuse_policy: WorkflowIdReusePolicy::RejectDuplicate,
         schedule: Some(workflow_name.to_string()),
-        retry_policy: retry.cloned(),
+        retry_policy: run.retry.cloned(),
+        schedule_origin: Some(run.origin.to_string()),
+        scheduled_for: run.scheduled_for,
         ..StoredOptions::default()
     };
     let expires_at =

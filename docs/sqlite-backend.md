@@ -1039,6 +1039,12 @@ loop {
   `dag_not_registered` decision and fires no more, as on Postgres.
 - `schedule_decisions` reads the decision log, newest first. The reason
   codes are the Postgres codes.
+- Each run of a schedule records its origin, `scheduled` or
+  `manual_trigger`, and the slot it fired for, as on Postgres. A
+  continue-as-new and a retry keep both. `schedule_runs` lists the runs,
+  newest slot first, with the Postgres filters and keyset cursor.
+  `schedule_run_summary` counts the `scheduled` runs by state. Only a
+  `scheduled` run counts against the failure limit.
 - `set_schedule_override` stores an operator override. It wins over the
   code value and survives a reopen. It can set each field that a Postgres
   override sets, except `queue_name` (#2948). A JSON `null` on a nullable

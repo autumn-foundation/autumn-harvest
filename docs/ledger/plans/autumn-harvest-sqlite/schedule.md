@@ -146,7 +146,7 @@ Statements: 4. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT schedule_name, workflow_id, state FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 1 | `SELECT schedule_name, workflow_id, state, schedule_origin FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 | 2 | `UPDATE harvest_schedules SET consecutive_failure_count = 0, auto_paused_at = NULL WHERE workflow...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 | 3 | `SELECT effective_json, schedule_json, consecutive_failure_count FROM harvest_schedules WHERE wor...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 | 4 | `UPDATE harvest_schedules SET consecutive_failure_count = ?2, auto_paused_at = ?3 WHERE workflow_...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |

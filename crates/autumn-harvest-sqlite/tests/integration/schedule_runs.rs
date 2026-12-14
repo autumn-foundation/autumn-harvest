@@ -14,7 +14,9 @@ use std::time::Duration;
 use autumn_harvest::policy::{Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest_sqlite::{ScheduleRunCount, ScheduleRunFilter, ScheduleTrigger, SqliteRuntime};
+use autumn_harvest_sqlite::{
+    ScheduleRun, ScheduleRunCount, ScheduleRunFilter, ScheduleTrigger, SqliteRuntime,
+};
 use jiff::Timestamp;
 use serde_json::json;
 
@@ -121,7 +123,7 @@ async fn the_run_list_takes_the_postgres_filters_and_cursor() {
 
     let page = rt.schedule_runs("tick", &query(2)).unwrap();
     assert_eq!(page.len(), 3, "one row past the limit: {page:?}");
-    let slots: Vec<_> = page.iter().map(|r| r.sort_key()).collect();
+    let slots: Vec<_> = page.iter().map(ScheduleRun::sort_key).collect();
     assert_eq!(
         slots,
         [
@@ -162,7 +164,7 @@ async fn the_run_list_takes_the_postgres_filters_and_cursor() {
         .unwrap();
     let bounded: Vec<_> = bounded.iter().map(|r| r.started_at).collect();
     assert_eq!(bounded, [at(T0 + 2 * MINUTE)]);
-    assert!(rt.schedule_runs("nope", &query(10)).unwrap().is_empty());
+    assert_eq!(rt.schedule_runs("nope", &query(10)).unwrap(), []);
 
     let summary = rt
         .schedule_run_summary("tick", Some(at(T0 + 2 * MINUTE)), None)
