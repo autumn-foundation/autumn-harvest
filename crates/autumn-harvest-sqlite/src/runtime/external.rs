@@ -97,7 +97,9 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         // An overdue run ends first. Its terminal setter cancels the token.
         self.seal_if_overdue_at(task.exec, now)?;
-        if store::execution_state(&self.conn, task.exec)? != "RUNNING" {
+        // A paused run still takes the result, as on Postgres. Its next
+        // cycle after the resume reads it.
+        if !crate::pause::is_live(&store::execution_state(&self.conn, task.exec)?) {
             return Ok(false);
         }
         let event = event(task.activity_id);

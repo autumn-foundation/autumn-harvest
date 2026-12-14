@@ -113,6 +113,39 @@ pub enum SqliteError {
         state: String,
     },
 
+    /// An update reached a `PAUSED` run.
+    ///
+    /// An update can change the state of a workflow, so a pause refuses it
+    /// and does not queue it. The text is the text of the Postgres
+    /// `WorkflowPaused`, and the management API answers `409`. The call
+    /// writes no event.
+    #[error("workflow paused: {execution_id}")]
+    WorkflowPaused {
+        /// The paused execution.
+        execution_id: ExecutionId,
+    },
+
+    /// A pause reached a run with a pending cancel.
+    ///
+    /// A paused run runs no cycle, so the cancel could never end the run.
+    /// Postgres refuses this pause too. The management API answers `409`.
+    #[error("workflow execution {execution_id} has a pending cancel, so the run cannot be paused")]
+    PauseRefused {
+        /// The run that the pause targeted.
+        execution_id: ExecutionId,
+        /// The reason of the pending cancel.
+        reason: String,
+    },
+
+    /// A pause reason is longer than `limit` characters.
+    ///
+    /// The text is the Postgres text. The management API answers `400`.
+    #[error("pause reason exceeds {limit} characters")]
+    PauseReasonTooLong {
+        /// The largest reason, in characters.
+        limit: usize,
+    },
+
     /// The workflow has no update handler with this name (issue #2025).
     ///
     /// The call writes no event.

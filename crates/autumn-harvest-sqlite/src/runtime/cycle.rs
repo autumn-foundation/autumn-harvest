@@ -154,7 +154,7 @@ impl SqliteRuntime {
         self.forget_sealed_strikes()
     }
 
-    /// Drop the panic strikes of each run that is no longer `RUNNING` (issue
+    /// Drop the panic strikes of each run that is no longer live (issue
     /// #2026). The map holds only runs with a recent panic, so it stays small.
     ///
     /// The cache entry of each run that this connection sealed goes too. A
@@ -168,7 +168,8 @@ impl SqliteRuntime {
         }
         let mut sealed = Vec::new();
         for exec in self.workflow_panic_strikes.keys() {
-            if composition::state_of(&self.conn, *exec)?.as_deref() != Some("RUNNING") {
+            let state = composition::state_of(&self.conn, *exec)?;
+            if !state.as_deref().is_some_and(crate::pause::is_live) {
                 sealed.push(*exec);
             }
         }

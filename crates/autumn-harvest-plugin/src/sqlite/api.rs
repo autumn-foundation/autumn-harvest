@@ -406,6 +406,8 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         // A paused DAG schedule or a full run limit is a `409` on Postgres.
         SqliteError::AlreadyExists { .. }
         | SqliteError::WorkflowNotRunning { .. }
+        | SqliteError::WorkflowPaused { .. }
+        | SqliteError::PauseRefused { .. }
         | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
@@ -420,6 +422,7 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::NonDeterministic { .. }
         | SqliteError::RetryChainTooDeep { .. }
         | SqliteError::DeferrableStart { .. }
+        | SqliteError::PauseReasonTooLong { .. }
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
         // A route with no flat body answers a quota refusal with this 429
         // shape, as Postgres does.

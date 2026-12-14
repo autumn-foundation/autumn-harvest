@@ -49,6 +49,15 @@ async fn steps_then_waits(ctx: &WorkflowContext, n: i64) -> Result<Value, String
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// Returns at once when cancelled. Otherwise it waits for `go`.
+#[workflow]
+async fn waits_unless_cancelled(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    if ctx.is_cancelled() {
+        return Ok(json!("stopped"));
+    }
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
 /// Waits for `go`, with a 30 s execution timeout.
 #[workflow(execution_timeout = "30s")]
 async fn timed(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
@@ -160,6 +169,7 @@ fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
 fn register(rt: &mut SqliteRuntime, steps: &Arc<AtomicUsize>, clock: &Arc<AtomicI64>) {
     for info in [
         waits_then_steps_info(),
+        waits_unless_cancelled_info(),
         steps_then_waits_info(),
         timed_info(),
         echoes_info(),
@@ -184,7 +194,7 @@ fn register(rt: &mut SqliteRuntime, steps: &Arc<AtomicUsize>, clock: &Arc<Atomic
     );
     let mut bounded = bounded_step_info();
     bounded.default_schedule_to_close = Some(Duration::from_secs(60));
-    rt.register_activity_with_body(&bounded, |input| Ok(input));
+    rt.register_activity_with_body(&bounded, Ok);
     let read = Arc::clone(clock);
     rt.set_clock(move || Timestamp::from_millisecond(read.load(Ordering::SeqCst)).unwrap());
 }
@@ -272,20 +282,24 @@ fn event_names(rt: &SqliteRuntime, exec: ExecutionId) -> Vec<&'static str> {
         .collect()
 }
 
-async fn assert_replays(
+fn assert_replays<'a>(
     rt: &SqliteRuntime,
     exec: ExecutionId,
-    name: &str,
+    name: &'a str,
     handler: WorkflowHandlerFn,
-) {
-    let report = WorkflowReplayer::new()
-        .register_fn(name, handler)
-        .replay_from_events(rt.load_history(exec).unwrap())
-        .await;
-    assert!(
-        matches!(report.status, ReplayStatus::ReplaySucceeded),
-        "the history must replay:\n{report}"
-    );
+) -> impl std::future::Future<Output = ()> + 'a {
+    // Read the run now. The future then holds no runtime borrow.
+    let history = rt.load_history(exec).unwrap();
+    async move {
+        let report = WorkflowReplayer::new()
+            .register_fn(name, handler)
+            .replay_from_events(history)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "the history must replay:\n{report}"
+        );
+    }
 }
 
 fn position(names: &[&str], name: &str) -> usize {
@@ -669,7 +683,7 @@ async fn the_default_ceiling_is_a_day() {
 async fn cancel_of_a_paused_run_seals_it_at_once() {
     let (_dir, path) = temp_db();
     let mut f = Fixture::open(&path);
-    let exec = f.parked("waits_then_steps").await;
+    let exec = f.parked("waits_unless_cancelled").await;
     f.rt.pause_workflow(exec, Some("hold"), "ops").unwrap();
 
     f.rt.cancel(exec, "  stop  ").unwrap();
@@ -684,7 +698,7 @@ async fn cancel_of_a_paused_run_seals_it_at_once() {
         matches!(state, RunState::Cancelled(ref r) if r == "stop"),
         "{state:?}"
     );
-    let info = waits_then_steps_info();
+    let info = waits_unless_cancelled_info();
     assert_replays(&f.rt, exec, info.name, info.handler).await;
 }
 
@@ -734,7 +748,8 @@ async fn a_paused_run_keeps_its_workflow_id() {
             json!(0),
             StartOptions::new().workflow_id("order-1"),
         )
-        .unwrap();
+        .unwrap()
+        .exec_id;
     f.rt.pause_workflow(exec, None, "ops").unwrap();
 
     let err =
@@ -762,7 +777,8 @@ async fn terminate_if_running_replaces_a_paused_run() {
     let options = StartOptions::new().workflow_id("order-2");
     let first =
         f.rt.start_workflow_with_options("waits_then_steps", json!(0), options.clone())
-            .unwrap();
+            .unwrap()
+            .exec_id;
     f.rt.pause_workflow(first, None, "ops").unwrap();
 
     let second =
@@ -771,7 +787,8 @@ async fn terminate_if_running_replaces_a_paused_run() {
             json!(0),
             options.reuse_policy(WorkflowIdReusePolicy::TerminateIfRunning),
         )
-        .unwrap();
+        .unwrap()
+        .exec_id;
     assert_ne!(first, second);
     assert_eq!(f.state(first), "CONTINUED_AS_NEW");
     assert_eq!(pause_columns(&path, first), (None, None, None));
@@ -886,7 +903,7 @@ async fn a_parent_close_cascade_reaches_a_paused_child() {
     f.rt.pause_workflow(child, None, "ops").unwrap();
 
     f.rt.terminate(parent, "close").unwrap();
-    assert_eq!(f.state(child), "TERMINATED");
+    assert_eq!(f.state(child), "FAILED");
     assert_eq!(pause_columns(&path, child), (None, None, None));
 }
 

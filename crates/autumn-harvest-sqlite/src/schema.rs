@@ -139,8 +139,9 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- distinct per run (mirrors the Postgres worker,
                                            -- which injects StartWorkflowParams.workflow_id).
     input_json    TEXT NOT NULL,
-    state         TEXT NOT NULL,          -- RUNNING | COMPLETED | FAILED | CANCELLED |
-                                           -- TERMINATED | TIMED_OUT | CONTINUED_AS_NEW
+    state         TEXT NOT NULL,          -- RUNNING | PAUSED | COMPLETED | FAILED |
+                                           -- CANCELLED | TERMINATED | TIMED_OUT |
+                                           -- CONTINUED_AS_NEW
     output_json   TEXT,
     error         TEXT,
     cancel_reason TEXT,                    -- a cooperative cancel request (issue #2021).
@@ -186,8 +187,13 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- NULL = not a scheduled run.
     concurrency_key TEXT,                  -- the resolved concurrency key. A
                                            -- successor copies it. NULL = no key.
-    quota_key TEXT                         -- the resolved quota key. A successor
+    quota_key TEXT,                        -- the resolved quota key. A successor
                                            -- copies it. NULL = no key.
+    paused_at INTEGER,                     -- the pause time in epoch microseconds.
+                                           -- NULL while the run is not PAUSED.
+    pause_reason TEXT,                     -- the operator reason of the pause, if any.
+    pause_actor TEXT                       -- who paused the run. NULL while the run
+                                           -- is not PAUSED.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -740,6 +746,8 @@ use crate::error::SqliteResult;
 ///   accepts `~`. `CREATE TABLE IF NOT EXISTS` keeps the old check of an
 ///   older file, so this step rebuilds that table. The rows and the index
 ///   come over unchanged.
+/// - **workflow pause** — `harvest_executions.paused_at`, `pause_reason` and
+///   `pause_actor`. Each is nullable, so an old row is not paused.
 ///
 /// # Errors
 ///
@@ -782,18 +790,14 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_tasks ADD COLUMN reclaims INTEGER NOT NULL DEFAULT 0",
     )?;
     // issue #2021: store a cooperative cancel request until the seal.
-    add_column_if_absent(
-        conn,
-        "harvest_executions",
-        "cancel_reason",
-        "ALTER TABLE harvest_executions ADD COLUMN cancel_reason TEXT",
-    )?;
-    add_column_if_absent(
-        conn,
-        "harvest_executions",
-        "cancel_from_seq",
-        "ALTER TABLE harvest_executions ADD COLUMN cancel_from_seq INTEGER",
-    )?;
+    for (column, ddl) in [("cancel_reason", "TEXT"), ("cancel_from_seq", "INTEGER")] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
     // issue #2026: the parent link of a child run.
     for column in ["parent_exec_id", "parent_close_policy"] {
         add_column_if_absent(
@@ -854,7 +858,26 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_recorded_at(conn)?;
     add_schedule_code(conn)?;
     add_signal_key(conn)?;
+    add_pause_columns(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the three pause columns of a run to an older file. An old row reads
+/// NULL in each, so it is not paused.
+fn add_pause_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("paused_at", "INTEGER"),
+        ("pause_reason", "TEXT"),
+        ("pause_actor", "TEXT"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Add the admission keys of a run, and their indexes, to an older file.

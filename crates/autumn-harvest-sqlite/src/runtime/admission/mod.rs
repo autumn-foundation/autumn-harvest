@@ -288,19 +288,22 @@ pub fn admit_child(
     admit_run(conn, exec, workflow_name, policy, &keys, false)
 }
 
-/// The open runs of a key, oldest first. A run with a pending cancel is no
-/// longer counted: its next drive ends it.
+/// The open runs of a key, oldest first, with their states. A run with a
+/// pending cancel is no longer counted: its next drive ends it. A `PAUSED`
+/// run counts, as on Postgres.
 const OPEN_RUNS_OF_KEY_SQL: &str = "\
-SELECT exec_id FROM harvest_executions \
+SELECT exec_id, state FROM harvest_executions \
  WHERE workflow_name = ?1 AND concurrency_key = ?2 AND exec_id <> ?3 \
-   AND state = 'RUNNING' AND cancel_reason IS NULL \
+   AND state IN ('RUNNING', 'PAUSED') AND cancel_reason IS NULL \
  ORDER BY started_at, rowid";
 
 /// Ask the oldest open runs of `key` to cancel, so that the new run `exec`
 /// and at most `limit - 1` others stay open.
 ///
 /// The cancel is cooperative. The next drive of each run ends it with
-/// [`SUPERSEDE_CANCEL_REASON`](concurrency::SUPERSEDE_CANCEL_REASON). One
+/// [`SUPERSEDE_CANCEL_REASON`](concurrency::SUPERSEDE_CANCEL_REASON). A
+/// paused run runs no cycle, so it ends `CANCELLED` at once instead, as a
+/// Postgres cancel of a paused run does. One
 /// start sheds at most
 /// [`SUPERSEDE_SCAN_LIMIT`](concurrency::SUPERSEDE_SCAN_LIMIT) runs.
 fn supersede_oldest(
@@ -310,16 +313,25 @@ fn supersede_oldest(
     key: &str,
     limit: u32,
 ) -> SqliteResult<()> {
-    let others: Vec<String> = conn
+    let others: Vec<(String, String)> = conn
         .prepare_cached(OPEN_RUNS_OF_KEY_SQL)?
         .query_map(params![workflow_name, key, exec.to_string()], |row| {
-            row.get(0)
+            Ok((row.get(0)?, row.get(1)?))
         })?
         .collect::<Result<_, _>>()?;
     let plan = concurrency::supersede_plan(others.len(), 0, limit);
-    for id in others.iter().take(plan.shed) {
+    for (id, state) in others.iter().take(plan.shed) {
         let id: ExecutionId = id.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
-        crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;
+        if state == crate::pause::PAUSED_STATE {
+            crate::composition::cancel_execution(
+                conn,
+                id,
+                concurrency::SUPERSEDE_CANCEL_REASON,
+                jiff::Timestamp::now().as_millisecond(),
+            )?;
+        } else {
+            crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;
+        }
     }
     Ok(())
 }

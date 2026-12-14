@@ -337,8 +337,8 @@
 //!
 //! ### State-model restriction vs. the Postgres core
 //!
-//! This backend's execution state model is a strict subset of the core's. An
-//! active run is only ever `RUNNING` (there is no `PAUSED`). The terminal states
+//! This backend's execution state model is a subset of the core's. An active
+//! run is `RUNNING` or `PAUSED`. The terminal states
 //! it writes are `COMPLETED`, `FAILED`, `CANCELLED` and `TERMINATED` (issue
 //! #2021), and `TIMED_OUT` (issue #2029). It also writes the `CONTINUED_AS_NEW`
 //! SEAL, for the reuse "replace" cases and for `continue_as_new` (issue #2023).
@@ -382,6 +382,21 @@
 //! command. Both paths delete pending tasks, unfired timers and unkeyed staged
 //! signals.
 //! The drives report [`RunState::Cancelled`] and [`RunState::Terminated`].
+//!
+//! ## Pause and resume (issue #2938)
+//!
+//! [`SqliteRuntime::pause_workflow`] moves a run to `PAUSED` and appends the
+//! core `WorkflowExecutionPaused` event.
+//! [`SqliteRuntime::resume_workflow`] moves it back to `RUNNING`, appends
+//! `WorkflowExecutionResumed` and shifts the open deadlines by the pause span.
+//! The rules follow Postgres. A paused run buffers signals, refuses updates
+//! with [`SqliteError::WorkflowPaused`] and accepts cancel and terminate. A
+//! pause past the ceiling resumes with the actor [`AUTO_RESUME_ACTOR`].
+//!
+//! A paused run runs no cycle, and the drives report [`RunState::Paused`].
+//! Its activities and timers run inside the cycle, so they wait for the
+//! resume. On Postgres they still run, because a pause holds only the
+//! workflow task.
 //!
 //! ## Unsupported workflow primitives — rejected LOUDLY, by name
 //!
@@ -871,6 +886,7 @@ mod lock;
 mod mutex;
 mod operator;
 mod overlay_log;
+mod pause;
 mod query;
 mod queue;
 mod refusal;
@@ -922,11 +938,12 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
-    ActivityBody, ActivitySpec, Admission, AdmittedUpdate, BatchAdmission, ConcurrencyUsage,
-    ContextActivityBody, ContextFn, DebounceAdmission, ExecutionOutcome, HeldBatch, HeldDebounce,
-    LedgerActivityBody, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PendingKind, PendingStart,
-    QuotaUsage, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime,
-    StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
+    AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate, BatchAdmission,
+    ConcurrencyUsage, ContextActivityBody, ContextFn, DebounceAdmission, ExecutionOutcome,
+    HeldBatch, HeldDebounce, LedgerActivityBody, MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL,
+    PassReport, PausedWorkflowExecution, PendingKind, PendingStart, QuotaUsage,
+    ResumedWorkflowExecution, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome,
+    SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
     ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};

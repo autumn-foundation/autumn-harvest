@@ -51,7 +51,7 @@ fn cancel_and_seal_prior(
     prior_state: &str,
     reason: &str,
 ) -> SqliteResult<()> {
-    let cancelled = (prior_state == "RUNNING").then(|| WorkflowEvent::WorkflowCancelled {
+    let cancelled = crate::pause::is_live(prior_state).then(|| WorkflowEvent::WorkflowCancelled {
         reason: reason.to_string(),
     });
     if let Some(event) = &cancelled {
@@ -63,7 +63,7 @@ fn cancel_and_seal_prior(
     // a prior that reached COMPLETED/FAILED on its own, not only a cancelled one.
     queue::delete_undelivered_signals_for_execution(conn, prior_exec)?;
     store::seal_execution(conn, prior_exec, SEALED_STATE)?;
-    // A RUNNING prior closes here, so settle its parent and its detached
+    // A live prior closes here, so settle its parent and its detached
     // children (issue #2026). A terminal prior settled them when it ended.
     if let Some(event) = &cancelled {
         composition::close_execution(conn, prior_exec, event, Timestamp::now().as_millisecond())?;

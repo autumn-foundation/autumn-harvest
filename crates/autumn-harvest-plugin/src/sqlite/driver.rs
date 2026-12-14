@@ -1127,8 +1127,8 @@ fn signal_with_start(
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }
 
-/// The run of a `(workflow_name, workflow_id)` key: the running run, or else
-/// the newest, as on Postgres. `None` when the key has no run or the read
+/// The run of a `(workflow_name, workflow_id)` key: the live run, `RUNNING`
+/// or `PAUSED`, or else the newest, as on Postgres. `None` when the key has no run or the read
 /// fails. The answer then carries no header, and the signal reports the
 /// error.
 fn resolve_key(
@@ -1140,7 +1140,7 @@ fn resolve_key(
         .workflow_name(workflow_name.to_owned())
         .workflow_id(workflow_id.to_owned())
         .limit(1);
-    [key.clone().state("RUNNING"), key]
+    [key.clone().state("RUNNING").state("PAUSED"), key]
         .iter()
         .find_map(|filter| {
             runtime
@@ -1208,7 +1208,8 @@ fn already_stopped(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<S
     })
 }
 
-/// A cooperative cancel of the live attempt of `exec`.
+/// A cooperative cancel of the live attempt of `exec`. A paused run ends
+/// `CANCELLED` in the call, as on Postgres.
 ///
 /// A cancelled run and a repeat request answer as no-ops, with the reason
 /// that the run keeps. A completed, failed or terminated run is refused, as
@@ -1224,6 +1225,12 @@ fn cancel(runtime: &mut SqliteRuntime, exec: ExecutionId, reason: &str) -> Sqlit
     let newly = runtime.pending_cancel_reason(exec)?.is_none();
     if newly {
         runtime.cancel(exec, reason)?;
+    }
+    // A cancel of a paused run ends it at once, as on Postgres.
+    if state_of(runtime, exec)? == "CANCELLED" {
+        let mut ack = already_stopped(runtime, exec)?;
+        ack.newly = newly;
+        return Ok(ack);
     }
     let reason = runtime.pending_cancel_reason(exec)?.unwrap_or_default();
     Ok(StopAck {

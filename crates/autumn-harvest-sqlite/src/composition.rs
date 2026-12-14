@@ -12,7 +12,7 @@
 //! window first, because another shard can still create the run.
 //!
 //! Two smaller differences change no event. A child result reaches only a
-//! `RUNNING` parent, because a closed parent can never consume it. And this
+//! live parent, because a closed parent can never consume it. And this
 //! backend writes a batch in command order. Postgres writes the external
 //! signal, cancel and await events of a mixed batch first. Replay accepts
 //! both orders, because it drains external events wherever they sit.
@@ -286,8 +286,8 @@ fn child_recorded(history: &[WorkflowEvent], child_id: ExecutionId) -> bool {
 /// Call it in the transaction that closes `exec`, after the caller appends
 /// `terminal` and sets the row state. It does two things:
 ///
-/// 1. An awaited child writes its result to its `RUNNING` parent.
-/// 2. Each `RUNNING` detached child gets its parent-close policy. The parent
+/// 1. An awaited child writes its result to its live parent.
+/// 2. Each live detached child gets its parent-close policy. The parent
 ///    then records `ChildWorkflowCascadeApplied` for that child.
 ///
 /// Every terminal path calls it. A path that skips it leaves a parent parked
@@ -334,7 +334,7 @@ pub fn close_execution(
 }
 
 /// The number of `ChildWorkflowCascadeApplied` events that a close of `exec`
-/// writes now: one per `RUNNING` detached child whose policy is not
+/// writes now: one per live detached child whose policy is not
 /// `abandon`. The terminal cap check counts them, as Postgres does.
 pub fn cascade_event_count(conn: &Connection, exec: ExecutionId) -> SqliteResult<u64> {
     let mut count: u64 = 0;
@@ -349,7 +349,7 @@ pub fn cascade_event_count(conn: &Connection, exec: ExecutionId) -> SqliteResult
     Ok(count)
 }
 
-/// Write the result of an awaited child to its `RUNNING` parent.
+/// Write the result of an awaited child to its live parent.
 ///
 /// A child-timeout deadline of the parent that is due at `now` fires first,
 /// as the Postgres `materialize_due_child_timeout_deadlines` does (issue
@@ -365,7 +365,12 @@ fn notify_parent(
     };
     // Retention can remove a closed parent before its awaited child ends
     // (issue #2031). A parent with no row has nothing to notify.
-    if state_of(conn, parent)?.as_deref() != Some("RUNNING") {
+    // A paused parent still gets the result. Its next cycle after the
+    // resume reads it, as on Postgres.
+    if !state_of(conn, parent)?
+        .as_deref()
+        .is_some_and(crate::pause::is_live)
+    {
         return Ok(());
     }
     for timer_id in queue::due_timers(conn, parent, now)? {
@@ -433,7 +438,7 @@ fn child_result_event(
     }
 }
 
-/// Cancel a `RUNNING` run, as the Postgres `cancel_workflow_execution` does.
+/// Cancel a live run, as the Postgres `cancel_workflow_execution` does.
 ///
 /// The run gets `WorkflowCancelled { reason }` and ends `CANCELLED`. Its open
 /// rows go, and [`close_execution`] settles its parent and children. This is a
@@ -448,7 +453,7 @@ pub fn cancel_execution(
     close_execution(conn, exec, &event, now)
 }
 
-/// Seal a `RUNNING` run `CANCELLED`, and return its terminal event. The caller
+/// Seal a live run `CANCELLED`, and return its terminal event. The caller
 /// then closes the run.
 fn seal_cancelled(
     conn: &Connection,
@@ -464,7 +469,7 @@ fn seal_cancelled(
     Ok(event)
 }
 
-/// Seal a `RUNNING` run `FAILED` with an untyped error, for a `terminate`
+/// Seal a live run `FAILED` with an untyped error, for a `terminate`
 /// cascade. Return its terminal event. The caller then closes the run.
 fn seal_failed(conn: &Connection, exec: ExecutionId, error: &str) -> SqliteResult<WorkflowEvent> {
     let event = WorkflowEvent::WorkflowFailed {
@@ -532,7 +537,7 @@ struct SignalRequest<'a> {
 /// Resolve a `SignalExternalWorkflow` command in the caller's transaction.
 ///
 /// The caller records `ExternalSignalRequested` and then the outcome. A
-/// `RUNNING` target gets a staged signal that arrived at `now`. A key that the
+/// live target gets a staged signal that arrived at `now`. A key that the
 /// target already holds is a duplicate and reports delivered, as on Postgres.
 ///
 /// Returns `true` when it appended an event.
@@ -603,7 +608,8 @@ fn signal_failure(
     {
         return Ok(None);
     }
-    if state != "RUNNING" {
+    // A paused target buffers the signal, as on Postgres.
+    if !crate::pause::is_live(&state) {
         return Ok(Some(match request.target {
             ExternalTarget::ExecutionId(_) => "target_terminal",
             ExternalTarget::WorkflowId { .. } => "not_running",
@@ -616,7 +622,7 @@ fn signal_failure(
 /// Resolve a `RequestCancelExternalWorkflow` command in the caller's
 /// transaction.
 ///
-/// It cancels a `RUNNING` target with [`EXTERNAL_CANCEL_REASON`]. A terminal
+/// It cancels a live target with [`EXTERNAL_CANCEL_REASON`]. A terminal
 /// target is a no-op success. An unknown target fails with `target_unknown`.
 ///
 /// Returns `true` when it appended an event.
@@ -661,7 +667,8 @@ fn cancel_external(
         caller,
         &WorkflowEvent::ExternalCancelDelivered { cancel_id },
     )?;
-    if state == "RUNNING" {
+    // A cancel wins over a pause, as on Postgres.
+    if crate::pause::is_live(&state) {
         cancel_execution(conn, id, EXTERNAL_CANCEL_REASON, now)?;
     }
     Ok(true)
@@ -670,7 +677,7 @@ fn cancel_external(
 /// Resolve an `AwaitExternalWorkflow` command in the caller's transaction.
 ///
 /// The caller records `ExternalAwaitRequested` once. A terminal target then
-/// resolves the await at once. A `RUNNING` target leaves it open, and each
+/// resolves the await at once. A live target leaves it open, and each
 /// later cycle checks the target again, as the Postgres outbox does.
 ///
 /// Returns `true` when it appended an event.
@@ -715,7 +722,7 @@ fn await_outcome(
         return Ok(Some(await_failed(await_id, "target_unknown", None)));
     };
     let event = match state.as_str() {
-        "RUNNING" => return Ok(None),
+        "RUNNING" | crate::pause::PAUSED_STATE => return Ok(None),
         "COMPLETED" => WorkflowEvent::ExternalAwaitResolved {
             await_id,
             output: store::execution_output(conn, target)?.unwrap_or(Value::Null),
@@ -863,10 +870,12 @@ fn await_failed(
     }
 }
 
-/// The `RUNNING` runs that a parked `commands` batch waits on, in command order.
+/// The live runs that a parked `commands` batch waits on, in command order.
 ///
 /// Each is an awaited child or an await target. The driver can drive these
-/// runs itself, so this check comes before the signal and timer checks.
+/// runs itself, so this check comes before the signal and timer checks. A
+/// `PAUSED` run is live too. A drive of it returns
+/// [`RunState::Paused`](crate::RunState::Paused), so the waiter stays blocked.
 pub fn awaited_running_runs(
     conn: &Connection,
     commands: &[WorkflowCommand],
@@ -881,7 +890,7 @@ pub fn awaited_running_runs(
             _ => continue,
         };
         if let Some((id, state)) = current
-            && state == "RUNNING"
+            && crate::pause::is_live(&state)
             && !running.contains(&id)
         {
             running.push(id);

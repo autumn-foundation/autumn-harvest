@@ -285,6 +285,7 @@ impl SqliteRuntime {
         // so a later pass drains the rest. Each fire removes its row, so the
         // loop still ends.
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        progress |= self.auto_resume_expired(now)?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
@@ -298,7 +299,8 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
-                    | RunState::WaitingMutex(_),
+                    | RunState::WaitingMutex(_)
+                    | RunState::Paused,
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => {
@@ -333,6 +335,7 @@ impl SqliteRuntime {
         let failure_now = move || now;
         let mut first_error = None;
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        progress |= self.auto_resume_expired(now)?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
             match self.drive_one_cycle(exec, now, &failure_now).await {
@@ -341,7 +344,8 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
-                    | RunState::WaitingMutex(_),
+                    | RunState::WaitingMutex(_)
+                    | RunState::Paused,
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => record_fleet_error(exec, err, &mut first_error),

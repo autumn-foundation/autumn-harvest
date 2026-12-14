@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use autumn_harvest::WorkflowHistoryPolicy;
+use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION;
 use autumn_harvest::context::{SharedState, empty_shared_state};
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -235,6 +236,7 @@ impl SqliteRuntime {
             breaker_policies: HashMap::new(),
             breakers: std::sync::Arc::default(),
             activity_input_caps: HashMap::new(),
+            max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
         })
     }
 
@@ -270,6 +272,7 @@ impl SqliteRuntime {
     ///
     /// - the unfired timers and pending activity retries of running runs;
     /// - the deadlines and backoffs of running runs;
+    /// - the end of the pause ceiling of each paused run;
     /// - the slots of unpaused schedules.
     ///
     /// A slot counts only while schedules are on. A backoff counts only
@@ -303,7 +306,14 @@ impl SqliteRuntime {
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read fails.
     pub fn next_wake_since(&self, consumed: i64) -> SqliteResult<Option<i64>> {
         let now = (self.now_fn)().as_millisecond();
-        crate::wake::next_wake_after(&self.conn, consumed, self.schedules_enabled, i64::MIN, now)
+        let wake = crate::wake::Wake {
+            consumed,
+            schedules: self.schedules_enabled,
+            after: i64::MIN,
+            now,
+            pause_ceiling_ms: self.pause_ceiling_ms(),
+        };
+        crate::wake::next_wake_after(&self.conn, &wake)
     }
 
     /// As [`next_wake_since`](Self::next_wake_since), but only the deadlines
@@ -318,7 +328,14 @@ impl SqliteRuntime {
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read fails.
     pub fn next_wake_after(&self, after: i64) -> SqliteResult<Option<i64>> {
         let now = (self.now_fn)().as_millisecond();
-        crate::wake::next_wake_after(&self.conn, after, self.schedules_enabled, after, now)
+        let wake = crate::wake::Wake {
+            consumed: after,
+            schedules: self.schedules_enabled,
+            after,
+            now,
+            pause_ceiling_ms: self.pause_ceiling_ms(),
+        };
+        crate::wake::next_wake_after(&self.conn, &wake)
     }
 
     /// Set the app state that `ctx.state::<T>()` returns (issue #2467).

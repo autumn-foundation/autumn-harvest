@@ -22,6 +22,18 @@ Postgres accepts:
   event for it. A failing run records a fresh activity dispatch as
   abandoned, with a non-retryable `ActivityFailed`.
 
+**Workflow pause (issue #2938).** `SqliteRuntime::pause_workflow` and
+`resume_workflow` follow the Postgres rules. A pause appends
+`WorkflowExecutionPaused` and stores `paused_at`, `pause_reason` and
+`pause_actor`. A resume appends `WorkflowExecutionResumed` and shifts the
+open deadlines by the pause span, with the Postgres bound. A paused run
+buffers signals, refuses updates, accepts cancel and terminate, and counts
+toward its quota, its `max_active_runs` and its schedule limit. A pause past
+`max_workflow_pause_duration` resumes with the actor `auto-resume(timeout)`.
+`RunState` gains `Paused`. A paused SQLite run also holds its activities and
+timers, because they run inside the cycle. Three nullable columns migrate an
+older file. No new `WorkflowEvent` variant.
+
 **Engine fixes.** The conformance suite found three Postgres defects:
 
 - The external matcher stopped at a side effect, a marker or a timer event,
@@ -43,3 +55,5 @@ engine fixes. The conformance scenarios `cross_type_continue_as_new`,
 `external_beside_cancellable_timer`, `side_effect_after_external` and the
 `unawaited_*` scenarios compare each shape with Postgres. The plugin test
 `the_run_chain_follows_a_cross_type_successor` covers the chain read.
+`crates/autumn-harvest-sqlite/tests/integration/workflow_pause.rs` covers
+the pause rules, and each history there replays on the core replayer.

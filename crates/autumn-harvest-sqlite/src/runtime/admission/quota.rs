@@ -9,14 +9,15 @@ use crate::error::{SqliteError, SqliteResult};
 
 /// The open runs of a quota key and the bytes of their histories.
 ///
-/// A run with a pending cancel is no longer open: its next drive ends it.
+/// A `PAUSED` run is open, as on Postgres. A run with a pending cancel is
+/// no longer open: its next drive ends it.
 /// Postgres ends such a run at once. This backend has no dead letter
 /// queue, so that stock is zero.
 const QUOTA_USAGE_SQL: &str = "\
 WITH active AS ( \
     SELECT exec_id FROM harvest_executions \
      WHERE workflow_name = ?1 AND quota_key = ?2 AND exec_id <> ?3 \
-       AND state = 'RUNNING' AND cancel_reason IS NULL \
+       AND state IN ('RUNNING', 'PAUSED') AND cancel_reason IS NULL \
 ) \
 SELECT (SELECT COUNT(*) FROM active), \
        COALESCE((SELECT SUM(length(CAST(e.event_json AS BLOB))) \

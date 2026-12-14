@@ -17,6 +17,7 @@ mod loaded_cycle;
 mod local_activity;
 mod open;
 mod outcome;
+mod pause;
 mod purge;
 mod queries;
 mod read;
@@ -54,6 +55,9 @@ pub use admission::{admit_child, llm_budget};
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+};
+pub use pause::{
+    AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
@@ -179,6 +183,9 @@ pub struct SqliteRuntime {
     /// The declared input cap of each activity, by name. A schedule uses
     /// the larger of it and the global cap.
     activity_input_caps: HashMap<String, u64>,
+    /// The longest pause. A drive resumes a run paused for longer, as the
+    /// Postgres auto-resume scanner does.
+    max_workflow_pause_duration: std::time::Duration,
 }
 
 impl Drop for SqliteRuntime {

@@ -11,6 +11,7 @@
 //!   running run;
 //! - the start or close deadline of a parked activity task;
 //! - the deadline of a running run;
+//! - the end of the pause ceiling of a paused run;
 //! - the backoff of a running run (`start_at` and `local_retry_at`);
 //! - the fire of a held debounce or batch start;
 //! - the first token of a start throttle bucket with a held start, and the
@@ -69,6 +70,9 @@ SELECT MIN(at) FROM (
     UNION ALL
     SELECT local_retry_at FROM running WHERE local_retry_at > ?1
     UNION ALL
+    SELECT (paused_at + 999) / 1000 + ?5 FROM harvest_executions
+     WHERE cast(state as blob) = cast('PAUSED' as blob) AND ?5 IS NOT NULL
+    UNION ALL
     SELECT next_run_at FROM harvest_schedules WHERE ?2 AND paused = 0
     UNION ALL
     SELECT effective_fire_at FROM harvest_debounce
@@ -92,28 +96,48 @@ SELECT MIN(at) FROM (
        AND EXISTS (SELECT 1 FROM harvest_start_throttle s WHERE s.bucket_key = b.bucket_key)
 ) WHERE at > ?3";
 
+/// The inputs of one [`next_wake_after`] read.
+#[derive(Debug, Clone, Copy)]
+pub struct Wake {
+    /// The start of the last drive, in epoch milliseconds. That drive
+    /// started each run whose backoff ended before it. So a backoff counts
+    /// only after `consumed`.
+    pub consumed: i64,
+    /// `false` while the scheduler is off. A slot then fires nothing, so it
+    /// is no deadline.
+    pub schedules: bool,
+    /// Only a deadline after this time counts. Pass `i64::MIN` for every
+    /// deadline.
+    pub after: i64,
+    /// The time of the read. It picks the throttle rates in effect.
+    pub now: i64,
+    /// The pause ceiling in milliseconds. A paused run resumes at
+    /// `paused_at` plus the ceiling. `None` means that no pause ends.
+    pub pause_ceiling_ms: Option<i64>,
+}
+
 /// The earliest time, in epoch milliseconds, at which a drive has due work
-/// after `after`. `None` when no source has such a deadline.
+/// after `wake.after`. `None` when no source has such a deadline.
 ///
-/// `consumed` is the start of the last drive. That drive started each run
-/// whose backoff ended before it. So a backoff counts only after
-/// `consumed`. `schedules` is `false` while the scheduler is off. A slot
-/// then fires nothing, so it is no deadline. Pass `i64::MIN` as `after` for
-/// every deadline. `now` picks the throttle rates in effect.
+/// The pause ceiling ends in whole milliseconds, rounded up from the stored
+/// microseconds. So the wake is never early.
 ///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
 /// fails.
-pub fn next_wake_after(
-    conn: &Connection,
-    consumed: i64,
-    schedules: bool,
-    after: i64,
-    now: i64,
-) -> SqliteResult<Option<i64>> {
+pub fn next_wake_after(conn: &Connection, wake: &Wake) -> SqliteResult<Option<i64>> {
     let mut stmt = conn.prepare_cached(NEXT_WAKE_AT_SQL)?;
-    Ok(stmt.query_row(params![consumed, schedules, after, now], |row| row.get(0))?)
+    Ok(stmt.query_row(
+        params![
+            wake.consumed,
+            wake.schedules,
+            wake.after,
+            wake.now,
+            wake.pause_ceiling_ms
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 #[cfg(test)]
@@ -129,7 +153,7 @@ mod tests {
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_WAKE_AT_SQL}"))
             .unwrap()
-            .query_map(params![0_i64, true, 0_i64, 0_i64], |row| {
+            .query_map(params![0_i64, true, 0_i64, 0_i64, 60_000_i64], |row| {
                 row.get::<_, String>(3)
             })
             .unwrap()

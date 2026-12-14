@@ -782,7 +782,7 @@ impl HarvestSqlite {
                 .workflow_name(workflow_name.clone())
                 .workflow_id(workflow_id.clone())
                 .limit(1);
-            for filter in [key.clone().state("RUNNING"), key] {
+            for filter in [key.clone().state("RUNNING").state("PAUSED"), key] {
                 let page = reader.list_executions(&filter)?;
                 if let Some(exec) = page
                     .executions

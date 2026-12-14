@@ -593,6 +593,65 @@ when the body checks `is_cancelled()` before its next new command. A body
 parked on a signal with no check reports non-determinism. A Postgres history
 of the same shape does the same.
 
+### Pause and resume a run (issue #2938)
+
+`pause_workflow` holds a run, and `resume_workflow` releases it. The rules
+follow the Postgres `pause_workflow_execution` and
+`resume_workflow_execution`.
+
+```rust
+let paused = rt.pause_workflow(exec, "deploy freeze", "ops")?;
+assert!(paused.newly_paused);
+// A paused run runs no cycle. A signal waits in the buffer.
+rt.send_signal(exec, "go", json!(1))?;
+let resumed = rt.resume_workflow(exec, "ops")?;
+assert!(resumed.newly_resumed);
+rt.run_until_blocked(exec).await?;
+```
+
+**Pause.** A pause appends `WorkflowExecutionPaused`, moves the run to
+`PAUSED` and stores `paused_at`, `pause_reason` and `pause_actor`. A blank
+actor becomes `anonymous`, and a blank reason is not stored. A reason over
+`MAX_PAUSE_REASON_LEN` characters returns `PauseReasonTooLong`. A repeat
+pause appends nothing and returns the first provenance with
+`newly_paused = false`. A terminal run returns `WorkflowNotRunning`, and a
+run with a pending cancel returns `PauseRefused`. An unknown id returns
+`ExecutionNotFound`.
+
+**Resume.** A resume appends `WorkflowExecutionResumed` and moves the run
+back to `RUNNING`. It shifts the open deadlines by the pause span: the run
+deadline, the `schedule_to_close` and `schedule_to_start` deadlines of an
+open task, and the deadline of a pending external activity. The shift has
+the Postgres bound of 100 years. A resume of a run that is not paused
+changes nothing and returns `newly_resumed = false`.
+
+**A paused run:**
+
+- runs no decision cycle. A drive returns `RunState::Paused`.
+- buffers each signal, also a signal from another run.
+- refuses an update with `WorkflowPaused`, as on Postgres.
+- accepts `cancel` and `terminate`. A cancel seals the run `CANCELLED` at
+  once, because the body cannot run its cleanup. Both clear the pause.
+- does not time out. Its deadline moves on at the resume.
+- keeps its `workflow_id`, and counts toward its quota, its
+  `max_active_runs` and its schedule limit.
+- keeps a parent waiting, and takes a parent-close cascade.
+
+Replay skips both events, so a paused history replays on any backend.
+
+**The pause ceiling.** A pause longer than
+`max_workflow_pause_duration` resumes itself with the actor
+`auto-resume(timeout)`. The default is 24 hours, as on Postgres. Set it with
+`set_max_workflow_pause_duration`. A zero ceiling resumes a pause at the
+next drive, and a ceiling over 100 years never ends a pause.
+A drive pass resumes each expired pause, and `next_wake` reports the
+expiry.
+
+**One difference from Postgres.** A paused Postgres run holds only its
+workflow task. Its activities still run and its timers still fire. On this
+backend the activities and the timers run inside the cycle, so a paused run
+holds them too. A due timer fires at the first cycle after the resume.
+
 ### Long-lived runs: `continue_as_new` and the history caps (issue #2023)
 
 Each decision reloads and replays the whole history. A loop workflow, such as
@@ -1655,7 +1714,7 @@ implementation does not ship. The silent gaps follow the list.
 
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
-- Pause and resume of a run, an activity type and a queue: #2938.
+- Pause and resume of an activity type and a queue: #2938.
 - Reset, fork and batch operations: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule
   routes that answer `501`: #2940. A schedule `queue_name` is #2948, and

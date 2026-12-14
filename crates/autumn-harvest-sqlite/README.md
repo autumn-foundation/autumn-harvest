@@ -120,6 +120,11 @@ A complete, runnable version is in
   An accepted update writes `UpdateAdmitted` and then `UpdateCompleted` or
   `UpdateFailed`, in one transaction. The handler runs on a separate replay,
   so state that it writes does not reach the workflow body.
+- **Pause and resume (issue #2938).** `pause_workflow(exec, reason, actor)`
+  moves a run to `PAUSED`, and `resume_workflow(exec, actor)` moves it back
+  and shifts its open deadlines by the pause span. The rules follow Postgres.
+  A paused run runs no cycle, so its activities and timers wait too. A pause
+  past `max_workflow_pause_duration` resumes itself.
 - **Idempotent starts by default (issue #1068).** `start_workflow_with_id`
   applies the `AllowDuplicate` reuse policy. A duplicate `(workflow_name,
   workflow_id)` **attaches** to the existing, non-sealed run instead of

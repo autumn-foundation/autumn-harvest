@@ -396,7 +396,10 @@ pub(super) fn apply_cancel_race_losers(
     // never started has no row, and Postgres skips it too. A scope cancel
     // gives its own reason (issue #1984).
     for child in children {
-        if composition::state_of(conn, *child)?.as_deref() == Some("RUNNING") {
+        if composition::state_of(conn, *child)?
+            .as_deref()
+            .is_some_and(crate::pause::is_live)
+        {
             composition::cancel_execution(conn, *child, reason.message(), now)?;
             changed = true;
         }
