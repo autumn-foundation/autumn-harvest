@@ -125,6 +125,12 @@ A complete, runnable version is in
   and shifts its open deadlines by the pause span. The rules follow Postgres.
   A paused run runs no cycle, so its activities and timers wait too. A pause
   past `max_workflow_pause_duration` resumes itself.
+- **Activity and queue pause (issue #2938).** `pause_activity(name, reason,
+  actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of
+  one activity type or one queue. A resume credits the held time to the
+  start budget of each held task. The rules and result types follow
+  Postgres. A run has no queue here, so a queue hold holds activity tasks
+  only.
 - **Idempotent starts by default (issue #1068).** `start_workflow_with_id`
   applies the `AllowDuplicate` reuse policy. A duplicate `(workflow_name,
   workflow_id)` **attaches** to the existing, non-sealed run instead of

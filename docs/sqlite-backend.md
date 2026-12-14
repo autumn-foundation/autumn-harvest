@@ -657,6 +657,58 @@ workflow task. Its activities still run and its timers still fire. On this
 backend the activities and the timers run inside the cycle, so a paused run
 holds them too. A due timer fires at the first cycle after the resume.
 
+### Pause an activity type or a queue (issue #2938)
+
+`pause_activity` holds every pending task of one activity type, and
+`pause_queue` holds every pending activity task of one queue. The rules and
+the result types are those of the Postgres `activity_pause` and
+`queue_pause` modules.
+
+```rust
+let held = rt.pause_activity("charge_card", "vendor outage", "oncall")?;
+assert!(held.newly_paused);
+let released = rt.resume_activity("charge_card")?;
+assert!(released.newly_resumed);
+
+rt.pause_queue("payments", "processor outage", "oncall")?;
+rt.resume_queue("payments", "oncall")?;
+```
+
+**The hold.** A hold is a durable row that the claim reads, so it applies
+on every run and survives a reopen. A held task stays `PENDING` and spends
+no attempt. A task that already runs is not touched. Its start budget does
+not apply while it is held. Its `schedule_to_close` deadline still applies,
+so the drive times out a held task at that deadline. `next_wake` counts only
+that deadline for a held task. A held task with none is no wake.
+
+**Idempotency.** A repeat pause succeeds with `newly_paused = false` and
+keeps the first reason, actor and time. A resume of a name with no hold
+succeeds with `newly_resumed = false` and changes nothing.
+
+**Resume.** A resume deletes the hold and credits the held time to the
+start budget of each due task, as Postgres credits `scheduled_at`. A task
+scheduled before the hold keeps the wait it had before the hold. A task
+scheduled in the hold starts its budget at the resume. A task that is not
+due yet does not move. The resume returns the count of the credited tasks
+and the reason and actor of the hold that it ended.
+
+**The read.** `list_paused_activities` and `list_paused_queues` list each
+hold, oldest first, with the count of the tasks that it holds. A hold that
+holds no task is listed with `0`.
+
+**Validation.** A blank name, a name with surrounding whitespace and a name
+over 255 bytes return `InvalidPause`, as Postgres refuses them. A name is
+matched exactly, so a trim would hold a different name. A queue pause also
+refuses a blank reason.
+
+Neither call writes to the history, so a held run replays as if it never
+waited.
+
+**Two differences from Postgres.** This backend has one shard, so every
+hold is fleet-wide and `scope_shard_id` is `None`. A run has no task queue
+on this backend, so a queue hold holds activity tasks only. The decision
+cycles of a run on that queue keep going.
+
 ### Long-lived runs: `continue_as_new` and the history caps (issue #2023)
 
 Each decision reloads and replays the whole history. A loop workflow, such as
@@ -1719,7 +1771,7 @@ implementation does not ship. The silent gaps follow the list.
 
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
-- Pause and resume of an activity type and a queue: #2938.
+- The activity pause and queue pause routes, which answer `501`: #2938.
 - Reset, fork and batch operations: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule
   routes that answer `501`: #2940. A schedule `queue_name` is #2948, and

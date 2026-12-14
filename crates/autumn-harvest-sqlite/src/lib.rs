@@ -398,6 +398,15 @@
 //! resume. On Postgres they still run, because a pause holds only the
 //! workflow task.
 //!
+//! ## Pause an activity type or a queue
+//!
+//! [`SqliteRuntime::pause_activity`] and [`SqliteRuntime::pause_queue`] hold
+//! the pending tasks of one activity type or one queue, with the Postgres
+//! rules and result types. A held task spends no attempt, and its start
+//! budget does not apply while it is held. A resume credits the held time to
+//! that budget. Neither call writes to the history. A run has no queue on
+//! this backend, so a queue hold holds activity tasks only.
+//!
 //! ## Unsupported workflow primitives — rejected LOUDLY, by name
 //!
 //! Every out-of-subset primitive a workflow can reach surfaces as

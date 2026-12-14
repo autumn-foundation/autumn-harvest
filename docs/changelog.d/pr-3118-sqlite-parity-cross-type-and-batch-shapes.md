@@ -34,6 +34,17 @@ toward its quota, its `max_active_runs` and its schedule limit. A pause past
 timers, because they run inside the cycle. Three nullable columns migrate an
 older file. No new `WorkflowEvent` variant.
 
+**Activity and queue pause (issue #2938).** `SqliteRuntime::pause_activity`,
+`resume_activity`, `list_paused_activities`, `pause_queue`, `resume_queue`
+and `list_paused_queues` follow the Postgres rules and return the Postgres
+result types. A hold holds the pending tasks of one activity type or one
+queue and writes nothing to the history. A held task does not time out on
+its start budget, and its `schedule_to_close` deadline still applies. A
+resume credits the held time to the start budget. A run has no queue on
+SQLite, so a queue hold holds activity tasks only. Two new tables and two
+partial indexes of the `PENDING` task rows reach an older file on its next
+open. `SqliteError` gains `InvalidPause`.
+
 **Engine fixes.** The conformance suite found three Postgres defects:
 
 - The external matcher stopped at a side effect, a marker or a timer event,
@@ -57,3 +68,4 @@ engine fixes. The conformance scenarios `cross_type_continue_as_new`,
 `the_run_chain_follows_a_cross_type_successor` covers the chain read.
 `crates/autumn-harvest-sqlite/tests/integration/workflow_pause.rs` covers
 the pause rules, and each history there replays on the core replayer.
+`activity_pause.rs` and `queue_pause.rs` there cover the hold rules.
