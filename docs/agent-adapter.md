@@ -5382,8 +5382,8 @@ bytes as before.
 
 **Connect a server.** `McpImportClient` lists and calls the tools of one
 server over an `ImportTransport`. Phase 4 ships no network transport, so
-the operator writes one, for example over Streamable HTTP. A transport
-does these things:
+the operator writes one, for example over Streamable HTTP. Issue #3120
+tracks a shipped HTTP transport. A transport does these things:
 
 - It returns the JSON-RPC `result` of `tools/list` and `tools/call`. It
   reports each fault after the send as `TransportFault::NoAnswer`, so the
@@ -5608,7 +5608,7 @@ can only rise.
 in the run tree under its model name, not under its `mcp` key. Clear it
 with `harvest agents demotion clear "$ID" --tool <name>`. A clear with
 `--mcp` matches no entry of an imported tool yet, and a new pin does not
-lift a run demotion.
+lift a run demotion. Issue #3119 tracks the fix.
 
 **Export.** The other direction publishes a workflow to MCP clients. Its
 [export hints](mcp-tools.md#export-hints-issue-3065) set

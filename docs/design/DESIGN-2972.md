@@ -674,7 +674,7 @@ reads one as bottom, because that blames the tool falsely.
   entry digest, but not the server or the tool on the server. So a new pin
   does not lift a run demotion, and only a clear with `--tool` matches it.
   The [phase 4 known limits](DESIGN-2972-4-mcp.md#10-gate-and-what-it-ships)
-  hold this gap. The `mcp:` key above applies to waivers and to the
+  hold this gap, and issue #3119 tracks the fix. The `mcp:` key above applies to waivers and to the
   demotions of the import client.
 - The key text of a native tool is `native:` and the tool name. The key
   text of an imported tool is `mcp:` and the JSON array

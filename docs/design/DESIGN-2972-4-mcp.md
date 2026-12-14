@@ -643,14 +643,14 @@ list states as a limit.
   writer and the reader agree, so the demotion holds. A new pin does not
   lift it, and a clear with `--mcp` matches no entry. An operator clears it
   with `--tool <name>`. The workflow records the digest, but not the server
-  or the tool on the server.
+  or the tool on the server. Issue #3119 tracks the fix.
 - A demotion of the client is per worker. An undo demotion stays on the
   worker that ran the undo ([As built (#3057)](#51-mcp-manifest)). Another
   worker can still run the forward under its entry, and the waiver keyed by
   that entry still matches. An undo that fails there demotes the pair on
-  that worker too.
+  that worker too. Issue #3119 tracks the fix.
 - Phase 4 ships no network `ImportTransport`. The operator writes one, as
-  the guide says.
+  the guide says. Issue #3120 tracks a shipped HTTP transport.
 - A draw or a probe under `Enforce` refuses each imported tool, a pinned
   read included ([As built (#3056)](#51-mcp-manifest)).
 - The adapter does not capture, so the precondition fill does not act
