@@ -459,4 +459,18 @@ mod tests {
         assert!(json_contains(&json!(1), &json!(1.0)));
         assert!(!json_contains(&json!(1), &json!("1")));
     }
+
+    #[test]
+    fn large_integers_compare_exactly() {
+        let big = 9_007_199_254_740_993_i64;
+        assert!(!json_contains(&json!({ "id": big }), &json!({ "id": big - 1 })));
+        assert!(json_contains(&json!({ "id": big }), &json!({ "id": big })));
+        assert!(!json_contains(&json!(u64::MAX), &json!(u64::MAX - 1)));
+        assert!(!json_contains(&json!(-1), &json!(u64::MAX)));
+        // A float equals an integer only when it holds that exact value.
+        assert!(!json_contains(&json!(big), &json!(9_007_199_254_740_992.0)));
+        assert!(json_contains(&json!(big - 1), &json!(9_007_199_254_740_992.0)));
+        assert!(!json_contains(&json!(2), &json!(2.5)));
+        assert!(json_contains(&json!(0.5), &json!(0.5)));
+    }
 }
