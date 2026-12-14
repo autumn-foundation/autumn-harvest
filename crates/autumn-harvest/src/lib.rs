@@ -428,6 +428,8 @@ pub mod interceptor;
 /// The Ledger census hook (issues #2366 and #2414). Never in a release build.
 #[cfg(all(feature = "ledger-census", feature = "db"))]
 pub mod ledger_census;
+/// Keyed digests of the write ledger (issue #3070).
+pub mod ledger_digest;
 /// Every persisted workflow execution state and every sanctioned transition.
 pub mod lifecycle;
 /// LLM token and cost budgets per run and per tenant (issue #1997).
