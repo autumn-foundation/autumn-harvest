@@ -167,13 +167,35 @@ not widen `harvest_audit_log`.
   table costs nothing.
 - The ledger columns hold codes, ids, times and 32-byte digests only. A
   `CHECK` refuses anything else. No column holds free-form JSON.
-- The ledger table has 27 columns or fewer, the keys table 4 and the cursor
-  18. No existing table gets wider.
+- The ledger table has 29 columns, the keys table 4 and the cursor 18. No
+  existing table gets wider. The first plan said 27. The entry of #3071 needs
+  26 columns and the stamp 3, so #3072 set 29, under the cap of 32.
 - A trigger lets the claim stamp the seq and chain fields of an unstamped
   ledger row once. It refuses every other `UPDATE` of a ledger row.
 - A trigger refuses every `UPDATE` of a key row. SQLite also refuses an
   `INSERT OR REPLACE` over a ledger row or a key row.
 - No table has a foreign key to a hot table.
+
+**As built (#3072).** Migration `20261214173135_harvest_write_ledger` and
+the `write_ledger_ddl!` block of the SQLite `schema.rs` hold the same three
+tables.
+
+- `write_ledger::LedgerRow` maps an entry to its column values and back,
+  once for both backends. A tag list is one text column: tags joined by a
+  space, and a tag is `kind` or `kind=code`. Four booleans share a `flags`
+  column.
+- The key of a row is its activity attempt and its position in that
+  attempt. A repeated insert of one attempt adds no row.
+- Each store keeps the time in microseconds, the precision of a Postgres
+  `timestamptz`.
+- A destroyed key leaves a marker row with no key material, so no later
+  insert adds a fresh key for the run. The marker is an `INSERT`, so the
+  rule that no key row is updated still holds.
+- The cursor never lowers its assigned seq or its epoch, and a cursor row
+  is never deleted. Each backend has a trigger for this.
+- Both stores have the functions `insert_entries`, `entries_of`,
+  `insert_key`, `load_key` and `destroy_key`: `write_ledger::pg` in core and
+  `write_ledger` in `autumn-harvest-sqlite`.
 
 **Record crate (#3068).** Core owns the record and every shared
 computation, so the logic lives once.
@@ -356,7 +378,7 @@ hold the two criteria that span every phase. The test row of
 | File | Case | Phase |
 |---|---|---|
 | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` (new, registered with `ci_run_coverage`) | The export carries no payload and no plain digest. The keyed chain verifies after erasure. The old digests no longer match any recomputation. | 5 |
-| `crates/autumn-harvest-sqlite/tests/write_ledger_export.rs` (new) | The same cases on SQLite. The key-destroy API stands in for erasure until #2945. | 5 |
+| `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export.rs` (new, a module of the one SQLite test binary) | The same cases on SQLite. The key-destroy API stands in for erasure until #2945. | 5 |
 | A conformance scenario (new) | The exported code fields match across the two backends. | 5 |
 
 Both backend files also hold these cases:

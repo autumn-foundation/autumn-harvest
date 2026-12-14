@@ -423,6 +423,11 @@ pub enum SqliteError {
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
 
+    /// A write ledger entry, or a stored ledger row, breaks a ledger rule
+    /// (issue #3072). A refused batch writes no row.
+    #[error(transparent)]
+    WriteLedger(#[from] autumn_harvest::write_ledger::WriteLedgerError),
+
     /// A walk of a workflow retry chain passed its bound (issue #2489).
     ///
     /// Postgres refuses the same walk with `RetryChainMaxDepthExceeded`. The

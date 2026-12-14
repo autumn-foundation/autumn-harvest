@@ -21,12 +21,21 @@
 //! - The record has no `proven_at` and no `canary_id` (issue #3069). A class
 //!   carries the kind of its recorded basis only.
 //!
+//! [`LedgerRow`] maps an entry to the columns of one stored row and back
+//! (issue #3072). The Postgres store is [`pg`]. The `SQLite` store lives in
+//! `autumn-harvest-sqlite`, and both bind the same column values.
+//!
 //! The canonical chain bytes and the chain fold belong to issue #3074.
 
 mod code;
 mod entry;
 mod ocsf;
+#[cfg(feature = "db")]
+pub mod pg;
+mod row;
 
+#[cfg(test)]
+mod row_tests;
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +49,11 @@ pub use ocsf::{
     OCSF_PROFILE_AI_OPERATION, OCSF_VERSION, OUTCOME_AWAITING_AUTHORIZATION, OUTCOME_EFFECT,
     OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN, WRITE_LEDGER_EXTENSION, WRITE_LEDGER_EXTENSION_UID,
     WRITE_LEDGER_EXTENSION_VERSION, WRITE_LEDGER_STREAM, WriteLedgerRecord,
+};
+pub use row::{
+    FLAG_CONFINED, FLAG_RECONCILABLE, FLAG_RETRIABLE, FLAG_TRUNCATED, LEDGER_FLAGS_MASK,
+    LedgerExport, LedgerRow, LedgerRowStamp, MAX_LEDGER_ENTRIES_PER_ATTEMPT, StoredLedgerEntry,
+    StoredLedgerKey, rows_of_attempt, step_name,
 };
 
 /// The digest role of the tool input of a call.
@@ -82,4 +96,8 @@ pub enum WriteLedgerError {
     /// A top-level OCSF field disagrees with the extension.
     #[error("an OCSF field of the record disagrees with its extension")]
     Projection,
+    /// A stored row, or a batch for the store, breaks the named rule. The
+    /// rule names a column or a constraint, never a stored value.
+    #[error("a write ledger row breaks the rule `{0}`")]
+    Row(&'static str),
 }

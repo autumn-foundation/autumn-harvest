@@ -1,0 +1,36 @@
+# Ledger profiles for `crates/autumn-harvest/src/write_ledger/pg.rs`. See `docs/ledger/README.md`.
+
+["destroy_key"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"
+
+["entries_of"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_write_ledger"]
+measured = "unmeasured"
+
+["insert_entries"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_write_ledger"]
+measured = "unmeasured"
+
+["insert_key"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"
+
+["load_key"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"

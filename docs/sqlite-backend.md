@@ -804,6 +804,18 @@ gains the guard. A test fixture that must damage an event calls
 `autumn_harvest_sqlite::append_only::with_guard_off`. Production code must
 not call it.
 
+**The write ledger tables (issue #3072).** Each open adds
+`harvest_write_ledger`, `harvest_write_ledger_keys` and
+`harvest_write_ledger_cursor`, as the Postgres migration
+`20261214173135_harvest_write_ledger` does. The columns, checks and guards
+match Postgres. A guard refuses each `UPDATE` of a ledger row but the one
+stamp of the export claim, each `UPDATE` of a key row, and a cursor that
+moves back. Guards also refuse `INSERT OR REPLACE` over a stored row.
+`autumn_harvest_sqlite::write_ledger` holds the store, with the functions of
+its Postgres twin. `destroy_key` is the call that an erase (#2945) makes.
+Nothing writes these tables yet. The writer and the export are later steps
+of phase 5 of epic #2972, and each ships on both backends.
+
 ---
 
 ## 8. Signals, queries and updates

@@ -886,6 +886,7 @@ mod visibility;
 mod wake;
 mod worker;
 mod workflow_log;
+pub mod write_ledger;
 
 pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
