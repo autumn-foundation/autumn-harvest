@@ -5,9 +5,10 @@
 //! branch has a unit test. The fire loop of the runtime applies their
 //! verdicts inside one transaction.
 //!
-//! The order is: the catch-up plan, the jitter gate, the calendar, the
-//! failure limit, `end_at`, `max_runs`, an empty plan, the overlap policy,
-//! then one step per planned slot, then the finish.
+//! The order starts with the catch-up plan, the jitter gate and the
+//! calendar. The failure limit, `end_at`, `max_runs` and an empty plan come
+//! next. Then come the overlap policy, one step per planned slot and the
+//! finish.
 
 use std::time::Duration;
 

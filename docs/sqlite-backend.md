@@ -1005,14 +1005,40 @@ loop {
 - One transaction checks the overlap, starts the run and moves the slot. A
   crash cannot start a slot twice. The run of a slot has the `workflow_id`
   `sched:<workflow>:<slot seconds>`.
-- Catch-up is off. After a gap, a schedule fires one run, then counts its
-  next slot from now.
+- Catch-up follows `catchup_policy`, as on Postgres. `SkipAll` fires one
+  run after a gap, then counts its next slot from now. `MostRecent` fires
+  the last missed slot. `Window` fires the missed slots inside its window,
+  and `Unbounded` fires each missed slot. The schedule and the decision
+  log record the slots that a plan drops.
 - `Skip` drops a slot while `max_active_runs` runs are active. A
   `RUNNING` run counts when its type or its schedule is the schedule
   name, as on Postgres (issue #2951). So a run that `start_workflow`
   started counts. A continue-as-new or retry successor counts. A run past its
   deadline, or with a pending cancel, does not: Postgres has already ended
   it. `AllowAll` starts a run for every slot.
+- `BufferOne` and `BufferAll` keep a slot that has no room. The next pass
+  starts it once a run ends. `BufferAll` keeps at most `buffer_all_max`
+  slots. `CancelOther` asks the oldest run to cancel, and `TerminateOther`
+  ends it at once. Then the slot starts. A run that a manual trigger
+  started is never a target, as on Postgres.
+- `jitter` delays each fire by a stable offset inside its window, as on
+  Postgres. A five-field cron gets 10 s by default. The offset seed is the
+  schedule id of this backend, so a slot gets another offset than on
+  Postgres.
+- A `calendar` filters the fire dates, and `skip_policy` says what a fire
+  on an excluded date does. Each open adds the missing built-in calendars
+  `weekends-off`, `us-federal-holidays` and `nyse`.
+- `end_at` and `max_runs` end the schedule. An upsert with wider bounds
+  opens it again.
+- `consecutive_failure_limit` pauses the schedule after that many failed
+  runs in a row. A completed run resets the count. `resume_schedule`
+  clears the pause.
+- The schedule `retry_policy` wins over the type policy for each of its
+  runs.
+- A schedule whose `dag_name` is not registered parks. It records a
+  `dag_not_registered` decision and fires no more, as on Postgres.
+- `schedule_decisions` reads the decision log, newest first. The reason
+  codes are the Postgres codes.
 - `run_until_idle` fires on its first pass only. So a slow pass cannot meet
   new slots without end. The next call fires them.
 - `pause_schedule` stops the fires. `resume_schedule` counts the next slot
@@ -1024,18 +1050,13 @@ loop {
   Register each workflow before you poll, or call `delete_schedule` when
   you remove one. Any other fire error, such as a failed write, is
   returned after the pass, as a run's error is.
-- `jitter` is ignored. Postgres spreads the fires with it, so this is a
-  gap. Issue #2940 ports it.
-- Each other field this backend cannot honor is rejected with
-  `SqliteError::Unsupported("WorkflowSchedule.<field> — ...")`: `catchup`,
-  a `catchup_policy` other than `SkipAll`, the buffer and cancel overlap
-  policies, `calendar`, `end_at`, `max_runs`, `consecutive_failure_limit`,
-  `retry_policy`, `execution_timeout`, `chain_execution_timeout`,
-  `all_writable_shards`, a `dag_name` that differs from the
-  `workflow_name`, and a `queue_name` other than `default`. Issue #2940
-  ports these fields, except two. Issue #2949 ports `all_writable_shards`,
-  and issue #2948 ports `queue_name`. A `dag_name` equal to the `workflow_name` fires a
-  registered DAG ([§9b](#9b-dags)).
+- `execution_timeout` and `chain_execution_timeout` are accepted and
+  inert, as on Postgres. A run takes the deadlines of its type.
+- Two fields are rejected with
+  `SqliteError::Unsupported("WorkflowSchedule.<field> — ...")`:
+  `all_writable_shards` and a `queue_name` other than `default`. Issue
+  #2949 ports `all_writable_shards`, and issue #2948 ports `queue_name`. A
+  `dag_name` fires a registered DAG ([§9b](#9b-dags)).
 
 **Retention.** `purge_terminal(older_than)` removes each terminal run closed
 more than `older_than` ago, with its events, tasks, timers, signals,
@@ -1638,8 +1659,8 @@ rt.run_until_blocked(exec).await?;
   A trigger never installs the cadence of a scheduled DAG, so a tenant file
   gets no recurring runs from it. An unknown DAG is
   `SqliteError::UnknownDag`.
-- A `WorkflowSchedule` with a `dag_name` fires the DAG. Its `workflow_name`
-  must be the DAG name, and the DAG must be registered.
+- A `WorkflowSchedule` with a `dag_name` fires while the DAG is
+  registered. An unregistered DAG parks the schedule, as on Postgres.
 
 The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
 `#[dag]` in an app on this backend always lowers.
@@ -1906,8 +1927,8 @@ implementation does not ship. The silent gaps follow the list.
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
 - The fork and rerun routes, which answer `501`: #2939.
-- The schedule fields that `upsert_schedule` refuses, and the schedule
-  routes that answer `501`: #2940. A schedule `queue_name` is #2948, and
+- The schedule fields that the plugin schedule routes refuse, and the
+  schedule routes that answer `501`: #2940. A schedule `queue_name` is #2948, and
   `all_writable_shards` is #2949.
 - The management routes that answer `501`: #2941.
 - A payload store, the codec envelope, the fan-out result writer, erasure
@@ -1918,9 +1939,8 @@ implementation does not ship. The silent gaps follow the list.
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.
 
-The silent gaps have issues too. `#[workflow(sla)]` (#2946), a code
-schedule's `jitter` (#2940) and an activity's `default_queue` routing
-(#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
+The silent gaps have issues too. `#[workflow(sla)]` (#2946) and an
+activity's `default_queue` routing (#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the

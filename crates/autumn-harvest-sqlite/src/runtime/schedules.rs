@@ -26,9 +26,11 @@ impl SqliteRuntime {
     ///
     /// [`poll_once`](Self::poll_once) and [`run_until_idle`](Self::run_until_idle)
     /// fire due schedules. [`run_until_blocked`](Self::run_until_blocked)
-    /// drives one run and fires nothing. Catch-up is off: after a gap, a
-    /// schedule fires one run, then counts its next slot from now. `jitter`
-    /// is ignored, because one writer has no fleet to spread.
+    /// drives one run and fires nothing. The tick honors each field that
+    /// the Postgres tick honors, in the same order. These include catch-up,
+    /// the overlap policies, jitter, calendars and the run bounds.
+    /// `execution_timeout` and `chain_execution_timeout` are inert, as on
+    /// Postgres.
     ///
     /// # Errors
     ///
@@ -38,9 +40,9 @@ impl SqliteRuntime {
     /// - [`SqliteError::PayloadTooLarge`]: the input is over the workflow-input
     ///   cap.
     /// - [`SqliteError::InvalidSchedule`]: the spec does not validate.
-    /// - [`SqliteError::Unsupported`]: a field that this backend cannot
-    ///   honor is set. The message starts with `WorkflowSchedule.<field>`.
-    ///   The supported overlap policies are `Skip` and `AllowAll`.
+    /// - [`SqliteError::Unsupported`]: `queue_name` is not `default`, or
+    ///   `all_writable_shards` is set. The message starts with
+    ///   `WorkflowSchedule.<field>`.
     /// - [`SqliteError::Sqlite`]: the write fails.
     pub fn upsert_schedule(&mut self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
         self.check_start(&schedule.workflow_name, &schedule.input)?;

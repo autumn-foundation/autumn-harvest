@@ -1,8 +1,8 @@
 //! The schedule fields that Postgres honors, on the `SQLite` backend.
 //!
-//! Each test mirrors a Postgres scheduler test: catch-up, the overlap
-//! policies, the run bounds, the failure limit, jitter, calendars, the
-//! schedule retry policy and the DAG gate. The tests use a settable clock,
+//! Each test mirrors a Postgres scheduler test. The tests cover catch-up,
+//! the overlap policies, the run bounds, the failure limit and jitter. They
+//! also cover calendars, the schedule retry policy and the DAG gate. The tests use a settable clock,
 //! so no test sleeps.
 
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.

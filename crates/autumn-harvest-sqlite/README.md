@@ -166,7 +166,9 @@ A complete, runnable version is in
   `successor(exec)` returns. Each records the Postgres events.
 - **Schedules, retention and the append-only guard (issue #2031).**
   `upsert_schedule` stores a core `WorkflowSchedule`. Each `poll_once` pass
-  fires the due slots. A reopen keeps every slot. `purge_terminal(older_than)`
+  fires the due slots. A reopen keeps every slot. The tick honors each
+  schedule field that Postgres honors, such as catch-up, the overlap
+  policies, jitter and calendars. `purge_terminal(older_than)`
   removes old terminal runs and keeps live ones. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue
   #1817. This backend has no sanctioned rewriter, so they refuse every

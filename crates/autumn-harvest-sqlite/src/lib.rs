@@ -846,7 +846,9 @@
 //! drives the fleet. The slot moves in the start transaction, so a crash
 //! cannot fire a slot twice. A reopen keeps every slot. The slot arithmetic
 //! is the core [`schedule_plan`](autumn_harvest::schedule_plan) module, which
-//! the Postgres scheduler also calls.
+//! the Postgres scheduler also calls. The tick follows the order of the
+//! Postgres tick, and honors each schedule field that Postgres honors.
+//! [`SqliteRuntime::schedule_decisions`] reads its decision log.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
 //! its window, with all its rows. It keeps every live run.

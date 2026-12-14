@@ -844,10 +844,10 @@ HarvestPlugin::new()
 - **Supported fields.** A cron or interval expression with its time zone,
   `input`, `paused`, `max_active_runs`, and the `skip` and `allow_all`
   overlap policies. Each other field is a `400` that names it, unless it has
-  the value that `GET` shows, such as `catchup: false` or `jitter_secs: 0`.
-  Catch-up is always off. The engine ignores the jitter of a code schedule,
-  because one writer has no fleet to spread. The admin routes refuse a
-  `jitter_secs` above zero.
+  the value that `GET` shows, such as `catchup` or `jitter_secs`. The
+  engine honors each field of a code schedule that Postgres honors, such
+  as catch-up and jitter. The admin routes do not change those fields yet
+  (#2940). An API schedule gets the default jitter, as on Postgres.
 - **Not ported.** Backfill, `/runs`, `/decisions`, `/preview` and the
   [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) answer
   `501`.

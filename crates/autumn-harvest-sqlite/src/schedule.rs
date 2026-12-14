@@ -10,9 +10,10 @@
 //! decisions are in [`crate::schedule_tick`], in the Postgres order.
 //!
 //! The backend honors each field of the core [`WorkflowSchedule`] that
-//! Postgres honors: catch-up, every overlap policy, jitter, calendars, the
-//! run bounds, the failure limit and the retry policy. It rejects, by name,
-//! `queue_name` other than `default` and `all_writable_shards`.
+//! Postgres honors. These include catch-up, every overlap policy, jitter,
+//! calendars, the run bounds, the failure limit and the retry policy. It
+//! rejects, by name, `queue_name` other than `default` and
+//! `all_writable_shards`.
 //! `execution_timeout` and `chain_execution_timeout` are inert, as on
 //! Postgres: a run takes the deadlines of its type.
 
