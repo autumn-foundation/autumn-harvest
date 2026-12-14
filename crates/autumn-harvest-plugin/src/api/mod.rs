@@ -229,10 +229,20 @@ pub(crate) use schedule_bodies::{
 };
 pub(crate) use schedule_candidate::compute_schedule_preview_for;
 #[cfg(feature = "sqlite")]
+pub(crate) use schedule_candidate::{
+    candidate_calendar_not_found, preview_calendar, schedule_preview_from_row, validate_candidate,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use schedule_create::check_override_fields;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_herd::{ScheduleHerdQuery, build_herd_report};
 #[cfg(test)]
 pub(crate) use schedule_preview::ScheduleFirePreviewEntry;
 pub(crate) use schedule_preview::SchedulePreview;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_preview::{
+    CandidateSchedulePreviewRequest, SchedulePreviewQuery, parse_from_param,
+};
 #[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedules::schedule_remaining_runs;
 pub(crate) use schedules::{

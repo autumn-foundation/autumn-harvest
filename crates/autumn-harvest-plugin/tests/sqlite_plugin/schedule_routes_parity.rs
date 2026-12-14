@@ -652,8 +652,8 @@ async fn the_candidate_preview_validates_and_lists_the_fires() {
 async fn the_herd_report_finds_schedules_that_fire_together() {
     let dir = tempfile::tempdir().unwrap();
     let client = boot(dir.path(), "dev", base());
-    let tick = daily(&client, "tick", &json!({})).await;
-    let tock = daily(&client, "tock", &json!({})).await;
+    let first = daily(&client, "tick", &json!({})).await;
+    let second = daily(&client, "tock", &json!({})).await;
 
     let report = client
         .get("/harvest/admin/schedules/herd?hours=48")
@@ -679,7 +679,7 @@ async fn the_herd_report_finds_schedules_that_fire_together() {
         .map(|s| s["id"].as_str().unwrap())
         .collect();
     ids.sort_unstable();
-    let mut want = [tick.as_str(), tock.as_str()];
+    let mut want = [first.as_str(), second.as_str()];
     want.sort_unstable();
     assert_eq!(ids, want);
     for field in [
@@ -695,7 +695,7 @@ async fn the_herd_report_finds_schedules_that_fire_together() {
     }
 
     client
-        .post(&format!("/harvest/admin/schedules/{tock}/pause"))
+        .post(&format!("/harvest/admin/schedules/{second}/pause"))
         .send()
         .await
         .assert_ok();

@@ -7,8 +7,7 @@
 //!   that name, so a client can keep the id that a list gave it.
 //! - A read uses the read-only connection. A write runs on the driver task.
 //! - A `queue_name` other than `default` is a `400` that names it. This
-//!   backend has one queue. Backfill, run listing, preview and herd answer
-//!   `501`.
+//!   backend has one queue. Backfill and run listing answer `501`.
 //! - A `PATCH` of a code schedule sets an operator override (issue #2390).
 //!   A `PATCH` of an API schedule edits it in place, as on Postgres.
 //! - Each write adds one audit row, as on Postgres.
@@ -37,12 +36,12 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::api::{ApiState, map_error, not_ported};
+use super::api::{ApiState, map_error};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
 
@@ -57,9 +56,6 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     Router::new()
         .route("/admin/schedules", get(list))
         .route("/admin/schedules/workflow", post(create))
-        // Static paths win over `{id}`. These have no SQLite port.
-        .route("/admin/schedules/preview", any(not_ported))
-        .route("/admin/schedules/herd", any(not_ported))
         .route(
             "/admin/schedules/{id}",
             get(get_one).patch(patch).delete(delete),
