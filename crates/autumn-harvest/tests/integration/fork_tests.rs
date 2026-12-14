@@ -2506,6 +2506,50 @@ async fn fork_of_a_running_source_leaves_it_running() {
     assert_eq!(fork_row.state, "RUNNING");
 }
 
+/// A value of `depth` nested one-element arrays, built without recursion.
+fn nested_arrays(depth: usize) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+/// A stored payload nested past the depth cap makes each later load of the
+/// history fail. A deep caller value also overflows a recursive walk. So the
+/// fork refuses both before it reads or writes a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_refuses_a_payload_nested_past_the_depth_cap() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let queue = unique("deep");
+    let mut conn = connect(&url).await;
+    let source = seed_run(&mut conn, &queue, &json!({ "tag": queue, "amount": 1 })).await;
+
+    let mut deep_input = request(ForkEffects::Recorded);
+    deep_input.input = Some(nested_arrays(100_000));
+    let error = fork_workflow_execution(&mut conn, source, deep_input, None)
+        .await
+        .expect_err("a deep input is refused");
+    assert!(
+        matches!(error, WorkflowForkError::InvalidOverride { .. }),
+        "unexpected error: {error}"
+    );
+
+    let mut deep_output = request(ForkEffects::Recorded);
+    deep_output.activity_overrides = vec![ForkActivityOverride {
+        activity_name: "fork_charge".to_string(),
+        occurrence: 1,
+        output: nested_arrays(100_000),
+    }];
+    let error = fork_workflow_execution(&mut conn, source, deep_output, None)
+        .await
+        .expect_err("a deep override output is refused");
+    assert!(
+        matches!(error, WorkflowForkError::InvalidOverride { .. }),
+        "unexpected error: {error}"
+    );
+}
+
 /// A caller-chosen workflow id that a live run holds is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_refuses_a_workflow_id_in_use() {

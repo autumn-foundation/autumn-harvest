@@ -575,6 +575,44 @@ async fn fork_refuses_a_workflow_id_in_use() {
     assert_eq!(execution_count(&path), 2, "a refused fork writes no row");
 }
 
+/// A value of `depth` nested one-element arrays, built without recursion.
+fn nested_arrays(depth: usize) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+/// Mirrors `a_fork_refuses_a_payload_nested_past_the_depth_cap`.
+#[tokio::test]
+async fn a_fork_refuses_a_payload_nested_past_the_depth_cap() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "deep", "amount": 1 })).await;
+
+    let mut deep_input = request(ForkEffects::Recorded);
+    deep_input.input = Some(nested_arrays(100_000));
+    let error = fork_error(rt.fork(source, deep_input).unwrap_err());
+    assert!(
+        matches!(error, WorkflowForkError::InvalidOverride { .. }),
+        "unexpected error: {error}"
+    );
+
+    let mut deep_output = request(ForkEffects::Recorded);
+    deep_output.activity_overrides = vec![ForkActivityOverride {
+        activity_name: "fork_charge".to_string(),
+        occurrence: 1,
+        output: nested_arrays(100_000),
+    }];
+    let error = fork_error(rt.fork(source, deep_output).unwrap_err());
+    assert!(
+        matches!(error, WorkflowForkError::InvalidOverride { .. }),
+        "unexpected error: {error}"
+    );
+    assert_eq!(execution_count(&path), 1, "a refused fork writes no row");
+}
+
 /// Mirrors `a_fork_that_reaches_a_history_cap_is_refused`.
 #[tokio::test]
 async fn a_fork_that_reaches_a_history_cap_is_refused() {
