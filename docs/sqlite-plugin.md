@@ -650,7 +650,8 @@ stores, so it can be a subset of the Postgres body.
 | `GET /admin/queues/paused` | |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
-| `POST /workflows/{id}/reset` | `?dry_run=true` answers the plan. See [Reset and batch routes](#reset-and-batch-routes) |
+| `POST /workflows/{id}/reset` | `?dry_run=true` answers the plan. See [Reset, fork, rerun and batch routes](#reset-fork-rerun-and-batch-routes) |
+| `POST /workflows/{id}/fork`, `/rerun` | admin only. An empty rerun body clones the source input |
 | `POST /workflows/batch_reset`, `/workflows/batch_start` | admin only |
 | `GET /batch-operations`, `GET /batch-operations/{id}` | `status`, `action`, `limit` |
 | `POST /batch-operations` | admin only. `dry_run` answers the preview. `idempotency_key` names one job |
@@ -690,7 +691,7 @@ write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
 
-### Reset and batch routes
+### Reset, fork, rerun and batch routes
 
 Each route answers the Postgres body, status codes and texts, and writes
 the Postgres audit row. The bodies and the error maps are the Postgres
@@ -710,6 +711,17 @@ types and helpers, so the field set cannot drift.
 - A DAG retry forks a `FAILED`, `CANCELLED` or `TIMED_OUT` run of the DAG
   at its failed node. It answers `201` with the new run. Its audit row
   names shard `0`, as each hold row of this backend does.
+- A fork answers `201` with the new run. It defaults to recorded effects,
+  so it runs no effect again. A refusal answers the Postgres fork error.
+  This backend stores no completion callbacks, so a live fork has no
+  callback target to check. See [Fork a run](sqlite-backend.md#fork-a-run).
+- A rerun answers `201` with the new run, and never echoes the input. An
+  empty body clones the source input. A source that the gates refuse
+  answers `409` with the Postgres text. A reserved source type answers
+  `403`, a DAG `400` and an unregistered type `404`. See
+  [Rerun a run](sqlite-backend.md#rerun-a-run).
+- Fork and rerun need harvest admin. The describe body of a run names how
+  it started, in `start_source` and `start_source_ref`.
 
 The audit store is a second connection to the Harvest file. So an audit row
 commits after the write that it records, and a failed audit write never

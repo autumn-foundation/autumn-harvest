@@ -331,6 +331,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `INSERT INTO harvest_signals (exec_id, name, payload_json, delivered, received_at, idempotency_key...` | no table |
 
+## `stamp_start_source`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_executions SET start_source = ?2, start_source_ref = ?3 WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
 ## `upsert_search_attrs`
 
 Statements: 2. Backend: SQLite. Tables with no usable index: none.

@@ -228,6 +228,9 @@ testcontainers-modules = { workspace = true }
 tracing-subscriber = "0.3"
 # Issue #2762: the test binary makes two tracing keepers before `main`.
 ctor = "1"
+# The SQLite fork and rerun parity tests mark a stored input as erased. This
+# backend has no erasure yet, so they write the row of the Harvest file.
+rusqlite = { workspace = true }
 # Issue #798: the export -> bundle -> drift-gate end-to-end test writes a real
 # bundle directory and feeds it to `WorkflowReplayer::replay_bundle`.
 tempfile = "3"

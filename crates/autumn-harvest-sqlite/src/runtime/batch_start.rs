@@ -27,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::batch;
 use crate::error::{SqliteError, SqliteResult};
 use crate::store::RunConfig;
 
@@ -161,7 +160,12 @@ fn start_item_in_tx(
             };
             return Err(SqliteError::InvalidBatch(refusal.to_string()));
         }
-        batch::stamp_batch_source(tx, outcome.exec_id)?;
+        crate::store::stamp_start_source(
+            tx,
+            outcome.exec_id,
+            autumn_harvest::types::StartSource::Batch.as_str(),
+            None,
+        )?;
     }
     Ok(outcome)
 }
@@ -310,7 +314,12 @@ impl SqliteRuntime {
             return match self.admit_batch_start(name, input.clone(), options)? {
                 Admission::Started(outcome) => {
                     if outcome.created {
-                        batch::stamp_batch_source(&self.conn, outcome.exec_id)?;
+                        crate::store::stamp_start_source(
+                            &self.conn,
+                            outcome.exec_id,
+                            autumn_harvest::types::StartSource::Batch.as_str(),
+                            None,
+                        )?;
                     }
                     Ok(ItemOutcome::Started(outcome))
                 }

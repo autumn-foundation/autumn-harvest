@@ -68,17 +68,10 @@ pub(super) fn nd_search_attrs_patch(
 /// stale divergence diagnostic survives on a healthy, terminal, or forked run.
 pub fn nd_search_attrs_clear_patch() -> std::collections::HashMap<String, Option<serde_json::Value>>
 {
-    [
-        "failure_cause",
-        "event_index",
-        "expected",
-        "actual",
-        "workflow_type",
-        "build_id",
-    ]
-    .into_iter()
-    .map(|k| (k.to_string(), None))
-    .collect()
+    crate::rerun_plan::DIVERGENCE_SEARCH_ATTRS
+        .into_iter()
+        .map(|k| (k.to_string(), None))
+        .collect()
 }
 
 /// Moves the execution row `exec_id` from `RUNNING` to `FAILED` with `error`.

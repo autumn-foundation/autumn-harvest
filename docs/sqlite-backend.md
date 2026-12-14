@@ -845,6 +845,52 @@ lineage. A live fork keeps nothing.
 
 The new history replays on the core `WorkflowReplayer`.
 
+### Rerun a run
+
+`rerun` starts a new run from the recorded start parameters of a finished
+run. The gates, their order and their texts come from
+`autumn_harvest::rerun_plan`, so both backends take the same decisions.
+
+```rust
+use autumn_harvest_sqlite::SqliteRerunRequest;
+
+let outcome = rt.rerun(exec, SqliteRerunRequest::default())?;
+rt.run_until_blocked(outcome.exec_id).await?;
+```
+
+**The new run.** It takes the input of the source, or the override. An
+explicit `null` override is a real input. It takes the timeout, the retry
+policy, the memo and the search attributes of the source. An erased memo
+field and an erased search attribute do not carry over, and neither do the
+divergence attributes. It starts at attempt 1, with no schedule.
+`start_source` is `rerun`, and `start_source_ref` names the source.
+
+**The business key.** With no override, the new run takes the workflow id of
+the source. The rerun then seals the source to `CONTINUED_AS_NEW` and keeps
+its close time. A `TERMINATED` source does not hold its key, so nothing is
+sealed. `workflow_id_override` starts the new run under another key, and
+the source stays as it was.
+
+**Refusals.** Each refusal is `SqliteError::Rerun` with the Postgres text,
+and writes nothing:
+
+- A source that is not `COMPLETED`, `FAILED`, `CANCELLED`, `TIMED_OUT` or
+  `TERMINATED`. A rerun seals its source, so a second rerun of the same
+  source is refused.
+- A `FAILED` source that a retry already continues.
+- A source whose input an erasure removed, unless the call overrides it.
+- A business key that another live run holds.
+- A source that a schedule started, when the rerun would seal it. A
+  `workflow_id_override` is allowed.
+
+A workflow type that this runtime does not register is
+`SqliteError::UnknownWorkflow`. A debounce, throttle or batch policy that
+holds the start is `SqliteError::DeferrableStart`. A start over the input
+cap or over a quota answers as a start does. An override onto a key that
+another run holds is `SqliteError::AlreadyExists`.
+
+The new history replays on the core `WorkflowReplayer`.
+
 ### Batch operations
 
 The runtime serves the three Postgres batch operations. Each one takes the
@@ -2018,7 +2064,6 @@ implementation does not ship. The silent gaps follow the list.
 
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
-- The fork and rerun routes, which answer `501`: #2939.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.

@@ -31,7 +31,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 8] = [
+const OPTIONAL_COLUMNS: [&str; 10] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -40,6 +40,18 @@ const OPTIONAL_COLUMNS: [&str; 8] = [
     "input_json",
     "output_json",
     "error",
+    "start_source",
+    "start_source_ref",
+];
+
+/// The columns that a describe reads after the columns of a summary, in
+/// the order that `description` reads them.
+const PAYLOAD_COLUMNS: [&str; 5] = [
+    "input_json",
+    "output_json",
+    "error",
+    "start_source",
+    "start_source_ref",
 ];
 
 /// One stored field, read without failing its row.
@@ -254,6 +266,11 @@ pub struct ExecutionDescription {
     pub output_json: Stored<String>,
     /// The failure, cancel or terminate reason.
     pub error: Stored<String>,
+    /// How the run started, such as `rerun` or `fork`. An ordinary start
+    /// on this backend has none.
+    pub start_source: Stored<String>,
+    /// The run that this run started from, if any.
+    pub start_source_ref: Stored<String>,
 }
 
 /// One page of a listing, newest first.
@@ -919,7 +936,7 @@ fn build_query(
         column("memo"),
     ];
     if payloads {
-        select.extend(["input_json", "output_json", "error"].map(column));
+        select.extend(PAYLOAD_COLUMNS.map(column));
     }
 
     let mut params = vec![Param::Integer(
@@ -1083,6 +1100,8 @@ fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
         input_json: text(row.get_ref(9)?),
         output_json: text(row.get_ref(10)?),
         error: text(row.get_ref(11)?),
+        start_source: text(row.get_ref(12)?),
+        start_source_ref: text(row.get_ref(13)?),
     })
 }
 

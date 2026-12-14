@@ -38,6 +38,7 @@ mod calendars;
 pub(crate) mod dags;
 mod driver;
 mod fleet;
+mod fork_rerun;
 mod handle;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;

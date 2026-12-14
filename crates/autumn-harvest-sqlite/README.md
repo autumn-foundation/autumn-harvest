@@ -131,6 +131,10 @@ A complete, runnable version is in
   start budget of each held task. The rules and result types follow
   Postgres. A run has no queue here, so a queue hold holds activity tasks
   only.
+- **Fork and rerun (issue #2939).** `fork(exec, request)` copies a history
+  prefix of a run to a new run, and leaves the source as it was.
+  `rerun(exec, request)` starts a new run from the recorded start parameters
+  of a finished run. Both take the Postgres rules and texts.
 - **Idempotent starts by default (issue #1068).** `start_workflow_with_id`
   applies the `AllowDuplicate` reuse policy. A duplicate `(workflow_name,
   workflow_id)` **attaches** to the existing, non-sealed run instead of

@@ -79,6 +79,9 @@ mod pause_parity;
 #[path = "sqlite_plugin/reset_parity.rs"]
 mod reset_parity;
 
+#[path = "sqlite_plugin/fork_rerun_parity.rs"]
+mod fork_rerun_parity;
+
 #[path = "sqlite_plugin/schedule_routes_parity.rs"]
 mod schedule_routes_parity;
 

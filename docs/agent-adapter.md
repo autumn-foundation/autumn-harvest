@@ -1878,7 +1878,8 @@ payloads. The probe then reads an offloaded source input, and offloads a
 large probe input.
 
 The default of `RefinePolicy::probe_effects` is `[read_only]`. An empty set
-refuses each tool. The SQLite agent host does not fork, so it returns
+refuses each tool. The SQLite agent host does not run a live probe yet,
+although `SqliteRuntime::fork` serves the fork. So it returns
 `EvalError::Unsupported`. A refused overlay, an erased source or a source
 that is not an `agent_loop` run writes nothing. The design is in
 [`DESIGN-2378.md`](design/DESIGN-2378.md).
@@ -3927,8 +3928,8 @@ On Postgres, install `postgres::Sources::new(pg)` and start the workflow
   policy ceilings, as the stages do. The fork id comes from the
   idempotency key of the probe activity. A retry after a crash waits for
   the fork of the first attempt, and forks nothing. The SQLite agent host
-  does not fork, so the probe records `live re-probe skipped: SQLite has no fork` in the
-  stage notes.
+  does not run a live re-probe yet, so the probe records
+  `live re-probe skipped: SQLite has no fork` in the stage notes.
 - **Compose and select.** An `OverlayComposer` reads the probes under
   opaque ids, with the anonymised pool. The pool redacts
   each route that a probe asked for, with its model id. So a route that a
@@ -4175,8 +4176,8 @@ a tool call, and a call with no recorded outcome gets an error stub
 asks for a live re-probe on a fork. The tool-call activity of that fork
 runs only the `ToolEffect`s of `probe_effects`. By default,
 `probe_effects` holds `read_only` only. So a live re-probe runs no tool
-that declares a write. The SQLite agent host does not fork, so a SQLite
-run skips the live re-probe and notes it.
+that declares a write. The SQLite agent host does not run a live re-probe
+yet, so a SQLite run skips it and notes it.
 
 ### Adoption
 
