@@ -336,13 +336,27 @@ async fn overlapping_holds_over_credit_but_stay_inside_the_budget() {
         // Postgres ends with `scheduled_at = 31 s`, so the deadline is 34 s.
         assert_eq!(after_both, T0 + 34_000, "queue first: {queue_first}");
         assert!(after_both <= f.clock.now() + 3_000);
+        // The task stays claimable: its due time is not past the resume.
+        let run_at: i64 = task_column(&f.path, exec, "run_at")[0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(run_at, f.clock.now());
 
+        // A hold never extends the total deadline of 20 s.
         f.rt.set_worker_labels([("gpu", "true")]).unwrap();
         assert_completed(
             &f.rt.run_until_blocked(exec).await.unwrap(),
-            &json!("completed 1"),
-            "a doubly credited task never starves",
+            &json!("timed out ScheduleToClose"),
+            "the start budget does not end a doubly credited task",
         );
+        assert_replays(
+            "gpu_wf",
+            gpu_wf_info().handler,
+            f.rt.load_history(exec).unwrap(),
+        )
+        .await;
     }
 }
 

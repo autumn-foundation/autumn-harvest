@@ -689,7 +689,11 @@ succeeds with `newly_resumed = false` and changes nothing.
 start budget of each due task, as Postgres credits `scheduled_at`. A task
 scheduled before the hold keeps the wait it had before the hold. A task
 scheduled in the hold starts its budget at the resume. A task that is not
-due yet does not move. The resume returns the count of the credited tasks
+due yet does not move. The credit also moves the due time `run_at`, as
+Postgres moves `scheduled_at`. So when an activity hold and a queue hold
+overlap, each resume credits the overlap, as on Postgres. But the second
+credit starts from the first, so a start deadline never passes the resume
+plus the budget. The resume returns the count of the credited tasks
 and the reason and actor of the hold that it ended.
 
 **The read.** `list_paused_activities` and `list_paused_queues` list each
