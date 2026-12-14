@@ -35,9 +35,17 @@
 //! to be a single source of truth. It only checks that a row exists at all.
 //! That is the minimum bar for the catalog to be honest about its content.
 //!
-//! Run `cargo xtask audit audit-catalog-coverage`. The command exits 1 if an
-//! audit command has no row, or a row names no command, and 0 otherwise. So
-//! it is safe as a CI gate, or as a standalone report.
+//! The same check runs over a second catalog, `docs/xtask.md`. That page lists
+//! every `cargo xtask` command of every group, nested ones included. `CLAUDE.md`
+//! sends each contributor and agent to it. Its leaf commands come from the
+//! `Cli` parser in `xtask/src/main.rs`, through clap. A row there names the
+//! full path, such as `` `cargo xtask ci runner free-disk` ``. A command can
+//! have its `docs/audits/README.md` row and still miss its `docs/xtask.md`
+//! row. `audit byte-size-parse-sync` did, until this check found it.
+//!
+//! Run `cargo xtask audit audit-catalog-coverage`. The command exits 1 if a
+//! command has no row in either catalog, or a row names no command, and 0
+//! otherwise. So it is safe as a CI gate, or as a standalone report.
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
@@ -54,6 +62,7 @@ use crate::util::read_repo_file;
 pub struct Args {}
 
 const README: &str = "docs/audits/README.md";
+const XTASK_MD: &str = "docs/xtask.md";
 
 // The first column of the table only: a line that starts with
 // `| `cargo xtask audit name` |`. This deliberately does not match a command
@@ -61,6 +70,12 @@ const README: &str = "docs/audits/README.md";
 // counts as undocumented.
 static TABLE_ROW_COMMAND: LazyLock<Regex> =
     LazyLock::new(|| compile(r"(?m)^\|\s*`cargo xtask audit ([\w-]+)`\s*\|"));
+
+// The first column of a `docs/xtask.md` row. The capture is the full command
+// path after `cargo xtask`, so nested commands such as `ci smoke scaffold`
+// match as one name.
+static XTASK_ROW_COMMAND: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"(?m)^\|\s*`cargo xtask ([a-z][\w -]*?)`\s*\|"));
 
 /// Returns the name of each `cargo xtask audit` subcommand, sorted.
 ///
@@ -76,6 +91,52 @@ fn audit_commands() -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// The command paths of `cargo xtask`, split into leaves and parents.
+#[derive(Debug, Default)]
+struct CommandTree {
+    /// Each command with no subcommand of its own, such as `ci smoke scaffold`.
+    leaves: Vec<String>,
+    /// Each command below a group that has subcommands, such as `ci smoke`.
+    parents: Vec<String>,
+}
+
+/// Walks the `Cli` parser of `xtask/src/main.rs`, so it covers every group.
+///
+/// Paths are sorted. The top-level groups, such as `ci`, are not parents
+/// here. A row for a whole group would hide every gap below it.
+fn command_tree() -> CommandTree {
+    fn walk(command: &clap::Command, prefix: &str, tree: &mut CommandTree) {
+        for sub in command.get_subcommands() {
+            let name = sub.get_name();
+            if name == "help" {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix} {name}")
+            };
+            if !sub.has_subcommands() {
+                tree.leaves.push(path);
+                continue;
+            }
+            if !prefix.is_empty() {
+                tree.parents.push(path.clone());
+            }
+            walk(sub, &path, tree);
+        }
+    }
+    let mut tree = CommandTree::default();
+    walk(
+        &<crate::Cli as clap::CommandFactory>::command(),
+        "",
+        &mut tree,
+    );
+    tree.leaves.sort();
+    tree.parents.sort();
+    tree
+}
+
 /// The two kinds of finding: commands with no row, and rows with no command.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Coverage {
@@ -83,13 +144,13 @@ struct Coverage {
     stale: Vec<(usize, String)>,
 }
 
-/// Compares the command list against the rows of the README table.
-fn coverage(commands: &[String], readme: &str) -> Coverage {
-    let rows: Vec<(usize, String)> = TABLE_ROW_COMMAND
-        .captures_iter(readme)
+/// Compares the command list against the first-column rows of one page.
+fn coverage_by(row: &Regex, commands: &[String], page: &str) -> Coverage {
+    let rows: Vec<(usize, String)> = row
+        .captures_iter(page)
         .filter_map(|c| {
             let whole = c.get(0)?;
-            Some((line_of(readme, whole.start()), c[1].to_string()))
+            Some((line_of(page, whole.start()), c[1].to_string()))
         })
         .collect();
     let documented: BTreeSet<&str> = rows.iter().map(|(_, name)| name.as_str()).collect();
@@ -104,6 +165,43 @@ fn coverage(commands: &[String], readme: &str) -> Coverage {
             .into_iter()
             .filter(|(_, name)| !known.contains(name.as_str()))
             .collect(),
+    }
+}
+
+/// Compares the audit command list against the rows of the README table.
+fn coverage(commands: &[String], readme: &str) -> Coverage {
+    coverage_by(&TABLE_ROW_COMMAND, commands, readme)
+}
+
+/// Compares the command tree against the rows of `docs/xtask.md`.
+///
+/// The page gives some command families one row, such as `ci release`. So a
+/// leaf counts as listed when its own path or a parent path has a row. A row
+/// is stale when it names neither a leaf nor a parent.
+fn xtask_coverage(tree: &CommandTree, page: &str) -> Coverage {
+    let mut known = tree.leaves.clone();
+    known.extend(tree.parents.iter().cloned());
+    let rows = coverage_by(&XTASK_ROW_COMMAND, &known, page);
+    let unlisted: BTreeSet<&str> = rows.missing.iter().map(String::as_str).collect();
+    let rowed = |path: &str| known.iter().any(|k| k == path) && !unlisted.contains(path);
+    let listed = |path: &str| {
+        let mut cut = Some(path);
+        while let Some(head) = cut {
+            if rowed(head) {
+                return true;
+            }
+            cut = head.rsplit_once(' ').map(|(parent, _)| parent);
+        }
+        false
+    };
+    Coverage {
+        missing: tree
+            .leaves
+            .iter()
+            .filter(|leaf| !listed(leaf))
+            .cloned()
+            .collect(),
+        stale: rows.stale,
     }
 }
 
@@ -137,6 +235,36 @@ fn report(commands: &[String], found: &Coverage) -> Vec<String> {
     out
 }
 
+/// Builds the report lines for the `docs/xtask.md` comparison.
+fn xtask_report(commands: &[String], found: &Coverage) -> Vec<String> {
+    let mut out = vec![
+        format!(
+            "\nFolio xtask-index coverage — {} leaf commands in xtask/src/main.rs, \
+             checked against {XTASK_MD}\n",
+            commands.len()
+        ),
+        format!(
+            "Commands with no {XTASK_MD} row (fails CI): {}",
+            found.missing.len()
+        ),
+    ];
+    for name in &found.missing {
+        out.push(format!(
+            "  cargo xtask {name} — no `cargo xtask {name}` row in {XTASK_MD}"
+        ));
+    }
+    out.push(format!(
+        "Rows that name no command (fails CI): {}",
+        found.stale.len()
+    ));
+    for (line, name) in &found.stale {
+        out.push(format!(
+            "  {XTASK_MD}:{line} — `cargo xtask {name}` is not a command in xtask/src/main.rs"
+        ));
+    }
+    out
+}
+
 /// Runs `cargo xtask audit audit-catalog-coverage`.
 pub fn run(args: Args) -> Result<ExitCode> {
     let Args {} = args;
@@ -146,8 +274,14 @@ pub fn run(args: Args) -> Result<ExitCode> {
     for line in report(&commands, &found) {
         println!("{line}");
     }
+    let page = read_repo_file(XTASK_MD)?;
+    let tree = command_tree();
+    let indexed = xtask_coverage(&tree, &page);
+    for line in xtask_report(&tree.leaves, &indexed) {
+        println!("{line}");
+    }
     Ok(crate::util::gate_exit(
-        found.missing.is_empty() && found.stale.is_empty(),
+        found == Coverage::default() && indexed == Coverage::default(),
     ))
 }
 
@@ -196,6 +330,76 @@ mod tests {
     fn the_real_catalog_is_complete() -> Result<()> {
         let readme = read_repo_file(README)?;
         assert_eq!(coverage(&audit_commands(), &readme), Coverage::default());
+        Ok(())
+    }
+
+    fn tree(leaves: &[&str], parents: &[&str]) -> CommandTree {
+        CommandTree {
+            leaves: names(leaves),
+            parents: names(parents),
+        }
+    }
+
+    #[test]
+    fn the_walk_covers_nested_commands() {
+        let tree = command_tree();
+        assert!(
+            tree.leaves
+                .iter()
+                .any(|c| c == "audit audit-catalog-coverage")
+        );
+        assert!(tree.leaves.iter().any(|c| c == "ci smoke scaffold"));
+        assert!(tree.leaves.iter().any(|c| c == "ci release image smoke"));
+        assert!(tree.parents.iter().any(|c| c == "ci release image"));
+        assert!(!tree.parents.iter().any(|c| c == "ci" || c == "audit"));
+        assert!(!tree.leaves.iter().any(|c| c.ends_with("help")));
+    }
+
+    #[test]
+    fn an_xtask_row_names_the_full_nested_path() {
+        let page = "| `cargo xtask ci smoke scaffold` | m | none |\n| `cargo xtask audit a` | m | none |\n";
+        let commands = tree(&["audit a", "audit b", "ci smoke scaffold"], &["ci smoke"]);
+        let found = xtask_coverage(&commands, page);
+        assert_eq!(found.missing, ["audit b"]);
+        assert!(found.stale.is_empty());
+    }
+
+    #[test]
+    fn a_parent_row_lists_each_leaf_below_it() {
+        let page = "| `cargo xtask ci release` | m | none |\n";
+        let commands = tree(
+            &["ci release build", "ci release image smoke", "ci other"],
+            &["ci release", "ci release image"],
+        );
+        assert_eq!(xtask_coverage(&commands, page).missing, ["ci other"]);
+    }
+
+    #[test]
+    fn a_group_name_alone_is_no_row() {
+        let page = "| `cargo xtask ci` | m | none |\n";
+        let found = xtask_coverage(&tree(&["ci other"], &[]), page);
+        assert_eq!(found.missing, ["ci other"]);
+        assert_eq!(found.stale, [(1, "ci".to_string())]);
+    }
+
+    #[test]
+    fn an_xtask_row_for_a_removed_command_is_stale() {
+        let page =
+            "Run `cargo xtask audit --help` first.\n| `cargo xtask perf gone` | m | none |\n";
+        let found = xtask_coverage(&tree(&["perf kept"], &[]), page);
+        assert_eq!(found.missing, ["perf kept"]);
+        assert_eq!(found.stale, [(2, "perf gone".to_string())]);
+        let lines = xtask_report(&names(&["perf kept"]), &found);
+        assert_eq!(
+            lines[4],
+            "  docs/xtask.md:2 — `cargo xtask perf gone` is not a command in xtask/src/main.rs"
+        );
+    }
+
+    #[test]
+    fn the_real_xtask_index_is_complete() -> Result<()> {
+        let page = read_repo_file(XTASK_MD)?;
+        assert_eq!(xtask_coverage(&command_tree(), &page), Coverage::default());
         Ok(())
     }
 }
