@@ -889,3 +889,18 @@ async fn retention_deletes_the_source_once_its_recorded_forks_end() {
     assert_eq!(purge_two_hours_on(&mut rt), 1, "a live fork pins nothing");
     assert_eq!(column(&path, live, "state").as_deref(), Some("RUNNING"));
 }
+
+/// Mirrors `retention_does_not_keep_the_source_of_a_quiet_live_fork`.
+#[tokio::test]
+async fn retention_does_not_keep_the_source_of_a_quiet_live_fork() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "quiet", "amount": 1 })).await;
+    let quiet = fork(&mut rt, source, request(ForkEffects::LiveQuiet));
+    assert_eq!(
+        purge_two_hours_on(&mut rt),
+        1,
+        "a quiet live fork pins nothing"
+    );
+    assert_eq!(column(&path, quiet, "state").as_deref(), Some("RUNNING"));
+}
