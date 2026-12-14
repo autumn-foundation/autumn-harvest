@@ -818,3 +818,158 @@ async fn an_anonymous_run_history_read_outside_dev_is_refused() {
         .await
         .assert_status(401);
 }
+
+/// Backfill a window of the schedule `id` with the body `body`.
+async fn backfill(client: &TestClient, id: &str, body: &Value) -> autumn_web::test::TestResponse {
+    client
+        .post(&format!("/harvest/admin/schedules/{id}/backfill"))
+        .json(body)
+        .send()
+        .await
+}
+
+/// The three daily slots of the first days of 2026.
+fn three_days() -> Value {
+    json!({ "from": "2026-01-01T00:00:00Z", "to": "2026-01-03T23:00:00Z" })
+}
+
+/// A backfill starts each missing slot and answers in the Postgres
+/// `ScheduleBackfillResponse` shape. Each run records the `backfill`
+/// origin, and the schedule shows its newest backfill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backfill_starts_the_missing_slots_in_the_postgres_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+    let id = daily(&client, "tick", &json!({ "overlap_policy": "allow_all" })).await;
+    let fresh: Value = client
+        .get(&format!("/harvest/admin/schedules/{id}"))
+        .send()
+        .await
+        .json();
+    assert_eq!(fresh["last_backfill"], Value::Null, "{fresh}");
+
+    let response = backfill(&client, &id, &three_days()).await;
+    response.assert_status(200);
+    let body: Value = response.json();
+    assert_eq!(body["status"], "complete", "{body}");
+    assert_eq!(body["schedule_id"], id.as_str());
+    assert_eq!(body["kind"], "workflow");
+    assert_eq!(body["name"], "tick");
+    assert_eq!(body["from"], "2026-01-01T00:00:00Z");
+    assert_eq!(body["to"], "2026-01-03T23:00:00Z");
+    assert_eq!(
+        body["planned_timestamps"],
+        json!([
+            "2026-01-01T09:00:00Z",
+            "2026-01-02T09:00:00Z",
+            "2026-01-03T09:00:00Z"
+        ])
+    );
+    assert_eq!(
+        (
+            &body["total"],
+            &body["dispatched"],
+            &body["skipped"],
+            &body["failed"]
+        ),
+        (&json!(3), &json!(3), &json!(0), &json!(0))
+    );
+    assert_eq!(body["skipped_reasons"], json!({}));
+    assert_eq!(body["partial_shard_failures"], json!([]));
+    assert!(body.get("paused_schedule_warning").is_none(), "{body}");
+
+    let again: Value = backfill(&client, &id, &three_days()).await.json();
+    assert_eq!(again["dispatched"], 0, "{again}");
+    assert_eq!(again["skipped_reasons"], json!({ "already_exists": 3 }));
+
+    let mut dry = three_days();
+    dry["dry_run"] = json!(true);
+    let projected: Value = backfill(&client, &id, &dry).await.json();
+    assert_eq!(projected["status"], "dry_run", "{projected}");
+    assert_eq!(projected["skipped_reasons"], json!({ "already_exists": 3 }));
+
+    let detail: Value = client
+        .get(&format!("/harvest/admin/schedules/{id}"))
+        .send()
+        .await
+        .json();
+    let last = &detail["last_backfill"];
+    assert_eq!(last["dry_run"], true, "{detail}");
+    assert_eq!(last["status"], "dry_run");
+    assert_eq!(last["total"], 3);
+    assert_eq!(last["from"], "2026-01-01T00:00:00Z");
+    for field in ["id", "actor", "skipped", "started_at", "completed_at"] {
+        assert!(last.get(field).is_some(), "{field}: {last}");
+    }
+    let listed: Value = client.get("/harvest/admin/schedules").send().await.json();
+    assert_eq!(listed[0]["last_backfill"]["dry_run"], true, "{listed}");
+
+    let runs: Value = client
+        .get(&format!(
+            "/harvest/admin/schedules/{id}/runs?origin=backfill"
+        ))
+        .send()
+        .await
+        .json();
+    let runs = runs["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert_eq!(runs[0]["nominal_fire_time"], "2026-01-03T09:00:00Z");
+}
+
+/// Each refusal keeps the Postgres status and message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backfill_refuses_as_postgres_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+    let id = daily(&client, "tick", &json!({})).await;
+
+    let reversed = backfill(
+        &client,
+        &id,
+        &json!({ "from": "2026-01-03T00:00:00Z", "to": "2026-01-01T00:00:00Z" }),
+    )
+    .await;
+    reversed.assert_status(400);
+    reversed.assert_body_contains("backfill 'to' must be at or after 'from'");
+    backfill(&client, "not-a-uuid", &three_days())
+        .await
+        .assert_status(400);
+    backfill(&client, &uuid::Uuid::new_v4().to_string(), &three_days())
+        .await
+        .assert_status(404);
+    let mut capped = three_days();
+    capped["max_count"] = json!(1);
+    let too_many = backfill(&client, &id, &capped).await;
+    too_many.assert_status(400);
+    too_many.assert_body_contains("backfill window contains more than 1 timestamps");
+
+    client
+        .post(&format!("/harvest/admin/schedules/{id}/pause"))
+        .send()
+        .await
+        .assert_ok();
+    let paused = backfill(&client, &id, &three_days()).await;
+    paused.assert_status(400);
+    paused.assert_body_contains("pass include_paused=true");
+    let mut forced = three_days();
+    forced["include_paused"] = json!(true);
+    let body: Value = backfill(&client, &id, &forced).await.json();
+    assert_eq!(body["dispatched"], 1, "the run limit holds: {body}");
+    assert_eq!(body["skipped_reasons"], json!({ "max_active_runs": 2 }));
+
+    let bounded = daily(
+        &client,
+        "tock",
+        &json!({ "overlap_policy": "allow_all", "max_runs": 1 }),
+    )
+    .await;
+    let spent: Value = backfill(&client, &bounded, &three_days()).await.json();
+    assert_eq!(
+        spent["skipped_reasons"],
+        json!({ "max_runs_exhausted": 2 }),
+        "{spent}"
+    );
+    let exhausted = backfill(&client, &bounded, &three_days()).await;
+    exhausted.assert_status(409);
+    exhausted.assert_body_contains("is exhausted (end_at or max_runs reached)");
+}

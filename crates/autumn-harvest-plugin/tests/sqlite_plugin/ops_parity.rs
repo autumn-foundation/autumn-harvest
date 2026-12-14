@@ -193,8 +193,9 @@ async fn an_api_schedule_round_trips_through_the_admin_routes() {
     assert_eq!(schedules(&client).await, Vec::<Value>::new());
 }
 
-/// Each refusal is loud: a bad id, an unknown workflow, a field that this
-/// backend cannot honour, and a route that is not ported.
+/// Each refusal is loud: a bad id, an unknown workflow, and a field that
+/// this backend cannot honour. A backfill with no window is a client error,
+/// as on Postgres.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_schedule_routes_refuse_what_sqlite_cannot_honour() {
     let dir = tempfile::tempdir().unwrap();
@@ -248,8 +249,8 @@ async fn the_schedule_routes_refuse_what_sqlite_cannot_honour() {
         .json(&json!({}))
         .send()
         .await;
-    backfill.assert_status(501);
-    backfill.assert_body_contains("issues/2466");
+    let status = backfill.status.as_u16();
+    assert!((400..500).contains(&status), "{status}");
 }
 
 /// `GET` shows the stored jitter of an API schedule. A five-field cron gets
