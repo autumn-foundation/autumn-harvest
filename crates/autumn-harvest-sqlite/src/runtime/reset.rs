@@ -192,13 +192,7 @@ impl SqliteRuntime {
         self.seal_if_overdue(exec)?;
         let checked = check_reset(&self.conn, exec, request)?;
         let mut plan = checked.plan;
-        let open = stored::open_work(&self.conn, exec)?;
-        plan.source_tasks_to_cancel = open.tasks.saturating_add(open.external);
-        plan.source_timers_to_remove = open.timers;
-        match checked.request.signal_reapply {
-            ResetSignalReapplyPolicy::Drop => plan.source_signals_to_drop = open.signals,
-            ResetSignalReapplyPolicy::Buffer => plan.source_signals_to_buffer = open.signals,
-        }
+        count_open_work(&self.conn, exec, checked.request.signal_reapply, &mut plan)?;
         Ok(plan)
     }
 
@@ -501,6 +495,18 @@ pub(super) fn resolve_batch_one(
             }));
         }
     };
+    count_open_work(conn, exec, signal_reapply, &mut plan)?;
+    Ok(Ok((resolved, plan)))
+}
+
+/// Add the open work of `exec` to `plan`: the tasks to cancel, the timers
+/// to remove, and the signals to drop or to copy.
+fn count_open_work(
+    conn: &rusqlite::Connection,
+    exec: ExecutionId,
+    signal_reapply: ResetSignalReapplyPolicy,
+    plan: &mut ResetPlan,
+) -> SqliteResult<()> {
     let open = stored::open_work(conn, exec)?;
     plan.source_tasks_to_cancel = open.tasks.saturating_add(open.external);
     plan.source_timers_to_remove = open.timers;
@@ -508,5 +514,5 @@ pub(super) fn resolve_batch_one(
         ResetSignalReapplyPolicy::Drop => plan.source_signals_to_drop = open.signals,
         ResetSignalReapplyPolicy::Buffer => plan.source_signals_to_buffer = open.signals,
     }
-    Ok(Ok((resolved, plan)))
+    Ok(())
 }
