@@ -177,8 +177,8 @@ impl SqliteRuntime {
     /// Plan a reset of `exec` and write nothing.
     ///
     /// The checks are those of [`reset`](Self::reset). The plan also counts
-    /// the open work of the source: the tasks to cancel, the timers to
-    /// remove, and the signals to drop or to copy.
+    /// the open work of the source. That is the tasks to cancel, the timers
+    /// to remove, and the signals to drop or to copy.
     ///
     /// # Errors
     ///
