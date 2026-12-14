@@ -125,6 +125,27 @@ same history, so both export the basis the same way. A later phase that
 proves a class adds its own field. The canonical ledger encoding (#3074)
 starts with a version tag, so that field does not change an old link.
 
+**As built (#3071).** `autumn_harvest::write_ledger` holds the record. It
+builds without the `db` feature, and both backends store its one shape.
+
+- `WriteLedgerEntry` is one resolved step. Its step is `call`,
+  `compensation`, `timeout` or `cancel`. Only a `call` step carries the
+  input and output digests.
+- A code is a `LedgerCode`: 1 to 64 bytes of `a-z`, `0-9`, `_`, `.`, `:`
+  and `-`. A tool name and a call id are a `LedgerId`. Each checks itself
+  on build and on decode.
+- A list holds at most 16 entries. The agent mapping keeps the first 16
+  and sets `truncated`. A tool code that fails the check records its kind
+  with a `null` code.
+- `WriteLedgerRecord` is an OCSF 1.10 `API Activity` event (class 6003,
+  activity `Other`) with the `ai_operation` profile. Its extension
+  `harvest_write_ledger` holds the entry and the `LedgerStamp`.
+- Each top-level OCSF field is a projection of the extension.
+  `WriteLedgerRecord::check` refuses a decoded record whose two halves
+  differ. Each unset field serializes as `null`.
+- The waiver field holds the waiver kind only, because history records no
+  more. The agent maps its types to codes in `reversibility/ledger.rs`.
+
 ### 5.2 Storage
 
 `audit_export` streams `harvest_audit_log` only

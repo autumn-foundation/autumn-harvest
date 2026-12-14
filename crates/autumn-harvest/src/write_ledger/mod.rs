@@ -1,0 +1,85 @@
+//! The write ledger record and its OCSF shape (issue #3071, epic #2972).
+//!
+//! The write ledger is the opt-in evidence of agent writes for an auditor.
+//! Phase 5 record section 5.1 holds its rules. This module is pure: it has
+//! no database code and builds without the `db` feature. The Postgres store
+//! and the SQLite store both keep a [`WriteLedgerEntry`], so each backend
+//! stores and exports one shape.
+//!
+//! - A [`WriteLedgerEntry`] is one resolved tool step. It holds codes, ids,
+//!   times and keyed digests only. It holds no payload and no plain hash of
+//!   a value (R29). [`crate::ledger_digest`] computes each digest.
+//! - Each code is a [`LedgerCode`] and each id is a [`LedgerId`]. Each type
+//!   checks its length and its charset when it is built and when it is
+//!   decoded. Each list holds at most [`MAX_LEDGER_TAGS`] entries.
+//! - The agent crate maps its own types to codes. Core keeps only the
+//!   outcome codes that the OCSF status reads, such as [`OUTCOME_EFFECT`].
+//! - A [`WriteLedgerRecord`] is the exported form: an OCSF `API Activity`
+//!   event with the `ai_operation` profile. Class, residue and waiver sit
+//!   in the `harvest_write_ledger` extension, beside the [`LedgerStamp`].
+//! - Each unset field serializes as `null`, and each empty list as `[]`.
+//! - The record has no `proven_at` and no `canary_id` (issue #3069). A class
+//!   carries the kind of its recorded basis only.
+//!
+//! The canonical chain bytes and the chain fold belong to issue #3074.
+
+mod code;
+mod entry;
+mod ocsf;
+
+#[cfg(test)]
+mod tests;
+
+pub use code::{
+    LedgerCode, LedgerCodes, LedgerId, LedgerTag, LedgerTags, MAX_LEDGER_CODE_BYTES,
+    MAX_LEDGER_ID_BYTES, MAX_LEDGER_TAGS,
+};
+pub use entry::{LedgerCallRef, LedgerClass, LedgerStep, LedgerUnknown, WriteLedgerEntry};
+pub use ocsf::{
+    LedgerStamp, OCSF_ACTIVITY_OTHER, OCSF_CATEGORY_APPLICATION_ACTIVITY, OCSF_CLASS_API_ACTIVITY,
+    OCSF_PROFILE_AI_OPERATION, OCSF_VERSION, OUTCOME_AWAITING_AUTHORIZATION, OUTCOME_EFFECT,
+    OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN, WRITE_LEDGER_EXTENSION, WRITE_LEDGER_EXTENSION_UID,
+    WRITE_LEDGER_EXTENSION_VERSION, WRITE_LEDGER_STREAM, WriteLedgerRecord,
+};
+
+/// The digest role of the tool input of a call.
+pub const ROLE_TOOL_ARGS: &str = "tool_args";
+
+/// The digest role of the tool result of a call.
+pub const ROLE_TOOL_RESULT: &str = "tool_result";
+
+/// Why a ledger value or record is not valid.
+///
+/// No variant carries the refused text, so an error never leaks a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteLedgerError {
+    /// A code is empty or longer than [`MAX_LEDGER_CODE_BYTES`].
+    #[error("a ledger code must be 1 to {MAX_LEDGER_CODE_BYTES} bytes, not {0}")]
+    CodeLength(usize),
+    /// A code holds a byte outside `a-z`, `0-9`, `_`, `.`, `:` and `-`.
+    #[error("a ledger code holds only a-z, 0-9, _, ., : and -")]
+    CodeCharset,
+    /// An id is empty or longer than [`MAX_LEDGER_ID_BYTES`].
+    #[error("a ledger id must be 1 to {MAX_LEDGER_ID_BYTES} bytes, not {0}")]
+    IdLength(usize),
+    /// An id holds a byte outside ASCII letters, digits, `_`, `.`, `:`, `/`
+    /// and `-`.
+    #[error("a ledger id holds only ASCII letters, digits, _, ., :, / and -")]
+    IdCharset,
+    /// A list holds more than [`MAX_LEDGER_TAGS`] entries.
+    #[error("a ledger list holds at most {MAX_LEDGER_TAGS} entries, not {0}")]
+    TooMany(usize),
+    /// A step other than `call` carries a digest.
+    #[error("only a call step carries a digest")]
+    DigestOnCodeOnlyStep,
+    /// A shard is negative.
+    #[error("a ledger shard must not be negative, not {0}")]
+    Shard(i32),
+    /// A seq is below 1.
+    #[error("a ledger seq starts at 1, not {0}")]
+    Seq(i64),
+    /// A top-level OCSF field disagrees with the extension.
+    #[error("an OCSF field of the record disagrees with its extension")]
+    Projection,
+}

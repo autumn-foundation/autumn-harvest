@@ -721,6 +721,8 @@ pub mod worker_outlier;
 pub mod workers;
 /// The operator override of a workflow retry policy (issue #2409).
 pub mod workflow_retry;
+/// The write ledger record and its OCSF shape (issue #3071).
+pub mod write_ledger;
 
 pub use adaptive_limit::AdaptiveLimitConfig;
 pub use admission_gate::{

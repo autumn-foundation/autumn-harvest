@@ -102,6 +102,9 @@ pub enum LedgerDigestError {
     /// A stored sealed key is not exactly [`SEALED_LEDGER_KEY_BYTES`] long.
     #[error("a sealed ledger key must be {SEALED_LEDGER_KEY_BYTES} bytes, not {0}")]
     SealedKeyLength(usize),
+    /// A digest text is not 64 lowercase hex characters (issue #3071).
+    #[error("a ledger digest text must be 64 lowercase hex characters")]
+    DigestHex,
 }
 
 /// The name of the field that a digest covers, such as `tool_args`.
@@ -322,12 +325,68 @@ impl LedgerDigest {
     /// The digest as 64 lowercase hex characters.
     #[must_use]
     pub fn to_hex(&self) -> String {
-        let mut text = String::with_capacity(LEDGER_DIGEST_BYTES * 2);
-        for byte in self.0 {
-            text.push(char::from(HEX[usize::from(byte >> 4)]));
-            text.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-        text
+        encode_hex32(&self.0)
+    }
+
+    /// Read a digest from 64 lowercase hex characters (issue #3071).
+    ///
+    /// The export writes this form. An uppercase digit is refused, so one
+    /// digest has one text.
+    ///
+    /// # Errors
+    ///
+    /// [`LedgerDigestError::DigestHex`] when `text` has another form.
+    pub fn from_hex(text: &str) -> Result<Self, LedgerDigestError> {
+        decode_hex32(text)
+            .map(Self)
+            .ok_or(LedgerDigestError::DigestHex)
+    }
+}
+
+impl serde::Serialize for LedgerDigest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LedgerDigest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        Self::from_hex(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The 64 lowercase hex characters of 32 bytes.
+pub(crate) fn encode_hex32(bytes: &[u8; 32]) -> String {
+    let mut text = String::with_capacity(64);
+    for byte in bytes {
+        text.push(char::from(HEX[usize::from(byte >> 4)]));
+        text.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    text
+}
+
+/// The 32 bytes of exactly 64 lowercase hex characters, or `None`.
+pub(crate) fn decode_hex32(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        let high = hex_value(digits[index * 2])?;
+        let low = hex_value(digits[index * 2 + 1])?;
+        *byte = (high << 4) | low;
+    }
+    Some(out)
+}
+
+/// The value of one lowercase hex digit, or `None`.
+const fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
     }
 }
 
