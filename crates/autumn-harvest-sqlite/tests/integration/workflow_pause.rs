@@ -630,10 +630,103 @@ async fn resume_shifts_a_pending_task_by_the_pause_span() {
         task_column(&path, exec, "schedule_to_start_at"),
         Some(T0 + 60_000)
     );
+    // The pause held the task, so its due time moves with the credit, as a
+    // dispatch hold moves it. It stays at the resume, so the task stays
+    // claimable.
+    assert_eq!(task_column(&path, exec, "run_at"), Some(T0 + 40_000));
+}
+
+/// A workflow pause and an activity hold that overlap credit the overlap
+/// twice, as two dispatch holds do. Each credit starts from where the last
+/// one left the task. So the start deadline never passes the resume plus
+/// the budget, in either resume order.
+#[tokio::test]
+async fn an_overlapping_activity_hold_stays_inside_the_start_budget() {
+    for workflow_first in [true, false] {
+        let (_dir, path) = temp_db();
+        let mut f = Fixture::open(&path);
+        let exec = f.rt.start_workflow("runs_bounded", json!(4)).unwrap();
+        // A pending task with a 10 s start budget and a 600 s total deadline.
+        {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute(
+                "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, \
+                 queue, state, attempt, run_at, seq, scheduled_at, schedule_to_close_at, \
+                 schedule_to_start_at, defaults_frozen) \
+                 VALUES ('t1', ?1, 'a1', 'bounded_step', '4', 'default', 'PENDING', 0, ?2, \
+                 0, ?2, ?3, ?4, 1)",
+                rusqlite::params![exec.to_string(), T0, T0 + 600_000, T0 + 10_000],
+            )
+            .unwrap();
+        }
+        f.at(1_000);
+        f.rt.pause_workflow(exec, None, "ops").unwrap();
+        f.rt.pause_activity("bounded_step", "hold", "ops").unwrap();
+
+        f.at(21_000);
+        if workflow_first {
+            f.rt.resume_workflow(exec, "ops").unwrap();
+        } else {
+            f.rt.resume_activity("bounded_step").unwrap();
+        }
+        assert_eq!(
+            task_column(&path, exec, "schedule_to_start_at"),
+            Some(T0 + 30_000),
+            "the first resume credits 20 s"
+        );
+
+        f.at(31_000);
+        if workflow_first {
+            f.rt.resume_activity("bounded_step").unwrap();
+        } else {
+            f.rt.resume_workflow(exec, "ops").unwrap();
+        }
+        assert_eq!(
+            task_column(&path, exec, "schedule_to_start_at"),
+            Some(T0 + 41_000),
+            "workflow first: {workflow_first}"
+        );
+        assert_eq!(task_column(&path, exec, "run_at"), Some(T0 + 31_000));
+    }
+}
+
+/// A task that is not due at the resume was never held. Its start budget
+/// and its due time do not move. Its total deadline moves by the span.
+#[tokio::test]
+async fn resume_does_not_credit_a_task_that_is_not_due() {
+    let (_dir, path) = temp_db();
+    let mut f = Fixture::open(&path);
+    let exec = f.rt.start_workflow("runs_bounded", json!(4)).unwrap();
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute(
+            "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, \
+             queue, state, attempt, run_at, seq, scheduled_at, schedule_to_close_at, \
+             schedule_to_start_at, defaults_frozen) \
+             VALUES ('t1', ?1, 'a1', 'bounded_step', '4', 'default', 'PENDING', 1, ?2, 0, ?3, \
+             ?4, ?5, 1)",
+            rusqlite::params![
+                exec.to_string(),
+                T0 + 100_000,
+                T0,
+                T0 + 600_000,
+                T0 + 110_000
+            ],
+        )
+        .unwrap();
+    }
+    f.at(5_000);
+    f.rt.pause_workflow(exec, None, "ops").unwrap();
+    f.at(45_000);
+    f.rt.resume_workflow(exec, "ops").unwrap();
+    assert_eq!(task_column(&path, exec, "run_at"), Some(T0 + 100_000));
     assert_eq!(
-        task_column(&path, exec, "run_at"),
-        Some(T0),
-        "the claim order stays"
+        task_column(&path, exec, "schedule_to_start_at"),
+        Some(T0 + 110_000)
+    );
+    assert_eq!(
+        task_column(&path, exec, "schedule_to_close_at"),
+        Some(T0 + 640_000)
     );
 }
 
