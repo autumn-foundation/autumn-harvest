@@ -195,16 +195,15 @@ impl SqliteRuntime {
     ///
     /// - A paused schedule starts no run, unless `force` is `true`. A force
     ///   keeps the pause.
-    /// - `overlap` overrides the stored policy for this call. Under `skip`, a
-    ///   schedule at its run limit starts no run.
+    /// - `overlap` overrides the stored policy for this call. Only under
+    ///   `skip` does a schedule at its run limit start no run, as on
+    ///   Postgres. A trigger cancels no other run.
     /// - The start throttle takes a token. With none free, it holds the run
     ///   and the call returns [`ScheduleTrigger::Deferred`].
     ///
     /// # Errors
     ///
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
-    /// - [`SqliteError::Unsupported`]: `overlap` is not `Skip` or `AllowAll`.
-    ///   Nothing is written.
     /// - [`SqliteError::UnknownWorkflow`]: the workflow is not registered.
     /// - [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`]: a stored value
     ///   does not parse, or the write fails.
@@ -214,9 +213,6 @@ impl SqliteRuntime {
         force: bool,
         overlap: Option<OverlapPolicy>,
     ) -> SqliteResult<ScheduleTrigger> {
-        if let Some(policy) = overlap {
-            schedule::check_trigger_policy(policy)?;
-        }
         let now = (self.now_fn)().as_millisecond();
         let config = self.start_config(workflow_name, now)?;
         let cap = self.input_cap(workflow_name);
@@ -229,7 +225,7 @@ impl SqliteRuntime {
         }
         let workflow_id = schedule::manual_workflow_id(workflow_name, now);
         let policy = overlap.unwrap_or(manual.overlap_policy);
-        if policy != OverlapPolicy::AllowAll
+        if policy == OverlapPolicy::Skip
             && schedule::active_runs(&tx, workflow_name, now)? >= manual.max_active_runs
         {
             return Ok(ScheduleTrigger::SkippedOverlap { workflow_id });

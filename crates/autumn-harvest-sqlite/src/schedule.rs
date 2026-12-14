@@ -1379,17 +1379,6 @@ pub fn manual_workflow_id(workflow_name: &str, now: i64) -> String {
     )
 }
 
-/// Refuse a trigger overlap policy that this backend cannot honor.
-pub fn check_trigger_policy(policy: OverlapPolicy) -> SqliteResult<()> {
-    if matches!(policy, OverlapPolicy::Skip | OverlapPolicy::AllowAll) {
-        return Ok(());
-    }
-    Err(SqliteError::Unsupported(format!(
-        "overlap_policy {} — the sqlite backend supports skip and allow_all (issue #2466)",
-        policy.as_str()
-    )))
-}
-
 /// The `workflow_id` of the run of one slot. It mirrors the Postgres form
 /// `sched:<schedule id>:<workflow>:<seconds>`. The workflow name is the key
 /// here, so it stands for the schedule id.
