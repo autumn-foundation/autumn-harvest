@@ -1240,3 +1240,37 @@ async fn a_settle_in_a_pause_loses_to_a_deadline_that_passed_before_it() {
     );
     assert_replays(rt.load_history(exec).unwrap()).await;
 }
+
+#[tokio::test]
+async fn an_extension_in_a_pause_is_accepted_as_on_postgres() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    clock.set(T0 + 1);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    // Past the unshifted deadline, the extension still counts.
+    clock.set(T0 + 20);
+    rt.extend_external_deadline(token, Duration::from_secs(30))
+        .unwrap();
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].state, ExternalTaskState::Pending);
+    assert_eq!(row[0].deadline_at, at(T0 + 50));
+
+    // The resume shifts the new deadline by the whole pause span.
+    clock.set(T0 + 21);
+    rt.resume_workflow(exec, "ops").unwrap();
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].deadline_at, at(T0 + 70));
+    assert!(rt.complete_external(token, json!(2)).unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("ok:2")),
+        "{state:?}"
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
