@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use autumn_harvest::{DagInfo, UpdateHandlerInfo, WorkflowInfo};
+use autumn_harvest::{DagInfo, McpHints, UpdateHandlerInfo, WorkflowInfo};
 use autumn_web::reexports::axum;
 use axum::extract::{Path, Query};
 use axum::{Extension, Json};
@@ -93,6 +93,13 @@ pub struct McpWorkflowDescriptor {
     /// DAG regains its `signal_{dag}` tool so an agent can unblock a gate; an
     /// activity-only DAG suppresses it.
     pub consumes_signals: bool,
+    /// The MCP export hints of the workflow, from `WorkflowInfo::mcp_hints`
+    /// (issue #3065). Only the MCP Tasks route publishes them. A DAG always
+    /// carries [`McpHints::DEFAULT`], so its start shows only the defaults.
+    /// The workflow-tool route publishes what autumn-web emits, so it
+    /// ignores this field. Section 5.2 of `docs/design/DESIGN-2972-4-mcp.md`
+    /// holds the rules.
+    pub mcp_hints: McpHints,
 }
 
 /// Which member of the per-workflow tool set a [`ToolRouteSpec`] describes.
@@ -389,6 +396,14 @@ fn collect_descriptors_by(
             updates: wf_updates,
             is_dag,
             consumes_signals: signal_dag_names.contains(info.name),
+            // A DAG start has no declared hints. The shadow `WorkflowInfo`
+            // already holds the default. The check also covers a hand-built
+            // `WorkflowInfo` that shares a DAG name.
+            mcp_hints: if is_dag {
+                McpHints::DEFAULT
+            } else {
+                info.mcp_hints
+            },
         };
         // Two differently-named workflows, or a workflow and a sibling's
         // update, can generate the SAME operation id. Example: the start tool
@@ -2076,6 +2091,7 @@ mod tests {
             }],
             is_dag: false,
             consumes_signals: false,
+            mcp_hints: McpHints::DEFAULT,
         };
         let specs = tool_route_specs("/api/harvest/mcp", &descriptor);
 
@@ -2168,6 +2184,7 @@ mod tests {
             updates: vec![],
             is_dag: false,
             consumes_signals: false,
+            mcp_hints: McpHints::DEFAULT,
         };
         let specs = tool_route_specs("/x", &descriptor);
         assert_eq!(specs.len(), 4, "start/status/signal/watch — no updates");
@@ -2183,6 +2200,7 @@ mod tests {
             updates: vec![],
             is_dag: true,
             consumes_signals: false,
+            mcp_hints: McpHints::DEFAULT,
         };
         let specs = tool_route_specs("/api/harvest/mcp", &descriptor);
 
@@ -2216,6 +2234,7 @@ mod tests {
             updates: vec![],
             is_dag: true,
             consumes_signals: false,
+            mcp_hints: McpHints::DEFAULT,
         };
         assert_eq!(
             tool_operation_ids(&descriptor),
@@ -2246,6 +2265,34 @@ mod tests {
             .find(|d| d.name == "order_flow")
             .expect("order_flow must be exposed");
         assert!(!workflow.is_dag);
+    }
+
+    /// Issue #3065: the descriptor carries the export hints of a workflow. A
+    /// DAG start keeps the default, even when its `WorkflowInfo` has hints.
+    #[test]
+    fn collect_descriptors_carries_the_mcp_hints_and_not_for_a_dag() {
+        let hints = McpHints::DEFAULT
+            .with_reversibility(autumn_harvest::McpReversibility::Residue)
+            .with_additive_only(true)
+            .with_idempotent(true);
+        let descriptors = collect_descriptors(
+            &[
+                wf("daily_etl", true).with_mcp_hints(hints),
+                wf("order_flow", true).with_mcp_hints(hints),
+                wf("plain_flow", true),
+            ],
+            &[],
+            &[dag_info("daily_etl", true)],
+        );
+        let by_name = |name: &str| {
+            descriptors
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| d.mcp_hints)
+        };
+        assert_eq!(by_name("order_flow"), Some(hints));
+        assert_eq!(by_name("plain_flow"), Some(McpHints::DEFAULT));
+        assert_eq!(by_name("daily_etl"), Some(McpHints::DEFAULT));
     }
 
     /// Issue #746: a DAG with at least one signal-gate node regains its

@@ -52,6 +52,9 @@ pub const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
 pub const CLIENT_CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
 /// The `_meta` key that carries a start key when the client sets no header.
 pub const START_KEY_META: &str = "io.autumn-harvest/idempotencyKey";
+/// The `_meta` key of a start tool that carries its declared reversibility
+/// class (issue #3065). A tool whose workflow declares no class sends no key.
+pub const REVERSIBILITY_META: &str = "io.autumn-harvest/reversibility";
 /// JSON-RPC error code for a missing client capability.
 pub const MISSING_CLIENT_CAPABILITY: i64 = -32021;
 /// The poll interval sent with each task.
@@ -823,6 +826,8 @@ struct TaskTool {
     workflow: &'static str,
     description: String,
     input_schema: Value,
+    /// The export hints of the workflow (issue #3065).
+    hints: autumn_harvest::McpHints,
 }
 
 /// The most runs whose signal waits [`TaskCatalog`] keeps.
@@ -872,6 +877,7 @@ impl TaskCatalog {
                             "$defs": {component: rebase_refs(body_schema, &root)},
                         })
                     },
+                    hints: d.mcp_hints,
                 }
             })
             .collect();
@@ -1262,15 +1268,35 @@ fn tools_list(catalog: &TaskCatalog) -> Value {
         .tools
         .iter()
         .map(|tool| {
-            json!({
+            let mut entry = json!({
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": tool.input_schema,
-                "annotations": {"readOnlyHint": false},
-            })
+                "annotations": annotations(tool.hints),
+            });
+            if let Some(class) = tool.hints.reversibility {
+                entry["_meta"] = json!({REVERSIBILITY_META: class.as_str()});
+            }
+            entry
         })
         .collect();
     cacheable(json!({"tools": tools}))
+}
+
+/// The MCP annotations of a start tool (issue #3065).
+///
+/// Every hint is a literal, so a client that does not know the MCP defaults
+/// still reads a conservative tool. A start always writes, so `readOnlyHint`
+/// is `false`. `destructiveHint` is `true` unless the workflow declares
+/// `additive_only`. `idempotentHint` is `false` unless it declares
+/// `idempotent`. The class is a claim that no analyser proves, so it sets
+/// neither hint. It goes to [`REVERSIBILITY_META`] only.
+fn annotations(hints: autumn_harvest::McpHints) -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": !hints.additive_only,
+        "idempotentHint": hints.idempotent,
+    })
 }
 
 /// Read a delegated handler response as status plus JSON body.
@@ -2918,6 +2944,7 @@ mod tests {
             updates: Vec::new(),
             is_dag,
             consumes_signals: false,
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
         }
     }
 

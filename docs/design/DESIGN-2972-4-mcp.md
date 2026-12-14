@@ -471,6 +471,25 @@ today.
 - `McpWorkflowDescriptor` does not carry the hints yet. #3065 adds them to
   the descriptor and to the Tasks route.
 
+**As built (#3065).**
+
+- `McpWorkflowDescriptor::mcp_hints` carries the hints. `collect_descriptors`
+  reads `WorkflowInfo::mcp_hints`. A DAG descriptor always gets
+  `McpHints::DEFAULT`, even when a hand-built `WorkflowInfo` of the same name
+  has hints.
+- The Tasks route copies the hints into its `TaskTool`. Each `start_{wf}` in
+  `tools/list` sends `readOnlyHint: false`, `destructiveHint` and
+  `idempotentHint` as literals. `destructiveHint` is `!additive_only`, and
+  `idempotentHint` is `idempotent`. The class sets neither hint.
+- A declared class adds `_meta` with one key,
+  `io.autumn-harvest/reversibility` (`mcp_tasks::REVERSIBILITY_META`). Its
+  value is the wire name. A tool with no class sends no `_meta` object.
+- The workflow-tool route ignores the field. #3066 asserts its absence.
+- The route sends no SQL and adds no `WorkflowEvent` variant, migration or
+  patch id. Only the `tools/list` bytes of the Tasks route change.
+- `docs/mcp-tools.md` documents the hints under "Export hints (issue
+  #3065)" in its Tasks section.
+
 ## 6. Replay and upgrade
 
 Phase 4 adds no new `WorkflowEvent` variant, no writer of `harvest_events`

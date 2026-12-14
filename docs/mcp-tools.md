@@ -227,11 +227,15 @@ An already-terminal run yields the result frame immediately.
 - **Annotations.** Read tools (`_status`) carry `readOnlyHint: true`; the
   mutating tools carry `readOnlyHint: false`. Known gap: the mutating
   workflow tools carry no literal `destructiveHint`. autumn-web (still as of
-  0.8) derives it from the HTTP verb unless a route carries an
+  0.11.0) derives it from the HTTP verb unless a route carries an
   `#[agent_operable]` authority grant. Without a grant, only DELETE routes
   get `destructiveHint: true`. The generated tool routes are POST and attach
   no grant: `ApiDoc::agent_authority` stays `None`. A `compensable` or
-  `irreversible` grant would emit the hint.
+  `irreversible` grant would emit the hint. MCP reads a missing
+  `destructiveHint` as `true`, so the gap fails safe. The
+  [MCP Tasks route](#export-hints-issue-3065) emits both hints and the
+  declared class
+  ([question 27](design/DESIGN-2972-4-mcp.md#11-open-questions)).
 - **Auth principal.** `tools/call` forwards the caller's credentials
   (authorization/cookie headers, resolved client identity) into the replayed
   in-process request, so the tools run under the same authenticated principal
@@ -282,7 +286,7 @@ route does not need `mcp_tools()` or `mount_mcp`.
 |---|---|
 | `initialize`, `server/discover` | Advertise `capabilities.extensions["io.modelcontextprotocol/tasks"]`. A 2025 `initialize` does not get it. |
 | `ping` | Answer an empty result. |
-| `tools/list` | One `start_{wf}` tool for each MCP workflow. Its `inputSchema` is the same as on `/mcp`. |
+| `tools/list` | One `start_{wf}` tool for each MCP workflow. Its `inputSchema` is the same as on `/mcp`. Its annotations follow the [export hints](#export-hints-issue-3065). |
 | `tools/call` | Start the run. A client that declares the extension gets a `CreateTaskResult` (`resultType: "task"`). Any other client gets the plain start handle. |
 | `tasks/get` | Read the run and return the `DetailedTask`. |
 | `tasks/update` | Deliver each `accept` answer as a signal. |
@@ -418,6 +422,43 @@ these layers can read, answer or cancel a task whose id it knows, as with
 the `signal_{wf}` tool. The id is unguessable, but the management API shows
 it. Two callers with mutate rights on one run can also block each other's
 answers, for example with a signal that claims the next input key.
+
+### Export hints (issue #3065)
+
+Each `start_{wf}` tool in the `tools/list` result of this route carries
+three literal annotations. Three optional arguments of `#[workflow(mcp)]`
+set them:
+
+```rust
+#[workflow(mcp, reversibility = "residue", additive_only, idempotent)]
+async fn add_member(ctx: &WorkflowContext, request: AddMember) -> Result<(), String> { … }
+```
+
+| Field | With no argument | Changed only by |
+|---|---|---|
+| `annotations.readOnlyHint` | `false` | nothing: a start always writes |
+| `annotations.destructiveHint` | `true` | `additive_only`, which gives `false` |
+| `annotations.idempotentHint` | `false` | `idempotent`, which gives `true` |
+| `_meta["io.autumn-harvest/reversibility"]` | not sent | `reversibility`, which sends `clean`, `residue` or `irreversible` |
+
+- `additive_only` means that a start never overwrites or deletes existing
+  data. That is what MCP means by `destructiveHint: false`.
+- `idempotent` means that a repeated start with the same input has no
+  effect beyond the first start.
+- The class is a claim of the workflow author, and no analyser proves it.
+  So it sets neither hint. A `clean` workflow can overwrite data and restore
+  it, so the class does not prove `additive_only`. A compensable workflow
+  can create a new object on each start, so the class does not prove
+  `idempotent` either.
+- A client that does not read the `_meta` key sees only the hints. A tool
+  with no class sends no `_meta` object.
+- Each flag is bare or a boolean literal. The macro refuses each argument
+  without `mcp`, a second copy, and a class outside the three.
+- A DAG is not on this route, and it declares no hints.
+- The workflow-tool route on `/mcp` does not emit these hints. autumn-web
+  builds its annotations, so each `start_{wf}` there carries `title` and
+  `readOnlyHint: false` only. See
+  [question 27](design/DESIGN-2972-4-mcp.md#11-open-questions).
 
 ## Calling a remote MCP task (issue #2006)
 
