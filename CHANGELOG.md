@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **SQLite `max_active_runs` counts direct starts (issue #2951).** A run that `start_workflow` or the start route started now fills a slot of the schedule of its type, as on Postgres. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.18.
+
+- **The sandbox pivot runs the code in a PID namespace (issue #3082).** `FsIsolation::Pivot` gives each run a private `/proc`, so `/proc/self/exe` works for rustup, `rustc` and `ps`. A host that refuses a PID namespace fails the run closed. Under a non-root worker, the process limit adds two. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.19.
+
+- **A rate limit burst below one token is refused (issue #2937).** Such a bucket never admitted a task. A declared `max_input_bytes` now also raises the input cap of the workflow context on Postgres. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.20.
+
 - **The batch claim is on by default, and a single claim sends a lean statement first (follows issues #2693 and #2680, PR #2809).** A claim loop takes up to 8 rows in one statement (`builder::DEFAULT_CLAIM_BATCH_MAX`). A claim of one row sends a lean claim statement in front of the window statement, and takes the same row. `with_claim_batch_max(1)` and `with_claim_lean(false)` restore the 0.11.0 claim. The slot gauges and `in_flight_count` no longer count the permits that a poll holds. `CHANGELOG.md` `[0.11.0]` said that the batch claim was off by default. That held for 0.11.0 only. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.3 and §1.4, [`docs/performance-claim-batch.md`](docs/performance-claim-batch.md) and [`docs/performance-claim-lean-tier.md`](docs/performance-claim-lean-tier.md).
 
 - **Agent answers move to their own routes (issue #2972).** Seven signal prefixes are reserved, such as `tool_approval:` and `tool_authorization:`. Each generic signal ingress refuses them with `403` `reserved_signal_namespace`. The answer routes `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` deliver an answer under the answer grant, for the kinds `approval`, `authorization`, `reconcile` (issue #3029), `demotion` (issue #3005) and `undo` (issue #3045). `harvest agents answer` and Vantage use them. The workflow type `agent_compensation` and the key prefix `agent_answer:` are reserved too. See [`docs/upgrading/agent-answer-routes.md`](docs/upgrading/agent-answer-routes.md) and [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.8.
@@ -36,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Turn on the new features after the roll.** A `0.11.0` process cannot replay the new agent patches and activities, does not check a reserved signal name, and ignores the stored TLS policy. Upgrade every agent worker before a durable agent runs a heartbeat or a follow-up. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §3.
 
 ### Added
+
+- **SQLite activity dispatch options (issue #2937).** `register_activity` accepts `heartbeat_timeout`, `schedule_to_start`, `circuit_breaker`, the rate limit options, `max_concurrent` and `requires`, with the Postgres semantics. `autumn_harvest::rate_bucket_key` is now public.
 
 - **Post-quantum key exchange on inbound TLS (issue #2868).** Through `autumn-web` 0.12, the `[server.tls]` listener and the management API on it offer `X25519MLKEM768` first, and a classical client still connects. `[server.tls] key_exchange = "post_quantum_only"` (`AUTUMN_SERVER__TLS__KEY_EXCHANGE`) refuses a classical client. `pq_tls::install_default` now reports `require-pq` as not met when the process default is a provider that is not the Harvest one. The test `inbound_pq_tls` proves that the management API negotiates `X25519MLKEM768`. See [`docs/security-posture.md`](docs/security-posture.md#post-quantum-inbound-tls-issue-2868) and [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.5.
 
@@ -65,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A durable op runs its queued readbacks (issue #3105).** A live undo that gives `NotLanded` for an unfenced token now reads back before the op ends, so a late forward cannot land after the undo and stay.
+
+- **A swarm re-claim after a conflict checks out the current main (issue #2917).** A member no longer loops on its old base. A submit from a workspace with a stale base logs `fenced` with `stale_base`.
+
+- **Tape rough edges (issue #2862).** The shed and breaker tapes no longer panic on a far offset. The debounce tape models poll lag (`replay_with_lag`, `sweep_with_lag`) and rejects an oversized key, as admission does.
+
 - **A trailing worker clock no longer drops tenant LLM spend (PR #2858).** The tenant run bound starts one hour before the window. Before, a tenant could pass its cap.
 
 - **A consolidation write checks the live row, and a braced reply parses (issue #2912).** A remove can no longer launder a taint, and a pass no longer writes facts into a cleared memory.
@@ -76,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQLite records the queue `default` for a DAG task with no queue, as Postgres does (issue #2942).**
 
 ### Performance
+
+- **The workflow log append reads one counter row (issue #2872).** It counted each stored line of the run on each decision cycle, 24.7% of the shared buffers at 1,000 lines per run. Migrations `20261213184556` and `20261213184557` add `harvest_workflow_log_counts` and its triggers. Migration `20261213192342` puts `pg_catalog` first in the `search_path` of the DLQ counter functions. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §2.6 and §2.7.
 
 - **The SQLite drive path costs 65% to 76% fewer instructions and syncs 27% less (PR #2780).** Statements stay compiled, the parsed history stays warm, a claim commit is not synced, and the executor lends the history back. The Postgres worker lends its history to a cold decision too. See [ADR 0019](docs/adr/0019-sqlite-drive-path.md), [`docs/performance-sqlite-hot-path.md`](docs/performance-sqlite-hot-path.md) and [`docs/performance-cold-decision-lent-history.md`](docs/performance-cold-decision-lent-history.md).
 

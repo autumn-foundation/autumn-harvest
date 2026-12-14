@@ -628,7 +628,9 @@ A policy tape replays a recorded trace through the production code of one
 policy, not a copy of its rules. So a tape shows what the policy would have
 done to real traffic before it ships. Each tape is a module of the
 `autumn_harvest_cli` crate. Each one is pure. It sends no SQL, and its
-results do not depend on the clock.
+results do not depend on the clock. The breaker, debounce and shed tapes
+clamp each offset to `tape_clock::TAPE_HORIZON`, the last instant that the
+engine timestamps hold, so a far offset saturates and never panics.
 
 | Tape | Policy | The trace | The report answers |
 |---|---|---|---|
@@ -675,15 +677,18 @@ assert_eq!(score.recovery_lag, Some(s(2)));
 
 `replay(&policy, &triggers)` takes the key of each trigger from the
 production key resolver, and each deadline from the production deadline
-functions. A trigger with no key starts its own run at once. The replay
-fires each row exactly at its deadline. A real poller adds up to one poll
-interval.
+functions. A trigger with no key starts its own run at once. A key longer
+than `DEBOUNCE_KEY_MAX_BYTES` is rejected, as admission rejects it, and
+starts no run. `replay` fires each row exactly at its deadline. A real
+poller adds up to one poll interval. `replay_with_lag` and `sweep_with_lag`
+take that claim lag. A trigger that arrives after the deadline but before
+the claim joins the row, as the production upsert does.
 
 Each `TapeRun` holds `key`, `first_seen`, `last_seen`, `fires_at`,
-`triggers` and `capped`. `TapeReport` gives `worst_delay()` and
-`capped_runs()`. `sweep(&policy, &windows, &triggers)` returns one
-`SweepRow` per window, with `runs`, `collapsed`, `worst_delay` and
-`capped_runs`.
+`triggers` and `capped`. `TapeReport` holds `claim_lag` and `rejected`, and
+gives `worst_delay()` and `capped_runs()`.
+`sweep(&policy, &windows, &triggers)` returns one `SweepRow` per window,
+with `runs`, `collapsed`, `worst_delay`, `capped_runs` and `rejected`.
 
 ```rust
 use std::time::Duration;
@@ -757,7 +762,8 @@ saturated queue.
 
 `replay(policy, sample_interval, &samples, &starts)` drives the production
 `LoadShedder`. Each sample carries the age of the oldest claimable task. A
-sample at the same time as a start lands first.
+sample at the same time as a start lands first. Samples at the same offset
+keep their tape order, so the last one decides the gate.
 `periodic_samples(every, &ages)` builds an even sample trace.
 
 Each `Episode` holds `tripped_at`, `ended_at`, `end` (`EpisodeEnd`) and

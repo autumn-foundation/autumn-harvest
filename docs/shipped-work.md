@@ -44762,6 +44762,259 @@ folds fragments in here.
   `Transaction` of rusqlite sends them through `execute_batch`.
   `a_stopped_observer_sees_nothing` covers the removal. Both are in
   `crates/autumn-harvest-sqlite/tests/integration/statement_reuse.rs`.
+- **Performance** (implemented): A line counter for the durable workflow log — see issue #2872. `store::append_workflow_logs` counted every stored line of the run on each decision cycle. At 1,000 lines per run, Ledger measured that count as the largest statement by shared buffers: 24.7% of the workload (issue #2872). Its cost grew with the stored lines, so a run paid O(lines²) over its life.
+
+  - New table `harvest_workflow_log_counts`, one row per run. Statement
+    triggers on `harvest_workflow_logs` keep it exact: an insert adds the new
+    real lines, a delete subtracts them, and a truncate resets the counter.
+    The truncation marker is not a line. When a run has no row, an insert or
+    a delete seeds it, so a delete that races a first insert stays exact.
+  - The insert trigger seeds a missing row with the full count of the run.
+    So the migrations count no stored line and hold their locks for a moment
+    only. Two first inserts of one run race on the primary key, and the
+    second adds only its own lines.
+  - The append now runs one read and the insert. The read probes the marker,
+    reads the counter through `harvest_workflow_log_lines(uuid)` and checks
+    the seqs of the batch. A run with no counter row counts its lines once.
+    A truncated run pays for the probe only.
+  - The functions are `SECURITY DEFINER`, so no role needs a new grant.
+    Their `search_path` puts `pg_catalog` first, so a role that can create
+    objects in the schema cannot replace an operator in a body.
+  - New migration `20261213192342_harvest_dead_letter_count_search_path`
+    puts `pg_catalog` first for the four DLQ counter functions of issue
+    #2677, which had the unsafe order.
+  - New migrations `20261213184556_harvest_workflow_log_counts` (the table
+    and the functions) and `20261213184557_harvest_workflow_log_count_triggers`
+    (the triggers). They are separate, so no transaction locks both
+    `harvest_workflow_executions` and `harvest_workflow_logs`. The `down.sql`
+    of the triggers empties the counter, so a redo starts exact.
+  - Restore: after a data-only restore, run
+    `TRUNCATE harvest_workflow_log_counts` before workers start. See
+    `docs/runbooks/backup-restore.md`.
+  - `count_workflow_logs` keeps the full count. It is an operator read and the
+    ground truth of the tests.
+  - No `WorkflowEvent` variant, no event rewrite, no replay impact.
+
+  Tests: `workflow_log_counts_tests`. An append of 5 lines over 600 stored
+  lines read 600 log rows before and reads 5 now (the test bound is 20). A
+  seeded random sequence of appends, re-drives, the cap and erasures keeps
+  the counter exact. A run with lines from before the migrations keeps its
+  cap. Two first appends, and a delete against a first insert in each order,
+  stay exact. Each race commits only once the second write waits for its
+  lock. A redo of the trigger migration, one statement over two runs, a
+  delete, an erasure, a cascade and a truncate keep the counter exact. A role
+  with no counter grant appends and erases. Each `SECURITY DEFINER` function
+  puts `pg_catalog` first. The log and DLQ counter suites pass. Plan:
+  `docs/design/DESIGN-2872.md`.
+- **Feature** (implemented): `max_active_runs` counts direct starts — see issue #2951. On SQLite, `max_active_runs` counted only the runs that the schedule started. A run that `start_workflow` or `POST /workflows/{name}/start` started did not count. So a DAG at `max_active_runs = 1` with an active direct run still accepted a `trigger_dag`. A schedule tick under `skip` and `trigger_schedule` had the same gap.
+
+  `schedule::active_runs` now counts as the Postgres
+  `schedule_running_basis` does. A `RUNNING` run counts when its type or its
+  schedule name is the schedule name. One `COUNT(*)` reads each row once, so
+  a scheduled run of the type counts once. SQLite refuses a cross-type
+  successor until issue #2943. That successor keeps the schedule name, so it
+  counts. Postgres also counts `PAUSED`. Issue #2938 adds that state to
+  SQLite.
+
+  - **Index.** `idx_harvest_executions_type_state` on
+    `harvest_executions (workflow_name, state)`. `migrate` builds it on each
+    open, so an older file gets it. Each term of the count seeks on an index
+    with the state, so a tick does not read the closed history of the type.
+    `operator::count` now scans this index, not the table.
+    The index is not partial. A partial `RUNNING` index would stop serving
+    the count once issue #2938 adds `PAUSED`. Each insert and each state
+    change updates it. The first open of an older file builds it once.
+  - **Ledger.** The census holds the new statement and the new index. It
+    also gains the three `harvest_start_throttle` statements of
+    `runtime/open.toml`, which the plan of the count reads. The plan pages
+    of `schedule` and `operator` are regenerated.
+  - **Behavior change.** An active direct run now fills a slot of the
+    schedule of its type. This matches Postgres.
+  - **`autoresearch`.** The nightly schedule now has `max_active_runs = 2`.
+    A night still starts beside a `run` session and waits for the lab mutex,
+    as its e2e test and README say. With one, the `run` session filled the
+    limit, on Postgres before and on SQLite now.
+  - **No migration.** No `WorkflowEvent` variant and no Postgres change.
+  - **Tests.** `a_directly_started_run_counts_toward_max_active_runs`
+    (`trigger_dag`), `skip_counts_a_directly_started_run` (the tick),
+    `a_trigger_under_skip_counts_a_directly_started_run`
+    (`trigger_schedule`). Unit tests in `schedule.rs` prove the cross-type
+    successor, the single count, the closed run, and the plan of the count.
+- **Feature** (implemented): A private `/proc` in the sandbox pivot — see issue #3082. `FsIsolation::Pivot` now gives each run its own PID namespace and a new procfs at `/proc`. Programs that read `/proc/self/exe` work in the new root: the rustup proxies, `rustc`, `rustdoc` and `clippy-driver` through `$ORIGIN`, the `lld` wrapper and `ps`.
+
+  - The child setup makes three processes. A relay stays in the namespace of
+    the worker and exits with the status of the code, signal included. A
+    small init is PID 1. It makes the mounts, starts the code and reaps each
+    orphan. The code is its child, so `SIGXCPU` and `SIGPIPE` act as before.
+  - The procfs is `nosuid,nodev,noexec,hidepid=2`. It mounts before the old
+    root leaves, as a user namespace requires. The init is not dumpable, so
+    `hidepid=2` hides it and the worker command line in its memory.
+  - Under a root worker, `/proc/sys`, `/proc/bus`, `/proc/fs` and `/proc/irq`
+    are read-only, and the runc list of kernel controls is masked.
+  - A kill of the run kills the init, so the kernel kills each process of the
+    run, also one that called `setsid`, with no cgroup.
+  - Under a non-root worker, the process limit of the code adds two for the
+    relay and the init, which share its uid.
+  - The relay and the init start each signal at its default action, so no
+    handler of the worker runs in them.
+  - A host that refuses a new procfs, such as a rootless container with a
+    masked `/proc`, runs the code with an empty `/proc`, as before.
+    `fs_isolation::pivot_proc_available()` probes the host. A host that
+    refuses the PID namespace fails the run closed with its own message.
+  - `exec::check_limits_for` checks the limits for the options, so the two
+    extra processes count. `ProcessBackend` uses it.
+  - Known cost: the relay and the init are copies of the worker that do not
+    exec, so each page that the worker writes during a run is copied.
+  - A worker that is PID 1 or a subreaper adopts the init of a killed run.
+    The executor reaps it through a pidfd, also after a dropped run future.
+
+  No API change, no `WorkflowEvent` change and no migration. Design:
+  `docs/design/DESIGN-3082.md`. Tests in `sandbox::fs_isolation` and
+  `sandbox::pid_ns`: `a_pivot_proc_names_the_program`,
+  `a_pivot_proc_lists_only_the_run`, `a_pivot_runs_ps`,
+  `a_pivot_proc_shows_no_host_pid`,
+  `a_pivot_proc_is_nosuid_nodev_noexec`,
+  `root_a_pivot_proc_hides_the_kernel_controls`,
+  `a_cancel_stops_each_process_of_a_pivot_run`,
+  `a_killed_pivot_run_leaves_no_zombie_under_a_subreaper`,
+  `a_pivot_keeps_the_process_budget_without_root`,
+  `a_pivot_keeps_the_exit_status_of_the_code` (with `SIGXCPU` from the
+  CPU limit),
+  `a_pivot_runs_cargo_through_the_rustup_proxies` (`cargo build`, `cargo
+  test` with a doc test and `cargo clippy`), and the relay and init tests.
+  Run as root and as a non-root user.
+- **Agents** (implemented): Run queued readbacks at the end of a durable op — see issue #3105. Part of epic #2972, phase 3 ("compensation"). Record section 5.4 of `docs/design/DESIGN-2972-3-compensation.md`, "As built (durable op readback, #3105)".
+
+  **The defect.** A live undo in a durable op can give `NotLanded` for a
+  token with no remote fence. The registry then queues a readback, and the
+  compensate keeps the remote copies for it. Only `drive_tree` ran the queue.
+  A durable op folded its tree in `fold_segment`, so the queue was dropped.
+  A late forward could then land after the undo and stay.
+
+  **The fix.** `run_segment_as` takes the queue with `DueReadbacks::take`
+  before `fold_segment`. `AgentRun::handle` runs it after the op, so the peer
+  reply and the delivery do not wait. The op waits one durable timer of
+  `READBACK_SECS`, then compensates each queued entry again. The snapshot of
+  the state comes after the readback. It acts only under `Enforce` with the
+  phase 3 patch (`RevRun::acts`). The harness gives `Expired` after the
+  bound of a token. A failed op runs its readbacks too, because the agent
+  lives on. The run end of `drive_tree` uses the same code.
+
+  **Durable timer.** The timer waits inside the op. An op that arrives
+  during the wait stays in the inbox and runs after it. The checkpoint comes
+  after the readback. An interrupt during the wait stops no readback. The
+  next op drops the interrupt.
+
+  **Invariants.** No new `WorkflowEvent` variant and no migration. Phase 3
+  is not in a release, so the timer needs no versioning patch.
+
+  **Tests.** The tests are in `reversibility::op_readback_tests`, on SQLite.
+  `a_durable_op_reads_back_an_unfenced_not_landed_before_it_ends` failed
+  before the fix with one undo and no readback. It also checks that the
+  delivery comes before the wait, and it replays the history strictly.
+  `a_failed_op_still_reads_back` covers a failed op. The other tests cover a
+  fenced token, `Shadow`, an op that arrives during the wait, two ops in one
+  run, a readback that does not settle and two readbacks under one timer.
+- **Fix** (implemented): Swarm: a re-claim after a conflict checks out the current main — see issue #2917. A swarm member that got a `conflict` verdict followed the hint, claimed the item again, and got its old base back. Main still changed the same path, so each new submit conflicted again. The member looped until its budget ended.
+
+  A claim by the holder now keeps its epoch, renews the lease, checks out the
+  current main, and records it as the new base. So after each claim, the
+  files under the root equal the base. The conflict hint and the
+  `swarm_claim` description say so.
+
+  Each claim also writes its base to the marker
+  `.harvest-swarm/<swarm>/<item>.base` in the workspace, outside the root.
+  Each attempt of a submit compares the marker with the base of the item. A
+  mismatch, or no marker, logs `fenced` with the detail `stale_base`, and the
+  hint says to claim again. So a workspace that lost the checkout of a claim
+  never merges old files against a newer base. That covers an undo of a
+  claim, a failed workspace save, a crash, and a keep during a submit. A
+  claim made before this change has no marker, so its first submit needs one
+  more claim.
+
+  The change adds no migration, no new verdict and no new `WorkflowEvent`.
+  The plan, with its brainstorm, reverse brainstorm and six hats, is in
+  `docs/design/DESIGN-2917.md`.
+
+  Tests:
+
+  - `gate_reclaim_after_a_conflict_takes_main`, `gate_a_lapsed_keep_takes_main`
+    and `gate_a_stale_workspace_never_merges` run on each store.
+  - `the_conflict_hint_leads_to_a_merge` follows the hints through the tools.
+    `a_keep_during_a_submit_never_drops_a_change_of_main` lands a keep
+    between two attempts of one submit.
+  - Verus: `theorem_a_claim_records_main_as_base`.
+- **Fix** (implemented): Tape rough edges — see issue #2862. The Snag report in issue #2862 lists five rough edges in the replay tapes. This change closes all five. The tapes stay pure and in-memory. The change adds no event, no migration and no query.
+
+  - The shed tape and the breaker tape no longer panic on a far offset. The
+    new `autumn_harvest_cli::tape_clock` module holds `TAPE_HORIZON`, the last
+    instant that the engine timestamps hold. Each tape clamps its offsets to
+    it before the replay, so all three tapes saturate at the same point. A
+    platform clock that cannot hold the horizon gets a shorter one. Far events
+    keep the order of their raw offsets. An outage end does not saturate, so an
+    outage that ends past the horizon covers the far calls.
+  - The shed tape states its tie rule. Samples at the same offset keep their
+    tape order, so the last one decides the gate.
+  - The debounce tape models poll lag. `replay_with_lag` and `sweep_with_lag`
+    take a claim lag. A trigger that arrives after the deadline but before the
+    claim joins the row, as the production upsert does. A lag of zero gives
+    the old result. `TapeReport::claim_lag` records the lag.
+  - The debounce tape rejects a key longer than `DEBOUNCE_KEY_MAX_BYTES`, as
+    admission does. `TapeReport::rejected` and `SweepRow::rejected` count
+    those triggers. They start no run, and `collapsed` does not count them.
+  - A far debounce run no longer reports a start before its trigger.
+    `capped` now compares the engine deadline with the engine trailing edge.
+    So a run at the horizon is not capped.
+
+  Unit tests in each tape cover each edge. The new property suite
+  `tests/integration/tape_properties.rs` encodes the oracles of the report:
+  the shed episode invariants, the breaker conservation and order laws, and
+  the debounce run accounting. Each generator mixes in offsets up to
+  `Duration::MAX`. The design record is `docs/design/DESIGN-2862.md`.
+- **Feature** (implemented): Activity dispatch options — see issue #2937. `SqliteRuntime::register_activity` no longer panics on a dispatch option. `unsupported_activity_feature` now refuses only `schedule_to_close` on a local activity, as Postgres does. Each option runs with the Postgres semantics:
+
+  - **`heartbeat_timeout`.** An attempt with no heartbeat in the window fails
+    with `timeout: Heartbeat for <name>`. It retries per the policy and keeps
+    its checkpoint. The last attempt records `ActivityTimedOut { Heartbeat }`.
+    An async body is dropped when its watchdog fires. The check uses the send
+    time of each heartbeat, so a body that blocks cannot hide a silent span.
+  - **`schedule_to_start`.** A task that does not start in time records
+    `ActivityTimedOut { ScheduleToStart }`. A retry and a circuit defer move
+    the start. A rate-limit wait does not.
+  - **`circuit_breaker`.** The core `CircuitBreakerRegistry` admits each
+    attempt. `Defer` requeues the task with no attempt spent. `FailFast`
+    records `ActivityFailure::circuit_open`. A rate-limited task takes its
+    token only after the breaker allows the call.
+  - **`rate_limit_*`.** A token bucket per key in the new
+    `harvest_rate_limit_buckets` table. A dynamic key uses the core
+    `dynamic_rate_bucket_key`, now public in `autumn_harvest::rate_bucket_key`.
+  - **`max_concurrent`.** The claim skips a task while its key has a full
+    count of `RUNNING` tasks. A `concurrency_key` with no `max_concurrent` is
+    refused, as on Postgres.
+  - **`requires`.** A task that the worker labels do not meet is parked.
+    `SqliteRuntime::set_worker_labels` sets the labels and clears each park.
+    `HarvestPlugin` passes `WorkerConfig::labels`.
+  - **Raised caps.** The larger of the declared and the global
+    `max_input_bytes` / `max_result_bytes` applies.
+
+  The claim is now a scan over the ready tasks of a run, so a gated task does
+  not block the tasks behind it. The registration panics on an invalid
+  option, with the rules of the Postgres builder.
+
+  Schema: `migrate` adds seven columns to `harvest_tasks`, the partial index
+  `idx_harvest_tasks_running_key`, the partial index
+  `idx_harvest_tasks_parked` and the bucket table. No `WorkflowEvent`
+  variant is new. No event is rewritten.
+
+  Both backends: the builder now refuses a rate limit burst below one token.
+  A claim takes one whole token, so such a bucket never admits a task.
+
+  Postgres: a declared `max_input_bytes` now raises the input cap of the
+  workflow context. Before, the worker applied only the global cap.
+
+  Tests: one `dispatch_*` integration file per option, each mirroring its
+  Postgres test. Each terminal history replays with `ReplaySucceeded` on
+  `WorkflowReplayer`.
 - **Phase 4** (next): production hardening -- sharding, observability, metrics, dashboard (Vantage UI — Workers tab shipped in issue #142; DLQ, schedules, and DAG visualization pages remain); Step 5 of issue #256 (remove classic DAG executor, drop `harvest_dag_runs`). Note: the cancellation primitive and `Saga` both ship; their interaction semantics, idempotency contract, and replay-determinism contract are documented in `docs/saga.md` and locked in by three integration tests in `tests/saga_tests.rs` (issue #238).
 
 ---
