@@ -821,6 +821,16 @@ transaction of an attempt and of a local activity stores the entries that
 the attempt staged, with keyed digests. A run that does not opt in writes
 no row. A terminal timeout or a cancel records no row yet, as on Postgres.
 
+**The write ledger key destroy (issue #3075).** Postgres erasure destroys
+the digest key of each erased run. This backend has no erase yet (#2945),
+so `SqliteRuntime::destroy_write_ledger_key` gives the same step on its own.
+It deletes the sealed key and leaves a marker with no key material, so a
+later attempt of the run records no digest. No ledger row changes, so the
+keyed chain still verifies, and nobody can recompute an old digest. The
+later erase calls it for each run that it erases. A retention purge deletes
+the key with the run, as Postgres retention does. A fleet delete removes
+the file, so the key goes with it.
+
 **The write ledger export (issue #3074).** With an export in the switch,
 the rows stream to a `WriteLedgerSink` under a dense seq and a keyed chain,
 as on Postgres. Each file is shard 0. The claim runs under

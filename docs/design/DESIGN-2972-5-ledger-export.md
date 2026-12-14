@@ -424,6 +424,36 @@ never touches an exported record:
   leaves no live digest under another key.
 - No ledger row changes.
 
+**As built (#3075).** Each path in the list above ships on both backends.
+
+- `erase.rs` calls `write_ledger::pg::destroy_key` in
+  `scrub_execution_node` and in `erase_summary_only_node`. Each child runs
+  through one of the two, on its own shard. So the same-shard cascade, the
+  cross-shard child and each prior residence of a rebalanced run destroy
+  their keys too.
+- The destroy deletes the live key and adds the marker of #3072. Erasure
+  holds no `WriteLedgerConfig`, so it cannot tell whether a run opted in. So
+  each erased node gets the marker, a run with no key included. Retention
+  deletes the marker with the run.
+- A summary-only node with a live key and nothing else still counts as
+  erased data. An id with no summary, no key and no other row still answers
+  `NotFound`, and that rollback removes its marker.
+- `EraseOutcome` gains no field. A new field would change the response
+  contract of the erase route. The tests read the key row instead.
+- `SqliteRuntime::destroy_write_ledger_key` wraps the store's
+  `destroy_key`. It checks no run state, as the Postgres store call checks
+  none. The later SQLite erase (#2945) calls it after its own gate.
+- Postgres retention calls `write_ledger::pg::delete_keys_of_run` in
+  `delete_candidate_execution`, so a purge and a demotion delete each key
+  row of the run. SQLite `RUN_TABLES` holds `harvest_write_ledger_keys`.
+- A fleet delete removes the tenant file and its sidecars, so it needs no
+  new code.
+- The tests are `write_ledger_export_db_tests/erasure.rs` and
+  `write_ledger_export/erasure.rs`, one case set on each backend. The
+  cross-shard case extends
+  `erasing_a_parent_reaches_a_terminal_cross_shard_childs_payloads`. The
+  retention cases are in `retention_summary_tests.rs` and the SQLite file.
+
 ## 6. Replay and upgrade
 
 Phase 5 adds no new `WorkflowEvent` variant and no writer of

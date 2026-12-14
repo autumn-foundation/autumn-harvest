@@ -1,5 +1,12 @@
 # Ledger profiles for `crates/autumn-harvest/src/write_ledger/pg.rs`. See `docs/ledger/README.md`.
 
+["delete_keys_of_run"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"
+
 ["destroy_key"]
 driver = "per_request"
 backend = ["postgres"]

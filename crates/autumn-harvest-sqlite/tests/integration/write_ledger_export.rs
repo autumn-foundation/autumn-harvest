@@ -524,12 +524,12 @@ mod writer {
     use super::code;
 
     /// The root of the tests, as in the Postgres suite.
-    const ROOT: [u8; 32] = [0x5a; 32];
+    pub(super) const ROOT: [u8; 32] = [0x5a; 32];
 
     /// The tool result that each call step digests.
-    const CALL_RESULT: &str = "the mail is sent";
+    pub(super) const CALL_RESULT: &str = "the mail is sent";
 
-    fn config() -> WriteLedgerConfig {
+    pub(super) fn config() -> WriteLedgerConfig {
         let root = LedgerRoot::from_bytes(&ROOT).expect("a root");
         WriteLedgerConfig::new(code("root-1"), root)
             .with_write_activity("ledger_call_step")
@@ -616,7 +616,10 @@ mod writer {
     }
 
     /// A file runtime with every step, and the switch set to `ledger`.
-    fn runtime(path: &std::path::Path, ledger: Option<WriteLedgerConfig>) -> SqliteRuntime {
+    pub(super) fn runtime(
+        path: &std::path::Path,
+        ledger: Option<WriteLedgerConfig>,
+    ) -> SqliteRuntime {
         let mut rt = SqliteRuntime::open(path).expect("open");
         rt.register_workflow(&wl_two_calls_info());
         rt.register_workflow(&wl_compensation_info());
@@ -631,7 +634,7 @@ mod writer {
     }
 
     /// Run `workflow` to completion. Returns its run and its history.
-    async fn run(
+    pub(super) async fn run(
         path: &std::path::Path,
         workflow: &str,
         ledger: Option<WriteLedgerConfig>,
@@ -646,7 +649,7 @@ mod writer {
         (exec, history)
     }
 
-    fn key_rows(conn: &Connection) -> i64 {
+    pub(super) fn key_rows(conn: &Connection) -> i64 {
         conn.query_row("SELECT count(*) FROM harvest_write_ledger_keys", [], |r| {
             r.get(0)
         })
@@ -799,4 +802,5 @@ mod writer {
     }
 }
 
+mod erasure;
 mod stream;

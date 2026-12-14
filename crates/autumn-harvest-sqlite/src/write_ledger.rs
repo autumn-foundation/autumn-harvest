@@ -13,6 +13,9 @@
 //!
 //! Erasure on this backend is issue #2945. Until then [`destroy_key`] is the
 //! operation that such an erase calls.
+//! [`SqliteRuntime::destroy_write_ledger_key`](crate::SqliteRuntime::destroy_write_ledger_key)
+//! runs it on a runtime (issue #3075). A retention purge deletes the key row
+//! with the run.
 //!
 //! The export stream (issue #3074) adds the claim, the apply, the re-anchor
 //! and the verifier of the chain: [`claim_export_batch`] and its siblings.

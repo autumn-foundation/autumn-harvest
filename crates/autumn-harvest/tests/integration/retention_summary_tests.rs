@@ -1736,3 +1736,66 @@ async fn erase_parent_recurses_into_grandchild_summary() {
         Some(serde_json::json!({"_harvest_erased": true}))
     );
 }
+
+/// Store a live write ledger key and one ledger row for `exec` (issue
+/// #3075).
+async fn seed_write_ledger(conn: &mut AsyncPgConnection, exec: ExecutionId) {
+    use autumn_harvest::ledger_digest::{LedgerKey, LedgerRoot};
+    use autumn_harvest::write_ledger::{LedgerCode, LedgerStep, WriteLedgerEntry, pg};
+    let root = LedgerRoot::generate();
+    let root_id = LedgerCode::new("root-1").expect("a code");
+    let sealed = LedgerKey::generate().seal(&root, exec);
+    assert!(
+        pg::insert_key(conn, exec, &root_id, &sealed)
+            .await
+            .expect("insert the key")
+    );
+    let entry = WriteLedgerEntry::new(
+        exec,
+        autumn_harvest::types::ActivityExecId::new(),
+        LedgerCode::new("agent_tool_effect").expect("a code"),
+        1,
+        LedgerStep::Timeout,
+        autumn_harvest::time::Timestamp::now(),
+    );
+    pg::insert_entries(conn, &[entry])
+        .await
+        .expect("insert a ledger row");
+}
+
+/// Issue #3075: a retention purge and a demotion to a summary delete the
+/// write ledger key with the run. Each ledger row stays as it is.
+#[tokio::test]
+async fn retention_deletes_the_write_ledger_key_with_the_run() {
+    use autumn_harvest::write_ledger::pg;
+
+    for summary in [false, true] {
+        let (url, _c) = setup_db().await;
+        let pool = build_pool(&url);
+        let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+        scrub(&mut conn).await;
+
+        let old = Timestamp::now() - autumn_harvest::time::days(2);
+        let id = insert_completed(&mut conn, "wf", "w-ledger", old).await;
+        let exec = ExecutionId::from_uuid(id);
+        seed_write_ledger(&mut conn, exec).await;
+
+        let mut config = history_only(Some(Duration::from_hours(24)));
+        if summary {
+            config = config.with_summary_retention(SummaryPolicy::for_days(30));
+        }
+        let result = run_one_tick(pool, config, Arc::new(CapturingMetrics::default())).await;
+        assert_eq!(result.deleted_count, 1, "summary {summary}");
+        assert_eq!(count_summaries(&mut conn).await, i64::from(summary));
+        assert_eq!(
+            pg::load_key(&mut conn, exec).await.expect("load"),
+            None,
+            "the key goes with the run (summary {summary})"
+        );
+        assert_eq!(
+            pg::entries_of(&mut conn, exec).await.expect("read").len(),
+            1,
+            "retention changes no ledger row (summary {summary})"
+        );
+    }
+}

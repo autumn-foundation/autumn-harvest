@@ -367,6 +367,31 @@ pub async fn destroy_key(
     .await
 }
 
+/// Delete every key row of `execution`, a live key or a marker (issue
+/// #3075).
+///
+/// Retention calls it in the transaction that deletes or demotes the run.
+/// The run is gone after that transaction, so no later attempt can add a
+/// key, and the row needs no marker. No ledger row changes.
+///
+/// Returns `true` when a row was deleted.
+///
+/// # Errors
+///
+/// [`WriteLedgerStoreError::Database`] when the delete fails.
+pub async fn delete_keys_of_run(
+    conn: &mut AsyncPgConnection,
+    execution: ExecutionId,
+) -> Result<bool, WriteLedgerStoreError> {
+    use harvest_write_ledger_keys::dsl as k;
+    let gone = diesel::delete(
+        k::harvest_write_ledger_keys.filter(k::workflow_exec_id.eq(execution.as_uuid())),
+    )
+    .execute(conn)
+    .await?;
+    Ok(gone > 0)
+}
+
 /// Store the staged entries of one attempt, with their digests (issue
 /// #3073).
 ///

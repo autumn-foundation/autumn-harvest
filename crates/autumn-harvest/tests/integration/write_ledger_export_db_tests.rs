@@ -666,12 +666,12 @@ mod writer {
 
     /// The root of the tests. A deployment holds its root outside the
     /// database.
-    const ROOT: [u8; 32] = [0x5a; 32];
+    pub(super) const ROOT: [u8; 32] = [0x5a; 32];
 
     /// The tool result that each call step digests.
-    const CALL_RESULT: &str = "the mail is sent";
+    pub(super) const CALL_RESULT: &str = "the mail is sent";
 
-    fn config() -> WriteLedgerConfig {
+    pub(super) fn config() -> WriteLedgerConfig {
         let root = LedgerRoot::from_bytes(&ROOT).expect("a root");
         WriteLedgerConfig::new(code("root-1"), root)
             .with_write_activity("ledger_call_step")
@@ -835,7 +835,7 @@ mod writer {
     }
 
     /// Run `workflow` to completion on a worker of `url`.
-    async fn run(
+    pub(super) async fn run(
         url: &str,
         conn: &mut AsyncPgConnection,
         workflow: &'static str,
@@ -863,7 +863,7 @@ mod writer {
         exec
     }
 
-    async fn key_rows(conn: &mut AsyncPgConnection) -> i64 {
+    pub(super) async fn key_rows(conn: &mut AsyncPgConnection) -> i64 {
         #[derive(diesel::QueryableByName)]
         struct Count {
             #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -925,7 +925,9 @@ mod writer {
 
     /// A sink that keeps each record it gets.
     #[derive(Default)]
-    struct Keep(std::sync::Mutex<Vec<autumn_harvest::write_ledger::WriteLedgerRecord>>);
+    pub(super) struct Keep(
+        pub(super) std::sync::Mutex<Vec<autumn_harvest::write_ledger::WriteLedgerRecord>>,
+    );
 
     impl autumn_harvest::write_ledger::WriteLedgerSink for Keep {
         fn deliver<'a>(
@@ -1128,4 +1130,6 @@ mod writer {
     }
 }
 
+#[cfg(feature = "testing")]
+mod erasure;
 mod stream;

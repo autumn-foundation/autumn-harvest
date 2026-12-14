@@ -1125,6 +1125,29 @@ links, and the new key signs the new ones.
 broken link, a moved head and a restored older chain, as the audit verifier
 does. The ledger has no retention of rows, so each gap is a finding.
 
+### Erasure and the digest key (issue #3075)
+
+Each digest is an HMAC under a random key of its execution, sealed under
+the deployment root. A live key lets its holder test a guess against a
+digest. So erasure destroys the key, and it changes no ledger row.
+
+- **Postgres.** Erasure destroys the key of each erased execution: a run
+  with its row, a run that only a summary keeps, and each child on the same
+  shard or on another shard.
+- **SQLite.** This backend has no erase yet (#2945).
+  `SqliteRuntime::destroy_write_ledger_key` destroys the key, and the later
+  erase calls it.
+- A marker with no key material stays. A later attempt of the run then gets
+  no key and records rows with no digest.
+- No ledger row changes, stamped or not. A delivered record cannot be
+  recalled, and the chain shows a changed row as a break. So the chain still
+  verifies after an erasure.
+- After an erasure, nobody can reverse or recompute an old digest. The root
+  alone unseals nothing, because the sealed key is gone.
+- A retention purge and a demotion to a summary delete the key with the
+  run, on both backends. A fleet delete removes the SQLite file, and the key
+  with it.
+
 ## Out of scope
 
 - **Exactly-once delivery.** At-least-once is the contract; receivers dedupe on
