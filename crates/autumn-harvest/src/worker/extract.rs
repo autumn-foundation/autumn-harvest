@@ -790,6 +790,27 @@ pub(super) fn local_activity_history_cap_reached(
     (count >= cap).then_some(HistoryCapBreach::Events { count, cap })
 }
 
+/// True for a command of a local activity batch that can wait for the next
+/// cycle. Each one writes a positional event or starts work, and the body
+/// emits it again on its next cycle. A race-loser teardown waits with its
+/// winner marker, so both still commit together.
+///
+/// An update result never waits. No later cycle emits it again. Its event is
+/// transparent to the activity matchers, so it cannot block a later match.
+/// The other commands write no event, and the caller persists them first.
+const fn writes_local_batch_event(cmd: &WorkflowCommand) -> bool {
+    matches!(
+        cmd,
+        WorkflowCommand::RecordMarker { .. }
+            | WorkflowCommand::RecordSideEffect { .. }
+            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
+            | WorkflowCommand::RunLocalActivity { .. }
+            | WorkflowCommand::CancelTimer { .. }
+            | WorkflowCommand::ArmTimer { .. }
+            | WorkflowCommand::CancelRaceLosers { .. }
+    )
+}
+
 /// Extract a `RunLocalActivity` command from an owned command list.
 ///
 /// Marker, detached-spawn, timer-bookkeeping, and update-result events are
@@ -836,7 +857,14 @@ pub(super) fn extract_run_local_activity(
     let mut detached_commands = Vec::new();
     let mut race_loser_commands = Vec::new();
     let mut local_run = None;
+    // Set when a second local waits for the next cycle. Each later command
+    // that writes an event waits too, so its event never lands before the
+    // schedule event of that local.
+    let mut deferred = false;
     for (i, cmd) in commands.into_iter().enumerate() {
+        if deferred && writes_local_batch_event(&cmd) {
+            continue;
+        }
         match cmd {
             WorkflowCommand::RecordMarker { name, details } => {
                 let event = WorkflowEvent::MarkerRecorded { name, details };
@@ -893,6 +921,7 @@ pub(super) fn extract_run_local_activity(
                 // The first local runs. The body emits the next one again on
                 // its next cycle, so each call reads its own result.
                 if local_run.is_some() {
+                    deferred = true;
                     continue;
                 }
                 local_run = Some(LocalActivityRun {

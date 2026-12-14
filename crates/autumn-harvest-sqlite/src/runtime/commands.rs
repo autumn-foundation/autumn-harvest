@@ -328,6 +328,27 @@ pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()
     Err(SqliteError::Unsupported(message))
 }
 
+/// True for a command that waits for the next cycle after a deferred local.
+///
+/// A batch runs its first local activity. The body emits the next one on its
+/// next cycle. A later command with a positional event waits too, so that
+/// event never lands before the schedule event of that local. A race-loser
+/// teardown waits with its winner marker. An update result never waits: no
+/// later cycle emits it again, and replay skips its event. Postgres defers
+/// the same commands.
+pub(super) const fn waits_with_deferred_local(cmd: &WorkflowCommand) -> bool {
+    matches!(
+        cmd,
+        WorkflowCommand::RecordMarker { .. }
+            | WorkflowCommand::RecordSideEffect { .. }
+            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
+            | WorkflowCommand::RunLocalActivity { .. }
+            | WorkflowCommand::CancelTimer { .. }
+            | WorkflowCommand::ArmTimer { .. }
+            | WorkflowCommand::CancelRaceLosers { .. }
+    )
+}
+
 /// True for a timer arm of an await.
 const fn is_await_arm(cmd: &WorkflowCommand) -> bool {
     matches!(
