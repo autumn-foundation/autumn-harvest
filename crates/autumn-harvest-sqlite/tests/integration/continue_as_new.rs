@@ -1,8 +1,9 @@
 //! Issue #2023: `continue_as_new` on the `SQLite` backend.
 //!
 //! The drive seals the run `CONTINUED_AS_NEW` and starts a successor with the
-//! same `workflow_id` in one transaction. Undelivered signals move to the
-//! successor. Both histories replay on the core `WorkflowReplayer`.
+//! same `workflow_id` in one transaction. A cross-type successor is a run of
+//! its target type. Undelivered signals move to the successor. Both
+//! histories replay on the core `WorkflowReplayer`.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -10,10 +11,7 @@
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{WorkflowIdReusePolicy, WorkflowInfo};
-use autumn_harvest_sqlite::{
-    ActivitySpec, ExecutionOutcome, RunState, SqliteError, SqliteRuntime,
-    UNSUPPORTED_FEATURE_ERROR_TYPE,
-};
+use autumn_harvest_sqlite::{ActivitySpec, ExecutionOutcome, RunState, SqliteError, SqliteRuntime};
 use serde_json::{Value, json};
 
 /// Counts to 3. Each run adds one, then continues as new until it reaches 3.
@@ -49,12 +47,54 @@ async fn signal_hand_off(ctx: &WorkflowContext, phase: i64) -> Result<Value, Str
         .map_err(|e| e.to_string())
 }
 
-/// Continues as a different type. This backend rejects that by name.
+/// Continues as `counting_loop`, a different type.
 #[workflow]
 async fn cross_type(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
     ctx.continue_as_new_as_type("counting_loop", json!(0))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Continues as `timed_phase`, a type with its own timeout and retry policy.
+#[workflow]
+async fn into_timed_phase(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.continue_as_new_as_type("timed_phase", json!(7))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A workflow retry policy of four attempts.
+fn four_attempts() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 4,
+        ..RetryPolicy::default()
+    }
+}
+
+/// The target of `into_timed_phase`. It waits for `go`.
+#[workflow(execution_timeout = "1h", retry = four_attempts())]
+async fn timed_phase(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Continues as a type that no handler serves.
+#[workflow]
+async fn into_unknown_type(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.continue_as_new_as_type("not_registered", json!(0))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Names its own type once, then completes.
+#[workflow]
+async fn into_own_type(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    if n == 0 {
+        ctx.continue_as_new_as_type("into_own_type", json!(1))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(n)
 }
 
 /// Records a side effect and dispatches an activity in the hand-off cycle.
@@ -100,6 +140,10 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&counting_loop_info());
     rt.register_workflow(&signal_hand_off_info());
     rt.register_workflow(&cross_type_info());
+    rt.register_workflow(&into_timed_phase_info());
+    rt.register_workflow(&timed_phase_info());
+    rt.register_workflow(&into_unknown_type_info());
+    rt.register_workflow(&into_own_type_info());
     rt.register_workflow(&dispatch_in_hand_off_info());
     rt.register_workflow(&timer_at_hand_off_info());
     rt.register_activity_raw(
@@ -448,27 +492,177 @@ async fn the_hand_off_deletes_the_old_runs_unfired_timer() {
 // ── Edges ─────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_cross_type_continuation_fails_by_name() {
+async fn a_cross_type_continuation_starts_a_run_of_the_target_type() {
     let mut rt = runtime();
-    let exec = rt.start_workflow("cross_type", json!(0)).unwrap();
+    let first = rt
+        .start_workflow_with_id("cross_type", "entity-1", json!(0))
+        .unwrap();
 
-    let err = rt.run_until_blocked(exec).await.unwrap_err();
+    let second = successor_of(&rt.run_until_blocked(first).await.unwrap());
 
-    assert!(matches!(err, SqliteError::Unsupported(_)), "{err}");
-    match rt.load_history(exec).unwrap().last() {
-        Some(WorkflowEvent::WorkflowFailed {
-            error_type,
-            details,
-            ..
-        }) => {
-            assert_eq!(error_type.as_deref(), Some(UNSUPPORTED_FEATURE_ERROR_TYPE));
-            assert_eq!(
-                details.as_ref().and_then(|d| d.get("feature")),
-                Some(&json!("ContinueAsNew.new_workflow_type"))
-            );
-        }
-        other => panic!("expected a typed WorkflowFailed, got {other:?}"),
+    // The old run names the target type in its hand-off event.
+    let old = rt.load_history(first).unwrap();
+    assert!(
+        matches!(
+            old.last(),
+            Some(WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, input, new_workflow_type: Some(t) })
+                if *new_exec_id == second && input == &json!(0) && t == "counting_loop"
+        ),
+        "{old:?}"
+    );
+    // The successor is a run of the target type, with the same business id.
+    let described = rt.describe(second).unwrap();
+    assert_eq!(
+        described.summary.workflow_name.value().map(String::as_str),
+        Some("counting_loop")
+    );
+    assert_eq!(
+        described.summary.workflow_id.value().map(String::as_str),
+        Some("entity-1")
+    );
+    // The successor links to its predecessor, as on Postgres.
+    assert_eq!(rt.successor(first).unwrap(), Some(second));
+    assert!(
+        matches!(rt.outcome(first).unwrap(), ExecutionOutcome::Terminated(ref s) if s == "CONTINUED_AS_NEW")
+    );
+
+    // The successor runs the target handler to the end.
+    let third = successor_of(&rt.run_until_blocked(second).await.unwrap());
+    let fourth = successor_of(&rt.run_until_blocked(third).await.unwrap());
+    let done = rt.run_until_blocked(fourth).await.unwrap();
+    assert!(
+        matches!(done, RunState::Completed(ref v) if v == &json!(3)),
+        "{done:?}"
+    );
+
+    // Each history replays on the core, each with its own handler.
+    assert_replays(first, old, &cross_type_info()).await;
+    for exec in [second, third, fourth] {
+        assert_replays(exec, rt.load_history(exec).unwrap(), &counting_loop_info()).await;
     }
+}
+
+#[tokio::test]
+async fn a_cross_type_successor_takes_the_defaults_of_its_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.db");
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    register(&mut rt);
+    let first = rt
+        .start_workflow_with_id("into_timed_phase", "entity-2", json!(0))
+        .unwrap();
+
+    let second = successor_of(&rt.run_until_blocked(first).await.unwrap());
+
+    // The predecessor declares no timeout and no retry policy. The successor
+    // stores the ones of `timed_phase`, as on Postgres.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let (timeout_ms, deadline, policy, attempt): (Option<i64>, Option<i64>, Option<String>, i64) =
+        raw.query_row(
+            "SELECT execution_timeout_ms, deadline_at, retry_policy_json, workflow_attempt \
+               FROM harvest_executions WHERE exec_id = ?1",
+            rusqlite::params![second.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(timeout_ms, Some(3_600_000));
+    assert!(
+        deadline.is_some(),
+        "the deadline counts from the successor start"
+    );
+    let policy: Value = serde_json::from_str(&policy.expect("a frozen retry policy")).unwrap();
+    assert_eq!(policy["max_attempts"], json!(4));
+    assert_eq!(attempt, 1);
+
+    rt.send_signal(second, "go", json!(null)).unwrap();
+    let done = rt.run_until_blocked(second).await.unwrap();
+    assert!(
+        matches!(done, RunState::Completed(ref v) if v == &json!(7)),
+        "{done:?}"
+    );
+    assert_replays(
+        first,
+        rt.load_history(first).unwrap(),
+        &into_timed_phase_info(),
+    )
+    .await;
+    assert_replays(
+        second,
+        rt.load_history(second).unwrap(),
+        &timed_phase_info(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_continuation_into_an_unregistered_type_fails_the_run() {
+    let mut rt = runtime();
+    let exec = rt.start_workflow("into_unknown_type", json!(0)).unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    assert!(
+        matches!(state, RunState::Failed(ref m) if m.contains("not_registered")),
+        "{state:?}"
+    );
+    assert_eq!(rt.successor(exec).unwrap(), None, "no successor starts");
+    assert!(matches!(
+        rt.load_history(exec).unwrap().last(),
+        Some(WorkflowEvent::WorkflowFailed { .. })
+    ));
+    assert_replays(
+        exec,
+        rt.load_history(exec).unwrap(),
+        &into_unknown_type_info(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_continuation_that_names_its_own_type_continues() {
+    let mut rt = runtime();
+    let first = rt
+        .start_workflow_with_id("into_own_type", "self-1", json!(0))
+        .unwrap();
+
+    let second = successor_of(&rt.run_until_blocked(first).await.unwrap());
+    let done = rt.run_until_blocked(second).await.unwrap();
+
+    assert!(
+        matches!(done, RunState::Completed(ref v) if v == &json!(1)),
+        "{done:?}"
+    );
+    assert_replays(
+        first,
+        rt.load_history(first).unwrap(),
+        &into_own_type_info(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_continuation_into_an_occupied_key_fails_the_run() {
+    let mut rt = runtime();
+    // A live run of the target type holds the key.
+    let occupant = rt
+        .start_workflow_with_id("timed_phase", "entity-3", json!(1))
+        .unwrap();
+    rt.run_until_blocked(occupant).await.unwrap();
+    let exec = rt
+        .start_workflow_with_id("into_timed_phase", "entity-3", json!(0))
+        .unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    assert!(
+        matches!(state, RunState::Failed(ref m) if m.contains(&occupant.to_string())),
+        "the failure names the occupant: {state:?}"
+    );
+    assert_eq!(rt.successor(exec).unwrap(), None);
+    assert!(
+        matches!(rt.outcome(occupant).unwrap(), ExecutionOutcome::Running),
+        "the occupant keeps running"
+    );
 }
 
 #[tokio::test]
