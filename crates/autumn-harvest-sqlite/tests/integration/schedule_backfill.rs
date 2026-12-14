@@ -327,3 +327,20 @@ fn a_backfill_of_an_unknown_schedule_is_refused() {
         "{error}"
     );
 }
+
+/// A delete drops the backfill log of the schedule. A new schedule of the
+/// same name has the same id, and on Postgres a new schedule shows no
+/// backfill.
+#[test]
+fn a_delete_drops_the_backfill_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime(&dir.path().join("h.db"), &clock, &every_minute("tick"));
+    rt.backfill_schedule("tick", &request(&[-1]).dry_run(true))
+        .unwrap();
+    assert_eq!(rt.last_backfills().unwrap().len(), 1);
+
+    rt.delete_schedule("tick").unwrap();
+    rt.upsert_schedule(&every_minute("tick")).unwrap();
+    assert_eq!(rt.last_backfills().unwrap(), []);
+}
