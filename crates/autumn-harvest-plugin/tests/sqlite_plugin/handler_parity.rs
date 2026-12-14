@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use super::wire_contract::{self as contract, Reply};
 
 /// Registers the `stage` query and the `add` and `fail` updates, then waits
-/// for `go`.
+/// for `go`. It checks for a cancel before the wait, so a cancelled history
+/// replays.
 #[workflow]
 async fn shop(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
     ctx.register_query("stage", || json!("open"));
@@ -35,6 +36,9 @@ async fn shop(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
     ctx.register_update_handler_no_validator("fail", |_input: Value| async move {
         Err::<Value, String>("no stock".to_string())
     });
+    if ctx.is_cancelled() {
+        return Ok(json!("cancelled"));
+    }
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 

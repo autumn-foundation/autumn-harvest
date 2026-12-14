@@ -197,6 +197,38 @@ impl QueryReplay {
     /// [`SqliteError::QueryUnavailable`].
     pub async fn run(self, name: String, args: Value, timeout: Duration) -> SqliteResult<Value> {
         let exec = self.rows.exec;
+        let (ctx, name) = self.replay(name, timeout).await?;
+        // The core does not catch a panic in an imperative handler. Catch it
+        // here, so the panic does not reach the caller.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.execute_query_with_args(&name, args)
+        }));
+        handler_result(exec, name, result)
+    }
+
+    /// Replay the run to its frontier, then list the names of its query
+    /// handlers, sorted. The list holds the imperative and the declarative
+    /// handlers, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns the replay refusals of [`run`](Self::run). Each one names the
+    /// query `history replay`, as the Postgres hydrate does.
+    pub async fn names(self, timeout: Duration) -> SqliteResult<Vec<String>> {
+        let (ctx, _) = self.replay("history replay".to_string(), timeout).await?;
+        let mut names = ctx.list_query_names();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Replay the run to its frontier for the query `name`, and refuse a
+    /// replay that cannot serve it.
+    async fn replay(
+        self,
+        name: String,
+        timeout: Duration,
+    ) -> SqliteResult<(WorkflowContext, String)> {
+        let exec = self.rows.exec;
         let terminal = self.rows.terminal;
         let sealed = terminal && history_reached_terminal_seal(&self.rows.history);
         let (ctx, input) = self
@@ -217,13 +249,7 @@ impl QueryReplay {
         if let Some(refusal) = refusal {
             return Err(refusal.into_error(exec, name, timeout));
         }
-
-        // The core does not catch a panic in an imperative handler. Catch it
-        // here, so the panic does not reach the caller.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ctx.execute_query_with_args(&name, args)
-        }));
-        handler_result(exec, name, result)
+        Ok((ctx, name))
     }
 }
 

@@ -41,7 +41,7 @@ use serde_json::Value;
 /// Version 5 UUID namespace for update ids derived from an idempotency key.
 ///
 /// It is the RFC 4122 DNS namespace. Do not change it: stored ids depend on it.
-pub(super) const UPDATE_ID_NAMESPACE: uuid::Uuid = uuid::Uuid::NAMESPACE_DNS;
+pub const UPDATE_ID_NAMESPACE: uuid::Uuid = uuid::Uuid::NAMESPACE_DNS;
 
 /// `POST /workflows/{workflow_name}/update-with-start`
 ///

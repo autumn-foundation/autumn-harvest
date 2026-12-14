@@ -147,6 +147,10 @@ A complete, runnable version is in
   running run of a `(workflow_name, workflow_id)` key and refuses a terminal
   one. `signal_with_start` starts a run and signals it, or signals the run
   that exists, in one transaction.
+- **Update-with-start.** `update_with_start` starts a run and admits one
+  update, or admits it to the run that exists. A fresh start and its update
+  commit together, so a refused update starts no run. The handler runs in
+  the call, and the outcome carries its result.
 - **Cancel and terminate (issue #2021).** `cancel(exec, reason)` is
   cooperative. The next drive replays the body with
   `ctx.cancellation_reason()` set, so the body can run cleanup activities. The

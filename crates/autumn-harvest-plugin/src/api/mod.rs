@@ -263,6 +263,8 @@ pub(crate) use schedules::{
 };
 #[cfg(feature = "mcp")]
 pub(crate) use signal_query::signal_workflow;
+#[cfg(feature = "sqlite")]
+pub(crate) use signal_query::{WorkflowTypeHandlers, workflow_type_handlers};
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) use signal_with_start::signal_with_start_workflow;
 #[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]
@@ -275,9 +277,15 @@ pub use state::{ActorExtractorFn, HarvestApiRuntime, HarvestApiState, HarvestRet
 pub(crate) use timeline_logs::{
     WorkflowLogLineResponse, WorkflowLogsResponse, parse_workflow_logs_query,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use update_with_start::UPDATE_ID_NAMESPACE;
 pub use updates::poll_update_result;
 #[cfg(feature = "mcp")]
 pub(crate) use updates::{AdmitUpdateQuery, AdmitUpdateRequest, admit_update};
+#[cfg(feature = "sqlite")]
+pub(crate) use updates::{
+    get_terminal_workflow_state, refined_terminal_state, stored_update_response,
+};
 pub(crate) use workers::dedup_workers_by_freshest;
 pub(crate) use workflow_bodies::DagRetryResponse;
 #[cfg(feature = "sqlite")]

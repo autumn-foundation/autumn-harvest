@@ -80,6 +80,10 @@ pub(super) enum StartMatrix {
     /// Signal-with-start replaces a terminal prior instead, so the signal can
     /// land.
     SignalWithStart,
+    /// Update-with-start replaces a terminal prior too, so the update can
+    /// land. A replace cancels with the reason of a plain start, as the
+    /// Postgres update-with-start does.
+    UpdateWithStart,
 }
 
 impl StartMatrix {
@@ -87,12 +91,14 @@ impl StartMatrix {
     /// cancels. Signal-with-start uses the Postgres text.
     const fn cancel_reason(self) -> &'static str {
         match self {
-            Self::Plain => "superseded by a TerminateIfRunning start (#1068)",
+            Self::Plain | Self::UpdateWithStart => {
+                "superseded by a TerminateIfRunning start (#1068)"
+            }
             Self::SignalWithStart => "terminated by signal-with-start",
         }
     }
 
-    /// Insert a fresh run of the key. Signal-with-start checks the input cap
+    /// Insert a fresh run of the key. A with-start call checks the input cap
     /// here, because an attach ignores the input. A plain start checks it
     /// before its transaction.
     fn insert_fresh(
@@ -103,7 +109,7 @@ impl StartMatrix {
         input: Value,
         fresh: FreshRun<'_>,
     ) -> SqliteResult<StartOutcome> {
-        if self == Self::SignalWithStart {
+        if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
                 || AdmissionPolicy::default().input_cap(),
                 AdmissionPolicy::input_cap,
@@ -252,7 +258,7 @@ pub(super) fn start_in_tx(
     // terminal too (issue #2021). The next drive ends it CANCELLED, so the
     // signal would never act. Postgres sets CANCELLED at once, so its matrix
     // replaces such a run.
-    let replace_terminal = matrix == StartMatrix::SignalWithStart
+    let replace_terminal = matrix != StartMatrix::Plain
         && (autumn_harvest::erase::is_terminal_state(&prior_state)
             || store::cancel_request(conn, prior_exec)?.is_some());
     match policy {

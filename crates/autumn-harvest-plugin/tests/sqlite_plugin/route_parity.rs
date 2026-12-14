@@ -75,19 +75,12 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /workers/health", 2948),
     ("GET /workers/{worker_id}", 2948),
     ("GET /workers/{worker_id}/pinned", 2948),
-    (
-        "GET /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}",
-        2941,
-    ),
     ("GET /workflows/changes/stream", 2941),
-    ("GET /workflows/types/{workflow_name}/handlers", 2941),
     ("GET /workflows/{id}/archived-history", 2941),
     ("GET /workflows/{id}/completion-deliveries", 2941),
     ("GET /workflows/{id}/diagnose", 2941),
-    ("GET /workflows/{id}/queries", 2941),
     ("GET /workflows/{id}/stream", 2941),
     ("GET /workflows/{id}/stream/durable", 2941),
-    ("GET /workflows/{id}/update/{update_id}/result", 2941),
     ("PATCH /admin/activity-types/{activity_name}/defaults", 2941),
     (
         "PATCH /admin/workflow-types/{workflow_name}/run-defaults",
@@ -119,14 +112,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("POST /dlq/redrive", 2949),
     ("POST /workers/{worker_id}/drain", 2948),
     (
-        "POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel",
-        2941,
-    ),
-    (
-        "POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}",
-        2941,
-    ),
-    (
         "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive",
         2941,
     ),
@@ -134,7 +119,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("POST /workflows/{id}/legal-hold", 2941),
     ("POST /workflows/{id}/legal-hold/release", 2941),
     ("POST /workflows/{id}/replay-diagnosis", 2941),
-    ("POST /workflows/{workflow_name}/update-with-start", 2941),
     ("PUT /admin/agents/{kind}/sampling-policy", 2947),
     ("PUT /admin/tls/key-exchange-policy", 2941),
     ("PUT /agents/{kind}/profile/policy", 2947),

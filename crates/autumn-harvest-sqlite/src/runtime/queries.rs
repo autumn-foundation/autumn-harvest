@@ -74,6 +74,32 @@ impl SqliteRuntime {
         async move { loaded?.run(name, args, timeout).await }
     }
 
+    /// List the query handler names of `exec`, sorted.
+    ///
+    /// The list replays the run as [`query`](Self::query) does. It holds the
+    /// names that the body registers and the declarative `#[query]`
+    /// handlers of the workflow, as the Postgres route does.
+    ///
+    /// # Errors
+    ///
+    /// The future resolves to the load and replay errors of
+    /// [`query`](Self::query).
+    pub fn query_names(
+        &self,
+        exec: ExecutionId,
+    ) -> impl std::future::Future<Output = SqliteResult<Vec<String>>> + Send + use<> {
+        let loaded = QueryReplay::load(
+            &self.conn,
+            &self.workflows,
+            &self.query_handlers,
+            self.history_policy,
+            self.shared_state.clone(),
+            exec,
+        );
+        let timeout = self.query_timeout;
+        async move { loaded?.names(timeout).await }
+    }
+
     /// Set the time limit of a query replay. The default is
     /// [`DEFAULT_QUERY_TIMEOUT`](crate::DEFAULT_QUERY_TIMEOUT), 5 s.
     ///

@@ -292,7 +292,9 @@ enum PollOutcome {
     Orphaned(String),
 }
 
-fn get_terminal_workflow_state(events: &[WorkflowEvent]) -> Option<&'static str> {
+/// The terminal state that the last lifecycle event of `events` records, or
+/// `None` for a live run.
+pub fn get_terminal_workflow_state(events: &[WorkflowEvent]) -> Option<&'static str> {
     for ev in events.iter().rev() {
         match ev {
             WorkflowEvent::WorkflowCompleted { .. } => return Some("COMPLETED"),
@@ -306,6 +308,76 @@ fn get_terminal_workflow_state(events: &[WorkflowEvent]) -> Option<&'static str>
         }
     }
     None
+}
+
+/// Refine the terminal state that history gives with the stored state.
+///
+/// A terminate records `WorkflowCancelled`, and a timeout can record
+/// `WorkflowFailed`. The stored state tells them apart.
+pub fn refined_terminal_state(
+    terminal_state: Option<&'static str>,
+    stored_state: &str,
+) -> Option<&'static str> {
+    match (terminal_state, stored_state) {
+        (Some("CANCELLED"), "TERMINATED") => Some("TERMINATED"),
+        (Some("FAILED"), "TIMED_OUT") => Some("TIMED_OUT"),
+        _ => terminal_state,
+    }
+}
+
+/// The answer of `GET /workflows/{id}/update/{update_id}/result` from the
+/// history of the run that admitted `update_id`.
+///
+/// A result is `200`, and a failure is `409`. An admission with no result is
+/// `202` on a live run, and an orphaned `409` on a terminal one. Both
+/// backends answer through this function.
+pub fn stored_update_response(
+    update_id: UpdateId,
+    events: Vec<WorkflowEvent>,
+    terminal_state: Option<&str>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    match HistoryMatcher::new(events).match_update(update_id) {
+        HistoryMatch::Matched { output } => (
+            StatusCode::OK,
+            Json(UpdateCompletedResponse {
+                update_id: update_id.to_string(),
+                output,
+            }),
+        )
+            .into_response(),
+        HistoryMatch::Failed { error, .. } => (
+            StatusCode::CONFLICT,
+            Json(UpdateFailedResponse {
+                update_id: update_id.to_string(),
+                error,
+            }),
+        )
+            .into_response(),
+        _ => terminal_state.map_or_else(
+            || {
+                (
+                    StatusCode::ACCEPTED,
+                    Json(UpdateAdmittedResponse {
+                        update_id: update_id.to_string(),
+                    }),
+                )
+                    .into_response()
+            },
+            |state| {
+                (
+                    StatusCode::CONFLICT,
+                    Json(UpdateOrphanedResponse {
+                        update_id: update_id.to_string(),
+                        error_type: "update_orphaned".to_string(),
+                        workflow_state: state.to_string(),
+                    }),
+                )
+                    .into_response()
+            },
+        ),
+    }
 }
 
 /// Poll history until `update_id` resolves to `UpdateCompleted`/`UpdateFailed`
@@ -348,11 +420,7 @@ pub async fn poll_update_result(
                         .await
                         .optional()
                 {
-                    if terminal_state == Some("CANCELLED") && db_state == "TERMINATED" {
-                        terminal_state = Some("TERMINATED");
-                    } else if terminal_state == Some("FAILED") && db_state == "TIMED_OUT" {
-                        terminal_state = Some("TIMED_OUT");
-                    }
+                    terminal_state = refined_terminal_state(terminal_state, &db_state);
                 }
                 match HistoryMatcher::new(h.events).match_update(update_id) {
                     HistoryMatch::Matched { output } => Some(Ok(PollOutcome::Matched(output))),
@@ -529,51 +597,7 @@ pub(super) async fn get_update_result(
             .await
             .optional()
     {
-        if terminal_state == Some("CANCELLED") && db_state == "TERMINATED" {
-            terminal_state = Some("TERMINATED");
-        } else if terminal_state == Some("FAILED") && db_state == "TIMED_OUT" {
-            terminal_state = Some("TIMED_OUT");
-        }
+        terminal_state = refined_terminal_state(terminal_state, &db_state);
     }
-    let matcher = HistoryMatcher::new(history.events);
-    match matcher.match_update(update_id) {
-        HistoryMatch::Matched { output } => (
-            axum::http::StatusCode::OK,
-            Json(UpdateCompletedResponse {
-                update_id: update_id.to_string(),
-                output,
-            }),
-        )
-            .into_response(),
-        HistoryMatch::Failed { error, .. } => (
-            axum::http::StatusCode::CONFLICT,
-            Json(UpdateFailedResponse {
-                update_id: update_id.to_string(),
-                error,
-            }),
-        )
-            .into_response(),
-        _ => terminal_state.map_or_else(
-            || {
-                (
-                    axum::http::StatusCode::ACCEPTED,
-                    Json(UpdateAdmittedResponse {
-                        update_id: update_id.to_string(),
-                    }),
-                )
-                    .into_response()
-            },
-            |state| {
-                (
-                    axum::http::StatusCode::CONFLICT,
-                    Json(UpdateOrphanedResponse {
-                        update_id: update_id.to_string(),
-                        error_type: "update_orphaned".to_string(),
-                        workflow_state: state.to_string(),
-                    }),
-                )
-                    .into_response()
-            },
-        ),
-    }
+    stored_update_response(update_id, history.events, terminal_state)
 }

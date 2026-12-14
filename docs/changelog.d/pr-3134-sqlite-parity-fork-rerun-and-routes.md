@@ -58,3 +58,20 @@ row with no body back to the claim, so a fail-now finds one in practice
 only in a paused run. Tests:
 `activity_ops_parity` in the SQLite plugin suite and `activity_ops` in the
 SQLite suite.
+
+**Handler routes and update-with-start on SQLite (issue #2941).** The
+SQLite plugin serves the by-id query `GET` and `POST`, the by-id cancel,
+`GET /workflows/{id}/queries`, `GET /workflows/types/{workflow_name}/handlers`,
+`GET /workflows/{id}/update/{update_id}/result` and
+`POST /workflows/{workflow_name}/update-with-start`. Each answers the
+Postgres body and status codes. The by-id cancel needs harvest admin, and
+a failed resolution writes the Postgres audit row. The result route
+searches the retry chain deepest first, as on Postgres.
+`SqliteRuntime::update_with_start` starts a run or attaches to the live
+one and admits one update. A fresh start and its update commit together,
+so a refused update starts no run. A keyed retry answers its first
+admission. A fresh start of a throttled or batched workflow is refused, as
+a debounced one is. The update result answer and the handler list move to
+pure functions that both plugins call. `SqliteRuntime::query_names` lists
+the query handlers of a run. Tests: `handler_parity` in the SQLite plugin
+suite and `update_with_start` in the SQLite suite.

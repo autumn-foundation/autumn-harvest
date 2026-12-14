@@ -279,6 +279,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::schedule_forecast::routes())
         .merge(super::schedule_backfill::routes())
         .merge(super::ui::routes())
+        .merge(super::handlers::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
         .route("/{*rest}", any(not_ported))
@@ -495,7 +496,9 @@ pub(super) fn parse_exec(raw: &str) -> Result<ExecutionId, AutumnError> {
 }
 
 /// A JSON body that may be empty. An empty body is `T::default()`.
-fn optional_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, AutumnError> {
+pub(super) fn optional_body<T: Default + for<'de> Deserialize<'de>>(
+    body: &Bytes,
+) -> Result<T, AutumnError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
@@ -504,7 +507,7 @@ fn optional_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result
 }
 
 /// Refuse each request field that this backend cannot honour.
-fn refuse_unsupported(fields: &[(&str, bool)]) -> Result<(), AutumnError> {
+pub(super) fn refuse_unsupported(fields: &[(&str, bool)]) -> Result<(), AutumnError> {
     let set: Vec<&str> = fields
         .iter()
         .filter_map(|(name, present)| present.then_some(*name))
@@ -1796,13 +1799,19 @@ async fn cancel(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AutumnError> {
     let exec = parse_exec(&id)?;
-    let ReasonBody { reason } = optional_body(&body)?;
+    cancel_exec(&state.handle()?, exec, &body).await
+}
+
+/// Cancel `exec` with the reason of `body`, and answer the Postgres body.
+/// The by-id cancel route delegates here.
+pub(super) async fn cancel_exec(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    body: &Bytes,
+) -> Result<(StatusCode, Json<Value>), AutumnError> {
+    let ReasonBody { reason } = optional_body(body)?;
     let reason = capped_reason(reason.as_deref());
-    let ack = state
-        .handle()?
-        .cancel(exec, &reason)
-        .await
-        .map_err(map_error)?;
+    let ack = handle.cancel(exec, &reason).await.map_err(map_error)?;
     let deferred = ack.state == "RUNNING";
     Ok((
         StatusCode::ACCEPTED,

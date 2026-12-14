@@ -1148,6 +1148,44 @@ pub fn resolve_run_by_key(
     .transpose()
 }
 
+/// The run of a `(workflow_name, workflow_id)` key whose history admits
+/// `update_id`, and its state.
+///
+/// A keyed update-with-start reads it before any write. A retry then finds
+/// the first admission, as the Postgres dedupe does. The read is cold: only
+/// a keyed call runs it.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt-row error for a bad id.
+pub fn find_admitted_update(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: &str,
+    update_id: autumn_harvest::UpdateId,
+) -> SqliteResult<Option<(ExecutionId, String)>> {
+    let row = conn
+        .prepare_cached(
+            "SELECT x.exec_id, x.state FROM harvest_events e \
+             JOIN harvest_executions x ON x.exec_id = e.exec_id \
+             WHERE x.workflow_name = ?1 AND x.workflow_id = ?2 \
+               AND json_extract(e.event_json, '$.type') = 'UpdateAdmitted' \
+               AND json_extract(e.event_json, '$.data.update_id') = ?3 \
+             ORDER BY e.seq DESC LIMIT 1",
+        )?
+        .query_row(
+            params![workflow_name, workflow_id, update_id.to_string()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    row.map(|(id, state)| {
+        id.parse()
+            .map(|exec| (exec, state))
+            .map_err(|_| SqliteError::corrupt("exec_id"))
+    })
+    .transpose()
+}
+
 /// A staged signal awaiting delivery.
 pub struct PendingSignal {
     /// `harvest_signals.signal_seq`. Pass it to [`mark_signal_delivered`].

@@ -750,6 +750,14 @@
 //! `send_signal_by_workflow_id` and `signal_with_start` dedupe a key across
 //! the whole chain of runs of the key.
 //!
+//! **Update-with-start.**
+//! [`update_with_start`](crate::SqliteRuntime::update_with_start) starts a
+//! run and admits one update, or admits it to the run that exists. The reuse
+//! matrix is the one of `signal_with_start`. A fresh start and its update
+//! commit together, so a refused update starts no run. The handler runs in
+//! the call, so the outcome carries its result. A keyed retry answers its
+//! first admission and writes nothing.
+//!
 //! There is deliberately **no import/seed-a-foreign-history API**. The
 //! cross-backend guarantee (a history written here replays on the core engine) is
 //! export-shaped and needs none. A future edge → hub sync path could ingest an

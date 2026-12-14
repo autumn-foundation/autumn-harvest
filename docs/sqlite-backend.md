@@ -1428,6 +1428,25 @@ across every run of the key, in any state. A retry after a continue-as-new,
 or after the first run ends, stages nothing and starts nothing. A promise key
 dedupes per run only, as on Postgres.
 
+### Update-with-start
+
+`update_with_start` starts a run and admits one update, or admits it to the
+run that exists. The reuse matrix is the signal-with-start matrix above. A
+`PAUSED` prior refuses the update with `WorkflowPaused`, as on Postgres. A
+replace cancels a `RUNNING` prior with the plain-start reason, as the
+Postgres update-with-start does.
+
+- The handler runs in the call, as `update` does. The outcome carries its
+  result.
+- A fresh start and its update commit in one transaction. A refused update,
+  such as a validator rejection or an unknown handler, rolls the start back.
+- With an idempotency key, a retry finds the first admission of the update
+  id in the runs of the key. It answers that admission and its result, and
+  writes nothing. Derive the update id from the key, as the HTTP route does.
+- A fresh start of a workflow with a debounce, a throttle or a batch is
+  refused with `DeferrableStart`. The Postgres HTTP route refuses only a
+  debounce. An attach creates no run, so it passes.
+
 ### Queries (issue #2022)
 
 Read a run's state with `query`. It calls a handler that

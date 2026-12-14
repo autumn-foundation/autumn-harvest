@@ -1,17 +1,23 @@
 //! Update ingress.
 
 use autumn_harvest::context::WorkflowContext;
-use autumn_harvest::{ExecutionId, UpdateHandlerInfo, UpdateId, WorkflowEvent};
+use autumn_harvest::{
+    ExecutionId, HistoryMatch, HistoryMatcher, UpdateHandlerInfo, UpdateId, WorkflowEvent,
+    WorkflowHistoryPolicy,
+};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::history_cap::CapCheck;
+use crate::history_cap::{CapCheck, HistoryCapReason};
 use crate::{store, update};
 
 use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{check_depth, refuse_unless_running};
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
+use super::run_rows::RunFields;
+use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::terminal::settle_update_context;
 
 impl SqliteRuntime {
@@ -94,13 +100,49 @@ impl SqliteRuntime {
     ///
     /// The errors of [`update`](Self::update), except
     /// [`SqliteError::UpdateFailed`].
-    #[allow(clippy::too_many_lines)] // one linear admission sequence
     pub async fn update_admitted(
         &mut self,
         exec: ExecutionId,
         name: &str,
         input: Value,
     ) -> SqliteResult<AdmittedUpdate> {
+        self.admit_update(exec, name, input, UpdateId::new()).await
+    }
+
+    /// [`update_admitted`](Self::update_admitted) with the id that
+    /// `UpdateAdmitted` records.
+    async fn admit_update(
+        &mut self,
+        exec: ExecutionId,
+        name: &str,
+        input: Value,
+        update_id: UpdateId,
+    ) -> SqliteResult<AdmittedUpdate> {
+        let prepared = self.prepare_update(exec, name, input, update_id).await?;
+        let tx = self.conn.transaction()?;
+        if let Some(reason) = prepared.append(&tx, exec)? {
+            // Roll the update back, then end the run as a drive does.
+            drop(tx);
+            self.end_run_at_cap(exec, &reason, prepared.now)?;
+            return Err(SqliteError::UpdateHistoryCapReached {
+                execution_id: exec,
+                name: name.to_string(),
+                reason,
+            });
+        }
+        tx.commit()?;
+        Ok(prepared.into_admitted())
+    }
+
+    /// Run the checks, the validator and the handler of one update. It
+    /// writes no event, so the caller chooses the transaction.
+    async fn prepare_update(
+        &mut self,
+        exec: ExecutionId,
+        name: &str,
+        input: Value,
+        update_id: UpdateId,
+    ) -> SqliteResult<PreparedUpdate> {
         self.seal_if_overdue(exec)?;
         refuse_unless_running(&self.conn, exec)?;
         // An update can change the workflow state, so a pause refuses it and
@@ -157,7 +199,6 @@ impl SqliteRuntime {
 
         // The rebuild replayed every event, so the new update has no result in
         // history. `execute_admitted_update` therefore runs the handler live.
-        let update_id = UpdateId::new();
         let run = update::run_handler(
             ctx.execute_admitted_update(update_id, name, input.clone()),
             self.update_timeout,
@@ -191,42 +232,200 @@ impl SqliteRuntime {
         // event cap, as on the drive.
         let budget_end = store::cancel_request(&self.conn, exec)?
             .map(|(_, from)| from.saturating_add(CANCEL_CLEANUP_EVENT_BUDGET));
-        let caps = CapCheck {
+        Ok(PreparedUpdate {
+            update_id,
+            admitted,
+            outcome,
             policy: self.cancel_policy(budget_end),
             start_bytes: history_bytes.saturating_add(added),
-            workflow_type: &workflow_name,
+            workflow_name,
+            now: now.as_millisecond(),
+            result,
+        })
+    }
+
+    /// Start a run of the key, or attach to its live run, and admit one
+    /// update.
+    ///
+    /// The reuse matrix is the one of
+    /// [`signal_with_start`](Self::signal_with_start). A terminal prior is
+    /// replaced, so the update can land. A `PAUSED` prior refuses the update,
+    /// as on Postgres. The handler runs in the call, as in
+    /// [`update`](Self::update), and the outcome carries its result.
+    ///
+    /// A fresh start and its update commit together. A refused update, such
+    /// as a validator rejection or an unknown handler, then rolls the start
+    /// back. An attach admits the update as [`update`](Self::update) does.
+    ///
+    /// With an idempotency key, a retry finds the first admission of
+    /// `update_id` in the runs of the key. It then answers that admission and
+    /// its result, and writes nothing. Derive `update_id` from the key, as
+    /// the HTTP route does.
+    ///
+    /// A fresh start must not skip an admission option of its type, so a
+    /// debounce, a throttle or a batch refuses it. An attach creates no run,
+    /// so it passes.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteError::BlankWorkflowId`] for a blank id.
+    /// - [`SqliteError::UnknownWorkflow`] for an unregistered workflow.
+    /// - [`SqliteError::WorkflowInputInvalid`] for an input that fails the
+    ///   `input_schema` of the type.
+    /// - [`SqliteError::AlreadyExists`] for a `RejectDuplicate` collision.
+    /// - [`SqliteError::DeferrableStart`] for a fresh start that an admission
+    ///   option of the type can hold.
+    /// - [`SqliteError::WorkflowPaused`] for a `PAUSED` prior.
+    /// - [`SqliteError::UpdateHistoryCapReached`] when a fresh run cannot hold
+    ///   the update events. Nothing commits.
+    /// - The other errors of [`update_admitted`](Self::update_admitted).
+    pub async fn update_with_start(
+        &mut self,
+        request: UpdateWithStart<'_>,
+    ) -> SqliteResult<UpdateWithStartOutcome> {
+        let UpdateWithStart {
+            workflow_name,
+            workflow_id,
+            input,
+            reuse_policy,
+            update_name,
+            update_input,
+            update_id,
+            idempotency_key,
+        } = request;
+        if workflow_id.trim().is_empty() {
+            return Err(SqliteError::BlankWorkflowId);
+        }
+        self.check_registered(workflow_name)?;
+        // A retry replays its first admission before any check that only a
+        // fresh start meets, as on Postgres.
+        if idempotency_key.is_some_and(|key| !key.is_empty())
+            && let Some(prior) =
+                store::find_admitted_update(&self.conn, workflow_name, workflow_id, update_id)?
+        {
+            return self.replay_admission(prior, update_id);
+        }
+        // The Postgres route checks the input before the attach decision.
+        if let Some(info) = self.workflow_infos.get(workflow_name)
+            && let Err(violations) = info.validate_input(&input)
+        {
+            return Err(SqliteError::WorkflowInputInvalid {
+                workflow: workflow_name.to_string(),
+                violations,
+            });
+        }
+        // An overdue prior ends first, so the call replaces it.
+        self.seal_key_if_overdue(workflow_name, workflow_id)?;
+        let now = (self.now_fn)().as_millisecond();
+        let config = self.start_config(workflow_name, now)?;
+        let deferrable = self.refuse_deferrable(workflow_name, &input);
+        begin_with_start(&self.conn)?;
+        let started = start_in_tx(
+            &self.conn,
+            workflow_name,
+            Some(workflow_id),
+            input,
+            reuse_policy,
+            StartMatrix::UpdateWithStart,
+            FreshRun {
+                config: &config,
+                started_at: now,
+                fields: RunFields::default(),
+                input_check: None,
+                admission: self
+                    .workflow_policies
+                    .get(workflow_name)
+                    .map(|p| &p.admission),
+            },
+        )
+        .and_then(|started| {
+            deferrable.map(|()| started).or_else(|error| {
+                if started.created {
+                    Err(error)
+                } else {
+                    Ok(started)
+                }
+            })
+        });
+        let started = match started {
+            Ok(started) => started,
+            Err(error) => {
+                end_with_start(&self.conn, false)?;
+                return Err(error);
+            }
         };
-        let tx = self.conn.transaction()?;
-        store::append_event(&tx, exec, &admitted)?;
-        store::append_event(&tx, exec, &outcome)?;
-        if let Some(reason) = caps.reached(&tx, exec)? {
-            // Roll the update back, then end the run as a drive does.
-            drop(tx);
-            self.end_run_at_cap(exec, &reason, now.as_millisecond())?;
+        let exec = started.exec_id;
+        if !started.created {
+            // An attach writes nothing here. The plain update path admits.
+            end_with_start(&self.conn, true)?;
+            let admitted = self
+                .admit_update(exec, update_name, update_input, update_id)
+                .await?;
+            return Ok(UpdateWithStartOutcome {
+                exec_id: exec,
+                state: store::execution_state(&self.conn, exec)?,
+                started_fresh: false,
+                update_id,
+                update_admitted: true,
+                result: Some(admitted.result),
+            });
+        }
+        let result = self
+            .admit_to_fresh_run(exec, update_name, update_input, update_id)
+            .await;
+        end_with_start(&self.conn, result.is_ok())?;
+        Ok(UpdateWithStartOutcome {
+            exec_id: exec,
+            state: "RUNNING".to_string(),
+            started_fresh: true,
+            update_id,
+            update_admitted: true,
+            result: Some(result?),
+        })
+    }
+
+    /// Run one update on the fresh run `exec`, and append its events. The
+    /// savepoint of [`begin_with_start`] is open, so the caller rolls the
+    /// start back on an error.
+    async fn admit_to_fresh_run(
+        &mut self,
+        exec: ExecutionId,
+        name: &str,
+        input: Value,
+        update_id: UpdateId,
+    ) -> SqliteResult<Result<Value, String>> {
+        let prepared = self.prepare_update(exec, name, input, update_id).await?;
+        if let Some(reason) = prepared.append(&self.conn, exec)? {
             return Err(SqliteError::UpdateHistoryCapReached {
                 execution_id: exec,
                 name: name.to_string(),
                 reason,
             });
         }
-        tx.commit()?;
-        Ok(AdmittedUpdate { update_id, result })
+        Ok(prepared.result)
     }
 
-    /// Start a run of the key, or attach to its live run, and admit one
-    /// update.
-    ///
-    /// # Errors
-    ///
-    /// Not built yet.
-    pub async fn update_with_start(
-        &mut self,
-        request: UpdateWithStart<'_>,
+    /// The outcome of a keyed retry: the run that admitted `update_id`, and
+    /// the result that its history records.
+    fn replay_admission(
+        &self,
+        (exec, state): (ExecutionId, String),
+        update_id: UpdateId,
     ) -> SqliteResult<UpdateWithStartOutcome> {
-        std::future::ready(()).await;
-        Err(SqliteError::UnknownWorkflow(
-            request.workflow_name.to_string(),
-        ))
+        let history = store::load_history(&self.conn, exec)?;
+        let result = match HistoryMatcher::new(history).match_update(update_id) {
+            HistoryMatch::Matched { output } => Some(Ok(output)),
+            HistoryMatch::Failed { error, .. } => Some(Err(error)),
+            _ => None,
+        };
+        Ok(UpdateWithStartOutcome {
+            exec_id: exec,
+            state,
+            started_fresh: false,
+            update_id,
+            update_admitted: false,
+            result,
+        })
     }
 
     pub(super) fn declarative_updates(&self, workflow_name: &str) -> Vec<UpdateHandlerInfo> {
@@ -277,4 +476,64 @@ impl SqliteRuntime {
         }
         Ok((ctx, input, history_bytes))
     }
+}
+
+/// One update that ran and is ready to commit.
+struct PreparedUpdate {
+    update_id: UpdateId,
+    admitted: WorkflowEvent,
+    outcome: WorkflowEvent,
+    /// The caps of the run, with the cleanup budget of a pending cancel.
+    policy: WorkflowHistoryPolicy,
+    /// The stored history bytes with the two new events.
+    start_bytes: u64,
+    workflow_name: String,
+    /// The epoch-millisecond time of the admission.
+    now: i64,
+    result: Result<Value, String>,
+}
+
+impl PreparedUpdate {
+    /// Append both events, and return the history cap that they reach.
+    fn append(
+        &self,
+        conn: &Connection,
+        exec: ExecutionId,
+    ) -> SqliteResult<Option<HistoryCapReason>> {
+        store::append_event(conn, exec, &self.admitted)?;
+        store::append_event(conn, exec, &self.outcome)?;
+        CapCheck {
+            policy: self.policy,
+            start_bytes: self.start_bytes,
+            workflow_type: &self.workflow_name,
+        }
+        .reached(conn, exec)
+    }
+
+    fn into_admitted(self) -> AdmittedUpdate {
+        AdmittedUpdate {
+            update_id: self.update_id,
+            result: self.result,
+        }
+    }
+}
+
+/// Open the savepoint that holds a fresh start and its update.
+///
+/// The update runs its handler while the savepoint is open. A refused update
+/// then rolls the start back. The driver is the only writer, so no other
+/// write waits on the savepoint.
+fn begin_with_start(conn: &Connection) -> SqliteResult<()> {
+    conn.execute_batch("SAVEPOINT harvest_update_with_start")?;
+    Ok(())
+}
+
+/// Close the savepoint of [`begin_with_start`]. `keep` releases it, and
+/// otherwise it rolls back first.
+fn end_with_start(conn: &Connection, keep: bool) -> SqliteResult<()> {
+    if !keep {
+        conn.execute_batch("ROLLBACK TO harvest_update_with_start")?;
+    }
+    conn.execute_batch("RELEASE harvest_update_with_start")?;
+    Ok(())
 }

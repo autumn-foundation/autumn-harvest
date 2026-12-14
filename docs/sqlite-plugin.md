@@ -621,8 +621,14 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason` |
 | `GET`/`POST /workflows/{id}/query/{query_name}` | |
 | `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
+| `GET /workflows/{id}/update/{update_id}/result` | searches the retry chain, deepest first. `200`, `409`, `202` or `404`, as on Postgres |
+| `POST /workflows/{workflow_name}/update-with-start` | starts or attaches, and runs the update in the request. See [Update-with-start](#update-with-start) |
+| `GET /workflows/{id}/queries` | the sorted names of the query handlers of the run |
+| `GET /workflows/types/{workflow_name}/handlers` | the declared query and update handlers. An unknown type lists none |
 | `GET /workflows/by-id/{workflow_name}/{workflow_id}` | also `/result` |
 | `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | |
+| `GET`/`POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` | wraps the answer as `execution_id` and `result` |
+| `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` | admin only. Optional `reason` |
 | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
 | `GET /workflows/count` | `group_by`, `workflow_name`, `state`, `started_after`, `started_before`, `limit_groups` (#2468) |
 | `GET /workflows/summaries` | admin only. Always empty: this backend never demotes a run |
@@ -698,6 +704,37 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Update-with-start
+
+`POST /workflows/{workflow_name}/update-with-start` takes the Postgres body
+and keeps its checks, in the Postgres order. Its reuse matrix is the one of
+signal-with-start. A paused run refuses the update with `409`, as on
+Postgres.
+
+An update runs in the request on this backend. So the answer carries the
+update result, as the Postgres default `wait_for_stage: "completed"` does.
+A fresh run answers `201`, and an attach answers `200`. A failed handler
+answers `409` with the ids, and the error in `result`.
+
+A fresh start and its update commit in one transaction. So a refused
+update, such as a validator rejection, starts no run.
+
+With an `idempotency_key`, the update id derives from the key, as on
+Postgres. A retry answers its first admission and its result, and writes
+nothing.
+
+Four rules differ:
+
+- `wait_for_stage` takes `completed` only, and `timeout_secs` is refused.
+  The update completes in the request, so there is nothing to wait for.
+- `queue`, `memo`, `search_attrs` and `execution_timeout_secs` are refused
+  by name, as on signal-with-start.
+- A fresh start of a workflow with a throttle or a batch is refused with
+  `400`. The Postgres route refuses only a debounce. An attach passes on
+  both backends.
+- An update with no handler writes nothing. Postgres admits it and then
+  fails it. The answer is the same `409`.
 
 ### Activity routes
 

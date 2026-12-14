@@ -107,6 +107,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT exec_id, state FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 AND s...` | `harvest_executions`: Search on `idx_harvest_executions_key` |
 
+## `find_admitted_update`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT x.exec_id, x.state FROM harvest_events e JOIN harvest_executions x ON x.exec_id = e.exec_...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1`<br>`harvest_executions`: Search on `idx_harvest_executions_key` |
+
 ## `find_signal_key_in_chain`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

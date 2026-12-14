@@ -203,7 +203,7 @@ async fn resume_workflow_by_id(
 
 /// Resolve a business key. A failure writes one failed audit row on the
 /// `name/id` target, as the Postgres by-id routes do.
-async fn resolve_audited(
+pub(super) async fn resolve_audited(
     state: &ApiState,
     headers: &HeaderMap,
     operation: &str,

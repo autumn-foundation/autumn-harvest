@@ -42,6 +42,7 @@ use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
+    UpdateWithStart, UpdateWithStartOutcome,
 };
 use autumn_web::fleet_layout::FleetDbKey;
 use serde_json::Value;
@@ -375,6 +376,27 @@ pub struct SignalWithStartParams {
     pub idempotency_key: Option<String>,
 }
 
+/// An owned update-with-start request. See [`UpdateWithStart`].
+#[derive(Debug, Clone)]
+pub struct UpdateWithStartParams {
+    /// The registered workflow type.
+    pub workflow_name: String,
+    /// The business id. It must not be blank.
+    pub workflow_id: String,
+    /// The input of a fresh run. An attach ignores it.
+    pub input: Value,
+    /// The reuse policy for a prior run of the key.
+    pub reuse_policy: autumn_harvest::WorkflowIdReusePolicy,
+    /// The update name.
+    pub update_name: String,
+    /// The update input.
+    pub update_input: Value,
+    /// The id that `UpdateAdmitted` records.
+    pub update_id: autumn_harvest::UpdateId,
+    /// An optional idempotency key. An empty key is no key.
+    pub idempotency_key: Option<String>,
+}
+
 /// The most continue-as-new hops that a `/result` walk follows, as on
 /// Postgres.
 pub const MAX_CHAIN_HOPS: usize = 128;
@@ -516,6 +538,10 @@ pub enum Command {
     SignalWithStart {
         request: SignalWithStartParams,
         reply: oneshot::Sender<SqliteResult<Started<SignalWithStartOutcome>>>,
+    },
+    UpdateWithStart {
+        request: UpdateWithStartParams,
+        reply: oneshot::Sender<SqliteResult<UpdateWithStartOutcome>>,
     },
     Signal {
         exec: ExecutionId,
@@ -965,6 +991,21 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                 Err(error) => Err(error),
             };
             let _ = reply.send(routed);
+        }
+        Command::UpdateWithStart { request, reply } => {
+            let outcome = runtime
+                .update_with_start(UpdateWithStart {
+                    workflow_name: &request.workflow_name,
+                    workflow_id: &request.workflow_id,
+                    input: request.input,
+                    reuse_policy: request.reuse_policy,
+                    update_name: &request.update_name,
+                    update_input: request.update_input,
+                    update_id: request.update_id,
+                    idempotency_key: request.idempotency_key.as_deref(),
+                })
+                .await;
+            let _ = reply.send(outcome);
         }
         Command::Run(job) => run_job(runtime, job),
         // `drive_loop` takes a shutdown and a settle before it calls

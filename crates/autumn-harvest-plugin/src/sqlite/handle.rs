@@ -13,6 +13,7 @@ use autumn_harvest_sqlite::{
     Admission, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     HistoryFilter, HistoryPage, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
     SignalWithStartOutcome, SqliteError, SqliteReader, StartOptions, StartOutcome,
+    UpdateWithStartOutcome,
 };
 use autumn_web::AppState;
 use autumn_web::error::AutumnError;
@@ -24,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::driver::{
     Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
-    RoutedUpdate, SignalWithStartParams, Started, StopAck,
+    RoutedUpdate, SignalWithStartParams, Started, StopAck, UpdateWithStartParams,
 };
 
 /// Why a [`HarvestSqlite`] call failed.
@@ -450,6 +451,27 @@ impl HarvestSqlite {
         )
     }
 
+    /// Start a run of the key, or attach to its live run, and admit one
+    /// update in the same call.
+    ///
+    /// The handler runs in the call, so the outcome carries its result. A
+    /// fresh start and its update commit together.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`]. A
+    /// start input that fails the schema is
+    /// [`HarvestSqliteError::InvalidInput`].
+    pub(crate) async fn update_with_start(
+        &self,
+        request: UpdateWithStartParams,
+    ) -> Result<UpdateWithStartOutcome, HarvestSqliteError> {
+        Self::lift(
+            self.call(|reply| Command::UpdateWithStart { request, reply })
+                .await?,
+        )
+    }
+
     /// Signal one run. Returns `false` when the idempotency key was already
     /// delivered.
     ///
@@ -751,6 +773,25 @@ impl HarvestSqlite {
                 reply,
             })
             .await?;
+        Ok(replay.await?)
+    }
+
+    /// List the query handler names of the live attempt of `exec`, sorted.
+    /// The replay runs on this task, not the driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub(crate) async fn query_names(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<Vec<String>, HarvestSqliteError> {
+        let replay = self
+            .run(move |runtime| {
+                super::driver::live_attempt(runtime, exec)
+                    .map(move |exec| runtime.query_names(exec))
+            })
+            .await??;
         Ok(replay.await?)
     }
 
