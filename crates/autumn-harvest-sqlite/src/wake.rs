@@ -6,7 +6,8 @@
 //! The value is the earliest time at which a drive has due work:
 //!
 //! - an unfired timer of a running run, an external task deadline included;
-//! - the slot of an unpaused schedule, while the scheduler is on;
+//! - the jittered slot of an unpaused schedule, while the scheduler is on.
+//!   An auto-paused or exhausted schedule has no slot;
 //! - the retry backoff or rate limit wait of a pending activity task of a
 //!   running run;
 //! - the start or close deadline of a parked activity task;
@@ -86,7 +87,8 @@ SELECT MIN(at) FROM (
     SELECT (paused_at + 999) / 1000 + ?5 FROM harvest_executions
      WHERE cast(state as blob) = cast('PAUSED' as blob) AND ?5 IS NOT NULL
     UNION ALL
-    SELECT next_run_at FROM harvest_schedules WHERE ?2 AND paused = 0
+    SELECT COALESCE(due_at, next_run_at) FROM harvest_schedules
+     WHERE ?2 AND paused = 0 AND auto_paused_at IS NULL AND exhausted_at IS NULL
     UNION ALL
     SELECT effective_fire_at FROM harvest_debounce
     UNION ALL

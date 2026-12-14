@@ -42,3 +42,12 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_signals`.
 |---|---|---|
 | 1 | `UPDATE harvest_signals SET idempotency_key = name WHERE idempotency_key IS NULL AND substr(name, ...` | `harvest_signals`: Search on `idx_harvest_signals_exec_arrival`<br>`harvest_signals`: Search on `uq_harvest_signals_idem`<br>`harvest_signals`: no usable index |
 
+## `seed_calendars`
+
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'harvest_calendars')` | no table |
+| 2 | `INSERT OR IGNORE INTO harvest_calendars (name, description, built_in, created_at, updated_at) VA...` | no table |
+| 3 | `INSERT OR IGNORE INTO harvest_calendar_exclusions (calendar_name, excluded_date) VALUES (?1, ?2)` | no table |

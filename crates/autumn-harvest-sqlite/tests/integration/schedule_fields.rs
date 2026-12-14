@@ -32,9 +32,13 @@ async fn tick(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
-/// Waits for `go`, so the run stays active.
+/// Waits for `go`, so the run stays active. It checks for a cancel before
+/// the wait, so a cancelled or terminated history replays.
 #[workflow]
 async fn hold(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -359,8 +363,10 @@ async fn cancel_other_cancels_the_oldest_and_starts_the_slot() {
     poll_at(&mut rt, &clock, T0 + MINUTE).await;
     poll_at(&mut rt, &clock, T0 + 2 * MINUTE).await;
     rt.run_until_idle().await.unwrap();
-    let states: Vec<String> = runs(&rt, "hold").iter().map(state).collect();
+    let rows = runs(&rt, "hold");
+    let states: Vec<String> = rows.iter().map(state).collect();
     assert_eq!(states, vec!["CANCELLED", "RUNNING"]);
+    assert_replays(history(&rt, &rows[0]), "hold").await;
 }
 
 // `TerminateOther` ends the oldest run `TERMINATED` and starts the slot.

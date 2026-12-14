@@ -151,17 +151,31 @@ pub(super) struct FreshRun<'a> {
     pub(super) admission: Option<&'a AdmissionPolicy>,
 }
 
-/// Start the run of the slot of `due` inside the caller's fire transaction
-/// (issue #2031). Returns `true` when it creates the run, and `false` when
-/// the slot already has its run.
+/// The run of one schedule slot.
+pub(super) struct SlotStart {
+    /// The new run, or the run that the slot already has.
+    pub(super) exec_id: autumn_harvest::ExecutionId,
+    /// The state of that run.
+    pub(super) state: String,
+    /// `true` when the call created the run.
+    pub(super) created: bool,
+}
+
+/// Start the run of the slot `slot` of the schedule `workflow_name` inside
+/// the caller's fire transaction (issue #2031).
+///
+/// A slot that already has its run creates no second one. The call then
+/// returns that run with `created` false.
 pub(super) fn start_slot(
     conn: &Connection,
-    due: &schedule::Due,
+    workflow_name: &str,
+    slot: i64,
+    input: &Value,
     config: &store::RunConfig,
     admission: Option<&AdmissionPolicy>,
     now: i64,
-) -> SqliteResult<bool> {
-    let workflow_id = schedule::slot_workflow_id(&due.workflow_name, due.slot);
+) -> SqliteResult<SlotStart> {
+    let workflow_id = schedule::slot_workflow_id(workflow_name, slot);
     let fresh = FreshRun {
         config,
         started_at: now,
@@ -171,18 +185,29 @@ pub(super) fn start_slot(
     };
     match start_in_tx(
         conn,
-        &due.workflow_name,
+        workflow_name,
         Some(&workflow_id),
-        due.input.clone(),
+        input.clone(),
         WorkflowIdReusePolicy::RejectDuplicate,
         StartMatrix::Plain,
         fresh,
     ) {
         Ok(outcome) => {
-            store::set_schedule_name(conn, outcome.exec_id, &due.workflow_name)?;
-            Ok(true)
+            store::set_schedule_name(conn, outcome.exec_id, workflow_name)?;
+            Ok(SlotStart {
+                exec_id: outcome.exec_id,
+                state: "RUNNING".to_string(),
+                created: true,
+            })
         }
-        Err(SqliteError::AlreadyExists { .. }) => Ok(false),
+        Err(SqliteError::AlreadyExists {
+            existing_exec_id,
+            existing_state,
+        }) => Ok(SlotStart {
+            exec_id: existing_exec_id,
+            state: existing_state,
+            created: false,
+        }),
         Err(err) => Err(err),
     }
 }

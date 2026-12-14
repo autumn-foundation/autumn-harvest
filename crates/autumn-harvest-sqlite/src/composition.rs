@@ -298,6 +298,9 @@ pub fn close_execution(
     terminal: &WorkflowEvent,
     now: i64,
 ) -> SqliteResult<()> {
+    // The close of a scheduled run counts against the failure limit of its
+    // schedule, as on Postgres.
+    crate::schedule::on_run_closed(conn, exec, now)?;
     // A worklist, not recursion: a deep chain of detached children must not
     // overflow the stack. Each entry is a run that just closed.
     let mut closed = vec![(exec, terminal.clone())];

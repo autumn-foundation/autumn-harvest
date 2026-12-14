@@ -250,6 +250,7 @@ impl SqliteRuntime {
             workflow_name,
             &workflow_id,
             &manual.input,
+            None,
             now,
         )?;
         if matches!(gate, SlotGate::Held) {

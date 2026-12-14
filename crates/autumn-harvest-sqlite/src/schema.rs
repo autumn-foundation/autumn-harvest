@@ -1116,9 +1116,19 @@ const SCHEDULE_STATE_COLUMNS: &[(&str, &str)] = &[
 
 /// Seed the built-in calendars and their dates, as the Postgres migration
 /// does. `INSERT OR IGNORE` keeps the rows and dates that exist, so an
-/// operator edit of a built-in calendar survives each open.
+/// operator edit of a built-in calendar survives each open. A bare older
+/// file has no calendar table, so it gets no seed.
 fn seed_calendars(conn: &Connection) -> SqliteResult<()> {
     use autumn_harvest::calendar::{NYSE_HOLIDAYS_2025_2026, US_FEDERAL_HOLIDAYS_2025_2026};
+    let has_calendars: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+           WHERE type = 'table' AND name = 'harvest_calendars')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_calendars {
+        return Ok(());
+    }
     let now = jiff::Timestamp::now().as_millisecond();
     let calendars: [(&str, &str, &[&str]); 3] = [
         ("weekends-off", "Excludes Saturdays and Sundays", &[]),

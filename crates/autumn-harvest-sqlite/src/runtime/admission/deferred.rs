@@ -31,6 +31,10 @@ pub(super) struct StoredOptions {
     /// `batch` source, as the Postgres plugin does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) batch: bool,
+    /// The retry policy of the schedule of a held slot start. It wins over
+    /// the type policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
 }
 
 /// The timestamp of `ms` epoch milliseconds, clamped to the `jiff` range.

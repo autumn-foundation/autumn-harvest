@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use autumn_harvest::builder::DEFAULT_DEBOUNCE_MAX_WAIT;
 use autumn_harvest::debounce::{DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy};
 use autumn_harvest::event_batch::BatchPolicy;
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::throttle::{THROTTLE_KEY_MAX_BYTES, ThrottlePolicy};
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use rusqlite::Connection;
@@ -46,6 +47,7 @@ impl From<StartOptions> for StoredOptions {
             search_attributes: options.search_attributes,
             schedule: None,
             batch: false,
+            retry_policy: None,
         }
     }
 }
@@ -71,7 +73,11 @@ fn start_held(
     now: i64,
 ) -> SqliteResult<StartOutcome> {
     let policy = policies.get(workflow_name);
-    let config = fresh_run_config(policy, now)?;
+    let mut config = fresh_run_config(policy, now)?;
+    // The retry policy of a schedule wins over the type policy.
+    if let Some(retry) = &options.retry_policy {
+        config.retry_policy_json = Some(serde_json::to_string(retry)?);
+    }
     let fields = RunFields {
         memo: options.memo.as_ref(),
         search_attrs: (!options.search_attributes.is_empty()).then_some(&options.search_attributes),
@@ -682,7 +688,8 @@ pub(in crate::runtime) enum SlotGate {
 }
 
 /// Apply the start throttle of `policy` to the slot run `workflow_id`,
-/// inside the fire transaction `tx`.
+/// inside the fire transaction `tx`. A held start keeps `retry`, the retry
+/// policy of the schedule, so its run starts as the fire would.
 ///
 /// # Errors
 ///
@@ -694,6 +701,7 @@ pub(in crate::runtime) fn gate_slot(
     workflow_name: &str,
     workflow_id: &str,
     input: &Value,
+    retry: Option<&RetryPolicy>,
     now: i64,
 ) -> SqliteResult<SlotGate> {
     let Some((throttle_policy, key)) =
@@ -715,6 +723,7 @@ pub(in crate::runtime) fn gate_slot(
     let options = StoredOptions {
         reuse_policy: WorkflowIdReusePolicy::RejectDuplicate,
         schedule: Some(workflow_name.to_string()),
+        retry_policy: retry.cloned(),
         ..StoredOptions::default()
     };
     let expires_at =
