@@ -1942,9 +1942,8 @@ implementation does not ship. The silent gaps follow the list.
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
 - The fork and rerun routes, which answer `501`: #2939.
-- The schedule backfill and run listing routes, which answer `501`:
-  #2940. A schedule `queue_name` is #2948, and `all_writable_shards` is
-  #2949.
+- The schedule backfill route, which answers `501`: #2940. A schedule
+  `queue_name` is #2948, and `all_writable_shards` is #2949.
 - The management routes that answer `501`: #2941.
 - A payload store, the codec envelope, the fan-out result writer, erasure
   and key rotation: #2945.

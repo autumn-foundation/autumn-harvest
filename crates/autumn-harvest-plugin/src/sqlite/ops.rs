@@ -7,7 +7,7 @@
 //!   that name, so a client can keep the id that a list gave it.
 //! - A read uses the read-only connection. A write runs on the driver task.
 //! - A `queue_name` other than `default` is a `400` that names it. This
-//!   backend has one queue. Backfill and run listing answer `501`.
+//!   backend has one queue. Backfill answers `501`.
 //! - A `PATCH` of a code schedule sets an operator override (issue #2390).
 //!   A `PATCH` of an API schedule edits it in place, as on Postgres.
 //! - Each write adds one audit row, as on Postgres.

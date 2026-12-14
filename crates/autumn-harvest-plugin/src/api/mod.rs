@@ -245,6 +245,8 @@ pub(crate) use schedule_preview::{
 };
 #[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedules::schedule_remaining_runs;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedules::validate_run_filters;
 pub(crate) use schedules::{
     effective_fire_time, load_schedule_runs, remaining_runs_budget, resolve_schedule_with_shard,
 };

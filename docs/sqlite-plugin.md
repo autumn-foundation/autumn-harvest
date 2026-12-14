@@ -858,7 +858,11 @@ HarvestPlugin::new()
   [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) run
   the Postgres projection over the stored rows. The tick seeds its jitter
   with the schedule `{id}`, so a preview shows the times at which it fires.
-- **Not ported.** Backfill and `/runs` answer `501` (#2940).
+- **Run history.** `/admin/schedules/{id}/runs` lists the runs of a
+  schedule with their origin and slot, with the Postgres filters, cursor
+  and merge. It needs harvest admin. The summary counts the `scheduled`
+  runs only.
+- **Not ported.** Backfill answers `501` (#2940).
 
 A tenant driver fires the schedules that its own file stores. Only the
 control Harvest gets the code schedules.

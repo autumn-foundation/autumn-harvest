@@ -56,7 +56,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/queues/{queue_name}/eligibility", 2941),
     ("GET /admin/queues/{queue_name}/fairness", 2941),
     ("GET /admin/rate-limits", 2937),
-    ("GET /admin/schedules/{id}/runs", 2940),
     ("GET /admin/shards/health", 2949),
     ("GET /admin/status", 2941),
     ("GET /admin/tasks/{id}/eligibility", 2941),

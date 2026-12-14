@@ -1,8 +1,9 @@
-//! The schedule decision routes on SQLite.
+//! The schedule decision and run history routes on SQLite.
 //!
 //! Each route keeps its Postgres path, query keys and body. One file is one
 //! shard, so each row names shard `0`. A schedule `{id}` is the UUID that
-//! its workflow name fixes, as on the other schedule routes.
+//! its workflow name fixes, as on the other schedule routes. The run
+//! history merges its one shard with the Postgres merge.
 
 use autumn_harvest::models::ScheduleDecision;
 use autumn_harvest_sqlite::DecisionFilter;
@@ -10,18 +11,25 @@ use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
+use axum::middleware;
 use axum::routing::get;
 use serde::Deserialize;
 
 use super::api::{ApiState, map_error};
 use super::ops::schedule_id;
 
-/// The decision routes.
-pub fn routes() -> Router<ApiState> {
+/// The decision and run history routes. The run history needs harvest
+/// admin, as on Postgres.
+pub fn routes(flags: &crate::api::HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
         .route("/admin/schedules/decisions", get(fleet_decisions))
         .route("/admin/schedules/{id}/decisions", get(schedule_decisions))
+        .route(
+            "/admin/schedules/{id}/runs",
+            get(schedule_runs).route_layer(admin),
+        )
 }
 
 /// The query of `GET /admin/schedules/decisions`, as on Postgres.
@@ -142,4 +150,84 @@ async fn schedule_decisions(
         return Ok(Json(Vec::new()));
     };
     read(&state, filter.schedule_name(name)).await.map(Json)
+}
+
+/// One run in the Postgres `ScheduleRunRow` shape.
+fn run_of(run: autumn_harvest_sqlite::ScheduleRun) -> autumn_harvest::ScheduleRunRow {
+    autumn_harvest::ScheduleRunRow {
+        execution_id: run.execution_id.as_uuid(),
+        nominal_fire_time: run.nominal_fire_time,
+        started_at: run.started_at,
+        completed_at: run.completed_at,
+        state: run.state,
+        origin: run.origin,
+        error: run.error,
+    }
+}
+
+/// `GET /admin/schedules/{id}/runs`: the runs of one schedule, newest slot
+/// first, in the Postgres shape.
+///
+/// It checks the query in the Postgres order. A bad query is a `400`, and
+/// an unknown schedule is a `404`. A DAG schedule lists the runs of its DAG.
+async fn schedule_runs(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<crate::schedule_runs::ScheduleRunsResponse>, AutumnError> {
+    let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;
+    let id = crate::api::parse_uuid(&id, "schedule id")?;
+    let params =
+        crate::schedule_runs::ScheduleRunsParams::from_query_pairs(&pairs, jiff::Timestamp::now())
+            .map_err(AutumnError::bad_request_msg)?;
+    crate::api::validate_run_filters(&params)?;
+    let handle = state.handle()?;
+    let row = handle
+        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+        .await
+        .map_err(map_error)?
+        .into_iter()
+        .find(|row| schedule_id(&row.workflow_name) == id)
+        .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))?;
+    let name = row.dag_name.clone().unwrap_or(row.workflow_name);
+    // The page asks for one more row, as the Postgres fan-out does.
+    let mut filter = autumn_harvest_sqlite::ScheduleRunFilter::new(params.limit.saturating_add(1))
+        .states(params.states.clone())
+        .origins(params.origins.clone());
+    if let Some(since) = params.since {
+        filter = filter.since(since);
+    }
+    if let Some(until) = params.until {
+        filter = filter.until(until);
+    }
+    if let Some((key, run)) = params.cursor {
+        filter = filter.cursor(key, autumn_harvest::ExecutionId::from_uuid(run));
+    }
+    let (since, until) = (params.since, params.until);
+    let (runs, summary) = handle
+        .read(move |reader| {
+            let runs = reader.schedule_runs(&name, &filter)?;
+            let summary = reader.schedule_run_summary(&name, since, until)?;
+            Ok((runs, summary))
+        })
+        .await
+        .map_err(map_error)?;
+    let observation = crate::schedule_runs::ShardRunsObservation {
+        shard_id: 0,
+        runs: runs.into_iter().map(run_of).collect(),
+        summary: summary
+            .into_iter()
+            .map(|count| autumn_harvest::ScheduleRunStateCount {
+                state: count.state,
+                count: count.count,
+            })
+            .collect(),
+        error: None,
+    };
+    Ok(Json(crate::schedule_runs::build_runs_response(
+        id,
+        row.next_run_at,
+        params.limit,
+        vec![observation],
+    )))
 }
