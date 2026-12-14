@@ -983,6 +983,32 @@ mod tests {
         assert!(at >= before && at <= now_ms());
     }
 
+    /// A delete wins over each driver that began before it. A sweep can wake
+    /// a tenant just before its delete. The late reports of that driver then
+    /// write no row. A driver that begins after the delete writes its row.
+    #[tokio::test]
+    async fn a_delete_wins_over_a_driver_that_began_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(dir.path()).await;
+        let acme = tenant("acme");
+        let t0 = 1_767_225_600_000;
+        let runtime = two_timers(dir.path(), t0).await;
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        book.flush().await.expect("flush");
+
+        book.forget(&acme);
+        report.idle(&runtime, t0);
+        report.touch();
+        report.exit(&runtime);
+        book.flush().await.expect("flush");
+        assert!(book.due_names(i64::MAX).await.unwrap().is_empty());
+
+        let mut later = WakeReport::new(Arc::clone(&book), acme.clone());
+        later.idle(&runtime, t0);
+        book.flush().await.expect("flush");
+        assert_eq!(book.due_names(i64::MAX).await.unwrap(), vec![acme.name()]);
+    }
+
     /// An idle point records the next deadline once. A stuck deadline
     /// reports the next healthy one. Work then records now.
     #[tokio::test]
