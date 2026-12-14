@@ -641,12 +641,13 @@ const OPEN_FORK_DESCENDANTS_SQL: &str = concat!(
 /// Whether one fork in `$1` is recorded.
 ///
 /// The last `WorkflowForked` marker of a fork sets its mode. A fork with no
-/// marker, or a marker with no `effects` key, fails safe, as recorded.
+/// marker, or a marker with no `effects` key, fails safe, as recorded. A
+/// live fork and a quiet live fork read no source.
 const ANY_RECORDED_FORK_SQL: &str = "SELECT EXISTS ( \
         SELECT 1 FROM unnest($1::uuid[]) AS f(id) \
-         WHERE (SELECT m.event_data -> 'data' ->> 'effects' FROM harvest_events m \
+         WHERE COALESCE((SELECT m.event_data -> 'data' ->> 'effects' FROM harvest_events m \
                  WHERE m.workflow_exec_id = f.id AND m.event_type = 'WorkflowForked' \
-                 ORDER BY m.event_id DESC LIMIT 1) IS DISTINCT FROM 'live' \
+                 ORDER BY m.event_id DESC LIMIT 1), 'recorded') NOT IN ('live', 'live_quiet') \
      ) AS pinned";
 
 #[derive(QueryableByName)]
@@ -1545,6 +1546,41 @@ mod tests {
             let mut row = crate::reset::tests::execution_in_state("RUNNING");
             row.start_source = Some("fork".to_string());
             assert!(!history_is_recorded_fork(&row, &fork), "{effects:?}");
+        }
+    }
+
+    /// The labels in the `NOT IN` list of a pin query.
+    fn skipped_labels(sql: &str) -> Vec<&str> {
+        let list = sql
+            .split("NOT IN (")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next());
+        list.unwrap_or_default()
+            .split(',')
+            .map(|label| label.trim().trim_matches('\''))
+            .collect()
+    }
+
+    // Each live mode reads no source, so the pin skips it. The match fails to
+    // compile when a new mode comes, so the list cannot drift.
+    #[test]
+    fn the_fork_pin_skips_each_live_mode() {
+        let modes = |effects: ForkEffects| match effects {
+            ForkEffects::Recorded | ForkEffects::Live | ForkEffects::LiveQuiet => effects,
+        };
+        let skipped = skipped_labels(ANY_RECORDED_FORK_SQL);
+        for effects in [
+            ForkEffects::Recorded,
+            ForkEffects::Live,
+            ForkEffects::LiveQuiet,
+        ]
+        .map(modes)
+        {
+            assert_eq!(
+                skipped.contains(&effects.as_str()),
+                effects.is_live(),
+                "{effects:?}"
+            );
         }
     }
 }
