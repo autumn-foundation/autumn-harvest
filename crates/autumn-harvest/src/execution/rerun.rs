@@ -206,6 +206,8 @@ pub async fn rerun_cross_shard_occupancy(
 /// - [`HarvestError::AlreadyExists`] when a `workflow_id` override collides with
 ///   a live execution.
 /// - [`HarvestError::AdmissionBlocked`] when an active gate blocks the start.
+/// - [`HarvestError::PayloadTooDeep`] when the input override nests past
+///   [`MAX_PAYLOAD_DEPTH`](crate::payload_depth::MAX_PAYLOAD_DEPTH).
 /// - [`HarvestError::Database`] for query failures.
 #[allow(clippy::too_many_lines)] // one atomic transaction: lock, gate, clone, start, seal-repair
 pub async fn rerun_workflow_execution(
@@ -238,6 +240,16 @@ pub async fn rerun_workflow_execution_with_codecs(
     metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<RerunOutcome> {
+    // The clone and the checks below recurse over the input. So a deep
+    // override is refused first, and it drops without recursion.
+    let mut request = request;
+    let input_too_deep = match request.input_override.take() {
+        None => false,
+        Some(input) => {
+            request.input_override = crate::payload_depth::within_cap(input);
+            request.input_override.is_none()
+        }
+    };
     let (outcome, deferred_starts, deferred_checks, cancel_metrics) =
         Box::pin(conn.transaction::<(
             RerunOutcome,
@@ -262,6 +274,14 @@ pub async fn rerun_workflow_execution_with_codecs(
                 .ok_or_else(|| {
                     HarvestError::NotFound(format!("workflow execution {source_exec_id}"))
                 })?;
+            if input_too_deep {
+                return Err(HarvestError::PayloadTooDeep {
+                    kind: crate::error::PayloadKind::WorkflowInput,
+                    cap_depth: crate::payload_depth::MAX_PAYLOAD_DEPTH,
+                    workflow_type: source.workflow_name,
+                    activity_name: None,
+                });
+            }
 
             // 2. Source-state gate (AC2), with distinct operator-actionable messages.
             if let Some(refusal) = crate::rerun_plan::state_refusal(source_exec_id, &source.state) {

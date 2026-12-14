@@ -16,6 +16,7 @@
 //!
 //! [`RERUNNABLE_SOURCE_STATES`]: autumn_harvest::rerun_plan::RERUNNABLE_SOURCE_STATES
 
+use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, within_cap};
 use autumn_harvest::rerun_plan::{
     DIVERGENCE_SEARCH_ATTRS, RerunOutcome, erased_input_refusal, key_holder_refusal,
     retry_successor_refusal, schedule_seal_refusal, state_refusal,
@@ -146,6 +147,7 @@ impl SqliteRuntime {
     /// - [`SqliteError::BlankWorkflowId`] for a blank override key.
     /// - [`SqliteError::Rerun`] for a refused source, with the Postgres text.
     /// - [`SqliteError::AlreadyExists`] when a run holds the override key.
+    /// - [`SqliteError::PayloadTooDeep`] for an input past the depth cap.
     /// - [`SqliteError::PayloadTooLarge`] for an input over the cap.
     /// - [`SqliteError::QuotaExceeded`] when the tenant quota refuses it.
     /// - A persistence error if a step fails.
@@ -158,6 +160,16 @@ impl SqliteRuntime {
             input_override,
             workflow_id_override,
         } = request;
+        // The clone and the checks below recurse over the input. So a deep
+        // override is refused first, and it drops without recursion.
+        let input_override = input_override
+            .map(|input| {
+                within_cap(input).ok_or(SqliteError::PayloadTooDeep {
+                    kind: "workflow_input",
+                    cap_depth: MAX_PAYLOAD_DEPTH,
+                })
+            })
+            .transpose()?;
         if workflow_id_override
             .as_deref()
             .is_some_and(|id| id.trim().is_empty())
