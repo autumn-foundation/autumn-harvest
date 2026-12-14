@@ -252,6 +252,66 @@ async fn the_schedule_routes_refuse_what_sqlite_cannot_honour() {
     backfill.assert_body_contains("issues/2466");
 }
 
+/// `GET` shows the stored jitter of an API schedule. A five-field cron gets
+/// the default jitter, as on Postgres. A read-modify-write `PATCH` that
+/// sends it back passes. Another value is still a `400` that names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_shows_the_stored_jitter() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+    let created: Value = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&json!({ "workflow_name": "tick", "schedule_expr": "cron:0 * * * *" }))
+        .send()
+        .await
+        .json();
+    assert_eq!(created["jitter_secs"], 10, "{created}");
+    assert_eq!(created["catchup"], false);
+    assert_eq!(created["catchup_policy_effective"], "skip_all");
+    let at = format!(
+        "/harvest/admin/schedules/{}",
+        created["id"].as_str().unwrap()
+    );
+    client
+        .patch(&at)
+        .json(&json!({ "catchup": false, "jitter_secs": 10 }))
+        .send()
+        .await
+        .assert_ok();
+    let refused = client
+        .patch(&at)
+        .json(&json!({ "jitter_secs": 5 }))
+        .send()
+        .await;
+    refused.assert_status(400);
+    refused.assert_body_contains("jitter_secs");
+}
+
+/// `GET` shows the catch-up of a code schedule, and a `PATCH` that sends
+/// it back passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_shows_the_catch_up_of_a_code_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let schedule = WorkflowSchedule::new("tick", Schedule::Interval(Duration::from_secs(3600)))
+        .with_catchup(true)
+        .with_catchup_policy(autumn_harvest::policy::CatchupPolicy::MostRecent);
+    let client = boot(dir.path(), "dev", base().workflow_schedule(schedule));
+    let entry = eventually(&client, "/harvest/admin/schedules", |status, body| {
+        status == 200 && body.as_array().is_some_and(|rows| rows.len() == 1)
+    })
+    .await;
+    let entry = &entry[0];
+    assert_eq!(entry["catchup"], true, "{entry}");
+    assert_eq!(entry["catchup_policy_effective"], "most_recent");
+    let at = format!("/harvest/admin/schedules/{}", entry["id"].as_str().unwrap());
+    client
+        .patch(&at)
+        .json(&json!({ "catchup": true, "max_active_runs": 2 }))
+        .send()
+        .await
+        .assert_ok();
+}
+
 /// A PATCH of a code schedule sets an override. `clear_override` returns
 /// it to its code value.
 #[tokio::test(flavor = "multi_thread")]
