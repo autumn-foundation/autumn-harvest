@@ -383,7 +383,7 @@
 //! signals.
 //! The drives report [`RunState::Cancelled`] and [`RunState::Terminated`].
 //!
-//! ## Pause and resume (issue #2938)
+//! ## Pause and resume
 //!
 //! [`SqliteRuntime::pause_workflow`] moves a run to `PAUSED` and appends the
 //! core `WorkflowExecutionPaused` event.
