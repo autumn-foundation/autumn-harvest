@@ -52,6 +52,7 @@ mod race_activities;
 mod race_buffered_signal;
 mod race_fairness;
 mod reopen_consistency;
+mod reset;
 mod retention;
 mod retention_policy;
 mod retry_policy_and_failure_fidelity;
