@@ -11,9 +11,8 @@ use autumn_harvest::audit::{
     self, OP_WORKFLOW_FORK, OP_WORKFLOW_RESET, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_WORKFLOW,
 };
 use autumn_harvest::error::HarvestError;
-use autumn_harvest::fork::{
-    ForkEffects, WorkflowForkError, WorkflowForkRequest, fork_workflow_execution_audited,
-};
+use autumn_harvest::fork::{ForkEffects, WorkflowForkError, fork_workflow_execution_audited};
+use autumn_harvest::fork_plan::request::WorkflowForkRequest;
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::reset::{
     ResetInvalidPoint, WorkflowResetError, preview_workflow_reset, reset_workflow_execution,
