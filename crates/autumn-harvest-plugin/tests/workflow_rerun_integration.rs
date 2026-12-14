@@ -1816,6 +1816,31 @@ async fn rerun_input_override_accepts_json_null() {
     );
 }
 
+/// An input override nested past the depth cap is a `400`, and no run starts.
+/// `serde_json` reads 128 levels, so the body still parses at 110.
+#[tokio::test]
+async fn rerun_input_override_nested_past_the_depth_cap_is_rejected() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let wf = "rr_deep_override_wf";
+    let app = build_app(&pool, vec![plain_info(wf)]);
+    let mut conn = pool.get().await.unwrap();
+
+    let wf_id = unique("rr-deep");
+    let source = seed_terminal(&mut conn, wf, &wf_id, "COMPLETED").await;
+    let mut deep = json!(1);
+    for _ in 0..110 {
+        deep = json!([deep]);
+    }
+    let (status, body) = post_json(&app, &rerun_uri(&source), json!({ "input": deep })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        load_execs_for_key(&mut conn, wf, &wf_id).await.len(),
+        1,
+        "no new run"
+    );
+}
+
 /// R-18: with no override, the new run reuses the source's business key.
 #[tokio::test]
 async fn rerun_reuses_source_workflow_id_by_default() {
