@@ -224,6 +224,9 @@ impl WakeBook {
         }
         let slot = tenant.routing_slot();
         self.lock().insert(name, Pending::Set { slot, at });
+        // The check and the insert hold the delete lock, so no forget lands
+        // between them.
+        drop(deletes);
     }
 
     /// Ask the next sweep to try `tenant` again after the retry delay. A
@@ -241,6 +244,9 @@ impl WakeBook {
         let count = deletes.entry(name.clone()).or_default();
         *count = count.saturating_add(1);
         self.lock().insert(name, Pending::Forget);
+        // A record that checks the count after this call also sees the
+        // forget.
+        drop(deletes);
     }
 
     /// The ownership epoch under which this host writes the row of `name`.
