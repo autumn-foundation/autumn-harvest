@@ -414,6 +414,14 @@
 //! request type, with the Postgres texts and caps. A recorded fork serves
 //! each activity from its source record, and never runs an effect again.
 //!
+//! ## Rerun a run
+//!
+//! [`SqliteRuntime::rerun`] starts a new run from the recorded start
+//! parameters of a finished run. The gates and texts come from
+//! [`autumn_harvest::rerun_plan`], so both backends refuse the same sources.
+//! A new run that takes the key of its source seals the source to
+//! `CONTINUED_AS_NEW`.
+//!
 //! ## Batch operations
 //!
 //! [`SqliteRuntime::batch_reset`] resets each run that a filter names.
@@ -982,8 +990,9 @@ pub use crate::runtime::{
     ExecutionOutcome, HeldBatch, HeldDebounce, LedgerActivityBody, MAX_PAUSE_REASON_LEN,
     MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution, PendingKind, PendingStart,
     QuotaUsage, ResumedWorkflowExecution, RunState, SignalDelivery, SignalWithStart,
-    SignalWithStartOutcome, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
-    ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome,
+    ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
+    UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

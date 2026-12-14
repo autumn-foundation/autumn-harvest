@@ -1028,11 +1028,12 @@ async fn each_sqlite_route_that_carries_a_signal_name_refuses_a_reserved_name() 
 ///
 /// `schedule` is the id of a stored schedule of the reserved type. Returns
 /// `None` for a route with no builder.
-fn start_request(route: &str, schedule: &str) -> Option<(&'static str, String, Value)> {
+fn start_request(
+    route: &str,
+    schedule: &str,
+    source: &str,
+) -> Option<(&'static str, String, Value)> {
     let input = json!({ "refs": ["run-1"] });
-    // A rerun or a fork needs a stored run of the reserved type. No SQLite
-    // path stores one, so these requests name an id that no run has.
-    let source = "00000000-0000-4000-8000-000000000001";
     let request = match route {
         "POST /workflows/{workflow_name}/start" => (
             "POST",
@@ -1113,6 +1114,9 @@ async fn send(client: &TestClient, method: &str, path: &str, body: &Value) -> (u
 /// run of a named type refuses the reserved type, or has no SQLite port and
 /// answers `501` or `405`. The app declares a paused code schedule of the reserved
 /// type, so the schedule patch has a stored schedule to refuse.
+///
+/// A rerun or a fork needs a stored run of the reserved type. Only an
+/// engine call starts one, so the walk starts it through the handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_sqlite_route_that_can_start_a_run_refuses_the_reserved_type() {
     super::start_walk::assert_each_start_route_is_classified();
@@ -1136,9 +1140,24 @@ async fn each_sqlite_route_that_can_start_a_run_refuses_the_reserved_type() {
         .expect("a schedule id")
         .to_owned();
 
+    let handle = client
+        .state()
+        .extension::<autumn_harvest_plugin::sqlite::HarvestSqlite>()
+        .expect("the SQLite handle");
+    let seed = handle
+        .start(
+            "agent_compensation",
+            json!({ "refs": ["run-1"] }),
+            autumn_harvest_plugin::sqlite::StartOptions::new().workflow_id("walk-comp-seed"),
+        )
+        .await
+        .expect("an engine call starts the reserved type")
+        .exec_id
+        .to_string();
+
     let mut ported = 0;
     for route in super::start_walk::STARTS {
-        let (method, path, body) = start_request(route, &schedule)
+        let (method, path, body) = start_request(route, &schedule, &seed)
             .unwrap_or_else(|| panic!("{route} has no request in the SQLite walk"));
         let (status, body) = send(&client, method, &path, &body).await;
         // `501` is the catch-all of a route with no port. A `405` comes
@@ -1160,5 +1179,15 @@ async fn each_sqlite_route_that_can_start_a_run_refuses_the_reserved_type() {
         .send()
         .await
         .json();
-    assert_eq!(runs, json!([]), "no run of the reserved type starts");
+    let ids: Vec<&str> = runs
+        .as_array()
+        .expect("a list of runs")
+        .iter()
+        .filter_map(|run| run["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [seed.as_str()],
+        "no route starts a run of the reserved type"
+    );
 }

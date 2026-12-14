@@ -626,6 +626,7 @@ dependencies = [
  "rcgen",
  "rdkafka",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

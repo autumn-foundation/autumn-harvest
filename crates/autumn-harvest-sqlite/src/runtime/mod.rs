@@ -28,6 +28,7 @@ mod purge;
 mod queries;
 mod read;
 mod register;
+mod rerun;
 mod reset;
 mod run_rows;
 mod schedule_activity;
@@ -70,6 +71,7 @@ pub use outcome::{
 pub use pause::{
     AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
+pub use rerun::SqliteRerunRequest;
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
     WorkflowPolicy, fresh_run_config,

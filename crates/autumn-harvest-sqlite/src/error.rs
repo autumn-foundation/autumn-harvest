@@ -129,6 +129,14 @@ pub enum SqliteError {
     #[error(transparent)]
     Fork(Box<autumn_harvest::fork_plan::WorkflowForkError>),
 
+    /// A rerun refused its source.
+    ///
+    /// The text is the Postgres text from [`autumn_harvest::rerun_plan`],
+    /// such as the refusal of a live source. Postgres answers it with `409`.
+    /// The refusal writes nothing.
+    #[error("{0}")]
+    Rerun(String),
+
     /// A batch request that Postgres refuses with `400`.
     ///
     /// The text is the Postgres text, such as the refusal of an empty filter
