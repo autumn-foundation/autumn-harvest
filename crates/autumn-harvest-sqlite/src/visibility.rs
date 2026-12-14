@@ -500,6 +500,20 @@ impl SqliteReader {
         crate::calendar::calendar_detail(&self.conn, name)
     }
 
+    /// The schedule decisions that `filter` keeps, newest first. See
+    /// [`SqliteRuntime::list_schedule_decisions`](crate::SqliteRuntime::list_schedule_decisions).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn list_schedule_decisions(
+        &self,
+        filter: &crate::DecisionFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleDecision>> {
+        crate::schedule::decisions(&self.conn, filter)
+    }
+
     /// Every stored schedule, by workflow name (issue #2471). See
     /// [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules).
     ///

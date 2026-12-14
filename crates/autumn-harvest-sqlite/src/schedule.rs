@@ -926,33 +926,111 @@ pub fn list(conn: &Connection) -> SqliteResult<Vec<ScheduleSummary>> {
     Ok(out)
 }
 
-/// The decisions of `schedule_name`, or of every schedule, newest first.
+/// A filter of the schedule decision log, as the Postgres decision routes
+/// take it. An unset field keeps every row.
+///
+/// It is `non_exhaustive`: build it with [`DecisionFilter::new`] and the
+/// setters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecisionFilter {
+    /// Keep the decisions of this schedule, or of this DAG.
+    pub schedule_name: Option<String>,
+    /// Keep the decisions at or after this time.
+    pub since: Option<Timestamp>,
+    /// Keep the decisions with this outcome: `fired` or `skipped`.
+    pub decision: Option<String>,
+    /// Keep the decisions with this reason code.
+    pub reason: Option<String>,
+    /// The most rows to return. `None` returns every row.
+    pub limit: Option<u32>,
+}
+
+impl DecisionFilter {
+    /// A filter that keeps every decision.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keep the decisions of `name`.
+    #[must_use]
+    pub fn schedule_name(mut self, name: impl Into<String>) -> Self {
+        self.schedule_name = Some(name.into());
+        self
+    }
+
+    /// Keep the decisions at or after `since`.
+    #[must_use]
+    pub const fn since(mut self, since: Timestamp) -> Self {
+        self.since = Some(since);
+        self
+    }
+
+    /// Keep the decisions with the outcome `decision`.
+    #[must_use]
+    pub fn decision(mut self, decision: impl Into<String>) -> Self {
+        self.decision = Some(decision.into());
+        self
+    }
+
+    /// Keep the decisions with the reason code `reason`.
+    #[must_use]
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// Return at most `limit` rows.
+    #[must_use]
+    pub const fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
+/// The decisions that `filter` keeps, newest first.
+///
+/// The order is that of the Postgres routes: the time of the decision,
+/// then the row id.
 pub fn decisions(
     conn: &Connection,
-    schedule_name: Option<&str>,
+    filter: &DecisionFilter,
 ) -> SqliteResult<Vec<ScheduleDecision>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, schedule_name, target_kind, decision, reason_code, detail_json, \
            occurred_at, next_fire_at \
          FROM harvest_schedule_decisions \
-         WHERE ?1 IS NULL OR schedule_name = ?1 ORDER BY id DESC",
+         WHERE (?1 IS NULL OR schedule_name = ?1) AND (?2 IS NULL OR occurred_at >= ?2) \
+           AND (?3 IS NULL OR decision = ?3) AND (?4 IS NULL OR reason_code = ?4) \
+         ORDER BY occurred_at DESC, id DESC LIMIT ?5",
     )?;
-    let rows = stmt.query_map([schedule_name], |row| {
-        Ok((
-            (
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ),
-            (
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-            ),
-        ))
-    })?;
+    let limit = filter.limit.map_or(-1, i64::from);
+    let rows = stmt.query_map(
+        params![
+            filter.schedule_name,
+            filter.since.map(Timestamp::as_millisecond),
+            filter.decision,
+            filter.reason,
+            limit
+        ],
+        |row| {
+            Ok((
+                (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ),
+                (
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                ),
+            ))
+        },
+    )?;
     let mut out = Vec::new();
     for row in rows {
         let ((id, schedule_name, target_kind, decision), (reason_code, detail, at, next)) = row?;

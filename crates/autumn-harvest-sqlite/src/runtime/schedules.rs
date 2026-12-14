@@ -185,7 +185,25 @@ impl SqliteRuntime {
         &self,
         schedule_name: Option<&str>,
     ) -> SqliteResult<Vec<ScheduleDecision>> {
-        schedule::decisions(&self.conn, schedule_name)
+        let filter = schedule::DecisionFilter {
+            schedule_name: schedule_name.map(ToString::to_string),
+            ..schedule::DecisionFilter::default()
+        };
+        schedule::decisions(&self.conn, &filter)
+    }
+
+    /// The decisions that `filter` keeps, newest first, as the Postgres
+    /// decision routes list them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn list_schedule_decisions(
+        &self,
+        filter: &schedule::DecisionFilter,
+    ) -> SqliteResult<Vec<ScheduleDecision>> {
+        schedule::decisions(&self.conn, filter)
     }
 
     /// Start one run of the schedule of `workflow_name` now (issue #2471).

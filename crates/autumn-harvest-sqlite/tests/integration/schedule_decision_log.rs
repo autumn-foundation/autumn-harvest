@@ -34,8 +34,8 @@ async fn tick(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 const T0: i64 = 1_767_571_200_000;
 const MINUTE: i64 = 60_000;
 
-/// A file with three decisions of `hold` and one of `tick`. The first
-/// `hold` slot fires, and the next two are skipped at the run limit.
+/// A file with four decisions of `hold` and one of `tick`. The first
+/// `hold` slot fires, and the next three are skipped at the run limit.
 async fn decided(path: &std::path::Path) -> SqliteRuntime {
     let clock = Arc::new(AtomicI64::new(T0));
     let mut rt = SqliteRuntime::open(path).unwrap();
@@ -77,6 +77,7 @@ async fn each_filter_narrows_the_decisions_newest_first() {
             ("tick", "fired_ok"),
             ("hold", "max_active_runs_reached"),
             ("hold", "max_active_runs_reached"),
+            ("hold", "max_active_runs_reached"),
             ("hold", "fired_ok"),
         ]
     );
@@ -84,12 +85,12 @@ async fn each_filter_narrows_the_decisions_newest_first() {
     let hold = rt
         .list_schedule_decisions(&DecisionFilter::new().schedule_name("hold"))
         .unwrap();
-    assert_eq!(hold.len(), 3);
+    assert_eq!(hold.len(), 4);
     let skipped = rt
         .list_schedule_decisions(&DecisionFilter::new().decision("skipped"))
         .unwrap();
     assert!(skipped.iter().all(|d| d.decision == "skipped"));
-    assert_eq!(skipped.len(), 2);
+    assert_eq!(skipped.len(), 3);
     let fired = rt
         .list_schedule_decisions(&DecisionFilter::new().reason("fired_ok"))
         .unwrap();
@@ -103,13 +104,20 @@ async fn each_filter_narrows_the_decisions_newest_first() {
         .unwrap();
     assert_eq!(
         reasons(&recent),
-        [("tick", "fired_ok"), ("hold", "max_active_runs_reached")]
+        [
+            ("tick", "fired_ok"),
+            ("hold", "max_active_runs_reached"),
+            ("hold", "max_active_runs_reached"),
+        ]
     );
     let newest = rt
         .list_schedule_decisions(&DecisionFilter::new().schedule_name("hold").limit(1))
         .unwrap();
     assert_eq!(newest.len(), 1);
-    assert_eq!(newest[0].occurred_at, since);
+    assert_eq!(
+        newest[0].occurred_at,
+        Timestamp::from_millisecond(T0 + 4 * MINUTE).unwrap()
+    );
     let none = rt
         .list_schedule_decisions(&DecisionFilter::new().schedule_name("nope"))
         .unwrap();
