@@ -17,8 +17,9 @@
 
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::reset_plan::{
-    ResetPlan, ResetResult, ResetSignalReapplyPolicy, WorkflowResetError, WorkflowResetRequest,
-    resolve_reset_point, skip_reason_to_error, validate_reset_point,
+    ResetPlan, ResetPoint, ResetResult, ResetSignalReapplyPolicy, ResetSkipReason,
+    WorkflowResetError, WorkflowResetRequest, batch_skip_reason, resolve_reset_point,
+    skip_reason_to_error, validate_reset_point,
 };
 use autumn_harvest::types::StartSource;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
@@ -444,4 +445,68 @@ fn seal(
     store::release_run(tx, exec)?;
     composition::close_execution(tx, exec, &terminal, now.as_millisecond())?;
     Ok(())
+}
+
+/// Resolve the reset of one run of a batch, and write nothing.
+///
+/// It mirrors the Postgres `resolve_batch_reset_one`. A run that the batch
+/// cannot reset is a skip with a typed reason, not an error. The reset
+/// itself runs every check again in its own transaction.
+///
+/// # Errors
+///
+/// Returns a persistence error only.
+pub(super) fn resolve_batch_one(
+    conn: &rusqlite::Connection,
+    exec: ExecutionId,
+    point: &ResetPoint,
+    signal_reapply: ResetSignalReapplyPolicy,
+) -> SqliteResult<Result<(i64, ResetPlan), ResetSkipReason>> {
+    let Some(source) = stored::source_row(conn, exec)? else {
+        return Ok(Err(ResetSkipReason::TerminalSource {
+            state: "NOT_FOUND".to_string(),
+        }));
+    };
+    if !RETRYABLE_STATES.contains(&source.state.as_str()) {
+        return Ok(Err(ResetSkipReason::TerminalSource {
+            state: source.state,
+        }));
+    }
+    if source.parent.is_some() {
+        return Ok(Err(ResetSkipReason::ChildWorkflow));
+    }
+    if autumn_harvest::erase::execution_input_is_erased(&source.input) {
+        return Ok(Err(ResetSkipReason::ErasedSource));
+    }
+    match check_fork_lineage(conn, exec, &source) {
+        Ok(()) => {}
+        Err(SqliteError::Reset(refusal)) => return Ok(Err(batch_skip_reason(&refusal))),
+        Err(error) => return Err(error),
+    }
+    let events = stored::event_rows(conn, exec)?
+        .iter()
+        .map(|(_, json)| serde_json::from_str(json))
+        .collect::<Result<Vec<WorkflowEvent>, _>>()?;
+    let resolved = match resolve_reset_point(&events, point) {
+        Ok(resolved) => resolved,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let mut plan = match validate_reset_point(&events, resolved) {
+        Ok(plan) => plan,
+        Err(invalid) => {
+            return Ok(Err(ResetSkipReason::InvalidBoundary {
+                resolved_event_id: resolved,
+                nearest_valid_before: invalid.nearest_valid_before,
+                nearest_valid_after: invalid.nearest_valid_after,
+            }));
+        }
+    };
+    let open = stored::open_work(conn, exec)?;
+    plan.source_tasks_to_cancel = open.tasks.saturating_add(open.external);
+    plan.source_timers_to_remove = open.timers;
+    match signal_reapply {
+        ResetSignalReapplyPolicy::Drop => plan.source_signals_to_drop = open.signals,
+        ResetSignalReapplyPolicy::Buffer => plan.source_signals_to_buffer = open.signals,
+    }
+    Ok(Ok((resolved, plan)))
 }

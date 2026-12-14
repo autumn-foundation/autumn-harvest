@@ -121,6 +121,13 @@ pub enum SqliteError {
     #[error(transparent)]
     Reset(#[from] autumn_harvest::reset_plan::WorkflowResetError),
 
+    /// A batch request that Postgres refuses with `400`.
+    ///
+    /// The text is the Postgres text, such as the refusal of an empty filter
+    /// or of a cohort over the cap. The refusal writes nothing.
+    #[error("{0}")]
+    InvalidBatch(String),
+
     /// An update reached a `PAUSED` run.
     ///
     /// An update can change the state of a workflow, so a pause refuses it

@@ -21,11 +21,15 @@ use serde_json::{Value, json};
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
-/// Waits for `go`, then fails.
+/// Waits for `go`. It fails on the payload `"fail"`, and returns any other
+/// payload.
 #[workflow]
 async fn waits_then_fails(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
-    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
-    Err("boom".to_string())
+    let go: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    if go == json!("fail") {
+        return Err("boom".to_string());
+    }
+    Ok(go)
 }
 
 /// Waits for `go` and returns its payload.
@@ -82,7 +86,7 @@ async fn failed_run(rt: &mut SqliteRuntime, workflow_id: &str) -> ExecutionId {
         .start_workflow_with_id("waits_then_fails", workflow_id, json!(1))
         .unwrap();
     rt.run_until_blocked(exec).await.unwrap();
-    rt.send_signal(exec, "go", json!(1)).unwrap();
+    rt.send_signal(exec, "go", json!("fail")).unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(state, RunState::Failed(_)), "{state:?}");
     exec
@@ -145,7 +149,7 @@ async fn a_batch_reset_skips_an_erased_source_and_resets_the_rest() {
     let intact = failed_run(&mut rt, "wf-batch-intact").await;
     erase(&path, erased);
 
-    let report = rt.batch_reset(failed_cohort(false)).unwrap();
+    let report = rt.batch_reset(&failed_cohort(false)).unwrap();
 
     assert!(!report.preview);
     assert_eq!(report.total, 2, "{report:?}");
@@ -172,13 +176,16 @@ async fn a_batch_reset_skips_an_erased_source_and_resets_the_rest() {
     assert_eq!(wire["skip_reason"], json!({ "type": "erased_source" }));
     assert!(wire.get("new_exec_id").is_none(), "{wire}");
 
-    // The new run waits for `go` again, and its history replays.
+    // The new run waits for `go` again, completes, and its history replays.
     let fork: ExecutionId = reset.new_exec_id.as_deref().unwrap().parse().unwrap();
     let state = rt.run_until_blocked(fork).await.unwrap();
     assert!(
         matches!(&state, RunState::WaitingSignal(name) if name == "go"),
         "{state:?}"
     );
+    rt.send_signal(fork, "go", json!("ok")).unwrap();
+    let state = rt.run_until_blocked(fork).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     let report = WorkflowReplayer::new()
         .register_fn("waits_then_fails", waits_then_fails_info().handler)
         .replay_from_events(rt.load_history(fork).unwrap())
@@ -198,7 +205,7 @@ async fn a_batch_reset_preview_reports_an_erased_source_as_skipped() {
     let intact = failed_run(&mut rt, "wf-batch-preview-intact").await;
     erase(&path, erased);
 
-    let report = rt.batch_reset(failed_cohort(true)).unwrap();
+    let report = rt.batch_reset(&failed_cohort(true)).unwrap();
 
     assert!(report.preview);
     assert_eq!(report.total, 2, "{report:?}");
@@ -239,7 +246,7 @@ async fn the_default_states_leave_out_a_completed_run() {
         workflow_name: Some("waits".to_string()),
         ..BatchFilter::default()
     };
-    let report = rt.batch_reset(request).unwrap();
+    let report = rt.batch_reset(&request).unwrap();
 
     assert_eq!(report.total, 1, "{report:?}");
     assert_eq!(item(&report.items, live).outcome, BatchResetOutcome::Reset);
@@ -277,7 +284,7 @@ async fn a_completed_run_and_a_child_are_skipped() {
         workflow_name: Some("waits".to_string()),
         search_attrs: Vec::new(),
     };
-    let report = rt.batch_reset(request).unwrap();
+    let report = rt.batch_reset(&request).unwrap();
 
     assert_eq!(report.total, 2, "{report:?}");
     assert_eq!(report.skipped_count, 2, "{report:?}");
@@ -305,7 +312,7 @@ async fn an_unresolved_point_is_a_typed_skip() {
     request.reset_point = ResetPoint::FirstActivityRun {
         activity_name: "absent".to_string(),
     };
-    let report = rt.batch_reset(request).unwrap();
+    let report = rt.batch_reset(&request).unwrap();
 
     assert_eq!(
         item(&report.items, exec).skip_reason,
@@ -343,7 +350,7 @@ async fn the_search_attribute_predicates_narrow_the_cohort() {
         workflow_name: None,
         search_attrs: vec![json!({ "tenant": "acme" }), json!({ "tier": 1 })],
     };
-    let report = rt.batch_reset(request).unwrap();
+    let report = rt.batch_reset(&request).unwrap();
 
     assert_eq!(report.total, 1, "{report:?}");
     assert_eq!(report.items[0].exec_id, started[0].to_string());
@@ -359,7 +366,7 @@ async fn an_empty_filter_is_refused() {
     let mut request = failed_cohort(false);
     request.filter = BatchFilter::default();
 
-    let message = invalid_batch(rt.batch_reset(request).unwrap_err());
+    let message = invalid_batch(rt.batch_reset(&request).unwrap_err());
 
     assert_eq!(
         message,
@@ -382,7 +389,7 @@ async fn a_cohort_over_the_cap_is_refused() {
         workflow_name: Some("waits".to_string()),
         ..BatchFilter::default()
     };
-    let message = invalid_batch(rt.batch_reset(request).unwrap_err());
+    let message = invalid_batch(rt.batch_reset(&request).unwrap_err());
 
     assert_eq!(
         message,

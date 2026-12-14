@@ -425,6 +425,7 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::DeferrableStart { .. }
         | SqliteError::PauseReasonTooLong { .. }
         | SqliteError::InvalidPause(_)
+        | SqliteError::InvalidBatch(_)
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
         // A route with no flat body answers a quota refusal with this 429
         // shape, as Postgres does.
