@@ -88,6 +88,7 @@ One page for each source file. See [the Ledger profiles](../README.md).
 - [`autumn-harvest-sqlite/mutex`](autumn-harvest-sqlite/mutex.md)
 - [`autumn-harvest-sqlite/operator`](autumn-harvest-sqlite/operator.md)
 - [`autumn-harvest-sqlite/overlay_log`](autumn-harvest-sqlite/overlay_log.md)
+- [`autumn-harvest-sqlite/pause`](autumn-harvest-sqlite/pause.md)
 - [`autumn-harvest-sqlite/queue`](autumn-harvest-sqlite/queue.md)
 - [`autumn-harvest-sqlite/retention`](autumn-harvest-sqlite/retention.md)
 - [`autumn-harvest-sqlite/schedule`](autumn-harvest-sqlite/schedule.md)
