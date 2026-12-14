@@ -438,6 +438,40 @@ async fn rerun_rejects_a_source_that_has_not_finished() {
     }
 }
 
+/// A value of `depth` nested one-element arrays, built without recursion.
+fn nested_arrays(depth: usize) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+/// Mirrors `a_rerun_refuses_an_input_nested_past_the_depth_cap`.
+#[tokio::test]
+async fn a_rerun_refuses_an_input_nested_past_the_depth_cap() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let source = finished(&mut rt, "rr-deep", json!(1)).await;
+    let deep = |workflow_id_override: Option<&str>| SqliteRerunRequest {
+        input_override: Some(nested_arrays(100_000)),
+        workflow_id_override: workflow_id_override.map(str::to_string),
+    };
+
+    let error = rt.rerun(source, deep(None)).unwrap_err();
+    assert!(
+        matches!(error, SqliteError::PayloadTooDeep { .. }),
+        "{error:?}"
+    );
+    // A refusal that comes before the depth check drops the input too.
+    let error = rt.rerun(source, deep(Some(" "))).unwrap_err();
+    assert!(
+        matches!(error, SqliteError::PayloadTooDeep { .. }),
+        "{error:?}"
+    );
+    assert_eq!(runs_of(&path, "rr-deep"), 1, "no new run");
+}
+
 /// Mirrors `rerun_twice_is_rejected_the_second_time`.
 #[tokio::test]
 async fn rerun_twice_is_rejected_the_second_time() {

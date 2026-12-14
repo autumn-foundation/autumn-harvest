@@ -715,6 +715,25 @@ async fn rerun_rejects_debounced_workflow() {
     assert_eq!(runs_of(&client, "rr_debounced_wf", "r-10").await, 1);
 }
 
+/// Mirrors `rerun_input_override_nested_past_the_depth_cap_is_rejected`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rerun_input_override_nested_past_the_depth_cap_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let source = finished(&client, "rr_route_wf", "r-deep", json!(1), "COMPLETED").await;
+    let mut deep = json!(1);
+    for _ in 0..110 {
+        deep = json!([deep]);
+    }
+    let refused = post(&client, &rerun_path(&source), &json!({ "input": deep })).await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert_eq!(
+        runs_of(&client, "rr_route_wf", "r-deep").await,
+        1,
+        "no new run"
+    );
+}
+
 /// Mirrors `rerun_input_override_violating_schema_is_rejected`.
 #[tokio::test(flavor = "multi_thread")]
 async fn rerun_input_override_violating_schema_is_rejected() {

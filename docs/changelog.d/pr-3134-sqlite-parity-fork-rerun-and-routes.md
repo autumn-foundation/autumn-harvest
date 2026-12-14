@@ -1,0 +1,34 @@
+## Phase X.Y — SQLite parity: fork, rerun and the remaining routes (issue #2019)
+
+Part of epic #2019. The plan is `docs/design/DESIGN-2019.md`.
+
+**Quiet live forks do not pin retention.** A `live_quiet` fork runs each
+activity for real and reads no source. The retention pin of both backends
+treated it as recorded, so it kept the source lineage. The pin now skips
+`live` and `live_quiet`. A fork with no marker, or a marker with no
+`effects` key, still fails safe as recorded. Tests:
+`retention_does_not_keep_the_source_of_a_quiet_live_fork` on Postgres and
+on SQLite, and a unit test on each backend that ties the skipped labels to
+`ForkEffects::is_live`.
+
+**Fork payload depth.** A fork refuses an input or an activity override
+output that nests past `MAX_PAYLOAD_DEPTH` (100) with `InvalidOverride`,
+on both backends. Before this fix, a deep value from an embedder overflowed
+the stack in the schema check or the serializer, and the process aborted.
+A stored value past the cap also makes each later load of the history fail.
+The shared check `fork_plan::refuse_deep_payloads` walks and drops the
+value without recursion. On Postgres, a fork payload nested 101 to 125
+levels was stored before and is now refused. Postgres still has no depth
+cap on a start input. Tests: `a_fork_refuses_a_payload_nested_past_the_depth_cap`
+on Postgres and on SQLite, and four unit tests in `fork_plan::request`.
+
+**Rerun payload depth.** A rerun refuses an input override that nests past
+`MAX_PAYLOAD_DEPTH` (100) before it clones or checks the value. SQLite
+returns `PayloadTooDeep`. Postgres returns `HarvestError::PayloadTooDeep`
+with the workflow type, and the Postgres plugin maps it to `400`, as the
+SQLite plugin does. Before this fix, a Postgres rerun stored an override
+nested 101 to 125 levels, and a very deep value overflowed the stack on
+both backends. The shared `payload_depth::within_cap` checks and drops the
+value without recursion. Tests: `a_rerun_refuses_an_input_nested_past_the_depth_cap`
+on Postgres and on SQLite, `rerun_input_override_nested_past_the_depth_cap_is_rejected`
+on both plugins, and three unit tests of `within_cap`.
