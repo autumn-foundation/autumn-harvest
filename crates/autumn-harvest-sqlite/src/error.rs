@@ -121,6 +121,14 @@ pub enum SqliteError {
     #[error(transparent)]
     Reset(#[from] autumn_harvest::reset_plan::WorkflowResetError),
 
+    /// A fork refused its source or its request.
+    ///
+    /// The inner error is the Postgres `WorkflowForkError`, so the text
+    /// matches the Postgres fork. The refusal writes nothing. The box keeps
+    /// this error small.
+    #[error(transparent)]
+    Fork(Box<autumn_harvest::fork_plan::WorkflowForkError>),
+
     /// A batch request that Postgres refuses with `400`.
     ///
     /// The text is the Postgres text, such as the refusal of an empty filter
@@ -668,6 +676,12 @@ pub enum SqliteError {
     /// [`Stuck`](Self::Stuck).
     #[error("fleet driver made no progress within the iteration safety bound (runaway)")]
     Runaway,
+}
+
+impl From<autumn_harvest::fork_plan::WorkflowForkError> for SqliteError {
+    fn from(error: autumn_harvest::fork_plan::WorkflowForkError) -> Self {
+        Self::Fork(Box::new(error))
+    }
 }
 
 impl SqliteError {

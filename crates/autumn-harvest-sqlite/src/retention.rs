@@ -63,6 +63,10 @@ const CANDIDATES: &str = "\
     ORDER BY closed_at, exec_id \
     LIMIT ?4";
 
+/// Whether an open recorded fork has the run `?1` in its fork lineage.
+#[allow(dead_code)]
+const PINNED_BY_RECORDED_FORK: &str = "SELECT 0";
+
 /// The ages of one retention pass (issue #2471).
 ///
 /// It mirrors the history part of the Postgres `RetentionConfig`. A type
@@ -300,7 +304,7 @@ fn delete_runs(tx: &Connection, batch: &[(&str, &str)]) -> SqliteResult<usize> {
 mod tests {
     use rusqlite::Connection;
 
-    use super::{CANDIDATES, RUN_TABLES};
+    use super::{CANDIDATES, PINNED_BY_RECORDED_FORK, RUN_TABLES};
     use crate::schema;
 
     fn plan(conn: &Connection, sql: &str) -> String {
@@ -349,5 +353,18 @@ mod tests {
                 "{table}: {delete}"
             );
         }
+    }
+
+    // The fork pin walks the fork rows below a candidate. Each step probes
+    // the partial index of fork sources, so a run with no fork costs one seek.
+    #[test]
+    fn the_fork_pin_uses_the_fork_source_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+
+        let pin = plan(&conn, &PINNED_BY_RECORDED_FORK.replace("?1", "'e1'"));
+        assert!(pin.contains("idx_harvest_executions_fork_source"), "{pin}");
+        assert!(!pin.contains("SCAN harvest_executions"), "{pin}");
     }
 }

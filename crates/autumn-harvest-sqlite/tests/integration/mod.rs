@@ -37,6 +37,7 @@ mod entity_state_projection;
 mod execution_timeout;
 mod external_activities;
 mod fleet_fault_isolation;
+mod fork;
 mod freeze_activity_defaults;
 mod history_caps;
 mod history_page;
