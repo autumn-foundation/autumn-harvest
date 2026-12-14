@@ -360,6 +360,118 @@ async fn overlapping_holds_over_credit_but_stay_inside_the_budget() {
     }
 }
 
+/// A job with a 10 s start budget. The tests below register it only after
+/// the run schedules it.
+#[activity(schedule_to_start = "10s")]
+async fn late_job(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs `late_job` and reports a timeout as a value.
+#[workflow]
+async fn late_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx.execute_activity::<_, i64>(&late_job_info(), n).await {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// The hold that a test of `late_job` puts on it.
+#[derive(Clone, Copy, Debug)]
+enum LateHold {
+    None,
+    Activity,
+    Queue,
+    Workflow,
+}
+
+/// Schedule `late_job` at `T0` with no body registered, hold it from 1 s to
+/// 100 s, then register the body and drive the run. Return the result.
+async fn drive_a_late_task(hold: LateHold) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&late_wf_info());
+    let exec = rt.start_workflow("late_wf", json!(1)).unwrap();
+    // The drive schedules the task, then refuses to claim it with no body.
+    let error = rt.run_until_blocked(exec).await.unwrap_err();
+    assert!(
+        matches!(error, SqliteError::UnregisteredActivity(ref name) if name == "late_job"),
+        "{error:?}"
+    );
+    assert_eq!(
+        task_column(&path, exec, "schedule_to_start_at"),
+        vec![None],
+        "the start deadline waits for the body"
+    );
+    let queue = task_column(&path, exec, "queue")[0].clone().unwrap();
+
+    clock.advance(1_000);
+    match hold {
+        LateHold::None => {}
+        LateHold::Activity => {
+            rt.pause_activity("late_job", "hold", "oncall").unwrap();
+        }
+        LateHold::Queue => {
+            rt.pause_queue(&queue, "hold", "oncall").unwrap();
+        }
+        LateHold::Workflow => {
+            rt.pause_workflow(exec, None, "oncall").unwrap();
+        }
+    }
+    clock.advance(99_000);
+    match hold {
+        LateHold::None => {}
+        LateHold::Activity => {
+            rt.resume_activity("late_job").unwrap();
+        }
+        LateHold::Queue => {
+            rt.resume_queue(&queue, "oncall").unwrap();
+        }
+        LateHold::Workflow => {
+            rt.resume_workflow(exec, "oncall").unwrap();
+        }
+    }
+
+    rt.register_activity(&late_job_info());
+    let RunState::Completed(result) = rt.run_until_blocked(exec).await.unwrap() else {
+        panic!("{hold:?}: the run did not complete");
+    };
+    assert_replays(
+        "late_wf",
+        late_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+    result
+}
+
+/// With no hold, the start budget counts from the schedule time, as on
+/// Postgres. A body registered too late times out.
+#[tokio::test]
+async fn a_late_body_with_no_hold_times_out_on_its_start_budget() {
+    assert_eq!(
+        drive_a_late_task(LateHold::None).await,
+        json!("timed out ScheduleToStart")
+    );
+}
+
+/// A hold credit counts for a task whose start deadline is not set yet. The
+/// first claim sets the deadline from the credited start, so the task runs.
+/// On Postgres the resume moves `scheduled_at`, and the deadline counts from
+/// it.
+#[tokio::test]
+async fn a_hold_credits_a_task_whose_start_deadline_is_not_set() {
+    for hold in [LateHold::Activity, LateHold::Queue, LateHold::Workflow] {
+        assert_eq!(
+            drive_a_late_task(hold).await,
+            json!("completed 1"),
+            "{hold:?}"
+        );
+    }
+}
+
 // ── Idempotency, provenance and the read ─────────────────────────────────────
 
 /// A repeat pause succeeds and keeps the first provenance. A repeat resume
