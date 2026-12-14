@@ -152,9 +152,9 @@ async fn the_decision_routes_list_the_tick_decisions() {
         .assert_status(400);
 }
 
-/// The calendar routes round-trip, with the Postgres status codes: `201`
-/// for a create, `409` for a second create, `204` for a replace and a
-/// delete, `400` for a built-in delete and `404` for a missing calendar.
+/// The calendar routes round-trip, with the Postgres status codes. A create
+/// is `201`, and a second create is `409`. A replace and a delete are `204`.
+/// A built-in delete is `400`, and a missing calendar is `404`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_calendar_routes_round_trip() {
     let dir = tempfile::tempdir().unwrap();
