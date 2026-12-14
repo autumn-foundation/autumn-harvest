@@ -127,6 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **0.12.0 upgrade guide.** [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) is new. The post-tag sections of the 0.11.0 guide (the lean claim, the batch claim on by default and the SQLite task index) move into it, and the 0.11.0 guide returns to the text that shipped with 0.11.0. The agent answer routes, the unknown outcome and compensation each have their own guide.
 
+- **Debounce guide.** [`docs/debounce.md`](docs/debounce.md) is new. It covers the debounce policy, the start route and the SQLite admission, the fire tick, keys, the options that a debounce refuses, the metrics and the admin route.
 - **Agent guide and records.** Section 29 of [`docs/agent-adapter.md`](docs/agent-adapter.md) covers reversibility, from the declarations to `Shadow`, `Enforce` and the lift of the class clamp. ADRs 0019 to 0024 are new.
 
 ### Testing

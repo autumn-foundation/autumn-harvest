@@ -125,6 +125,9 @@ provider's key, not a Harvest start key), so it can neither collapse two
 distinct events that reuse a provider key nor trip the start-throttle/debounce/
 batch mutual-exclusion `400`.
 
+To collapse the retries of one provider event into one run, put a debounce
+on the workflow. Read [Debounced workflow starts](../debounce.md).
+
 ## Signaling a running workflow instead of starting one
 
 Stripe's `invoice.payment_succeeded` often needs to reach an *already

@@ -675,6 +675,9 @@ assert_eq!(score.recovery_lag, Some(s(2)));
 
 ### Debounce tape (`debounce_tape`)
 
+[Debounced workflow starts](debounce.md) describes the policy that this
+tape replays.
+
 `replay(&policy, &triggers)` takes the key of each trigger from the
 production key resolver, and each deadline from the production deadline
 functions. A trigger with no key starts its own run at once. A key longer
