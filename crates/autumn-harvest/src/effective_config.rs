@@ -166,6 +166,8 @@ pub struct WorkerConfigView {
     pub shutdown_timeout_ms: u64,
     /// In-memory workflow LRU cache size (entries).
     pub workflow_cache_size: usize,
+    /// In-memory workflow cache budget (estimated heap bytes).
+    pub workflow_cache_bytes: u64,
     /// Whether cache entries keep suspended workflows resident (issue #1798).
     /// Reports the effective value, so it is `false` while sticky routing is
     /// off.
@@ -446,6 +448,7 @@ impl WorkerConfigView {
             claim_lean,
             shutdown_timeout,
             workflow_cache_size,
+            workflow_cache_bytes,
             resident_workflows,
             // Presence only. The path is a local detail of the node.
             owner_disk_cache,
@@ -511,6 +514,7 @@ impl WorkerConfigView {
             gauge_sample_interval_ms: dur_ms(*gauge_sample_interval),
             shutdown_timeout_ms: dur_ms(*shutdown_timeout),
             workflow_cache_size: *workflow_cache_size,
+            workflow_cache_bytes: *workflow_cache_bytes,
             resident_workflows: *resident_workflows && !sticky_timeout.is_zero(),
             owner_disk_cache: owner_disk_cache.is_some(),
             owner_disk_cache_min_events: *owner_disk_cache_min_events,
@@ -1144,6 +1148,23 @@ mod tests {
             view.resident_workflows,
             "resident workflows are on by default"
         );
+    }
+
+    #[test]
+    fn view_reports_the_workflow_cache_byte_budget() {
+        let default_view = WorkerConfigView::from_worker_config(
+            &WorkerConfig::default(),
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            default_view.workflow_cache_bytes,
+            crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES
+        );
+        let view = WorkerConfigView::from_worker_config(
+            &WorkerConfig::default().with_workflow_cache_bytes(1 << 20),
+            Duration::from_millis(500),
+        );
+        assert_eq!(view.workflow_cache_bytes, 1 << 20);
     }
 
     #[test]

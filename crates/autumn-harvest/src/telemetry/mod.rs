@@ -261,6 +261,7 @@ pub use names_lifecycle::METRIC_SAGA_COMPENSATED;
 pub use names_lifecycle::METRIC_SAGA_COMPENSATION_FAILED;
 pub use names_lifecycle::METRIC_TASK_CAPABILITY_MISS;
 pub use names_lifecycle::METRIC_TASK_QUARANTINED;
+pub use names_lifecycle::METRIC_WORKFLOW_CACHE_BYTES;
 pub use names_lifecycle::METRIC_WORKFLOW_CACHE_HIT;
 pub use names_lifecycle::METRIC_WORKFLOW_CACHE_MISS;
 pub use names_lifecycle::METRIC_WORKFLOW_CHAIN_TIMEOUT;

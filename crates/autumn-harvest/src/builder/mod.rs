@@ -33,7 +33,10 @@ pub use validate_workflows::MAX_WORKFLOW_DURATION;
 #[cfg(feature = "db")]
 pub(crate) use worker_config::dedup_shard_assignments;
 pub(crate) use worker_config::resolve_shard_assignments;
-pub use worker_config::{DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS, StickyRoutingConfig, WorkerConfig};
+pub use worker_config::{
+    DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS, DEFAULT_WORKFLOW_CACHE_BYTES, StickyRoutingConfig,
+    WorkerConfig,
+};
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -351,7 +351,7 @@ pub fn activity_events_sql_for_test() -> String {
 /// # Errors
 ///
 /// Returns a database error when the read fails.
-async fn load_next_event_id(
+pub(super) async fn load_next_event_id(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<i32> {

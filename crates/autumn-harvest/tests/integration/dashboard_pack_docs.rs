@@ -227,6 +227,7 @@ const DASHBOARD_PROMETHEUS_SERIES: &[&str] = &[
     // Issue #1429 — dispatch background publisher backpressure (bare gauge,
     // no label, one series per process).
     "harvest_dispatch_dropped_hints",
+    "harvest_workflow_cache_bytes",
     // Issue #1796 — post-commit notify health (bare gauges, no label, one
     // series per process).
     "harvest_notify_send_failures",
@@ -425,6 +426,7 @@ const SERIES_LABELS: &[(&str, &[&str])] = &[
     ("harvest_shard_stranded_pending", &["shard"]),
     ("harvest_shard_dispatched", &["shard"]),
     ("harvest_dispatch_dropped_hints", &[]),
+    ("harvest_workflow_cache_bytes", &[]),
     ("harvest_notify_send_failures", &[]),
     ("harvest_notify_queue_usage", &[]),
     // Issue #1815. Each label is bounded: shard ids, the `DbOp` and

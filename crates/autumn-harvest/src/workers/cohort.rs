@@ -373,6 +373,9 @@ pub struct ExecutionPolicy {
     pub sticky_timeout: std::time::Duration,
     /// `workflow_cache_size`.
     pub workflow_cache_size: usize,
+    /// `workflow_cache_bytes`. A small budget evicts long histories, so
+    /// their tasks replay cold.
+    pub workflow_cache_bytes: u64,
     /// `resident_workflows`.
     pub resident_workflows: bool,
     /// `workflow_task_timeout`.
@@ -403,6 +406,7 @@ impl Default for ExecutionPolicy {
         Self {
             sticky_timeout: std::time::Duration::from_secs(10),
             workflow_cache_size: 1000,
+            workflow_cache_bytes: crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES,
             resident_workflows: false,
             workflow_task_timeout: std::time::Duration::from_secs(10),
             max_local_activity_start_to_close: std::time::Duration::from_secs(10),
@@ -420,6 +424,7 @@ impl ExecutionPolicy {
         serde_json::json!({
             "sticky_timeout": duration_key(self.sticky_timeout),
             "workflow_cache_size": self.workflow_cache_size,
+            "workflow_cache_bytes": self.workflow_cache_bytes,
             "resident_workflows": self.resident_workflows,
             "workflow_task_timeout": duration_key(self.workflow_task_timeout),
             "max_local_activity": duration_key(self.max_local_activity_start_to_close),

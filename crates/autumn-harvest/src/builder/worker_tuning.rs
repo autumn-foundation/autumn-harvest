@@ -286,6 +286,27 @@ impl WorkerConfig {
         self
     }
 
+    /// Set the estimated heap bytes that the workflow cache can hold.
+    ///
+    /// An entry costs an estimate of its parsed history. A parked workflow
+    /// adds an allowance. The cache evicts the least recently used entry
+    /// until it is within this limit and the entry limit. It does not keep
+    /// an entry that is larger than the whole limit. `0` keeps no entry.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use autumn_harvest::builder::WorkerConfig;
+    ///
+    /// let config = WorkerConfig::default().with_workflow_cache_bytes(64 << 20);
+    /// assert_eq!(config.workflow_cache_bytes, 64 << 20);
+    /// ```
+    #[must_use]
+    pub const fn with_workflow_cache_bytes(mut self, bytes: u64) -> Self {
+        self.workflow_cache_bytes = bytes;
+        self
+    }
+
     /// Keep an entity projection in the owner disk cache (issue #2260).
     ///
     /// After each committed suspension, the owner seals the last state

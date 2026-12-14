@@ -25,6 +25,13 @@ pub const METRIC_WORKFLOW_CACHE_HIT: &str = "harvest.workflow.cache_hit";
 /// the existing cardinality rule (ADR-0001 §7).
 pub const METRIC_WORKFLOW_CACHE_MISS: &str = "harvest.workflow.cache_miss";
 
+/// Gauge: the estimated heap bytes that the workflow cache of this worker
+/// holds.
+///
+/// No label. The worker slot sampler sets it on each poll interval. The
+/// cache evicts when this passes `workflow_cache_bytes`.
+pub const METRIC_WORKFLOW_CACHE_BYTES: &str = "harvest.workflow.cache_bytes";
+
 /// Counter: one per workflow decision attempt on a worker with resident
 /// state on (issue #2007).
 ///

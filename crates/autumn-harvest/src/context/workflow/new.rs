@@ -120,7 +120,7 @@ impl WorkflowContext {
             timer_clock_elapsed_secs: None,
             #[cfg(any(test, feature = "testing"))]
             side_effect_rng: None,
-            drive_clock_ms: None,
+            drive_clock_ms: std::sync::atomic::AtomicI64::new(super::config::NO_DRIVE_CLOCK),
             metrics: std::sync::Arc::new(crate::telemetry::NoOpMetrics),
             parent_execution_id: None,
             start_provenance: StartProvenance::default(),
@@ -466,7 +466,10 @@ mod constructor_tests {
         assert!(context_headers.is_empty());
         assert!(timer_clock_elapsed_secs.is_none());
         assert!(side_effect_rng.is_none());
-        assert!(drive_clock_ms.is_none());
+        assert_eq!(
+            drive_clock_ms.load(std::sync::atomic::Ordering::Relaxed),
+            crate::context::workflow::config::NO_DRIVE_CLOCK
+        );
         assert!(!metrics.is_enabled(), "the fresh recorder is NoOpMetrics");
         assert!(parent_execution_id.is_none());
         assert_eq!(*start_provenance, StartProvenance::default());

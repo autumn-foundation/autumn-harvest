@@ -154,7 +154,13 @@ impl SqliteRuntime {
 
     /// Drop the panic strikes of each run that is no longer `RUNNING` (issue
     /// #2026). The map holds only runs with a recent panic, so it stays small.
+    ///
+    /// The cache entry of each run that this connection sealed goes too. A
+    /// parked workflow of an ended run must not stay in memory.
     pub(super) fn forget_sealed_strikes(&mut self) -> SqliteResult<()> {
+        for exec in super::sealed_runs::drain(&self.conn)? {
+            self.history_cache.forget(exec);
+        }
         if self.workflow_panic_strikes.is_empty() {
             return Ok(());
         }

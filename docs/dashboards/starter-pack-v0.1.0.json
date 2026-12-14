@@ -4504,6 +4504,55 @@
             }
           ],
           "description": "Alert: harvest_notify_queue_usage_high. The largest pg_notification_queue_usage() a live notify sender read last, per process (issue #1796), from 0 to 1. Postgres rejects a NOTIFY when this queue is full, so a value that stays high means a listener does not drain its notifications. The series is absent until a sender has read the queue usage."
+        },
+        {
+          "id": 466181,
+          "type": "timeseries",
+          "title": "Workflow cache bytes",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 100
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "custom": {
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "lineWidth": 1
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "harvest_workflow_cache_bytes",
+              "legendFormat": "{{instance}}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              }
+            }
+          ],
+          "description": "Estimated heap bytes that the in-process workflow cache holds, per process. The worker slot sampler sets it on each poll interval. The cache evicts the least recently used entry when this passes workflow_cache_bytes or when the entry count passes workflow_cache_size. A flat line at the budget means the byte limit evicts. Compare it with the cache hit ratio."
         }
       ]
     },
