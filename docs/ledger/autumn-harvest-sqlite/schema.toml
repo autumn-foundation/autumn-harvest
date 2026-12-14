@@ -29,6 +29,13 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
 
+["add_run_config_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["add_schedule_code"]
 driver = "setup"
 backend = ["sqlite"]

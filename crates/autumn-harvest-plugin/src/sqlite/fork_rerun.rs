@@ -259,9 +259,9 @@ fn rerun_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Respo
     }
 }
 
-/// The checks of the route before the runtime call, in the Postgres order:
-/// a reserved type, a registered type, a DAG and an input override that
-/// breaks the schema.
+/// The checks of the route before the runtime call. They keep the Postgres
+/// order: a reserved type, a registered type, a DAG, then an input override
+/// that breaks the schema.
 ///
 /// Returns the audit summary and the answer of a refusal.
 fn route_refusal(
