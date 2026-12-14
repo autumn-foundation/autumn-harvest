@@ -1174,3 +1174,69 @@ async fn a_settle_past_the_history_byte_cap_ends_the_run() {
         RunState::Failed(_)
     ));
 }
+
+#[tokio::test]
+async fn a_settle_in_a_pause_does_not_charge_the_paused_time() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    // The pause starts 9 seconds before the deadline. The reply comes 19
+    // seconds after the pause, so a resume first would accept it.
+    clock.set(T0 + 1);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    clock.set(T0 + 20);
+    assert!(rt.complete_external(token, json!({ "reply": 7 })).unwrap());
+
+    clock.set(T0 + 21);
+    rt.resume_workflow(exec, "ops").unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("ok:{\"reply\":7}")),
+        "{state:?}"
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_failure_in_a_pause_does_not_charge_the_paused_time() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    clock.set(T0 + 1);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    clock.set(T0 + 20);
+    assert!(rt.fail_external(token, "boom", false).unwrap());
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].state, ExternalTaskState::Failed);
+}
+
+#[tokio::test]
+async fn a_settle_in_a_pause_loses_to_a_deadline_that_passed_before_it() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    // The deadline passed before the pause. A resume at the reply would
+    // shift it to `T0 + 15`, which is still before the reply.
+    clock.set(T0 + 15);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    clock.set(T0 + 20);
+    assert!(!rt.complete_external(token, json!(1)).unwrap());
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].state, ExternalTaskState::TimedOut);
+
+    clock.set(T0 + 21);
+    rt.resume_workflow(exec, "ops").unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v.as_str().is_some_and(|s| s.starts_with("err:"))),
+        "{state:?}"
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
