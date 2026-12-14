@@ -100,6 +100,9 @@ pub struct ScheduleSummary {
     pub last_catchup_dropped: u64,
     /// When a catch-up last dropped a slot.
     pub last_catchup_at: Option<Timestamp>,
+    /// The stored spec, after any operator override. An unset catch-up
+    /// policy stays unset here, so an edit can keep the legacy flag.
+    pub config: WorkflowSchedule,
 }
 
 /// One decision of the schedule tick, as
@@ -921,6 +924,7 @@ pub fn list(conn: &Connection) -> SqliteResult<Vec<ScheduleSummary>> {
                 .map_err(|_| SqliteError::corrupt("harvest_schedules.last_catchup_dropped"))?,
             last_catchup_at: catchup_at.map(to_time),
             workflow_name,
+            config: cfg,
         });
     }
     Ok(out)

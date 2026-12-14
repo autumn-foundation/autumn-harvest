@@ -223,11 +223,17 @@ pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;
 #[cfg(test)]
 pub(crate) use schedule_bodies::ScheduleKind;
 pub(crate) use schedule_bodies::deserialize_tristate;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_bodies::{
+    CreateWorkflowScheduleRequest, UpdateWorkflowScheduleRequest, requested_jitter,
+};
 pub(crate) use schedule_candidate::compute_schedule_preview_for;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_create::check_override_fields;
 #[cfg(test)]
 pub(crate) use schedule_preview::ScheduleFirePreviewEntry;
 pub(crate) use schedule_preview::SchedulePreview;
-#[cfg(test)]
+#[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedules::schedule_remaining_runs;
 pub(crate) use schedules::{
     effective_fire_time, load_schedule_runs, remaining_runs_budget, resolve_schedule_with_shard,
