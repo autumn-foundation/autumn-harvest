@@ -173,7 +173,7 @@ tokio-postgres-rustls = { version = "0.14", optional = true }
 # 0.24.6 is the first non-yanked 0.24.x release; pin the floor for the same
 # reason as tokio-postgres above (a downstream lockfile shouldn't be able to
 # freshly resolve the yanked 0.24.5).
-metrics = { version = "0.24.6", optional = true }
+metrics = { version = "0.25.1", optional = true }
 # Hashes the `metrics-rs` label interner and the awaitables history index.
 # SipHash cost more than the work it guards.
 foldhash = "0.2"
