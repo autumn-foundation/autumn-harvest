@@ -4,6 +4,9 @@
 //! The Postgres scheduler and the `SQLite` backend both call these
 //! functions, so both compute the same slots. Nothing here needs a database.
 
+pub mod catchup;
+pub mod overlap;
+
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
