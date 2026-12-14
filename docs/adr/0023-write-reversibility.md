@@ -119,8 +119,9 @@ changes no runtime behaviour.
     add no Postgres migration. Reconcile, capture and compensation are
     activities. The SQLite backend gets one additive column,
     `harvest_tasks.reclaims`. The optional write ledger export of phase 5
-    needs its own Postgres migration. A run with no opt-in and no fault
-    records the same bytes as before.
+    needs its own Postgres migration and new SQLite tables. It ships on
+    both backends. A run with no opt-in and no fault records the same bytes
+    as before.
 
 The kernel of the gate, the phase machine, the outcome merge and the keys is
 pure code. `formal/verus/src/agent_reversibility.rs` proves it, beside the

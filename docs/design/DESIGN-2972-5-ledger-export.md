@@ -7,12 +7,15 @@ holds the shared model, the corrections, the conflicts and the phase index.
 Where this record and the hub differ, the hub wins.
 
 Tracking issue: #2972. This record read the facts below at commit `6c94681`.
+The decisions of #3068 and #3069 read their facts at commit `04404deb`.
 
 **Phase 5 adds no new `WorkflowEvent` variant and no writer of
-`harvest_events`.** It needs its own Postgres migration
-([section 5.2](#52-storage)). That migration follows the naming and lock
-rules of `CLAUDE.md`. Phase 5 is Postgres-only. A run that does not opt in
-and meets no fault records the same bytes as before.
+`harvest_events`.** It needs its own Postgres migration and new SQLite tables
+in `schema.rs` ([section 5.2](#52-storage)). That migration follows the
+naming and lock rules of `CLAUDE.md`. Phase 5 ships on both backends with
+full parity. The user decided this. It overrides the first plan of this
+record, which made phase 5 Postgres-only. A run that does not opt in and
+meets no fault records the same bytes as before.
 
 ---
 
@@ -38,14 +41,40 @@ A short path such as `audit_chain.rs` is relative to
   digests (`migrations/20260506000000_harvest_audit_log/up.sql`).
 - In the keyed chain, a missing row shows as a sequence gap, and a changed
   row shows as a hash break (`audit_chain.rs:24-27`).
-- `audit_export` has no SQLite counterpart.
+- Today SQLite has no audit export. The SQLite plugin does not read the
+  audit export options. The audit-export routes are `ROUTE_GAPS` of #2947.
+- `harvest_audit_log` is a hot table (online-migrations.md section 1).
+- On SQLite a trigger refuses each `UPDATE` of `harvest_audit_log`
+  (`autumn-harvest-sqlite/src/auth.rs:76-80`).
+- `AuditBatch` carries `AuditExportRecord` only (`audit_export/sink.rs:64`,
+  `:89-90`).
+- The LLM cost ledger writes its rows in the completion transaction on both
+  backends (`worker/finalize.rs:379`; SQLite `worker.rs:1530`).
+- Issue #1272 showed that an opt-in export index on the audit table costs
+  each insert. #1667 fixed it.
+- The SQLite plugin refuses the agent with per-tenant files
+  (`plugin/src/sqlite/mod.rs:518`).
+
+**Class basis**
+
+- `Basis::Probed { evidence }` is the only proof slot of the shared model
+  (`crates/autumn-harvest-agent/src/reversibility/class.rs:82-86`).
+- `Classified::new` sets the basis `Declared`, and `ground` never returns
+  `Probed` (`crates/autumn-harvest-agent/src/reversibility/undo.rs:383-395`,
+  `crates/autumn-harvest-agent/src/reversibility/builtin.rs:129-146`). So no
+  code path produces it today.
+- History records the basis in `ModelTurn.classes` and `ToolOutcome.class`
+  (`crates/autumn-harvest-agent/src/types.rs:875-879`, `types.rs:1121-1127`).
+- The engine canaries check the pipeline and the replay of new code, not
+  the class of a tool (`crates/autumn-harvest/src/canary.rs:1-14`).
 
 ## 3. Options and decisions
 
 The [hub options](DESIGN-2972.md#05-options-and-decisions)
 record no option row for phase 5. The decisions of this phase are in
-[section 5](#5-design). [Open question 26](#11-open-questions) keeps the
-storage choice open.
+[section 5](#5-design). #3068 closed question 26 in
+[section 5.2](#52-storage). #3069 dropped the proof fields in
+[section 5.1](#51-write-ledger-export).
 
 ## 4. Reverse brainstorm
 
@@ -61,34 +90,177 @@ lists the records that own the other rows.
 ### 5.1 Write ledger export
 
 This export is not a Ledger profile of `docs/ledger/`. Those profiles cover
-SQL. The export is opt-in. It reuses the `audit_export` sink and scanner,
-and it chains its stream with the existing keyed HMAC. It never chains
+SQL. The export is opt-in. It is its own export stream, on both backends
+(#3068). It reuses the sink transport, the signing, the backoff and the
+keyed chain code of `audit_export`. A new `WriteLedgerSink` trait carries
+`WriteLedgerRecord`. `AuditSink` does not change. The stream never chains
 `harvest_events`, because both sanctioned writers rewrite `event_data`.
 
 - The intent is `ActivityScheduled`. The outcome is a fold over appended
   events.
+- Each record is one resolved tool step. A compensation step holds refs and
+  codes only, with no digest.
 - A record carries keyed digests, kinds, classes, residue codes, the waiver
-  and `proven_at` with `canary_id`. It carries no payload.
+  and the kind of the recorded basis of each class. It carries no payload.
 - The shape follows an existing OCSF class with the `ai_operation` profile.
   Class, residue and waiver go in an extension.
+
+**No `proven_at` and no `canary_id` (#3069).** The source plan deferred
+proof by a production canary. No phase produces these fields, and no event
+records them. A record is built from events only. In the engine, a canary
+is the liveness canary (#796) or the replay canary (#512). Neither one
+proves the class of a tool. The fence conformance kit runs in a test of the
+app and records nothing at run time. A field that is always null adds a
+column on each backend and a field to each chain link. A free-text id can
+carry remote text, and erasure does not reach it. So the record drops both
+fields on each backend.
+
+The recorded `CallClass.basis` is the proof slot. The export carries the
+basis kind as a code. It does not carry the `evidence` string of a `probed`
+basis. That string has no run-time check yet. No code path produces
+`probed` today, so a record carries `harness_verified`,
+`capability_derived` or `declared`. The exported basis is the emitted
+basis, after the vocab clamp of `turn::emit_class`. Both backends read the
+same history, so both export the basis the same way. A later phase that
+proves a class adds its own field. The canonical ledger encoding (#3074)
+starts with a version tag, so that field does not change an old link.
 
 ### 5.2 Storage
 
 `audit_export` streams `harvest_audit_log` only
 ([section 2](#2-facts-found-before-the-plan)). That table refuses a
 `source` outside `api`, `cli` and `ui`, and it has no column for this
-record. So phase 5 needs its own Postgres migration:
+record. #3068 closed question 26: phase 5 adds three sibling tables on each
+backend. It needs its own Postgres migration and new SQLite tables in
+`crates/autumn-harvest-sqlite/src/schema.rs`. The SQLite tables apply on
+each open, so an older file gains them.
 
-- It either widens `harvest_audit_log` or adds a sibling table that the
-  exporter streams. [Open question 26](#11-open-questions) keeps the choice
-  open.
-- Its directory name takes a second-precision prefix from
+**Tables (#3068).** The tables are `harvest_write_ledger`,
+`harvest_write_ledger_keys` and `harvest_write_ledger_cursor`. Phase 5 does
+not widen `harvest_audit_log`.
+
+- The ledger is its own stream on each shard. It has its own cursor, its
+  own dense seq and its own keyed chain.
+- Issue #1272 is the reason. An opt-in export column or index on the hot
+  audit table taxes every insert in every deployment. An empty sibling
+  table costs nothing.
+- The ledger columns hold codes, ids, times and 32-byte digests only. A
+  `CHECK` refuses anything else. No column holds free-form JSON.
+- The ledger table has 27 columns or fewer, the keys table 4 and the cursor
+  18. No existing table gets wider.
+- A trigger lets the claim stamp the seq and chain fields of an unstamped
+  ledger row once. It refuses every other `UPDATE` of a ledger row.
+- A trigger refuses every `UPDATE` of a key row. SQLite also refuses an
+  `INSERT OR REPLACE` over a ledger row or a key row.
+- No table has a foreign key to a hot table.
+
+**Record crate (#3068).** Core owns the record and every shared
+computation, so the logic lives once.
+
+- `autumn_harvest::write_ledger` and `ledger_digest.rs` are pure modules.
+  They build without the `db` feature.
+- They hold the entry, the wire record, the canonical bytes, the HMAC, the
+  key seal and the chain fold.
+- The agent crate maps its types to code tokens in `reversibility/ledger.rs`.
+  An exhaustive test covers every variant.
+- Backend code only stores and claims: `write_ledger/pg.rs` in core, and
+  `write_ledger.rs` in `autumn-harvest-sqlite`.
+
+**Sink (#3068).** A new trait, `WriteLedgerSink`, carries a
+`WriteLedgerBatch`. The batch holds `stream_id`, `shard`, `first_seq`,
+`last_seq`, the `WriteLedgerRecord` slice, `body` and `headers`.
+
+- `AuditSink` and `AuditBatch` do not change.
+- The plugin's `ReqwestAuditSink` implements both traits.
+- A receiver dedupes on `(stream_id, seq)`.
+- The build refuses a ledger webhook URL that equals the audit webhook URL.
+- The chain fold uses a domain-parameterized `link`. The `canonical_record`
+  tests pin the audit bytes, so the audit stream stays byte-identical.
+
+**Key store (#3068).** Each execution gets a random 32-byte key from the OS
+RNG. The key is never derived from execution data.
+
+- The key is stored sealed:
+  `key XOR HMAC(root, "harvest-write-ledger-seal-v1" || exec_id)`, with a
+  `root_id`. The deployment root is held outside the database.
+- So a database copy, a backup or a SQLite replica alone cannot test a
+  guess against a digest.
+- A digest is
+  `HMAC(key, "harvest-write-ledger-digest-v1" || role || value)`. The value
+  is canonical and length-prefixed.
+- The domain tags separate the seal, the digest and the ledger chain from
+  the audit chain HMAC.
+- A key is never logged, never exported and never in `Debug` output.
+  Digests compare in constant time.
+
+**Insert point (#3068).** The engine writes a ledger row in the
+activity-completion transaction, beside the LLM cost-ledger inserts, on both
+backends.
+
+- Postgres: `worker/finalize.rs:379`, `worker/local_activity.rs:233` and
+  `context/activity/transaction.rs:315`.
+- SQLite: `worker.rs:1530` and `worker.rs:2145` of `autumn-harvest-sqlite`.
+- The four write-path activities stage an entry through
+  `ctx.record_write(entry)`, only when `ctx.write_ledger_enabled()` is
+  true. Replay never runs this path.
+- A timeout or a cancel of a write-path activity appends a row with codes
+  only. The engine matches the activity type against the names in
+  `WriteLedgerConfig`. `ActivityInfo` does not change.
+- The agent crate supplies the write-path activity names by default. The
+  timeout and cancel transactions on both backends match on the activity
+  type string. That row holds no digest, so it needs no key.
+- Phase 5 adds no event, no `harvest_events` writer, no activity and no
+  patch id.
+
+**Switch (#3068).** `HarvestBuilder::write_ledger(WriteLedgerConfig { .. })`
+lives in core and is off by default.
+
+- The chain key is required. With a sink set, the streamer runs too.
+- The SQLite plugin reads the config into `SqliteParts`. An embedded app
+  calls `SqliteRuntime::set_write_ledger`.
+- The plugin build refuses `write_ledger` with `sqlite_per_tenant` until
+  #2947 allows the agent per tenant.
+
+**Claim and sequence (#3068).** Each backend stamps a dense seq under a
+lock, so a seq never repeats and never leaves a hole.
+
+- Postgres: a twin of `claim_shard_chained` takes the ledger cursor
+  `FOR UPDATE`. It stamps `export_seq = last_assigned_seq + row_number()`,
+  the ledger chain, then the epoch.
+- The ledger chain uses the domains `harvest-write-ledger-chain-v1` and
+  `harvest-write-ledger-checkpoint-v1`.
+- Postgres applies after delivery, guarded on that epoch. The driver is
+  `fire_due_write_ledger_exports`, in the same checker resident as the audit
+  export.
+- SQLite: the same stamp and fold run in one `BEGIN IMMEDIATE` writer turn
+  on the driver task. Each file is shard 0.
+- SQLite delivery runs on a separate task, bounded by the lease. Apply is a
+  second writer turn, guarded on the epoch.
+- rusqlite 0.43 bundles a SQLite newer than 3.33. So `UPDATE ... FROM` with
+  a window function works.
+- The SQLite claim stays generic over a stream descriptor. So #2947 can add
+  audit rows as a second stream later.
+
+**SQLite audit rows (#3068).** The SQLite streamer does not export
+`harvest_audit_log`. Issue #2947 owns that port. Ledger and audit rows
+share no seq and no chain, so phase 5 closes no part of #2947.
+
+**Parity (#3068).** Every phase 5 surface ships on both backends at once.
+So `cargo xtask audit parity-gaps` passes with no new entry.
+
+**Rollout (#3068).** Turn the switch on only after the whole fleet runs
+phase 5. To roll back, turn it off, and wait until
+`last_acked_seq = last_assigned_seq`. Then roll back.
+
+**Migration rules.**
+
+- The Postgres migration directory takes a second-precision prefix from
   `date -u +%Y%m%d%H%M%S` at the moment of creation.
-- It sets `SET LOCAL lock_timeout = '5s'` before any `ALTER` of
-  `harvest_audit_log`.
-- Each new insert gets a Ledger profile.
-- Phase 5 is Postgres-only, because `audit_export` has no SQLite
-  counterpart.
+- It alters no hot table. It sets `SET LOCAL lock_timeout = '5s'` first.
+- Its indexes are plain builds on the tables that it creates.
+- The ledger and keys tables join `HOT_TABLES` of `migration_lock_safety`.
+  So a later migration bounds its locks on them.
+- Each new statement gets a Ledger profile on each backend.
 
 ### 5.3 Erasure
 
@@ -101,6 +273,24 @@ never touches an exported record:
 - The chain runs over the keyed digests.
 - Erasure of the execution destroys its digest key. The chain still
   verifies. After that, nobody can reverse or recompute a digest.
+- The key is random and stored sealed under a deployment root
+  ([section 5.2](#52-storage)). Rotation does not re-seal a key, because a
+  key row refuses every `UPDATE`.
+- Rotation keeps the old roots in the accepted list. Retiring a root shreds
+  every key sealed under it.
+- Postgres erasure deletes the key row in `scrub_execution_node` and in the
+  summary-only path (`erase_summary_only_node`). The child walk covers
+  children on other shards.
+- SQLite has no erase yet (#2945). `SqliteRuntime::destroy_write_ledger_key`
+  deletes the key, and the later erase calls it.
+- A retention purge or a demotion to a summary deletes the key with the run,
+  on both backends. SQLite `RUN_TABLES` of `retention.rs` gains the keys
+  table.
+- A fleet delete removes the key with the file.
+- A compensation step carries refs and codes only, with no digest. So a
+  compensation run never creates a key. Erasure of the original run then
+  leaves no live digest under another key.
+- No ledger row changes.
 
 ## 6. Replay and upgrade
 
@@ -111,12 +301,19 @@ The [hub patch table](DESIGN-2972.md#22-patch-ids) lists no
 patch id for phase 5.
 
 The [hub invariant notes](DESIGN-2972.md#3-invariant-notes)
-name phase 5 in three rows:
+name phase 5 in these rows:
 
-- Postgres migration: phases 0 to 4 add none. Phase 5 needs one, under the
-  naming and lock rules of [section 5.2](#52-storage).
+- Postgres migration: phases 0 to 4 add none. Phase 5 needs one and its
+  SQLite tables, under the naming and lock rules of
+  [section 5.2](#52-storage).
+- SQLite schema: phase 5 adds three tables and their guards through
+  `schema.rs`.
+- Diesel table width: phase 5 adds three `table!` declarations,
+  `harvest_write_ledger`, `harvest_write_ledger_keys` and
+  `harvest_write_ledger_cursor`. Each has 32 columns or fewer. No existing
+  table gets wider.
 - Ledger profiles: no Postgres query text changes before phase 5. Phase 5
-  adds a profile for each new insert.
+  adds a profile for each new statement on each backend.
 - Erasure: the export holds keyed digests whose key erasure destroys
   ([section 5.3](#53-erasure)).
 
@@ -137,13 +334,25 @@ hold the two criteria that span every phase. The test row of
 
 | File | Case | Phase |
 |---|---|---|
-| `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` (new) | The export carries no payload and no plain digest. The keyed chain verifies after erasure. The old digests no longer match any recomputation. | 5 |
+| `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` (new, registered with `ci_run_coverage`) | The export carries no payload and no plain digest. The keyed chain verifies after erasure. The old digests no longer match any recomputation. | 5 |
+| `crates/autumn-harvest-sqlite/tests/write_ledger_export.rs` (new) | The same cases on SQLite. The key-destroy API stands in for erasure until #2945. | 5 |
+| A conformance scenario (new) | The exported code fields match across the two backends. | 5 |
+
+Both backend files also hold these cases:
+
+- `no_opt_in_writes_no_ledger_row`;
+- `erasure_destroys_the_digest_key`;
+- `a_destroyed_key_is_never_recreated`;
+- `a_stamped_ledger_row_refuses_update`;
+- `the_audit_stream_is_unchanged_with_the_ledger_on`;
+- `a_timed_out_write_records_a_code_only_row`;
+- `a_compensation_step_creates_no_key`.
 
 ## 10. Gate and what it ships
 
-- Ships: the opt-in export of [section 5](#5-design), Postgres only.
-- Ships: its own Postgres migration and Ledger profiles, under the rules of
-  [section 5.2](#52-storage).
+- Ships: the opt-in export of [section 5](#5-design), on both backends.
+- Ships: its Postgres migration, its SQLite tables and the Ledger profiles
+  of both, under the rules of [section 5.2](#52-storage).
 - Gate: the phase 5 row of [section 9](#9-tests).
 - Risk retired: auditable evidence with no second store of personal data.
 
@@ -154,5 +363,8 @@ Phase 5 also passes the audits of the
 
 The hub keeps the numbers of the open questions. This record owns this one.
 
-**26.** Does phase 5 widen `harvest_audit_log`, or add a sibling table that
-the exporter streams? Either one needs a Postgres migration.
+**26.** Closed by #3068. Phase 5 adds sibling tables with their own stream
+on both backends ([section 5.2](#52-storage)).
+
+#3069 had no number. It drops `proven_at` and `canary_id`
+([section 5.1](#51-write-ledger-export)).
