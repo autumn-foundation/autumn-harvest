@@ -618,6 +618,18 @@ later signals to the successor, because the old run is terminal.
 sealed run keeps its history in the file until `purge_terminal` removes it
 (see [Schedules, retention and the append-only guard](#schedules-retention-and-the-append-only-guard-issue-2031)).
 
+`ctx.continue_as_new_as_type(target, input)` starts a successor of another
+type. The rules are the Postgres ones:
+
+- The successor is a run of `target`, with the same `workflow_id`. The
+  hand-off event names `target`, and `successor(old)` links the two runs.
+- The successor takes the timeout, the retry policy and the admission keys
+  of `target`. A same-type successor keeps those of its predecessor. Both
+  are exempt from the quota.
+- The run fails, and starts no successor, when `target` is blank, is a DAG
+  or has no handler. It also fails when another run holds the key of
+  `target`, or when the input is over the cap of `target`.
+
 `outcome()` of the old run is `ExecutionOutcome::Terminated("CONTINUED_AS_NEW")`.
 `successor(old)` returns the successor id without a drive.
 `ctx.should_continue_as_new()` uses the default threshold of 10,000 events. An
@@ -1594,9 +1606,6 @@ silently dropped. A workflow reaching one of these surfaces
 `SqliteError::Unsupported` (or a setup-time panic at registration) naming the
 specific command/feature. The run then ends `FAILED` (see below):
 
-- A **continue-as-new to a different type** (`continue_as_new_as_type`).
-  The token is `ContinueAsNew.new_workflow_type`. A same-type
-  `continue_as_new` is supported (see [§7](#7-the-drive-model)).
 - **A batch that breaks a solo rule**: a mutex acquire or an external
   activity beside another awaitable, or a local activity beside a durable
   awaitable or a second local activity. The token is `AcquireMutex`,
@@ -1612,7 +1621,7 @@ transaction, with a typed `WorkflowFailed` event:
 | Field | Value |
 |---|---|
 | `error_type` | `"UnsupportedFeature"` (`UNSUPPORTED_FEATURE_ERROR_TYPE`) |
-| `details` | `{"feature": "<stable token>", "message": "<full text>"}`. The token is a command or field name, such as `RunLocalActivity` or `ContinueAsNew.new_workflow_type`. |
+| `details` | `{"feature": "<stable token>", "message": "<full text>"}`. The token is a command or field name, such as `RunLocalActivity` or `AcquireMutex`. |
 | `non_retryable` | `true` |
 | `error` | The `SqliteError::Unsupported` message |
 
@@ -1651,7 +1660,6 @@ implementation does not ship. The silent gaps follow the list.
   routes that answer `501`: #2940. A schedule `queue_name` is #2948, and
   `all_writable_shards` is #2949.
 - The management routes that answer `501`: #2941.
-- A continue-as-new to a different type: #2943.
 - The batch shapes above that Postgres accepts: #2944.
 - A payload store, the codec envelope, the fan-out result writer, erasure
   and key rotation: #2945.

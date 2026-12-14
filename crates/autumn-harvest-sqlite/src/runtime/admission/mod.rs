@@ -228,14 +228,7 @@ pub(super) fn admit_run(
     if keys.concurrency.is_none() && keys.quota.is_none() {
         return Ok(());
     }
-    conn.prepare_cached(
-        "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3 WHERE exec_id = ?1",
-    )?
-    .execute(params![
-        exec.to_string(),
-        keys.concurrency.as_deref(),
-        keys.quota.as_deref()
-    ])?;
+    record_keys(conn, exec, keys)?;
     if let (Some(limit), Some(key)) = (policy.concurrency, &keys.concurrency)
         && supersede
         && limit.on_conflict.is_cancel_running()
@@ -247,6 +240,26 @@ pub(super) fn admit_run(
     {
         quota::enforce(conn, exec, workflow_name, key, quota)?;
     }
+    Ok(())
+}
+
+/// Store `keys` on the run `exec`, with no admission check.
+///
+/// A cross-type continue-as-new uses it. Its successor counts toward the
+/// keys of its type, but it is exempt from the quota, as on Postgres.
+pub(super) fn record_keys(
+    conn: &Connection,
+    exec: ExecutionId,
+    keys: &RunKeys,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3 WHERE exec_id = ?1",
+    )?
+    .execute(params![
+        exec.to_string(),
+        keys.concurrency.as_deref(),
+        keys.quota.as_deref()
+    ])?;
     Ok(())
 }
 

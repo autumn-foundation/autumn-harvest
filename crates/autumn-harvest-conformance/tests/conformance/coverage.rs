@@ -67,7 +67,6 @@ const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[(
 /// when its gap closes. Never add one: `cargo xtask audit parity-gaps`
 /// fails such a change.
 const COMMAND_GAPS: &[(&str, u32)] = &[
-    ("rejects_cross_type_continue_as_new", 2943),
     ("rejects_two_local_activities", 2944),
     ("rejects_acquire_beside_cancellable_timer", 2944),
     ("rejects_external_beside_cancellable_timer", 2944),
@@ -180,9 +179,16 @@ fn every_rejected_command_has_a_rejection_scenario() {
 #[test]
 fn every_named_rejection_has_a_scenario_or_a_reason() {
     let named = named_rejections();
+    // Each unreachable rejection is in the source, so the scan must find it.
+    // A miss means that the message format changed.
+    let unfound: Vec<&str> = UNREACHABLE_REJECTIONS
+        .iter()
+        .map(|(feature, _)| *feature)
+        .filter(|feature| !named.contains(*feature))
+        .collect();
     assert!(
-        named.len() >= 5,
-        "the scan found too few rejections, so the message format changed: {named:?}"
+        unfound.is_empty(),
+        "the scan did not find {unfound:?}, so the message format changed: {named:?}"
     );
     let rejected = rejected_features();
     let missing: Vec<&String> = named

@@ -52,6 +52,30 @@ pub fn event_type(event: &WorkflowEvent) -> String {
         .unwrap_or_default()
 }
 
+/// The workflow type of the successor of a run with `events` and type
+/// `workflow`.
+///
+/// A cross-type hand-off names the type of its successor. A same-type one
+/// names none, so the successor keeps `workflow`.
+pub fn successor_workflow(events: &[WorkflowEvent], workflow: &str) -> String {
+    match events.last() {
+        Some(WorkflowEvent::WorkflowContinuedAsNew {
+            new_workflow_type: Some(next),
+            ..
+        }) => next.clone(),
+        _ => workflow.to_owned(),
+    }
+}
+
+/// The role of the run at position `index` of a continue-as-new chain.
+pub fn chain_role(index: usize) -> String {
+    if index == 0 {
+        "root".to_owned()
+    } else {
+        format!("successor {index}")
+    }
+}
+
 /// The children that `events` start, in order of first mention.
 pub fn children(events: &[WorkflowEvent]) -> Vec<(ExecutionId, String)> {
     events

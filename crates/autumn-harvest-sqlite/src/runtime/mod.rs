@@ -30,6 +30,7 @@ mod signal;
 mod spec;
 mod start;
 mod start_tx;
+mod successor;
 mod support;
 mod terminal;
 mod updates;

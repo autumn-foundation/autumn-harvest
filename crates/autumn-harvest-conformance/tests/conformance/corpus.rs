@@ -1013,6 +1013,25 @@ pub fn continue_as_new() -> Scenario {
     )
 }
 
+#[workflow]
+pub async fn continues_as_other_type(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
+    ctx.continue_as_new_as_type("runs_one_activity", json!(n))
+        .await
+        .map_err(err)
+}
+
+/// A run continues as another workflow type. The successor runs to the end.
+pub fn cross_type_continue_as_new() -> Scenario {
+    Scenario::new(
+        "cross_type_continue_as_new",
+        "continues_as_other_type",
+        || vec![continues_as_other_type_info(), runs_one_activity_info()],
+        &[K::ContinueAsNew, K::ScheduleActivity],
+    )
+    .input(json!(21))
+    .activities(shared_activities)
+}
+
 // ── Cancel and terminate from outside ────────────────────────────────────────
 
 /// A cancel ends a run that waits for a signal.
@@ -1040,25 +1059,6 @@ pub fn terminate_parked_run() -> Scenario {
 }
 
 // ── Primitives that SQLite rejects ───────────────────────────────────────────
-
-#[workflow]
-pub async fn continues_as_other_type(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
-    ctx.continue_as_new_as_type("runs_one_activity", json!(n))
-        .await
-        .map_err(err)
-}
-
-/// A continue-as-new to another workflow type.
-pub fn rejects_cross_type_continue_as_new() -> Scenario {
-    Scenario::new(
-        "rejects_cross_type_continue_as_new",
-        "continues_as_other_type",
-        || vec![continues_as_other_type_info(), runs_one_activity_info()],
-        &[],
-    )
-    .activities(shared_activities)
-    .rejected("ContinueAsNew.new_workflow_type")
-}
 
 #[workflow]
 pub async fn uses_a_session(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {

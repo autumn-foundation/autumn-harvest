@@ -397,9 +397,6 @@
 //! not run the handler again. The full v0.1 non-goal set, and the command each
 //! emits:
 //!
-//! - **A cross-type continue-as-new** — `ctx.continue_as_new_as_type(...)`
-//!   (`ContinueAsNew.new_workflow_type`). A same-type `continue_as_new` is
-//!   supported (issue #2023): see [Long-lived runs](#long-lived-runs-issue-2023).
 //! - **A batch that breaks a solo rule.** A mutex acquire must be the only
 //!   awaitable in its batch (`AcquireMutex`). So must an external activity
 //!   (`ScheduleExternalActivity`). A local activity cannot share a
@@ -447,6 +444,10 @@
 //! Postgres (issue #2020). A backlog past the history caps moves to the
 //! successor. The drive returns
 //! [`RunState::ContinuedAsNew`] with the successor id.
+//!
+//! `ctx.continue_as_new_as_type(target, input)` starts a run of `target`
+//! instead. That run takes the defaults and the admission keys of `target`,
+//! as on Postgres. An unregistered target, a DAG or a held key fails the run.
 //!
 //! The #1804 history caps apply, with the Postgres defaults: 50,000 events and
 //! 50 MiB of stored event JSON per run. A run that reaches a cap fails with a
