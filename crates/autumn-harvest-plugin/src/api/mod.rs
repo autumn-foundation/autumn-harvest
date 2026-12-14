@@ -109,10 +109,10 @@ pub use agent_compensation::INVALID_UNDO_REQUEST;
 pub(crate) use agent_compensation::{
     bad_tree_request, compensation_input, decode_tree_request, not_a_root,
 };
-pub use audit_list::run_batch_executor_once;
 pub(crate) use audit_list::audit_context;
 #[cfg(feature = "sqlite")]
 pub(crate) use audit_list::parse_audit_datetime;
+pub use audit_list::run_batch_executor_once;
 pub(crate) use auth::{
     AdminAuthLayers, RouteMatchers, apply_admin_auth_layers, build_route_matchers,
     classified_route, classify_route, execution_id_in_path, has_answer_form_access,

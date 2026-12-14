@@ -264,3 +264,227 @@ async fn an_anonymous_calendar_write_outside_dev_is_refused() {
         .await
         .assert_status(401);
 }
+
+/// A retry policy body, in the Postgres wire shape.
+fn retry_body() -> Value {
+    json!({
+        "max_attempts": 3,
+        "initial_interval": { "secs": 1, "nanos": 0 },
+        "backoff_coefficient": 2.0,
+        "max_interval": { "secs": 60, "nanos": 0 },
+        "non_retryable_errors": [],
+    })
+}
+
+/// A create takes each Postgres field, and `GET` shows each stored value.
+/// The validation errors match Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_takes_each_postgres_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+
+    let created = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&json!({
+            "workflow_name": "tick",
+            "schedule_expr": "cron:0 9 * * *",
+            "input": 4,
+            "jitter_secs": 0,
+            "buffer_all_max": 7,
+            "calendar": "nyse",
+            "skip_policy": "run_next_business_day",
+            "consecutive_failure_limit": 3,
+            "end_at": "2099-01-01T00:00:00Z",
+            "max_runs": 5,
+            "catchup_policy": "window",
+            "catchup_window_secs": 600,
+            "retry_policy": retry_body(),
+        }))
+        .send()
+        .await;
+    created.assert_status(201);
+    let created: Value = created.json();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let got: Value = client
+        .get(&format!("/harvest/admin/schedules/{id}"))
+        .send()
+        .await
+        .json();
+    for entry in [&created, &got] {
+        assert_eq!(entry["jitter_secs"], 0, "{entry}");
+        assert_eq!(entry["buffer_all_max"], 7);
+        assert_eq!(entry["calendar_name"], "nyse");
+        assert_eq!(entry["skip_policy"], "run_next_business_day");
+        assert_eq!(entry["consecutive_failure_limit"], 3);
+        assert_eq!(entry["consecutive_failure_count"], 0);
+        assert_eq!(entry["end_at"], "2099-01-01T00:00:00Z");
+        assert_eq!(entry["max_runs"], 5);
+        assert_eq!(entry["runs_started"], 0);
+        assert_eq!(entry["remaining_runs"], 5);
+        assert_eq!(entry["catchup"], true);
+        assert_eq!(entry["catchup_policy_effective"], "window");
+        assert_eq!(entry["catchup_window_secs"], 600);
+        assert_eq!(entry["retry_policy"]["max_attempts"], 3);
+        assert_eq!(entry["buffered_count"], 0);
+        assert_eq!(entry["catchup_dropped_last_recovery"], 0);
+    }
+
+    let unbounded: Value = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&json!({
+            "workflow_name": "tick",
+            "schedule_expr": "interval:60",
+            "max_runs": 0,
+            "catchup": true,
+        }))
+        .send()
+        .await
+        .json();
+    assert_eq!(unbounded["max_runs"], Value::Null, "0 means no budget");
+    assert_eq!(unbounded["remaining_runs"], Value::Null);
+    assert_eq!(unbounded["calendar_name"], Value::Null);
+    assert_eq!(unbounded["catchup_policy_effective"], "unbounded");
+    assert!(unbounded.get("retry_policy").is_none(), "{unbounded}");
+
+    for (field, value, needle) in [
+        (
+            "calendar",
+            json!("nope"),
+            "calendar 'nope' not found; create it first with POST /calendars",
+        ),
+        (
+            "catchup_policy",
+            json!("sometimes"),
+            "invalid catchup_policy",
+        ),
+        ("skip_policy", json!("never"), "invalid skip_policy"),
+        ("overlap_policy", json!("maybe"), "invalid overlap_policy"),
+        ("queue_name", json!("other"), "queue_name"),
+    ] {
+        let refused = client
+            .post("/harvest/admin/schedules/workflow")
+            .json(&json!({
+                "workflow_name": "tick",
+                "schedule_expr": "interval:60",
+                field: value,
+            }))
+            .send()
+            .await;
+        refused.assert_status(400);
+        refused.assert_body_contains(needle);
+    }
+}
+
+/// A patch of an API schedule takes each Postgres field. An explicit `null`
+/// clears a nullable field. An absent field keeps its value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_takes_each_postgres_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", base());
+    let created: Value = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&json!({ "workflow_name": "tick", "schedule_expr": "cron:0 9 * * *" }))
+        .send()
+        .await
+        .json();
+    let at = format!(
+        "/harvest/admin/schedules/{}",
+        created["id"].as_str().unwrap()
+    );
+
+    let patched = client
+        .patch(&at)
+        .json(&json!({
+            "catchup": true,
+            "jitter_secs": 5,
+            "buffer_all_max": 9,
+            "calendar": "nyse",
+            "skip_policy": "run_prev_business_day",
+            "consecutive_failure_limit": 2,
+            "end_at": "2099-01-01T00:00:00Z",
+            "max_runs": 4,
+            "catchup_policy": "window",
+            "catchup_window_secs": 120,
+            "retry_policy": retry_body(),
+        }))
+        .send()
+        .await;
+    patched.assert_ok();
+    let patched: Value = patched.json();
+    assert_eq!(patched["jitter_secs"], 5, "{patched}");
+    assert_eq!(patched["buffer_all_max"], 9);
+    assert_eq!(patched["calendar_name"], "nyse");
+    assert_eq!(patched["skip_policy"], "run_prev_business_day");
+    assert_eq!(patched["consecutive_failure_limit"], 2);
+    assert_eq!(patched["end_at"], "2099-01-01T00:00:00Z");
+    assert_eq!(patched["max_runs"], 4);
+    assert_eq!(patched["catchup_policy_effective"], "window");
+    assert_eq!(patched["catchup_window_secs"], 120);
+    assert_eq!(patched["retry_policy"]["max_attempts"], 3);
+
+    let rewindowed: Value = client
+        .patch(&at)
+        .json(&json!({ "catchup_window_secs": 300, "input": 8 }))
+        .send()
+        .await
+        .json();
+    assert_eq!(rewindowed["catchup_window_secs"], 300, "{rewindowed}");
+    assert_eq!(rewindowed["workflow_input"], 8);
+    assert_eq!(rewindowed["calendar_name"], "nyse", "an absent field keeps");
+    assert_eq!(rewindowed["jitter_secs"], 5);
+
+    let cleared: Value = client
+        .patch(&at)
+        .json(&json!({
+            "calendar": null,
+            "consecutive_failure_limit": null,
+            "end_at": null,
+            "max_runs": null,
+            "catchup_policy": null,
+            "retry_policy": null,
+        }))
+        .send()
+        .await
+        .json();
+    assert_eq!(cleared["calendar_name"], Value::Null, "{cleared}");
+    assert_eq!(cleared["consecutive_failure_limit"], Value::Null);
+    assert_eq!(cleared["end_at"], Value::Null);
+    assert_eq!(cleared["max_runs"], Value::Null);
+    assert_eq!(cleared["catchup_policy_effective"], "unbounded");
+    assert_eq!(cleared["catchup_window_secs"], Value::Null);
+    assert!(cleared.get("retry_policy").is_none(), "{cleared}");
+    assert_eq!(cleared["buffer_all_max"], 9);
+
+    let refused = client
+        .patch(&at)
+        .json(&json!({ "calendar": "nope" }))
+        .send()
+        .await;
+    refused.assert_status(400);
+    refused.assert_body_contains("calendar 'nope' not found");
+    let refused = client
+        .patch(&at)
+        .json(&json!({ "queue_name": "other" }))
+        .send()
+        .await;
+    refused.assert_status(400);
+    refused.assert_body_contains("queue_name");
+}
+
+/// A patch of a code schedule sets an override of any Postgres field, the
+/// input included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_schedule_patch_overrides_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", every_second());
+    let id = schedule_id(&client).await;
+    let patched = client
+        .patch(&format!("/harvest/admin/schedules/{id}"))
+        .json(&json!({ "input": 6, "max_runs": 100, "reason": "ops" }))
+        .send()
+        .await;
+    patched.assert_ok();
+    let patched: Value = patched.json();
+    assert_eq!(patched["workflow_input"], 6, "{patched}");
+    assert_eq!(patched["max_runs"], 100);
+}

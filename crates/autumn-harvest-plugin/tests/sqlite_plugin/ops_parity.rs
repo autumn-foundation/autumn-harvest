@@ -254,7 +254,7 @@ async fn the_schedule_routes_refuse_what_sqlite_cannot_honour() {
 
 /// `GET` shows the stored jitter of an API schedule. A five-field cron gets
 /// the default jitter, as on Postgres. A read-modify-write `PATCH` that
-/// sends it back passes. Another value is still a `400` that names it.
+/// sends it back passes, and another value changes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn get_shows_the_stored_jitter() {
     let dir = tempfile::tempdir().unwrap();
@@ -278,13 +278,13 @@ async fn get_shows_the_stored_jitter() {
         .send()
         .await
         .assert_ok();
-    let refused = client
+    let changed = client
         .patch(&at)
         .json(&json!({ "jitter_secs": 5 }))
         .send()
         .await;
-    refused.assert_status(400);
-    refused.assert_body_contains("jitter_secs");
+    changed.assert_ok();
+    assert_eq!(changed.json::<Value>()["jitter_secs"], 5);
 }
 
 /// `GET` shows the catch-up of a code schedule, and a `PATCH` that sends
@@ -337,14 +337,14 @@ async fn a_patch_of_a_code_schedule_is_an_override() {
     patched.assert_ok();
     assert_eq!(patched.json::<Value>()["schedule_expr"], "interval:7200");
 
-    // An override cannot change the input of a code schedule.
-    let refused = client
+    // An override can change the input of a code schedule, as on Postgres.
+    let input = client
         .patch(&path)
         .json(&json!({ "input": 9 }))
         .send()
         .await;
-    refused.assert_status(400);
-    refused.assert_body_contains("input");
+    input.assert_ok();
+    assert_eq!(input.json::<Value>()["workflow_input"], 9);
 
     // A clear stands alone, as on Postgres. A refused clear writes nothing.
     let combined = client
