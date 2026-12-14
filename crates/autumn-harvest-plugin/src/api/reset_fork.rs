@@ -409,7 +409,7 @@ fn fork_audit_record<'a>(
     }
 }
 
-fn fork_error_response(error: WorkflowForkError) -> axum::response::Response {
+pub fn fork_error_response(error: WorkflowForkError) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
     let status = match error {

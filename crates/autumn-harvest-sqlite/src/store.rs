@@ -560,6 +560,27 @@ pub fn seal_execution(
     release_run(conn, exec_id)
 }
 
+/// Record how the run `exec` started, as Postgres records `start_source`
+/// and `start_source_ref`. `source_ref` names the run that `exec` started
+/// from, if any.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn stamp_start_source(
+    conn: &Connection,
+    exec: ExecutionId,
+    source: &str,
+    source_ref: Option<&str>,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET start_source = ?2, start_source_ref = ?3 \
+         WHERE exec_id = ?1",
+    )?
+    .execute(params![exec.to_string(), source, source_ref])?;
+    Ok(())
+}
+
 /// Store a cooperative cancel request on a `RUNNING` row (issue #2021).
 ///
 /// The first request wins. A repeat call changes nothing. The row also keeps

@@ -74,14 +74,6 @@ tables = ["harvest_batch_jobs"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
 
-["stamp_batch_source"]
-driver = "per_request"
-backend = ["sqlite"]
-kind = ["write"]
-tables = ["harvest_executions"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
-
 ["targets"]
 driver = "per_request"
 backend = ["sqlite"]

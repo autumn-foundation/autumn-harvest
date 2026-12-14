@@ -216,6 +216,8 @@ pub use reserved_names::{
     reserved_binding_signal,
 };
 #[cfg(feature = "sqlite")]
+pub(crate) use reset_fork::fork_error_response;
+#[cfg(feature = "sqlite")]
 pub(crate) use reset_fork::reset_error_response;
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
@@ -279,6 +281,8 @@ pub(crate) use workflow_bodies::StartWorkflowRequest;
 pub(crate) use workflow_bodies::{CancelWorkflowRequest, DagTriggerRequest, SignalQuery};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::{DagRetryRequest, ResetWorkflowQuery, ResetWorkflowResponse};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::{RerunWorkflowRequest, RerunWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail::{
     BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,

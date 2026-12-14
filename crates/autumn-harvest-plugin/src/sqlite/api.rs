@@ -269,6 +269,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::dags::routes(flags))
         .merge(super::pause::routes(flags))
         .merge(super::reset::routes())
+        .merge(super::fork_rerun::routes(flags))
         .merge(super::batch::routes(flags))
         .merge(super::calendars::routes(flags))
         .merge(super::schedule_history::routes(flags))
@@ -636,6 +637,14 @@ fn execution_json(description: &ExecutionDescription) -> Value {
         fields.insert("input".into(), parse_stored_json(&description.input_json));
         fields.insert("output".into(), parse_stored_json(&description.output_json));
         fields.insert("error".into(), stored_json(&description.error));
+        fields.insert(
+            "start_source".into(),
+            stored_json(&description.start_source),
+        );
+        fields.insert(
+            "start_source_ref".into(),
+            stored_json(&description.start_source_ref),
+        );
     }
     execution
 }
@@ -1088,7 +1097,7 @@ impl SqliteStartBody {
 /// A schema violation is the Postgres `400` with `violations`: the
 /// workflow's `input_schema` (issue #373) or a signal's `arg_schema` (issue
 /// #610). Every other error goes through [`map_error`].
-fn write_error(error: HarvestSqliteError) -> Response {
+pub(super) fn write_error(error: HarvestSqliteError) -> Response {
     let (message, violations) = match error {
         HarvestSqliteError::InvalidInput(violations) => ("input validation failed", violations),
         HarvestSqliteError::InvalidSignal(violations) => {

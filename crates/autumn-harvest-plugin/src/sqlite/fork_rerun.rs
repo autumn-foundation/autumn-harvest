@@ -1,0 +1,419 @@
+//! The fork and rerun routes on SQLite.
+//!
+//! Each route keeps its Postgres path, status codes, body and audit row:
+//!
+//! - `POST /workflows/{id}/fork` copies a history prefix of a run to a new
+//!   run, and leaves the source as it was.
+//! - `POST /workflows/{id}/rerun` starts a new run from the recorded start
+//!   parameters of a finished run.
+//!
+//! Both routes need harvest admin, as on Postgres. The runtime runs each
+//! call in one transaction of the single writer. The Postgres bodies and
+//! error mappers build each answer, so the two backends cannot drift on a
+//! status or a message.
+//!
+//! The audit store is apart from the Harvest file. So an audit row follows
+//! the call, best effort. Postgres writes the fork row in the fork
+//! transaction. It answers `500` when the success row of a rerun fails.
+
+// An audit route label such as `POST /workflows/{id}/fork` names an axum
+// path parameter, not a format argument.
+#![allow(clippy::literal_string_with_formatting_args)]
+
+use autumn_harvest::ExecutionId;
+use autumn_harvest::audit::{OP_WORKFLOW_FORK, OP_WORKFLOW_RERUN, TARGET_WORKFLOW};
+use autumn_harvest::error::HarvestError;
+use autumn_harvest::fork_plan::request::WorkflowForkRequest;
+use autumn_harvest::fork_plan::{ForkResult, WorkflowForkError};
+use autumn_harvest::rerun_plan::RerunOutcome;
+use autumn_harvest_sqlite::{SqliteError, SqliteRerunRequest};
+use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::api::{ApiState, map_error, parse_exec, write_error};
+use super::ops::{Audit, AuditOutcome, audit_outcome};
+use super::{HarvestSqlite, HarvestSqliteError};
+use crate::api::{
+    HarvestApiState, RESERVED_WORKFLOW_TYPE, RerunWorkflowRequest, RerunWorkflowResponse,
+    ReservedWorkflowType, fork_error_response, reject_empty_workflow_id,
+};
+
+const FORK_ROUTE: &str = "POST /workflows/{id}/fork";
+const RERUN_ROUTE: &str = "POST /workflows/{id}/rerun";
+
+/// The fork and rerun routes. Each one needs harvest admin, as on Postgres.
+pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
+    Router::new()
+        .route(
+            "/workflows/{id}/fork",
+            post(fork_workflow).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/rerun",
+            post(rerun_workflow).route_layer(admin),
+        )
+}
+
+#[derive(Deserialize)]
+pub(super) struct IdParams {
+    id: String,
+}
+
+/// Run a runtime call on the driver. A storage error and a refusal are both
+/// the error.
+async fn on_driver<T: Send + 'static>(
+    handle: &HarvestSqlite,
+    job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> Result<T, SqliteError>
+    + Send
+    + 'static,
+) -> Result<T, HarvestSqliteError> {
+    Ok(handle.run(job).await??)
+}
+
+/// The Postgres not-found error of an unknown source.
+fn not_found(exec: ExecutionId) -> HarvestError {
+    HarvestError::NotFound(format!("workflow execution {exec}"))
+}
+
+/// The audit row of one call: its operation, its route and its target.
+struct Trail<'a> {
+    state: &'a ApiState,
+    headers: &'a HeaderMap,
+    operation: &'static str,
+    route: &'static str,
+}
+
+impl Trail<'_> {
+    /// Write one audit row of `outcome` on `target`.
+    async fn record(&self, target: &str, outcome: AuditOutcome<'_>) {
+        let row = Audit {
+            operation: self.operation,
+            target_type: TARGET_WORKFLOW,
+            target_id: Some(target),
+            route: self.route,
+        };
+        audit_outcome(self.state, self.headers, &row, &outcome).await;
+    }
+
+    /// Write one `failed` row with `summary` on `target`, then answer
+    /// `response`.
+    async fn refuse(&self, target: &str, summary: &str, response: Response) -> Response {
+        let outcome = AuditOutcome {
+            status: autumn_harvest::audit::STATUS_FAILED,
+            summary: Some(summary),
+            ..AuditOutcome::default()
+        };
+        self.record(target, outcome).await;
+        response
+    }
+}
+
+// ── POST /workflows/{id}/fork ────────────────────────────────────────────────
+
+/// The audit summary and the Postgres answer of a failed fork call.
+///
+/// A refusal reads as the Postgres fork error. An unknown source is the
+/// Postgres `NotFound` error.
+fn fork_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Response) {
+    let refusal = match error {
+        HarvestSqliteError::Sqlite(SqliteError::Fork(refusal)) => *refusal,
+        HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_)) => {
+            WorkflowForkError::Harvest(not_found(exec))
+        }
+        other => return (other.to_string(), map_error(other).into_response()),
+    };
+    (refusal.to_string(), fork_error_response(refusal))
+}
+
+/// `POST /workflows/{id}/fork`.
+///
+/// The fork defaults to recorded effects, so it never runs an effect again
+/// unless the body sets `"effects": "live"`. Each outcome writes one
+/// `workflow.fork` audit row. This backend stores no completion callbacks,
+/// so a live fork has no callback target to check.
+async fn fork_workflow(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    request: Result<Json<WorkflowForkRequest>, JsonRejection>,
+) -> Response {
+    let trail = Trail {
+        state: &state,
+        headers: &headers,
+        operation: OP_WORKFLOW_FORK,
+        route: FORK_ROUTE,
+    };
+    let exec = match parse_exec(&id) {
+        Ok(exec) => exec,
+        Err(error) => {
+            let response = error.into_response();
+            return trail.refuse(&id, "malformed execution id", response).await;
+        }
+    };
+    let target = exec.to_string();
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            let summary = format!("invalid request body: {}", rejection.body_text());
+            return trail
+                .refuse(&target, &summary, rejection.into_response())
+                .await;
+        }
+    };
+    let handle = match state.handle() {
+        Ok(handle) => handle,
+        Err(error) => {
+            let summary = error.to_string();
+            return trail.refuse(&target, &summary, error.into_response()).await;
+        }
+    };
+    // A fork starts a new run of the source type. So a reserved source type
+    // gets `403`. A missing source is left to the fork, which answers `404`.
+    match handle.describe(exec).await {
+        Ok(description) => {
+            let name = description.summary.workflow_name.value().cloned();
+            if let Some(refusal) = name.as_deref().and_then(ReservedWorkflowType::check) {
+                let response = refusal.response();
+                return trail
+                    .refuse(&target, RESERVED_WORKFLOW_TYPE, response)
+                    .await;
+            }
+        }
+        Err(HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_))) => {}
+        Err(error) => {
+            let summary = error.to_string();
+            let response = map_error(error).into_response();
+            return trail.refuse(&target, &summary, response).await;
+        }
+    }
+    match on_driver(&handle, move |rt| rt.fork(exec, request)).await {
+        Ok(result) => {
+            let outcome = AuditOutcome {
+                status: autumn_harvest::audit::STATUS_SUCCEEDED,
+                ..AuditOutcome::default()
+            };
+            trail.record(&target, outcome).await;
+            (StatusCode::CREATED, Json::<ForkResult>(result)).into_response()
+        }
+        Err(error) => {
+            let (summary, response) = fork_failure(exec, error);
+            trail.refuse(&target, &summary, response).await
+        }
+    }
+}
+
+// ── POST /workflows/{id}/rerun ───────────────────────────────────────────────
+
+/// The audit summary and the Postgres answer of a failed rerun call.
+///
+/// A source refusal is `409` with the Postgres text. A start that a policy
+/// holds is the Postgres `400`. Another start error takes the answer of the
+/// start route, as Postgres does.
+fn rerun_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Response) {
+    match error {
+        // Postgres raises a refusal as a configuration error. So its audit
+        // row carries the display text of that error.
+        HarvestSqliteError::Sqlite(SqliteError::Rerun(text)) => {
+            let summary = HarvestError::Config(text.clone()).to_string();
+            let response = AutumnError::bad_request_msg(text)
+                .with_status(StatusCode::CONFLICT)
+                .into_response();
+            (summary, response)
+        }
+        HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_)) => {
+            let error = not_found(exec);
+            (
+                error.to_string(),
+                crate::api::map_error(error).into_response(),
+            )
+        }
+        HarvestSqliteError::Sqlite(SqliteError::DeferrableStart { workflow, feature }) => {
+            let response = AutumnError::bad_request_msg(format!(
+                "workflow '{workflow}' carries a {feature} policy, which defers the start and \
+                 returns no execution id; re-run cannot honour its contract. Start it \
+                 explicitly via POST /workflows/{workflow}/start instead."
+            ))
+            .into_response();
+            (
+                format!("workflow carries a {feature} policy; re-run is unsupported"),
+                response,
+            )
+        }
+        HarvestSqliteError::Sqlite(SqliteError::AlreadyExists { .. }) => (
+            "target workflow_id already exists".to_owned(),
+            write_error(error),
+        ),
+        other => (other.to_string(), write_error(other)),
+    }
+}
+
+/// The checks of the route before the runtime call, in the Postgres order:
+/// a reserved type, a registered type, a DAG and an input override that
+/// breaks the schema.
+///
+/// Returns the audit summary and the answer of a refusal.
+fn route_refusal(
+    handle: &HarvestSqlite,
+    workflow_name: &str,
+    input_override: Option<&serde_json::Value>,
+) -> Option<(&'static str, Response)> {
+    if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
+        return Some((RESERVED_WORKFLOW_TYPE, refusal.response()));
+    }
+    let is_dag = handle
+        .catalog()
+        .dags
+        .iter()
+        .any(|dag| dag.name == workflow_name);
+    let registered = handle
+        .workflow_names()
+        .iter()
+        .any(|name| name == workflow_name);
+    if !registered && !is_dag {
+        let response = AutumnError::not_found_msg(format!(
+            "workflow type '{workflow_name}' is not registered on this node"
+        ))
+        .into_response();
+        return Some(("workflow type not registered", response));
+    }
+    if is_dag {
+        let response = AutumnError::bad_request_msg(format!(
+            "workflow '{workflow_name}' is a registered DAG; use POST /dags/{workflow_name}/trigger \
+             or the DAG retry route instead"
+        ))
+        .into_response();
+        return Some((
+            "registered DAG cannot be re-run via workflow route",
+            response,
+        ));
+    }
+    // The route checks an override, never the clone. A run that started
+    // under an older schema stays re-runnable, as on Postgres.
+    if let Some(input) = input_override
+        && let Err(violations) = handle.validate_input(workflow_name, input)
+    {
+        let response = (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "input validation failed",
+                "violations": violations,
+            })),
+        )
+            .into_response();
+        return Some(("input validation failed", response));
+    }
+    None
+}
+
+/// `POST /workflows/{id}/rerun`.
+///
+/// The body is optional, so the handler reads raw bytes. An absent `input`
+/// clones the source input. An explicit `null` is a real override. A rerun
+/// answers `201` with the new run, and never echoes the input. Each outcome
+/// writes one `workflow.rerun` audit row on the source id.
+async fn rerun_workflow(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let trail = Trail {
+        state: &state,
+        headers: &headers,
+        operation: OP_WORKFLOW_RERUN,
+        route: RERUN_ROUTE,
+    };
+    let exec = match parse_exec(&id) {
+        Ok(exec) => exec,
+        Err(error) => {
+            let response = error.into_response();
+            return trail.refuse(&id, "malformed execution id", response).await;
+        }
+    };
+    let target = exec.to_string();
+    let request: RerunWorkflowRequest = if body.is_empty() {
+        RerunWorkflowRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(error) => {
+                let response = AutumnError::bad_request_msg(format!("invalid JSON body: {error}"))
+                    .into_response();
+                return trail.refuse(&target, "malformed JSON body", response).await;
+            }
+        }
+    };
+    if let Err(response) = reject_empty_workflow_id(request.workflow_id.as_deref()) {
+        return trail
+            .refuse(&target, "empty workflow_id override", response)
+            .await;
+    }
+    let handle = match state.handle() {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
+    let description = match handle.describe(exec).await {
+        Ok(description) => description,
+        Err(error) => {
+            let (summary, response) = rerun_failure(exec, error);
+            return trail.refuse(&target, &summary, response).await;
+        }
+    };
+    let workflow_name = description.summary.workflow_name.value().cloned();
+    let input_override = request.input_override();
+    let refusal = route_refusal(
+        &handle,
+        workflow_name.as_deref().unwrap_or_default(),
+        input_override.as_ref(),
+    );
+    if let Some((summary, response)) = refusal {
+        return trail.refuse(&target, summary, response).await;
+    }
+    let rerun = SqliteRerunRequest {
+        input_override,
+        workflow_id_override: request.workflow_id,
+    };
+    match on_driver(&handle, move |rt| rt.rerun(exec, rerun)).await {
+        Ok(outcome) => {
+            let detail = format!("reran from state {}", outcome.source_prior_state);
+            // One file is one shard, so the row names shard `0`.
+            let row = AuditOutcome {
+                status: autumn_harvest::audit::STATUS_SUCCEEDED,
+                summary: Some(&detail),
+                shard_id: Some(0),
+                ..AuditOutcome::default()
+            };
+            trail.record(&target, row).await;
+            (StatusCode::CREATED, Json(rerun_response(outcome))).into_response()
+        }
+        Err(error) => {
+            let (summary, response) = rerun_failure(exec, error);
+            trail.refuse(&target, &summary, response).await
+        }
+    }
+}
+
+/// The Postgres `201` body of a rerun.
+fn rerun_response(outcome: RerunOutcome) -> RerunWorkflowResponse {
+    RerunWorkflowResponse {
+        ok: true,
+        execution_id: outcome.exec_id.to_string(),
+        workflow_name: outcome.workflow_name,
+        workflow_id: outcome.workflow_id,
+        state: outcome.state,
+        reran_from: outcome.reran_from.to_string(),
+        source_prior_state: outcome.source_prior_state,
+    }
+}

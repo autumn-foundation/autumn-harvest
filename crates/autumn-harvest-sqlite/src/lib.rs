@@ -931,6 +931,7 @@ mod pause;
 mod query;
 mod queue;
 mod refusal;
+mod rerun;
 mod reset;
 mod retention;
 mod runtime;

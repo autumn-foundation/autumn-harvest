@@ -899,6 +899,8 @@ use crate::error::SqliteResult;
 ///   Each is nullable or has a default, so an old row is a plain schedule.
 ///   The decision and calendar tables are new, so the base [`SCHEMA`] adds
 ///   them. The built-in calendars are seeded once.
+/// - **workflow rerun** — `idx_harvest_executions_retry_of`, a partial index
+///   on `retry_of_exec_id`. The column comes from issue #2029.
 ///
 /// # Errors
 ///
@@ -979,23 +981,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     ] {
         add_column_if_absent(conn, "harvest_executions", column, sql)?;
     }
-    // issue #2029: the execution timeout and the workflow retry.
-    for (column, ddl) in [
-        ("execution_timeout_ms", "INTEGER"),
-        ("deadline_at", "INTEGER"),
-        ("start_at", "INTEGER"),
-        ("workflow_attempt", "INTEGER NOT NULL DEFAULT 1"),
-        ("retry_policy_json", "TEXT"),
-        ("retry_of_exec_id", "TEXT"),
-        ("local_retry_at", "INTEGER"),
-    ] {
-        add_column_if_absent(
-            conn,
-            "harvest_executions",
-            column,
-            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
-        )?;
-    }
+    add_run_config_columns(conn)?;
     // issues #2031 and #2951: the schedule of a run, and the indexes that
     // schedules and retention read.
     add_column_if_absent(
@@ -1015,6 +1001,36 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_schedule_origin_columns(conn)?;
     widen_ledger_model_check(conn)
 }
+
+/// Add the execution timeout and the workflow retry of issue #2029 to an
+/// older file, and the index of the retry of a run.
+fn add_run_config_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("execution_timeout_ms", "INTEGER"),
+        ("deadline_at", "INTEGER"),
+        ("start_at", "INTEGER"),
+        ("workflow_attempt", "INTEGER NOT NULL DEFAULT 1"),
+        ("retry_policy_json", "TEXT"),
+        ("retry_of_exec_id", "TEXT"),
+        ("local_retry_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    conn.execute_batch(RETRY_OF_INDEX)?;
+    Ok(())
+}
+
+/// The index of the workflow retry of a run. A rerun reads it to refuse a
+/// failed source that a retry continues. It is partial, so a run that is not
+/// a retry costs nothing in it.
+const RETRY_OF_INDEX: &str = "\
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_retry_of \
+        ON harvest_executions (retry_of_exec_id) WHERE retry_of_exec_id IS NOT NULL;";
 
 /// Add the three pause columns of a run to an older file. An old row reads
 /// NULL in each, so it is not paused.

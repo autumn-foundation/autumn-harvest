@@ -51,7 +51,7 @@ async fn rr_debounced_wf(_ctx: &WorkflowContext, input: Value) -> Result<Value, 
     Ok(input)
 }
 
-/// Accepts up to 64 input bytes. The test sets the cap.
+/// Completes with its input. The oversized override test reruns it.
 #[workflow]
 async fn rr_small_wf(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     Ok(input)
@@ -80,15 +80,13 @@ fn plugin() -> HarvestPlugin {
         window: Duration::from_secs(30),
         max_wait: None,
     });
-    let mut small = rr_small_wf_info();
-    small.max_input_bytes = Some(64);
     HarvestPlugin::new()
         .workflows(vec![
             rr_route_wf_info(),
             rr_waits_info(),
             schema,
             debounced,
-            small,
+            rr_small_wf_info(),
         ])
         .dags(dags![rr_dag])
         .activities(activities![rr_dag_step])
@@ -540,7 +538,7 @@ async fn rerun_refuses_a_live_source_and_a_second_rerun() {
     assert_eq!(refused.status, 409, "{refused:?}");
     let exec = live.parse().unwrap();
     assert_eq!(
-        refused.body["error"],
+        refused.body["detail"],
         json!(rerun_plan::state_refusal(exec, "RUNNING"))
     );
     assert_eq!(runs_of(&client, "rr_waits", "r-5").await, 1);
@@ -708,7 +706,7 @@ async fn rerun_rejects_debounced_workflow() {
     .await;
     assert_eq!(refused.status, 400, "{refused:?}");
     assert!(
-        refused.body["error"]
+        refused.body["detail"]
             .as_str()
             .unwrap_or_default()
             .contains("carries a debounce policy"),
@@ -755,7 +753,10 @@ async fn rerun_rejects_registered_dag() {
     assert_eq!(rows[0]["status"], "failed");
 }
 
-/// Mirrors `rerun_oversized_input_override_returns_413`.
+/// Mirrors `rerun_oversized_input_override_returns_413`. This backend has no
+/// setting that lowers the global cap of 2 MiB. The body limit of the route
+/// is the same size, so the limit refuses the body before the runtime reads
+/// it. `tests/integration/rerun.rs` of the SQLite crate covers the runtime cap.
 #[tokio::test(flavor = "multi_thread")]
 async fn rerun_oversized_input_override_returns_413() {
     let dir = tempfile::tempdir().unwrap();
@@ -768,7 +769,9 @@ async fn rerun_oversized_input_override_returns_413() {
         "COMPLETED",
     )
     .await;
-    let big = "x".repeat(4096);
+    let big = "x".repeat(
+        usize::try_from(autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES).unwrap(),
+    );
     let refused = post(
         &client,
         &rerun_path(&source),

@@ -603,16 +603,17 @@ async fn rerun_unknown_execution_is_not_found() {
     ));
 }
 
-/// Mirrors `rerun_oversized_input_override_returns_413`.
+/// Mirrors `rerun_oversized_input_override_returns_413`. A cap of a type
+/// only raises the global cap, and this backend has no setting that lowers
+/// it. So the override passes the global cap.
 #[tokio::test]
 async fn rerun_oversized_input_override_is_refused() {
     let (_dir, path) = temp_db();
-    let mut info = rerun_wf_info();
-    info.max_input_bytes = Some(64);
-    let mut rt = runtime_with(&path, &info);
+    let mut rt = runtime(&path);
     let source = finished(&mut rt, "rr-oversized", json!({ "n": 1 })).await;
+    let cap = usize::try_from(autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES).unwrap();
     let request = SqliteRerunRequest {
-        input_override: Some(json!({ "blob": "x".repeat(4096) })),
+        input_override: Some(json!({ "blob": "x".repeat(cap) })),
         ..SqliteRerunRequest::default()
     };
     assert!(matches!(

@@ -114,7 +114,12 @@ fn start_held(
         }
     }
     if outcome.created && options.batch {
-        crate::batch::stamp_batch_source(tx, outcome.exec_id)?;
+        crate::store::stamp_start_source(
+            tx,
+            outcome.exec_id,
+            autumn_harvest::types::StartSource::Batch.as_str(),
+            None,
+        )?;
     }
     Ok(outcome)
 }

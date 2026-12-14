@@ -145,17 +145,17 @@ pub(super) struct TerminateWorkflowResponse {
 /// Deliberately carries NO `input` field: the payload may be sensitive, and a
 /// re-run response has no reason to echo it back.
 #[derive(Debug, Serialize)]
-pub(super) struct RerunWorkflowResponse {
-    pub(super) ok: bool,
-    pub(super) execution_id: String,
-    pub(super) workflow_name: String,
-    pub(super) workflow_id: String,
-    pub(super) state: String,
+pub struct RerunWorkflowResponse {
+    pub ok: bool,
+    pub execution_id: String,
+    pub workflow_name: String,
+    pub workflow_id: String,
+    pub state: String,
     /// The source execution this run was re-run from.
-    pub(super) reran_from: String,
+    pub reran_from: String,
     /// The source's terminal state observed BEFORE any sealing — the only
     /// surviving record once the source is sealed to `CONTINUED_AS_NEW`.
-    pub(super) source_prior_state: String,
+    pub source_prior_state: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -844,19 +844,19 @@ pub(super) struct TerminateWorkflowRequest {
 /// `null`. Stock serde reads `null` as `None`, the same as absent. That would
 /// silently clone instead of overriding.
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct RerunWorkflowRequest {
+pub struct RerunWorkflowRequest {
     #[allow(clippy::option_option)] // deliberate serde tri-state: absent vs null vs value
     #[serde(default, deserialize_with = "deserialize_tristate")]
     input: Option<Option<serde_json::Value>>,
     #[serde(default)]
-    pub(super) workflow_id: Option<String>,
+    pub workflow_id: Option<String>,
 }
 
 impl RerunWorkflowRequest {
     /// Collapse the tri-state `input` into the core primitive's override:
     /// absent → `None` (clone the source), explicit `null` → `Some(Null)`,
     /// a value → `Some(value)`.
-    pub(super) fn input_override(&self) -> Option<serde_json::Value> {
+    pub fn input_override(&self) -> Option<serde_json::Value> {
         self.input
             .as_ref()
             .map(|inner| inner.clone().unwrap_or(serde_json::Value::Null))
