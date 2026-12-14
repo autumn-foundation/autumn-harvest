@@ -276,7 +276,11 @@ const AUDIT_EXCLUDED_MODULES: &[&str] = &["chaos"];
 /// Postgres wrappers are not in it. They are in the flat `time_sql.rs`, so
 /// the inventory records their coupling. The same check keeps `time` free of
 /// Postgres coupling.
-const SKIPPED_SUBDIRS: &[&str] = &["dst", "sandbox", "testing", "time"];
+///
+/// `schedule_plan` holds the catch-up and overlap plans of the scheduler.
+/// They are pure slot arithmetic, and the `SQLite` tick calls them too. The
+/// same check keeps them free of Postgres coupling.
+const SKIPPED_SUBDIRS: &[&str] = &["dst", "sandbox", "schedule_plan", "testing", "time"];
 
 /// R&D spike subdirectories of `crates/autumn-harvest/src` that the flat scan
 /// skips, each with the Cargo feature that turns it on.
