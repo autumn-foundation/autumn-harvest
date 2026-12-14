@@ -289,6 +289,13 @@ pub async fn drain_ready(
         }
     }
 
+    // A run that waits for a mutex fires no timer. Its `MutexGranted` must
+    // land at a clean replay cursor, so a `TimerFired` cannot come first.
+    // The timer fires on the pass after the grant.
+    if crate::mutex::is_waiting(conn, exec_id)? {
+        return Ok(produced);
+    }
+
     // Each timer append and mark is atomic (see `fire_timer`).
     for timer_id in queue::due_timers(conn, exec_id, now)? {
         fire_timer(conn, exec_id, &timer_id)?;

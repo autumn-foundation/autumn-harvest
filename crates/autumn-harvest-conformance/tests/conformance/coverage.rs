@@ -66,16 +66,7 @@ const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[(
 /// shared rule and a gap, so a scenario names the shape. Remove an entry
 /// when its gap closes. Never add one: `cargo xtask audit parity-gaps`
 /// fails such a change.
-const COMMAND_GAPS: &[(&str, u32)] = &[
-    ("rejects_two_local_activities", 2944),
-    ("rejects_acquire_beside_cancellable_timer", 2944),
-    ("rejects_external_beside_cancellable_timer", 2944),
-    ("rejects_side_effect_after_external", 2944),
-    ("rejects_unawaited_activity_in_last_cycle", 2944),
-    ("rejects_unawaited_timer_in_last_cycle", 2944),
-    ("rejects_unawaited_signal_wait_in_last_cycle", 2944),
-    ("ScheduleActivity.result_writer", 2945),
-];
+const COMMAND_GAPS: &[(&str, u32)] = &[("ScheduleActivity.result_writer", 2945)];
 
 /// Each command rejection that Postgres makes too, with its evidence.
 const POSTGRES_RULES: &[(&str, &str)] = &[

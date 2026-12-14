@@ -115,6 +115,13 @@ const INSTANT_KEYS: &[&str] = &["timestamp"];
 /// clock. The `kind` and the `name` stay. A `Custom` value stays.
 const MINTED_SIDE_EFFECTS: &[&str] = &["Uuid", "Random", "Now"];
 
+/// Rule N7: mask the fencing token of a mutex grant.
+///
+/// Postgres takes `lock_seq` from one sequence for the whole database, so the
+/// value depends on the runs before. `SQLite` takes it from its own file. A
+/// replay reads the recorded token, so the value never changes a replay.
+const FENCED_GRANT: &str = "MutexGranted";
+
 /// Rule N4: inside one run of command events, Postgres writes the external
 /// requests first.
 ///
@@ -235,7 +242,8 @@ fn mask_instants(data: &mut Value) {
     }
 }
 
-/// `event` as JSON, with rule N3 and the instant mask of rule N2 applied.
+/// `event` as JSON, with rules N3 and N7 and the instant mask of rule N2
+/// applied.
 fn normalize(event: &WorkflowEvent) -> Value {
     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
     let minted = value["type"] == "SideEffectRecorded"
@@ -244,6 +252,9 @@ fn normalize(event: &WorkflowEvent) -> Value {
             .is_some_and(|k| MINTED_SIDE_EFFECTS.contains(&k));
     if minted {
         value["data"]["value"] = Value::String("<minted>".to_owned());
+    }
+    if value["type"] == FENCED_GRANT {
+        value["data"]["lock_seq"] = Value::String("<fence>".to_owned());
     }
     if let Some(data) = value.get_mut("data") {
         mask_instants(data);

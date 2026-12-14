@@ -16,6 +16,14 @@ tables = ["harvest_mutex_waiters"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/mutex.md"
 
+["is_waiting"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_mutex_waiters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/mutex.md"
+
 ["release"]
 driver = "per_task"
 backend = ["sqlite"]

@@ -401,12 +401,12 @@
 //!   awaitable in its batch (`AcquireMutex`). So must an external activity
 //!   (`ScheduleExternalActivity`). A local activity cannot share a
 //!   batch with a durable awaitable (`RunLocalActivity`, issue #950). Postgres
-//!   rejects both shapes too. This backend also rejects a second local
-//!   activity in one batch.
-//! - **A durable command that the last cycle leaves unawaited.** A run that
-//!   returns with an unawaited activity, `ctx.timer` or signal wait fails by
-//!   name (`ScheduleActivity`, `StartTimer`, `WaitForSignal`). This backend
-//!   accepts an unawaited `ctx.start_timer`, which records `TimerStarted`.
+//!   rejects these shapes too. A timer arm and a side effect are bookkeeping
+//!   beside each one, as on Postgres.
+//!
+//! A command that the last cycle leaves unawaited is not refused. A completing
+//! run records no event for it. A failing run records a fresh activity or child
+//! dispatch as abandoned. These are the Postgres rules.
 //!
 //! The command-name table (`runtime/features.rs`) is EXHAUSTIVE. A future core
 //! `WorkflowCommand` variant is a compile error in this backend. That forces an

@@ -1156,16 +1156,15 @@ pub async fn acquires_beside_cancellable_timer(
 /// A mutex acquire that shares its batch with the await of a cancellable
 /// timer.
 ///
-/// The await emits `ArmTimer` for firing. Postgres treats that command as
-/// bookkeeping, so it accepts the batch. `SQLite` refuses it.
-pub fn rejects_acquire_beside_cancellable_timer() -> Scenario {
+/// The await emits `ArmTimer` for firing. Each backend treats that command
+/// as bookkeeping beside the acquire.
+pub fn acquire_beside_cancellable_timer() -> Scenario {
     Scenario::new(
-        "rejects_acquire_beside_cancellable_timer",
+        "acquire_beside_cancellable_timer",
         "acquires_beside_cancellable_timer",
         || vec![acquires_beside_cancellable_timer_info()],
-        &[],
+        &[K::AcquireMutex, K::ArmTimer],
     )
-    .rejected("AcquireMutex")
 }
 
 #[workflow]
@@ -1203,17 +1202,16 @@ pub async fn joins_two_local_activities(ctx: &WorkflowContext, n: i64) -> Result
 
 /// Two local activities in one batch.
 ///
-/// Postgres runs the last one inline and the others on a later cycle.
-/// `SQLite` runs one local activity per batch.
-pub fn rejects_two_local_activities() -> Scenario {
+/// Each backend runs the first one in this cycle and the second one on the
+/// next cycle. Each call reads its own result.
+pub fn two_local_activities() -> Scenario {
     Scenario::new(
-        "rejects_two_local_activities",
+        "two_local_activities",
         "joins_two_local_activities",
         || vec![joins_two_local_activities_info()],
-        &[],
+        &[K::RunLocalActivity],
     )
     .activities(shared_activities)
-    .rejected("RunLocalActivity")
 }
 
 #[workflow]
@@ -1223,15 +1221,36 @@ pub async fn abandons_an_activity(ctx: &WorkflowContext, n: i64) -> Result<i64, 
 }
 
 /// A run that returns while an activity it started is not awaited.
-pub fn rejects_unawaited_activity_in_last_cycle() -> Scenario {
+///
+/// Each backend drops the dispatch and records no event for it.
+pub fn unawaited_activity_in_last_cycle() -> Scenario {
     Scenario::new(
-        "rejects_unawaited_activity_in_last_cycle",
+        "unawaited_activity_in_last_cycle",
         "abandons_an_activity",
         || vec![abandons_an_activity_info()],
         &[],
     )
     .activities(shared_activities)
-    .rejected("ScheduleActivity")
+}
+
+#[workflow]
+pub async fn fails_past_an_activity(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    poll_once(ctx.execute_activity_raw("double", json!(n), "default"));
+    Err("stop".to_string())
+}
+
+/// A run that fails while an activity it started is not awaited.
+///
+/// Each backend records the dispatch as abandoned: `ActivityScheduled`, then
+/// a non-retryable `ActivityFailed`.
+pub fn unawaited_activity_in_failing_cycle() -> Scenario {
+    Scenario::new(
+        "unawaited_activity_in_failing_cycle",
+        "fails_past_an_activity",
+        || vec![fails_past_an_activity_info()],
+        &[K::ScheduleActivity],
+    )
+    .activities(shared_activities)
 }
 
 /// Poll `future` once, so its command joins the batch, and drop it.
@@ -1249,14 +1268,15 @@ pub async fn abandons_a_timer(ctx: &WorkflowContext, n: i64) -> Result<i64, Stri
 }
 
 /// A run that returns while a timer it started is not awaited.
-pub fn rejects_unawaited_timer_in_last_cycle() -> Scenario {
+///
+/// Each backend records no event for the timer.
+pub fn unawaited_timer_in_last_cycle() -> Scenario {
     Scenario::new(
-        "rejects_unawaited_timer_in_last_cycle",
+        "unawaited_timer_in_last_cycle",
         "abandons_a_timer",
         || vec![abandons_a_timer_info()],
         &[],
     )
-    .rejected("StartTimer")
 }
 
 #[workflow]
@@ -1266,14 +1286,15 @@ pub async fn abandons_a_signal_wait(ctx: &WorkflowContext, n: i64) -> Result<i64
 }
 
 /// A run that returns while a signal wait it started is not awaited.
-pub fn rejects_unawaited_signal_wait_in_last_cycle() -> Scenario {
+///
+/// Each backend records no event for the wait.
+pub fn unawaited_signal_wait_in_last_cycle() -> Scenario {
     Scenario::new(
-        "rejects_unawaited_signal_wait_in_last_cycle",
+        "unawaited_signal_wait_in_last_cycle",
         "abandons_a_signal_wait",
         || vec![abandons_a_signal_wait_info()],
         &[],
     )
-    .rejected("WaitForSignal")
 }
 
 // ── Known Postgres defects ───────────────────────────────────────────────────
@@ -1447,16 +1468,23 @@ pub async fn joins_external_and_cancellable_timer(
 /// An external activity that shares its batch with the await of a
 /// cancellable timer.
 ///
-/// Postgres treats the `ArmTimer` of the await as bookkeeping, so it accepts
-/// the batch. `SQLite` refuses it.
-pub fn rejects_external_beside_cancellable_timer() -> Scenario {
+/// Each backend treats the `ArmTimer` of the await as bookkeeping. The timer
+/// fires first, then the dispatcher completes the activity.
+pub fn external_beside_cancellable_timer() -> Scenario {
     Scenario::new(
-        "rejects_external_beside_cancellable_timer",
+        "external_beside_cancellable_timer",
         "joins_external_and_cancellable_timer",
         || vec![joins_external_and_cancellable_timer_info()],
-        &[],
+        &[K::ScheduleExternalActivity, K::ArmTimer],
     )
-    .rejected("ScheduleExternalActivity")
+    .step(Step::AwaitEvent {
+        event: "TimerFired",
+        count: 1,
+    })
+    .step(Step::CompleteExternal {
+        activity: "bridge",
+        output: json!({ "status": 200 }),
+    })
 }
 
 #[workflow]
@@ -1472,22 +1500,29 @@ pub async fn marks_after_external(ctx: &WorkflowContext, _n: i64) -> Result<Valu
 
 /// A side effect that follows an external activity in its batch.
 ///
-/// Postgres treats a side effect as bookkeeping, so it accepts the batch.
-/// `SQLite` refuses it.
-pub fn rejects_side_effect_after_external() -> Scenario {
+/// Each backend treats the side effect as bookkeeping. The external result
+/// reads past the side-effect event on replay.
+pub fn side_effect_after_external() -> Scenario {
     Scenario::new(
-        "rejects_side_effect_after_external",
+        "side_effect_after_external",
         "marks_after_external",
         || vec![marks_after_external_info()],
-        &[],
+        &[K::ScheduleExternalActivity, K::RecordSideEffect],
     )
-    .rejected("ScheduleExternalActivity")
+    .step(Step::AwaitEvent {
+        event: "ActivityAwaitingExternal",
+        count: 1,
+    })
+    .step(Step::CompleteExternal {
+        activity: "bridge",
+        output: json!({ "status": 200 }),
+    })
 }
 
 /// An external activity that shares its batch with a timer.
 ///
-/// Postgres refuses the batch too. The matcher reads the external result
-/// right after its record, so a timer event between them wedges replay.
+/// Postgres refuses the batch too. It records an external activity only as
+/// the one suspending command of its batch.
 pub fn rejects_external_beside_timer() -> Scenario {
     Scenario::new(
         "rejects_external_beside_timer",

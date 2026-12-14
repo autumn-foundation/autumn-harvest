@@ -171,11 +171,12 @@ ships, a gap is rejected by name:
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - The full management API (`HarvestPlugin` serves the core routes, issue
   #2467; the rest is #2941), sharding (#2949).
-- A batch that breaks a solo rule (issue #2029): a mutex acquire beside
-  another awaitable, or a local activity beside a durable awaitable or a
-  second local activity. A workflow reaching it is rejected **loudly, by
-  name**, never silently dropped. The run then ends `FAILED` with
-  `error_type = "UnsupportedFeature"` (issue #1834).
+
+A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
+mutex acquire or an external activity beside another awaitable, or a local
+activity beside a durable awaitable. A workflow reaching it is rejected
+**loudly, by name**, never silently dropped. The run then ends `FAILED` with
+`error_type = "UnsupportedFeature"` (issue #1834).
 
 Since issue #2607, the backend runs external (task-token) activities. A
 dispatcher reads `list_external_handoffs`, then settles each token with

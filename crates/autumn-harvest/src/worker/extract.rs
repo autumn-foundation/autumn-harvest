@@ -890,6 +890,11 @@ pub(super) fn extract_run_local_activity(
                 last_error,
             } => {
                 drop(result_tx); // coroutine already dropped; close the channel
+                // The first local runs. The body emits the next one again on
+                // its next cycle, so each call reads its own result.
+                if local_run.is_some() {
+                    continue;
+                }
                 local_run = Some(LocalActivityRun {
                     activity_id,
                     name,

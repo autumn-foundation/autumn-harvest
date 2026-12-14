@@ -675,10 +675,10 @@ ends, for any reason, releases every lock and queue place that it holds.
 No step wakes a waiter. `run_until_idle` and `poll_once` drive it again, and
 a release counts as progress, so `run_until_idle` makes one more pass. A held
 lock survives a reopen. An acquire must be the only awaitable in its batch,
-as on Postgres. Another awaitable beside it ends the run `FAILED`. This
-backend also rejects a cancellable timer await beside an acquire, which
-Postgres accepts. A timer that fires first would break the replay of the
-grant.
+as on Postgres. Another awaitable beside it ends the run `FAILED`. A
+cancellable timer await beside an acquire is bookkeeping, as on Postgres.
+A run that waits for a key fires no timer. So `MutexGranted` comes before
+each `TimerFired` of that run, and the replay of the grant holds.
 
 **Local activities.** Register a `#[activity(local = true)]` fn as usual.
 `ctx.execute_local_activity` then appends `LocalActivityScheduled` and runs
@@ -700,8 +700,9 @@ attempt. Some limits apply:
   durable command shares a batch with the local activity, and the run ends
   `FAILED`.
 - A local activity cannot share a batch with a durable awaitable, as on
-  Postgres (issue #950). This backend also rejects a second local activity
-  in one batch. Such a batch ends the run `FAILED`.
+  Postgres (issue #950). Such a batch ends the run `FAILED`. A batch with
+  two local activities runs the first one. The second one runs on the next
+  cycle, as on Postgres.
 
 **Execution timeout.** `#[workflow(execution_timeout = "30s")]` stores a
 deadline at start, from the runtime clock. Each cycle checks it first, and again after the body runs. The deadline
@@ -1608,8 +1609,8 @@ specific command/feature. The run then ends `FAILED` (see below):
 
 - **A batch that breaks a solo rule**: a mutex acquire or an external
   activity beside another awaitable, or a local activity beside a durable
-  awaitable or a second local activity. The token is `AcquireMutex`,
-  `ScheduleExternalActivity` or `RunLocalActivity`.
+  awaitable. The token is `AcquireMutex`, `ScheduleExternalActivity` or
+  `RunLocalActivity`. Postgres refuses the same batches.
 
 Search attributes are supported since issue #2027. See
 [§8](#list-describe-and-search-attributes-issue-2027).
@@ -1660,7 +1661,6 @@ implementation does not ship. The silent gaps follow the list.
   routes that answer `501`: #2940. A schedule `queue_name` is #2948, and
   `all_writable_shards` is #2949.
 - The management routes that answer `501`: #2941.
-- The batch shapes above that Postgres accepts: #2944.
 - A payload store, the codec envelope, the fan-out result writer, erasure
   and key rotation: #2945.
 - The SLA scanner and the observability options: #2946.

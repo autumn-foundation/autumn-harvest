@@ -5161,7 +5161,7 @@ fn match_external_activity_reads_past_a_marker() {
     let output = serde_json::json!("done");
     let marker = WorkflowEvent::MarkerRecorded {
         name: "version:v1".into(),
-        details: serde_json::json!({"version": 2}),
+        details: serde_json::json!(2),
     };
     let mut matcher = HistoryMatcher::new(external_with(marker, &output));
 
