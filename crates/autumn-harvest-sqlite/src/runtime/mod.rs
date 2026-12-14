@@ -3,13 +3,18 @@
 
 mod admission;
 mod apply;
+mod batch_jobs;
+mod batch_reset;
+mod batch_start;
 mod block;
+mod calendars;
 mod cancel;
 mod cancel_seal;
 mod checks;
 mod commands;
 mod cycle;
 mod dags;
+mod dispatch_pause;
 mod drive;
 mod external;
 mod features;
@@ -17,12 +22,16 @@ mod loaded_cycle;
 mod local_activity;
 mod open;
 mod outcome;
+mod pause;
 mod purge;
 mod queries;
 mod read;
 mod register;
+mod reset;
 mod run_rows;
 mod schedule_activity;
+mod schedule_backfill;
+mod schedule_fire;
 mod schedules;
 mod sealed_runs;
 mod sessions;
@@ -30,6 +39,7 @@ mod signal;
 mod spec;
 mod start;
 mod start_tx;
+mod successor;
 mod support;
 mod terminal;
 mod updates;
@@ -50,9 +60,14 @@ pub use admission::{
     ThrottleBacklog, ThrottleBucket, ThrottleOverride,
 };
 pub use admission::{admit_child, llm_budget};
+pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
+pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+};
+pub use pause::{
+    AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
@@ -178,6 +193,9 @@ pub struct SqliteRuntime {
     /// The declared input cap of each activity, by name. A schedule uses
     /// the larger of it and the global cap.
     activity_input_caps: HashMap<String, u64>,
+    /// The longest pause. A drive resumes a run paused for longer, as the
+    /// Postgres auto-resume scanner does.
+    max_workflow_pause_duration: std::time::Duration,
 }
 
 impl Drop for SqliteRuntime {

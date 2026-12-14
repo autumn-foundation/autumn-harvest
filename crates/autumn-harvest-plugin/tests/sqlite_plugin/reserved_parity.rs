@@ -1052,7 +1052,10 @@ fn start_request(route: &str, schedule: &str) -> Option<(&'static str, String, V
         "POST /workflows/batch_start" => (
             "POST",
             "/workflows/batch_start".to_owned(),
-            json!({ "items": [{ "workflow_name": "agent_compensation", "workflow_id": "b-1" }] }),
+            json!({
+                "items": [{ "workflow_name": "agent_compensation", "workflow_id": "b-1" }],
+                "atomic": false,
+            }),
         ),
         "POST /admin/schedules/workflow" => (
             "POST",

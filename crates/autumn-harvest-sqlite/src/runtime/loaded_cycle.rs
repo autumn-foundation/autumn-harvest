@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cache::{LoadedHistory, Residence};
 use crate::history_cap::CapCheck;
+use crate::pause::PAUSED_STATE;
 use crate::{composition, queue, store, worker};
 
 use super::SqliteRuntime;
@@ -66,7 +67,15 @@ impl SqliteRuntime {
         // re-drive a superseded run's handler.
         //
         // One read gets each column of the run row that the cycle needs.
-        let row = store::cycle_row(&self.conn, exec)?;
+        let mut row = store::cycle_row(&self.conn, exec)?;
+        // A paused run runs no cycle, so its activities and timers wait too.
+        // A pause past its ceiling resumes here, and the cycle then runs.
+        if row.state == PAUSED_STATE {
+            if !self.resume_if_expired(exec, now)? {
+                return Ok(RunState::Paused);
+            }
+            row = store::cycle_row(&self.conn, exec)?;
+        }
         let state = &row.state;
         if autumn_harvest::erase::is_terminal_state(state) {
             // A cancel, a terminate or a cascade can end a warm run outside
@@ -605,28 +614,42 @@ impl SqliteRuntime {
                     pending.iter().filter(|cmd| !is_dispatch(cmd)).collect();
                 self.fail_cycle(exec, &failure, &kept, CycleClock { now, decided_at })
             }
+            // A cross-type successor is a new run of its target type. A check
+            // that fails ends the run, as on Postgres. The cycle keeps its
+            // bookkeeping, and its dispatches drop.
             WorkflowOutcome::ContinuedAsNew {
                 input,
-                new_workflow_type: None,
-            } => self.continue_as_new(
+                new_workflow_type,
+            } => match self.successor_verdict(
                 exec,
                 &workflow_name,
                 &workflow_id,
-                &ingest,
-                &pending,
-                input,
-                now,
-            ),
-            // A cross-type successor needs its own type's defaults. This backend
-            // does not resolve them, so it rejects the command by name.
-            WorkflowOutcome::ContinuedAsNew {
-                new_workflow_type: Some(_),
-                ..
-            } => Err(SqliteError::Unsupported(
-                "ContinueAsNew.new_workflow_type — continuing as a different workflow type \
-                 is outside the sqlite subset; use continue_as_new to keep the same type"
-                    .to_string(),
-            )),
+                new_workflow_type.as_deref(),
+                &input,
+            )? {
+                Ok(successor) => self.continue_as_new(
+                    exec,
+                    &successor,
+                    &workflow_id,
+                    &ingest,
+                    &pending,
+                    input,
+                    now,
+                ),
+                Err(error) => {
+                    let failure = CycleFailure {
+                        ingest: &ingest,
+                        history,
+                        caps: &caps,
+                        terminal: WorkflowEvent::workflow_failed(&error),
+                        message: error,
+                        retry: None,
+                    };
+                    let kept: Vec<&WorkflowCommand> =
+                        pending.iter().filter(|cmd| !is_dispatch(cmd)).collect();
+                    self.fail_cycle(exec, &failure, &kept, CycleClock { now, decided_at })
+                }
+            },
             // Issue #1797: discard a deadlocked cycle, as for non-determinism
             // above. The error stops the decision loop, so it cannot spin.
             WorkflowOutcome::TaskFailed { error } => Err(SqliteError::TaskFailed {

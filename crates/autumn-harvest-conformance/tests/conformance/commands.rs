@@ -140,11 +140,7 @@ pub const fn support(kind: CommandKind) -> Support {
 ///
 /// `persist_terminal_pending_commands` has no arm for them. Each one needs a
 /// rejection scenario. A guard checks this list against that function.
-pub const REJECTED_IN_LAST_CYCLE: &[CommandKind] = &[
-    CommandKind::ScheduleActivity,
-    CommandKind::StartTimer,
-    CommandKind::WaitForSignal,
-];
+pub const REJECTED_IN_LAST_CYCLE: &[CommandKind] = &[];
 
 /// The accepted kinds that a replay does not emit, so the debugger cannot
 /// see them. Each entry names the event that shows the command instead, if

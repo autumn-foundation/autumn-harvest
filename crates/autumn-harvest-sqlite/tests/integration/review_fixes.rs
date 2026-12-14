@@ -245,23 +245,19 @@ async fn direct_error_return_fails_terminally() {
 
 // ── B4: an unsupported command mid-batch rolls the WHOLE cycle back ────────────
 
-/// Records a side effect (supported), then leaves an activity unawaited in
-/// its last cycle (refused). The terminal drain writes the side effect
-/// first, then refuses the schedule in the same transaction. So the whole
-/// cycle must roll back, and the side-effect event must NOT persist.
+/// Records a side effect (supported), then acquires two mutexes in one batch
+/// (refused, as on Postgres). The side effect and the refused acquires share
+/// one cycle. So the whole cycle must roll back, and the side-effect event
+/// must NOT persist.
 #[workflow]
 async fn side_effect_then_refused_batch(
     ctx: &WorkflowContext,
-    n: i64,
+    _n: i64,
 ) -> Result<serde_json::Value, String> {
     let _id = ctx.new_uuid().to_string();
-    // Poll the activity once, so its command joins the last batch, then
-    // return without awaiting it.
-    let mut work = std::pin::pin!(ctx.execute_activity_raw("work", json!(n), "default"));
-    let _ = std::future::Future::poll(
-        work.as_mut(),
-        &mut std::task::Context::from_waker(std::task::Waker::noop()),
-    );
+    let (a, b) = tokio::join!(ctx.mutex("a").acquire(), ctx.mutex("b").acquire());
+    a.map_err(|e| e.to_string())?.release();
+    b.map_err(|e| e.to_string())?.release();
     Ok(serde_json::Value::Null)
 }
 
@@ -280,9 +276,9 @@ async fn unsupported_command_rolls_the_whole_cycle_back() {
         assert!(
             matches!(
                 err,
-                SqliteError::Unsupported(ref c) if c.starts_with("ScheduleActivity")
+                SqliteError::Unsupported(ref c) if c.starts_with("AcquireMutex")
             ),
-            "expected Unsupported(ScheduleActivity), got {err}"
+            "expected Unsupported(AcquireMutex), got {err}"
         );
     } // "crash".
 

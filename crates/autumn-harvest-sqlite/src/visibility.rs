@@ -479,6 +479,82 @@ impl SqliteReader {
         crate::llm_ledger::spend_for_search_attribute(&self.conn, key, value, since)
     }
 
+    /// Every named calendar, by name. See
+    /// [`SqliteRuntime::list_calendars`](crate::SqliteRuntime::list_calendars).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_calendars(&self) -> SqliteResult<Vec<crate::CalendarRow>> {
+        crate::calendar::list_calendars(&self.conn)
+    }
+
+    /// The calendar `name` and its excluded dates, if it exists. See
+    /// [`SqliteRuntime::calendar`](crate::SqliteRuntime::calendar).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored date that does not
+    /// parse, and [`SqliteError::Sqlite`] if a query fails.
+    pub fn calendar(&self, name: &str) -> SqliteResult<Option<crate::CalendarDetail>> {
+        crate::calendar::calendar_detail(&self.conn, name)
+    }
+
+    /// The schedule decisions that `filter` keeps, newest first. See
+    /// [`SqliteRuntime::list_schedule_decisions`](crate::SqliteRuntime::list_schedule_decisions).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn list_schedule_decisions(
+        &self,
+        filter: &crate::DecisionFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleDecision>> {
+        crate::schedule::decisions(&self.conn, filter)
+    }
+
+    /// The runs of the schedule `schedule`. See
+    /// [`SqliteRuntime::schedule_runs`](crate::SqliteRuntime::schedule_runs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_runs(
+        &self,
+        schedule: &str,
+        filter: &crate::ScheduleRunFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleRun>> {
+        crate::schedule_runs::list(&self.conn, schedule, filter)
+    }
+
+    /// The newest backfill log row of each schedule. See
+    /// [`SqliteRuntime::last_backfills`](crate::SqliteRuntime::last_backfills).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn last_backfills(&self) -> SqliteResult<Vec<crate::BackfillLog>> {
+        crate::schedule_backfill::last_backfills(&self.conn)
+    }
+
+    /// The scheduled runs of `schedule` by state. See
+    /// [`SqliteRuntime::schedule_run_summary`](crate::SqliteRuntime::schedule_run_summary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_run_summary(
+        &self,
+        schedule: &str,
+        since: Option<jiff::Timestamp>,
+        until: Option<jiff::Timestamp>,
+    ) -> SqliteResult<Vec<crate::ScheduleRunCount>> {
+        crate::schedule_runs::summary(&self.conn, schedule, since, until)
+    }
+
     /// Every stored schedule, by workflow name (issue #2471). See
     /// [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules).
     ///

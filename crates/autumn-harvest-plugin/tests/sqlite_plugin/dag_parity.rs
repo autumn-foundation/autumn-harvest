@@ -178,10 +178,9 @@ async fn a_paused_dag_schedule_refuses_a_trigger_with_409() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_unported_dag_routes_answer_501_and_name_their_issues() {
+async fn the_unported_dag_route_answers_501_and_names_its_issue() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    let exec = trigger(&client, "plugin_etl", &json!({})).await;
 
     let patch = client
         .patch("/harvest/dags/plugin_etl")
@@ -190,14 +189,6 @@ async fn the_unported_dag_routes_answer_501_and_name_their_issues() {
         .await;
     patch.assert_status(501);
     patch.assert_body_contains("issues/2940");
-
-    let retry = client
-        .post(&format!("/harvest/dags/plugin_etl/runs/{exec}/retry"))
-        .json(&json!({ "from_node": "dag_total" }))
-        .send()
-        .await;
-    retry.assert_status(501);
-    retry.assert_body_contains("issues/2939");
 }
 
 /// The run graph is an admin read on Postgres, so an anonymous read outside

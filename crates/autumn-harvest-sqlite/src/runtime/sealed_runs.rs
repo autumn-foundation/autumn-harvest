@@ -2,8 +2,10 @@
 //!
 //! A run can end outside its own cycle. A terminate, a timeout and a cancel
 //! from another run are such ends. So are a cascade to a child and a start
-//! that replaces its prior. Each end moves `state` away from `RUNNING`. A trigger of this connection records
-//! the run, so the runtime can drop its cached history and its resident.
+//! that replaces its prior. Each end moves `state` from `RUNNING` or
+//! `PAUSED` to a terminal state. A trigger of this connection records the
+//! run, so the runtime can drop its cached history and its resident. A pause
+//! and a resume are no end, so the trigger skips them.
 //!
 //! The table and the trigger are `TEMP`. Only this connection sees them, and
 //! the file keeps no trace of them. A row that a seal writes rolls back with
@@ -20,7 +22,7 @@ pub(super) const INSTALL: &str = "
 CREATE TEMP TABLE IF NOT EXISTS harvest_sealed_runs (exec_id TEXT NOT NULL);
 CREATE TEMP TRIGGER IF NOT EXISTS harvest_sealed_runs_trg
 AFTER UPDATE OF state ON harvest_executions
-WHEN OLD.state = 'RUNNING' AND NEW.state <> 'RUNNING'
+WHEN OLD.state IN ('RUNNING', 'PAUSED') AND NEW.state NOT IN ('RUNNING', 'PAUSED')
 BEGIN
     INSERT INTO harvest_sealed_runs (exec_id) VALUES (NEW.exec_id);
 END;";

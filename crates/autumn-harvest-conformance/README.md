@@ -62,6 +62,7 @@ The comparison is strict, except for these rules in `compare.rs`:
 | N4 | Moves the external signal, cancel and await requests to the front of each run of command events. | Postgres writes them in a phase of their own. The matcher reads each kind with its own cursor. |
 | N5 | Sorts each run of `ActivityCompleted` events by activity alias. | Postgres finishes parallel activities in any order. The matcher finds each result by its activity id. |
 | N6 | Moves each race-loser cancellation to the end of its run of command events. | Postgres writes the cancellations after the other command events of the cycle. |
+| N7 | Masks the `lock_seq` of a `MutexGranted`. | Postgres takes it from one sequence for the whole database. A replay reads the recorded value. |
 
 Add a rule only with its reason, here and in `compare.rs`.
 

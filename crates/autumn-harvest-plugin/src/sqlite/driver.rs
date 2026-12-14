@@ -176,6 +176,9 @@ pub struct Registry {
     /// `WorkerConfig::labels`. An activity with `requires` runs only when
     /// they meet it, as on Postgres.
     pub worker_labels: std::collections::HashMap<String, String>,
+    /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
+    /// itself, as on Postgres.
+    pub max_workflow_pause_duration: Duration,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -202,6 +205,8 @@ impl Registry {
             scheduler_enabled: true,
             max_sessions: 0,
             worker_labels: std::collections::HashMap::new(),
+            max_workflow_pause_duration:
+                autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
         }
@@ -612,6 +617,7 @@ impl Driver {
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
         runtime.set_worker_id(registry.worker_id.clone());
+        runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
         Ok(runtime)
     }
 
@@ -1050,7 +1056,10 @@ fn state_of(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<String> 
 /// Returns [`SqliteError::RetryChainTooDeep`] past [`MAX_RETRY_HOPS`]. The
 /// walk fails closed, so a write never lands on a failed run while its
 /// retry runs on.
-fn live_attempt(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<ExecutionId> {
+pub(super) fn live_attempt(
+    runtime: &SqliteRuntime,
+    exec: ExecutionId,
+) -> SqliteResult<ExecutionId> {
     let mut current = exec;
     for _ in 0..MAX_RETRY_HOPS {
         if state_of(runtime, current)? != "FAILED" {
@@ -1127,8 +1136,8 @@ fn signal_with_start(
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }
 
-/// The run of a `(workflow_name, workflow_id)` key: the running run, or else
-/// the newest, as on Postgres. `None` when the key has no run or the read
+/// The run of a `(workflow_name, workflow_id)` key: the live run, `RUNNING`
+/// or `PAUSED`, or else the newest, as on Postgres. `None` when the key has no run or the read
 /// fails. The answer then carries no header, and the signal reports the
 /// error.
 fn resolve_key(
@@ -1140,7 +1149,7 @@ fn resolve_key(
         .workflow_name(workflow_name.to_owned())
         .workflow_id(workflow_id.to_owned())
         .limit(1);
-    [key.clone().state("RUNNING"), key]
+    [key.clone().state("RUNNING").state("PAUSED"), key]
         .iter()
         .find_map(|filter| {
             runtime
@@ -1208,7 +1217,8 @@ fn already_stopped(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<S
     })
 }
 
-/// A cooperative cancel of the live attempt of `exec`.
+/// A cooperative cancel of the live attempt of `exec`. A paused run ends
+/// `CANCELLED` in the call, as on Postgres.
 ///
 /// A cancelled run and a repeat request answer as no-ops, with the reason
 /// that the run keeps. A completed, failed or terminated run is refused, as
@@ -1224,6 +1234,12 @@ fn cancel(runtime: &mut SqliteRuntime, exec: ExecutionId, reason: &str) -> Sqlit
     let newly = runtime.pending_cancel_reason(exec)?.is_none();
     if newly {
         runtime.cancel(exec, reason)?;
+    }
+    // A cancel of a paused run ends it at once, as on Postgres.
+    if state_of(runtime, exec)? == "CANCELLED" {
+        let mut ack = already_stopped(runtime, exec)?;
+        ack.newly = newly;
+        return Ok(ack);
     }
     let reason = runtime.pending_cancel_reason(exec)?.unwrap_or_default();
     Ok(StopAck {
@@ -1429,6 +1445,29 @@ mod tests {
         drop(runtime);
         let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
         assert!(runtime.worker_labels().is_empty(), "the default is none");
+    }
+
+    /// The open passes the pause ceiling of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_pause_ceiling() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            max_workflow_pause_duration: Duration::from_secs(90),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(
+            runtime.max_workflow_pause_duration(),
+            Duration::from_secs(90)
+        );
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.max_workflow_pause_duration(),
+            autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            "the default is the Postgres default"
+        );
     }
 
     /// Each open of one registry hosts its sessions under one worker id.

@@ -12,7 +12,9 @@ use autumn_harvest_sqlite::{
     ExecutionOutcome, ExternalHandoffFilter, RunState, SqliteError, SqliteRuntime,
 };
 
-use crate::compare::{Execution, Outcome, Run, children, event_type};
+use crate::compare::{
+    Execution, Outcome, Run, chain_role, children, event_type, successor_workflow,
+};
 use crate::scenario::{Scenario, Step};
 
 /// The longest a script step or the final wait may take.
@@ -89,7 +91,8 @@ impl Driver {
             Ok(
                 RunState::WaitingSignal(_)
                 | RunState::WaitingMutex(_)
-                | RunState::WaitingExternal(_),
+                | RunState::WaitingExternal(_)
+                | RunState::Paused,
             ) => {
                 let events = self.rt.load_history(exec).unwrap_or_default();
                 if has_pending_work(&events) {
@@ -215,18 +218,13 @@ impl Driver {
         chain: &[ExecutionId],
         workflow: &str,
     ) -> Vec<(ExecutionId, String, String)> {
-        let mut ids: Vec<(ExecutionId, String, String)> = chain
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
-                let role = if i == 0 {
-                    "root".to_owned()
-                } else {
-                    format!("successor {i}")
-                };
-                (*id, role, workflow.to_owned())
-            })
-            .collect();
+        let mut ids: Vec<(ExecutionId, String, String)> = Vec::new();
+        let mut current = workflow.to_owned();
+        for (i, id) in chain.iter().enumerate() {
+            ids.push((*id, chain_role(i), current.clone()));
+            let events = self.rt.load_history(*id).expect("read a history");
+            current = successor_workflow(&events, &current);
+        }
         let mut next = 0;
         while next < ids.len() {
             let events = self.rt.load_history(ids[next].0).expect("read a history");

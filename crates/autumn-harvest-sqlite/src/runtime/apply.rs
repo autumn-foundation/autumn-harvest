@@ -8,8 +8,8 @@ use crate::{composition, external_task, mutex, session, store, update, worker, w
 
 use super::SqliteRuntime;
 use super::commands::{
-    Applied, apply_mutex_command, apply_timer_command, check_batch_shape, check_external_order,
-    fire_at, persist_started_timer, schedule_local_activity,
+    Applied, apply_mutex_command, apply_timer_command, check_batch_shape, fire_at,
+    persist_started_timer, schedule_local_activity, waits_with_deferred_local,
 };
 use super::features::command_name;
 use super::schedule_activity::apply_schedule_activity;
@@ -47,7 +47,6 @@ impl SqliteRuntime {
         let now = clock.now;
         let dedicated = session::is_dedicated_batch(commands);
         check_batch_shape(commands)?;
-        check_external_order(commands, history)?;
         let log_policy = self.log_policy;
         let tx = self.conn.transaction()?;
         // A body that no longer awaits a key gives up its queue place.
@@ -60,8 +59,14 @@ impl SqliteRuntime {
         // `StartTimer` for the same id in one cycle cannot double-append.
         let mut armed_this_batch: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // Set when a second local waits for the next cycle. Each later command
+        // that writes a positional event waits too. See `waits_with_deferred_local`.
+        let mut deferred = false;
         for cmd in commands {
             if dedicated && session::is_drop_release_command(cmd) {
+                continue;
+            }
+            if deferred && waits_with_deferred_local(cmd) {
                 continue;
             }
             match cmd {
@@ -265,9 +270,15 @@ impl SqliteRuntime {
                     }
                 }
                 // A local activity (issue #2029). Its body runs after the commit.
+                // The first one runs. The body emits the next one again on its
+                // next cycle, as on Postgres.
                 cmd @ WorkflowCommand::RunLocalActivity { .. } => {
-                    local = schedule_local_activity(&tx, &self.activities, exec, cmd)?;
-                    produced = true;
+                    if local.is_none() {
+                        local = schedule_local_activity(&tx, &self.activities, exec, cmd)?;
+                        produced = true;
+                    } else {
+                        deferred = true;
+                    }
                 }
                 // Reject every OTHER unsupported command BY NAME via
                 // `command_name`. No current variant is an

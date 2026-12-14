@@ -213,9 +213,9 @@ async fn a_trigger_under_skip_counts_a_directly_started_run() {
     assert_eq!(next_run_at(&rt, "hold"), slot, "a trigger keeps the slot");
 }
 
-/// An unknown name and an unsupported policy are refused, and write nothing.
+/// An unknown name is refused, and writes nothing.
 #[tokio::test]
-async fn a_trigger_refuses_an_unknown_schedule_and_an_unsupported_policy() {
+async fn a_trigger_refuses_an_unknown_schedule() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicI64::new(T0));
     let mut rt = runtime_at(&dir.path().join("refuse.db"), &clock);
@@ -223,13 +223,30 @@ async fn a_trigger_refuses_an_unknown_schedule_and_an_unsupported_policy() {
         rt.trigger_schedule("tick", false, None),
         Err(SqliteError::ScheduleNotFound(_))
     ));
-    rt.upsert_schedule(&every_minute("tick")).unwrap();
-    let refused = rt.trigger_schedule("tick", false, Some(OverlapPolicy::BufferOne));
-    assert!(
-        matches!(&refused, Err(SqliteError::Unsupported(message)) if message.contains("overlap_policy")),
-        "{refused:?}"
-    );
     assert_eq!(runs(&rt, "tick").len(), 0);
+}
+
+/// Each overlap override is accepted, as on Postgres. Only `Skip` holds a
+/// trigger at the run limit, so each of these triggers starts a run.
+#[tokio::test]
+async fn a_trigger_takes_every_overlap_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("override.db"), &clock);
+    rt.upsert_schedule(&every_minute("tick")).unwrap();
+    for policy in [
+        OverlapPolicy::BufferOne,
+        OverlapPolicy::BufferAll,
+        OverlapPolicy::CancelOther,
+        OverlapPolicy::TerminateOther,
+    ] {
+        let fired = rt.trigger_schedule("tick", false, Some(policy));
+        assert!(
+            matches!(fired, Ok(ScheduleTrigger::Fired { .. })),
+            "{policy:?}: {fired:?}"
+        );
+    }
+    assert_eq!(runs(&rt, "tick").len(), 4);
 }
 
 /// The read-only connection lists the schedules, with their input and their

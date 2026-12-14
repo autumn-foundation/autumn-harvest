@@ -289,6 +289,13 @@ pub async fn drain_ready(
         }
     }
 
+    // A run that waits for a mutex fires no timer. Its `MutexGranted` must
+    // land at a clean replay cursor, so a `TimerFired` cannot come first.
+    // The timer fires on the pass after the grant.
+    if crate::mutex::is_waiting(conn, exec_id)? {
+        return Ok(produced);
+    }
+
     // Each timer append and mark is atomic (see `fire_timer`).
     for timer_id in queue::due_timers(conn, exec_id, now)? {
         fire_timer(conn, exec_id, &timer_id)?;
@@ -377,6 +384,10 @@ fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
 /// worker. Else the gate fails it with `SessionBroken`. A task with no
 /// session reads no clock here, so the clock reads of a body stay as they
 /// were.
+///
+/// A held task comes first. The claim takes it only at its close deadline,
+/// so it times out with `ScheduleToClose` here. Its start budget does not
+/// apply while it is held, as on Postgres, so no session step may read it.
 fn session_gate(
     conn: &mut Connection,
     exec_id: ExecutionId,
@@ -385,6 +396,10 @@ fn session_gate(
     owner: &RunOwner<'_>,
     failure_now: &(dyn Fn() -> i64 + Send + Sync),
 ) -> SqliteResult<session::Gate> {
+    if task.held {
+        finalize_activity_timeout(conn, exec_id, task, TimeoutType::ScheduleToClose)?;
+        return Ok(session::Gate::Settled(true));
+    }
     match spec {
         None => session::run_reserved(conn, exec_id, task, owner.sessions, failure_now())
             .map(session::Gate::Settled),
@@ -1138,8 +1153,11 @@ fn freeze_defaults_at_claim(
             .start_to_close
             .map(crate::runtime::duration_to_millis_saturating);
     }
+    // A workflow pause before this claim credited its span, as the shift on
+    // Postgres moves a deadline set at the schedule.
     task.schedule_to_close_at = spec.schedule_to_close.map(|d| {
         task.scheduled_at
+            .saturating_add(task.close_credit_ms)
             .saturating_add(crate::runtime::duration_to_millis_saturating(d))
     });
     // The command override's cap (stored as `task.max_attempts`) wins over
@@ -1160,16 +1178,19 @@ fn freeze_defaults_at_claim(
         task.schedule_to_close_at,
     )?;
     // The dispatch options freeze with the defaults. A start budget counts
-    // from `scheduled_at`, as the total deadline does. A command override of
-    // the budget already set the deadline, and it wins.
+    // from `scheduled_at`, as the total deadline does, plus the credit of
+    // each hold. A command override of the budget already set the deadline,
+    // and it wins.
     let dispatch = crate::dispatch::TaskDispatch::resolve(&spec.dispatch, || {
         store::execution_input(conn, exec_id)
     })?;
     if task.schedule_to_start_at.is_none() {
         task.dispatch.schedule_to_start_ms = dispatch.schedule_to_start_ms;
-        task.schedule_to_start_at = dispatch
-            .schedule_to_start_ms
-            .map(|ms| task.scheduled_at.saturating_add(ms));
+        task.schedule_to_start_at = dispatch.schedule_to_start_ms.map(|ms| {
+            task.scheduled_at
+                .saturating_add(task.start_credit_ms)
+                .saturating_add(ms)
+        });
     }
     task.dispatch = crate::dispatch::TaskDispatch {
         schedule_to_start_ms: task.dispatch.schedule_to_start_ms,
@@ -2527,7 +2548,10 @@ mod tests {
             session_worker_id: None,
             schedule_to_start_at: None,
             reclaims: 0,
+            start_credit_ms: 0,
+            close_credit_ms: 0,
             dispatch: crate::dispatch::TaskDispatch::default(),
+            held: false,
         }
     }
 

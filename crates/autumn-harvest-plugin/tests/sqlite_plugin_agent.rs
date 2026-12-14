@@ -448,6 +448,45 @@ async fn an_unknown_agent_has_no_run_and_no_state() {
     assert!(backend.state(&id).await.is_none());
 }
 
+/// A paused run stays the live run of its agent, as on Postgres. So the
+/// state still reads, and a resume keeps the same run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_agent_keeps_its_current_run() {
+    let mut backend = Plugin::new();
+    backend
+        .serve(AgentHarness::new(PromptModel::new()).agent(AgentProfile::new("support")))
+        .await;
+    let id = AgentId::new("support", "paused").unwrap();
+    backend.send(&id, &AgentOp::message("hello")).await;
+    backend
+        .settle(&id, &|state: &AgentState| state.segments >= 1)
+        .await;
+    let exec = agent::current_run(backend.handle(), &id)
+        .await
+        .unwrap()
+        .expect("a live run");
+
+    let paused = backend
+        .handle()
+        .pause_workflow(exec, Some("hold"), "ops")
+        .await
+        .unwrap();
+    assert!(paused.newly_paused);
+    assert_eq!(
+        agent::current_run(backend.handle(), &id).await.unwrap(),
+        Some(exec),
+        "a paused run is live"
+    );
+    assert!(backend.state(&id).await.is_some(), "the state reads");
+
+    let resumed = backend.handle().resume_workflow(exec, "ops").await.unwrap();
+    assert!(resumed.newly_resumed);
+    assert_eq!(
+        agent::current_run(backend.handle(), &id).await.unwrap(),
+        Some(exec)
+    );
+}
+
 /// A client retry of an op with the same key runs the op once. So does a
 /// retry of an interrupt.
 #[tokio::test(flavor = "multi_thread")]

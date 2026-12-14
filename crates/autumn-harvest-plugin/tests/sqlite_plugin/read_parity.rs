@@ -57,6 +57,15 @@ async fn relay(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// Continues as a `relay` successor, so the chain crosses types.
+#[workflow]
+async fn handoff(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    ctx.continue_as_new_as_type("relay", json!(1))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Value::Null)
+}
+
 #[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(3600)))]
 async fn flaky(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
     Err("flaky".to_string())
@@ -93,7 +102,7 @@ async fn rename(_ctx: &WorkflowContext, name: String) -> Result<String, String> 
 
 fn plugin() -> HarvestPlugin {
     HarvestPlugin::new()
-        .workflows(workflows![kid, family, elder, relay, napper])
+        .workflows(workflows![kid, family, elder, relay, napper, handoff])
         .activities(activities![flaky])
         .queries(queries![whoami])
         .signals(signals![wave])
@@ -398,6 +407,29 @@ async fn the_run_chain_orders_a_continue_as_new_chain() {
     let tail = chain["runs"][1]["exec_id"].as_str().unwrap().to_owned();
     let from_tail = get(&client, &format!("/workflows/{tail}/run-chain")).await;
     contract::run_chain_shape(&from_tail.body);
+    assert_eq!(from_tail.body["runs"], chain["runs"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_chain_follows_a_cross_type_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let first = start(
+        &client,
+        "handoff",
+        &json!({ "input": 0, "workflow_id": "h-1" }),
+    )
+    .await;
+    let chain = get_until(&client, &format!("/workflows/{first}/run-chain"), |body| {
+        body["runs"].as_array().is_some_and(|runs| runs.len() == 2)
+    })
+    .await;
+    contract::run_chain_shape(&chain);
+    assert_eq!(chain["runs"][0]["exec_id"], first.as_str());
+    assert_eq!(chain["runs"][0]["state"], "CONTINUED_AS_NEW");
+    // The successor of the other type gives the same chain.
+    let tail = chain["runs"][1]["exec_id"].as_str().unwrap().to_owned();
+    let from_tail = get(&client, &format!("/workflows/{tail}/run-chain")).await;
     assert_eq!(from_tail.body["runs"], chain["runs"]);
 }
 

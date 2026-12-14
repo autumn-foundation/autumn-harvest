@@ -113,6 +113,71 @@ pub enum SqliteError {
         state: String,
     },
 
+    /// A reset refused its source or its reset point.
+    ///
+    /// The inner error is the Postgres `WorkflowResetError`, so the text and
+    /// the management API status match the Postgres reset. The refusal writes
+    /// nothing.
+    #[error(transparent)]
+    Reset(#[from] autumn_harvest::reset_plan::WorkflowResetError),
+
+    /// A batch request that Postgres refuses with `400`.
+    ///
+    /// The text is the Postgres text, such as the refusal of an empty filter
+    /// or of a cohort over the cap. The refusal writes nothing.
+    #[error("{0}")]
+    InvalidBatch(String),
+
+    /// A batch start with more items than the Postgres cap.
+    ///
+    /// The text is the Postgres text. The management API answers `413`, as
+    /// on Postgres. The refusal writes nothing.
+    #[error("{0}")]
+    BatchTooLarge(String),
+
+    /// An update reached a `PAUSED` run.
+    ///
+    /// An update can change the state of a workflow, so a pause refuses it
+    /// and does not queue it. The text is the text of the Postgres
+    /// `WorkflowPaused`, and the management API answers `409`. The call
+    /// writes no event.
+    #[error("workflow paused: {execution_id}")]
+    WorkflowPaused {
+        /// The paused execution.
+        execution_id: ExecutionId,
+    },
+
+    /// A pause reached a run with a pending cancel.
+    ///
+    /// A paused run runs no cycle, so the cancel could never end the run.
+    /// Postgres refuses this pause too. The management API answers `409`.
+    #[error("workflow execution {execution_id} has a pending cancel, so the run cannot be paused")]
+    PauseRefused {
+        /// The run that the pause targeted.
+        execution_id: ExecutionId,
+        /// The reason of the pending cancel.
+        reason: String,
+    },
+
+    /// A pause reason is longer than `limit` characters.
+    ///
+    /// The text is the Postgres text. The management API answers `400`.
+    #[error("pause reason exceeds {limit} characters")]
+    PauseReasonTooLong {
+        /// The largest reason, in characters.
+        limit: usize,
+    },
+
+    /// An activity hold or a queue hold has a name or a reason that Postgres
+    /// refuses.
+    ///
+    /// A name is blank, has surrounding whitespace or is over 255 bytes. A
+    /// queue reason is blank. The text is the text of the Postgres
+    /// `HarvestError::Config`, and the management API answers `400`. The
+    /// call stores nothing.
+    #[error("invalid configuration: {0}")]
+    InvalidPause(String),
+
     /// The workflow has no update handler with this name (issue #2025).
     ///
     /// The call writes no event.
@@ -418,6 +483,20 @@ pub enum SqliteError {
     /// No schedule exists for this workflow name (issue #2031).
     #[error("schedule not found: {0}")]
     ScheduleNotFound(String),
+
+    /// No calendar has this name, as the Postgres `NotFound` of a calendar.
+    #[error("calendar '{0}' not found")]
+    CalendarNotFound(String),
+
+    /// A calendar of this name exists already, as on Postgres.
+    #[error("calendar '{0}' already exists")]
+    CalendarExists(String),
+
+    /// The calendar is built in, so a delete is refused, as on Postgres.
+    #[error(
+        "built-in calendar '{0}' cannot be deleted; create a custom calendar with the same name          to shadow it"
+    )]
+    BuiltInCalendar(String),
 
     /// A value stored in `SQLite` could not be parsed back into its Rust type.
     #[error("corrupt stored value: {0}")]

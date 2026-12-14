@@ -75,7 +75,7 @@ pub(super) async fn list_audit_records(
     Ok(Json(records))
 }
 
-pub(super) fn parse_audit_datetime(raw: &str) -> Result<jiff::Timestamp, AutumnError> {
+pub fn parse_audit_datetime(raw: &str) -> Result<jiff::Timestamp, AutumnError> {
     autumn_harvest::time::parse::rfc3339(raw).map_err(|_| {
         AutumnError::bad_request_msg(format!(
             "invalid datetime '{raw}'; expected RFC 3339 format, e.g. 2026-05-06T00:00:00Z"

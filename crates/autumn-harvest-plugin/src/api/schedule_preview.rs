@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 
 /// Query parameters for `GET /admin/schedules/{id}/preview`.
 #[derive(Debug, Deserialize)]
-pub(super) struct SchedulePreviewQuery {
+pub struct SchedulePreviewQuery {
     /// Number of fire-time entries to return. Defaults to 10, max 100.
     #[serde(default = "default_preview_count")]
-    pub(super) count: usize,
+    pub count: usize,
     /// ISO-8601 UTC instant to start the preview from. Defaults to now.
     #[serde(default)]
-    pub(super) from: Option<String>,
+    pub from: Option<String>,
 }
 
 const fn default_preview_count() -> usize {
@@ -69,7 +69,7 @@ pub struct ScheduleFirePreviewEntry {
 ///
 /// Same field set as `CreateWorkflowScheduleRequest`.
 #[derive(Debug, Deserialize)]
-pub(super) struct CandidateSchedulePreviewRequest {
+pub struct CandidateSchedulePreviewRequest {
     pub(super) schedule_expr: String,
     #[serde(default = "default_timezone")]
     pub(super) timezone: String,
@@ -252,7 +252,7 @@ fn rfc3339_in_zone(at: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> Option<Strin
 /// Years above 9000 are rejected. Interval schedules add `period` to `from`
 /// repeatedly, and a very large `from` can overflow `DateTime` arithmetic. It
 /// can also produce RFC 3339 strings (year > 9999) that most clients cannot parse.
-pub(super) fn parse_from_param(from: Option<&str>) -> Result<jiff::Timestamp, String> {
+pub fn parse_from_param(from: Option<&str>) -> Result<jiff::Timestamp, String> {
     from.map_or_else(
         || Ok(jiff::Timestamp::now()),
         |s| {

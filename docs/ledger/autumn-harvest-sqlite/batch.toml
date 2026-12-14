@@ -1,0 +1,91 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/batch.rs`. See `docs/ledger/README.md`.
+# A request submits, reads and previews a job, and stamps a batch start. A
+# drive pass claims an open job and records the progress of one chunk.
+
+["claim"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["insert_job"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["job"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["job_by_key"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["list_jobs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["mark_completed"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["mark_failed"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["open_jobs"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["record_progress"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["stamp_batch_source"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["targets"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"

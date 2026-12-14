@@ -1,0 +1,49 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/pause.rs`. See `docs/ledger/README.md`.
+
+["clear"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/pause.md"
+
+["expired"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/pause.md"
+
+["pause_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/pause.md"
+
+["set_paused"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/pause.md"
+
+["set_resumed"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/pause.md"
+
+["shift_open_work"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_external_tasks", "harvest_tasks", "harvest_timers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/pause.md"

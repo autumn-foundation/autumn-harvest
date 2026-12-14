@@ -528,3 +528,353 @@ pub fn history_export_shape(body: &Value, events: usize) {
         "{body}"
     );
 }
+
+// ── Pause routes ─────────────────────────────────────────────────────────────
+
+/// The keys of `body` are exactly `fields`, in any order.
+fn has_exactly(body: &Value, fields: &[&str]) {
+    let mut got = keys(body);
+    got.sort_unstable();
+    let mut want = fields.to_vec();
+    want.sort_unstable();
+    assert_eq!(got, want, "{body}");
+}
+
+/// `POST /workflows/{id}/pause`: the run state and the pause provenance.
+pub fn pause_workflow_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "execution_id",
+            "state",
+            "reason",
+            "actor",
+            "newly_paused",
+            "paused_at",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["state"], "PAUSED", "{body}");
+    assert!(body["newly_paused"].is_boolean(), "{body}");
+    assert!(body["actor"].is_string(), "{body}");
+    assert!(body["paused_at"].is_string(), "an RFC 3339 time: {body}");
+}
+
+/// `POST /workflows/{id}/resume`: the run state and the paused seconds.
+pub fn resume_workflow_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "execution_id",
+            "state",
+            "actor",
+            "pause_duration_secs",
+            "newly_resumed",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(body["pause_duration_secs"].is_f64(), "{body}");
+    assert!(body["newly_resumed"].is_boolean(), "{body}");
+}
+
+/// The fields of one shard of a pause answer.
+const PAUSE_SHARD_FIELDS: &[&str] = &[
+    "shard_id",
+    "newly_paused",
+    "reason",
+    "paused_by",
+    "paused_at",
+    "scope_shard_id",
+    "held_task_count",
+];
+
+/// The fields of one shard of a resume answer.
+const RESUME_SHARD_FIELDS: &[&str] = &[
+    "shard_id",
+    "newly_resumed",
+    "released_task_count",
+    "paused_duration_secs",
+    "released_reason",
+    "released_paused_by",
+];
+
+/// A complete pause answer of a queue or an activity type. `name` is the
+/// key that names the target.
+fn hold_pause_shape(body: &Value, name: &str) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "status",
+            name,
+            "newly_paused",
+            "reason",
+            "paused_by",
+            "paused_at",
+            "scope_shard_id",
+            "held_task_count",
+            "provenance_uniform",
+            "shards",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["status"], "complete", "{body}");
+    assert!(body["held_task_count"].is_i64(), "{body}");
+    assert!(body["paused_at"].is_string(), "{body}");
+    let shards = body["shards"].as_array().expect("shards");
+    assert!(!shards.is_empty(), "{body}");
+    for shard in shards {
+        has_exactly(shard, PAUSE_SHARD_FIELDS);
+    }
+}
+
+/// A complete resume answer of a queue or an activity type.
+fn hold_resume_shape(body: &Value, name: &str) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "status",
+            name,
+            "newly_resumed",
+            "released_task_count",
+            "paused_duration_secs",
+            "released_reason",
+            "released_paused_by",
+            "provenance_uniform",
+            "shards",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["status"], "complete", "{body}");
+    assert!(body["released_task_count"].is_i64(), "{body}");
+    assert!(body["paused_duration_secs"].is_i64(), "{body}");
+    for shard in body["shards"].as_array().expect("shards") {
+        has_exactly(shard, RESUME_SHARD_FIELDS);
+    }
+}
+
+/// `POST /admin/queues/{queue_name}/pause`.
+pub fn queue_pause_shape(body: &Value) {
+    hold_pause_shape(body, "queue_name");
+}
+
+/// `POST /admin/queues/{queue_name}/resume`.
+pub fn queue_resume_shape(body: &Value) {
+    hold_resume_shape(body, "queue_name");
+}
+
+/// `POST /activities/{activity_name}/pause`.
+pub fn activity_pause_shape(body: &Value) {
+    hold_pause_shape(body, "activity_name");
+}
+
+/// `POST /activities/{activity_name}/resume`.
+pub fn activity_resume_shape(body: &Value) {
+    hold_resume_shape(body, "activity_name");
+}
+
+/// `GET /admin/queues/paused`: one merged entry per held queue.
+pub fn paused_queues_shape(body: &Value) {
+    has_exactly(body, &["paused_queues", "status", "unavailable_shards"]);
+    is_complete(body);
+    for entry in body["paused_queues"].as_array().expect("paused_queues") {
+        has_exactly(
+            entry,
+            &[
+                "queue_name",
+                "reason",
+                "paused_by",
+                "paused_at",
+                "scope_shard_id",
+                "effective_scope",
+                "held_task_count",
+                "provenance_uniform",
+                "shards",
+            ],
+        );
+        for shard in entry["shards"].as_array().expect("shards") {
+            has_exactly(
+                shard,
+                &[
+                    "shard_id",
+                    "reason",
+                    "paused_by",
+                    "paused_at",
+                    "scope_shard_id",
+                    "held_task_count",
+                ],
+            );
+        }
+    }
+}
+
+// ── Reset, batch operations and DAG retry ────────────────────────────────────
+
+/// `POST /workflows/{id}/reset`: the new run and the cleanup counts.
+pub fn reset_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "new_exec_id",
+            "reset_from_exec_id",
+            "reset_to_event_id",
+            "events_carried_over",
+            "source_tasks_cancelled",
+            "source_timers_removed",
+            "source_signals_dropped",
+            "source_signals_buffered",
+        ],
+    );
+    assert!(body["new_exec_id"].is_string(), "{body}");
+    assert!(body["reset_to_event_id"].is_i64(), "{body}");
+    assert!(body["events_carried_over"].is_u64(), "{body}");
+}
+
+/// `POST /workflows/{id}/reset?dry_run=true`: the plan of a reset.
+pub fn reset_plan_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "reset_to_event_id",
+            "events_carried_over",
+            "unresolved_side_effects",
+            "nearest_valid_before",
+            "nearest_valid_after",
+            "source_tasks_to_cancel",
+            "source_timers_to_remove",
+            "source_signals_to_drop",
+            "source_signals_to_buffer",
+        ],
+    );
+    assert!(body["unresolved_side_effects"].is_array(), "{body}");
+}
+
+/// A reset point inside an open side effect: a `400` with the nearest
+/// valid points.
+pub fn reset_invalid_point_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "message",
+            "last_event_id",
+            "reset_to_event_id",
+            "unresolved_side_effects",
+            "nearest_valid_before",
+            "nearest_valid_after",
+        ],
+    );
+    let open = body["unresolved_side_effects"].as_array().expect("open");
+    assert!(!open.is_empty(), "{body}");
+}
+
+/// `POST /workflows/batch_reset`: one item for each run of the cohort.
+pub fn batch_reset_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "preview",
+            "total",
+            "reset_count",
+            "skipped_count",
+            "items",
+        ],
+    );
+    assert_eq!(body["status"], "complete", "{body}");
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(body["total"], items.len(), "{body}");
+    for item in items {
+        assert!(item["exec_id"].is_string(), "{item}");
+        assert!(item["outcome"].is_string(), "{item}");
+    }
+}
+
+/// `POST /workflows/batch_start` with `200`: one result for each item, in
+/// item order.
+pub fn batch_start_shape(body: &Value) {
+    has_exactly(body, &["results"]);
+    let results = body["results"].as_array().expect("results");
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result["index"], index, "{body}");
+        assert!(result["status"].is_string(), "{body}");
+    }
+}
+
+/// `POST /workflows/batch_start` with `409`: the items that stopped an
+/// atomic batch.
+pub fn batch_start_rejected_shape(body: &Value) {
+    has_exactly(body, &["message", "rejected"]);
+    assert!(body["message"].is_string(), "{body}");
+    for item in body["rejected"].as_array().expect("rejected") {
+        assert_eq!(item["status"], "rejected", "{body}");
+    }
+}
+
+/// `GET /batch-operations/{id}`: one batch job.
+pub fn batch_job_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "id",
+            "action",
+            "filter",
+            "signal_name",
+            "status",
+            "total",
+            "completed",
+            "failed",
+            "started_at",
+            "completed_at",
+            "errors",
+            "created_at",
+            "created_by",
+        ],
+    );
+    assert!(body["errors"].is_array(), "{body}");
+    assert!(body["created_at"].is_string(), "{body}");
+}
+
+/// `POST /batch-operations` with `dry_run`: the blast radius of a job.
+pub fn batch_preview_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "dry_run",
+            "action",
+            "filter",
+            "matched_count",
+            "per_shard",
+            "sample",
+            "sample_cap",
+            "sample_truncated",
+            "status",
+        ],
+    );
+    assert_eq!(body["dry_run"], true, "{body}");
+    assert_eq!(body["status"], "complete", "{body}");
+    assert_eq!(body["sample_cap"], 100, "{body}");
+    for sample in body["sample"].as_array().expect("sample") {
+        has_exactly(sample, &["execution_id", "workflow_name", "state"]);
+    }
+}
+
+/// `POST /dags/{dag_name}/runs/{run_exec_id}/retry`. A dry run has no new
+/// run and no carried event count.
+pub fn dag_retry_shape(body: &Value, dry_run: bool) {
+    let mut fields = vec![
+        "dry_run",
+        "dag_name",
+        "source_run_exec_id",
+        "reset_to_event_id",
+        "nodes_to_re_execute",
+        "nodes_carried_over",
+    ];
+    if !dry_run {
+        fields.extend(["new_run_exec_id", "events_carried_over"]);
+    }
+    has_exactly(body, &fields);
+    assert_eq!(body["dry_run"], dry_run, "{body}");
+}

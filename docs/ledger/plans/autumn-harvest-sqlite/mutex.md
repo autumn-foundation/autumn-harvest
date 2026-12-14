@@ -40,6 +40,14 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 | 1 | `DELETE FROM harvest_mutex_waiters WHERE lock_key = ?1 AND waiter_exec_id = ?2` | `harvest_mutex_waiters`: Search on `sqlite_autoindex_harvest_mutex_waiters_1` |
 | 2 | `SELECT lock_key FROM harvest_mutex_waiters WHERE waiter_exec_id = ?1` | `harvest_mutex_waiters`: Search on `idx_harvest_mutex_waiters_exec` |
 
+## `is_waiting`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT 1 FROM harvest_mutex_waiters WHERE waiter_exec_id = ?1 LIMIT 1` | `harvest_mutex_waiters`: Search on `idx_harvest_mutex_waiters_exec` |
+
 ## `release`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

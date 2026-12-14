@@ -383,6 +383,9 @@ pub mod fan_out;
 /// Non-destructive fork of a workflow run (issue #2000).
 #[cfg(feature = "db")]
 pub mod fork;
+/// Pure fork helpers that read only an event history. Every backend shares
+/// them.
+pub mod fork_plan;
 /// Keep a large child future off the stack of a debug build (issue #2752).
 pub mod frame;
 /// Replay fuzz harness (issue #1835). Not a stable API.
@@ -527,6 +530,9 @@ pub mod replay_sample;
 pub mod replication;
 #[cfg(feature = "db")]
 pub mod reset;
+/// Pure planners of a workflow reset: the wire types and the boundary rules.
+/// Every backend shares them.
+pub mod reset_plan;
 /// Resident workflow state between decisions (issue #1798).
 ///
 /// Only the `testing` feature can create a [`resident::ResidentWorkflow`].

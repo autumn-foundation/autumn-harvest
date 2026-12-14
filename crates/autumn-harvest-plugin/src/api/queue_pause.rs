@@ -357,20 +357,20 @@ async fn apply_pause_across_shards(
 }
 
 /// The cross-shard provenance summary of a pause, plus each shard's own row.
-pub(super) struct PauseProvenance<'a> {
+pub struct PauseProvenance<'a> {
     /// The earliest hold — the deterministic top-level summary.
-    pub(super) effective: &'a ::autumn_harvest::queue_pause::PauseOutcome,
+    pub effective: &'a ::autumn_harvest::queue_pause::PauseOutcome,
     /// False when the shards disagree on `(reason, paused_by, scope_shard_id)`.
-    pub(super) uniform: bool,
+    pub uniform: bool,
     /// Per-shard detail, so a divergent hold loses nothing.
-    pub(super) shards: Vec<Value>,
+    pub shards: Vec<Value>,
     /// Every hold in effect, deduplicated by `(reason, operator)` and ordered
     /// earliest first.
     ///
     /// [`Self::shards`] goes only to the transient HTTP response. The durable
     /// audit row carries this. So an idempotent re-pause records the provenance
     /// actually holding the fleet, not the request's.
-    pub(super) held_groups: Vec<HeldHoldGroup>,
+    pub held_groups: Vec<HeldHoldGroup>,
 }
 
 /// Summarise a fleet-wide pause without discarding any shard's provenance.
@@ -384,7 +384,7 @@ pub(super) struct PauseProvenance<'a> {
 /// healthy fleet-wide hold as divergent.
 ///
 /// Returns `None` only when every target shard failed.
-pub(super) fn summarise_pause_provenance(
+pub fn summarise_pause_provenance(
     per_shard: &[(i32, ::autumn_harvest::queue_pause::PauseOutcome)],
 ) -> Option<PauseProvenance<'_>> {
     let (_, effective) = per_shard
@@ -545,7 +545,7 @@ impl HoldGroupFold {
 /// entry. So the durable audit row grows with the number of genuinely distinct
 /// holds (a small, operator-authored quantity), not with the shard count. The
 /// common fleet-wide case still renders as a single line.
-pub(super) struct ReleasedHoldGroup {
+pub struct ReleasedHoldGroup {
     /// Always `Some` at the source (the group is built only from outcomes that
     /// released a hold), so this is unwrapped to a `String` here.
     pub(super) reason: String,
@@ -654,7 +654,7 @@ impl HeldGroupFold {
 /// number of genuinely distinct holds (a small, operator-authored quantity),
 /// not with the shard count. The common fleet-wide case still renders as a
 /// single line.
-pub(super) struct HeldHoldGroup {
+pub struct HeldHoldGroup {
     reason: String,
     paused_by: String,
     /// Ascending.
@@ -733,7 +733,7 @@ pub(super) fn group_held_holds<'a>(
 /// incident. Its shard list is deliberately omitted there, as in the resume
 /// sibling. With one `(reason, operator)` group there is nothing distinguishing
 /// to attribute, and the response already reports the counts.
-pub(super) fn held_holds_audit_reason(groups: &[HeldHoldGroup]) -> Option<String> {
+pub fn held_holds_audit_reason(groups: &[HeldHoldGroup]) -> Option<String> {
     let (leading, rest) = groups.split_first()?;
     if rest.is_empty() {
         return Some(format!("hold by {}: {}", leading.paused_by, leading.reason));
@@ -752,11 +752,11 @@ pub(super) fn held_holds_audit_reason(groups: &[HeldHoldGroup]) -> Option<String
 }
 
 /// The cross-shard provenance summary of a resume, plus each shard's own row.
-pub(super) struct ResumeProvenance {
+pub struct ResumeProvenance {
     /// Reason of the longest-held (i.e. earliest-placed) released hold.
-    pub(super) released_reason: Option<String>,
+    pub released_reason: Option<String>,
     /// Operator who placed that same hold.
-    pub(super) released_paused_by: Option<String>,
+    pub released_paused_by: Option<String>,
     /// Every released hold, deduplicated by `(reason, operator)` and ordered
     /// longest-held first.
     ///
@@ -767,7 +767,7 @@ pub(super) struct ResumeProvenance {
     /// Per-shard detail for the HTTP response. The pause rows are already
     /// deleted, so this is the only surviving record of the other shards'
     /// operational counters.
-    pub(super) shards: Vec<Value>,
+    pub shards: Vec<Value>,
 }
 
 impl ResumeProvenance {
@@ -777,7 +777,7 @@ impl ResumeProvenance {
     /// Derived from the grouping rather than computed separately, so the flag
     /// and the audit rendering can never disagree about what "uniform" means.
     /// A fleet-wide no-op releases nothing and is trivially uniform.
-    pub(super) const fn uniform(&self) -> bool {
+    pub const fn uniform(&self) -> bool {
         self.released_groups.len() <= 1
     }
 }
@@ -790,7 +790,7 @@ impl ResumeProvenance {
 ///
 /// Only shards that actually released a hold carry provenance. A shard that was not paused returns
 /// `None`. So the summary and the grouping consider just those shards.
-pub(super) fn summarise_resume_provenance(
+pub fn summarise_resume_provenance(
     per_shard: &[(i32, ::autumn_harvest::queue_pause::ResumeOutcome)],
 ) -> ResumeProvenance {
     // Keyed by the hold's identity so shards sharing one incident collapse;
@@ -857,10 +857,7 @@ pub(super) fn summarise_resume_provenance(
 /// As a result, `error_summary` is non-`None` on a fully successful pause. That is deliberate.
 /// `status` (`STATUS_SUCCEEDED` / `STATUS_FAILED`) remains the outcome discriminator. The labelled
 /// prefixes keep a `reason:` context row from reading as a failure.
-pub(super) fn queue_pause_audit_context(
-    reason: Option<&str>,
-    partial: Option<&str>,
-) -> Option<String> {
+pub fn queue_pause_audit_context(reason: Option<&str>, partial: Option<&str>) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         parts.push(format!("reason: {reason}"));
@@ -887,7 +884,7 @@ pub(super) fn queue_pause_audit_context(
 /// operator for one incident. Its shard list is deliberately omitted there.
 /// With one `(reason, operator)` group there is nothing distinguishing to
 /// attribute, and the response already reports the counts.
-pub(super) fn resume_released_audit_reason(provenance: &ResumeProvenance) -> Option<String> {
+pub fn resume_released_audit_reason(provenance: &ResumeProvenance) -> Option<String> {
     released_holds_audit_reason(&provenance.released_groups)
 }
 

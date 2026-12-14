@@ -438,6 +438,7 @@ match rt.run_until_blocked(exec).await? {
     RunState::TimedOut(error)   => println!("timed out: {error}"),
     RunState::Terminated(reason) => println!("terminated: {reason}"),
     RunState::ContinuedAsNew(next) => println!("continued as new; drive {next}"),
+    RunState::Paused            => println!("paused; resume it, then drive it again"),
     RunState::InProgress        => {} // not returned by run_until_blocked
 }
 
@@ -593,6 +594,254 @@ when the body checks `is_cancelled()` before its next new command. A body
 parked on a signal with no check reports non-determinism. A Postgres history
 of the same shape does the same.
 
+### Pause and resume a run (issue #2938)
+
+`pause_workflow` holds a run, and `resume_workflow` releases it. The rules
+follow the Postgres `pause_workflow_execution` and
+`resume_workflow_execution`.
+
+```rust
+let paused = rt.pause_workflow(exec, Some("deploy freeze"), "ops")?;
+assert!(paused.newly_paused);
+// A paused run runs no cycle. A signal waits in the buffer.
+rt.send_signal(exec, "go", json!(1))?;
+let resumed = rt.resume_workflow(exec, "ops")?;
+assert!(resumed.newly_resumed);
+rt.run_until_blocked(exec).await?;
+```
+
+**Pause.** A pause appends `WorkflowExecutionPaused`, moves the run to
+`PAUSED` and stores `paused_at`, `pause_reason` and `pause_actor`. A blank
+actor becomes `anonymous`, and a blank reason is not stored. A reason over
+`MAX_PAUSE_REASON_LEN` characters returns `PauseReasonTooLong`. A repeat
+pause appends nothing and returns the first provenance with
+`newly_paused = false`. A terminal run returns `WorkflowNotRunning`, and a
+run with a pending cancel returns `PauseRefused`. An unknown id returns
+`ExecutionNotFound`.
+
+**Resume.** A resume appends `WorkflowExecutionResumed` and moves the run
+back to `RUNNING`. It shifts the open deadlines by the pause span: the run
+deadline, the `schedule_to_close` deadline of an open task, and the
+deadline of a pending external activity. The shift has the Postgres bound
+of 100 years. The pause held each pending task, so the start budget gets
+the credit of an activity or queue hold, and `run_at` moves with it. A
+task with no start deadline yet keeps the credit for its first claim. A
+task with no total deadline yet keeps the pause span the same way, because
+Postgres sets that deadline at the schedule and shifts it. A task that is
+not due yet does not move. A resume of a run that is not
+paused changes nothing and returns `newly_resumed = false`.
+
+**A paused run:**
+
+- runs no decision cycle. A drive returns `RunState::Paused`.
+- buffers each signal, also a signal from another run.
+- refuses an update with `WorkflowPaused`, as on Postgres.
+- accepts `cancel` and `terminate`. A cancel seals the run `CANCELLED` at
+  once, because the body cannot run its cleanup. Both clear the pause.
+- does not time out. Its deadline moves on at the resume.
+- takes `complete_external`, `fail_external` and
+  `extend_external_deadline`, as on Postgres. The deadline check of each
+  one adds the shift that a resume then gives. So paused time never times
+  out a token.
+- keeps its `workflow_id`, and counts toward its quota, its
+  `max_active_runs` and its schedule limit.
+- keeps a parent waiting, and takes a parent-close cascade.
+
+Replay skips both events, so a paused history replays on any backend.
+
+**The pause ceiling.** A pause longer than
+`max_workflow_pause_duration` resumes itself with the actor
+`auto-resume(timeout)`. The default is 24 hours, as on Postgres. Set it with
+`set_max_workflow_pause_duration`. A zero ceiling resumes a pause at the
+next drive, and a ceiling over 100 years never ends a pause.
+A drive pass resumes each expired pause, and `next_wake` reports the
+expiry.
+
+**One difference from Postgres.** A paused Postgres run holds only its
+workflow task. Its activities still run and its timers still fire. On this
+backend the activities and the timers run inside the cycle, so a paused run
+holds them too. A due timer fires at the first cycle after the resume.
+
+### Pause an activity type or a queue (issue #2938)
+
+`pause_activity` holds every pending task of one activity type, and
+`pause_queue` holds every pending activity task of one queue. The rules and
+the result types are those of the Postgres `activity_pause` and
+`queue_pause` modules.
+
+```rust
+let held = rt.pause_activity("charge_card", "vendor outage", "oncall")?;
+assert!(held.newly_paused);
+let released = rt.resume_activity("charge_card")?;
+assert!(released.newly_resumed);
+
+rt.pause_queue("payments", "processor outage", "oncall")?;
+rt.resume_queue("payments", "oncall")?;
+```
+
+**The hold.** A hold is a durable row that the claim reads, so it applies
+on every run and survives a reopen. A held task stays `PENDING` and spends
+no attempt. A task that already runs is not touched. Its start budget does
+not apply while it is held. Its `schedule_to_close` deadline still applies,
+so the drive times out a held task at that deadline. `next_wake` counts only
+that deadline for a held task. A held task with none is no wake.
+
+**Idempotency.** A repeat pause succeeds with `newly_paused = false` and
+keeps the first reason, actor and time. A resume of a name with no hold
+succeeds with `newly_resumed = false` and changes nothing.
+
+**Resume.** A resume deletes the hold and credits the held time to the
+start budget of each due task, as Postgres credits `scheduled_at`. A task
+scheduled before the hold keeps the wait it had before the hold. A task
+scheduled in the hold starts its budget at the resume. A task that is not
+due yet does not move. The credit also moves the due time `run_at`, as
+Postgres moves `scheduled_at`. So when an activity hold and a queue hold
+overlap, each resume credits the overlap, as on Postgres. But the second
+credit starts from the first, so a start deadline never passes the resume
+plus the budget. A task whose body was not registered yet has no start
+deadline. It keeps the credit, and its first claim adds it to the
+deadline. The resume returns the count of the credited tasks
+and the reason and actor of the hold that it ended.
+
+**The read.** `list_paused_activities` and `list_paused_queues` list each
+hold, oldest first, with the count of the tasks that it holds. A hold that
+holds no task is listed with `0`.
+
+**Validation.** A blank name, a name with surrounding whitespace and a name
+over 255 bytes return `InvalidPause`, as Postgres refuses them. A name is
+matched exactly, so a trim would hold a different name. A queue pause also
+refuses a blank reason.
+
+Neither call writes to the history, so a held run replays as if it never
+waited.
+
+**Two differences from Postgres.** This backend has one shard, so every
+hold is fleet-wide and `scope_shard_id` is `None`. A run has no task queue
+on this backend, so a queue hold holds activity tasks only. The decision
+cycles of a run on that queue keep going.
+
+### Reset a run
+
+`reset` forks a run at an event and seals the source. `preview_reset` runs
+the same checks and writes nothing. The request, the plan, the result and
+each refusal are the Postgres types from `autumn_harvest::reset_plan`, so
+both backends accept the same reset points.
+
+```rust
+use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
+
+let result = rt.reset(
+    exec,
+    WorkflowResetRequest {
+        reset_to_event_id: Some(4),
+        reset_point: None,
+        reason: "bad deploy".into(),
+        operator_id: "oncall".into(),
+        signal_reapply: ResetSignalReapplyPolicy::Buffer,
+        allow_terminal_source: false,
+    },
+)?;
+rt.run_until_blocked(result.new_exec_id).await?;
+```
+
+**The new run.** It has a new exec id and the same workflow id, input, memo,
+search attributes and admission keys. It copies the source events up to the
+reset point with the same `seq` values and the same bytes, then appends
+`WorkflowResetFork`. It starts at attempt 1, with no retry policy and no
+schedule. Its deadline counts from the reset. `start_source` is `reset`, and
+`start_source_ref` names the source.
+
+**The source.** It gets `WorkflowResetTerminated` as one more event and ends
+`TERMINATED` with the error `workflow reset to {new}: {reason}`. Its open
+tasks are cancelled and its unfired timers are removed. Its undelivered
+signals are marked delivered. With `Buffer`, each one is first copied to the
+new run with its arrival time and its key. The parent-close policy of each
+detached child applies, as on every terminal path. No stored event changes.
+
+**A reset of a fork.** A source with `start_source = fork` stays a fork. The
+new run also gets `WorkflowForked` with the effects mode of that fork, then
+the overrides of that fork, byte for byte. A new history at a history cap is
+refused, and the source is not sealed.
+
+**Refusals.** Each refusal is `SqliteError::Reset` and writes nothing:
+
+- A source that is not `RUNNING` or `PAUSED` is `TerminalSource`. The
+  `allow_terminal_source` opt-in also admits `FAILED`, `CANCELLED` and
+  `TIMED_OUT`. It is not on the wire. Batch reset and DAG retry set it.
+- A child run, an erased input and a run that holds a mutex each have their
+  own refusal. So does a fork whose lineage reaches an erased run or cannot
+  be walked.
+- A point with an open side effect is `InvalidPoint`, with the unresolved
+  side effects and the nearest valid points before and after it.
+
+The new history replays on the core `WorkflowReplayer`.
+
+### Batch operations
+
+The runtime serves the three Postgres batch operations. Each one takes the
+Postgres request type and answers with the Postgres texts and caps.
+
+**Batch reset.** `batch_reset` resets each run that a `BatchFilter` names,
+at one `ResetPoint`. The filter is that of the Postgres batch reset route.
+With no states it takes `RUNNING`, `PAUSED`, `FAILED`, `CANCELLED` and
+`TIMED_OUT`. Each run goes through the reset above, with
+`allow_terminal_source` set. A run that the reset refuses is a typed skip in
+its item, and the other runs go on. `preview` resolves each point and writes
+nothing. An empty filter and a cohort over `BATCH_RESET_MAX_COHORT` are
+`SqliteError::InvalidBatch`.
+
+```rust
+use autumn_harvest::batch::BatchFilter;
+use autumn_harvest::reset_plan::{ResetPoint, ResetSignalReapplyPolicy};
+use autumn_harvest_sqlite::BatchResetRequest;
+
+let report = rt.batch_reset(&BatchResetRequest {
+    filter: BatchFilter {
+        workflow_name: Some("checkout".into()),
+        ..BatchFilter::default()
+    },
+    reset_point: ResetPoint::EventId { event_id: 4 },
+    reason: "bad deploy".into(),
+    operator_id: "oncall".into(),
+    signal_reapply: ResetSignalReapplyPolicy::Buffer,
+    preview: false,
+})?;
+```
+
+**Batch jobs.** `submit_batch_job` stores a job that cancels, terminates
+or signals each run that its filter names. A key that a job already holds
+returns that job. Each drive pass dispatches one chunk of
+`DEFAULT_BATCH_CONCURRENCY` runs of each open job, so a large job cannot
+hold the single writer. The job row keeps the processed ids, so a reopened
+file resumes the job. The failure of one run counts as `failed` with its
+reason, and the job goes on. An open job wakes the file.
+
+- With no states, a terminate takes each run that is not sealed. A cancel
+  or a signal takes `RUNNING` and `PAUSED`.
+- A cancel of a cancelled run and a terminate of a terminal run are
+  successes, as on Postgres.
+- `batch_job`, `list_batch_jobs`, `count_batch_targets` and
+  `sample_batch_targets` are the reads of the management routes. The list
+  clamps its limit to 1 to 200.
+
+**Batch start.** `batch_start` takes the body of the Postgres
+`POST /workflows/batch_start` route, at most 1000 items. A bad item fails
+the Postgres pre-validation with its Postgres text. Each item starts under
+`AllowDuplicate`, and an item that finds an open run reports it as a
+rejection that names the run. A best-effort item of a throttled type can
+defer. A fresh start of a debounced type is refused. Each run that a batch
+creates records `batch` as its start source.
+
+An atomic batch starts its items in one transaction, so a failure starts
+nothing. Postgres commits the items before the failure, and reports them.
+An item that sets `priority`, `fairness_key` or `context_headers` is
+rejected, as the start route refuses the same fields.
+
+The plugin serves the management routes of the three operations, with the
+Postgres bodies and audit rows. See the route table in
+[`sqlite-plugin.md`](sqlite-plugin.md#the-management-api). Each new history
+replays on the core `WorkflowReplayer`.
+
 ### Long-lived runs: `continue_as_new` and the history caps (issue #2023)
 
 Each decision reloads and replays the whole history. A loop workflow, such as
@@ -617,6 +866,18 @@ later signals to the successor, because the old run is terminal.
 `continue_as_new` bounds the replay cost of a run, not the database size. Each
 sealed run keeps its history in the file until `purge_terminal` removes it
 (see [Schedules, retention and the append-only guard](#schedules-retention-and-the-append-only-guard-issue-2031)).
+
+`ctx.continue_as_new_as_type(target, input)` starts a successor of another
+type. The rules are the Postgres ones:
+
+- The successor is a run of `target`, with the same `workflow_id`. The
+  hand-off event names `target`, and `successor(old)` links the two runs.
+- The successor takes the timeout, the retry policy and the admission keys
+  of `target`. A same-type successor keeps those of its predecessor. Both
+  are exempt from the quota.
+- The run fails, and starts no successor, when `target` is blank, is a DAG
+  or has no handler. It also fails when another run holds the key of
+  `target`, or when the input is over the cap of `target`.
 
 `outcome()` of the old run is `ExecutionOutcome::Terminated("CONTINUED_AS_NEW")`.
 `successor(old)` returns the successor id without a drive.
@@ -663,10 +924,10 @@ ends, for any reason, releases every lock and queue place that it holds.
 No step wakes a waiter. `run_until_idle` and `poll_once` drive it again, and
 a release counts as progress, so `run_until_idle` makes one more pass. A held
 lock survives a reopen. An acquire must be the only awaitable in its batch,
-as on Postgres. Another awaitable beside it ends the run `FAILED`. This
-backend also rejects a cancellable timer await beside an acquire, which
-Postgres accepts. A timer that fires first would break the replay of the
-grant.
+as on Postgres. Another awaitable beside it ends the run `FAILED`. A
+cancellable timer await beside an acquire is bookkeeping, as on Postgres.
+A run that waits for a key fires no timer. So `MutexGranted` comes before
+each `TimerFired` of that run, and the replay of the grant holds.
 
 **Local activities.** Register a `#[activity(local = true)]` fn as usual.
 `ctx.execute_local_activity` then appends `LocalActivityScheduled` and runs
@@ -688,8 +949,9 @@ attempt. Some limits apply:
   durable command shares a batch with the local activity, and the run ends
   `FAILED`.
 - A local activity cannot share a batch with a durable awaitable, as on
-  Postgres (issue #950). This backend also rejects a second local activity
-  in one batch. Such a batch ends the run `FAILED`.
+  Postgres (issue #950). Such a batch ends the run `FAILED`. A batch with
+  two local activities runs the first one. The second one runs on the next
+  cycle, as on Postgres.
 
 **Execution timeout.** `#[workflow(execution_timeout = "30s")]` stores a
 deadline at start, from the runtime clock. Each cycle checks it first, and again after the body runs. The deadline
@@ -743,14 +1005,63 @@ loop {
 - One transaction checks the overlap, starts the run and moves the slot. A
   crash cannot start a slot twice. The run of a slot has the `workflow_id`
   `sched:<workflow>:<slot seconds>`.
-- Catch-up is off. After a gap, a schedule fires one run, then counts its
-  next slot from now.
+- Catch-up follows `catchup_policy`, as on Postgres. `SkipAll` fires one
+  run after a gap, then counts its next slot from now. `MostRecent` fires
+  the last missed slot. `Window` fires the missed slots inside its window,
+  and `Unbounded` fires each missed slot. The schedule and the decision
+  log record the slots that a plan drops.
 - `Skip` drops a slot while `max_active_runs` runs are active. A
   `RUNNING` run counts when its type or its schedule is the schedule
   name, as on Postgres (issue #2951). So a run that `start_workflow`
   started counts. A continue-as-new or retry successor counts. A run past its
   deadline, or with a pending cancel, does not: Postgres has already ended
   it. `AllowAll` starts a run for every slot.
+- `BufferOne` and `BufferAll` keep a slot that has no room. The next pass
+  starts it once a run ends. `BufferAll` keeps at most `buffer_all_max`
+  slots. `CancelOther` asks the oldest run to cancel, and `TerminateOther`
+  ends it at once. Then the slot starts. A run that a manual trigger
+  started is never a target, as on Postgres.
+- `jitter` delays each fire by a stable offset inside its window, as on
+  Postgres. A five-field cron gets 10 s by default. The offset seed is the
+  schedule id of this backend, so a slot gets another offset than on
+  Postgres.
+- A `calendar` filters the fire dates, and `skip_policy` says what a fire
+  on an excluded date does. Each open adds the missing built-in calendars
+  `weekends-off`, `us-federal-holidays` and `nyse`.
+- `end_at` and `max_runs` end the schedule. An upsert with wider bounds
+  opens it again. A manual trigger spends a slot of `max_runs`, held or
+  not. Past either bound, `trigger_schedule` returns `Exhausted` and starts
+  no run, as on Postgres.
+- `consecutive_failure_limit` pauses the schedule after that many failed
+  runs in a row. A completed run resets the count. `resume_schedule`
+  clears the pause.
+- The schedule `retry_policy` wins over the type policy for each of its
+  runs. A manual trigger run takes it too.
+- A schedule whose `dag_name` is not registered parks. It records a
+  `dag_not_registered` decision and fires no more, as on Postgres.
+- `schedule_decisions` reads the decision log, newest first. The reason
+  codes are the Postgres codes.
+- Each run of a schedule records its origin, `scheduled`, `backfill` or
+  `manual_trigger`, and the slot it fired for, as on Postgres. A
+  continue-as-new and a retry keep both. `schedule_runs` lists the runs,
+  newest slot first, with the Postgres filters and keyset cursor.
+  `schedule_run_summary` counts the `scheduled` runs by state. Only a
+  `scheduled` run counts against the failure limit.
+- `backfill_schedule` starts the runs of planned past slots, as the
+  Postgres backfill route does. The caller plans the slots. Each slot
+  passes the run budget, the run limit and the start throttle, in the
+  Postgres order. A slot with a run in any state is skipped. A dry run
+  starts nothing. Each backfill adds one row to the backfill log, and
+  `last_backfills` reads the newest row of each schedule.
+- `set_schedule_override` stores an operator override. It wins over the
+  code value and survives a reopen. It can set each field that a Postgres
+  override sets, except `queue_name` (#2948). A JSON `null` on a nullable
+  field, such as `calendar` or `max_runs`, clears the code value. The stored
+  jitter is whole seconds, as on Postgres. `clear_schedule_override`
+  restores the code value.
+- An upsert or an override keeps the buffered slots only under a buffer
+  policy with the same spec. It keeps the oldest slots up to the new cap,
+  as the Postgres update does.
 - `run_until_idle` fires on its first pass only. So a slow pass cannot meet
   new slots without end. The next call fires them.
 - `pause_schedule` stops the fires. `resume_schedule` counts the next slot
@@ -762,18 +1073,13 @@ loop {
   Register each workflow before you poll, or call `delete_schedule` when
   you remove one. Any other fire error, such as a failed write, is
   returned after the pass, as a run's error is.
-- `jitter` is ignored. Postgres spreads the fires with it, so this is a
-  gap. Issue #2940 ports it.
-- Each other field this backend cannot honor is rejected with
-  `SqliteError::Unsupported("WorkflowSchedule.<field> — ...")`: `catchup`,
-  a `catchup_policy` other than `SkipAll`, the buffer and cancel overlap
-  policies, `calendar`, `end_at`, `max_runs`, `consecutive_failure_limit`,
-  `retry_policy`, `execution_timeout`, `chain_execution_timeout`,
-  `all_writable_shards`, a `dag_name` that differs from the
-  `workflow_name`, and a `queue_name` other than `default`. Issue #2940
-  ports these fields, except two. Issue #2949 ports `all_writable_shards`,
-  and issue #2948 ports `queue_name`. A `dag_name` equal to the `workflow_name` fires a
-  registered DAG ([§9b](#9b-dags)).
+- `execution_timeout` and `chain_execution_timeout` are accepted and
+  inert, as on Postgres. A run takes the deadlines of its type.
+- Two fields are rejected with
+  `SqliteError::Unsupported("WorkflowSchedule.<field> — ...")`:
+  `all_writable_shards` and a `queue_name` other than `default`. Issue
+  #2949 ports `all_writable_shards`, and issue #2948 ports `queue_name`. A
+  `dag_name` fires a registered DAG ([§9b](#9b-dags)).
 
 **Retention.** `purge_terminal(older_than)` removes each terminal run closed
 more than `older_than` ago, with its events, tasks, timers, signals,
@@ -1376,15 +1682,16 @@ rt.run_until_blocked(exec).await?;
   A trigger never installs the cadence of a scheduled DAG, so a tenant file
   gets no recurring runs from it. An unknown DAG is
   `SqliteError::UnknownDag`.
-- A `WorkflowSchedule` with a `dag_name` fires the DAG. Its `workflow_name`
-  must be the DAG name, and the DAG must be registered.
+- A `WorkflowSchedule` with a `dag_name` fires while the DAG is
+  registered. An unregistered DAG parks the schedule, as on Postgres.
 
 The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
 `#[dag]` in an app on this backend always lowers.
 
-Two DAG operations are still missing: the DAG schedule override
-(`PATCH /dags/{dag_name}`, #2940) and a retry from a node, which needs reset
-(#2939).
+The plugin serves a retry from a node,
+`POST /dags/{dag_name}/runs/{run_exec_id}/retry`. It forks the failed run
+through the reset above, with the Postgres plan and texts. The DAG schedule
+override (`PATCH /dags/{dag_name}`) is still missing (#2940).
 
 ---
 
@@ -1594,13 +1901,10 @@ silently dropped. A workflow reaching one of these surfaces
 `SqliteError::Unsupported` (or a setup-time panic at registration) naming the
 specific command/feature. The run then ends `FAILED` (see below):
 
-- A **continue-as-new to a different type** (`continue_as_new_as_type`).
-  The token is `ContinueAsNew.new_workflow_type`. A same-type
-  `continue_as_new` is supported (see [§7](#7-the-drive-model)).
 - **A batch that breaks a solo rule**: a mutex acquire or an external
   activity beside another awaitable, or a local activity beside a durable
-  awaitable or a second local activity. The token is `AcquireMutex`,
-  `ScheduleExternalActivity` or `RunLocalActivity`.
+  awaitable. The token is `AcquireMutex`, `ScheduleExternalActivity` or
+  `RunLocalActivity`. Postgres refuses the same batches.
 
 Search attributes are supported since issue #2027. See
 [§8](#list-describe-and-search-attributes-issue-2027).
@@ -1612,7 +1916,7 @@ transaction, with a typed `WorkflowFailed` event:
 | Field | Value |
 |---|---|
 | `error_type` | `"UnsupportedFeature"` (`UNSUPPORTED_FEATURE_ERROR_TYPE`) |
-| `details` | `{"feature": "<stable token>", "message": "<full text>"}`. The token is a command or field name, such as `RunLocalActivity` or `ContinueAsNew.new_workflow_type`. |
+| `details` | `{"feature": "<stable token>", "message": "<full text>"}`. The token is a command or field name, such as `RunLocalActivity` or `AcquireMutex`. |
 | `non_retryable` | `true` |
 | `error` | The `SqliteError::Unsupported` message |
 
@@ -1645,14 +1949,10 @@ implementation does not ship. The silent gaps follow the list.
 
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
-- Pause and resume of a run, an activity type and a queue: #2938.
-- Reset, fork and batch operations: #2939.
-- The schedule fields that `upsert_schedule` refuses, and the schedule
-  routes that answer `501`: #2940. A schedule `queue_name` is #2948, and
-  `all_writable_shards` is #2949.
+- The fork and rerun routes, which answer `501`: #2939.
+- A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
+  #2949.
 - The management routes that answer `501`: #2941.
-- A continue-as-new to a different type: #2943.
-- The batch shapes above that Postgres accepts: #2944.
 - A payload store, the codec envelope, the fan-out result writer, erasure
   and key rotation: #2945.
 - The SLA scanner and the observability options: #2946.
@@ -1661,9 +1961,8 @@ implementation does not ship. The silent gaps follow the list.
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.
 
-The silent gaps have issues too. `#[workflow(sla)]` (#2946), a code
-schedule's `jitter` (#2940) and an activity's `default_queue` routing
-(#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
+The silent gaps have issues too. `#[workflow(sla)]` (#2946) and an
+activity's `default_queue` routing (#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the

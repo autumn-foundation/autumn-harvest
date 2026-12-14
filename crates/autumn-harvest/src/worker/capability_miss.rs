@@ -1045,11 +1045,10 @@ pub(super) fn continue_as_new_target_capability_miss(
 /// capable peer will redo.
 ///
 /// Checks **every** `RunLocalActivity` in the batch, not just the first.
-/// [`extract_run_local_activity`] keeps the *last* one, so a first-only check
-/// would wave through exactly the command about to run. A batch this worker
-/// cannot finish is one it should not start, whichever command the extractor
-/// picks. The extras it flags are ones a later re-drive of the same batch
-/// would reach anyway.
+/// [`extract_run_local_activity`] runs the first one, and the body emits each
+/// later one on a later cycle. A batch this worker cannot finish is one it
+/// should not start. So the check flags a later local now, not one cycle
+/// later.
 ///
 /// [`extract_run_local_activity`]: super::extract::extract_run_local_activity
 pub(super) fn missing_local_activity_handler<'a>(

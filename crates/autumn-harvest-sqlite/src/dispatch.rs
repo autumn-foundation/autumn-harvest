@@ -580,7 +580,10 @@ mod tests {
             session_worker_id: None,
             schedule_to_start_at: start_by,
             reclaims: 0,
+            start_credit_ms: 0,
+            close_credit_ms: 0,
             dispatch,
+            held: false,
         }
     }
 

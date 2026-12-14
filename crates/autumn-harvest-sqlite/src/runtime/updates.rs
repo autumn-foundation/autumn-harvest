@@ -45,6 +45,7 @@ impl SqliteRuntime {
     ///
     /// - [`SqliteError::ExecutionNotFound`] for an unknown id.
     /// - [`SqliteError::WorkflowNotRunning`] for a terminal run.
+    /// - [`SqliteError::WorkflowPaused`] for a `PAUSED` run.
     /// - [`SqliteError::UnknownWorkflow`] if the workflow is not registered.
     /// - [`SqliteError::PayloadTooDeep`] if `input` nests past
     ///   [`MAX_PAYLOAD_DEPTH`](crate::MAX_PAYLOAD_DEPTH).
@@ -102,6 +103,11 @@ impl SqliteRuntime {
     ) -> SqliteResult<AdmittedUpdate> {
         self.seal_if_overdue(exec)?;
         refuse_unless_running(&self.conn, exec)?;
+        // An update can change the workflow state, so a pause refuses it and
+        // does not queue it, as on Postgres.
+        if store::execution_state(&self.conn, exec)? == crate::pause::PAUSED_STATE {
+            return Err(SqliteError::WorkflowPaused { execution_id: exec });
+        }
         check_depth("update_input", &input)?;
         let workflow_name = store::workflow_name_of(&self.conn, exec)?;
         let handler = *self

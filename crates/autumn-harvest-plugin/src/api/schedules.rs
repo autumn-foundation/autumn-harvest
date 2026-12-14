@@ -415,7 +415,11 @@ pub(super) const fn resolve_not_found_outcome(
 
 /// Validate the state/origin vocabularies up front so a typo is a `400`, not a
 /// silently-empty match.
-fn validate_run_filters(params: &schedule_runs::ScheduleRunsParams) -> Result<(), AutumnError> {
+///
+/// # Errors
+///
+/// Returns a `400` that names the first unknown value.
+pub fn validate_run_filters(params: &schedule_runs::ScheduleRunsParams) -> Result<(), AutumnError> {
     const KNOWN_ORIGINS: [&str; 3] = [
         autumn_harvest::execution::ORIGIN_SCHEDULED,
         autumn_harvest::execution::ORIGIN_BACKFILL,

@@ -267,6 +267,13 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::ops::routes(flags))
         .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
+        .merge(super::pause::routes(flags))
+        .merge(super::reset::routes())
+        .merge(super::batch::routes(flags))
+        .merge(super::calendars::routes(flags))
+        .merge(super::schedule_history::routes(flags))
+        .merge(super::schedule_forecast::routes())
+        .merge(super::schedule_backfill::routes())
         .merge(super::ui::routes())
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
@@ -402,10 +409,14 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::QueryNotFound { .. }
         | SqliteError::UpdateHandlerNotFound { .. }
         | SqliteError::ScheduleNotFound(_)
+        | SqliteError::CalendarNotFound(_)
         | SqliteError::UnknownDag(_) => AutumnError::not_found_msg(message),
         // A paused DAG schedule or a full run limit is a `409` on Postgres.
         SqliteError::AlreadyExists { .. }
         | SqliteError::WorkflowNotRunning { .. }
+        | SqliteError::WorkflowPaused { .. }
+        | SqliteError::PauseRefused { .. }
+        | SqliteError::CalendarExists(_)
         | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
@@ -420,6 +431,10 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::NonDeterministic { .. }
         | SqliteError::RetryChainTooDeep { .. }
         | SqliteError::DeferrableStart { .. }
+        | SqliteError::PauseReasonTooLong { .. }
+        | SqliteError::InvalidPause(_)
+        | SqliteError::InvalidBatch(_)
+        | SqliteError::BuiltInCalendar(_)
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
         // A route with no flat body answers a quota refusal with this 429
         // shape, as Postgres does.
@@ -438,7 +453,7 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
             details.insert("current".to_owned(), vec![current.to_string()]);
             AutumnError::validation(details).with_status(StatusCode::TOO_MANY_REQUESTS)
         }
-        SqliteError::PayloadTooLarge { .. } => {
+        SqliteError::PayloadTooLarge { .. } | SqliteError::BatchTooLarge(_) => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::PAYLOAD_TOO_LARGE)
         }
         SqliteError::UpdateRejected { .. }

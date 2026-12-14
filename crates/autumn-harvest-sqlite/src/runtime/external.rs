@@ -97,9 +97,12 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         // An overdue run ends first. Its terminal setter cancels the token.
         self.seal_if_overdue_at(task.exec, now)?;
-        if store::execution_state(&self.conn, task.exec)? != "RUNNING" {
+        // A paused run still takes the result, as on Postgres. Its next
+        // cycle after the resume reads it.
+        if !crate::pause::is_live(&store::execution_state(&self.conn, task.exec)?) {
             return Ok(false);
         }
+        let task = self.with_pause_shift(task, now)?;
         let event = event(task.activity_id);
         let (policy, start_bytes, workflow_type) = self.external_caps(task.exec, &event)?;
         let caps = CapCheck {
@@ -120,6 +123,21 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         Ok(settled)
+    }
+
+    /// `task` with the deadline that a resume at `now` gives.
+    ///
+    /// Paused time does not count against the deadline, as on Postgres. So a
+    /// deadline check in a pause gives the answer that it gives after a
+    /// resume at the same time.
+    fn with_pause_shift(
+        &self,
+        mut task: external_task::Task,
+        now: i64,
+    ) -> SqliteResult<external_task::Task> {
+        let shift = self.pending_pause_shift_ms(task.exec, now)?;
+        task.deadline_at = task.deadline_at.saturating_add(shift);
+        Ok(task)
     }
 
     /// The caps of a write outside a drive that appends `event` to `exec`.
@@ -187,6 +205,7 @@ impl SqliteRuntime {
         }
         let now = (self.now_fn)().as_millisecond();
         self.refuse_past_deadline(task.exec, now)?;
+        let task = self.with_pause_shift(task, now)?;
         let deadline_at = now.saturating_add(duration_to_millis_saturating(extend_by));
         let (policy, start_bytes, workflow_type) =
             self.external_caps(task.exec, &external_task::extended_event(token, &task))?;

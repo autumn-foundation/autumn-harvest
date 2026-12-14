@@ -26,7 +26,9 @@ use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-use crate::compare::{Execution, Outcome, Run, children, event_type};
+use crate::compare::{
+    Execution, Outcome, Run, chain_role, children, event_type, successor_workflow,
+};
 use crate::scenario::{Scenario, Step};
 
 /// The longest a script step or the final wait may take.
@@ -454,18 +456,12 @@ async fn executions_of(
     chain: &[ExecutionId],
     workflow: &str,
 ) -> Vec<(ExecutionId, String, String)> {
-    let mut ids: Vec<(ExecutionId, String, String)> = chain
-        .iter()
-        .enumerate()
-        .map(|(i, id)| {
-            let role = if i == 0 {
-                "root".to_owned()
-            } else {
-                format!("successor {i}")
-            };
-            (*id, role, workflow.to_owned())
-        })
-        .collect();
+    let mut ids: Vec<(ExecutionId, String, String)> = Vec::new();
+    let mut current = workflow.to_owned();
+    for (i, id) in chain.iter().enumerate() {
+        ids.push((*id, chain_role(i), current.clone()));
+        current = successor_workflow(&history(conn, *id).await, &current);
+    }
     let mut next = 0;
     while next < ids.len() {
         for (child, child_workflow) in children(&history(conn, ids[next].0).await) {

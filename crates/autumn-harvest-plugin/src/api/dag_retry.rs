@@ -247,7 +247,7 @@ impl DagRetryFailure {
 
     /// Map back to the exact HTTP response bodies (preserving the shipped wire contract
     /// byte-for-byte).
-    fn into_http_response(self) -> axum::response::Response {
+    pub fn into_http_response(self) -> axum::response::Response {
         use axum::response::IntoResponse as _;
         match self {
             Self::BadRequest(message) => (

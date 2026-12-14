@@ -431,6 +431,11 @@ flowchart LR
 - **Worker labels.** `WorkerConfig::labels` are the labels of each file. An
   activity with `requires` runs only when they meet it. See
   [the backend guide](sqlite-backend.md#activity-dispatch-options).
+- **Pause ceiling.** `WorkerConfig::max_workflow_pause_duration` is the
+  longest pause of a run in each file. A longer pause resumes itself, as on
+  Postgres. `HarvestSqlite::pause_workflow` and `resume_workflow` pause and
+  resume a run from app code. See
+  [the backend guide](sqlite-backend.md#pause-and-resume-a-run-issue-2938).
 
 ## App state in activities
 
@@ -639,8 +644,17 @@ stores, so it can be a subset of the Postgres body.
 | `POST /admin/schedules/{id}/pause`, `/resume` | |
 | `POST /admin/schedules/{id}/trigger` | admin only. `?force=true` triggers a paused schedule |
 | `GET /admin/retention`, `POST /admin/retention/run-now` | admin only. [Retention](#schedules-and-retention) |
+| `POST /workflows/{id}/pause`, `/resume` | admin only. Optional `reason` on a pause. Also by-id. See [Pause routes](#pause-routes) |
+| `POST /activities/{activity_name}/pause`, `/resume` | admin only. Optional `reason` and `actor` on a pause |
+| `POST /admin/queues/{queue_name}/pause`, `/resume` | admin only. A pause needs a `reason`. `shard_id` takes only `0` |
+| `GET /admin/queues/paused` | |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
+| `POST /workflows/{id}/reset` | `?dry_run=true` answers the plan. See [Reset and batch routes](#reset-and-batch-routes) |
+| `POST /workflows/batch_reset`, `/workflows/batch_start` | admin only |
+| `GET /batch-operations`, `GET /batch-operations/{id}` | `status`, `action`, `limit` |
+| `POST /batch-operations` | admin only. `dry_run` answers the preview. `idempotency_key` names one job |
+| `POST /dags/{dag_name}/runs/{run_exec_id}/retry` | `from_nodes`, `reason`, `operator_id`, `dry_run` |
 
 `GET /workflows/{id}/result` follows the Postgres polling contract. A run
 that is not terminal answers `204` with `Retry-After: 1`. A terminal run
@@ -675,6 +689,58 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Reset and batch routes
+
+Each route answers the Postgres body, status codes and texts, and writes
+the Postgres audit row. The bodies and the error maps are the Postgres
+types and helpers, so the field set cannot drift.
+
+- A reset answers `201` with the new run. A dry run answers `200` with the
+  plan and writes no audit row. An invalid reset point answers `400` with
+  the unresolved side effects and the nearest valid points.
+- A batch reset and a batch operation preview read `status: "complete"`.
+  One file is one shard, so a preview names shard `0`.
+- A batch start answers `200` with each item result. An atomic batch with a
+  bad item answers `409` and starts nothing. An atomic start that fails
+  later also starts nothing, unlike Postgres. See
+  [Batch operations](sqlite-backend.md#batch-operations).
+- A batch operation answers `202` with its job id. A drive pass then runs
+  one chunk of each open job.
+- A DAG retry forks a `FAILED`, `CANCELLED` or `TIMED_OUT` run of the DAG
+  at its failed node. It answers `201` with the new run. Its audit row
+  names shard `0`, as each hold row of this backend does.
+
+The audit store is a second connection to the Harvest file. So an audit row
+commits after the write that it records, and a failed audit write never
+fails the route. The Postgres reset route answers `503` when it cannot
+write its success row.
+
+### Pause routes
+
+Each pause route answers the Postgres body and writes the Postgres audit
+row. The answers come from the provenance and audit helpers of the
+Postgres routes, so the field set cannot drift. One file is one shard, so
+each hold answer reads `status: "complete"` and names shard `0`.
+
+- A workflow pause returns `200` with the run state and its provenance. A
+  repeat pause returns the first provenance with `newly_paused: false`. A
+  reason over 500 characters is a `400`. A terminal run is a `409`.
+- A resume of a run that is not paused returns `200` with
+  `newly_resumed: false` and `pause_duration_secs: 0.0`.
+- A pause or resume of a `FAILED` run with a live retry acts on the retry.
+- A by-id call names the resolved run in `X-Harvest-Execution-Id`. A
+  failed resolution writes one failed audit row on the `name/id` target.
+- An activity pause without a reason stores the Postgres default reason.
+  A body `actor` labels the hold, and the audit row keeps the caller. A
+  registered local activity takes no task, so its pause is a `400`.
+- A queue pause with `shard_id: 0` holds the whole file, so
+  `scope_shard_id` reads `null`. Any other shard is the Postgres `400`.
+- A queue hold holds activity tasks only. A run has no task queue on this
+  backend, so its decision cycles keep going.
+
+The rules of each hold are in
+[the backend guide](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
 
 ### Admission views
 
@@ -775,16 +841,32 @@ HarvestPlugin::new()
   as on Postgres. The run counts against the next slot. Its
   `workflow_id` is `manual-<workflow name>-<millis>-<nonce>`. Postgres puts
   the schedule id where this backend puts the workflow name.
-- **Supported fields.** A cron or interval expression with its time zone,
-  `input`, `paused`, `max_active_runs`, and the `skip` and `allow_all`
-  overlap policies. Each other field is a `400` that names it, unless it has
-  the value that `GET` shows, such as `catchup: false` or `jitter_secs: 0`.
-  Catch-up is always off. The engine ignores the jitter of a code schedule,
-  because one writer has no fleet to spread. The admin routes refuse a
-  `jitter_secs` above zero.
-- **Not ported.** Backfill, `/runs`, `/decisions`, `/preview` and the
-  [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) answer
-  `501`.
+- **Fields.** A create and a `PATCH` take each field of the Postgres body,
+  with the same validation and the same `400` messages. That includes
+  `catchup`, `jitter_secs`, `calendar`, `skip_policy`, `end_at`,
+  `max_runs`, `catchup_policy` and `retry_policy`. A calendar must exist,
+  as on Postgres. A `queue_name` other than `default` is a `400` that names
+  it (#2948). An API schedule gets the default jitter, as on Postgres.
+- **Calendars.** `/calendars` lists, creates, replaces and deletes named
+  calendars, with the Postgres status codes. Each write needs harvest
+  admin. A built-in calendar cannot be deleted.
+- **Decisions.** `/admin/schedules/decisions` and
+  `/admin/schedules/{id}/decisions` read the tick decision log, newest
+  first, with the Postgres filters. Each row names shard `0`.
+- **Preview and herd.** `/admin/schedules/{id}/preview`,
+  `POST /admin/schedules/preview` and the
+  [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) run
+  the Postgres projection over the stored rows. The tick seeds its jitter
+  with the schedule `{id}`, so a preview shows the times at which it fires.
+- **Run history.** `/admin/schedules/{id}/runs` lists the runs of a
+  schedule with their origin and slot, with the Postgres filters, cursor
+  and merge. It needs harvest admin. The summary counts the `scheduled`
+  runs only.
+- **Backfill.** `POST /admin/schedules/{id}/backfill` takes the Postgres
+  body and answers in the Postgres shape, with the same refusals. The
+  Postgres planner plans the slots. Each run records the `backfill`
+  origin. Each backfill adds an audit row and a log row. The schedule
+  routes show the newest log row as `last_backfill`.
 
 A tenant driver fires the schedules that its own file stores. Only the
 control Harvest gets the code schedules.
@@ -1035,7 +1117,8 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions` and `labels`, `load_shed`, `ramp_guard`,
+`max_concurrent_sessions`, `labels` and `max_workflow_pause_duration`,
+`load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
