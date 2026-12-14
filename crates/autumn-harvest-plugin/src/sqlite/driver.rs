@@ -1438,6 +1438,29 @@ mod tests {
         assert!(runtime.worker_labels().is_empty(), "the default is none");
     }
 
+    /// The open passes the pause ceiling of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_pause_ceiling() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            max_workflow_pause_duration: Duration::from_secs(90),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(
+            runtime.max_workflow_pause_duration(),
+            Duration::from_secs(90)
+        );
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.max_workflow_pause_duration(),
+            autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            "the default is the Postgres default"
+        );
+    }
+
     /// Each open of one registry hosts its sessions under one worker id.
     /// So a reopen in the same process keeps each live session.
     #[test]
