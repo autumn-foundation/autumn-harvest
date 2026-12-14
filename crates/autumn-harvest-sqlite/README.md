@@ -171,7 +171,9 @@ A complete, runnable version is in
   policies, jitter and calendars. An operator override can set each field
   that a Postgres override sets, except `queue_name`. `create_calendar`,
   `replace_calendar_exclusions` and `delete_calendar` manage the named
-  calendars, under the Postgres rules.
+  calendars, under the Postgres rules. `schedule_runs` lists the runs of a
+  schedule with their origin and slot. `backfill_schedule` starts the runs
+  of planned past slots, as the Postgres backfill route does.
   `purge_terminal(older_than)`
   removes old terminal runs and keeps live ones. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue

@@ -273,6 +273,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::calendars::routes(flags))
         .merge(super::schedule_history::routes(flags))
         .merge(super::schedule_forecast::routes())
+        .merge(super::schedule_backfill::routes())
         .merge(super::ui::routes())
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.

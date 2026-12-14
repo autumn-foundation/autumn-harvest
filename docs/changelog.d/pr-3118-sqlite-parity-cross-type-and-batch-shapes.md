@@ -84,9 +84,15 @@ projection, so both backends share it. `SqliteRuntime` gains
 `list_calendars`, `calendar`, `create_calendar`,
 `replace_calendar_exclusions`, `delete_calendar` and
 `list_schedule_decisions`. `ScheduleSummary` gains `config`, the stored
-spec.
+spec. The plugin also serves `/admin/schedules/{id}/runs` and
+`POST /admin/schedules/{id}/backfill`, and each schedule entry shows
+`last_backfill`. Each SQLite run of a schedule records its origin and its
+slot in two new columns of `harvest_executions`, which an old file gains on
+open. `SqliteRuntime` gains `schedule_runs`, `schedule_run_summary`,
+`backfill_schedule` and `last_backfills`, over the new
+`harvest_backfill_log` table.
 
-No new `WorkflowEvent` variant and no migration. The conformance rule N7
+No new `WorkflowEvent` variant and no Postgres migration. The conformance rule N7
 masks the `lock_seq` of a `MutexGranted`, because Postgres takes it from one
 sequence for the whole database.
 
@@ -105,4 +111,7 @@ plugin test `crates/autumn-harvest-plugin/tests/sqlite_plugin/reset_parity.rs`
 covers the reset and batch routes, and each new run there replays on the
 core replayer. `schedule_calendars.rs` and `schedule_decision_log.rs` in
 the SQLite integration tests cover the calendars and the decision filter.
+`schedule_runs.rs` and `schedule_backfill.rs` there cover the run history
+and the backfill, and each backfilled history replays on the core
+replayer.
 The plugin test `schedule_routes_parity.rs` covers the schedule routes.

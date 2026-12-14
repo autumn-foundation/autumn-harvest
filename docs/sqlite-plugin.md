@@ -862,7 +862,11 @@ HarvestPlugin::new()
   schedule with their origin and slot, with the Postgres filters, cursor
   and merge. It needs harvest admin. The summary counts the `scheduled`
   runs only.
-- **Not ported.** Backfill answers `501` (#2940).
+- **Backfill.** `POST /admin/schedules/{id}/backfill` takes the Postgres
+  body and answers in the Postgres shape, with the same refusals. The
+  Postgres planner plans the slots. Each run records the `backfill`
+  origin. Each backfill adds an audit row and a log row. The schedule
+  routes show the newest log row as `last_backfill`.
 
 A tenant driver fires the schedules that its own file stores. Only the
 control Harvest gets the code schedules.

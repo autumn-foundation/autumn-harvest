@@ -128,7 +128,7 @@ pub(crate) use awaitables::{WorkflowAwaitablesResponse, build_awaitables_report}
 #[cfg(feature = "sqlite")]
 pub(crate) use awaitables::{classify_replayed_wait_set, enrich_activity_deadlines};
 #[cfg(feature = "sqlite")]
-pub(crate) use backfill::parse_schedule_expr_with_tz;
+pub(crate) use backfill::{BackfillShardFailure, parse_schedule_expr_with_tz};
 pub(crate) use backfill::{
     ScheduleBackfillRequest, ScheduleBackfillResponse, schedule_backfill_inner,
 };
@@ -220,7 +220,7 @@ pub(crate) use reset_fork::reset_error_response;
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;
-#[cfg(test)]
+#[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedule_bodies::ScheduleKind;
 pub(crate) use schedule_bodies::deserialize_tristate;
 #[cfg(feature = "sqlite")]

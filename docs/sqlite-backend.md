@@ -1039,12 +1039,18 @@ loop {
   `dag_not_registered` decision and fires no more, as on Postgres.
 - `schedule_decisions` reads the decision log, newest first. The reason
   codes are the Postgres codes.
-- Each run of a schedule records its origin, `scheduled` or
+- Each run of a schedule records its origin, `scheduled`, `backfill` or
   `manual_trigger`, and the slot it fired for, as on Postgres. A
   continue-as-new and a retry keep both. `schedule_runs` lists the runs,
   newest slot first, with the Postgres filters and keyset cursor.
   `schedule_run_summary` counts the `scheduled` runs by state. Only a
   `scheduled` run counts against the failure limit.
+- `backfill_schedule` starts the runs of planned past slots, as the
+  Postgres backfill route does. The caller plans the slots. Each slot
+  passes the run budget, the run limit and the start throttle, in the
+  Postgres order. A slot with a run in any state is skipped. A dry run
+  starts nothing. Each backfill adds one row to the backfill log, and
+  `last_backfills` reads the newest row of each schedule.
 - `set_schedule_override` stores an operator override. It wins over the
   code value and survives a reopen. It can set each field that a Postgres
   override sets, except `queue_name` (#2948). A JSON `null` on a nullable
@@ -1942,8 +1948,8 @@ implementation does not ship. The silent gaps follow the list.
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
 - The fork and rerun routes, which answer `501`: #2939.
-- The schedule backfill route, which answers `501`: #2940. A schedule
-  `queue_name` is #2948, and `all_writable_shards` is #2949.
+- A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
+  #2949.
 - The management routes that answer `501`: #2941.
 - A payload store, the codec envelope, the fan-out result writer, erasure
   and key rotation: #2945.

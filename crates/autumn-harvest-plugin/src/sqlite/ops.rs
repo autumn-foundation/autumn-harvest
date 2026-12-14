@@ -7,7 +7,7 @@
 //!   that name, so a client can keep the id that a list gave it.
 //! - A read uses the read-only connection. A write runs on the driver task.
 //! - A `queue_name` other than `default` is a `400` that names it. This
-//!   backend has one queue. Backfill answers `501`.
+//!   backend has one queue.
 //! - A `PATCH` of a code schedule sets an operator override (issue #2390).
 //!   A `PATCH` of an API schedule edits it in place, as on Postgres.
 //! - Each write adds one audit row, as on Postgres.
@@ -26,7 +26,7 @@ use autumn_harvest::policy::{
     CatchupPolicy, OverlapPolicy, Schedule, SkipPolicy, WorkflowSchedule,
 };
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
-use autumn_harvest_sqlite::{ScheduleSummary, ScheduleTrigger, SqliteError};
+use autumn_harvest_sqlite::{BackfillLog, ScheduleSummary, ScheduleTrigger, SqliteError};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -93,6 +93,7 @@ struct Entry {
     last_run_at: Option<Timestamp>,
     max_active_runs: u32,
     catchup: bool,
+    last_backfill: Option<LastBackfill>,
     workflow_input: Value,
     jitter_secs: u64,
     overlap_policy: &'static str,
@@ -117,8 +118,48 @@ struct Entry {
     retry_policy: Option<autumn_harvest::RetryPolicy>,
 }
 
+/// The newest backfill of a schedule, in the Postgres `BackfillSummary`
+/// shape.
+#[derive(Debug, Serialize)]
+struct LastBackfill {
+    id: uuid::Uuid,
+    actor: String,
+    from: Timestamp,
+    to: Timestamp,
+    dry_run: bool,
+    total: i64,
+    dispatched: i64,
+    skipped: i64,
+    failed: i64,
+    status: String,
+    error_summary: Option<String>,
+    started_at: Timestamp,
+    completed_at: Option<Timestamp>,
+}
+
+impl LastBackfill {
+    fn of(log: &BackfillLog) -> Self {
+        Self {
+            id: log.id,
+            actor: log.actor.clone(),
+            from: log.from,
+            to: log.to,
+            dry_run: log.dry_run,
+            total: log.total,
+            dispatched: log.dispatched,
+            skipped: log.skipped,
+            failed: log.failed,
+            status: log.status.clone(),
+            error_summary: log.error_summary.clone(),
+            started_at: log.started_at,
+            completed_at: log.completed_at,
+        }
+    }
+}
+
 impl Entry {
-    fn of(row: &ScheduleSummary) -> Self {
+    /// The entry of `row`, with the newest of the backfill rows `logs`.
+    fn of(row: &ScheduleSummary, logs: &[BackfillLog]) -> Self {
         let (schedule_expr, timezone) = expr_of(&row.schedule);
         Self {
             id: schedule_id(&row.workflow_name),
@@ -132,6 +173,10 @@ impl Entry {
             last_run_at: row.last_run_at,
             max_active_runs: row.max_active_runs,
             catchup: row.catchup,
+            last_backfill: logs
+                .iter()
+                .find(|log| log.schedule_name == row.workflow_name)
+                .map(LastBackfill::of),
             workflow_input: row.input.clone(),
             jitter_secs: row.jitter.as_secs(),
             overlap_policy: row.overlap_policy.as_str(),
@@ -390,6 +435,14 @@ async fn load_one(handle: &HarvestSqlite, raw: &str) -> Result<ScheduleSummary, 
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))
 }
 
+/// The newest backfill of each schedule, read off the driver.
+async fn load_backfills(handle: &HarvestSqlite) -> Result<Vec<BackfillLog>, AutumnError> {
+    handle
+        .read(autumn_harvest_sqlite::SqliteReader::last_backfills)
+        .await
+        .map_err(map_error)
+}
+
 /// The entry of `workflow_name` after a write.
 async fn entry_of(handle: &HarvestSqlite, workflow_name: &str) -> Result<Json<Value>, AutumnError> {
     let row = load_all(handle)
@@ -397,7 +450,8 @@ async fn entry_of(handle: &HarvestSqlite, workflow_name: &str) -> Result<Json<Va
         .into_iter()
         .find(|row| row.workflow_name == workflow_name)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {workflow_name}")))?;
-    Ok(Json(json!(Entry::of(&row))))
+    let logs = load_backfills(handle).await?;
+    Ok(Json(json!(Entry::of(&row, &logs))))
 }
 
 /// The parts of one audit row.
@@ -532,16 +586,21 @@ pub(super) async fn audit_outcome(
 /// `GET /admin/schedules`. One file is one shard, so the list is complete
 /// and is a plain array, as on Postgres.
 async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let rows = load_all(&state.handle()?).await?;
-    Ok(Json(json!(rows.iter().map(Entry::of).collect::<Vec<_>>())))
+    let handle = state.handle()?;
+    let rows = load_all(&handle).await?;
+    let logs = load_backfills(&handle).await?;
+    let entries: Vec<_> = rows.iter().map(|row| Entry::of(row, &logs)).collect();
+    Ok(Json(json!(entries)))
 }
 
 async fn get_one(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
 ) -> Result<Json<Value>, AutumnError> {
-    let row = load_one(&state.handle()?, &id).await?;
-    Ok(Json(json!(Entry::of(&row))))
+    let handle = state.handle()?;
+    let row = load_one(&handle, &id).await?;
+    let logs = load_backfills(&handle).await?;
+    Ok(Json(json!(Entry::of(&row, &logs))))
 }
 
 /// The route template of the schedule create route.

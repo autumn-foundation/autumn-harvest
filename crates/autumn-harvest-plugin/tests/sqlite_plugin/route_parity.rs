@@ -124,7 +124,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ),
     ("POST /admin/rate-limits/{activity_name}/override", 2937),
     ("POST /admin/rate-limits/{key}", 2937),
-    ("POST /admin/schedules/{id}/backfill", 2940),
     ("POST /admin/workflows/replay-canary", 2946),
     ("POST /agents/{kind}/profile/activate", 2947),
     ("POST /agents/{kind}/profile/policy/reset", 2947),
