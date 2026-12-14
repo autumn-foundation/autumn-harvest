@@ -78,6 +78,7 @@ mod worker_session_edges;
 mod worker_sessions;
 mod workflow_info_features;
 mod workflow_mutex;
+mod workflow_pause;
 mod workflow_payload_depth;
 mod workflow_queries;
 mod workflow_retry;

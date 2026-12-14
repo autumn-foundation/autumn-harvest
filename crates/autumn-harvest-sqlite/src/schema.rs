@@ -1450,6 +1450,37 @@ mod tests {
         assert_eq!(from, None);
     }
 
+    // An old `harvest_executions` gets the three pause columns. The old row
+    // keeps its state and is not paused. A fresh schema has the columns too.
+    #[test]
+    fn migrate_adds_the_pause_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (String, Option<i64>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT state, paused_at, pause_reason, pause_actor FROM harvest_executions \
+                 WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("RUNNING".to_string(), None, None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["paused_at", "pause_reason", "pause_actor"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
     /// The six timeout and retry columns of one row (issue #2029).
     type TimeoutRetryRow = (
         Option<i64>,
