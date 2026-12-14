@@ -23,8 +23,8 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{ParentClosePolicy, WorkflowHandlerFn, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    ActivitySpec, ExecutionFilter, ExecutionId, ExecutionOutcome, RunState, SqliteError,
-    SqliteRuntime, StartOptions,
+    ActivitySpec, ExecutionFilter, ExecutionId, ExecutionOutcome, RunState, SignalWithStart,
+    SqliteError, SqliteRuntime, StartOptions,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -768,6 +768,52 @@ async fn a_paused_run_keeps_its_workflow_id() {
             .unwrap();
     assert_eq!(delivery.exec_id, exec);
     assert!(delivery.delivered);
+}
+
+/// Signal-with-start attaches to a paused run, as on Postgres. The signal
+/// waits in the buffer, and the resume delivers it.
+#[tokio::test]
+async fn signal_with_start_attaches_to_a_paused_run() {
+    let (_dir, path) = temp_db();
+    let mut f = Fixture::open(&path);
+    let exec =
+        f.rt.start_workflow_with_options(
+            "waits_then_steps",
+            json!(0),
+            StartOptions::new().workflow_id("order-3"),
+        )
+        .unwrap()
+        .exec_id;
+    f.rt.run_until_blocked(exec).await.unwrap();
+    f.rt.pause_workflow(exec, None, "ops").unwrap();
+
+    let outcome =
+        f.rt.signal_with_start(SignalWithStart {
+            workflow_name: "waits_then_steps",
+            workflow_id: "order-3",
+            input: json!(0),
+            reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+            signal_name: "go",
+            signal_payload: json!(4),
+            idempotency_key: None,
+        })
+        .unwrap();
+    assert_eq!(outcome.exec_id, exec);
+    assert!(!outcome.started_fresh);
+    assert!(outcome.signal_delivered);
+    assert!(matches!(
+        f.rt.run_until_blocked(exec).await.unwrap(),
+        RunState::Paused
+    ));
+
+    f.rt.resume_workflow(exec, "ops").unwrap();
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == 4),
+        "{state:?}"
+    );
+    let info = waits_then_steps_info();
+    assert_replays(&f.rt, exec, info.name, info.handler).await;
 }
 
 #[tokio::test]
