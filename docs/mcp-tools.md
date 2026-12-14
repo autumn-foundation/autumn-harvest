@@ -469,6 +469,19 @@ The sections above serve Harvest workflows to MCP clients. The other
 direction, a workflow that calls a task on a remote MCP or A2A server, is
 in [Remote MCP and A2A tasks](remote-tasks.md).
 
+## Importing the tools of another MCP server (issue #2972)
+
+An agent can also call the tools of another MCP server as its own tools.
+That server is untrusted, so each imported tool enters at the top class
+`(External, Irreversible)`. Its `readOnlyHint`, `idempotentHint` and other
+hints can only raise that class. Only an operator manifest entry, pinned to
+the digest of each definition, lowers it. A changed definition demotes the
+tool until a new pin. The
+[agent guide](agent-adapter.md#imported-mcp-tools-phase-4) shows how to
+connect a server and pin an entry. The
+[phase 4 record](design/DESIGN-2972-4-mcp.md#51-mcp-manifest) holds the
+rules.
+
 ## Testing
 
 - No-DB JSON-RPC surface tests: `crates/autumn-harvest-plugin/tests/mcp_tools_http_tests.rs`.

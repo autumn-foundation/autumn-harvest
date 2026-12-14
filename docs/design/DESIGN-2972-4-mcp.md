@@ -186,8 +186,9 @@ Three other records read the manifest:
   trusted R basis.
 - The demoted set lives in the client, with no database table (O26). A
   restart forgets it, and its first list checks both digests again. A
-  durable record of the demotion is the `mcp` key of `AgentState.demoted`
-  (#3058).
+  durable record of the demotion would be the `mcp` key of
+  `AgentState.demoted`. Phase 4 does not build it, as the known limits of
+  [section 10](#10-gate-and-what-it-ships) say.
 - A notification between the gate and the class read of the effect route
   records a class above its bound. The violation rule of phase 1 then
   demotes the tool in the run tree, under the mode rule.
@@ -550,6 +551,73 @@ hold the two criteria that span every phase.
 
 Phase 4 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).
+
+Status (#3067): the gate closes. Each case of the phase 4 rows of
+[section 9](#9-tests) passes, and the hub audits pass. Phase 4 has no Verus
+target. The hub phase index reads `landed`. The
+[upgrade guide](../upgrading/agent-mcp-import.md) lists each change that an
+app sees, and section 29 of the
+[agent guide](../agent-adapter.md#imported-mcp-tools-phase-4) tells an
+operator how to pin an imported tool.
+
+**Gate walk (#3067).** Each case of the phase 4 rows of section 9 has a row
+here. `crates/autumn-harvest-agent/tests/reversibility_docs.rs` checks that
+each case has a row and that each named test exists in its file.
+
+| Case | Tests | File |
+|---|---|---|
+| A missing entry fails closed. | `a_missing_entry_fails_closed` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| A changed definition demotes its pair. | `a_changed_definition_demotes_its_pair`, `an_inverse_drift_demotes_its_pair`, `a_read_drift_demotes_its_pair` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| The adapter refuses a constant, model text or an unconfirmed `$.result` target. | `the_manifest_refuses_a_constant_or_model_text_target`, `the_manifest_refuses_an_unconfirmed_result_target`, `an_unconfirmed_result_target_is_refused` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| A digest mismatch refuses an undo. | `a_digest_mismatch_refuses_an_undo`, `an_undo_rechecks_a_stale_pair`, `a_native_tool_refuses_an_imported_undo` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| `readOnlyHint = true` with no entry gates as top. | `a_read_only_hint_with_no_entry_gates_as_top` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| `idempotentHint = true` sets neither `idempotent()` nor `reconciles()`. | `an_idempotent_hint_sets_neither_flag` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| A forward that was a no-op does not compensate. | `a_no_op_forward_does_not_compensate` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| After drift, a waived tool asks again. | `after_drift_a_waived_tool_asks_again` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| On the Tasks route, each `start_{wf}` tool emits `readOnlyHint: false`, `destructiveHint: true` and `idempotentHint: false` with no declared class, and no `_meta` class key. | `a_start_tool_with_no_class_is_destructive` | `crates/autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs` |
+| A declared class leaves both hints at those values and sets `_meta` `io.autumn-harvest/reversibility`. | `a_declared_class_sets_only_the_meta_key` | `crates/autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs` |
+| Only `additive_only` sets `destructiveHint: false`. | `only_additive_only_clears_the_destructive_hint`, `all_three_declarations_compose` | `crates/autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs` |
+| Only `idempotent` sets `idempotentHint: true`. | `only_idempotent_sets_the_idempotent_hint`, `all_three_declarations_compose` | `crates/autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs` |
+| On the workflow-tool route, each `start_{wf}` tool has `readOnlyHint: false` and no `destructiveHint`, `idempotentHint` or class key, under every declaration. | `a_workflow_tool_with_no_class_is_destructive` | `crates/autumn-harvest-plugin/tests/mcp_tools_http_tests.rs` |
+| That row checks absence, so a dependency bump that emits a hint turns it red. | `a_workflow_tool_with_no_class_is_destructive` | `crates/autumn-harvest-plugin/tests/mcp_tools_http_tests.rs` |
+
+The other items of the gate:
+
+| Gate item | Where it lives |
+|---|---|
+| The criterion of [section 8](#8-acceptance-criteria) | `a_missing_entry_fails_closed` asserts the top class, and that an `Enforce` model turn asks for the call. |
+| [Hub criterion 1](DESIGN-2972.md#5-acceptance-criteria), phase 4 share | `a_run_that_does_not_act_records_no_entry_digest` and `a_manifest_change_after_the_decision_replays_unchanged` in `tests/agent_reversibility.rs`, and the strict replay tests of that suite. A run that registers no imported tool derives each class as before. |
+| Hub criterion 2, phase 4 share | No `WorkflowEvent` variant, no writer of `harvest_events`, no migration, no patch id and no change to `CLAUDE.md` since phase 3. |
+| Hub criterion 3, phase 4 share | The import adapter sends no signal, so phase 4 adds no ingress ([section 2](#2-facts-found-before-the-plan)). `audit signal-send-sites` passes. |
+| Verus | Phase 4 has no target ([section 7](#7-verus-proof-targets)). The kernel body of `trusted_retriable` is unchanged, so its Verus copy is too. |
+| [Hub audits](DESIGN-2972.md#61-audits-every-phase-passes) | `comment-hygiene`, `ledger-profiles`, `diesel-table-width`, `root-files`, `corpus-link-check` and `signal-send-sites` |
+| Analyser gate | The strict `harvest-verify` run of `autoresearch` and `autumn-harvest-agent` analyses 11 workflows and proves 11. |
+
+**The V5 revisit.** Phase 0 noted that a trusted R `External` call runs
+after a pivot. An operator-pinned entry with `retriable` and `idempotent`
+is such a call. The pivot rule lets it run in a committed unit. Its cell
+`(External, Irreversible)` still asks, and only an `mcp` waiver keyed by its
+digest lowers it. The pin and the waiver are both acts of a person, so the
+retired risk of this section holds.
+
+**Known limits.** Each one fails closed. None is a case of section 9.
+
+- The violation rule of phase 1 keys a run demotion of an imported tool by
+  its model name, as for a native tool. The
+  [hub wire rule](DESIGN-2972.md#13-wire-shapes) keys it by the `mcp` key.
+  The writer and the reader agree, so the demotion holds. A new pin does
+  not lift it, and a clear with `--mcp` matches no entry. The workflow
+  records the digest, but not the server or the tool on the server.
+- Phase 4 ships no network `ImportTransport`. The operator writes one, as
+  the guide says.
+- A draw or a probe under `Enforce` refuses each imported tool, a pinned
+  read included ([As built (#3056)](#51-mcp-manifest)).
+- The adapter does not capture, so the precondition fill does not act
+  through the harness yet ([As built (#3059)](#51-mcp-manifest)).
+- A timeout of the client records the unknown cause `tool_error`, not
+  `timeout`.
+- The workflow-tool route keeps the hint gap of
+  [question 27](#11-open-questions).
 
 ## 11. Open questions
 
