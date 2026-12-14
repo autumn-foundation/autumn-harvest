@@ -70,6 +70,7 @@ mod schedule_fields;
 mod schedule_override_fields;
 mod schedule_override_fixture;
 mod schedule_overrides;
+mod schedule_runs;
 mod schedules;
 mod schema_checks;
 mod shared_state;
