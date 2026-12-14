@@ -710,3 +710,169 @@ pub fn paused_queues_shape(body: &Value) {
         }
     }
 }
+
+// ── Reset, batch operations and DAG retry ────────────────────────────────────
+
+/// `POST /workflows/{id}/reset`: the new run and the cleanup counts.
+pub fn reset_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "new_exec_id",
+            "reset_from_exec_id",
+            "reset_to_event_id",
+            "events_carried_over",
+            "source_tasks_cancelled",
+            "source_timers_removed",
+            "source_signals_dropped",
+            "source_signals_buffered",
+        ],
+    );
+    assert!(body["new_exec_id"].is_string(), "{body}");
+    assert!(body["reset_to_event_id"].is_i64(), "{body}");
+    assert!(body["events_carried_over"].is_u64(), "{body}");
+}
+
+/// `POST /workflows/{id}/reset?dry_run=true`: the plan of a reset.
+pub fn reset_plan_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "reset_to_event_id",
+            "events_carried_over",
+            "unresolved_side_effects",
+            "nearest_valid_before",
+            "nearest_valid_after",
+            "source_tasks_to_cancel",
+            "source_timers_to_remove",
+            "source_signals_to_drop",
+            "source_signals_to_buffer",
+        ],
+    );
+    assert!(body["unresolved_side_effects"].is_array(), "{body}");
+}
+
+/// A reset point inside an open side effect: a `400` with the nearest
+/// valid points.
+pub fn reset_invalid_point_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "reset_to_event_id",
+            "unresolved_side_effects",
+            "nearest_valid_before",
+            "nearest_valid_after",
+        ],
+    );
+    let open = body["unresolved_side_effects"].as_array().expect("open");
+    assert!(!open.is_empty(), "{body}");
+}
+
+/// `POST /workflows/batch_reset`: one item for each run of the cohort.
+pub fn batch_reset_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "preview",
+            "total",
+            "reset_count",
+            "skipped_count",
+            "items",
+        ],
+    );
+    assert_eq!(body["status"], "complete", "{body}");
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(body["total"], items.len(), "{body}");
+    for item in items {
+        assert!(item["exec_id"].is_string(), "{item}");
+        assert!(item["outcome"].is_string(), "{item}");
+    }
+}
+
+/// `POST /workflows/batch_start` with `200`: one result for each item, in
+/// item order.
+pub fn batch_start_shape(body: &Value) {
+    has_exactly(body, &["results"]);
+    let results = body["results"].as_array().expect("results");
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result["index"], index, "{body}");
+        assert!(result["status"].is_string(), "{body}");
+    }
+}
+
+/// `POST /workflows/batch_start` with `409`: the items that stopped an
+/// atomic batch.
+pub fn batch_start_rejected_shape(body: &Value) {
+    has_exactly(body, &["message", "rejected"]);
+    assert!(body["message"].is_string(), "{body}");
+    for item in body["rejected"].as_array().expect("rejected") {
+        assert_eq!(item["status"], "rejected", "{body}");
+    }
+}
+
+/// `GET /batch-operations/{id}`: one batch job.
+pub fn batch_job_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "id",
+            "action",
+            "filter",
+            "signal_name",
+            "status",
+            "total",
+            "completed",
+            "failed",
+            "started_at",
+            "completed_at",
+            "errors",
+            "created_at",
+            "created_by",
+        ],
+    );
+    assert!(body["errors"].is_array(), "{body}");
+    assert!(body["created_at"].is_string(), "{body}");
+}
+
+/// `POST /batch-operations` with `dry_run`: the blast radius of a job.
+pub fn batch_preview_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "dry_run",
+            "action",
+            "filter",
+            "matched_count",
+            "per_shard",
+            "sample",
+            "sample_cap",
+            "sample_truncated",
+            "status",
+        ],
+    );
+    assert_eq!(body["dry_run"], true, "{body}");
+    assert_eq!(body["status"], "complete", "{body}");
+    assert_eq!(body["sample_cap"], 100, "{body}");
+    for sample in body["sample"].as_array().expect("sample") {
+        has_exactly(sample, &["execution_id", "workflow_name", "state"]);
+    }
+}
+
+/// `POST /dags/{dag_name}/runs/{run_exec_id}/retry`. A dry run has no new
+/// run and no carried event count.
+pub fn dag_retry_shape(body: &Value, dry_run: bool) {
+    let mut fields = vec![
+        "dry_run",
+        "dag_name",
+        "source_run_exec_id",
+        "reset_to_event_id",
+        "nodes_to_re_execute",
+        "nodes_carried_over",
+    ];
+    if !dry_run {
+        fields.extend(["new_run_exec_id", "events_carried_over"]);
+    }
+    has_exactly(body, &fields);
+    assert_eq!(body["dry_run"], dry_run, "{body}");
+}
