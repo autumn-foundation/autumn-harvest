@@ -215,6 +215,15 @@ async fn assert_replays(client: &TestClient, exec: &str, info: WorkflowInfo) {
     );
 }
 
+/// The `paused_at` of a pause answer in epoch microseconds.
+fn micros(body: &Value) -> i64 {
+    body["paused_at"]
+        .as_str()
+        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+        .map(jiff::Timestamp::as_microsecond)
+        .expect("an RFC 3339 paused_at")
+}
+
 // ── POST /workflows/{id}/pause and /resume ───────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
@@ -243,7 +252,9 @@ async fn a_run_pauses_and_resumes_with_the_postgres_body() {
     contract::pause_workflow_shape(&again.body);
     assert_eq!(again.body["newly_paused"], false);
     assert_eq!(again.body["reason"], "deploy freeze");
-    assert_eq!(again.body["paused_at"], paused.body["paused_at"]);
+    // The first answer carries the clock time. A repeat reads the stored
+    // time, which keeps microseconds. Postgres answers the same way.
+    assert_eq!(micros(&again.body), micros(&paused.body));
     wait_state(&client, &exec, "PAUSED").await;
 
     // A signal in the pause waits for the resume.
@@ -371,12 +382,14 @@ async fn the_by_id_routes_name_the_resolved_run() {
 
     let paused = post(&client, "/workflows/by-id/held/b-1/pause", &json!({})).await;
     assert_eq!(paused.status, 200, "{paused:?}");
-    contract::by_id_names_its_run(&paused, &exec);
+    assert_eq!(paused.execution_id.as_deref(), Some(exec.as_str()));
+    assert_eq!(paused.body["execution_id"], exec);
     contract::pause_workflow_shape(&paused.body);
 
     let resumed = post(&client, "/workflows/by-id/held/b-1/resume", &json!({})).await;
     assert_eq!(resumed.status, 200, "{resumed:?}");
-    contract::by_id_names_its_run(&resumed, &exec);
+    assert_eq!(resumed.execution_id.as_deref(), Some(exec.as_str()));
+    assert_eq!(resumed.body["execution_id"], exec);
     contract::resume_workflow_shape(&resumed.body);
     assert_eq!(resumed.body["newly_resumed"], true);
 

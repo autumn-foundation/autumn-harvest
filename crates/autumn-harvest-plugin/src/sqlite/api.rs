@@ -267,6 +267,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::ops::routes(flags))
         .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
+        .merge(super::pause::routes(flags))
         .merge(super::ui::routes())
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
@@ -423,6 +424,7 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::RetryChainTooDeep { .. }
         | SqliteError::DeferrableStart { .. }
         | SqliteError::PauseReasonTooLong { .. }
+        | SqliteError::InvalidPause(_)
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
         // A route with no flat body answers a quota refusal with this 429
         // shape, as Postgres does.

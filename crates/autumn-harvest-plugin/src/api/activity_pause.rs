@@ -381,16 +381,16 @@ async fn apply_activity_pause_across_shards(
 
 /// The cross-shard provenance summary of an activity pause, plus each shard's
 /// own row.
-pub(super) struct ActivityPauseProvenance<'a> {
+pub struct ActivityPauseProvenance<'a> {
     /// The earliest hold — the deterministic top-level summary.
-    effective: &'a ::autumn_harvest::activity_pause::ActivityPauseOutcome,
+    pub effective: &'a ::autumn_harvest::activity_pause::ActivityPauseOutcome,
     /// False when the shards disagree on `(reason, paused_by, scope_shard_id)`.
-    uniform: bool,
+    pub uniform: bool,
     /// Per-shard detail, so a divergent hold loses nothing.
-    shards: Vec<Value>,
+    pub shards: Vec<Value>,
     /// Every hold in effect, deduplicated by `(reason, operator)` and ordered
     /// earliest first — see [`PauseProvenance::held_groups`].
-    pub(super) held_groups: Vec<HeldHoldGroup>,
+    pub held_groups: Vec<HeldHoldGroup>,
 }
 
 /// Summarise a fleet-wide activity pause without discarding any shard's
@@ -404,7 +404,7 @@ pub(super) struct ActivityPauseProvenance<'a> {
 /// would flag almost every healthy fleet-wide hold as divergent.
 ///
 /// Returns `None` only when every target shard failed.
-pub(super) fn summarise_activity_pause_provenance(
+pub fn summarise_activity_pause_provenance(
     per_shard: &[(i32, ::autumn_harvest::activity_pause::ActivityPauseOutcome)],
 ) -> Option<ActivityPauseProvenance<'_>> {
     let (_, effective) = per_shard
@@ -503,11 +503,11 @@ async fn apply_activity_resume_across_shards(
 
 /// The cross-shard provenance summary of an activity resume, plus each shard's
 /// own row.
-struct ActivityResumeProvenance {
+pub struct ActivityResumeProvenance {
     /// Reason of the longest-held released hold.
-    released_reason: Option<String>,
+    pub released_reason: Option<String>,
     /// Operator who placed that same hold.
-    released_paused_by: Option<String>,
+    pub released_paused_by: Option<String>,
     /// Every released hold, deduplicated by `(reason, operator)` and ordered
     /// longest-held first.
     ///
@@ -518,7 +518,7 @@ struct ActivityResumeProvenance {
     /// identical audit line for an identical situation.
     released_groups: Vec<ReleasedHoldGroup>,
     /// Per-shard detail for the HTTP response.
-    shards: Vec<Value>,
+    pub shards: Vec<Value>,
 }
 
 impl ActivityResumeProvenance {
@@ -528,8 +528,13 @@ impl ActivityResumeProvenance {
     /// Derived from the grouping rather than computed separately, so the flag
     /// and the audit rendering can never disagree about what "uniform" means.
     /// A fleet-wide no-op releases nothing and is trivially uniform.
-    const fn uniform(&self) -> bool {
+    pub const fn uniform(&self) -> bool {
         self.released_groups.len() <= 1
+    }
+
+    /// The audit line of the released holds, longest first.
+    pub fn released_audit_reason(&self) -> Option<String> {
+        released_holds_audit_reason(&self.released_groups)
     }
 }
 
@@ -542,7 +547,7 @@ impl ActivityResumeProvenance {
 ///
 /// Only shards that released a hold carry provenance. A shard that was not
 /// paused returns `None`, so the summary and the grouping consider just those.
-fn summarise_activity_resume_provenance(
+pub fn summarise_activity_resume_provenance(
     per_shard: &[(i32, ::autumn_harvest::activity_pause::ActivityResumeOutcome)],
 ) -> ActivityResumeProvenance {
     let mut grouped: std::collections::BTreeMap<ReleasedHoldKey, HoldGroupFold> =
@@ -598,7 +603,10 @@ fn summarise_activity_resume_provenance(
 /// AUTHENTICATED actor and names the relationship when the two differ. So a
 /// body field can never rewrite the security trail. A blank or whitespace-only
 /// label falls back to the actor rather than storing `""`.
-fn resolve_pause_operator_label(requested: Option<&str>, actor: &str) -> (String, Option<String>) {
+pub fn resolve_pause_operator_label(
+    requested: Option<&str>,
+    actor: &str,
+) -> (String, Option<String>) {
     let paused_by = requested
         .map(str::trim)
         .filter(|label| !label.is_empty())
@@ -769,7 +777,7 @@ async fn parse_activity_pause_request(
 /// the 500-character budget. A missing or whitespace-only reason falls back to
 /// [`DEFAULT_ACTIVITY_PAUSE_REASON`]. Storing `""` would read as a rendering
 /// bug on every surface that shows it.
-fn resolve_activity_pause_reason(reason: Option<&str>) -> String {
+pub fn resolve_activity_pause_reason(reason: Option<&str>) -> String {
     reason
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
@@ -830,7 +838,7 @@ fn activity_pause_response(
 /// prefixes keep a `reason:` context row from reading as a failure. Same shape
 /// and rationale as [`queue_pause_audit_context`], with the extra
 /// `on_behalf_of` contribution this route's body-supplied `actor` needs.
-fn activity_pause_audit_context(
+pub fn activity_pause_audit_context(
     reason: Option<&str>,
     on_behalf_of: Option<&str>,
     partial: Option<&str>,
@@ -911,7 +919,7 @@ pub(super) async fn resume_activity_handler(
             &canonical_activity,
             STATUS_FAILED,
             activity_pause_audit_context(
-                released_holds_audit_reason(&provenance.released_groups).as_deref(),
+                provenance.released_audit_reason().as_deref(),
                 None,
                 Some(&summary),
             )
@@ -931,7 +939,7 @@ pub(super) async fn resume_activity_handler(
     // a partial pause.
     let partial = (!failures.is_empty()).then(|| failures.join("; "));
     let audit_context = activity_pause_audit_context(
-        released_holds_audit_reason(&provenance.released_groups).as_deref(),
+        provenance.released_audit_reason().as_deref(),
         None,
         partial.as_deref(),
     );
@@ -995,15 +1003,15 @@ fn activity_resume_response(
 /// The registered-catalogue facts `GET /activities` reports for an activity
 /// type, independent of whether it is paused.
 #[derive(Clone, Copy)]
-pub(super) struct ActivityCatalogEntry {
+pub struct ActivityCatalogEntry {
     /// The queue this activity dispatches on (`"default"` when undeclared). An operator needs it to
     /// choose between this per-type hold and the coarser queue pause.
-    pub(super) queue_name: &'static str,
+    pub queue_name: &'static str,
     /// Local activities run inline on the workflow worker and never take a
     /// `harvest_task_queue` row, so a pause cannot hold one. Reported so the
     /// read makes that visible rather than leaving an operator to wonder why a
     /// hold is holding nothing.
-    pub(super) is_local: bool,
+    pub is_local: bool,
 }
 
 /// Snapshot the registered activity catalogue for the read endpoints.
@@ -1051,7 +1059,7 @@ fn registered_activity_catalog(
 /// Refusing an unknown name would break pausing a genuinely remote activity,
 /// the feature's primary use. Only a name the node registers **and** knows to
 /// be local is refused.
-pub(super) fn local_activity_pause_refusal(
+pub fn local_activity_pause_refusal(
     catalog: &std::collections::BTreeMap<String, ActivityCatalogEntry>,
     activity_name: &str,
 ) -> Option<String> {

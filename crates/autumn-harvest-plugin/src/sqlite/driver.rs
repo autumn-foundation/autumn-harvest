@@ -1056,7 +1056,10 @@ fn state_of(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<String> 
 /// Returns [`SqliteError::RetryChainTooDeep`] past [`MAX_RETRY_HOPS`]. The
 /// walk fails closed, so a write never lands on a failed run while its
 /// retry runs on.
-fn live_attempt(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<ExecutionId> {
+pub(super) fn live_attempt(
+    runtime: &SqliteRuntime,
+    exec: ExecutionId,
+) -> SqliteResult<ExecutionId> {
     let mut current = exec;
     for _ in 0..MAX_RETRY_HOPS {
         if state_of(runtime, current)? != "FAILED" {

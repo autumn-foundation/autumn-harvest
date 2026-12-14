@@ -91,6 +91,13 @@ mod workflow_detail;
 mod workflow_list;
 mod workflow_read;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use activity_pause::{
+    ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest,
+    activity_pause_audit_context, local_activity_pause_refusal, resolve_activity_pause_reason,
+    resolve_pause_operator_label, summarise_activity_pause_provenance,
+    summarise_activity_resume_provenance,
+};
 pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
 pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
 #[cfg(feature = "sqlite")]
@@ -159,6 +166,8 @@ pub(crate) use errors::map_error;
 #[cfg(feature = "sqlite")]
 pub(crate) use errors::quota_exceeded_body;
 #[cfg(feature = "sqlite")]
+pub(crate) use fairness::merge_paused_queue_rows;
+#[cfg(feature = "sqlite")]
 pub(crate) use history_export::parse_history_export_query;
 #[cfg(feature = "sqlite")]
 pub(crate) use history_export_load::history_export_error_response;
@@ -181,6 +190,11 @@ pub(crate) use parsing::{
     parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
 };
 pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
+#[cfg(feature = "sqlite")]
+pub(crate) use queue_pause::{
+    PauseQueueRequest, ResumeQueueRequest, held_holds_audit_reason, queue_pause_audit_context,
+    resume_released_audit_reason, summarise_pause_provenance, summarise_resume_provenance,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use quotas::quota_limit_fields;
 #[cfg(feature = "sqlite")]
@@ -226,6 +240,8 @@ pub use updates::poll_update_result;
 pub(crate) use updates::{AdmitUpdateQuery, AdmitUpdateRequest, admit_update};
 pub(crate) use workers::dedup_workers_by_freshest;
 pub(crate) use workflow_bodies::DagRetryResponse;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::PauseWorkflowRequest;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) use workflow_bodies::SignalWithStartRequest;
 #[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]

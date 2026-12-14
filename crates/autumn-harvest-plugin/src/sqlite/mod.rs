@@ -43,6 +43,7 @@ mod ops;
 mod outbox;
 #[cfg(test)]
 mod parity;
+mod pause;
 mod reads;
 mod replica;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]

@@ -451,7 +451,7 @@ pub(super) async fn clear_fairness_weight_handler(
 /// reached and **no row** on the rest. So intent alone cannot tell a complete hold from a partial
 /// one that leaves part of the fleet dispatching. `scope_shard_id` is still reported verbatim as
 /// the recorded intent.
-pub(super) fn merge_paused_queue_rows(
+pub fn merge_paused_queue_rows(
     rows: Vec<(i32, ::autumn_harvest::queue_pause::PausedQueue)>,
     expected_shards: &[i32],
 ) -> Vec<Value> {

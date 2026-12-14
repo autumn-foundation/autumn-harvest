@@ -863,10 +863,12 @@ impl RerunWorkflowRequest {
     }
 }
 
+/// The optional body of `POST /workflows/{id}/pause`.
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct PauseWorkflowRequest {
+pub struct PauseWorkflowRequest {
+    /// The reason of the pause. A pause without one is valid.
     #[serde(default)]
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Optional body for `POST /workflows/{id}/activities/{activity_exec_id}/fail-now`.

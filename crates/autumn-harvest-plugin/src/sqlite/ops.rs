@@ -448,6 +448,27 @@ pub(super) async fn audit(
     row: &Audit<'_>,
     error: Option<String>,
 ) {
+    let status = if error.is_some() {
+        STATUS_FAILED
+    } else {
+        STATUS_SUCCEEDED
+    };
+    audit_row(state, headers, row, status, error.as_deref(), None).await;
+}
+
+/// Write one audit row with an explicit status, summary and shard, best
+/// effort.
+///
+/// A queue or activity hold keeps its reason in the summary of a row that
+/// succeeded, as on Postgres. A queue pause names its `shard_id` too.
+pub(super) async fn audit_row(
+    state: &ApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    status: &str,
+    summary: Option<&str>,
+    shard_id: Option<i32>,
+) {
     let flags = &state.flags;
     let Some(store) = flags.auth_store() else {
         return;
@@ -466,13 +487,9 @@ pub(super) async fn audit(
         route_or_command: &route,
         request_id: request_id.as_deref(),
         idempotency_key: None,
-        status: if error.is_some() {
-            STATUS_FAILED
-        } else {
-            STATUS_SUCCEEDED
-        },
-        error_summary: error.as_deref(),
-        shard_id: None,
+        status,
+        error_summary: summary,
+        shard_id,
         source: &source,
     };
     let written = match store.session().await {
