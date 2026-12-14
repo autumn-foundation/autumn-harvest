@@ -887,6 +887,7 @@ mod wake;
 mod worker;
 mod workflow_log;
 pub mod write_ledger;
+mod write_ledger_export;
 
 pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
@@ -927,7 +928,7 @@ pub use crate::runtime::{
     LedgerActivityBody, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PendingKind, PendingStart,
     QuotaUsage, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime,
     StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
-    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, deliver_write_ledger_claim,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 pub use crate::session::{SessionRecord, SessionState};

@@ -37,6 +37,7 @@ pub(crate) mod dags;
 mod driver;
 mod fleet;
 mod handle;
+mod ledger;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod ops;
@@ -132,6 +133,8 @@ struct Slot {
     relay: Option<Relay>,
     /// The sweep that wakes closed tenants, and its stop token.
     wake_sweep: Option<Relay>,
+    /// The write ledger pump of the control file (issue #3074).
+    ledger_pump: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -375,15 +378,23 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let (driver, fleet, relay, wake_sweep) = {
+    let (driver, fleet, relay, wake_sweep, ledger_pump) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
             slot.driver.take(),
             slot.fleet.take(),
             slot.relay.take(),
             slot.wake_sweep.take(),
+            slot.ledger_pump.take(),
         )
     };
+    // The pump releases its claim through the driver, so it stops first.
+    if let Some((stop, task)) = ledger_pump {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite write ledger pump did not stop cleanly");
+        }
+    }
     if let Some((stop, task)) = relay {
         stop.cancel();
         if task.await.is_err() {
@@ -814,7 +825,7 @@ async fn start(
         catalog,
         retention,
     );
-    keep_control(state, slot, driver, &handle, runtime_config.outbox).await?;
+    keep_control(state, slot, driver, &handle, runtime_config.outbox, tick).await?;
     state.insert_extension(handle.clone());
     api_state.install_sqlite_handle(handle.clone());
     #[cfg(feature = "connectors")]
@@ -988,8 +999,11 @@ fn start_connectors(
 /// The relay of the outbox and its stop token.
 type Relay = (CancellationToken, tokio::task::JoinHandle<()>);
 
-/// Start the outbox, then keep the driver and the relay for the shutdown
-/// hook.
+/// Start the outbox and the write ledger pump, then keep the driver, the
+/// relay and the pump for the shutdown hook.
+///
+/// The pump runs only when the write ledger switch has an export. It
+/// polls at `tick`, the interval of the driver.
 ///
 /// # Errors
 ///
@@ -1001,6 +1015,7 @@ async fn keep_control(
     driver: Driver,
     handle: &HarvestSqlite,
     config: crate::config::HarvestOutboxConfig,
+    tick: Duration,
 ) -> autumn_web::AutumnResult<()> {
     let relay = match start_outbox(state, handle, config).await {
         Ok(relay) => relay,
@@ -1014,6 +1029,10 @@ async fn keep_control(
         slot.driver = Some(driver);
         slot.relay = relay;
     }
+    let ledger_pump = ledger::start(handle, tick).await;
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ledger_pump = ledger_pump;
     Ok(())
 }
 
@@ -1482,6 +1501,33 @@ mod tests {
         );
         assert_eq!(tenant_refusals(&agent, false), []);
         assert_eq!(tenant_refusals(&HarvestBuilder::default(), true), []);
+    }
+
+    /// Issue #3074: an export with a Harvest per tenant is no refusal. Each
+    /// tenant file streams under its own stream id.
+    #[test]
+    fn the_ledger_export_is_not_refused_with_a_harvest_per_tenant() {
+        use autumn_harvest::audit_chain::AuditChainKey;
+        use autumn_harvest::completion_callback::CallbackSecret;
+        use autumn_harvest::ledger_digest::LedgerRoot;
+        use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig, WriteLedgerExport};
+
+        let export = WriteLedgerExport::new(
+            Arc::new(crate::audit_sink::ReqwestAuditSink::new(
+                "https://siem.example.com/ledger",
+            )),
+            CallbackSecret::new(b"ledger".to_vec()),
+            AuditChainKey::new(vec![3; 32]).expect("a chain key"),
+        )
+        .expect("an export");
+        let config = WriteLedgerConfig::new(
+            LedgerCode::new("root-1").expect("a code"),
+            LedgerRoot::generate(),
+        )
+        .with_export(export);
+        let streamed = HarvestBuilder::default().write_ledger(config);
+        assert_eq!(tenant_refusals(&streamed, true), []);
+        assert_eq!(builder_refusals(&streamed), []);
     }
 
     /// A model that the refusal test never calls.

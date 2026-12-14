@@ -13,6 +13,11 @@
 //!
 //! Erasure on this backend is issue #2945. Until then [`destroy_key`] is the
 //! operation that such an erase calls.
+//!
+//! The export stream (issue #3074) adds the claim, the apply, the re-anchor
+//! and the verifier of the chain: [`claim_export_batch`] and its siblings.
+//! [`SqliteRuntime::export_write_ledger_once`](crate::SqliteRuntime::export_write_ledger_once)
+//! runs one delivery.
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::ledger_digest::{LedgerKey, SealedLedgerKey};
@@ -24,9 +29,13 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use uuid::Uuid;
 
 use crate::error::SqliteResult;
+pub use crate::write_ledger_export::{
+    apply_export_outcome, claim_export_batch, ensure_export_cursor, reanchor_export_chain,
+    release_export_claim, verify_export_chain,
+};
 
 /// The columns of a ledger row, in [`LedgerRow`] order, then the stamp.
-const COLUMNS: &str = "exec_id, activity_id, attempt, entry_index, step, activity_type, \
+pub(crate) const COLUMNS: &str = "exec_id, activity_id, attempt, entry_index, step, activity_type, \
      occurred_at_us, call_exec_id, call_step, call_id, tool, outcome, unknown_cause, \
      unknown_attempt, class_scope, class_code, class_declared, class_basis, flags, residue, \
      irreversible, violations, waiver, compensation, input_digest, output_digest, \
@@ -163,7 +172,7 @@ fn uuid_of(text: &str, rule: &'static str) -> Result<Uuid, WriteLedgerError> {
 ///
 /// A UUID or step text that does not parse fails the read with
 /// [`WriteLedgerError::Row`], wrapped as a conversion error.
-fn raw_row(row: &Row<'_>) -> rusqlite::Result<(LedgerRow, LedgerRowStamp)> {
+pub(crate) fn raw_row(row: &Row<'_>) -> rusqlite::Result<(LedgerRow, LedgerRowStamp)> {
     let convert = |index: usize, err: WriteLedgerError| {
         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
     };

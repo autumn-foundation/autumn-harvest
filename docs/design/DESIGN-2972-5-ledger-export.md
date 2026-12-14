@@ -345,6 +345,45 @@ So `cargo xtask audit parity-gaps` passes with no new entry.
 phase 5. To roll back, turn it off, and wait until
 `last_acked_seq = last_assigned_seq`. Then roll back.
 
+**As built (#3074).** The stream ships on both backends.
+
+- `write_ledger/chain.rs` holds the canonical bytes, the link, the
+  checkpoint MAC, the anchor, the fold and the verifier once. The canonical
+  bytes start with the tag `harvest-write-ledger-entry-v1`, then the stream
+  id, the shard and the seq. They do not hold the index of the entry in its
+  attempt, so a receiver recomputes a link from the record alone. An old
+  link never changes: a new encoding gets a new tag.
+- `audit_chain.rs` does not change its bytes. It exposes `keyed_mac` and
+  the key list to the crate only. The pinned audit vector test still
+  passes.
+- `write_ledger/export.rs` holds `WriteLedgerSink`, `WriteLedgerBatch` and
+  `WriteLedgerExport`. The export holds the sink, the signing secret and
+  the chain key, so the Switch rule "the chain key is required" lives
+  there. `WriteLedgerConfig::with_export` attaches it. `AuditSink` does not
+  change.
+- `write_ledger/export_pg.rs` claims, applies, releases, re-anchors and
+  verifies on Postgres. The audit export checker runs the ledger pass after
+  the audit pass, under the same fence. With no export it sends no query.
+  `fire_due_write_ledger_exports` drives every shard of a process.
+- A checkpoint that no key signed, or that lags the cursor, stops the
+  stamp. The claim stamps nothing, because the table refuses a seq with no
+  link. `reanchor_export_chain` starts a new chain after the stamped rows.
+- `autumn_harvest_sqlite::write_ledger` has the twins, and
+  `SqliteRuntime::export_write_ledger_once` runs one pass. The plugin runs a
+  pump at the driver tick for the control file and for each fleet tenant
+  file. The claim and the apply run on the driver, the delivery on the pump
+  task.
+- A receiver dedupes on `(stream_id, shard, seq)`. Each SQLite file is
+  shard 0 with its own seq, so each fleet tenant file streams under its own
+  stream id, `harvest_write_ledger:<key name>`. A tenant id over 36 bytes
+  does not fit a code. That file records its rows, and the plugin logs an
+  error and streams nothing from it. This replaces the refusal that the
+  Switch section planned for `sqlite_per_tenant`.
+- `try_build` refuses a ledger sink whose endpoint equals the audit webhook
+  URL. The SQLite plugin has no audit webhook stream, so it needs no check.
+- No redrive, decommission or status route for the ledger cursor ships
+  yet. The audit cursor keeps its own.
+
 **Migration rules.**
 
 - The Postgres migration directory takes a second-precision prefix from

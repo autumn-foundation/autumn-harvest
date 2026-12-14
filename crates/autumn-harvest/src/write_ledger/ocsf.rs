@@ -69,7 +69,8 @@ pub const OUTCOME_AWAITING_AUTHORIZATION: &str = "awaiting_authorization";
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LedgerStamp {
-    /// The stream id, [`WRITE_LEDGER_STREAM`] for this stream.
+    /// The stream id: [`WRITE_LEDGER_STREAM`], or that id, a colon and the
+    /// key name of a `SQLite` fleet tenant file (issue #3074).
     pub stream_id: LedgerCode,
     /// The shard whose database the record was read from. Each SQLite file
     /// is shard 0.

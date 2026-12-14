@@ -30,10 +30,18 @@
 //! in the transaction that completes the attempt. [`StagedWrites`] and
 //! [`plan_key`] hold the logic that both backends share.
 //!
-//! The canonical chain bytes and the chain fold belong to issue #3074.
+//! [`WriteLedgerExport`] turns on the export stream (issue #3074). The
+//! claim gives each row a dense seq and a link of the keyed chain of
+//! [`LedgerChainFold`], and [`deliver_ledger_claim`] sends one batch through
+//! a [`WriteLedgerSink`]. Both backends call the same code. Each backend
+//! only claims, stores and applies.
 
+mod chain;
 mod code;
 mod entry;
+mod export;
+#[cfg(feature = "db")]
+mod export_pg;
 mod ocsf;
 #[cfg(feature = "db")]
 pub mod pg;
@@ -41,15 +49,32 @@ mod row;
 mod stage;
 
 #[cfg(test)]
+mod chain_tests;
+#[cfg(test)]
 mod row_tests;
 #[cfg(test)]
 mod tests;
+
+pub use chain::{
+    LEDGER_CHAIN_DOMAIN, LEDGER_CHECKPOINT_DOMAIN, LEDGER_ENCODING_TAG, LedgerAnchor,
+    LedgerChainFold, LedgerChainRefusal, LedgerChainRow, LedgerChainVerifier, LedgerCursorChain,
+    LedgerLink, LedgerPosition, add_cursor_findings, canonical_ledger_entry, ledger_anchor,
+    ledger_checkpoint_mac, ledger_link, reanchored_checkpoint,
+};
+pub use export::{
+    LEDGER_FIRST_SEQ_HEADER, LEDGER_LAST_SEQ_HEADER, LEDGER_SHARD_HEADER, LEDGER_STREAM,
+    LEDGER_STREAM_HEADER, LedgerClaim, LedgerCursorState, WriteLedgerBatch, WriteLedgerExport,
+    WriteLedgerSink, apply_reserve, deliver_ledger_claim, ledger_export_headers, ledger_record,
+    serialize_ledger_batch,
+};
 
 pub use code::{
     LedgerCode, LedgerCodes, LedgerId, LedgerTag, LedgerTags, MAX_LEDGER_CODE_BYTES,
     MAX_LEDGER_ID_BYTES, MAX_LEDGER_TAGS,
 };
 pub use entry::{LedgerCallRef, LedgerClass, LedgerStep, LedgerUnknown, WriteLedgerEntry};
+#[cfg(feature = "db")]
+pub(crate) use export_pg::export_once_via_pool;
 pub use ocsf::{
     LedgerStamp, OCSF_ACTIVITY_OTHER, OCSF_CATEGORY_APPLICATION_ACTIVITY, OCSF_CLASS_API_ACTIVITY,
     OCSF_PROFILE_AI_OPERATION, OCSF_VERSION, OUTCOME_AWAITING_AUTHORIZATION, OUTCOME_EFFECT,
@@ -108,4 +133,7 @@ pub enum WriteLedgerError {
     /// rule names a column or a constraint, never a stored value.
     #[error("a write ledger row breaks the rule `{0}`")]
     Row(&'static str),
+    /// The signing secret of the export is empty.
+    #[error("the write ledger export needs a signing secret that is not empty")]
+    EmptySecret,
 }

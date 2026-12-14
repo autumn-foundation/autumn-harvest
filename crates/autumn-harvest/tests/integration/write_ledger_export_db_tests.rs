@@ -923,6 +923,74 @@ mod writer {
         assert!(!key.matches(args_role, CALL_RESULT.as_bytes(), input));
     }
 
+    /// A sink that keeps each record it gets.
+    #[derive(Default)]
+    struct Keep(std::sync::Mutex<Vec<autumn_harvest::write_ledger::WriteLedgerRecord>>);
+
+    impl autumn_harvest::write_ledger::WriteLedgerSink for Keep {
+        fn deliver<'a>(
+            &'a self,
+            batch: &'a autumn_harvest::write_ledger::WriteLedgerBatch<'a>,
+        ) -> autumn_harvest::audit_export::SinkFuture<'a> {
+            self.0
+                .lock()
+                .expect("lock")
+                .extend_from_slice(batch.records);
+            Box::pin(async { autumn_harvest::audit_export::SinkAttempt::success(204) })
+        }
+    }
+
+    /// Issue #3074: a worker with an export streams its ledger rows through
+    /// the audit export resident. Each record names its run and carries a
+    /// keyed digest.
+    #[tokio::test]
+    async fn the_worker_streams_its_ledger_through_the_checker() {
+        let mut f = fixture("wl_worker_stream").await;
+        let url = f.db.url();
+        let sink = Arc::new(Keep::default());
+        let export = autumn_harvest::write_ledger::WriteLedgerExport::new(
+            Arc::clone(&sink) as Arc<dyn autumn_harvest::write_ledger::WriteLedgerSink>,
+            autumn_harvest::completion_callback::CallbackSecret::new(b"secret".to_vec()),
+            autumn_harvest::audit_chain::AuditChainKey::new(vec![3_u8; 32]).expect("a key"),
+        )
+        .expect("an export");
+        let queue = unique_queue("wl");
+        let registry = registry(queue, Some(config().with_export(export)));
+        let pool = build_pool(&url);
+        let workflow_id = format!("wl-{}", uuid::Uuid::new_v4().simple());
+        let exec = start(
+            &mut f.conn,
+            &PayloadCodecs::default(),
+            "wl_two_calls",
+            &workflow_id,
+            queue,
+        )
+        .await;
+        let worker = worker(queue, registry);
+        let handle = tokio::spawn({
+            let worker = Arc::clone(&worker);
+            async move { worker.run(&pool).await }
+        });
+        wait_for_completed(&mut f.conn, exec).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while sink.0.lock().expect("lock").len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the checker streamed no ledger row"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        handle.abort();
+        let records = sink.0.lock().expect("lock").clone();
+        assert_eq!(records.len(), 2);
+        for (index, record) in records.iter().enumerate() {
+            record.check().expect("a valid record");
+            assert_eq!(record.stamp().seq, i64::try_from(index).expect("small") + 1);
+            assert_eq!(record.entry().execution_id, exec);
+            assert!(record.entry().input_digest.is_some());
+        }
+    }
+
     /// The acceptance case of issue #3073: a run that does not opt in writes
     /// no ledger row and no key, and records the same history.
     #[tokio::test]
@@ -1059,3 +1127,5 @@ mod writer {
         assert_eq!(key_rows(&mut f.conn).await, 0);
     }
 }
+
+mod stream;

@@ -1,0 +1,64 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/write_ledger_export.rs`. See `docs/ledger/README.md`.
+
+["apply_export_outcome"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_write_ledger_cursor"]
+measured = "unmeasured"
+
+["claim_export_batch"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger", "harvest_write_ledger_cursor"]
+measured = "unmeasured"
+
+["ensure_export_cursor"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger", "harvest_write_ledger_cursor"]
+measured = "unmeasured"
+
+["other_live_cursor"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_write_ledger_cursor"]
+measured = "unmeasured"
+
+["read_cursor"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_write_ledger_cursor"]
+measured = "unmeasured"
+
+["release_export_claim"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_write_ledger_cursor"]
+measured = "unmeasured"
+
+["stamp_rows"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger"]
+measured = "unmeasured"
+
+["verify_export_chain"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_write_ledger"]
+measured = "unmeasured"
+
+["write_checkpoint"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_write_ledger_cursor"]
+measured = "unmeasured"

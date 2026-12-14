@@ -3681,6 +3681,65 @@ fn builder_rejects_an_audit_export_webhook_with_no_hmac_secret() {
     );
 }
 
+/// A sink of the write ledger stream that names its endpoint.
+struct LedgerEndpoint(&'static str);
+
+impl crate::write_ledger::WriteLedgerSink for LedgerEndpoint {
+    fn deliver<'a>(
+        &'a self,
+        _batch: &'a crate::write_ledger::WriteLedgerBatch<'a>,
+    ) -> crate::audit_export::SinkFuture<'a> {
+        Box::pin(async { crate::audit_export::SinkAttempt::success(200) })
+    }
+
+    fn endpoint(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+fn ledger_posting_to(url: &'static str) -> crate::write_ledger::WriteLedgerConfig {
+    let export = crate::write_ledger::WriteLedgerExport::new(
+        Arc::new(LedgerEndpoint(url)),
+        crate::completion_callback::CallbackSecret::new(b"ledger".to_vec()),
+        crate::audit_chain::AuditChainKey::new(vec![7; 32]).expect("a chain key"),
+    )
+    .expect("an export");
+    crate::write_ledger::WriteLedgerConfig::new(
+        crate::write_ledger::LedgerCode::new("root-1").expect("a code"),
+        crate::ledger_digest::LedgerRoot::generate(),
+    )
+    .with_export(export)
+}
+
+/// Issue #3074: each stream needs its own URL, so a ledger sink on the
+/// audit webhook URL fails the build. A distinct URL builds.
+#[test]
+fn builder_rejects_a_ledger_sink_on_the_audit_webhook_url() {
+    let audit = || {
+        HarvestBuilder::new()
+            .audit_export_allowlist(
+                crate::completion_callback::HostAllowlist::new().with_pattern("siem.example.com"),
+            )
+            .audit_export_webhook("https://siem.example.com/audit")
+            .audit_export_secret(b"audit".to_vec())
+    };
+    let shared = audit()
+        .write_ledger(ledger_posting_to("https://siem.example.com/audit"))
+        .try_build();
+    assert!(
+        matches!(
+            &shared,
+            Err(HarvestBuilderError::LedgerSinkSharesAuditWebhook { url })
+                if !url.contains("/audit")
+        ),
+        "got {shared:?}"
+    );
+    let distinct = audit()
+        .write_ledger(ledger_posting_to("https://siem.example.com/ledger"))
+        .try_build();
+    assert!(distinct.is_ok(), "got {distinct:?}");
+}
+
 #[test]
 fn builder_rejects_a_short_audit_chain_key() {
     let result = HarvestBuilder::new()

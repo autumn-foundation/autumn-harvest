@@ -1017,6 +1017,114 @@ past the retention window returns whatever survives, and
 
 ---
 
+## The write ledger stream (issue #3074)
+
+The opt-in write ledger of agent writes (epic #2972, phase 5) streams
+through the same machinery as the audit trail. It is a second stream with
+its own cursor, its own dense seq and its own keyed chain. The audit stream
+does not change: its rows, its cursor, its seq and its chain bytes stay as
+they were.
+
+### Turning it on
+
+The ledger stream needs the write ledger switch and an export:
+
+```rust
+let export = WriteLedgerExport::new(sink, signing_secret, chain_key)?;
+let config = WriteLedgerConfig::new(root_id, root).with_export(export);
+let builder = HarvestBuilder::new().write_ledger(config);
+```
+
+- `sink` is any `WriteLedgerSink`. The plugin's `ReqwestAuditSink`
+  implements it as well as `AuditSink`.
+- `signing_secret` signs each body. An empty secret is refused.
+- `chain_key` is an `AuditChainKey`. It is required. Rotate it with
+  `with_accepted_key`, as for the audit chain.
+- `with_batch_size`, `with_lease` and `with_backoff` tune the stream. They
+  have the defaults of the audit export.
+- `try_build` refuses a ledger sink whose endpoint equals the audit webhook
+  URL. Give each stream its own URL.
+
+With no export, no ledger SQL runs for the stream, and no cursor row is
+made.
+
+### Where it runs
+
+- **Postgres.** The audit export checker of each shard runs the ledger pass
+  after the audit pass, under the same fence. It claims in one transaction,
+  delivers with no lock and applies under the claim epoch.
+- **SQLite runtime.** An embedded app calls
+  `SqliteRuntime::export_write_ledger_once` on its own cadence. The
+  `claim_write_ledger_export`, `apply_write_ledger_export` and
+  `release_write_ledger_export` methods split the same steps.
+- **SQLite plugin.** A pump claims and applies on the driver task and
+  delivers on its own task, at the driver tick. The control file streams as
+  `harvest_write_ledger`. Each fleet tenant file streams as
+  `harvest_write_ledger:tenant:<id>` or `harvest_write_ledger:slot:<n>`, with
+  its own seq from 1. A tenant id over 36 bytes does not fit a stream id.
+  That file records its ledger, and the plugin logs an error and streams
+  nothing from it.
+
+### The wire format
+
+The body is JSON lines: one `WriteLedgerRecord` per line, in seq order. A
+record is an OCSF API Activity event with the `harvest_write_ledger`
+extension. It holds codes, ids, times and keyed digests only. It never
+holds a payload and never a plain SHA-256 of a value.
+
+| Header | Value |
+|---|---|
+| `X-Harvest-Signature` | HMAC-SHA256 of the body under the signing secret |
+| `X-Harvest-Timestamp` | the delivery time, RFC 3339 |
+| `X-Harvest-Ledger-Stream` | the stream id |
+| `X-Harvest-Ledger-Shard` | the shard; each SQLite file is shard 0 |
+| `X-Harvest-Ledger-First-Seq` | the lowest seq of the batch |
+| `X-Harvest-Ledger-Last-Seq` | the highest seq of the batch |
+
+Delivery is at least once. A receiver dedupes on `(stream, shard, seq)`. A
+retry of a batch sends the same bytes, because the claim stamps a row once.
+
+### The ledger chain
+
+Each record carries `chain_prev` and `chain_hash`:
+
+```text
+chain_hash = HMAC-SHA256(chain_key,
+    "harvest-write-ledger-chain-v1" || chain_prev || canonical(record))
+```
+
+The first `chain_prev` of a shard is 32 zero bytes. `canonical(record)` is a
+list of length-prefixed fields. Each length is a big-endian `u32`, and
+`0xFFFFFFFF` marks an absent field. The fields are, in order:
+
+1. the encoding tag `harvest-write-ledger-entry-v1`;
+2. the stream id, the shard and the seq;
+3. the execution id, the activity id, the attempt, the step, the activity
+   type and the time in microseconds;
+4. the call execution id, the call step, the call id and the tool;
+5. the outcome, the unknown cause and the unknown attempt;
+6. the class scope, the class code, the declared class and the class basis;
+7. the flags, the residue, the irreversible tags and the violations;
+8. the waiver, the compensation, the input digest and the output digest.
+
+A receiver with the chain key recomputes each link from the record alone.
+The domains differ from the audit chain domains, so a ledger link never
+verifies as an audit link under one key. The chain never covers
+`harvest_events`.
+
+The cursor keeps a checkpoint under a MAC with the domain
+`harvest-write-ledger-checkpoint-v1`, bound to the stream id and the shard.
+A claim extends only a checkpoint that a configured key signed. Otherwise
+it stamps nothing, so no seq is used, and it logs an error. An operator
+then calls `reanchor_export_chain`, which starts a new chain after the
+stamped rows. A rotation keeps each old link: the old key verifies the old
+links, and the new key signs the new ones.
+
+`verify_export_chain` (both stores) and
+`SqliteRuntime::verify_write_ledger_chain` report a gap, a changed row, a
+broken link, a moved head and a restored older chain, as the audit verifier
+does. The ledger has no retention of rows, so each gap is a finding.
+
 ## Out of scope
 
 - **Exactly-once delivery.** At-least-once is the contract; receivers dedupe on

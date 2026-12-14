@@ -71,6 +71,21 @@ pub(super) fn history_cap_preempts_continue_as_new(policy: WorkflowHistoryPolicy
 }
 
 impl HarvestBuilder {
+    /// The audit webhook URL, when the write ledger sink posts to it too
+    /// (issue #3074).
+    ///
+    /// Two streams on one URL would reach one receiver that dedupes on the
+    /// seq. The ledger seq and the audit seq each start at 1, so a receiver
+    /// that ignores the stream header would drop records of one stream.
+    fn ledger_sink_shares_the_audit_webhook(&self) -> Option<&str> {
+        let audit = self.audit_export_config.webhook_url.as_deref()?;
+        let ledger = self
+            .write_ledger
+            .as_deref()
+            .and_then(crate::write_ledger::WriteLedgerConfig::export)?;
+        (ledger.sink().endpoint() == Some(audit)).then_some(audit)
+    }
+
     /// Finalize the builder into a reusable harvest registration set.
     ///
     /// # Panics
@@ -192,6 +207,11 @@ impl HarvestBuilder {
             return Err(HarvestBuilderError::AuditChainKeyTooShort {
                 len: key.as_bytes().len(),
                 min: crate::audit_chain::MIN_CHAIN_KEY_BYTES,
+            });
+        }
+        if let Some(url) = self.ledger_sink_shares_the_audit_webhook() {
+            return Err(HarvestBuilderError::LedgerSinkSharesAuditWebhook {
+                url: crate::audit_export::redact_webhook_url(url),
             });
         }
 

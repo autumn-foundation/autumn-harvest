@@ -111,10 +111,13 @@ impl ActivityContext {
     ///
     /// # Errors
     ///
-    /// [`crate::write_ledger::WriteLedgerError`] when the entry names another
-    /// run, activity, type or attempt, when it already holds a digest, when
-    /// a code-only step passes a value, or when the attempt already staged
-    /// [`crate::write_ledger::MAX_LEDGER_ENTRIES_PER_ATTEMPT`] entries.
+    /// [`crate::write_ledger::WriteLedgerError`] in these cases:
+    ///
+    /// - The entry names another run, activity, type or attempt.
+    /// - The entry already holds a digest.
+    /// - A code-only step passes a value.
+    /// - The attempt already staged
+    ///   [`crate::write_ledger::MAX_LEDGER_ENTRIES_PER_ATTEMPT`] entries.
     pub fn record_write(
         &self,
         entry: crate::write_ledger::WriteLedgerEntry,

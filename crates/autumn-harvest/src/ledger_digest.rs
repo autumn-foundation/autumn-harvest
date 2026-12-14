@@ -458,7 +458,7 @@ fn seal_pad(root: &LedgerRoot, execution: ExecutionId) -> Zeroizing<[u8; LEDGER_
 ///
 /// The length is public, so a length mismatch returns at once. `black_box`
 /// stops the optimizer from turning the loop into an early-exit comparison.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }

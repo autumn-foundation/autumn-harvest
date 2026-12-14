@@ -46,6 +46,7 @@ pub struct WriteLedgerConfig {
     root: Arc<LedgerRoot>,
     accepted: Vec<(LedgerCode, Arc<LedgerRoot>)>,
     write_activities: BTreeSet<String>,
+    export: Option<super::export::WriteLedgerExport>,
 }
 
 impl WriteLedgerConfig {
@@ -60,7 +61,23 @@ impl WriteLedgerConfig {
             root: Arc::new(root),
             accepted: Vec::new(),
             write_activities: BTreeSet::new(),
+            export: None,
         }
+    }
+
+    /// Stream the ledger rows through `export` (issue #3074).
+    ///
+    /// Without an export the rows stay in the store, and no claim runs.
+    #[must_use]
+    pub fn with_export(mut self, export: super::export::WriteLedgerExport) -> Self {
+        self.export = Some(export);
+        self
+    }
+
+    /// The export of the stream, if any.
+    #[must_use]
+    pub const fn export(&self) -> Option<&super::export::WriteLedgerExport> {
+        self.export.as_ref()
     }
 
     /// Also unseal the keys that the earlier root `root_id` sealed.
@@ -124,6 +141,7 @@ impl std::fmt::Debug for WriteLedgerConfig {
             .field("root_id", &self.root_id.as_str())
             .field("accepted", &accepted)
             .field("write_activities", &self.write_activities)
+            .field("export", &self.export)
             .finish_non_exhaustive()
     }
 }

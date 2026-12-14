@@ -231,6 +231,8 @@ ctor = "1"
 # Issue #798: the export -> bundle -> drift-gate end-to-end test writes a real
 # bundle directory and feeds it to `WorkflowReplayer::replay_bundle`.
 tempfile = "3"
+# Issue #3074: the ledger pump test writes ledger rows into a Harvest file.
+rusqlite = { workspace = true }
 # Issue #1978: property tests for the custom-role decision.
 proptest = { workspace = true }
 # Issue #1978: the OIDC round-trip test signs ID tokens for a local mock

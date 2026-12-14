@@ -7,6 +7,9 @@
 //!
 //! Each function checks its input before it sends any SQL. A refused batch
 //! writes no row.
+//!
+//! The export stream (issue #3074) adds the claim, the apply, the re-anchor
+//! and the verifier of the chain: [`claim_export_batch`] and its siblings.
 
 use diesel::{
     ExpressionMethods as _, Insertable, OptionalExtension as _, QueryDsl as _, Queryable,
@@ -18,6 +21,11 @@ use uuid::Uuid;
 
 use super::WriteLedgerError;
 use super::code::LedgerCode;
+pub use super::export_pg::{
+    apply_export_outcome, claim_export_batch, ensure_export_cursor, export_once,
+    fire_due_write_ledger_exports, reanchor_export_chain, release_export_claim,
+    verify_export_chain,
+};
 use super::row::{
     LedgerRow, LedgerRowStamp, StoredLedgerEntry, StoredLedgerKey, rows_of_attempt, step_name,
 };
@@ -121,7 +129,7 @@ impl<'a> NewRow<'a> {
 #[derive(Queryable, Selectable)]
 #[diesel(table_name = harvest_write_ledger)]
 #[diesel(check_for_backend(diesel::pg::Pg))]
-struct ReadRow {
+pub(super) struct ReadRow {
     workflow_exec_id: Uuid,
     activity_id: Uuid,
     attempt: i64,
@@ -148,13 +156,13 @@ struct ReadRow {
     compensation: Option<String>,
     input_digest: Option<Vec<u8>>,
     output_digest: Option<Vec<u8>>,
-    export_seq: Option<i64>,
-    chain_prev: Option<Vec<u8>>,
-    chain_hash: Option<Vec<u8>>,
+    pub(super) export_seq: Option<i64>,
+    pub(super) chain_prev: Option<Vec<u8>>,
+    pub(super) chain_hash: Option<Vec<u8>>,
 }
 
 impl ReadRow {
-    fn into_stored(self) -> Result<StoredLedgerEntry, WriteLedgerError> {
+    pub(super) fn into_stored(self) -> Result<StoredLedgerEntry, WriteLedgerError> {
         let stamp = LedgerRowStamp {
             export_seq: self.export_seq,
             chain_prev: self.chain_prev,

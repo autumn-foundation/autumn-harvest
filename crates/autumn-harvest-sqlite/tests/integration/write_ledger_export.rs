@@ -798,3 +798,5 @@ mod writer {
         assert_eq!(key_rows(&conn), 0);
     }
 }
+
+mod stream;

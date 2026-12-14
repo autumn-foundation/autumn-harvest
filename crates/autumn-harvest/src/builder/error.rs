@@ -544,6 +544,20 @@ pub enum HarvestBuilderError {
     )]
     AuditSinkSecretMissing,
 
+    /// The write ledger sink posts to the audit webhook URL (issue #3074).
+    ///
+    /// Each stream has its own seq from 1. A receiver that dedupes on the
+    /// seq and ignores the stream header would drop records of one stream.
+    /// So each stream needs its own URL.
+    #[error(
+        "the write ledger export posts to the audit export webhook '{url}'; give each stream \
+         its own URL"
+    )]
+    LedgerSinkSharesAuditWebhook {
+        /// The shared URL, redacted to its origin.
+        url: String,
+    },
+
     /// An audit-chain key or accepted key is shorter than
     /// [`crate::audit_chain::MIN_CHAIN_KEY_BYTES`] (issue #1838).
     #[error("an audit chain key is {len} bytes; the chain needs at least {min} bytes")]

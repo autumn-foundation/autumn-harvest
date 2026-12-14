@@ -820,8 +820,19 @@ plugin passes the builder config to it. With the switch on, the completion
 transaction of an attempt and of a local activity stores the entries that
 the attempt staged, with keyed digests. A run that does not opt in writes
 no row. A terminal timeout or a cancel records no row yet, as on Postgres.
-The export of these rows is a later step of phase 5 of epic #2972, and it
-ships on both backends.
+
+**The write ledger export (issue #3074).** With an export in the switch,
+the rows stream to a `WriteLedgerSink` under a dense seq and a keyed chain,
+as on Postgres. Each file is shard 0. The claim runs under
+`BEGIN IMMEDIATE`, so it stamps each row once. An embedded app calls
+`SqliteRuntime::export_write_ledger_once` on its own cadence, and
+`verify_write_ledger_chain` checks the chain. The plugin runs a pump at the
+driver tick: the claim and the apply run on the driver, and the delivery on
+a task of its own. Each fleet tenant file streams under its own stream id,
+`harvest_write_ledger:tenant:<id>`. A tenant id over 36 bytes does not fit
+one, so that file is not streamed. [The audit export
+guide](audit-export.md#the-write-ledger-stream-issue-3074) has the wire format
+and the chain.
 
 ---
 

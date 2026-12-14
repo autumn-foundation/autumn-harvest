@@ -894,3 +894,111 @@ async fn a_tenant_dag_triggers_lists_and_shows_its_graph() {
     graph.assert_ok();
     assert_eq!(graph.json::<Value>()["state"], "COMPLETED");
 }
+
+/// A sink that keeps each write ledger record it acknowledges.
+#[derive(Default)]
+struct LedgerKeep(std::sync::Mutex<Vec<autumn_harvest::write_ledger::WriteLedgerRecord>>);
+
+impl autumn_harvest::write_ledger::WriteLedgerSink for LedgerKeep {
+    fn deliver<'a>(
+        &'a self,
+        batch: &'a autumn_harvest::write_ledger::WriteLedgerBatch<'a>,
+    ) -> autumn_harvest::audit_export::SinkFuture<'a> {
+        self.0
+            .lock()
+            .expect("lock")
+            .extend_from_slice(batch.records);
+        Box::pin(async { autumn_harvest::audit_export::SinkAttempt::success(200) })
+    }
+}
+
+/// A write-path step that stages one ledger entry.
+#[activity]
+async fn ledger_write(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    use autumn_harvest::write_ledger::{LedgerCode, LedgerStep};
+    if let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Call) {
+        entry.outcome = Some(LedgerCode::new("effect").map_err(|e| e.to_string())?);
+        ctx.record_write(entry, Some(b"args"), Some(b"result"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(json!({"sent": true}))
+}
+
+#[workflow]
+async fn ledger_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&ledger_write_info(), json!(null))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Issue #3074: each tenant file streams its ledger under its own stream
+/// id, each with its own dense seq from 1. So a receiver that dedupes on
+/// the stream, the shard and the seq keeps the rows of both tenants.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_tenant_streams_its_ledger_under_its_own_stream_id() {
+    use autumn_harvest::audit_chain::AuditChainKey;
+    use autumn_harvest::completion_callback::CallbackSecret;
+    use autumn_harvest::ledger_digest::LedgerRoot;
+    use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig, WriteLedgerExport};
+
+    let sink = std::sync::Arc::new(LedgerKeep::default());
+    let export = WriteLedgerExport::new(
+        std::sync::Arc::clone(&sink)
+            as std::sync::Arc<dyn autumn_harvest::write_ledger::WriteLedgerSink>,
+        CallbackSecret::new(b"ledger".to_vec()),
+        AuditChainKey::new(vec![3; 32]).expect("a chain key"),
+    )
+    .expect("an export");
+    let ledger = WriteLedgerConfig::new(
+        LedgerCode::new("root-1").expect("a code"),
+        LedgerRoot::generate(),
+    )
+    .with_write_activity("ledger_write")
+    .expect("a code")
+    .with_export(export);
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![ledger_flow])
+        .activities(activities![ledger_write])
+        .write_ledger(ledger)
+        .sqlite_per_tenant()
+        .api("/harvest");
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    provision(&fx.fleet, &["acme", "bee"]).await;
+
+    for tenant in ["acme", "bee"] {
+        let response = fx
+            .client
+            .post(&format!(
+                "/harvest/tenants/{tenant}/workflows/ledger_flow/start"
+            ))
+            .json(&json!({ "input": null }))
+            .send()
+            .await;
+        response.assert_status(201);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sink.0.lock().expect("lock").len() < 2 {
+        assert!(Instant::now() < deadline, "the tenant pumps did not stream");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut stamps: Vec<(String, i32, i64)> = sink
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|record| {
+            record.check().expect("a valid record");
+            let stamp = record.stamp();
+            (stamp.stream_id.as_str().to_owned(), stamp.shard, stamp.seq)
+        })
+        .collect();
+    stamps.sort();
+    assert_eq!(
+        stamps,
+        vec![
+            ("harvest_write_ledger:tenant:acme".to_owned(), 0, 1),
+            ("harvest_write_ledger:tenant:bee".to_owned(), 0, 1),
+        ]
+    );
+    fx.fleet.close_all().await;
+}

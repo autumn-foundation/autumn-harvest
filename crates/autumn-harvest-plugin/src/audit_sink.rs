@@ -12,6 +12,7 @@
 //! header that core computed over the exact bytes sent.
 
 use autumn_harvest::audit_export::{AuditBatch, AuditSink, SinkAttempt, SinkFuture};
+use autumn_harvest::write_ledger::{WriteLedgerBatch, WriteLedgerSink};
 use std::time::Duration;
 
 /// Default request timeout for one audit-export batch delivery.
@@ -88,34 +89,54 @@ impl ReqwestAuditSink {
     }
 }
 
+impl ReqwestAuditSink {
+    /// POST `body` with `headers`, and classify the answer.
+    async fn post(&self, body: &[u8], headers: &[(&'static str, String)]) -> SinkAttempt {
+        let mut request = self
+            .client
+            .post(&self.endpoint)
+            .header("Content-Type", NDJSON_CONTENT_TYPE)
+            // The body is sent verbatim: it is exactly what core signed, so
+            // re-serializing here would invalidate the signature the
+            // receiver checks.
+            .body(body.to_vec());
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+
+        match request.send().await {
+            Ok(response) => SinkAttempt::success(response.status().as_u16()),
+            // `reqwest::Error`'s `Display` appends " for url (<url>)" with
+            // the full URL, query string included (issue #953 review).
+            // That string is persisted to `harvest_audit_export_cursor.
+            // last_error`, served by `GET /admin/audit-export`, and logged.
+            // A SIEM endpoint can carry its ingest credential in the URL
+            // (Sumo Logic's `/receiver/v1/http/<secret>`, a `?dd-api-key=`,
+            // an `?api_key=`). It would leak into all three, permanently.
+            // So report the error's own chain without the URL.
+            Err(error) => SinkAttempt::transport_error(describe_without_url(&error)),
+        }
+    }
+}
+
 impl AuditSink for ReqwestAuditSink {
     fn deliver<'a>(&'a self, batch: &'a AuditBatch<'a>) -> SinkFuture<'a> {
-        Box::pin(async move {
-            let mut request = self
-                .client
-                .post(&self.endpoint)
-                .header("Content-Type", NDJSON_CONTENT_TYPE)
-                // The body is sent verbatim: `batch.body` is exactly what
-                // core signed, so re-serializing here would invalidate the
-                // signature the receiver checks.
-                .body(batch.body.to_vec());
-            for (name, value) in batch.headers {
-                request = request.header(*name, value);
-            }
+        Box::pin(self.post(batch.body, batch.headers))
+    }
+}
 
-            match request.send().await {
-                Ok(response) => SinkAttempt::success(response.status().as_u16()),
-                // `reqwest::Error`'s `Display` appends " for url (<url>)" with
-                // the full URL, query string included (issue #953 review).
-                // That string is persisted to `harvest_audit_export_cursor.
-                // last_error`, served by `GET /admin/audit-export`, and logged.
-                // A SIEM endpoint can carry its ingest credential in the URL
-                // (Sumo Logic's `/receiver/v1/http/<secret>`, a `?dd-api-key=`,
-                // an `?api_key=`). It would leak into all three, permanently.
-                // So report the error's own chain without the URL.
-                Err(error) => SinkAttempt::transport_error(describe_without_url(&error)),
-            }
-        })
+/// The same signed webhook carries the write ledger stream (issue #3074).
+///
+/// The `X-Harvest-Ledger-Stream` header tells a receiver which stream a
+/// batch belongs to. The URL stays out of each error, as for the audit
+/// stream.
+impl WriteLedgerSink for ReqwestAuditSink {
+    fn deliver<'a>(&'a self, batch: &'a WriteLedgerBatch<'a>) -> SinkFuture<'a> {
+        Box::pin(self.post(batch.body, batch.headers))
+    }
+
+    fn endpoint(&self) -> Option<&str> {
+        Some(&self.endpoint)
     }
 }
 
@@ -266,7 +287,7 @@ mod tests {
 
         let (url, server) = one_shot_server(200).await;
         let sink = ReqwestAuditSink::new(url);
-        let attempt = sink.deliver(&batch).await;
+        let attempt = AuditSink::deliver(&sink, &batch).await;
         assert!(attempt.is_success(), "200 is a success: {attempt:?}");
 
         let raw = server.await.expect("server task");
@@ -281,6 +302,62 @@ mod tests {
             lower.contains("content-type: application/x-ndjson"),
             "JSON lines must not be announced as application/json: {head}"
         );
+        for (name, value) in &headers {
+            assert!(
+                lower.contains(&format!(
+                    "{}: {}",
+                    name.to_ascii_lowercase(),
+                    value.to_ascii_lowercase()
+                )),
+                "header {name} must reach the wire: {head}"
+            );
+        }
+    }
+
+    /// The ledger stream goes through the same POST: the signed bytes and
+    /// each ledger header reach the wire as core computed them (issue #3074).
+    #[tokio::test]
+    async fn a_ledger_batch_reaches_the_wire_with_its_stream_header() {
+        use autumn_harvest::write_ledger::{
+            LEDGER_STREAM, LEDGER_STREAM_HEADER, ledger_export_headers,
+        };
+
+        let body = b"{\"seq\":1}\n".to_vec();
+        let secret = CallbackSecret::new(b"k".to_vec());
+        let headers = ledger_export_headers(
+            &secret,
+            &body,
+            &LEDGER_STREAM,
+            0,
+            1,
+            1,
+            jiff::Timestamp::now(),
+        );
+        let batch = WriteLedgerBatch {
+            stream_id: &LEDGER_STREAM,
+            shard: 0,
+            first_seq: 1,
+            last_seq: 1,
+            records: &[],
+            body: &body,
+            headers: &headers,
+        };
+
+        let (url, server) = one_shot_server(200).await;
+        let sink = ReqwestAuditSink::new(url.clone());
+        assert_eq!(WriteLedgerSink::endpoint(&sink), Some(url.as_str()));
+        let attempt = WriteLedgerSink::deliver(&sink, &batch).await;
+        assert!(attempt.is_success(), "200 is a success: {attempt:?}");
+
+        let raw = server.await.expect("server task");
+        let (head, sent_body) = raw.split_once("\r\n\r\n").expect("headers and body");
+        assert_eq!(sent_body.as_bytes(), &body[..]);
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains(&format!(
+            "{}: {}",
+            LEDGER_STREAM_HEADER.to_ascii_lowercase(),
+            LEDGER_STREAM.as_str()
+        )));
         for (name, value) in &headers {
             assert!(
                 lower.contains(&format!(
@@ -320,7 +397,7 @@ mod tests {
 
         let (url, server) = one_shot_server(302).await;
         let sink = ReqwestAuditSink::new(url);
-        let attempt = sink.deliver(&batch).await;
+        let attempt = AuditSink::deliver(&sink, &batch).await;
         let _ = server.await;
 
         assert_eq!(attempt.status, Some(302), "the literal status is reported");
@@ -359,7 +436,7 @@ mod tests {
         let sink = ReqwestAuditSink::new(
             "http://127.0.0.1:1/receiver/v1/http/SUPERSECRETTOKEN?api_key=ALSOSECRET",
         );
-        let attempt = sink.deliver(&batch).await;
+        let attempt = AuditSink::deliver(&sink, &batch).await;
 
         let message = attempt.transport_error.expect("a transport error");
         assert!(!message.is_empty(), "the failure must still be described");

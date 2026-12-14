@@ -689,15 +689,20 @@ impl Worker {
                     *shard,
                 )
                 .map(str::to_owned);
-                Some(crate::audit_export::spawn_audit_export_checker_for_shard(
-                    resolved,
-                    self.shutdown.clone(),
-                    self.config.poll_interval,
-                    self.registry.telemetry().clone(),
-                    *shard,
-                    self.config.sharded_pool.as_ref(),
-                    index_build_dsn,
-                ))
+                // The write ledger stream rides the same resident (issue
+                // #3074). With no export in the config it sends no SQL.
+                Some(
+                    crate::audit_export::spawn_audit_export_checker_for_shard_with_ledger(
+                        resolved,
+                        self.shutdown.clone(),
+                        self.config.poll_interval,
+                        self.registry.telemetry().clone(),
+                        *shard,
+                        self.config.sharded_pool.as_ref(),
+                        index_build_dsn,
+                        self.registry.write_ledger(),
+                    ),
+                )
             })
             .collect();
         // Adaptive slot-tuner control loop (issue #548), spawned only when
