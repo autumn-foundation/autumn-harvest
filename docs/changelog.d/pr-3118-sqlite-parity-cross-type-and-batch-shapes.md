@@ -74,6 +74,18 @@ The handlers reuse the Postgres request types, response types and error
 maps. A DAG retry plans with the Postgres `resolve_retry_plan` and forks
 through the SQLite reset. `/fork` and `/rerun` still answer `501`.
 
+**Schedule fields and routes (issue #2940).** A schedule create and patch
+on the SQLite plugin take each field of the Postgres body, with the
+Postgres validation. The plugin serves `/calendars` and
+`/calendars/{name}`, the schedule decision routes, the stored and
+candidate previews and the herd forecast. Each route answers the Postgres
+body and status codes. The preview and herd routes run the Postgres
+projection, so both backends share it. `SqliteRuntime` gains
+`list_calendars`, `calendar`, `create_calendar`,
+`replace_calendar_exclusions`, `delete_calendar` and
+`list_schedule_decisions`. `ScheduleSummary` gains `config`, the stored
+spec.
+
 No new `WorkflowEvent` variant and no migration. The conformance rule N7
 masks the `lock_seq` of a `MutexGranted`, because Postgres takes it from one
 sequence for the whole database.
@@ -91,4 +103,6 @@ the pause rules, and each history there replays on the core replayer.
 `activity_pause.rs` and `queue_pause.rs` there cover the hold rules. The
 plugin test `crates/autumn-harvest-plugin/tests/sqlite_plugin/reset_parity.rs`
 covers the reset and batch routes, and each new run there replays on the
-core replayer.
+core replayer. `schedule_calendars.rs` and `schedule_decision_log.rs` in
+the SQLite integration tests cover the calendars and the decision filter.
+The plugin test `schedule_routes_parity.rs` covers the schedule routes.

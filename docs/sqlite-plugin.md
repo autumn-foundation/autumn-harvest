@@ -841,16 +841,24 @@ HarvestPlugin::new()
   as on Postgres. The run counts against the next slot. Its
   `workflow_id` is `manual-<workflow name>-<millis>-<nonce>`. Postgres puts
   the schedule id where this backend puts the workflow name.
-- **Supported fields.** A cron or interval expression with its time zone,
-  `input`, `paused`, `max_active_runs`, and the `skip` and `allow_all`
-  overlap policies. Each other field is a `400` that names it, unless it has
-  the value that `GET` shows, such as `catchup` or `jitter_secs`. The
-  engine honors each field of a code schedule that Postgres honors, such
-  as catch-up and jitter. The admin routes do not change those fields yet
-  (#2940). An API schedule gets the default jitter, as on Postgres.
-- **Not ported.** Backfill, `/runs`, `/decisions`, `/preview` and the
-  [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) answer
-  `501`.
+- **Fields.** A create and a `PATCH` take each field of the Postgres body,
+  with the same validation and the same `400` messages. That includes
+  `catchup`, `jitter_secs`, `calendar`, `skip_policy`, `end_at`,
+  `max_runs`, `catchup_policy` and `retry_policy`. A calendar must exist,
+  as on Postgres. A `queue_name` other than `default` is a `400` that names
+  it (#2948). An API schedule gets the default jitter, as on Postgres.
+- **Calendars.** `/calendars` lists, creates, replaces and deletes named
+  calendars, with the Postgres status codes. Each write needs harvest
+  admin. A built-in calendar cannot be deleted.
+- **Decisions.** `/admin/schedules/decisions` and
+  `/admin/schedules/{id}/decisions` read the tick decision log, newest
+  first, with the Postgres filters. Each row names shard `0`.
+- **Preview and herd.** `/admin/schedules/{id}/preview`,
+  `POST /admin/schedules/preview` and the
+  [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) run
+  the Postgres projection over the stored rows. The tick seeds its jitter
+  with the schedule `{id}`, so a preview shows the times at which it fires.
+- **Not ported.** Backfill and `/runs` answer `501` (#2940).
 
 A tenant driver fires the schedules that its own file stores. Only the
 control Harvest gets the code schedules.

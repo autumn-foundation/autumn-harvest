@@ -169,7 +169,9 @@ A complete, runnable version is in
   fires the due slots. A reopen keeps every slot. The tick honors each
   schedule field that Postgres honors, such as catch-up, the overlap
   policies, jitter and calendars. An operator override can set each field
-  that a Postgres override sets, except `queue_name`.
+  that a Postgres override sets, except `queue_name`. `create_calendar`,
+  `replace_calendar_exclusions` and `delete_calendar` manage the named
+  calendars, under the Postgres rules.
   `purge_terminal(older_than)`
   removes old terminal runs and keeps live ones. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue
