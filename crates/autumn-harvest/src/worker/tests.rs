@@ -6696,6 +6696,44 @@ fn a_dedicated_shape_discards_the_drop_release() {
     assert_eq!(names(ordinary), ["ScheduleActivity", "RunLocalActivity"]);
 }
 
+/// A `RunLocalActivity` command with `name`, for the extract tests.
+fn local_command(name: &str) -> WorkflowCommand {
+    WorkflowCommand::RunLocalActivity {
+        activity_id: crate::types::ActivityExecId::new(),
+        name: name.to_string(),
+        input: serde_json::Value::Null,
+        start_to_close: None,
+        retry_policy: None,
+        result_tx: oneshot::channel::<Result<serde_json::Value, String>>().0,
+        already_scheduled: false,
+        failed_attempts: 0,
+        last_error: None,
+    }
+}
+
+#[test]
+fn extract_run_local_activity_keeps_the_first_of_two_locals() {
+    let commands = vec![
+        local_command("first"),
+        local_command("second"),
+        WorkflowCommand::RecordMarker {
+            name: "after".to_string(),
+            details: serde_json::Value::Null,
+        },
+    ];
+
+    let batch = extract_run_local_activity(commands);
+
+    // The first local runs. The body emits the second on its next cycle, so
+    // replay matches each result to its own call.
+    assert_eq!(batch.run.name, "first");
+    assert!(batch.pre_schedule_events.is_empty());
+    assert!(matches!(
+        batch.post_schedule_events.as_slice(),
+        [WorkflowEvent::MarkerRecorded { name, .. }] if name == "after"
+    ));
+}
+
 #[test]
 fn extract_run_local_activity_preserves_detached_after_local_command() {
     let child_id = ExecutionId::new();

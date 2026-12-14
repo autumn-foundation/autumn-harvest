@@ -606,8 +606,6 @@ async fn assert_external_batch_rejected(workflow: &str) {
     let mut rt = runtime(&clock);
     rt.register_workflow(&joins_two_externals_info());
     rt.register_workflow(&joins_external_and_timer_info());
-    rt.register_workflow(&joins_external_and_timer_handle_info());
-    rt.register_workflow(&side_effect_after_external_info());
     let exec = rt.start_workflow(workflow, json!(0)).unwrap();
 
     let err = rt.run_until_blocked(exec).await.unwrap_err();
@@ -651,14 +649,97 @@ async fn an_external_activity_beside_a_timer_is_rejected() {
     assert_external_batch_rejected("joins_external_and_timer").await;
 }
 
-#[tokio::test]
-async fn an_external_activity_beside_an_awaited_timer_handle_is_rejected() {
-    assert_external_batch_rejected("joins_external_and_timer_handle").await;
+/// The token of the one open handoff of `rt`.
+fn only_token(rt: &SqliteRuntime) -> ExternalActivityToken {
+    let handoffs = rt
+        .list_external_handoffs(&ExternalHandoffFilter::new())
+        .unwrap();
+    assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+    handoffs[0].token
 }
 
+/// The core replayer reads `history` of `info` to the end.
+async fn assert_replays_as(info: WorkflowInfo, history: Vec<WorkflowEvent>) {
+    let report = WorkflowReplayer::new()
+        .register(vec![info])
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{:?}",
+        report.status
+    );
+}
+
+// An awaited timer handle may share a batch with an external activity, as on
+// Postgres. A timer that fires first lands between the external record and
+// its result. Replay reads past it.
 #[tokio::test]
-async fn a_side_effect_after_the_external_activity_is_rejected() {
-    assert_external_batch_rejected("side_effect_after_external").await;
+async fn an_external_activity_beside_an_awaited_timer_handle_replays_when_the_timer_fires_first() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    rt.register_workflow(&joins_external_and_timer_handle_info());
+    let exec = rt
+        .start_workflow("joins_external_and_timer_handle", json!(0))
+        .unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let token = only_token(&rt);
+
+    clock.set(T0 + 6);
+    rt.run_until_blocked(exec).await.unwrap();
+    assert!(rt.complete_external(token, json!("pong")).unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == "pong"),
+        "{state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    let order: Vec<&str> = history
+        .iter()
+        .map(WorkflowEvent::type_name)
+        .filter(|k| {
+            [
+                "ActivityAwaitingExternal",
+                "TimerFired",
+                "ActivityCompletedExternally",
+            ]
+            .contains(k)
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "ActivityAwaitingExternal",
+            "TimerFired",
+            "ActivityCompletedExternally"
+        ]
+    );
+    assert_replays_as(joins_external_and_timer_handle_info(), history).await;
+}
+
+// A side effect after an external activity in one batch is accepted, as on
+// Postgres. Replay reads the result past the side effect.
+#[tokio::test]
+async fn a_side_effect_after_the_external_activity_replays() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    rt.register_workflow(&side_effect_after_external_info());
+    let exec = rt
+        .start_workflow("side_effect_after_external", json!(0))
+        .unwrap();
+    let RunState::WaitingExternal(token) = rt.run_until_blocked(exec).await.unwrap() else {
+        panic!("expected a park");
+    };
+    assert!(rt.complete_external(token, json!("pong")).unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    assert_replays_as(
+        side_effect_after_external_info(),
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
 }
 
 #[tokio::test]

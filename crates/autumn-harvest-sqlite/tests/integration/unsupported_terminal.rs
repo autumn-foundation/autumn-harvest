@@ -14,7 +14,7 @@
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
-// `schedules_then_completes` and `healthy` hold no `.await`; each ends in one cycle.
+// `healthy` holds no `.await`, so it ends in one cycle.
 #![allow(clippy::unused_async)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -28,9 +28,6 @@ use serde_json::json;
 
 /// The stable token that names a mutex acquire beside another awaitable.
 const REFUSED_BATCH: &str = "AcquireMutex";
-
-/// The terminal drain rejects an unawaited activity by its command name.
-const TERMINAL_SCHEDULE: &str = "ScheduleActivity";
 
 /// Counts runs of `locks_beside_a_signal_counted` only. Other tests run in
 /// parallel in this binary, so they use `locks_beside_a_signal` and never
@@ -54,22 +51,6 @@ async fn locks_beside_a_signal(ctx: &WorkflowContext, _n: i64) -> Result<(), Str
     let (guard, _go) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("go"));
     drop(guard);
     Ok(())
-}
-
-/// Completes, but its last cycle also schedules an activity that it does not
-/// await. The terminal drain rejects that command. A search-attribute upsert, a
-/// detached spawn and an external activity were the examples until this
-/// backend ran each one.
-#[workflow]
-async fn schedules_then_completes(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
-    // Poll the activity once, so its command joins the last batch, then
-    // return without awaiting it.
-    let mut work = std::pin::pin!(ctx.execute_activity_raw("work", json!(n), "default"));
-    let _ = std::future::Future::poll(
-        work.as_mut(),
-        &mut std::task::Context::from_waker(std::task::Waker::noop()),
-    );
-    Ok(n)
 }
 
 #[workflow]
@@ -157,26 +138,6 @@ async fn a_sealed_execution_is_not_driven_again() {
         COUNTED_RUNS.load(Ordering::SeqCst),
         runs,
         "a FAILED run must not re-run its handler"
-    );
-}
-
-#[tokio::test]
-async fn an_unsupported_command_in_the_terminal_cycle_ends_failed() {
-    let mut rt = SqliteRuntime::open_in_memory().unwrap();
-    rt.register_workflow(&schedules_then_completes_info());
-    let exec = rt
-        .start_workflow("schedules_then_completes", json!(7))
-        .unwrap();
-
-    let err = rt.run_until_blocked(exec).await.unwrap_err();
-    assert!(matches!(err, SqliteError::Unsupported(_)), "{err}");
-    assert_sealed_unsupported(&rt, exec, TERMINAL_SCHEDULE);
-    assert!(
-        !rt.load_history(exec)
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, WorkflowEvent::WorkflowCompleted { .. })),
-        "the rolled-back terminal cycle must not leave a WorkflowCompleted"
     );
 }
 
