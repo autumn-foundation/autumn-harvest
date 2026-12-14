@@ -758,6 +758,8 @@ pub fn reset_invalid_point_shape(body: &Value) {
     has_exactly(
         body,
         &[
+            "message",
+            "last_event_id",
             "reset_to_event_id",
             "unresolved_side_effects",
             "nearest_valid_before",

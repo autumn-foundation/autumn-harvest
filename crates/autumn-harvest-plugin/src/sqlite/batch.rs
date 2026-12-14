@@ -1,0 +1,477 @@
+//! The batch routes on SQLite.
+//!
+//! Each route keeps its Postgres path, status codes, body and audit row:
+//!
+//! - `POST /workflows/batch_reset`: reset a cohort of runs.
+//! - `POST /workflows/batch_start`: start many runs in one call.
+//! - `GET` and `POST /batch-operations`, and `GET /batch-operations/{id}`:
+//!   cancel, terminate or signal each run that a filter matches.
+//!
+//! The writes need harvest admin, as on Postgres. The reads do not.
+//!
+//! One file is one shard. So a batch answer is always `complete`, and a
+//! preview names shard `0` only. The driver runs a batch job one bounded
+//! chunk per pass, so a large job cannot hold the single writer.
+
+// An audit route label such as `POST /batch-operations` sits next to path
+// labels with axum parameters, not format arguments.
+#![allow(clippy::literal_string_with_formatting_args)]
+
+use autumn_harvest::audit::{
+    OP_BATCH_RESET, OP_BATCH_START, OP_BATCH_SUBMIT, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_BATCH,
+};
+use autumn_harvest::batch::{
+    BATCH_EMPTY_FILTER_ERR, BatchAction, BatchJobStatus, BatchJobView, BatchSubmission, ListFilters,
+};
+use autumn_harvest::batch_start::{BATCH_START_BODY_HARD_LIMIT, BatchStartItemStatus};
+use autumn_harvest_sqlite::{BatchResetRequest, BatchStartReport, BatchStartRequest, SqliteError};
+use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::api::{ApiState, Caller, audit_route, map_error};
+use super::ops::{Audit, AuditOutcome, audit_outcome};
+use super::{HarvestSqlite, HarvestSqliteError};
+use crate::api::{
+    AnswerRouteForm, BATCH_DRY_RUN_SAMPLE_CAP, BatchOperationPreview, HarvestApiState,
+    KNOWN_WORKFLOW_STATES, ListBatchOperationsQuery, ShardPreviewOutcome,
+    SubmitBatchOperationRequest, SubmitBatchOperationResponse, fold_batch_shard_previews,
+};
+
+const BATCH_RESET_ROUTE: &str = "POST /workflows/batch_reset";
+const BATCH_START_ROUTE: &str = "POST /workflows/batch_start";
+const BATCH_SUBMIT_ROUTE: &str = "POST /batch-operations";
+
+/// The shard of each run of one file.
+const SHARD: i32 = 0;
+
+/// The batch routes. The writes need harvest admin, as on Postgres.
+pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
+    Router::new()
+        .route(
+            "/workflows/batch_reset",
+            post(batch_reset).route_layer(admin.clone()),
+        )
+        // The handler checks the configured byte cap. The layer only lifts
+        // the default body limit of axum to the hard ceiling, as on
+        // Postgres.
+        .route(
+            "/workflows/batch_start",
+            post(batch_start).route_layer(admin.clone()).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    usize::try_from(BATCH_START_BODY_HARD_LIMIT).unwrap_or(usize::MAX),
+                ),
+            ),
+        )
+        .route("/batch-operations", get(list_batch_operations))
+        .route(
+            "/batch-operations",
+            post(submit_batch_operation).route_layer(admin),
+        )
+        .route("/batch-operations/{id}", get(get_batch_operation))
+}
+
+/// Run one call on the driver. A storage error and a refusal are both the
+/// error.
+async fn on_driver<T: Send + 'static>(
+    handle: &HarvestSqlite,
+    job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> Result<T, SqliteError>
+    + Send
+    + 'static,
+) -> Result<T, HarvestSqliteError> {
+    Ok(handle.run(job).await??)
+}
+
+/// A `{"error": ..}` body with `status`, as the Postgres batch routes answer.
+fn error_body(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+/// One batch audit row with no target.
+const fn batch_row(operation: &'static str, route: &'static str) -> Audit<'static> {
+    Audit {
+        operation,
+        target_type: TARGET_BATCH,
+        target_id: None,
+        route,
+    }
+}
+
+// ── POST /workflows/batch_reset ──────────────────────────────────────────────
+
+/// `POST /workflows/batch_reset`.
+///
+/// An empty filter or a cohort over the cap is a `400` with no audit row.
+/// Otherwise the answer is `200` with one item for each run, and one audit
+/// row. The row fails only when the batch skipped each run and reset none.
+async fn batch_reset(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<BatchResetRequest>,
+) -> Response {
+    let handle = match state.handle() {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
+    let report = match on_driver(&handle, move |rt| rt.batch_reset(&request)).await {
+        Ok(report) => report,
+        Err(HarvestSqliteError::Sqlite(SqliteError::InvalidBatch(message))) => {
+            return error_body(StatusCode::BAD_REQUEST, &message);
+        }
+        Err(error) => return map_error(error).into_response(),
+    };
+    let all_skipped = !report.preview && report.skipped_count > 0 && report.reset_count == 0;
+    let summary = all_skipped.then(|| format!("all {} executions skipped", report.skipped_count));
+    let outcome = AuditOutcome {
+        status: if all_skipped {
+            STATUS_FAILED
+        } else {
+            STATUS_SUCCEEDED
+        },
+        summary: summary.as_deref(),
+        ..AuditOutcome::default()
+    };
+    let row = batch_row(OP_BATCH_RESET, BATCH_RESET_ROUTE);
+    audit_outcome(&state, &headers, &row, &outcome).await;
+    let body = json!({
+        "status": "complete",
+        "preview": report.preview,
+        "total": report.total,
+        "reset_count": report.reset_count,
+        "skipped_count": report.skipped_count,
+        "items": report.items,
+    });
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+// ── POST /workflows/batch_start ──────────────────────────────────────────────
+
+/// The audit summary of an atomic batch that started nothing.
+///
+/// The runtime names the cause in its message: a pre-validation failure, an
+/// open run on a workflow id, or a failed start. The summaries are the
+/// Postgres summaries.
+fn rejected_summary(message: &str) -> &'static str {
+    if message.contains("failed validation") {
+        "atomic batch rejected: one or more items invalid"
+    } else if message.contains("has an existing execution") {
+        "atomic batch rejected: duplicate workflow_id"
+    } else {
+        "atomic batch rejected: start failure"
+    }
+}
+
+/// `POST /workflows/batch_start`.
+///
+/// The checks run in the Postgres order: the byte cap, the body, a reserved
+/// workflow type, then the item cap. A best-effort batch answers `200` with
+/// one result for each item. An atomic batch that starts nothing answers
+/// `409` with the items that stopped it.
+async fn batch_start(State(state): State<ApiState>, headers: HeaderMap, body: Bytes) -> Response {
+    let max_bytes = state.flags.batch_start_max_bytes();
+    let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    if body_len > max_bytes {
+        return error_body(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("request body ({body_len} bytes) exceeds max_total_bytes ({max_bytes} bytes)"),
+        );
+    }
+    let request: BatchStartRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => {
+            return AutumnError::bad_request_msg(format!("invalid request body: {error}"))
+                .into_response();
+        }
+    };
+    let caller = Caller::of(&headers, &state);
+    let route = audit_route(&state, BATCH_START_ROUTE);
+    if let Some(item) = request
+        .items
+        .iter()
+        .find(|item| autumn_harvest_agent::is_reserved_workflow_type(&item.workflow_name))
+    {
+        let refusal = crate::api::RefusalAudit {
+            target_type: TARGET_BATCH,
+            ..caller.refusal(OP_BATCH_START, None, &route)
+        };
+        if let Some(response) =
+            crate::api::refuse_reserved_workflow_type(&state.flags, &item.workflow_name, &refusal)
+                .await
+        {
+            return response;
+        }
+    }
+    let max_items = state.flags.batch_start_max_items();
+    if request.items.len() > max_items {
+        return error_body(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "batch contains {} items; max_items_per_batch is {max_items}",
+                request.items.len()
+            ),
+        );
+    }
+    let handle = match state.handle() {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
+    let count = request.items.len();
+    let report = match on_driver(&handle, move |rt| rt.batch_start(&request)).await {
+        Ok(report) => report,
+        Err(HarvestSqliteError::Sqlite(SqliteError::BatchTooLarge(message))) => {
+            return error_body(StatusCode::PAYLOAD_TOO_LARGE, &message);
+        }
+        Err(error) => return map_error(error).into_response(),
+    };
+    let row = batch_row(OP_BATCH_START, BATCH_START_ROUTE);
+    match report {
+        BatchStartReport::Results(results) => {
+            let rejected = results
+                .iter()
+                .filter(|result| result.status == BatchStartItemStatus::Rejected)
+                .count();
+            let summary = (rejected > 0).then(|| format!("{rejected} of {count} items rejected"));
+            let outcome = AuditOutcome {
+                status: if rejected == 0 {
+                    STATUS_SUCCEEDED
+                } else {
+                    STATUS_FAILED
+                },
+                summary: summary.as_deref(),
+                ..AuditOutcome::default()
+            };
+            audit_outcome(&state, &headers, &row, &outcome).await;
+            (StatusCode::OK, Json(json!({ "results": results }))).into_response()
+        }
+        BatchStartReport::Rejected { message, rejected } => {
+            let outcome = AuditOutcome {
+                status: STATUS_FAILED,
+                summary: Some(rejected_summary(&message)),
+                ..AuditOutcome::default()
+            };
+            audit_outcome(&state, &headers, &row, &outcome).await;
+            let body = json!({ "message": message, "rejected": rejected });
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
+    }
+}
+
+// ── /batch-operations ────────────────────────────────────────────────────────
+
+/// A refused submission: one failed audit row with the key, then `400`.
+async fn refuse_submission(
+    state: &ApiState,
+    headers: &HeaderMap,
+    idempotency_key: Option<&str>,
+    message: String,
+) -> Result<Response, AutumnError> {
+    let row = batch_row(OP_BATCH_SUBMIT, BATCH_SUBMIT_ROUTE);
+    let outcome = AuditOutcome {
+        status: STATUS_FAILED,
+        summary: Some(&message),
+        idempotency_key,
+        ..AuditOutcome::default()
+    };
+    audit_outcome(state, headers, &row, &outcome).await;
+    Err(AutumnError::bad_request_msg(message))
+}
+
+/// `POST /batch-operations`.
+///
+/// A dry run answers `200` with the blast radius and writes nothing, not
+/// even an audit row. A submission answers `202` with the job id. A retry
+/// with the same `idempotency_key` names the same job.
+async fn submit_batch_operation(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<SubmitBatchOperationRequest>,
+) -> Result<Response, AutumnError> {
+    let key = request.idempotency_key.clone();
+    let action: BatchAction = match request.action.parse() {
+        Ok(action) => action,
+        Err(message) if request.dry_run => return Err(AutumnError::bad_request_msg(message)),
+        Err(message) => return refuse_submission(&state, &headers, key.as_deref(), message).await,
+    };
+    if let Some(state_name) = request
+        .filter
+        .states
+        .iter()
+        .find(|name| !KNOWN_WORKFLOW_STATES.contains(&name.as_str()))
+    {
+        let message = format!("unknown workflow state '{state_name}' in batch filter");
+        if request.dry_run {
+            return Err(AutumnError::bad_request_msg(message));
+        }
+        return refuse_submission(&state, &headers, key.as_deref(), message).await;
+    }
+    let handle = state.handle()?;
+    if request.dry_run {
+        return preview(&handle, action, request).await;
+    }
+    if action == BatchAction::Signal
+        && let Some(signal_name) = request.signal_name.as_deref()
+    {
+        let caller = Caller::of(&headers, &state);
+        let route = audit_route(&state, BATCH_SUBMIT_ROUTE);
+        let refusal = crate::api::RefusalAudit {
+            target_type: TARGET_BATCH,
+            target_id: None,
+            idempotency_key: key.as_deref(),
+            ..caller.refusal(OP_BATCH_SUBMIT, None, &route)
+        };
+        if let Some(response) = crate::api::refuse_reserved_signal(
+            &state.flags,
+            signal_name,
+            AnswerRouteForm::Execution,
+            &refusal,
+        )
+        .await
+        {
+            return Ok(response);
+        }
+    }
+    let submission = BatchSubmission {
+        action,
+        filter: request.filter,
+        signal_name: request.signal_name,
+        signal_payload: request.signal_payload,
+        idempotency_key: request.idempotency_key,
+        created_by: request.created_by,
+    };
+    let row = batch_row(OP_BATCH_SUBMIT, BATCH_SUBMIT_ROUTE);
+    match on_driver(&handle, move |rt| rt.submit_batch_job(&submission)).await {
+        Ok(id) => {
+            let id = id.to_string();
+            let row = Audit {
+                target_id: Some(&id),
+                ..row
+            };
+            let outcome = AuditOutcome {
+                status: STATUS_SUCCEEDED,
+                idempotency_key: key.as_deref(),
+                ..AuditOutcome::default()
+            };
+            audit_outcome(&state, &headers, &row, &outcome).await;
+            let body = SubmitBatchOperationResponse { batch_job_id: id };
+            Ok((StatusCode::ACCEPTED, Json(body)).into_response())
+        }
+        // Postgres refuses an oversized payload before it writes the job,
+        // with no audit row.
+        Err(error @ HarvestSqliteError::Sqlite(SqliteError::PayloadTooLarge { .. })) => {
+            Err(map_error(error))
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let outcome = AuditOutcome {
+                status: STATUS_FAILED,
+                summary: Some(&message),
+                idempotency_key: key.as_deref(),
+                ..AuditOutcome::default()
+            };
+            audit_outcome(&state, &headers, &row, &outcome).await;
+            Err(map_error(error))
+        }
+    }
+}
+
+/// The dry-run preview of a submission, with the Postgres fold.
+///
+/// It skips the signal checks, as on Postgres. A preview reports the blast
+/// radius, not whether the signal is valid.
+async fn preview(
+    handle: &HarvestSqlite,
+    action: BatchAction,
+    request: SubmitBatchOperationRequest,
+) -> Result<Response, AutumnError> {
+    if request.filter.is_empty() {
+        return Err(AutumnError::bad_request_msg(BATCH_EMPTY_FILTER_ERR));
+    }
+    let filter = request.filter;
+    let (count, sample_rows, filter) = on_driver(handle, move |rt| {
+        let count = rt.count_batch_targets(action, &filter)?;
+        let sample = rt.sample_batch_targets(action, &filter, BATCH_DRY_RUN_SAMPLE_CAP)?;
+        Ok((count, sample, filter))
+    })
+    .await
+    .map_err(map_error)?;
+    let outcome = ShardPreviewOutcome::Counted {
+        shard_id: SHARD,
+        count,
+        sample_rows,
+    };
+    let folded = fold_batch_shard_previews(vec![outcome], BATCH_DRY_RUN_SAMPLE_CAP);
+    let preview = BatchOperationPreview {
+        dry_run: true,
+        action: action.as_str().to_string(),
+        filter,
+        matched_count: folded.matched_count,
+        per_shard: folded.per_shard,
+        sample: folded.sample,
+        sample_cap: BATCH_DRY_RUN_SAMPLE_CAP,
+        sample_truncated: folded.sample_truncated,
+        status: folded.status,
+        unavailable_shards: folded.unavailable_shards,
+    };
+    Ok((StatusCode::OK, Json(preview)).into_response())
+}
+
+#[derive(Deserialize)]
+struct JobParams {
+    id: String,
+}
+
+/// `GET /batch-operations/{id}`. A malformed id is a `400`. An unknown job
+/// is a `404`.
+async fn get_batch_operation(
+    State(state): State<ApiState>,
+    Path(JobParams { id }): Path<JobParams>,
+) -> Result<Json<BatchJobView>, AutumnError> {
+    let job = id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| AutumnError::bad_request_msg(format!("invalid batch job id '{id}'")))?;
+    let handle = state.handle()?;
+    on_driver(&handle, move |rt| rt.batch_job(job))
+        .await
+        .map_err(map_error)?
+        .map(Json)
+        .ok_or_else(|| AutumnError::not_found_msg(format!("batch job {id}")))
+}
+
+/// `GET /batch-operations`: the newest jobs first, at most `limit`.
+async fn list_batch_operations(
+    State(state): State<ApiState>,
+    Query(query): Query<ListBatchOperationsQuery>,
+) -> Result<Json<Vec<BatchJobView>>, AutumnError> {
+    let status = query
+        .status
+        .as_deref()
+        .map(str::parse::<BatchJobStatus>)
+        .transpose()
+        .map_err(AutumnError::bad_request_msg)?;
+    let action = query
+        .action
+        .as_deref()
+        .map(str::parse::<BatchAction>)
+        .transpose()
+        .map_err(AutumnError::bad_request_msg)?;
+    let filters = ListFilters {
+        status,
+        action,
+        limit: query.limit.unwrap_or(50),
+    };
+    let handle = state.handle()?;
+    on_driver(&handle, move |rt| rt.list_batch_jobs(&filters))
+        .await
+        .map(Json)
+        .map_err(map_error)
+}

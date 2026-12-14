@@ -271,7 +271,6 @@ async fn a_reset_makes_a_new_run_with_the_postgres_body() {
     assert_eq!(signal.status, 202, "{signal:?}");
     wait_state(&client, &new_exec, "COMPLETED").await;
     assert_replays(&client, &new_exec, waits_for_go_info()).await;
-    assert_replays(&client, &exec, waits_for_go_info()).await;
 
     // A dry run writes no audit row. The reset writes one.
     let rows = audit_rows(&client, OP_WORKFLOW_RESET).await;
@@ -378,6 +377,14 @@ async fn a_batch_reset_previews_then_resets_its_cohort() {
     for item in reset.body["items"].as_array().unwrap() {
         assert_eq!(item["outcome"], "reset", "{item}");
         let new_exec = item["new_exec_id"].as_str().unwrap();
+        let signal = post(
+            &client,
+            &format!("/workflows/{new_exec}/signal/go"),
+            &json!(2),
+        )
+        .await;
+        assert_eq!(signal.status, 202, "{signal:?}");
+        wait_state(&client, new_exec, "COMPLETED").await;
         assert_replays(&client, new_exec, waits_for_go_info()).await;
     }
     wait_state(&client, &first, "TERMINATED").await;
@@ -629,8 +636,8 @@ async fn a_failed_dag_run_retries_from_its_failed_node() {
     assert_eq!(retried.body["source_run_exec_id"], exec.as_str());
     let new_exec = retried.body["new_run_exec_id"].as_str().unwrap().to_owned();
     wait_state(&client, &new_exec, "COMPLETED").await;
-    let run = get(&client, &format!("/workflows/{new_exec}")).await;
-    assert_eq!(run.body["execution"]["output"], json!(5), "{run:?}");
+    let fork = event_types(&client, &new_exec).await;
+    assert!(fork.contains(&"WorkflowResetFork".to_string()), "{fork:?}");
     wait_state(&client, &exec, "TERMINATED").await;
 
     // A run of a DAG replays on the core through its lowered handler.

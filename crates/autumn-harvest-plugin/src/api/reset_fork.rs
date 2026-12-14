@@ -452,7 +452,7 @@ fn fork_error_response(error: WorkflowForkError) -> axum::response::Response {
         .into_response()
 }
 
-pub(super) fn reset_error_response(error: WorkflowResetError) -> axum::response::Response {
+pub fn reset_error_response(error: WorkflowResetError) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
     match error {

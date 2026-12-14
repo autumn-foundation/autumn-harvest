@@ -130,6 +130,11 @@ pub(crate) use backfill::parse_schedule_expr_with_tz;
 pub(crate) use backfill::{
     ScheduleBackfillRequest, ScheduleBackfillResponse, schedule_backfill_inner,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use batch_ops::{
+    BATCH_DRY_RUN_SAMPLE_CAP, BatchOperationPreview, ListBatchOperationsQuery, ShardPreviewOutcome,
+    SubmitBatchOperationRequest, SubmitBatchOperationResponse, fold_batch_shard_previews,
+};
 pub(crate) use build_routing::derived_ramp_id;
 pub(crate) use by_id::HEADER_EXECUTION_ID;
 pub(crate) use children::encode_workflow_list_cursor_raw;
@@ -206,6 +211,8 @@ pub use reserved_names::{
     refuse_reserved_signal, refuse_reserved_workflow_type, reject_agent_answer_key,
     reserved_binding_signal,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use reset_fork::reset_error_response;
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;
@@ -248,6 +255,8 @@ pub(crate) use workflow_bodies::SignalWithStartRequest;
 pub(crate) use workflow_bodies::StartWorkflowRequest;
 #[cfg(feature = "mcp")]
 pub(crate) use workflow_bodies::{CancelWorkflowRequest, DagTriggerRequest, SignalQuery};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::{DagRetryRequest, ResetWorkflowQuery, ResetWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail::{
     BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,

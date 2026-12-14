@@ -267,7 +267,7 @@ pub(super) struct RedriveCompletionDeliveryResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct ResetWorkflowResponse {
+pub struct ResetWorkflowResponse {
     new_exec_id: String,
     reset_from_exec_id: String,
     reset_to_event_id: i64,
@@ -294,9 +294,9 @@ impl From<ResetResult> for ResetWorkflowResponse {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct ResetWorkflowQuery {
+pub struct ResetWorkflowQuery {
     #[serde(default)]
-    pub(super) dry_run: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,20 +306,20 @@ pub(super) struct ResetErrorResponse {
 
 /// Request body for `POST /dags/{dag_name}/runs/{run_exec_id}/retry`.
 #[derive(Debug, Deserialize)]
-pub(super) struct DagRetryRequest {
+pub struct DagRetryRequest {
     /// Non-empty list of declared DAG node names to retry from.
     #[serde(default)]
-    pub(super) from_nodes: Vec<String>,
+    pub from_nodes: Vec<String>,
     /// Operator-supplied recovery reason (recorded in the audit trail and the
     /// `WorkflowResetFork` event payload).
     #[serde(default)]
-    pub(super) reason: String,
+    pub reason: String,
     /// Operator identity for audit.
     #[serde(default)]
-    pub(super) operator_id: String,
+    pub operator_id: String,
     /// When `true`, compute and return the plan without performing any write.
     #[serde(default)]
-    pub(super) dry_run: bool,
+    pub dry_run: bool,
 }
 
 /// Response body for a committed or dry-run DAG retry.

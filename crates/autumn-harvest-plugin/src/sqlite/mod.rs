@@ -33,6 +33,7 @@ mod admission;
 pub mod agent;
 mod answers;
 mod api;
+mod batch;
 pub(crate) mod dags;
 mod driver;
 mod fleet;
@@ -46,6 +47,7 @@ mod parity;
 mod pause;
 mod reads;
 mod replica;
+mod reset;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
 mod ui;

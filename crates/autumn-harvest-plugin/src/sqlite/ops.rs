@@ -469,11 +469,46 @@ pub(super) async fn audit_row(
     summary: Option<&str>,
     shard_id: Option<i32>,
 ) {
+    let outcome = AuditOutcome {
+        status,
+        summary,
+        shard_id,
+        ..AuditOutcome::default()
+    };
+    audit_outcome(state, headers, row, &outcome).await;
+}
+
+/// The outcome fields of one audit row.
+#[derive(Default)]
+pub(super) struct AuditOutcome<'a> {
+    /// `succeeded` or `failed`.
+    pub(super) status: &'a str,
+    /// The error summary, or the reason of a hold.
+    pub(super) summary: Option<&'a str>,
+    /// The shard of the row, if the route names one.
+    pub(super) shard_id: Option<i32>,
+    /// The idempotency key of the request, if the route records one.
+    pub(super) idempotency_key: Option<&'a str>,
+    /// The actor in place of the header actor, if the route names one.
+    pub(super) actor: Option<&'a str>,
+}
+
+/// Write one audit row with each outcome field, best effort.
+///
+/// A batch submission records its idempotency key. A DAG run retry records
+/// its operator as the actor of an anonymous call, as on Postgres.
+pub(super) async fn audit_outcome(
+    state: &ApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    outcome: &AuditOutcome<'_>,
+) {
     let flags = &state.flags;
     let Some(store) = flags.auth_store() else {
         return;
     };
-    let (actor, source, request_id) = crate::api::audit_context(headers, flags);
+    let (header_actor, source, request_id) = crate::api::audit_context(headers, flags);
+    let actor = outcome.actor.map_or(header_actor, ToOwned::to_owned);
     let tenant = state
         .handle()
         .ok()
@@ -486,10 +521,10 @@ pub(super) async fn audit_row(
         target_id: row.target_id,
         route_or_command: &route,
         request_id: request_id.as_deref(),
-        idempotency_key: None,
-        status,
-        error_summary: summary,
-        shard_id,
+        idempotency_key: outcome.idempotency_key,
+        status: outcome.status,
+        error_summary: outcome.summary,
+        shard_id: outcome.shard_id,
         source: &source,
     };
     let written = match store.session().await {
