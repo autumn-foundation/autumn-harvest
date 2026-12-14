@@ -386,6 +386,25 @@ async fn terminate_other_terminates_the_oldest_and_starts_the_slot() {
     assert_replays(history(&rt, &rows[0]), "hold").await;
 }
 
+// A manual trigger waits only under `Skip`, as on Postgres. So a trigger of
+// a buffer schedule at its run limit starts its run.
+#[tokio::test]
+async fn a_trigger_of_a_buffer_schedule_at_its_limit_fires() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("trigger.db"), &clock);
+    rt.upsert_schedule(&every_minute("hold").with_overlap_policy(OverlapPolicy::BufferOne))
+        .unwrap();
+    poll_at(&mut rt, &clock, T0 + MINUTE).await;
+    let fired = rt.trigger_schedule("hold", false, None);
+    assert!(
+        matches!(fired, Ok(ScheduleTrigger::Fired { .. })),
+        "{fired:?}"
+    );
+    let states: Vec<String> = runs(&rt, "hold").iter().map(state).collect();
+    assert_eq!(states, vec!["RUNNING", "RUNNING"]);
+}
+
 // A manual trigger run is not an overlap target, as on Postgres. The slot
 // waits for capacity instead.
 #[tokio::test]
