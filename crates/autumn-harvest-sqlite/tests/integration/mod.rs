@@ -12,6 +12,7 @@ mod activity_start_to_close;
 mod admission;
 mod append_only_guard;
 mod atomicity;
+mod batch_jobs;
 mod batch_reset;
 mod cancel_terminate;
 mod cancellable_timers;
