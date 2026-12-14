@@ -407,6 +407,15 @@
 //! that budget. Neither call writes to the history. A run has no queue on
 //! this backend, so a queue hold holds activity tasks only.
 //!
+//! ## Batch operations
+//!
+//! [`SqliteRuntime::batch_reset`] resets each run that a filter names.
+//! [`SqliteRuntime::submit_batch_job`] stores a job that cancels, terminates
+//! or signals each run that a filter names. A drive pass runs one chunk of
+//! each open job. [`SqliteRuntime::batch_start`] starts many runs in one
+//! call. Each one takes the Postgres request type, with the Postgres texts
+//! and caps. An atomic batch start rolls back each item on a failure.
+//!
 //! ## Unsupported workflow primitives — rejected LOUDLY, by name
 //!
 //! Every out-of-subset primitive a workflow can reach surfaces as

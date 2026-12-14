@@ -771,6 +771,70 @@ refused, and the source is not sealed.
 
 The new history replays on the core `WorkflowReplayer`.
 
+### Batch operations
+
+The runtime serves the three Postgres batch operations. Each one takes the
+Postgres request type and answers with the Postgres texts and caps.
+
+**Batch reset.** `batch_reset` resets each run that a `BatchFilter` names,
+at one `ResetPoint`. The filter is that of the Postgres batch reset route.
+With no states it takes `RUNNING`, `PAUSED`, `FAILED`, `CANCELLED` and
+`TIMED_OUT`. Each run goes through the reset above, with
+`allow_terminal_source` set. A run that the reset refuses is a typed skip in
+its item, and the other runs go on. `preview` resolves each point and writes
+nothing. An empty filter and a cohort over `BATCH_RESET_MAX_COHORT` are
+`SqliteError::InvalidBatch`.
+
+```rust
+use autumn_harvest::batch::BatchFilter;
+use autumn_harvest::reset_plan::{ResetPoint, ResetSignalReapplyPolicy};
+use autumn_harvest_sqlite::BatchResetRequest;
+
+let report = rt.batch_reset(&BatchResetRequest {
+    filter: BatchFilter {
+        workflow_name: Some("checkout".into()),
+        ..BatchFilter::default()
+    },
+    reset_point: ResetPoint::EventId { event_id: 4 },
+    reason: "bad deploy".into(),
+    operator_id: "oncall".into(),
+    signal_reapply: ResetSignalReapplyPolicy::Buffer,
+    preview: false,
+})?;
+```
+
+**Batch jobs.** `submit_batch_job` stores a job that cancels, terminates
+or signals each run that its filter names. A key that a job already holds
+returns that job. Each drive pass dispatches one chunk of
+`DEFAULT_BATCH_CONCURRENCY` runs of each open job, so a large job cannot
+hold the single writer. The job row keeps the processed ids, so a reopened
+file resumes the job. The failure of one run counts as `failed` with its
+reason, and the job goes on. An open job wakes the file.
+
+- With no states, a terminate takes each run that is not sealed. A cancel
+  or a signal takes `RUNNING` and `PAUSED`.
+- A cancel of a cancelled run and a terminate of a terminal run are
+  successes, as on Postgres.
+- `batch_job`, `list_batch_jobs`, `count_batch_targets` and
+  `sample_batch_targets` are the reads of the management routes. The list
+  clamps its limit to 1 to 200.
+
+**Batch start.** `batch_start` takes the body of the Postgres
+`POST /workflows/batch_start` route, at most 1000 items. A bad item fails
+the Postgres pre-validation with its Postgres text. Each item starts under
+`AllowDuplicate`, and an item that finds an open run reports it as a
+rejection that names the run. A best-effort item of a throttled type can
+defer. A fresh start of a debounced type is refused. Each run that a batch
+creates records `batch` as its start source.
+
+An atomic batch starts its items in one transaction, so a failure starts
+nothing. Postgres commits the items before the failure, and reports them.
+An item that sets `priority`, `fairness_key` or `context_headers` is
+rejected, as the start route refuses the same fields.
+
+The management routes of the three operations are not served yet. Each
+new history replays on the core `WorkflowReplayer`.
+
 ### Long-lived runs: `continue_as_new` and the history caps (issue #2023)
 
 Each decision reloads and replays the whole history. A loop workflow, such as
