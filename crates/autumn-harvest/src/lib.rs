@@ -528,6 +528,9 @@ pub mod replay;
 pub mod replay_sample;
 /// Cross-region DR fencing and replication-lag measurement (issue #954).
 pub mod replication;
+/// Pure rules of an operator rerun: the source gates and their texts. Every
+/// backend shares them.
+pub mod rerun_plan;
 #[cfg(feature = "db")]
 pub mod reset;
 /// Pure planners of a workflow reset: the wire types and the boundary rules.

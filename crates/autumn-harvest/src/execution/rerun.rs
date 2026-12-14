@@ -32,19 +32,8 @@ use crate::types::WorkflowIdReusePolicy;
 // Operator re-run of a terminal workflow (issue #777)
 // ---------------------------------------------------------------------------
 
-/// The execution states a re-run SOURCE may be in (issue #777, AC2).
-///
-/// Deliberately NOT the set of [`crate::erase::is_terminal_state`]. That set
-/// includes `CONTINUED_AS_NEW`. A re-run of a chain predecessor would
-/// duplicate the work its successor does or did. The LATEST run of the chain
-/// is the re-runnable one.
-pub const RERUNNABLE_SOURCE_STATES: &[&str] = &[
-    "COMPLETED",
-    "FAILED",
-    "CANCELLED",
-    "TIMED_OUT",
-    "TERMINATED",
-];
+pub use crate::rerun_plan::RERUNNABLE_SOURCE_STATES;
+pub use crate::rerun_plan::RerunOutcome;
 
 /// Caller-supplied inputs for [`rerun_workflow_execution`] (issue #777).
 ///
@@ -88,31 +77,6 @@ pub struct RerunRequest<'a> {
     pub max_workflow_attempts_ceiling: Option<u32>,
     /// W3C trace context captured at the call site (ADR-0001 §3).
     pub trace_context: Option<TraceContextCarrier>,
-}
-
-/// Outcome of a successful [`rerun_workflow_execution`] (issue #777).
-#[derive(Debug, Clone)]
-pub struct RerunOutcome {
-    /// The brand-new execution started by the re-run.
-    pub exec_id: ExecutionId,
-    /// Workflow type (always the source's — a re-run never changes it).
-    pub workflow_name: String,
-    /// Business key the new run was started under.
-    pub workflow_id: String,
-    /// State of the new run (normally `RUNNING`).
-    pub state: String,
-    /// The source execution this run was re-run from.
-    pub reran_from: ExecutionId,
-    /// The terminal state of the source as observed BEFORE any sealing. After
-    /// the seal to `CONTINUED_AS_NEW`, this and the `workflow.rerun` audit row
-    /// that carries it are the only ROW-level record of how the source
-    /// finished. The `harvest_events` history of the source survives the seal
-    /// untouched. So the terminal event is still the authoritative forensic
-    /// record.
-    pub source_prior_state: String,
-    /// Whether the source row was sealed to `CONTINUED_AS_NEW` to free its
-    /// business key for the new run.
-    pub source_sealed: bool,
 }
 
 /// Run the shard-consistency guard's occupancy fan-out for a `workflow_id`
@@ -300,22 +264,8 @@ pub async fn rerun_workflow_execution_with_codecs(
                 })?;
 
             // 2. Source-state gate (AC2), with distinct operator-actionable messages.
-            if !RERUNNABLE_SOURCE_STATES.contains(&source.state.as_str()) {
-                return Err(HarvestError::Config(
-                    if source.state == "CONTINUED_AS_NEW" {
-                        format!(
-                            "workflow execution {source_exec_id} continued-as-new; \
-                         re-run the chain's latest run instead"
-                        )
-                    } else {
-                        format!(
-                            "workflow execution {source_exec_id} is not terminal (state {}); \
-                         re-run is for finished work — cancel or terminate it first, \
-                         or use reset to fork a live run",
-                            source.state
-                        )
-                    },
-                ));
+            if let Some(refusal) = crate::rerun_plan::state_refusal(source_exec_id, &source.state) {
+                return Err(HarvestError::Config(refusal));
             }
 
             // 2b. Retry-chain gate (issue #777 PR #1152). A FAILED source may
@@ -345,10 +295,9 @@ pub async fn rerun_workflow_execution_with_codecs(
                 .await
                 .map_err(database_error)?;
                 if has_retry_successor {
-                    return Err(HarvestError::Config(format!(
-                        "workflow execution {source_exec_id} already has an automatic retry \
-                         successor (issue #523); re-run the chain's latest attempt instead"
-                    )));
+                    return Err(HarvestError::Config(
+                        crate::rerun_plan::retry_successor_refusal(source_exec_id),
+                    ));
                 }
             }
 
@@ -358,10 +307,9 @@ pub async fn rerun_workflow_execution_with_codecs(
             if request.input_override.is_none()
                 && crate::erase::execution_input_is_erased(&source.input)
             {
-                return Err(HarvestError::Config(format!(
-                    "workflow execution {source_exec_id} has had its input erased (issue #495); \
-                     supply an explicit `input` to re-run"
-                )));
+                return Err(HarvestError::Config(
+                    crate::rerun_plan::erased_input_refusal(source_exec_id),
+                ));
             }
 
             // 2c. Shard-writability gate (issue #777 PR #1152). The caller
@@ -499,12 +447,10 @@ pub async fn rerun_workflow_execution_with_codecs(
                     }
                     // A DIFFERENT execution now holds the key — never seal it.
                     Some(other) => {
-                        return Err(HarvestError::Config(format!(
-                            "workflow_id '{target_wf_id}' is now held by a different execution \
-                             {} (state {}); re-run that execution instead, or supply a \
-                             workflow_id override",
+                        return Err(HarvestError::Config(crate::rerun_plan::key_holder_refusal(
+                            target_wf_id,
                             ExecutionId::from_uuid(other.id),
-                            other.state
+                            &other.state,
                         )));
                     }
                     // The source is sealed (TERMINATED) and nothing holds the
@@ -530,18 +476,17 @@ pub async fn rerun_workflow_execution_with_codecs(
             // `schedule_id: None`, like a reset fork: scheduled carryover
             // excludes operator interventions.
             if will_seal && source.schedule_id.is_some() {
-                return Err(HarvestError::Config(format!(
-                    "source execution {source_exec_id} is schedule-attributed (schedule {}, \
-                     slot {}); sealing it would break the schedule's carryover and \
-                     run-history lineage — re-run with an explicit workflow_id override \
-                     instead",
-                    source
-                        .schedule_id
-                        .map_or_else(|| "?".to_string(), |s| s.to_string()),
-                    source
-                        .scheduled_for
-                        .map_or_else(|| "?".to_string(), crate::time::rfc3339),
-                )));
+                return Err(HarvestError::Config(
+                    crate::rerun_plan::schedule_seal_refusal(
+                        source_exec_id,
+                        &source
+                            .schedule_id
+                            .map_or_else(|| "?".to_string(), |s| s.to_string()),
+                        &source
+                            .scheduled_for
+                            .map_or_else(|| "?".to_string(), crate::time::rfc3339),
+                    ),
+                ));
             }
 
             // 5. Capture the pre-seal forensic values BEFORE the start path can
@@ -761,45 +706,4 @@ pub async fn rerun_workflow_execution_with_codecs(
     }
 
     Ok(outcome)
-}
-
-#[cfg(test)]
-mod rerun_tests {
-    use super::RERUNNABLE_SOURCE_STATES;
-
-    /// Issue #777 AC2: the re-runnable source-state set must EXCLUDE
-    /// `CONTINUED_AS_NEW`. It is deliberately NOT `erase::TERMINAL_STATES`,
-    /// which includes it. A re-run of a chain predecessor would duplicate the
-    /// work its successor does or did.
-    #[test]
-    fn rerunnable_source_states_exclude_continued_as_new() {
-        assert!(
-            !RERUNNABLE_SOURCE_STATES.contains(&"CONTINUED_AS_NEW"),
-            "a continued-as-new source must not be re-runnable (issue #777)"
-        );
-        assert_eq!(
-            RERUNNABLE_SOURCE_STATES.len(),
-            5,
-            "exactly the five genuinely-finished terminal states are re-runnable"
-        );
-        for state in [
-            "COMPLETED",
-            "FAILED",
-            "CANCELLED",
-            "TIMED_OUT",
-            "TERMINATED",
-        ] {
-            assert!(
-                RERUNNABLE_SOURCE_STATES.contains(&state),
-                "{state} must be re-runnable"
-            );
-        }
-        // Non-terminal states are never re-runnable.
-        for state in ["RUNNING", "PAUSED"] {
-            assert!(
-                !RERUNNABLE_SOURCE_STATES.contains(&state),
-                "{state} is not terminal and must not be re-runnable"
-            );
-        }
-    }
 }
