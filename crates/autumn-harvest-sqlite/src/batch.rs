@@ -12,7 +12,7 @@
 use autumn_harvest::ExecutionId;
 use autumn_harvest::batch::{BatchJobView, BatchTargetError};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use crate::error::{SqliteError, SqliteResult};
 
@@ -420,11 +420,43 @@ fn contains(doc: &Value, pattern: &Value) -> bool {
 /// Equality of two JSON primitives, with numbers compared by value.
 fn primitive_eq(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::Number(left), Value::Number(right)) => {
-            left == right || matches!((left.as_f64(), right.as_f64()), (Some(l), Some(r)) if l == r)
-        }
+        (Value::Number(left), Value::Number(right)) => number_eq(left, right),
         _ => left == right,
     }
+}
+
+/// Exact equality of two JSON numbers, as the Postgres `numeric` compare.
+///
+/// Two integers compare as integers, so two values past 2^53 stay
+/// distinct. A float equals an integer only when it holds that exact
+/// value. Two floats compare as floats.
+fn number_eq(left: &Number, right: &Number) -> bool {
+    match (exact_int(left), exact_int(right)) {
+        (Some(left), Some(right)) => left == right,
+        (Some(int), None) => right.as_f64().is_some_and(|float| float_is(float, int)),
+        (None, Some(int)) => left.as_f64().is_some_and(|float| float_is(float, int)),
+        (None, None) => left.as_f64() == right.as_f64(),
+    }
+}
+
+/// The value of an integer number. A float gives `None`.
+fn exact_int(number: &Number) -> Option<i128> {
+    number
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| number.as_u64().map(i128::from))
+}
+
+/// Whether `float` holds exactly the value `int`.
+///
+/// The compare is exact on purpose. A finite float with no fraction and a
+/// magnitude below 2^127 converts to `i128` with no loss.
+#[allow(clippy::float_cmp, clippy::cast_possible_truncation)]
+fn float_is(float: f64, int: i128) -> bool {
+    float.is_finite()
+        && float.fract() == 0.0
+        && float.abs() < 2f64.powi(127)
+        && float as i128 == int
 }
 
 #[cfg(test)]
@@ -463,13 +495,19 @@ mod tests {
     #[test]
     fn large_integers_compare_exactly() {
         let big = 9_007_199_254_740_993_i64;
-        assert!(!json_contains(&json!({ "id": big }), &json!({ "id": big - 1 })));
+        assert!(!json_contains(
+            &json!({ "id": big }),
+            &json!({ "id": big - 1 })
+        ));
         assert!(json_contains(&json!({ "id": big }), &json!({ "id": big })));
         assert!(!json_contains(&json!(u64::MAX), &json!(u64::MAX - 1)));
         assert!(!json_contains(&json!(-1), &json!(u64::MAX)));
         // A float equals an integer only when it holds that exact value.
         assert!(!json_contains(&json!(big), &json!(9_007_199_254_740_992.0)));
-        assert!(json_contains(&json!(big - 1), &json!(9_007_199_254_740_992.0)));
+        assert!(json_contains(
+            &json!(big - 1),
+            &json!(9_007_199_254_740_992.0)
+        ));
         assert!(!json_contains(&json!(2), &json!(2.5)));
         assert!(json_contains(&json!(0.5), &json!(0.5)));
     }
