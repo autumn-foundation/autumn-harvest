@@ -1003,7 +1003,7 @@ pub use crate::runtime::{
     PendingKind, PendingStart, QuotaUsage, ResumedWorkflowExecution, RetryActivityNowOutcome,
     RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest,
     SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
-    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

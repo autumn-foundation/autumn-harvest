@@ -171,6 +171,47 @@ pub struct AdmittedUpdate {
     pub result: Result<Value, String>,
 }
 
+/// The request of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
+#[derive(Debug, Clone)]
+pub struct UpdateWithStart<'a> {
+    /// The registered workflow type.
+    pub workflow_name: &'a str,
+    /// The business id. It must not be blank.
+    pub workflow_id: &'a str,
+    /// The input of a fresh run. An attach ignores it.
+    pub input: Value,
+    /// The reuse policy for a prior run of the key.
+    pub reuse_policy: WorkflowIdReusePolicy,
+    /// The update handler name.
+    pub update_name: &'a str,
+    /// The update input.
+    pub update_input: Value,
+    /// The id that `UpdateAdmitted` records. With a key, derive it from the
+    /// key, so that a retry finds the first admission.
+    pub update_id: UpdateId,
+    /// An optional idempotency key. An empty key is no key.
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateWithStartOutcome {
+    /// The run that holds the update.
+    pub exec_id: ExecutionId,
+    /// The state of that run after the call.
+    pub state: String,
+    /// `true` when this call started the run.
+    pub started_fresh: bool,
+    /// The id that `UpdateAdmitted` records.
+    pub update_id: UpdateId,
+    /// `false` when a keyed retry found the first admission.
+    pub update_admitted: bool,
+    /// The handler output, or its error. `None` when history holds the
+    /// admission with no result yet.
+    pub result: Option<Result<Value, String>>,
+}
+
 /// The result of [`SqliteRuntime::send_signal_by_workflow_id`](crate::SqliteRuntime::send_signal_by_workflow_id) (issue #2028).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignalDelivery {

@@ -11,7 +11,7 @@ use crate::{store, update};
 use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{check_depth, refuse_unless_running};
-use super::outcome::AdmittedUpdate;
+use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::terminal::settle_update_context;
 
 impl SqliteRuntime {
@@ -211,6 +211,22 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         Ok(AdmittedUpdate { update_id, result })
+    }
+
+    /// Start a run of the key, or attach to its live run, and admit one
+    /// update.
+    ///
+    /// # Errors
+    ///
+    /// Not built yet.
+    pub async fn update_with_start(
+        &mut self,
+        request: UpdateWithStart<'_>,
+    ) -> SqliteResult<UpdateWithStartOutcome> {
+        std::future::ready(()).await;
+        Err(SqliteError::UnknownWorkflow(
+            request.workflow_name.to_string(),
+        ))
     }
 
     pub(super) fn declarative_updates(&self, workflow_name: &str) -> Vec<UpdateHandlerInfo> {

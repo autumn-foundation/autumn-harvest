@@ -70,6 +70,7 @@ pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    UpdateWithStart, UpdateWithStartOutcome,
 };
 pub use pause::{
     AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,

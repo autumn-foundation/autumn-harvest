@@ -91,6 +91,9 @@ mod circuit_rate_parity;
 #[path = "sqlite_plugin/activity_ops_parity.rs"]
 mod activity_ops_parity;
 
+#[path = "sqlite_plugin/handler_parity.rs"]
+mod handler_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

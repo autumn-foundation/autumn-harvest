@@ -87,6 +87,7 @@ mod subsecond_timer;
 mod terminal_drain;
 mod unknown_execution_id;
 mod unsupported_terminal;
+mod update_with_start;
 mod updates;
 mod visibility;
 mod worker_session_edges;
