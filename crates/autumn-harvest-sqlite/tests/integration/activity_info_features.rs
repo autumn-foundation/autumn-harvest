@@ -14,9 +14,10 @@
 //! The audited, `ActivityInfo`-driven
 //! [`SqliteRuntime::register_activity`](autumn_harvest_sqlite::SqliteRuntime::register_activity)
 //! closes that gap. It HONORS `default_schedule_to_close`: persisted and enforced. It
-//! REJECTS the dispatch-admission and cross-worker fields LOUDLY at registration,
-//! with a setup-time panic that names the feature. These tests drive the PUBLIC API.
-//! The `unsupported_activity_feature` audit fn has exhaustive in-crate unit coverage.
+//! honors the dispatch options too (see the `dispatch_*` tests). It refuses only
+//! what Postgres refuses, with a setup-time panic that names the feature. These
+//! tests drive the PUBLIC API. The `unsupported_activity_feature` audit fn has
+//! exhaustive in-crate unit coverage.
 
 // The `#[workflow]`/`#[activity]` macros reference their input params, so a
 // deliberately-unused param reads as a "used underscore binding" through expansion.
@@ -391,27 +392,34 @@ async fn a_queued_activity_whose_deadline_elapsed_while_an_earlier_body_ran_is_t
     );
 }
 
-// ── REJECTED at registration (setup-time panic, naming the feature) ────────────────
+// ── REFUSED at registration: only what Postgres refuses ────────────────────────────
+
+// A local activity runs inline, so no task tracks a total deadline. Postgres
+// refuses it, and so does this backend, with a panic that names the feature.
+#[test]
+#[should_panic(expected = "schedule_to_close on a local activity")]
+fn registering_a_local_activity_with_a_total_deadline_panics_naming_the_feature() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    let info = ActivityInfo {
+        default_schedule_to_close: Some(Duration::from_secs(10)),
+        ..local_act_info()
+    };
+    rt.register_activity_with_body(&info, Ok);
+}
+
+// ── HONORED: a dispatch option registers on each path ──────────────────────────────
 
 #[activity(heartbeat_timeout = "10s")]
 async fn heartbeating(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+// The heartbeat timeout is honored. `dispatch_heartbeat_timeout.rs` covers its
+// behavior. Both registration paths accept it.
 #[test]
-#[should_panic(expected = "heartbeat_timeout")]
-fn registering_an_activity_with_heartbeat_timeout_panics_naming_the_feature() {
+fn registering_an_activity_with_heartbeat_timeout_is_accepted() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
-    // No scanner times out a silent attempt here. So reject at setup, and do not
-    // run a body that can never observe the declared heartbeat timeout.
     rt.register_activity_with_body(&heartbeating_info(), Ok);
-}
-
-// Issue #2024: the handler path runs the same audit.
-#[test]
-#[should_panic(expected = "heartbeat_timeout")]
-fn registering_the_handler_with_heartbeat_timeout_panics_naming_the_feature() {
-    let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_activity(&heartbeating_info());
 }
 

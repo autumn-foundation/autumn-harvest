@@ -14,6 +14,7 @@
 //!
 //! The tests use `HARVEST_TEST_DATABASE_URL` when it is set. Point it at a
 //! dedicated database. Without it, each test starts a Postgres container.
+//! A Docker request timeout gets another attempt (issue #2970).
 //! CI runs this target from a `linux` row of `.github/ci/integration-suites.txt`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -45,6 +46,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
+#[path = "support/container.rs"]
+mod container;
+
 // ── harness ──────────────────────────────────────────────────────────────────
 
 /// A migrated database, and the container that serves it, if any.
@@ -52,11 +56,11 @@ async fn database() -> (String, Option<ContainerAsync<Postgres>>) {
     let (url, container) = if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
         (url, None)
     } else {
-        let container = Postgres::default()
-            .with_tag("16")
-            .start()
-            .await
-            .expect("postgres container should start");
+        let container = container::start_with_retry(container::ATTEMPTS, || {
+            Postgres::default().with_tag("16").start()
+        })
+        .await
+        .expect("postgres container should start");
         let host = container.get_host().await.expect("container host");
         let port = container
             .get_host_port_ipv4(5432)

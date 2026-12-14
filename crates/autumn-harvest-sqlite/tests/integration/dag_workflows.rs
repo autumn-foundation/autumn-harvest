@@ -516,6 +516,36 @@ async fn an_unscheduled_dag_still_enforces_max_active_runs() {
     assert_eq!(rows[0].next_run_at, None, "the row never fires on its own");
 }
 
+/// A run that `start_workflow` starts counts against the run limit of a
+/// trigger, as on Postgres (issue #2951).
+#[tokio::test]
+async fn a_directly_started_run_counts_toward_max_active_runs() {
+    let mut rt = runtime();
+    let dag = __autumn_dag_info_sqlite_gate();
+    assert_eq!(dag.max_active_runs, 1);
+    rt.register_dag(&dag);
+
+    let direct = rt.start_workflow("sqlite_gate", Value::Null).unwrap();
+    rt.run_until_blocked(direct).await.unwrap();
+    let error = rt.trigger_dag("sqlite_gate", None).unwrap_err();
+
+    assert!(
+        matches!(&error, SqliteError::DagTriggerRejected { reason, .. } if reason.contains("(1/1)")),
+        "{error:?}"
+    );
+
+    // Once the direct run ends, a trigger starts a run.
+    rt.send_signal(direct, "approve", json!({ "by": "ops" }))
+        .unwrap();
+    rt.run_until_blocked(direct).await.unwrap();
+    assert!(
+        matches!(rt.outcome(direct).unwrap(), ExecutionOutcome::Completed(_)),
+        "{:?}",
+        rt.outcome(direct)
+    );
+    rt.trigger_dag("sqlite_gate", None).unwrap();
+}
+
 /// `AllowAll` skips the run limit of a trigger, as on Postgres (issue
 /// #1985). An on-demand DAG keeps that policy in its manual row.
 #[tokio::test]

@@ -77,8 +77,8 @@ use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
 use crate::workflow::{
-    Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver, discover, harness,
-    rev_ceiling,
+    DueReadbacks, Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver,
+    discover, harness, readbacks, rev_ceiling,
 };
 use crate::workspace::{WorkspaceMount, WorkspaceRef};
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
@@ -121,8 +121,8 @@ const STORE_COUNTS_PATCH: &str = "agent_store_counts";
 
 /// The signal that interrupts the op that an agent runs (issue #2265).
 ///
-/// Its payload is an [`Interrupt`]. An interrupt that arrives while no op
-/// runs is dropped when the next op starts.
+/// Its payload is an [`Interrupt`]. The next op drops an interrupt that
+/// arrives while no op runs or while an op waits on its readback.
 pub const INTERRUPT_SIGNAL: &str = "agent.interrupt";
 
 /// The signal that adds a message to the op that an agent runs (issue
@@ -1393,6 +1393,11 @@ pub struct AgentState {
     /// takes a checkpoint after the op, so no snapshot holds it.
     #[serde(skip)]
     pub(crate) reload_requested: bool,
+    /// The readbacks that the segments of the op in flight queued. The op
+    /// runs them after its reply and its delivery, so no snapshot holds
+    /// them.
+    #[serde(skip)]
+    pub(crate) due_readbacks: DueReadbacks,
 }
 
 /// Whether `value` is 0. A serde skip predicate.
@@ -1720,6 +1725,13 @@ impl AgentRun<'_> {
                 state = self.boxed_work(state, op).await;
             }
             Admit::Skip => {}
+        }
+        // The readbacks wait after the reply and the delivery of the op, so
+        // no sender waits on them. The snapshot of the state comes after
+        // them.
+        let due = std::mem::take(&mut state.due_readbacks);
+        if let Err(err) = Box::pin(readbacks(self.ctx, &due)).await {
+            fail(&mut state, &err);
         }
         // A tick books the next tick from its own end. A tick that runs
         // longer than the interval then never makes the next one due at
@@ -2719,6 +2731,10 @@ impl AgentRun<'_> {
             live: true,
         };
         let result = boxed_run_segment(self.ctx, run, &mut progress, &mut tree, input).await;
+        // The fold drops the readback queue, so the op takes it first. A
+        // failed op takes it too, because the agent lives on.
+        let due = DueReadbacks::take(&mut tree, &run_id);
+        state.due_readbacks.append(due);
         // The tree of the op ends here, a failed op included (issue #3009).
         metrics::emit(self.ctx, tree.mode.mode, &tree.rev);
         let seed = fold_segment(&mut state, &mut progress, tree);

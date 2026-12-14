@@ -61,6 +61,7 @@ name = "harvest-replay"
 path = "src/bin/harvest_replay.rs"
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = "3"
 
 [[test]]

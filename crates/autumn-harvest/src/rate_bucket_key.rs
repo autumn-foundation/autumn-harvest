@@ -1,4 +1,6 @@
 //! Keys of the dynamic rate-limit buckets.
+//!
+//! The module needs no database, so each backend builds the same key.
 
 // ---------------------------------------------------------------------------
 // Dynamic per-key rate-limit bucket keys (issue #699)
@@ -7,7 +9,7 @@
 /// Namespace prefix for a *dynamic* per-key activity rate-limit bucket stored in
 /// `harvest_rate_limit_buckets`.
 ///
-/// It differs from a *static* [`EnqueueParams::rate_limit_key`] and from the
+/// It differs from a *static* `EnqueueParams::rate_limit_key` and from the
 /// throttle bucket prefix (`start-throttle:`). A static key is a bare activity
 /// name or an author-supplied `rate_limit_key` string. So a dynamic per-tenant
 /// bucket never collides with either.
@@ -56,7 +58,7 @@ const MAX_KEY_COMPONENT_LEN: usize = 256;
 /// size. The composite key is also injective, because each component is
 /// self-delimiting: an `L{len}:{len-bytes}` literal or a fixed-width `H{64hex}`
 /// hash.
-pub(super) fn bound_key_component(component: &str) -> String {
+pub(crate) fn bound_key_component(component: &str) -> String {
     if component.len() > MAX_KEY_COMPONENT_LEN {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
@@ -109,7 +111,7 @@ const UNRESOLVED_RESOLVED_MARKER: &str = "U";
 /// The key strips a leading `input.` from `key_expr` (issue #699 review).
 /// `resolve_concurrency_key` treats `"input.tenant_id"` and `"tenant_id"` as the
 /// same field, so the two spellings must resolve to the same bucket. The strip
-/// mirrors the strip in [`crate::builder`]'s dynamic-key validation.
+/// mirrors the strip in the builder's dynamic-key validation.
 ///
 /// *Both* the normalized `expr` and the `resolved` value are byte-length-bounded
 /// ([`MAX_KEY_COMPONENT_LEN`], via [`bound_key_component`]). A stable,

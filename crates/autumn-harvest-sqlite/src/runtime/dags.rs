@@ -100,7 +100,8 @@ impl SqliteRuntime {
     ///   starts a distinct run.
     /// - A paused DAG schedule refuses the trigger. So does a schedule at its
     ///   `max_active_runs`, unless its overlap policy is `AllowAll`. The run
-    ///   counts against the schedule.
+    ///   counts against the schedule. So does a run that `start_workflow`
+    ///   started (issue #2951).
     /// - A DAG with no schedule row gets one at its first trigger, as
     ///   `ensure_dag_schedule` does on Postgres. The row is `Manual`, so it
     ///   never fires, but it holds the `max_active_runs` of the DAG. A

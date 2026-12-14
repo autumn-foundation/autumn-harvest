@@ -356,6 +356,9 @@ async fn a_schedule_slot_takes_a_token_and_waits_for_one() {
         admit_id(&mut rt, "hourly", "manual", json!(1)),
         Admission::Started(_)
     ));
+    // Let the manual run end first. An active run of the type fills the run
+    // limit of the schedule (issue #2951).
+    rt.run_until_idle().await.unwrap();
     let schedule = WorkflowSchedule::new(
         "hourly",
         Schedule::Interval(std::time::Duration::from_secs(60)),
@@ -394,6 +397,9 @@ async fn a_held_slot_counts_toward_the_run_limit_of_its_schedule() {
         admit_id(&mut rt, "hourly", "manual", json!(1)),
         Admission::Started(_)
     ));
+    // Let the manual run end first. An active run of the type fills the run
+    // limit of the schedule (issue #2951).
+    rt.run_until_idle().await.unwrap();
     let schedule = WorkflowSchedule::new(
         "hourly",
         Schedule::Interval(std::time::Duration::from_secs(60)),

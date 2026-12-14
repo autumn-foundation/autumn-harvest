@@ -18,8 +18,8 @@ use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest_agent::swarm::{
     BOARD_TOOL, CLAIM_TOOL, ClaimOutcome, ClaimRefusal, CommitOutcome, InMemorySwarmStore,
     ItemQuery, ItemRow, MainRow, MergeCommit, MergeRow, NewItem, NewPost, POST_TOOL, PostRow,
-    RELEASE_TOOL, RENEW_TOOL, SUBMIT_TOOL, SqliteSwarmStore, Swarm, SwarmError, SwarmId,
-    SwarmPolicy, SwarmStore, SwarmTools,
+    RELEASE_TOOL, RENEW_TOOL, STALE_BASE, SUBMIT_TOOL, SqliteSwarmStore, Swarm, SwarmError,
+    SwarmId, SwarmPolicy, SwarmStore, SwarmTools,
 };
 use autumn_harvest_agent::{
     AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, BoxFuture, ChatRole, ContentPart,
@@ -232,6 +232,111 @@ async fn an_operator_can_reveal_the_scores() {
     );
 }
 
+/// Issue #2917: a member that follows the conflict hint merges. The hint
+/// says to claim again. The claim checks out the current main, so the
+/// change, made again on it, merges.
+#[tokio::test]
+async fn the_conflict_hint_leads_to_a_merge() {
+    let shared = swarm(SwarmPolicy::default()).await;
+    let tools = SwarmTools::new(shared.clone());
+    let (ada, bob) = (Some("coder/ada"), Some("coder/bob"));
+    let (wa, wb) = (
+        WorkspaceHandle::new(Workspace::default()),
+        WorkspaceHandle::new(Workspace::default()),
+    );
+    let claim = tool(&tools, CLAIM_TOOL);
+    let submit = tool(&tools, SUBMIT_TOOL);
+    assert!(
+        claim
+            .description()
+            .contains("keeps your epoch, checks out the current main again"),
+        "{}",
+        claim.description()
+    );
+    let first = claim
+        .execute(json!({"item": "one"}), &ctx(ada, "h1", Some(&wa)))
+        .await
+        .unwrap();
+    let epoch = first["item"]["epoch"].as_u64().unwrap();
+    claim
+        .execute(json!({"item": "two"}), &ctx(bob, "h2", Some(&wb)))
+        .await
+        .unwrap();
+    wb.with(|ws| ws.write("a.txt", "good bob")).unwrap();
+    let merged = submit
+        .execute(
+            json!({"item": "two", "epoch": 1}),
+            &ctx(bob, "h3", Some(&wb)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged["verdict"], "merged");
+    wa.with(|ws| ws.write("a.txt", "good ada")).unwrap();
+    let conflict = submit
+        .execute(
+            json!({"item": "one", "epoch": epoch}),
+            &ctx(ada, "h4", Some(&wa)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict["verdict"], "conflict");
+    assert_eq!(conflict["detail"], "a.txt");
+    let hint = conflict["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("claim the item again") && hint.contains("current main"),
+        "the hint names the recovery: {hint}"
+    );
+    let kept = claim
+        .execute(json!({"item": "one"}), &ctx(ada, "h5", Some(&wa)))
+        .await
+        .unwrap();
+    assert_eq!(kept["verdict"], "kept");
+    assert_eq!(kept["item"]["epoch"], epoch, "the claim keeps its epoch");
+    assert_eq!(
+        kept["item"]["base_version"], 2,
+        "the base is the current main"
+    );
+    assert_eq!(
+        wa.with(|ws| ws.read_text("a.txt").map(str::to_owned))
+            .as_deref(),
+        Some("good bob"),
+        "the workspace holds the current main"
+    );
+    let blank = WorkspaceHandle::new(Workspace::default());
+    let stale = submit
+        .execute(
+            json!({"item": "one", "epoch": epoch}),
+            &ctx(ada, "h5b", Some(&blank)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (stale["verdict"].as_str(), stale["detail"].as_str()),
+        (Some("fenced"), Some(STALE_BASE))
+    );
+    assert!(
+        stale["hint"]
+            .as_str()
+            .unwrap()
+            .contains("claim the item again"),
+        "{stale}"
+    );
+    wa.with(|ws| {
+        ws.write("a.txt", "good bob, good ada").unwrap();
+        ws.write("b.txt", "good").unwrap();
+    });
+    let done = submit
+        .execute(
+            json!({"item": "one", "epoch": epoch}),
+            &ctx(ada, "h6", Some(&wa)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["verdict"], "merged", "{done}");
+    assert_eq!(done["main_version"], 3);
+    assert_eq!(shared.main().await.unwrap().unwrap().version, 3);
+}
+
 fn fresh_db() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("agent.db");
@@ -416,11 +521,13 @@ async fn two_durable_agents_share_a_board_and_the_gate() {
 }
 
 /// A store that lands a second take by the same member after the count of
-/// a claim, as a concurrent claim would.
+/// a claim, as a concurrent claim would. With `rebase` set, the first commit
+/// of item `one` lands a keep first, as a concurrent re-claim would.
 #[derive(Debug, Default)]
 struct RacingStore {
     inner: InMemorySwarmStore,
     raced: std::sync::atomic::AtomicBool,
+    rebase: std::sync::atomic::AtomicBool,
 }
 
 impl SwarmStore for RacingStore {
@@ -539,7 +646,21 @@ impl SwarmStore for RacingStore {
         s: &'a str,
         c: &'a MergeCommit,
     ) -> BoxFuture<'a, Result<CommitOutcome, SwarmError>> {
-        self.inner.commit_merge(s, c)
+        Box::pin(async move {
+            if c.next_item.item == "one"
+                && self.rebase.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let row = self.inner.item(s, "one").await?.unwrap();
+                let main = self.inner.main(s).await?.unwrap();
+                let kept = ItemRow {
+                    base_version: main.version,
+                    base_snapshot: main.snapshot,
+                    ..row.clone()
+                };
+                assert!(self.inner.swap_item(s, row.rev, &kept).await?);
+            }
+            self.inner.commit_merge(s, c).await
+        })
     }
 }
 
@@ -578,4 +699,61 @@ async fn a_raced_take_over_the_cap_gives_its_item_back() {
         "a refused take checks out nothing"
     );
     assert_eq!(store.inner.count_held("race", "coder/c1").await.unwrap(), 1);
+}
+
+/// Issue #2917: a keep that lands between two attempts of one submit moves
+/// the base. The next attempt is fenced with `stale_base`, so it never
+/// merges old files against the new base and drops a change of main.
+#[tokio::test]
+async fn a_keep_during_a_submit_never_drops_a_change_of_main() {
+    let store = Arc::new(RacingStore::default());
+    store.raced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let workspaces = Arc::new(WorkspaceStore::new(
+        Arc::new(InMemoryWorkspaceBlobs::default()),
+        PayloadCodecs::default(),
+    ));
+    let shared = Swarm::new(
+        SwarmId::new("rebase").unwrap(),
+        store.clone(),
+        workspaces,
+        Arc::new(CountJudge::default()),
+    );
+    shared
+        .seed(&files(&[("a.txt", "plain"), ("b.txt", "plain")]))
+        .await
+        .unwrap();
+    for id in ["one", "two"] {
+        shared
+            .add_item(&NewItem::new(id, "answers", "t", "b"), "ops")
+            .await
+            .unwrap();
+    }
+    let (mut ws1, mut ws2) = (Workspace::default(), Workspace::default());
+    shared.claim("coder/c1", "one", &mut ws1).await.unwrap();
+    shared.claim("coder/c2", "two", &mut ws2).await.unwrap();
+    ws2.write("b.txt", "good two").unwrap();
+    let first = shared
+        .submit("coder/c2", "two", 1, "k2", &mut ws2)
+        .await
+        .unwrap();
+    assert_eq!(first.merged_version, Some(2));
+    store
+        .rebase
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    ws1.write("a.txt", "good one").unwrap();
+    let row = shared
+        .submit("coder/c1", "one", 1, "k1", &mut ws1)
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.verdict.as_str(), row.detail.as_str()),
+        ("fenced", STALE_BASE),
+        "{row:?}"
+    );
+    let (main, main_files) = shared.main_files().await.unwrap();
+    assert_eq!(main.version, 2);
+    assert_eq!(
+        main_files,
+        files(&[("a.txt", "plain"), ("b.txt", "good two")])
+    );
 }

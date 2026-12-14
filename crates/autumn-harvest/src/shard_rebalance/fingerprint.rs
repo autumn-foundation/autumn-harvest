@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 /// Named here, not inline, so the schema-parity guard and the copy walk the
 /// same list. A relation added to one and not the other is then impossible
 /// at compile time, not a silent data loss.
+///
+/// `harvest_workflow_log_counts` is not in the list. Triggers derive it from
+/// the copied log lines on the target, so a copy would count them twice.
 pub const COPIED_RELATIONS: &[&str] = &[
     "harvest_workflow_executions",
     "harvest_timers",

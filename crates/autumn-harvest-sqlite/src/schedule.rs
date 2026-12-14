@@ -547,6 +547,14 @@ pub fn load_due(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResul
 /// The active runs of the schedule `workflow_name` at `now`, successors
 /// included.
 ///
+/// A run counts when its type or its schedule is `workflow_name`, as in the
+/// Postgres `schedule_running_basis` (issue #2951). So a run that
+/// `start_workflow` started counts. One `COUNT(*)` reads each row once, so
+/// a scheduled run that matches both terms counts once. This backend refuses
+/// a cross-type successor until issue #2943. That successor keeps the
+/// schedule name, so it counts. Postgres also counts `PAUSED`. This backend
+/// has no `PAUSED` state. Issue #2938 adds it.
+///
 /// A run past its deadline or with a pending cancel does not count. Its next
 /// drive ends it, and Postgres has already ended it.
 ///
@@ -556,15 +564,21 @@ pub fn load_due(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResul
 /// `schedule_to_start` does not count, because it never starts.
 pub fn active_runs(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResult<i64> {
     Ok(conn
-        .prepare_cached(
-            "SELECT (SELECT COUNT(*) FROM harvest_executions \
-              WHERE schedule_name = ?1 AND state = 'RUNNING' AND cancel_reason IS NULL \
-                AND (deadline_at IS NULL OR deadline_at > ?2)) \
-            + (SELECT COUNT(*) FROM harvest_start_throttle \
-              WHERE workflow_name = ?1 AND (expires_at IS NULL OR expires_at > ?2))",
-        )?
+        .prepare_cached(ACTIVE_RUNS_SQL)?
         .query_row(params![workflow_name, now], |row| row.get(0))?)
 }
+
+/// The count of [`active_runs`]. `?1` is the schedule name and `?2` is now.
+///
+/// The parentheses keep the state, cancel and deadline filters on both
+/// sides of the `OR`. Each side seeks on its own index. The second subquery
+/// counts the held throttled starts.
+const ACTIVE_RUNS_SQL: &str = "SELECT (SELECT COUNT(*) FROM harvest_executions \
+      WHERE (workflow_name = ?1 OR schedule_name = ?1) \
+        AND state = 'RUNNING' AND cancel_reason IS NULL \
+        AND (deadline_at IS NULL OR deadline_at > ?2)) \
+    + (SELECT COUNT(*) FROM harvest_start_throttle \
+      WHERE workflow_name = ?1 AND (expires_at IS NULL OR expires_at > ?2))";
 
 /// Move `due` to its next slot after a fire at `now`. `dispatched` is `true`
 /// when the slot has its run, so the slot becomes `last_run_at`.
@@ -751,11 +765,91 @@ fn to_time(millis: i64) -> Timestamp {
 
 #[cfg(test)]
 mod tests {
-    use super::slot_workflow_id;
+    use autumn_harvest::ExecutionId;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    use super::{ACTIVE_RUNS_SQL, active_runs, slot_workflow_id};
+    use crate::{schema, store};
 
     #[test]
     fn a_slot_id_matches_the_postgres_form() {
         assert_eq!(slot_workflow_id("tick", 60_000), "sched:tick:60");
         assert_eq!(slot_workflow_id("tick", 60_250), "sched:tick:60.250000");
+    }
+
+    /// A migrated in-memory database.
+    fn conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+        conn
+    }
+
+    /// Insert a `RUNNING` run of `workflow_name`. `schedule` names the
+    /// schedule that started it.
+    fn run(conn: &Connection, workflow_name: &str, schedule: Option<&str>) -> ExecutionId {
+        let exec = ExecutionId::new();
+        store::insert_execution(conn, exec, workflow_name, &exec.to_string(), &json!(null))
+            .unwrap();
+        if let Some(schedule) = schedule {
+            store::set_schedule_name(conn, exec, schedule).unwrap();
+        }
+        exec
+    }
+
+    // Issue #2951: a cross-type successor of the schedule counts. Its type
+    // differs, but it keeps the schedule name. Issue #2943 adds this
+    // successor, so the test writes its row directly. A run of another type
+    // with no schedule name does not count.
+    #[test]
+    fn a_cross_type_successor_of_the_schedule_counts() {
+        let conn = conn();
+        run(&conn, "next_phase", Some("nightly"));
+        run(&conn, "next_phase", None);
+        assert_eq!(active_runs(&conn, "nightly", 0).unwrap(), 1);
+    }
+
+    // Issue #2951: a scheduled run matches the type and the schedule name.
+    // It counts once.
+    #[test]
+    fn a_scheduled_run_of_the_type_counts_once() {
+        let conn = conn();
+        run(&conn, "nightly", Some("nightly"));
+        run(&conn, "nightly", None);
+        assert_eq!(active_runs(&conn, "nightly", 0).unwrap(), 2);
+    }
+
+    // Issue #2951: a closed run of the type does not count.
+    #[test]
+    fn a_closed_run_of_the_type_does_not_count() {
+        let conn = conn();
+        let exec = run(&conn, "nightly", None);
+        conn.execute(
+            "UPDATE harvest_executions SET state = 'COMPLETED' WHERE exec_id = ?1",
+            [exec.to_string()],
+        )
+        .unwrap();
+        assert_eq!(active_runs(&conn, "nightly", 0).unwrap(), 0);
+    }
+
+    // Issue #2951: each side of the count seeks on an index with the state.
+    // So a tick does not read the closed history of the type.
+    #[test]
+    fn the_count_seeks_on_the_type_and_the_schedule_indexes() {
+        let conn = conn();
+        let sql = format!("EXPLAIN QUERY PLAN {ACTIVE_RUNS_SQL}");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params!["nightly", 0], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let seeks = |index: &str| {
+            plan.iter()
+                .any(|step| step.contains(index) && step.contains("state=?"))
+        };
+        assert!(seeks("idx_harvest_executions_type_state"), "{plan:?}");
+        assert!(seeks("idx_harvest_executions_schedule"), "{plan:?}");
     }
 }

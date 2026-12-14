@@ -154,8 +154,8 @@ async fn reserve_inventory(ctx: &ActivityContext, order: Order) -> Result<String
 >   (issue #3015).
 > - `ctx.state::<T>()` is always `None`, `ctx.headers()` is empty, and
 >   `ctx.metrics()` records nothing.
-> - `heartbeat_timeout` is rejected at registration. No scanner times out a
->   silent attempt here.
+> - `heartbeat_timeout` is honored. See
+>   [Activity dispatch options](#activity-dispatch-options).
 
 ---
 
@@ -204,11 +204,12 @@ rt.register_activity(&reserve_inventory_info());
   `#[activity]` body with an `ActivityContext`. It honors the
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
   `retry` policy — `max_attempts` + backoff + non-retryable classification —
-  `start_to_close`) and records `queue`, with no routing. It **panics** for one it cannot
-  (`heartbeat_timeout`, `schedule_to_start`, `circuit_breaker`, `rate_limit_*`,
-  `max_concurrent`, …). This keeps a declared setting from taking
-  silently-wrong effect. A `local = true` activity runs inline as a local
-  activity (issue #2029). Like Postgres, it cannot declare `schedule_to_close`.
+  `start_to_close`, and each
+  [dispatch option](#activity-dispatch-options)) and records `queue`, with no
+  routing. It **panics** only for what Postgres refuses too. This keeps a
+  declared setting from taking silently-wrong effect. A `local = true`
+  activity runs inline as a local activity (issue #2029). Like Postgres, it
+  cannot declare `schedule_to_close`.
   A call to `ctx.record_llm_call` writes a cost ledger row when the attempt
   completes (issue #2275).
 - **`register_activity_with_body(&ActivityInfo, body)`** runs the same audit,
@@ -269,6 +270,31 @@ rt.register_activity_raw(
     }),
 );
 ```
+
+### Activity dispatch options
+
+`register_activity` honors each dispatch option of `#[activity(...)]`, as
+the Postgres worker does. The drain checks each ready task before it runs
+it. A task that a gate holds back stays `PENDING` and spends no attempt.
+
+| Option | Effect on SQLite |
+|---|---|
+| `heartbeat_timeout` | An attempt that sends no heartbeat in the window fails with `timeout: Heartbeat for <name>`. It retries per the policy and keeps its last checkpoint. When no attempt is left, the activity ends with `ActivityTimedOut { Heartbeat }`. |
+| `schedule_to_start` | A task that does not start in time ends with `ActivityTimedOut { ScheduleToStart }`. Each retry and each circuit defer moves the start. A rate-limit wait does not. `schedule_to_start_override` wins over the default. |
+| `circuit_breaker` | The core `CircuitBreakerRegistry` admits each attempt. An open circuit defers the task, or fails it fast with `ActivityFailure::circuit_open`. A rate-limited task takes its token only after the breaker allows the call. A local activity is not tracked. |
+| `rate_limit_*` | A token bucket per key, in `harvest_rate_limit_buckets`. A task with no token waits for the next token. A dynamic key reads the workflow input, as on Postgres. The burst must be at least one token. |
+| `max_concurrent` | A task waits while its `concurrency_key` has a full count of `RUNNING` tasks, across runs and activity names. With no key, the key is the activity name. A key with no `max_concurrent` is refused. |
+| `requires` | A task waits until the worker labels meet it. Set them with `rt.set_worker_labels(..)`. `HarvestPlugin` passes `WorkerConfig::labels`. |
+| `max_input_bytes`, `max_result_bytes` | The larger of the declared and the global cap applies. A declared cap never lowers the global cap. |
+
+The registration panics on an invalid option, as the Postgres builder
+refuses it. Examples are a zero `max_concurrent`, a `requires` that does not
+parse, a burst below one token, a `concurrency_key` with no `max_concurrent`,
+and two activities that share a key with different limits.
+
+A drain runs one task at a time, so a cap above one does not add
+parallelism. The cap and the bucket still hold across runs of the file.
+`register_activity_raw` sets no dispatch option.
 
 ---
 
@@ -719,8 +745,10 @@ loop {
   `sched:<workflow>:<slot seconds>`.
 - Catch-up is off. After a gap, a schedule fires one run, then counts its
   next slot from now.
-- `Skip` drops a slot while `max_active_runs` runs of the schedule are
-  `RUNNING`. A continue-as-new or retry successor counts. A run past its
+- `Skip` drops a slot while `max_active_runs` runs are active. A
+  `RUNNING` run counts when its type or its schedule is the schedule
+  name, as on Postgres (issue #2951). So a run that `start_workflow`
+  started counts. A continue-as-new or retry successor counts. A run past its
   deadline, or with a pending cancel, does not: Postgres has already ended
   it. `AllowAll` starts a run for every slot.
 - `run_until_idle` fires on its first pass only. So a slow pass cannot meet
@@ -1339,7 +1367,8 @@ rt.run_until_blocked(exec).await?;
   fails its build on the same definitions. `HarvestPlugin::dags` calls it.
 - `trigger_dag` is the Postgres trigger contract. The run's `workflow_id` is
   `<dag>-<uuid>`. A paused DAG schedule refuses the trigger, and so does a
-  schedule at its `max_active_runs` under `skip`. Both are
+  schedule at its `max_active_runs` under `skip`. A run that
+  `start_workflow` started counts too (issue #2951). Both are
   `SqliteError::DagTriggerRejected`. A DAG with no schedule row gets a
   `Manual` row at its first trigger, as on Postgres. That row holds the
   `max_active_runs` and the `AllowAll` choice of the DAG, and never fires.
@@ -1588,9 +1617,8 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- Activity dispatch options (`heartbeat_timeout`, `schedule_to_start`,
-  `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, raised
-  caps): #2937.
+- The circuit breaker and rate limit admin routes, which answer `501`:
+  #2937.
 - Pause and resume of a run, an activity type and a queue: #2938.
 - Reset, fork and batch operations: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule
