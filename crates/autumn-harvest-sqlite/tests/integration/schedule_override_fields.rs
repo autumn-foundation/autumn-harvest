@@ -121,9 +121,13 @@ async fn poll_at(rt: &mut SqliteRuntime, clock: &Arc<AtomicI64>, at: i64) {
     rt.poll_once().await.unwrap();
 }
 
-/// Replay the history of `row` on the core engine.
-async fn assert_replays(rt: &SqliteRuntime, row: &ExecutionSummary, name: &str) {
-    let history = rt.load_history(row.execution_id().unwrap()).unwrap();
+/// The history of `row`.
+fn history(rt: &SqliteRuntime, row: &ExecutionSummary) -> Vec<WorkflowEvent> {
+    rt.load_history(row.execution_id().unwrap()).unwrap()
+}
+
+/// Replay `history` of the workflow `name` on the core engine.
+async fn assert_replays(history: Vec<WorkflowEvent>, name: &str) {
     let handler = match name {
         "echo" => echo_info().handler,
         "hold" => hold_info().handler,
@@ -139,7 +143,7 @@ async fn assert_replays(rt: &SqliteRuntime, row: &ExecutionSummary, name: &str) 
     );
 }
 
-fn retry_policy() -> RetryPolicy {
+const fn retry_policy() -> RetryPolicy {
     RetryPolicy {
         max_attempts: 2,
         initial_interval: Duration::from_secs(600),
@@ -330,7 +334,7 @@ async fn the_next_fire_takes_the_overridden_input() {
     assert_eq!(inputs, vec![json!({"env": "B"}), json!({"env": "C"})]);
     for row in &rows {
         assert_eq!(state(row), "COMPLETED");
-        assert_replays(&rt, row, "echo").await;
+        assert_replays(history(&rt, row), "echo").await;
     }
 }
 
@@ -390,7 +394,10 @@ async fn a_past_end_at_override_exhausts_at_once() {
     let row = summary(&rt, "echo");
     assert_eq!(row.exhausted_reason.as_deref(), Some("end_at_reached"));
     poll_at(&mut rt, &clock, T0 + 20 * MINUTE).await;
-    assert!(runs(&rt, "echo").is_empty());
+    assert!(
+        runs(&rt, "echo").is_empty(),
+        "an ended schedule fires no run"
+    );
 }
 
 // A jitter override moves the fire to the jittered time of its slot.
@@ -589,5 +596,5 @@ async fn an_overlap_override_trims_then_clears_the_buffer() {
     poll_at(&mut rt, &clock, T0 + 4 * MINUTE + 1_000).await;
     let rows = runs(&rt, "hold");
     assert_eq!(rows.len(), 1, "no buffered slot drains");
-    assert_replays(&rt, &rows[0], "hold").await;
+    assert_replays(history(&rt, &rows[0]), "hold").await;
 }

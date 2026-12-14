@@ -28,19 +28,7 @@ const RUNTIME_GAPS: &[(&str, u32)] = &[
     ("ActivityInfo.default_queue", 2948),
     ("WorkflowSchedule.all_writable_shards", 2949),
     ("WorkflowSchedule.queue_name", 2948),
-    ("WorkflowSchedulePatch.input", 2940),
     ("WorkflowSchedulePatch.queue_name", 2948),
-    ("WorkflowSchedulePatch.catchup", 2940),
-    ("WorkflowSchedulePatch.jitter", 2940),
-    ("WorkflowSchedulePatch.overlap_policy", 2940),
-    ("WorkflowSchedulePatch.buffer_all_max", 2940),
-    ("WorkflowSchedulePatch.calendar", 2940),
-    ("WorkflowSchedulePatch.skip_policy", 2940),
-    ("WorkflowSchedulePatch.consecutive_failure_limit", 2940),
-    ("WorkflowSchedulePatch.end_at", 2940),
-    ("WorkflowSchedulePatch.max_runs", 2940),
-    ("WorkflowSchedulePatch.catchup_policy", 2940),
-    ("WorkflowSchedulePatch.retry_policy", 2940),
 ];
 
 /// Each refusal that Postgres makes too, with its reason. It is not a gap.
@@ -165,20 +153,20 @@ fn schedule_census() -> Vec<(&'static str, Field)> {
 fn override_census() -> Vec<(&'static str, Field)> {
     census!(WorkflowSchedulePatch {
         schedule => Honored,
-        input => Refused("input"),
+        input => Honored,
         queue_name => Refused("queue_name"),
-        catchup => Refused("catchup"),
+        catchup => Honored,
         max_active_runs => Honored,
-        jitter => Refused("jitter"),
-        overlap_policy => Refused("overlap_policy"),
-        buffer_all_max => Refused("buffer_all_max"),
-        calendar => Refused("calendar"),
-        skip_policy => Refused("skip_policy"),
-        consecutive_failure_limit => Refused("consecutive_failure_limit"),
-        end_at => Refused("end_at"),
-        max_runs => Refused("max_runs"),
-        catchup_policy => Refused("catchup_policy"),
-        retry_policy => Refused("retry_policy"),
+        jitter => Honored,
+        overlap_policy => Honored,
+        buffer_all_max => Honored,
+        calendar => Honored,
+        skip_policy => Honored,
+        consecutive_failure_limit => Honored,
+        end_at => Honored,
+        max_runs => Honored,
+        catchup_policy => Honored,
+        retry_policy => Honored,
     })
 }
 

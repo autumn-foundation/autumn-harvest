@@ -849,6 +849,8 @@
 //! the Postgres scheduler also calls. The tick follows the order of the
 //! Postgres tick, and honors each schedule field that Postgres honors.
 //! [`SqliteRuntime::schedule_decisions`] reads its decision log.
+//! [`SqliteRuntime::set_schedule_override`] overrides each schedule field
+//! that a Postgres override can set, except `queue_name`.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
 //! its window, with all its rows. It keeps every live run.

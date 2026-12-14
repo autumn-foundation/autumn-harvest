@@ -1039,6 +1039,15 @@ loop {
   `dag_not_registered` decision and fires no more, as on Postgres.
 - `schedule_decisions` reads the decision log, newest first. The reason
   codes are the Postgres codes.
+- `set_schedule_override` stores an operator override. It wins over the
+  code value and survives a reopen. It can set each field that a Postgres
+  override sets, except `queue_name` (#2948). A JSON `null` on a nullable
+  field, such as `calendar` or `max_runs`, clears the code value. The stored
+  jitter is whole seconds, as on Postgres. `clear_schedule_override`
+  restores the code value.
+- An upsert or an override keeps the buffered slots only under a buffer
+  policy with the same spec. It keeps the oldest slots up to the new cap,
+  as the Postgres update does.
 - `run_until_idle` fires on its first pass only. So a slow pass cannot meet
   new slots without end. The next call fires them.
 - `pause_schedule` stops the fires. `resume_schedule` counts the next slot

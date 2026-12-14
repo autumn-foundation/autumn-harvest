@@ -200,22 +200,28 @@ fn write_row(
     now: i64,
 ) -> SqliteResult<()> {
     let spec = serde_json::to_string(&effective.schedule)?;
-    let stored: Option<(String, Option<i64>, i64, Option<i64>)> = conn
+    let stored = conn
         .prepare_cached(
-            "SELECT schedule_json, next_run_at, runs_started, exhausted_at \
+            "SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json \
              FROM harvest_schedules WHERE workflow_name = ?1",
         )?
         .query_row([&effective.workflow_name], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok(PriorRow {
+                spec: row.get(0)?,
+                next_run_at: row.get(1)?,
+                runs_started: row.get(2)?,
+                exhausted: row.get::<_, Option<i64>>(3)?.is_some(),
+                buffered: row.get(4)?,
+            })
         })
         .optional()?;
     // A changed spec counts from now. A row with no next slot takes a fresh
     // one, as the Postgres update does.
-    let old_next = stored.as_ref().and_then(|(_, next, _, _)| *next);
+    let old_next = stored.as_ref().and_then(|row| row.next_run_at);
     let next_run_at = match &stored {
-        Some((old_spec, next, _, _)) if *old_spec == spec => {
-            next.or_else(|| first_slot(&effective.schedule, now))
-        }
+        Some(row) if row.spec == spec => row
+            .next_run_at
+            .or_else(|| first_slot(&effective.schedule, now)),
         _ => first_slot(&effective.schedule, now),
     };
     conn.prepare_cached(
@@ -242,9 +248,19 @@ fn write_row(
         serde_json::to_string(effective)?,
         next_run_at.map(|slot| due_at(&effective.workflow_name, effective, slot)),
     ])?;
+    if let Some(row) = &stored {
+        let kept = kept_buffer(effective, row.spec == spec, &buffered_of(&row.buffered)?);
+        let kept = schedule_plan::overlap::buffered_runs_to_json(&kept).to_string();
+        if kept != row.buffered {
+            conn.prepare_cached(
+                "UPDATE harvest_schedules SET buffered_runs_json = ?2 WHERE workflow_name = ?1",
+            )?
+            .execute(params![effective.workflow_name, kept])?;
+        }
+    }
     let (runs_started, exhausted) = stored
         .as_ref()
-        .map_or((0, false), |(_, _, runs, at)| (*runs, at.is_some()));
+        .map_or((0, false), |row| (row.runs_started, row.exhausted));
     let runs_started = u32::try_from(runs_started).unwrap_or(u32::MAX);
     match bounds_verdict(effective, exhausted, runs_started, old_next, now) {
         Some(Bounds::Reopen) => {
@@ -264,6 +280,34 @@ fn write_row(
         .execute([&effective.workflow_name])?;
     }
     Ok(())
+}
+
+/// The columns of a stored row that an upsert reads before it writes.
+struct PriorRow {
+    spec: String,
+    next_run_at: Option<i64>,
+    runs_started: i64,
+    exhausted: bool,
+    buffered: String,
+}
+
+/// The buffered fire times that an update keeps, as in the Postgres update.
+///
+/// A buffering policy keeps the oldest times up to its new cap, so a lower
+/// cap never drains more slots than it permits. Another policy, or a changed
+/// spec, keeps none.
+fn kept_buffer(cfg: &WorkflowSchedule, same_spec: bool, buffered: &[Timestamp]) -> Vec<Timestamp> {
+    let cap = match cfg.overlap_policy {
+        OverlapPolicy::BufferOne => 1,
+        OverlapPolicy::BufferAll => {
+            usize::try_from(cfg.buffer_all_max.max(1)).unwrap_or(usize::MAX)
+        }
+        _ => 0,
+    };
+    if !same_spec {
+        return Vec::new();
+    }
+    buffered.iter().copied().take(cap).collect()
 }
 
 /// What an upsert does with the bounds of a row.
@@ -361,6 +405,14 @@ pub struct ScheduleOverride {
 }
 
 /// The stored form of the override fields that this backend honors.
+///
+/// An absent key inherits the code value. A JSON `null` on a nullable field
+/// clears it, as the Postgres `workflow_fields` column does. Each key is
+/// optional, so a row from before a key existed still parses.
+#[expect(
+    clippy::option_option,
+    reason = "the stored form keeps an absent key apart from a JSON null"
+)]
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverrideFieldsJson {
@@ -370,6 +422,79 @@ struct OverrideFieldsJson {
     max_active_runs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overlap_policy: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catchup: Option<bool>,
+    // Whole seconds, as the Postgres `jitter_secs` column of an override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jitter_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    buffer_all_max: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    calendar: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip_policy: Option<SkipPolicy>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    consecutive_failure_limit: Option<Option<u32>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    end_at: Option<Option<Timestamp>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_runs: Option<Option<u32>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    catchup_policy: Option<Option<CatchupPolicy>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    retry_policy: Option<Option<RetryPolicy>>,
+}
+
+/// Read a present key as `Some`, so that a JSON `null` is `Some(None)` and
+/// an absent key stays `None`.
+#[expect(
+    clippy::option_option,
+    reason = "a present key with a JSON null is Some(None)"
+)]
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Read a present input key as `Some`, so that a JSON `null` input is kept.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl OverrideFieldsJson {
@@ -378,16 +503,45 @@ impl OverrideFieldsJson {
             schedule: fields.schedule.clone(),
             max_active_runs: fields.max_active_runs,
             overlap_policy: fields.overlap_policy.map(|p| p.as_str().to_string()),
+            input: fields.input.clone(),
+            catchup: fields.catchup,
+            jitter_secs: fields.jitter.map(|jitter| jitter.as_secs()),
+            buffer_all_max: fields.buffer_all_max,
+            calendar: fields.calendar.clone(),
+            skip_policy: fields.skip_policy,
+            consecutive_failure_limit: fields.consecutive_failure_limit,
+            end_at: fields.end_at,
+            max_runs: fields.max_runs,
+            catchup_policy: fields.catchup_policy,
+            retry_policy: fields.retry_policy.clone(),
         }
     }
 
     fn into_fields(self) -> WorkflowSchedulePatch {
         WorkflowSchedulePatch {
             schedule: self.schedule,
+            input: self.input,
+            // `queue_name` is refused, so no stored override sets it.
+            queue_name: None,
+            catchup: self.catchup,
             max_active_runs: self.max_active_runs,
+            jitter: self.jitter_secs.map(std::time::Duration::from_secs),
             overlap_policy: self.overlap_policy.as_deref().map(OverlapPolicy::from_db),
-            ..WorkflowSchedulePatch::default()
+            buffer_all_max: self.buffer_all_max,
+            calendar: self.calendar,
+            skip_policy: self.skip_policy,
+            consecutive_failure_limit: self.consecutive_failure_limit,
+            end_at: self.end_at,
+            max_runs: self.max_runs,
+            catchup_policy: self.catchup_policy,
+            retry_policy: self.retry_policy,
         }
+    }
+
+    /// `fields` as a read of its stored form gives it back. The jitter
+    /// loses its fraction of a second, as on Postgres.
+    fn stored_form(fields: &WorkflowSchedulePatch) -> WorkflowSchedulePatch {
+        Self::from_fields(fields).into_fields()
     }
 }
 
@@ -448,6 +602,10 @@ pub fn set_override(
         .map(|stored| stored.fields)
         .unwrap_or_default();
     let merged = merge_workflow_fields(patch, &stored);
+    // Postgres checks the merged value, then stores and applies its stored
+    // form. Only the jitter differs between the two.
+    effective_under(&code, &merged)?;
+    let merged = OverrideFieldsJson::stored_form(&merged);
     let effective = effective_under(&code, &merged)?;
     if workflow_fields_are_empty(&merged) {
         tx.prepare_cached("DELETE FROM harvest_schedule_overrides WHERE workflow_name = ?1")?
@@ -553,10 +711,9 @@ fn effective_under(
 /// Refuse each override field that this backend cannot honor, by name
 /// (issue #2390).
 ///
-/// The backend honors the cadence, `max_active_runs`, and the `skip` and
-/// `allow_all` overlap policies. Catch-up is always off and jitter is
-/// ignored here, so an override of either would change nothing. It is
-/// refused, not dropped, so an operator never sees a silent no-op.
+/// The backend honors each field that Postgres honors, except `queue_name`.
+/// A queue override is refused, not dropped, so an operator never sees a
+/// silent no-op.
 fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()> {
     first(OVERRIDE_REFUSALS, patch).map_or(Ok(()), |refusal| {
         Err(SqliteError::Unsupported(format!(
@@ -567,26 +724,8 @@ fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()
 }
 
 /// The override fields that this backend refuses, in report order.
-pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] = &[
-    Refusal::new("input", |p| p.input.is_some()),
-    Refusal::new("queue_name", |p| p.queue_name.is_some()),
-    Refusal::new("catchup", |p| p.catchup.is_some()),
-    Refusal::new("jitter", |p| p.jitter.is_some()),
-    Refusal::new("overlap_policy", |p| {
-        p.overlap_policy
-            .is_some_and(|o| !matches!(o, OverlapPolicy::Skip | OverlapPolicy::AllowAll))
-    }),
-    Refusal::new("buffer_all_max", |p| p.buffer_all_max.is_some()),
-    Refusal::new("calendar", |p| p.calendar.is_some()),
-    Refusal::new("skip_policy", |p| p.skip_policy.is_some()),
-    Refusal::new("consecutive_failure_limit", |p| {
-        p.consecutive_failure_limit.is_some()
-    }),
-    Refusal::new("end_at", |p| p.end_at.is_some()),
-    Refusal::new("max_runs", |p| p.max_runs.is_some()),
-    Refusal::new("catchup_policy", |p| p.catchup_policy.is_some()),
-    Refusal::new("retry_policy", |p| p.retry_policy.is_some()),
-];
+pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] =
+    &[Refusal::new("queue_name", |p| p.queue_name.is_some())];
 
 /// Remove the schedule of `workflow_name`. Its runs keep running.
 pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
@@ -756,7 +895,10 @@ pub fn list(conn: &Connection) -> SqliteResult<Vec<ScheduleSummary>> {
             next_run_at: next.map(to_time),
             last_run_at: last.map(to_time),
             dag_name: cfg.dag_name.clone(),
-            catchup: cfg.catchup,
+            // The flag mirrors the policy, as the Postgres `catchup` column does.
+            catchup: cfg
+                .catchup_policy
+                .map_or(cfg.catchup, CatchupPolicy::is_catchup_enabled),
             catchup_policy: catchup_of(&cfg),
             jitter: cfg.jitter,
             buffer_all_max: cfg.buffer_all_max,
@@ -1427,8 +1569,42 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
 
-    use super::{ACTIVE_RUNS_SQL, active_runs, slot_workflow_id};
+    use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
+
+    use super::{ACTIVE_RUNS_SQL, OverrideFieldsJson, active_runs, slot_workflow_id};
     use crate::{schema, store};
+
+    /// A row from before the new keys still parses, and an unknown key is
+    /// damage.
+    #[test]
+    fn an_old_override_row_still_parses() {
+        let old: OverrideFieldsJson =
+            serde_json::from_str(r#"{"max_active_runs":2,"overlap_policy":"allow_all"}"#).unwrap();
+        let fields = old.into_fields();
+        assert_eq!(fields.max_active_runs, Some(2));
+        assert!(fields.input.is_none() && fields.calendar.is_none());
+        assert!(serde_json::from_str::<OverrideFieldsJson>(r#"{"queue_name":"q"}"#).is_err());
+    }
+
+    /// An absent key, a JSON null and a value read back apart. A null input
+    /// is an input.
+    #[test]
+    fn the_stored_form_keeps_a_null_apart_from_an_absent_key() {
+        let fields = WorkflowSchedulePatch {
+            input: Some(json!(null)),
+            calendar: Some(None),
+            max_runs: Some(Some(3)),
+            ..WorkflowSchedulePatch::default()
+        };
+        let json = serde_json::to_string(&OverrideFieldsJson::from_fields(&fields)).unwrap();
+        let back = serde_json::from_str::<OverrideFieldsJson>(&json)
+            .unwrap()
+            .into_fields();
+        assert_eq!(back.input, Some(json!(null)));
+        assert_eq!(back.calendar, Some(None));
+        assert_eq!(back.max_runs, Some(Some(3)));
+        assert_eq!(back.end_at, None);
+    }
 
     #[test]
     fn a_slot_id_matches_the_postgres_form() {

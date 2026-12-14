@@ -112,15 +112,15 @@ impl SqliteRuntime {
     /// field to its code value, call
     /// [`clear_schedule_override`](Self::clear_schedule_override).
     ///
-    /// The backend can override the cadence, `max_active_runs`, and the
-    /// `Skip` and `AllowAll` overlap policies. A change of cadence counts the
-    /// next slot from now.
+    /// The backend can override each field that a Postgres override sets,
+    /// except `queue_name`. A change of cadence counts the next slot from
+    /// now. The stored jitter is whole seconds, as on Postgres.
     ///
     /// # Errors
     ///
-    /// - [`SqliteError::Unsupported`]: `patch` sets a field that this backend
-    ///   cannot honor. The message starts with `WorkflowSchedulePatch.<field>`.
-    ///   Nothing is written.
+    /// - [`SqliteError::Unsupported`]: `patch` sets `queue_name`, or the code
+    ///   value has a field that this backend cannot honor. The message names
+    ///   the field. Nothing is written.
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
     /// - [`SqliteError::InvalidSchedule`]: the merged value does not validate,
     ///   or the row predates issue #2390 and has no code value yet. Nothing is
