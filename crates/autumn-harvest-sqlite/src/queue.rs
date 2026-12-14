@@ -138,6 +138,9 @@ pub struct ClaimedTask {
     /// the worker reports `attempt + reclaims` as
     /// `ActivityContext::earlier_starts`.
     pub reclaims: u32,
+    /// The hold time that a resume credited before the start deadline was
+    /// set. The first claim adds it to that deadline.
+    pub start_credit_ms: i64,
     /// The dispatch options of the task. See [`dispatch`](crate::dispatch).
     pub dispatch: TaskDispatch,
     /// Whether an operator hold covers the task. The claim takes a held task
@@ -473,7 +476,7 @@ const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
      schedule_to_start_at, reclaims, seq, heartbeat_timeout_ms, schedule_to_start_ms, \
      concurrency_key, concurrency_cap, rate_limit_key, required_capabilities, ",
     crate::dispatch_pause::held_task_sql!("harvest_tasks"),
-    " FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
+    ", start_credit_ms FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
      AND run_at <= ?2 \
      AND (parked = 0 OR schedule_to_start_at <= ?2 OR schedule_to_close_at <= ?2) \
      AND (schedule_to_close_at <= ?2 OR NOT ",
@@ -530,7 +533,7 @@ pub fn next_ready_task(
                     row.get::<_, Option<i64>>(16)?,
                 ),
                 dispatch_columns(row)?,
-                row.get::<_, bool>(25)?,
+                (row.get::<_, bool>(25)?, row.get::<_, i64>(26)?),
             ))
         })
         .optional()?;
@@ -552,7 +555,7 @@ pub fn next_ready_task(
         (queue, heartbeat_json, last_error, reclaims, seq),
         (session_s, session_worker_id, schedule_to_start_at),
         dispatch,
-        held,
+        (held, start_credit_ms),
     )) = row
     else {
         return Ok(None);
@@ -599,6 +602,7 @@ pub fn next_ready_task(
         reclaims: u32::try_from(reclaims).map_err(|_| SqliteError::corrupt("reclaims"))?,
         dispatch: task_dispatch(dispatch)?,
         held,
+        start_credit_ms,
     };
     Ok(Some((seq, task)))
 }
