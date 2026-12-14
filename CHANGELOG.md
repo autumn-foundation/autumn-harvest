@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The workflow cache has a byte budget (issue #2914).** It evicts past `workflow_cache_bytes`, 256 MiB by default, as well as past its entry limit. `WorkerConfig` and `WorkerRuntimeConfig` gain `workflow_cache_bytes`. The gauge `harvest.workflow.cache_bytes` reports the charged total. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.17 and §1.20.
+
 - **SQLite `max_active_runs` counts direct starts (issue #2951).** A run that `start_workflow` or the start route started now fills a slot of the schedule of its type, as on Postgres. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.18.
 
 - **The sandbox pivot runs the code in a PID namespace (issue #3082).** `FsIsolation::Pivot` gives each run a private `/proc`, so `/proc/self/exe` works for rustup, `rustc` and `ps`. A host that refuses a PID namespace fails the run closed. Under a non-root worker, the process limit adds two. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.19.
@@ -42,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Turn on the new features after the roll.** A `0.11.0` process cannot replay the new agent patches and activities, does not check a reserved signal name, and ignores the stored TLS policy. Upgrade every agent worker before a durable agent runs a heartbeat or a follow-up. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §3.
 
 ### Added
+
+- **Resident workflows on SQLite (issue #2914).** `SqliteRuntime` keeps a parked workflow future beside its cached history, so a warm decision cycle resumes it and skips replay. It is on by default. `set_resident_workflows(false)` turns it off. Each cycle records `harvest.workflow.resident`, as on Postgres.
 
 - **SQLite activity dispatch options (issue #2937).** `register_activity` accepts `heartbeat_timeout`, `schedule_to_start`, `circuit_breaker`, the rate limit options, `max_concurrent` and `requires`, with the Postgres semantics. `autumn_harvest::rate_bucket_key` is now public.
 
@@ -90,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQLite records the queue `default` for a DAG task with no queue, as Postgres does (issue #2942).**
 
 ### Performance
+
+- **A cold workflow task reads its history once (issue #2914).** A Postgres worker with no cache entry read the full history twice before its first decision.
 
 - **The workflow log append reads one counter row (issue #2872).** It counted each stored line of the run on each decision cycle, 24.7% of the shared buffers at 1,000 lines per run. Migrations `20261213184556` and `20261213184557` add `harvest_workflow_log_counts` and its triggers. Migration `20261213192342` puts `pg_catalog` first in the `search_path` of the DLQ counter functions. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §2.6 and §2.7.
 
