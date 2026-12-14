@@ -25,6 +25,11 @@
 //! (issue #3072). The Postgres store is [`pg`]. The `SQLite` store lives in
 //! `autumn-harvest-sqlite`, and both bind the same column values.
 //!
+//! [`WriteLedgerConfig`] is the opt-in switch (issue #3073). A write-path
+//! activity stages its entries on its context, and the engine stores them
+//! in the transaction that completes the attempt. [`StagedWrites`] and
+//! [`plan_key`] hold the logic that both backends share.
+//!
 //! The canonical chain bytes and the chain fold belong to issue #3074.
 
 mod code;
@@ -33,6 +38,7 @@ mod ocsf;
 #[cfg(feature = "db")]
 pub mod pg;
 mod row;
+mod stage;
 
 #[cfg(test)]
 mod row_tests;
@@ -55,6 +61,8 @@ pub use row::{
     LedgerExport, LedgerRow, LedgerRowStamp, MAX_LEDGER_ENTRIES_PER_ATTEMPT, StoredLedgerEntry,
     StoredLedgerKey, rows_of_attempt, step_name,
 };
+pub(crate) use stage::{AttemptIdentity, WriteLedgerSlot};
+pub use stage::{LedgerKeyPlan, NoDigest, StagedWrites, WriteLedgerConfig, plan_key};
 
 /// The digest role of the tool input of a call.
 pub const ROLE_TOOL_ARGS: &str = "tool_args";

@@ -643,6 +643,12 @@ pub struct ActivityContext {
     /// The engine takes them when the attempt completes and writes them to
     /// `harvest_llm_ledger` in the completion transaction.
     llm_calls: crate::llm_ledger::LlmCallSlot,
+    /// The write ledger entries this attempt staged (issue #3073).
+    ///
+    /// The slot holds the config only when the run opted in. The engine takes
+    /// the entries when the attempt completes and stores them in the
+    /// completion transaction.
+    write_ledger: crate::write_ledger::WriteLedgerSlot,
     /// Where the live chunks of [`Self::publish_progress`] go (issue #2268).
     /// Set once: by [`Self::with_progress_sink`], or at the first chunk.
     progress_sink: std::sync::OnceLock<

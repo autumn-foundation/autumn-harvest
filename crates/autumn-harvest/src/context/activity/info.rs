@@ -70,6 +70,82 @@ impl ActivityContext {
         self.llm_calls.take()
     }
 
+    // ── Write ledger (issue #3073) ────────────────────────────────────────
+
+    /// Whether the run opted in to the write ledger (issue #3073).
+    ///
+    /// The switch is off by default. A write-path activity stages an entry
+    /// only when this is `true`. Replay never runs an activity, so it never
+    /// reads the switch.
+    #[must_use]
+    pub const fn write_ledger_enabled(&self) -> bool {
+        self.write_ledger.enabled()
+    }
+
+    /// A new ledger entry of `step` for this attempt (issue #3073).
+    ///
+    /// The entry names the run, the activity, its type and its attempt. Its
+    /// time is now. Set the other fields, then pass it to
+    /// [`Self::record_write`].
+    ///
+    /// Returns `None` when the switch is off, or when the activity type is
+    /// not a valid ledger code.
+    #[must_use]
+    pub fn write_ledger_entry(
+        &self,
+        step: crate::write_ledger::LedgerStep,
+    ) -> Option<crate::write_ledger::WriteLedgerEntry> {
+        self.write_ledger.entry(self.write_attempt(), step)
+    }
+
+    /// Stage one ledger entry of this attempt (issue #3073).
+    ///
+    /// The engine stores the staged entries in the transaction that
+    /// completes the attempt. A failed attempt drops them. With the switch
+    /// off, the call stages nothing and returns `Ok`.
+    ///
+    /// `input` and `output` are the bytes of the tool input and the tool
+    /// result. The engine digests them at commit, as an HMAC under the key
+    /// of the run. The ledger never stores the bytes. Only a call step may
+    /// pass them.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::write_ledger::WriteLedgerError`] when the entry names another
+    /// run, activity, type or attempt, when it already holds a digest, when
+    /// a code-only step passes a value, or when the attempt already staged
+    /// [`crate::write_ledger::MAX_LEDGER_ENTRIES_PER_ATTEMPT`] entries.
+    pub fn record_write(
+        &self,
+        entry: crate::write_ledger::WriteLedgerEntry,
+        input: Option<&[u8]>,
+        output: Option<&[u8]>,
+    ) -> Result<(), crate::write_ledger::WriteLedgerError> {
+        self.write_ledger
+            .record(self.write_attempt(), entry, input, output)
+    }
+
+    /// Take the staged ledger entries and empty the slot (issue #3073).
+    ///
+    /// The engine calls it when it writes the completion. Returns `None`
+    /// when the switch is off or nothing is staged.
+    ///
+    /// Not for activity authors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_staged_writes(&self) -> Option<crate::write_ledger::StagedWrites> {
+        self.write_ledger.take(self.execution_id())
+    }
+
+    fn write_attempt(&self) -> crate::write_ledger::AttemptIdentity<'_> {
+        crate::write_ledger::AttemptIdentity {
+            execution: self.execution_id(),
+            activity_id: self.activity_id(),
+            activity_type: self.activity_type(),
+            attempt: self.attempt(),
+        }
+    }
+
     /// The stable idempotency key for this logical activity invocation.
     ///
     /// Identical across all retry attempts for the same logical invocation

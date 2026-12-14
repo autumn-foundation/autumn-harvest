@@ -177,8 +177,31 @@ struct StartParts {
     max_sessions: u32,
     /// The capability labels of the worker configuration.
     worker_labels: std::collections::HashMap<String, String>,
+    /// `HarvestBuilder::write_ledger` (issue #3073). `None` keeps the
+    /// ledger off.
+    write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
+}
+
+/// The parts of the builder that the start hook reads.
+fn start_parts(builder: &mut HarvestBuilder) -> StartParts {
+    StartParts {
+        workflows: builder.workflow_infos().to_vec(),
+        activities: builder.take_activities(),
+        updates: builder.update_handlers().to_vec(),
+        signals: builder.signal_handlers().to_vec(),
+        queries: builder.query_handlers().to_vec(),
+        log_policy: builder.workflow_log_policy(),
+        state: builder.take_state(),
+        audit_retention_days: audit_retention_days(builder.retention_config()),
+        schedules: builder.workflow_schedules().to_vec(),
+        dags: builder.dag_infos().to_vec(),
+        retention: builder.retention_config().clone(),
+        max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
+        worker_labels: builder.worker_config().labels.clone(),
+        write_ledger: builder.write_ledger_config(),
+    }
 }
 
 /// The SQLite session cap for a worker-config cap.
@@ -234,21 +257,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let app = app.config_section(crate::config::HARVEST_CONFIG_ROOT);
 
     warn_for_builder("sqlite", &builder, mcp_mounted!(mcp));
-    let start_parts = StartParts {
-        workflows: builder.workflow_infos().to_vec(),
-        activities: builder.take_activities(),
-        updates: builder.update_handlers().to_vec(),
-        signals: builder.signal_handlers().to_vec(),
-        queries: builder.query_handlers().to_vec(),
-        log_policy: builder.workflow_log_policy(),
-        state: builder.take_state(),
-        audit_retention_days: audit_retention_days(builder.retention_config()),
-        schedules: builder.workflow_schedules().to_vec(),
-        dags: builder.dag_infos().to_vec(),
-        retention: builder.retention_config().clone(),
-        max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
-        worker_labels: builder.worker_config().labels.clone(),
-    };
+    let start_parts = start_parts(&mut builder);
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
     let boundary = api_middleware.is_some() || oidc.is_some();
@@ -773,6 +782,7 @@ async fn start(
         retention: parts.retention,
         max_sessions: parts.max_sessions,
         worker_labels: parts.worker_labels,
+        write_ledger: parts.write_ledger,
         worker_id: uuid::Uuid::new_v4().to_string(),
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
@@ -1266,6 +1276,24 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The builder write ledger switch reaches the start parts, so each
+    /// SQLite runtime gets it (issue #3073). With no switch, it stays off.
+    #[test]
+    fn the_write_ledger_switch_reaches_the_start_parts() {
+        use autumn_harvest::ledger_digest::LedgerRoot;
+        use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig};
+        let mut off = HarvestBuilder::default();
+        assert!(start_parts(&mut off).write_ledger.is_none());
+        let config = WriteLedgerConfig::new(
+            LedgerCode::new("root-1").expect("a code"),
+            LedgerRoot::generate(),
+        );
+        let mut on = HarvestBuilder::default().write_ledger(config);
+        let parts = start_parts(&mut on);
+        let ledger = parts.write_ledger.expect("the switch is on");
+        assert_eq!(ledger.root_id().as_str(), "root-1");
+    }
 
     /// A cap of `0` or less turns sessions off, as on Postgres.
     #[test]

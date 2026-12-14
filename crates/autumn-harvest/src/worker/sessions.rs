@@ -337,6 +337,7 @@ pub(super) async fn handle_session_acquire(
         codecs,
         None,
         &[],
+        None,
     )
     .await
     .map(Some)
@@ -474,6 +475,7 @@ pub(super) async fn handle_session_release(
         codecs,
         None,
         &[],
+        None,
     )
     .await
     .map(Some)

@@ -307,7 +307,6 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          workflow_retry_tests
 linux        autumn-harvest         integration                      -                          workflow_schedule_override_db_tests
 linux        autumn-harvest         integration                      -                          workflow_task_timeout_tests
-linux        autumn-harvest         integration                      -                          write_ledger_export_db_tests
 linux        autumn-harvest         integration                      atomicity-spike            atomicity_spike_tests
 linux        autumn-harvest         integration                      hot-code-swap,testing      hot_code_swap_tests
 linux        autumn-harvest         integration                      owner-disk-cache           owner_disk_cache_db_tests
@@ -342,6 +341,7 @@ linux        autumn-harvest         integration                      testing    
 linux        autumn-harvest         integration                      testing                    upgrade_check_db_tests
 linux        autumn-harvest         integration                      testing                    worker_session_tests
 linux        autumn-harvest         integration                      testing                    workflow_sim_ingest_tests
+linux        autumn-harvest         integration                      testing                    write_ledger_export_db_tests
 linux        autumn-harvest         integration                      wasm-activities            wasm_activities_tests
 linux        autumn-harvest-agent   agent_reversibility_postgres     postgres                   -
 linux        autumn-harvest-agent   agent_stores_postgres            postgres                   -

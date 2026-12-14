@@ -170,6 +170,9 @@ pub struct SqliteRuntime {
     /// The capability labels of this worker. A task runs here only when
     /// they meet its `requires`.
     worker_labels: std::sync::Arc<HashMap<String, String>>,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off, so no attempt stages an entry.
+    write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
     /// The breaker policy of each registered activity that is not local.
     breaker_policies: HashMap<String, autumn_harvest::policy::CircuitBreakerPolicy>,
     /// The in-process circuit breakers, as on a Postgres worker. Each

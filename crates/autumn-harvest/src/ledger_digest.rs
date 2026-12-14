@@ -133,6 +133,33 @@ impl<'a> DigestRole<'a> {
         Ok(Self(name))
     }
 
+    /// Keep a fixed `name` as a role, in a `const` item (issue #3073).
+    ///
+    /// Use it only to define a `const`. The compiler then runs the check, so
+    /// an invalid literal fails the build and no run-time path can panic.
+    ///
+    /// # Panics
+    ///
+    /// When `name` is not a role. In a `const` item, that is a build error.
+    #[must_use]
+    pub const fn from_static(name: &'static str) -> DigestRole<'static> {
+        let bytes = name.as_bytes();
+        assert!(
+            !bytes.is_empty() && bytes.len() <= MAX_DIGEST_ROLE_BYTES,
+            "a role is 1 to 64 bytes"
+        );
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            assert!(
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_',
+                "a role holds a-z, 0-9 and _ only"
+            );
+            index += 1;
+        }
+        DigestRole(name)
+    }
+
     /// The role name.
     #[must_use]
     pub const fn as_str(&self) -> &'a str {

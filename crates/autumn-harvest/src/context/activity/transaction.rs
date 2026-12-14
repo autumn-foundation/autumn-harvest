@@ -170,6 +170,8 @@ impl ActivityContext {
         // transaction's own.
         // Issue #1996: how many recorded LLM calls the commit writes.
         let committed_llm_calls = std::sync::atomic::AtomicUsize::new(0);
+        // Issue #3073: how many staged write ledger entries the commit stores.
+        let committed_writes = std::sync::atomic::AtomicUsize::new(0);
         let result = crate::dispatch::buffered_checkpoint(Box::pin(
             conn.transaction::<T, TxError, _>(async |conn| {
                 let user_result = f(conn).await.map_err(TxError::User)?;
@@ -322,6 +324,16 @@ impl ActivityContext {
                 .await?;
                 committed_llm_calls.store(llm_calls.len(), std::sync::atomic::Ordering::SeqCst);
 
+                // Issue #3073: the staged write ledger entries commit with the
+                // event too. A copy, so a rollback keeps them in the slot.
+                if let Some(staged) = self.write_ledger.snapshot(exec_id) {
+                    let count = staged.len();
+                    crate::write_ledger::pg::insert_staged(conn, staged)
+                        .await
+                        .map_err(HarvestError::from)?;
+                    committed_writes.store(count, std::sync::atomic::Ordering::SeqCst);
+                }
+
                 // Mark the task COMPLETED. The row lock above keeps the claim
                 // current, so a lost lease here is a bug, and the error rolls
                 // back.
@@ -356,6 +368,8 @@ impl ActivityContext {
                 // it as dropped.
                 self.llm_calls
                     .remove_first(committed_llm_calls.load(std::sync::atomic::Ordering::SeqCst));
+                self.write_ledger
+                    .remove_first(committed_writes.load(std::sync::atomic::Ordering::SeqCst));
                 Ok(value)
             }
             Err(e) => Err(match e {

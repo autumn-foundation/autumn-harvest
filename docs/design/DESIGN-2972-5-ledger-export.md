@@ -255,6 +255,56 @@ backends.
 - Phase 5 adds no event, no `harvest_events` writer, no activity and no
   patch id.
 
+**As built (#3073).** `write_ledger::WriteLedgerConfig` is the switch. It
+holds the active root, the accepted earlier roots and the write-path
+activity names.
+
+- `HarvestBuilder::write_ledger` sets it on Postgres, and the
+  `HandlerRegistry` gives it to each activity context.
+  `SqliteRuntime::set_write_ledger` sets it on SQLite.
+  `HarvestPlugin::write_ledger` sets it on the builder of the plugin, and
+  the SQLite plugin passes that config to each runtime.
+- `ActivityContext::write_ledger_entry` builds an entry of the attempt.
+  `record_write` checks that it names the attempt and holds no digest, then
+  stages it with the bytes to digest. Only a `call` step may pass bytes.
+- The engine stores the staged entries in the completion transaction:
+  `finalize.rs`, `local_activity.rs` and `transaction.rs` on Postgres, and
+  `record_completion` and `append_local_events` on SQLite. Each calls
+  `insert_staged` of its store. `plan_key` and `StagedWrites::into_entries`
+  hold the key and digest logic once.
+- The plugin adds no refusal for `sqlite_per_tenant`. Each tenant driver
+  gets the config from the one registry, and each tenant file holds its own
+  ledger tables and keys. So the switch works per tenant. The agent stays
+  refused per tenant by its own check (#2947), which this phase does not
+  change. This replaces the refusal that section "Switch" planned, because
+  a new refusal would be a parity gap.
+- A key under a root in neither list stays sealed. Its run records rows with
+  no digest, so retiring a root shreds its keys.
+- The agent stages through `reversibility::ledger::stage_call` and
+  `stage_compensation`. The waiver field stays unset, because the activity
+  input does not carry the waiver of the model turn.
+- A row holds what history holds. Each reversibility mode writes a row when
+  the switch is on. With reversibility off, history holds no outcome kind
+  and no class, so those fields are `null` and the lists are empty.
+- A call that ends in an unknown outcome and is then reconciled records two
+  rows: one for the call and one for the reconcile. Each is one resolved
+  step.
+
+Each exit path of a write-path call has a decision:
+
+| Path | Row |
+|---|---|
+| Completion, live or durable-op path | One row, in the completion transaction. |
+| Transactional commit (`run_transactional`) | One row, in the commit of the activity. The worker completion then stores no second copy. |
+| Local activity | One row, in the transaction of its completion event. |
+| Reconcile | One `call` row for the reconcile attempt, with its outcome. |
+| Compensation | One `compensation` row, with no digest and no key. |
+| Failed attempt, retried or final | None. The call did not resolve in that attempt. |
+| Lost lease or late completion after the run ended | None. The transaction rolls back with the refused completion. |
+| Replay, fork and reset copy | None. They copy events and run no activity. A reset run that runs an activity again records its own row. |
+| Timeout that retries | None for the timed-out attempt. The next attempt resolves the call. Its earlier start makes the outcome unknown, and its row records that. |
+| Terminal timeout or cancel | None in #3073, on either backend, so the backends agree. The codes-only row of "Insert point" is still open. The Postgres timeout scanner and the cancel transaction hold no `WriteLedgerConfig`. A follow-up must give it to them and ship both backends at once. |
+
 **Switch (#3068).** `HarvestBuilder::write_ledger(WriteLedgerConfig { .. })`
 lives in core and is off by default.
 

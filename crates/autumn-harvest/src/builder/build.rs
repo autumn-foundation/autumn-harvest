@@ -285,6 +285,7 @@ impl HarvestBuilder {
             usage_max_groups,
             completion_callback_config: self.completion_callback_config,
             audit_export_config: self.audit_export_config,
+            write_ledger: self.write_ledger,
             start_idempotency_window: self
                 .start_idempotency_window
                 .unwrap_or(crate::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW),

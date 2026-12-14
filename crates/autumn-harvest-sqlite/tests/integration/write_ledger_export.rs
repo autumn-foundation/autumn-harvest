@@ -497,3 +497,304 @@ async fn an_older_file_gains_the_tables_and_a_run_writes_no_row() {
         .expect("count the guards");
     assert_eq!(triggers, 7, "each guard is back");
 }
+
+// ── The opt-in writer (issue #3073) ──────────────────────────────────────────
+//
+// The twin of the `writer` module of the Postgres suite. The runtime gets the
+// config through `SqliteRuntime::set_write_ledger`, as the plugin passes it.
+
+mod writer {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::ledger_digest::{DigestRole, LedgerRoot};
+    use autumn_harvest::policy::RetryPolicy;
+    use autumn_harvest::prelude::*;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest::write_ledger::{
+        LedgerId, LedgerStep, LedgerTag, OUTCOME_EFFECT, ROLE_TOOL_ARGS, ROLE_TOOL_RESULT,
+        StoredLedgerEntry, StoredLedgerKey, WriteLedgerConfig,
+    };
+    use autumn_harvest_sqlite::write_ledger::{entries_of, load_key};
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+
+    use super::code;
+
+    /// The root of the tests, as in the Postgres suite.
+    const ROOT: [u8; 32] = [0x5a; 32];
+
+    /// The tool result that each call step digests.
+    const CALL_RESULT: &str = "the mail is sent";
+
+    fn config() -> WriteLedgerConfig {
+        let root = LedgerRoot::from_bytes(&ROOT).expect("a root");
+        WriteLedgerConfig::new(code("root-1"), root)
+            .with_write_activity("ledger_call_step")
+            .expect("a code")
+    }
+
+    /// Stage one call entry with its values, when the switch is on.
+    fn stage_call(ctx: &ActivityContext, input: &Value) -> Result<(), String> {
+        let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Call) else {
+            return Ok(());
+        };
+        entry.tool = Some(LedgerId::new("send_email").map_err(|e| e.to_string())?);
+        entry.outcome = Some(code(OUTCOME_EFFECT));
+        let args = input.to_string();
+        ctx.record_write(entry, Some(args.as_bytes()), Some(CALL_RESULT.as_bytes()))
+            .map_err(|e| e.to_string())
+    }
+
+    #[activity(retry = RetryPolicy::fixed(1, Duration::ZERO))]
+    async fn ledger_call_step(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+        stage_call(ctx, &input)?;
+        Ok(json!({"sent": true}))
+    }
+
+    #[activity(local = true, retry = RetryPolicy::fixed(1, Duration::ZERO))]
+    async fn ledger_local_step(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+        stage_call(ctx, &input)?;
+        Ok(json!({"sent": "local"}))
+    }
+
+    /// A compensation stages refs and codes only.
+    #[activity(retry = RetryPolicy::fixed(1, Duration::ZERO))]
+    async fn ledger_compensate_step(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+        let _ = input;
+        if let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Compensation) {
+            entry.compensation = Some(LedgerTag::new(code("restored"), None));
+            ctx.record_write(entry, None, None)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(json!({"status": "restored"}))
+    }
+
+    /// A step that stages its entry, then fails for good.
+    #[activity(retry = RetryPolicy::fixed(1, Duration::ZERO))]
+    async fn ledger_failing_step(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+        stage_call(ctx, &input)?;
+        Err("the provider refused the write".to_string())
+    }
+
+    #[workflow]
+    async fn wl_two_calls(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+        let _ = input;
+        let first: Value = ctx
+            .execute_activity(&ledger_call_step_info(), json!({"to": "alice"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let second: Value = ctx
+            .execute_activity(&ledger_call_step_info(), json!({"to": "bob"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!([first, second]))
+    }
+
+    #[workflow]
+    async fn wl_compensation(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+        ctx.execute_activity(&ledger_compensate_step_info(), input)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[workflow]
+    async fn wl_failed_call(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+        let failed = ctx
+            .execute_activity::<_, Value>(&ledger_failing_step_info(), input)
+            .await;
+        Ok(json!(failed.is_err()))
+    }
+
+    #[workflow]
+    async fn wl_local_call(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+        ctx.execute_local_activity(&ledger_local_step_info(), input)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// A file runtime with every step, and the switch set to `ledger`.
+    fn runtime(path: &std::path::Path, ledger: Option<WriteLedgerConfig>) -> SqliteRuntime {
+        let mut rt = SqliteRuntime::open(path).expect("open");
+        rt.register_workflow(&wl_two_calls_info());
+        rt.register_workflow(&wl_compensation_info());
+        rt.register_workflow(&wl_failed_call_info());
+        rt.register_workflow(&wl_local_call_info());
+        rt.register_activity(&ledger_call_step_info());
+        rt.register_activity(&ledger_compensate_step_info());
+        rt.register_activity(&ledger_failing_step_info());
+        rt.register_activity(&ledger_local_step_info());
+        rt.set_write_ledger(ledger.map(Arc::new));
+        rt
+    }
+
+    /// Run `workflow` to completion. Returns its run and its history.
+    async fn run(
+        path: &std::path::Path,
+        workflow: &str,
+        ledger: Option<WriteLedgerConfig>,
+    ) -> (ExecutionId, Vec<WorkflowEvent>) {
+        let mut rt = runtime(path, ledger);
+        let exec = rt
+            .start_workflow(workflow, json!({"prompt": "summarise"}))
+            .expect("start");
+        let state = rt.run_until_blocked(exec).await.expect("run");
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let history = rt.load_history(exec).expect("history");
+        (exec, history)
+    }
+
+    fn key_rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM harvest_write_ledger_keys", [], |r| {
+            r.get(0)
+        })
+        .expect("count the keys")
+    }
+
+    /// The type and the output of each event, with no id or time.
+    fn history_shape(history: &[WorkflowEvent]) -> Vec<(String, Option<Value>)> {
+        let mut shape = Vec::new();
+        for event in history {
+            let value = serde_json::to_value(event).expect("an event encodes");
+            let kind = value["type"].as_str().unwrap_or_default().to_owned();
+            shape.push((kind, value["data"].get("output").cloned()));
+        }
+        shape
+    }
+
+    /// The digest of each value matches under the unsealed key of the run.
+    fn assert_digests(conn: &Connection, exec: ExecutionId, row: &StoredLedgerEntry, args: &str) {
+        let Some(StoredLedgerKey::Live { root_id, sealed }) =
+            load_key(conn, exec).expect("load the key")
+        else {
+            panic!("a run that digests a value has a live key");
+        };
+        assert_eq!(root_id.as_str(), "root-1");
+        let root = LedgerRoot::from_bytes(&ROOT).expect("a root");
+        let key = sealed.unseal(&root, exec);
+        let input = row.entry.input_digest.as_ref().expect("an input digest");
+        let output = row.entry.output_digest.as_ref().expect("an output digest");
+        let args_role = DigestRole::new(ROLE_TOOL_ARGS).expect("a role");
+        let result_role = DigestRole::new(ROLE_TOOL_RESULT).expect("a role");
+        assert!(key.matches(args_role, args.as_bytes(), input));
+        assert!(key.matches(result_role, CALL_RESULT.as_bytes(), output));
+        assert!(!key.matches(args_role, CALL_RESULT.as_bytes(), input));
+    }
+
+    /// The acceptance case of issue #3073: a run that does not opt in writes
+    /// no ledger row and no key, and records the same history.
+    #[tokio::test]
+    async fn no_opt_in_writes_no_ledger_row() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("wl.sqlite3");
+        let (off, off_history) = run(&path, "wl_two_calls", None).await;
+        let conn = Connection::open(&path).expect("connect");
+        assert_eq!(entries_of(&conn, off).expect("read").len(), 0);
+        assert_eq!(load_key(&conn, off).expect("load"), None);
+        assert_eq!(super::ledger_rows(&conn), 0);
+        assert_eq!(key_rows(&conn), 0);
+        drop(conn);
+
+        // The same workflow with the switch on records the same history.
+        let (_on, on_history) = run(&path, "wl_two_calls", Some(config())).await;
+        assert_eq!(
+            history_shape(&off_history),
+            history_shape(&on_history),
+            "the ledger changes no event and no activity result"
+        );
+        let conn = Connection::open(&path).expect("connect");
+        assert_eq!(super::ledger_rows(&conn), 2);
+    }
+
+    /// A history recorded before phase 5 replays strictly, and so does a
+    /// history recorded with the switch on. The ledger adds no event.
+    #[tokio::test]
+    async fn a_pre_phase_history_replays_strictly() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("wl.sqlite3");
+        let (_, before) = run(&path, "wl_two_calls", None).await;
+        let (_, after) = run(&path, "wl_two_calls", Some(config())).await;
+        let info = wl_two_calls_info();
+        for (label, history) in [("before phase 5", before), ("with the switch on", after)] {
+            let report = WorkflowReplayer::new()
+                .register_fn(info.name, info.handler)
+                .replay_from_events(history)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "replay {label} must succeed:\n{report}"
+            );
+        }
+    }
+
+    /// With the switch on, each resolved call records one row. Each digest
+    /// is an HMAC under the one key of the run.
+    #[tokio::test]
+    async fn with_the_switch_on_each_call_records_one_row() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("wl.sqlite3");
+        let (exec, _) = run(&path, "wl_two_calls", Some(config())).await;
+        let conn = Connection::open(&path).expect("connect");
+        let rows = entries_of(&conn, exec).expect("read");
+        assert_eq!(rows.len(), 2, "one row per call: {rows:?}");
+        assert_ne!(rows[0].entry.activity_id, rows[1].entry.activity_id);
+        for row in &rows {
+            assert_eq!(row.entry.execution_id, exec);
+            assert_eq!(row.entry.step, LedgerStep::Call);
+            assert_eq!(row.entry.activity_type.as_str(), "ledger_call_step");
+            assert_eq!(row.entry.attempt, 1);
+            assert_eq!(
+                row.entry.tool.as_ref().map(LedgerId::as_str),
+                Some("send_email")
+            );
+            assert_eq!(row.entry_index, 0);
+            assert!(row.export.is_none(), "the claim of #3074 stamps a row");
+        }
+        assert_digests(&conn, exec, &rows[0], &json!({"to": "alice"}).to_string());
+        assert_digests(&conn, exec, &rows[1], &json!({"to": "bob"}).to_string());
+        assert_eq!(key_rows(&conn), 1, "one key per run");
+    }
+
+    /// A local activity stores its entry with its completion event.
+    #[tokio::test]
+    async fn a_local_activity_records_its_row_with_its_completion() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("wl.sqlite3");
+        let (exec, _) = run(&path, "wl_local_call", Some(config())).await;
+        let conn = Connection::open(&path).expect("connect");
+        let rows = entries_of(&conn, exec).expect("read");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].entry.activity_type.as_str(), "ledger_local_step");
+        let args = json!({"prompt": "summarise"}).to_string();
+        assert_digests(&conn, exec, &rows[0], &args);
+    }
+
+    /// A compensation step holds codes only, so its run gets no key.
+    #[tokio::test]
+    async fn a_compensation_step_creates_no_key() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("wl.sqlite3");
+        let (exec, _) = run(&path, "wl_compensation", Some(config())).await;
+        let conn = Connection::open(&path).expect("connect");
+        let rows = entries_of(&conn, exec).expect("read");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].entry.step, LedgerStep::Compensation);
+        assert!(rows[0].entry.input_digest.is_none());
+        assert!(rows[0].entry.output_digest.is_none());
+        assert_eq!(load_key(&conn, exec).expect("load"), None);
+        assert_eq!(key_rows(&conn), 0);
+    }
+
+    /// A failed attempt drops its staged entry, as it drops its LLM calls.
+    #[tokio::test]
+    async fn a_failed_attempt_writes_no_ledger_row() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("wl.sqlite3");
+        let (exec, _) = run(&path, "wl_failed_call", Some(config())).await;
+        let conn = Connection::open(&path).expect("connect");
+        assert_eq!(entries_of(&conn, exec).expect("read").len(), 0);
+        assert_eq!(key_rows(&conn), 0);
+    }
+}

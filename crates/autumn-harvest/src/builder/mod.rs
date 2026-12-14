@@ -171,6 +171,9 @@ pub struct HarvestBuilder {
     /// optional custom deliverer.
     completion_callback_config: crate::completion_callback::CompletionCallbackBuilderConfig,
     audit_export_config: crate::audit_export::AuditExportBuilderConfig,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off.
+    write_ledger: Option<Arc<crate::write_ledger::WriteLedgerConfig>>,
     /// Retention window for request-scoped start idempotency keys (issue #808).
     /// A repeated `idempotency_key` within this window deduplicates onto the same
     /// execution; after it elapses the key is reusable. `None` uses
@@ -271,6 +274,9 @@ pub struct BuiltHarvest {
     /// implementation at runtime startup.
     completion_callback_config: crate::completion_callback::CompletionCallbackBuilderConfig,
     audit_export_config: crate::audit_export::AuditExportBuilderConfig,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off.
+    write_ledger: Option<Arc<crate::write_ledger::WriteLedgerConfig>>,
     /// When set, `into_worker_parts*` does **not** install the process-global
     /// audit-export config (issue #953).
     ///

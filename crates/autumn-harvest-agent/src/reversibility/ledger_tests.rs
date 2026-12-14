@@ -459,3 +459,133 @@ fn a_list_over_the_cap_keeps_the_first_entries_and_marks_truncation() {
     assert!(!truncated);
     assert_eq!(codes.as_slice(), &[] as &[LedgerCode]);
 }
+
+// ── Staging (issue #3073) ────────────────────────────────────────────────────
+
+mod staging {
+    use std::sync::Arc;
+
+    use autumn_harvest::context::ActivityContext;
+    use autumn_harvest::ledger_digest::LedgerRoot;
+    use autumn_harvest::write_ledger::{LedgerId, LedgerStep, OUTCOME_UNKNOWN};
+    use serde_json::json;
+
+    use super::code;
+    use crate::reversibility::ledger::{
+        WRITE_PATH_ACTIVITIES, stage_call, stage_compensation, write_ledger_config,
+    };
+    use crate::reversibility::{
+        CallRef, CompensateRequest, Compensated, CompensationStatus, OutcomeKind, Residue,
+        UnknownCause, UnknownOutcome, Violation,
+    };
+    use crate::types::{ToolCallRequest, ToolOutcome};
+
+    fn request() -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": "run-1",
+            "step": 3,
+            "call": {"id": "toolu_01ABC", "name": "send_email", "arguments": {"to": "a"}},
+        }))
+        .expect("a request")
+    }
+
+    fn ctx(enabled: bool) -> ActivityContext {
+        let config = write_ledger_config(code("root-1"), LedgerRoot::generate()).expect("config");
+        let ctx = ActivityContext::new_test().with_activity_type("agent_tool_call");
+        if enabled {
+            ctx.with_write_ledger(Some(Arc::new(config)))
+        } else {
+            ctx
+        }
+    }
+
+    #[test]
+    fn the_config_names_each_write_path_activity() {
+        let config = write_ledger_config(code("root-1"), LedgerRoot::generate()).expect("config");
+        for name in WRITE_PATH_ACTIVITIES {
+            assert!(config.is_write_activity(name), "{name}");
+        }
+        assert!(!config.is_write_activity("agent_model_turn"));
+    }
+
+    #[test]
+    fn a_run_with_no_opt_in_stages_nothing() {
+        let ctx = ctx(false);
+        stage_call(&ctx, &request(), &ToolOutcome::ok("sent"));
+        assert!(ctx.take_staged_writes().is_none());
+    }
+
+    #[test]
+    fn a_call_stages_one_entry_with_every_outcome_field() {
+        let ctx = ctx(true);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.kind = Some(OutcomeKind::Unknown);
+        outcome.unknown = Some(UnknownOutcome {
+            cause: UnknownCause::Timeout,
+            reconcilable: true,
+            attempt: 1,
+        });
+        outcome.residue = vec![Residue::Unknown; 20];
+        outcome.violations = vec![Violation::PreconditionEcho];
+        stage_call(&ctx, &request(), &outcome);
+        let staged = ctx.take_staged_writes().expect("one entry");
+        assert_eq!(staged.len(), 1);
+        assert!(staged.needs_key(), "a call digests its input and result");
+        let entries = staged.into_entries(None);
+        let entry = &entries[0];
+        assert_eq!(entry.step, LedgerStep::Call);
+        assert_eq!(entry.activity_type.as_str(), "agent_tool_call");
+        let call = entry.call.as_ref().expect("a call ref");
+        assert_eq!(call.execution_id, ctx.execution_id());
+        assert_eq!(call.step, 3);
+        assert_eq!(call.call_id.as_str(), "toolu_01ABC");
+        assert_eq!(
+            entry.tool.as_ref().map(LedgerId::as_str),
+            Some("send_email")
+        );
+        assert_eq!(entry.outcome, Some(code(OUTCOME_UNKNOWN)));
+        assert!(entry.unknown.is_some());
+        assert_eq!(entry.residue.as_slice().len(), 16);
+        assert_eq!(entry.violations.as_slice().len(), 1);
+        assert!(entry.truncated, "20 residues fill 16 slots");
+        assert!(entry.waiver.is_none(), "the activity input holds no waiver");
+    }
+
+    #[test]
+    fn a_call_id_that_fails_the_check_keeps_the_rest_of_the_entry() {
+        let ctx = ctx(true);
+        let mut request = request();
+        request.call.id = "id with spaces".to_owned();
+        stage_call(&ctx, &request, &ToolOutcome::ok("sent"));
+        let entries = ctx.take_staged_writes().expect("staged").into_entries(None);
+        assert!(entries[0].call.is_none());
+        assert_eq!(
+            entries[0].tool.as_ref().map(LedgerId::as_str),
+            Some("send_email")
+        );
+    }
+
+    #[test]
+    fn a_compensation_stages_refs_and_codes_only() {
+        let ctx = ctx(true).with_activity_type("agent_tool_compensate");
+        let exec = autumn_harvest::ExecutionId::new();
+        let request = CompensateRequest::new(
+            exec.to_string(),
+            CallRef::new(exec.to_string(), 2, "toolu_09"),
+        );
+        stage_compensation(
+            &ctx,
+            &request,
+            &Compensated::new(CompensationStatus::Restored),
+        );
+        let staged = ctx.take_staged_writes().expect("one entry");
+        assert!(!staged.needs_key(), "a compensation creates no key");
+        let entries = staged.into_entries(None);
+        assert_eq!(entries[0].step, LedgerStep::Compensation);
+        let call = entries[0].call.as_ref().expect("a call ref");
+        assert_eq!(call.execution_id, exec);
+        assert_eq!(call.step, 2);
+        let tag = entries[0].compensation.as_ref().expect("a status");
+        assert_eq!(tag.kind.as_str(), "restored");
+    }
+}

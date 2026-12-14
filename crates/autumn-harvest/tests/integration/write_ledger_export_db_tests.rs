@@ -31,7 +31,7 @@ use crate::throwaway_db::ThrowawayDb;
 /// A migrated database of its own. The container, if any, lives as long.
 struct Fixture {
     conn: AsyncPgConnection,
-    _db: ThrowawayDb,
+    db: ThrowawayDb,
     _server: Option<ContainerAsync<Postgres>>,
 }
 
@@ -43,7 +43,7 @@ async fn fixture(prefix: &str) -> Fixture {
         .expect("connect to the throwaway database");
     Fixture {
         conn,
-        _db: db,
+        db,
         _server: server,
     }
 }
@@ -625,4 +625,437 @@ async fn the_write_ledger_migration_reverts_and_applies_again() {
     )
     .await;
     assert!(err.contains("append-only"), "the guard is back: {err}");
+}
+
+// ── The opt-in writer (issue #3073) ──────────────────────────────────────────
+//
+// A real worker runs each workflow against the throwaway database. The
+// registry comes from `HarvestBuilder`, as in production. The `SQLite` twin
+// runs the same steps through `SqliteRuntime::set_write_ledger`. The module
+// reuses the worker harness of `llm_ledger_tests`, which needs `testing`.
+
+#[cfg(feature = "testing")]
+mod writer {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::builder::HarvestBuilder;
+    use autumn_harvest::ledger_digest::{DigestRole, LedgerRoot};
+    use autumn_harvest::payload_codec::PayloadCodecs;
+    use autumn_harvest::policy::RetryPolicy;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest::worker::HandlerRegistry;
+    use autumn_harvest::write_ledger::pg::{entries_of, load_key};
+    use autumn_harvest::write_ledger::{
+        LedgerId, LedgerStep, LedgerTag, OUTCOME_EFFECT, ROLE_TOOL_ARGS, ROLE_TOOL_RESULT,
+        StoredLedgerEntry, StoredLedgerKey, WriteLedgerConfig,
+    };
+    use autumn_harvest::{ActivityContext, WorkflowContext};
+    use diesel::sql_types::{Text, Uuid as SqlUuid};
+    use diesel_async::{AsyncPgConnection, RunQueryDsl};
+    use serde_json::{Value, json};
+
+    use super::{code, fixture};
+    use crate::llm_ledger_tests::{
+        activity_info, build_pool, start, unique_queue, wait_for_completed, wf_info, worker,
+    };
+
+    type BoxFut<'a> = Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>;
+
+    /// The root of the tests. A deployment holds its root outside the
+    /// database.
+    const ROOT: [u8; 32] = [0x5a; 32];
+
+    /// The tool result that each call step digests.
+    const CALL_RESULT: &str = "the mail is sent";
+
+    fn config() -> WriteLedgerConfig {
+        let root = LedgerRoot::from_bytes(&ROOT).expect("a root");
+        WriteLedgerConfig::new(code("root-1"), root)
+            .with_write_activity("ledger_call_step")
+            .expect("a code")
+    }
+
+    /// Stage one call entry with its values, when the switch is on.
+    fn stage_call(ctx: &ActivityContext, input: &Value) -> Result<(), String> {
+        let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Call) else {
+            return Ok(());
+        };
+        entry.tool = Some(LedgerId::new("send_email").map_err(|e| e.to_string())?);
+        entry.outcome = Some(code(OUTCOME_EFFECT));
+        let args = input.to_string();
+        ctx.record_write(entry, Some(args.as_bytes()), Some(CALL_RESULT.as_bytes()))
+            .map_err(|e| e.to_string())
+    }
+
+    fn ledger_call_step(ctx: &ActivityContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            stage_call(ctx, &input)?;
+            Ok(json!({"sent": true}))
+        })
+    }
+
+    fn ledger_local_step(ctx: &ActivityContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            stage_call(ctx, &input)?;
+            Ok(json!({"sent": "local"}))
+        })
+    }
+
+    /// A step that stages its entry, then commits through
+    /// `run_transactional`. The commit stores the entry.
+    fn ledger_txn_step(ctx: &ActivityContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            stage_call(ctx, &input)?;
+            ctx.run_transactional(|_conn| Box::pin(async move { Ok(json!({"sent": "txn"})) }))
+                .await
+        })
+    }
+
+    /// A compensation stages refs and codes only.
+    fn ledger_compensate_step(ctx: &ActivityContext, _input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            if let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Compensation) {
+                entry.compensation = Some(LedgerTag::new(code("restored"), None));
+                ctx.record_write(entry, None, None)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(json!({"status": "restored"}))
+        })
+    }
+
+    /// A step that stages its entry, then fails for good.
+    fn ledger_failing_step(ctx: &ActivityContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            stage_call(ctx, &input)?;
+            Err("the provider refused the write".to_string())
+        })
+    }
+
+    fn wf_two_calls(ctx: &WorkflowContext, _input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            let queue = ctx.queue_name().to_string();
+            let first = ctx
+                .execute_activity_raw("ledger_call_step", json!({"to": "alice"}), &queue)
+                .await
+                .map_err(|e| e.to_string())?;
+            let second = ctx
+                .execute_activity_raw("ledger_call_step", json!({"to": "bob"}), &queue)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!([first, second]))
+        })
+    }
+
+    fn wf_compensation(ctx: &WorkflowContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            let queue = ctx.queue_name().to_string();
+            ctx.execute_activity_raw("ledger_compensate_step", input, &queue)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn wf_failed_call(ctx: &WorkflowContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            let queue = ctx.queue_name().to_string();
+            let failed = ctx
+                .execute_activity_raw("ledger_failing_step", input, &queue)
+                .await;
+            Ok(json!(failed.is_err()))
+        })
+    }
+
+    fn wf_txn_call(ctx: &WorkflowContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            let queue = ctx.queue_name().to_string();
+            ctx.execute_activity_raw("ledger_txn_step", input, &queue)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn wf_local_call(ctx: &WorkflowContext, input: Value) -> BoxFut<'_> {
+        Box::pin(async move {
+            ctx.execute_local_activity_raw("ledger_local_step", input, None, None)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// The registry of every step, built through `HarvestBuilder`.
+    fn registry(queue: &'static str, ledger: Option<WriteLedgerConfig>) -> Arc<HandlerRegistry> {
+        let once = Some(RetryPolicy::fixed(1, Duration::ZERO));
+        let mut builder = HarvestBuilder::new()
+            .workflows(vec![
+                wf_info("wl_two_calls", wf_two_calls),
+                wf_info("wl_compensation", wf_compensation),
+                wf_info("wl_failed_call", wf_failed_call),
+                wf_info("wl_local_call", wf_local_call),
+                wf_info("wl_txn_call", wf_txn_call),
+            ])
+            .activities(vec![
+                activity_info(
+                    "ledger_call_step",
+                    queue,
+                    false,
+                    once.clone(),
+                    ledger_call_step,
+                ),
+                activity_info(
+                    "ledger_compensate_step",
+                    queue,
+                    false,
+                    once.clone(),
+                    ledger_compensate_step,
+                ),
+                activity_info(
+                    "ledger_failing_step",
+                    queue,
+                    false,
+                    once.clone(),
+                    ledger_failing_step,
+                ),
+                activity_info(
+                    "ledger_txn_step",
+                    queue,
+                    false,
+                    once.clone(),
+                    ledger_txn_step,
+                ),
+                activity_info("ledger_local_step", queue, true, once, ledger_local_step),
+            ]);
+        if let Some(ledger) = ledger {
+            builder = builder.write_ledger(ledger);
+        }
+        let (registry, _dags, _schedules, _config) = builder.build().into_worker_parts();
+        Arc::new(registry)
+    }
+
+    /// Run `workflow` to completion on a worker of `url`.
+    async fn run(
+        url: &str,
+        conn: &mut AsyncPgConnection,
+        workflow: &'static str,
+        ledger: Option<WriteLedgerConfig>,
+    ) -> ExecutionId {
+        let queue = unique_queue("wl");
+        let registry = registry(queue, ledger);
+        let pool = build_pool(url);
+        let workflow_id = format!("wl-{}", uuid::Uuid::new_v4().simple());
+        let exec = start(
+            conn,
+            &PayloadCodecs::default(),
+            workflow,
+            &workflow_id,
+            queue,
+        )
+        .await;
+        let worker = worker(queue, registry);
+        let handle = tokio::spawn({
+            let worker = Arc::clone(&worker);
+            async move { worker.run(&pool).await }
+        });
+        wait_for_completed(conn, exec).await;
+        handle.abort();
+        exec
+    }
+
+    async fn key_rows(conn: &mut AsyncPgConnection) -> i64 {
+        #[derive(diesel::QueryableByName)]
+        struct Count {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+        let row: Count = diesel::sql_query("SELECT count(*) AS n FROM harvest_write_ledger_keys")
+            .get_result(conn)
+            .await
+            .expect("count the keys");
+        row.n
+    }
+
+    /// The type and the output of each event, with no id or time.
+    async fn history_shape(
+        conn: &mut AsyncPgConnection,
+        exec: ExecutionId,
+    ) -> Vec<(String, Option<Value>)> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            event_type: String,
+            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
+            output: Option<Value>,
+        }
+        let rows: Vec<Row> = diesel::sql_query(
+            "SELECT event_type, event_data->'data'->'output' AS output FROM harvest_events \
+              WHERE workflow_exec_id = $1 ORDER BY event_id",
+        )
+        .bind::<SqlUuid, _>(exec.as_uuid())
+        .load(conn)
+        .await
+        .expect("load the history");
+        rows.into_iter().map(|r| (r.event_type, r.output)).collect()
+    }
+
+    /// The digest of each value matches under the unsealed key of the run.
+    async fn assert_digests(
+        conn: &mut AsyncPgConnection,
+        exec: ExecutionId,
+        row: &StoredLedgerEntry,
+        args: &str,
+    ) {
+        let Some(StoredLedgerKey::Live { root_id, sealed }) =
+            load_key(conn, exec).await.expect("load the key")
+        else {
+            panic!("a run that digests a value has a live key");
+        };
+        assert_eq!(root_id.as_str(), "root-1");
+        let root = LedgerRoot::from_bytes(&ROOT).expect("a root");
+        let key = sealed.unseal(&root, exec);
+        let input = row.entry.input_digest.as_ref().expect("an input digest");
+        let output = row.entry.output_digest.as_ref().expect("an output digest");
+        let args_role = DigestRole::new(ROLE_TOOL_ARGS).expect("a role");
+        let result_role = DigestRole::new(ROLE_TOOL_RESULT).expect("a role");
+        assert!(key.matches(args_role, args.as_bytes(), input));
+        assert!(key.matches(result_role, CALL_RESULT.as_bytes(), output));
+        assert!(!key.matches(args_role, CALL_RESULT.as_bytes(), input));
+    }
+
+    /// The acceptance case of issue #3073: a run that does not opt in writes
+    /// no ledger row and no key, and records the same history.
+    #[tokio::test]
+    async fn no_opt_in_writes_no_ledger_row() {
+        let mut f = fixture("wl_no_opt_in").await;
+        let url = f.db.url();
+        let off = run(&url, &mut f.conn, "wl_two_calls", None).await;
+        assert_eq!(entries_of(&mut f.conn, off).await.expect("read").len(), 0);
+        assert_eq!(load_key(&mut f.conn, off).await.expect("load"), None);
+        assert_eq!(super::ledger_rows(&mut f.conn).await, 0);
+        assert_eq!(key_rows(&mut f.conn).await, 0);
+
+        // The same workflow with the switch on records the same history.
+        let on = run(&url, &mut f.conn, "wl_two_calls", Some(config())).await;
+        assert_eq!(
+            history_shape(&mut f.conn, off).await,
+            history_shape(&mut f.conn, on).await,
+            "the ledger changes no event and no activity result"
+        );
+        assert_eq!(super::ledger_rows(&mut f.conn).await, 2);
+    }
+
+    /// A history recorded before phase 5 replays strictly, and so does a
+    /// history recorded with the switch on. The ledger adds no event.
+    #[tokio::test]
+    async fn a_pre_phase_history_replays_strictly() {
+        let mut f = fixture("wl_replay").await;
+        let url = f.db.url();
+        let before = run(&url, &mut f.conn, "wl_two_calls", None).await;
+        let after = run(&url, &mut f.conn, "wl_two_calls", Some(config())).await;
+        for (label, exec) in [("before phase 5", before), ("with the switch on", after)] {
+            let history = autumn_harvest::store::load_history(&mut f.conn, exec)
+                .await
+                .expect("load the history");
+            let report = WorkflowReplayer::new()
+                .register_fn("wl_two_calls", wf_two_calls)
+                .replay_from_events(history.events)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "replay {label} must succeed:\n{report}"
+            );
+        }
+    }
+
+    /// With the switch on, each resolved call records one row. Each digest
+    /// is an HMAC under the one key of the run.
+    #[tokio::test]
+    async fn with_the_switch_on_each_call_records_one_row() {
+        let mut f = fixture("wl_one_row_per_call").await;
+        let url = f.db.url();
+        let exec = run(&url, &mut f.conn, "wl_two_calls", Some(config())).await;
+        let rows = entries_of(&mut f.conn, exec).await.expect("read");
+        assert_eq!(rows.len(), 2, "one row per call: {rows:?}");
+        assert_ne!(rows[0].entry.activity_id, rows[1].entry.activity_id);
+        for row in &rows {
+            assert_eq!(row.entry.execution_id, exec);
+            assert_eq!(row.entry.step, LedgerStep::Call);
+            assert_eq!(row.entry.activity_type.as_str(), "ledger_call_step");
+            assert_eq!(row.entry.attempt, 1);
+            assert_eq!(
+                row.entry.tool.as_ref().map(LedgerId::as_str),
+                Some("send_email")
+            );
+            assert_eq!(row.entry_index, 0);
+            assert!(row.export.is_none(), "the claim of #3074 stamps a row");
+        }
+        assert_digests(
+            &mut f.conn,
+            exec,
+            &rows[0],
+            &json!({"to": "alice"}).to_string(),
+        )
+        .await;
+        assert_digests(
+            &mut f.conn,
+            exec,
+            &rows[1],
+            &json!({"to": "bob"}).to_string(),
+        )
+        .await;
+        assert_eq!(key_rows(&mut f.conn).await, 1, "one key per run");
+    }
+
+    /// A local activity stores its entry with its completion event.
+    #[tokio::test]
+    async fn a_local_activity_records_its_row_with_its_completion() {
+        let mut f = fixture("wl_local").await;
+        let url = f.db.url();
+        let exec = run(&url, &mut f.conn, "wl_local_call", Some(config())).await;
+        let rows = entries_of(&mut f.conn, exec).await.expect("read");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].entry.activity_type.as_str(), "ledger_local_step");
+        let args = json!({"prompt": "summarise"}).to_string();
+        assert_digests(&mut f.conn, exec, &rows[0], &args).await;
+    }
+
+    /// A transactional commit stores the entry once, in its own
+    /// transaction. The worker completion then stores no second copy.
+    #[tokio::test]
+    async fn a_transactional_commit_records_its_row_once() {
+        let mut f = fixture("wl_txn").await;
+        let url = f.db.url();
+        let exec = run(&url, &mut f.conn, "wl_txn_call", Some(config())).await;
+        let rows = entries_of(&mut f.conn, exec).await.expect("read");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].entry.activity_type.as_str(), "ledger_txn_step");
+        let args = json!({"prompt": "summarise"}).to_string();
+        assert_digests(&mut f.conn, exec, &rows[0], &args).await;
+    }
+
+    /// A compensation step holds codes only, so its run gets no key.
+    #[tokio::test]
+    async fn a_compensation_step_creates_no_key() {
+        let mut f = fixture("wl_compensation").await;
+        let url = f.db.url();
+        let exec = run(&url, &mut f.conn, "wl_compensation", Some(config())).await;
+        let rows = entries_of(&mut f.conn, exec).await.expect("read");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].entry.step, LedgerStep::Compensation);
+        assert!(rows[0].entry.input_digest.is_none());
+        assert!(rows[0].entry.output_digest.is_none());
+        assert_eq!(load_key(&mut f.conn, exec).await.expect("load"), None);
+        assert_eq!(key_rows(&mut f.conn).await, 0);
+    }
+
+    /// A failed attempt drops its staged entry, as it drops its LLM calls.
+    #[tokio::test]
+    async fn a_failed_attempt_writes_no_ledger_row() {
+        let mut f = fixture("wl_failed").await;
+        let url = f.db.url();
+        let exec = run(&url, &mut f.conn, "wl_failed_call", Some(config())).await;
+        assert_eq!(entries_of(&mut f.conn, exec).await.expect("read").len(), 0);
+        assert_eq!(key_rows(&mut f.conn).await, 0);
+    }
 }

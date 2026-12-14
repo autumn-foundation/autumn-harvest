@@ -813,8 +813,15 @@ stamp of the export claim, each `UPDATE` of a key row, and a cursor that
 moves back. Guards also refuse `INSERT OR REPLACE` over a stored row.
 `autumn_harvest_sqlite::write_ledger` holds the store, with the functions of
 its Postgres twin. `destroy_key` is the call that an erase (#2945) makes.
-Nothing writes these tables yet. The writer and the export are later steps
-of phase 5 of epic #2972, and each ships on both backends.
+
+**The write ledger writer (issue #3073).** `SqliteRuntime::set_write_ledger`
+is the opt-in switch, the twin of `HarvestBuilder::write_ledger`. The
+plugin passes the builder config to it. With the switch on, the completion
+transaction of an attempt and of a local activity stores the entries that
+the attempt staged, with keyed digests. A run that does not opt in writes
+no row. A terminal timeout or a cancel records no row yet, as on Postgres.
+The export of these rows is a later step of phase 5 of epic #2972, and it
+ships on both backends.
 
 ---
 

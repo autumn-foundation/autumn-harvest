@@ -21,6 +21,7 @@ use super::code::LedgerCode;
 use super::row::{
     LedgerRow, LedgerRowStamp, StoredLedgerEntry, StoredLedgerKey, rows_of_attempt, step_name,
 };
+use super::stage::{LedgerKeyPlan, StagedWrites, plan_key};
 use crate::error::HarvestError;
 use crate::ledger_digest::SealedLedgerKey;
 use crate::schema::{harvest_write_ledger, harvest_write_ledger_keys};
@@ -356,4 +357,59 @@ pub async fn destroy_key(
         }),
     )
     .await
+}
+
+/// Store the staged entries of one attempt, with their digests (issue
+/// #3073).
+///
+/// Call it in the transaction that completes the attempt, beside the LLM
+/// cost ledger rows. When an entry holds a value to digest, the call loads
+/// the key of the run, or creates a random one and stores it sealed. A
+/// destroyed key, or a key under a retired root, leaves each digest unset.
+///
+/// Returns the count of rows that the call added.
+///
+/// # Errors
+///
+/// The errors of [`load_key`], [`insert_key`] and [`insert_entries`].
+pub async fn insert_staged(
+    conn: &mut AsyncPgConnection,
+    staged: StagedWrites,
+) -> Result<usize, WriteLedgerStoreError> {
+    let execution = staged.execution();
+    let key = if staged.needs_key() {
+        key_of(conn, &staged, execution).await?
+    } else {
+        None
+    };
+    let entries = staged.into_entries(key.as_ref());
+    insert_entries(conn, &entries).await
+}
+
+/// The live key of `execution`, created when the run has none.
+async fn key_of(
+    conn: &mut AsyncPgConnection,
+    staged: &StagedWrites,
+    execution: ExecutionId,
+) -> Result<Option<crate::ledger_digest::LedgerKey>, WriteLedgerStoreError> {
+    let stored = load_key(conn, execution).await?;
+    match plan_key(staged.config(), execution, stored) {
+        LedgerKeyPlan::Use(key) => Ok(Some(key)),
+        LedgerKeyPlan::NoDigest(_) => Ok(None),
+        LedgerKeyPlan::Create {
+            key,
+            root_id,
+            sealed,
+        } => {
+            if insert_key(conn, execution, &root_id, &sealed).await? {
+                return Ok(Some(key));
+            }
+            // Another attempt of the run stored its key first. Use that key.
+            let stored = load_key(conn, execution).await?;
+            match plan_key(staged.config(), execution, stored) {
+                LedgerKeyPlan::Use(key) => Ok(Some(key)),
+                LedgerKeyPlan::NoDigest(_) | LedgerKeyPlan::Create { .. } => Ok(None),
+            }
+        }
+    }
 }

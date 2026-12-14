@@ -15,10 +15,10 @@
 //! operation that such an erase calls.
 
 use autumn_harvest::ExecutionId;
-use autumn_harvest::ledger_digest::SealedLedgerKey;
+use autumn_harvest::ledger_digest::{LedgerKey, SealedLedgerKey};
 use autumn_harvest::write_ledger::{
-    LedgerCode, LedgerRow, LedgerRowStamp, StoredLedgerEntry, StoredLedgerKey, WriteLedgerEntry,
-    WriteLedgerError, rows_of_attempt, step_name,
+    LedgerCode, LedgerKeyPlan, LedgerRow, LedgerRowStamp, StagedWrites, StoredLedgerEntry,
+    StoredLedgerKey, WriteLedgerEntry, WriteLedgerError, plan_key, rows_of_attempt, step_name,
 };
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use uuid::Uuid;
@@ -299,4 +299,59 @@ pub fn destroy_key(conn: &Connection, execution: ExecutionId) -> SqliteResult<bo
         .execute([&exec])?;
         Ok(deleted > 0)
     })
+}
+
+/// Store the staged entries of one attempt, with their digests (issue
+/// #3073).
+///
+/// It is the twin of `autumn_harvest::write_ledger::pg::insert_staged`. Call
+/// it in the transaction that completes the attempt, beside the LLM cost
+/// ledger rows. When an entry holds a value to digest, the call loads the key
+/// of the run, or creates a random one and stores it sealed. A destroyed key,
+/// or a key under a retired root, leaves each digest unset.
+///
+/// Returns the count of rows that the call added.
+///
+/// # Errors
+///
+/// The errors of [`load_key`], [`insert_key`] and [`insert_entries`].
+pub fn insert_staged(conn: &Connection, staged: StagedWrites) -> SqliteResult<usize> {
+    let execution = staged.execution();
+    let key = if staged.needs_key() {
+        key_of(conn, &staged, execution)?
+    } else {
+        None
+    };
+    let entries = staged.into_entries(key.as_ref());
+    insert_entries(conn, &entries)
+}
+
+/// The live key of `execution`, created when the run has none.
+///
+/// One writer holds the file, so the insert does not race. The second read
+/// keeps the rule of the Postgres twin all the same.
+fn key_of(
+    conn: &Connection,
+    staged: &StagedWrites,
+    execution: ExecutionId,
+) -> SqliteResult<Option<LedgerKey>> {
+    let stored = load_key(conn, execution)?;
+    match plan_key(staged.config(), execution, stored) {
+        LedgerKeyPlan::Use(key) => Ok(Some(key)),
+        LedgerKeyPlan::NoDigest(_) => Ok(None),
+        LedgerKeyPlan::Create {
+            key,
+            root_id,
+            sealed,
+        } => {
+            if insert_key(conn, execution, &root_id, &sealed)? {
+                return Ok(Some(key));
+            }
+            let stored = load_key(conn, execution)?;
+            match plan_key(staged.config(), execution, stored) {
+                LedgerKeyPlan::Use(key) => Ok(Some(key)),
+                LedgerKeyPlan::NoDigest(_) | LedgerKeyPlan::Create { .. } => Ok(None),
+            }
+        }
+    }
 }

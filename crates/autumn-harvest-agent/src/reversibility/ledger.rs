@@ -14,20 +14,32 @@
 //!   second value of the pair says whether entries were dropped. The caller
 //!   sets `truncated` on the entry.
 //!
+//! The write-path activities stage one entry per resolved step through
+//! [`stage_call`] and [`stage_compensation`] (issue #3073). Each reads only
+//! the activity input and its result, which `ActivityScheduled` and the
+//! completion event record. With the switch off, each returns at once.
+//!
 //! Two fields stay out on purpose. The `evidence` text of a probed basis
 //! has no run-time check, so the class carries the basis kind only (#3069).
 //! A waiver records its kind only, because history keeps no more.
 
+use autumn_harvest::ExecutionId;
+use autumn_harvest::context::ActivityContext;
+use autumn_harvest::ledger_digest::LedgerRoot;
 use autumn_harvest::write_ledger::{
-    LedgerClass, LedgerCode, LedgerCodes, LedgerTag, LedgerTags, LedgerUnknown, MAX_LEDGER_TAGS,
+    LedgerCallRef, LedgerClass, LedgerCode, LedgerCodes, LedgerId, LedgerStep, LedgerTag,
+    LedgerTags, LedgerUnknown, MAX_LEDGER_TAGS, WriteLedgerConfig, WriteLedgerError,
 };
 
 use super::class::{Basis, CallClass, Residue, Reversibility};
+use super::compensate::{CompensateRequest, Compensated};
 use super::effect::Violation;
 use super::undo::CompensationStatus;
+use super::undo_signal::CallRef;
 use super::waiver::Waiver;
 use super::wire::{IrreversibleEffect, OutcomeKind, UnknownCause, UnknownOutcome};
 use crate::tool::ToolEffect;
+use crate::types::{ToolCallRequest, ToolOutcome};
 
 static READ_ONLY: LedgerCode = LedgerCode::from_static("read_only");
 static INTERNAL: LedgerCode = LedgerCode::from_static("internal");
@@ -279,4 +291,109 @@ fn bounded_tags(tags: Vec<LedgerTag>, source_len: usize) -> (LedgerTags, bool) {
 /// The checked code of a tool, or `None` when it fails the check.
 fn checked(code: Option<&str>) -> Option<LedgerCode> {
     code.and_then(|text| LedgerCode::new(text).ok())
+}
+
+/// The write-path activities of the agent (issue #3073).
+///
+/// Each one stages one ledger entry per resolved step. The engine matches a
+/// timeout or a cancel against these names. [`write_ledger_config`] names
+/// them all.
+pub const WRITE_PATH_ACTIVITIES: [&str; 4] = [
+    "agent_tool_call",
+    "agent_tool_effect",
+    "agent_tool_reconcile",
+    "agent_tool_compensate",
+];
+
+/// A write ledger config that seals each key under `root`, named
+/// `root_id`, and names [`WRITE_PATH_ACTIVITIES`].
+///
+/// Pass it to `HarvestBuilder::write_ledger` on Postgres, or to
+/// `SqliteRuntime::set_write_ledger` on `SQLite`.
+///
+/// # Errors
+///
+/// [`WriteLedgerError`] when an activity name is not a ledger code. Each
+/// name is a fixed code, so this does not happen.
+pub fn write_ledger_config(
+    root_id: LedgerCode,
+    root: LedgerRoot,
+) -> Result<WriteLedgerConfig, WriteLedgerError> {
+    let mut config = WriteLedgerConfig::new(root_id, root);
+    for name in WRITE_PATH_ACTIVITIES {
+        config = config.with_write_activity(name)?;
+    }
+    Ok(config)
+}
+
+/// Stage the ledger entry of one resolved call (issue #3073).
+///
+/// The entry holds the call ref, the tool, the outcome kind and the unknown
+/// facts. It also holds the class, the residue, the irreversible effects and
+/// the violations of `outcome`. The engine digests the tool input and the tool
+/// result at commit. A list over the cap sets `truncated`.
+///
+/// The waiver field stays unset. The model turn records the waiver, and
+/// the activity input does not carry it.
+///
+/// With the switch off, the call does nothing. A refused entry is logged
+/// and dropped, so the ledger never changes the result of the call.
+pub fn stage_call(ctx: &ActivityContext, request: &ToolCallRequest, outcome: &ToolOutcome) {
+    let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Call) else {
+        return;
+    };
+    entry.call = call_ref(ctx.execution_id(), request.step, &request.call.id);
+    entry.tool = LedgerId::new(&request.call.name).ok();
+    entry.outcome = outcome.kind.map(|kind| outcome_code(kind).clone());
+    entry.unknown = outcome.unknown.as_ref().map(ledger_unknown);
+    entry.class = outcome.class.as_ref().map(ledger_class);
+    let (residue, residue_cut) = residue_tags(&outcome.residue);
+    let (irreversible, effects_cut) = effect_tags(&outcome.irreversible);
+    let (violations, violations_cut) = violation_codes(&outcome.violations);
+    entry.residue = residue;
+    entry.irreversible = irreversible;
+    entry.violations = violations;
+    entry.truncated = residue_cut || effects_cut || violations_cut;
+    let input = serde_json::to_vec(&request.call.arguments).ok();
+    let recorded = ctx.record_write(entry, input.as_deref(), Some(outcome.content.as_bytes()));
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "the write ledger refused the entry of a call");
+    }
+}
+
+/// Stage the ledger entry of one compensation (issue #3073).
+///
+/// The entry holds refs and codes only: the compensated call and the
+/// status code. It carries no digest, so a compensation run never creates
+/// a key (record section 5.3).
+///
+/// With the switch off, the call does nothing. A refused entry is logged
+/// and dropped, so the ledger never changes the result of the compensation.
+pub fn stage_compensation(
+    ctx: &ActivityContext,
+    request: &CompensateRequest,
+    result: &Compensated,
+) {
+    let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Compensation) else {
+        return;
+    };
+    entry.call = compensated_ref(&request.call);
+    entry.compensation = Some(compensation_tag(&result.status));
+    if let Err(error) = ctx.record_write(entry, None, None) {
+        tracing::warn!(%error, "the write ledger refused the entry of a compensation");
+    }
+}
+
+/// The ledger ref of the call `call_id` at `step` of `execution`, or `None`
+/// when the provider id fails the id check.
+fn call_ref(execution: ExecutionId, step: u32, call_id: &str) -> Option<LedgerCallRef> {
+    let id = LedgerId::new(call_id).ok()?;
+    Some(LedgerCallRef::new(execution, step, id))
+}
+
+/// The ledger ref of a compensated call, or `None` when a ref fails its
+/// check.
+fn compensated_ref(call: &CallRef) -> Option<LedgerCallRef> {
+    let execution = call.exec.parse::<ExecutionId>().ok()?;
+    call_ref(execution, call.step, &call.call_id)
 }

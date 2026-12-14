@@ -222,6 +222,15 @@ impl BuiltHarvest {
         &self.completion_callback_config
     }
 
+    /// The write ledger switch, or `None` when it is off (issue #3073).
+    ///
+    /// The `SQLite` plugin reads it into its runtime, so both backends run
+    /// the same switch.
+    #[must_use]
+    pub fn write_ledger(&self) -> Option<Arc<crate::write_ledger::WriteLedgerConfig>> {
+        self.write_ledger.clone()
+    }
+
     /// Resolved builder-wide audit-export configuration (issue #953).
     #[must_use]
     pub const fn audit_export_config(&self) -> &crate::audit_export::AuditExportBuilderConfig {
@@ -349,6 +358,7 @@ impl BuiltHarvest {
         )
         .with_payload_offloader(self.payload_offloader.clone())
         .with_payload_codecs(self.payload_codecs.clone())
+        .with_write_ledger(self.write_ledger.clone())
         .with_activity_interceptors(self.activity_interceptors.clone())
         .with_activity_defaults(
             self.worker_config.default_activity_retry_policy.clone(),
@@ -456,6 +466,7 @@ impl BuiltHarvest {
         )
         .with_payload_offloader(self.payload_offloader.clone())
         .with_payload_codecs(self.payload_codecs.clone())
+        .with_write_ledger(self.write_ledger.clone())
         .with_activity_interceptors(self.activity_interceptors.clone())
         .with_activity_defaults(
             self.worker_config.default_activity_retry_policy.clone(),
