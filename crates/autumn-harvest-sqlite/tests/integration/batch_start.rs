@@ -331,6 +331,34 @@ async fn a_throttled_item_past_the_burst_is_deferred() {
     assert_eq!(rt.pending_starts().unwrap().len(), 1);
 }
 
+// A deferred item keeps its batch source. The throttle fire marks the run
+// that it starts, as the Postgres plugin stores the source with the held
+// start.
+#[tokio::test]
+async fn a_deferred_item_keeps_its_batch_source_when_it_fires() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let report = rt
+        .batch_start(&request(
+            vec![
+                item("hourly", Some("h1"), json!(1)),
+                item("hourly", Some("h2"), json!(2)),
+            ],
+            false,
+        ))
+        .unwrap();
+    assert_eq!(results(report)[1].status, BatchStartItemStatus::Deferred);
+
+    rt.set_clock(|| jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2));
+    rt.run_until_idle().await.unwrap();
+
+    let exec = rt.newest_run_of_key("hourly", "h2").unwrap().unwrap();
+    assert_eq!(
+        start_source(&path, &exec.to_string()).as_deref(),
+        Some("batch")
+    );
+}
+
 // A debounced item with an id may attach to its run. A fresh start must go
 // through the debounce, so the batch rejects it with the Postgres text.
 #[tokio::test]
