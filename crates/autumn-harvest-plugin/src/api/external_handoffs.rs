@@ -305,8 +305,8 @@ fn unavailable_shards_summary(shards: &[UnavailableShard]) -> String {
 
 /// The handoff filters of a raw list query, parsed as on Postgres.
 ///
-/// The SQLite plugin reads the same query keys with this parser, so a key
-/// cannot mean one thing on one backend and another thing on the other.
+/// The SQLite plugin reads the same query keys with this parser. So a key
+/// has the same meaning on both backends.
 #[cfg(feature = "sqlite")]
 pub fn parse_external_handoff_query(
     raw_query: Option<&str>,

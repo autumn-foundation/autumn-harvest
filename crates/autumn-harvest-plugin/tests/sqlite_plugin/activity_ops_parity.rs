@@ -6,8 +6,8 @@
 //! `external_handoffs_integration.rs` and the retry-now route.
 //!
 //! A fail-now needs a `RUNNING` task. A body holds the driver while it
-//! runs, so a test holds the activity type, then marks its task `RUNNING`
-//! in the Harvest file, as the Postgres tests seed one.
+//! runs. So a test holds the activity type. Then it marks its task
+//! `RUNNING` in the Harvest file, as the Postgres tests seed one.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
