@@ -707,3 +707,114 @@ async fn the_herd_report_finds_schedules_that_fire_together() {
     assert_eq!(report["spot_count"], 0, "{report}");
     assert_eq!(report["inactive"][0]["name"], "tock");
 }
+
+/// The run history route lists the runs of a schedule in the Postgres
+/// shape, with their origin and slot. The summary counts the scheduled
+/// runs only. One file is one shard, so the answer is complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_history_route_lists_each_run_with_its_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", every_second());
+    let id = schedule_id(&client).await;
+    let path = format!("/harvest/admin/schedules/{id}/runs");
+
+    let body = eventually(&client, &path, |status, body| {
+        status == 200 && body["runs"].as_array().is_some_and(|runs| !runs.is_empty())
+    })
+    .await;
+    assert_eq!(body["schedule_id"], id.as_str(), "{body}");
+    assert_eq!(body["status"], "complete");
+    assert_eq!(body["limit"], 20);
+    assert_eq!(
+        body["shards"],
+        json!([{ "shard_id": 0, "status": "inspected", "error": null }])
+    );
+    assert!(body.get("next_run_at").is_some(), "{body}");
+    let run = &body["runs"][0];
+    assert_eq!(run["origin"], "scheduled", "{body}");
+    assert!(run["nominal_fire_time"].is_string(), "{run}");
+    for field in [
+        "execution_id",
+        "started_at",
+        "state",
+        "outcome",
+        "completed_at",
+        "error",
+    ] {
+        assert!(run.get(field).is_some(), "{field}: {run}");
+    }
+    assert!(body["summary"]["total"].as_i64().unwrap() >= 1, "{body}");
+    assert_eq!(body["summary"]["summary_complete"], true);
+
+    client
+        .post(&format!("/harvest/admin/schedules/{id}/trigger"))
+        .send()
+        .await
+        .assert_ok();
+    let manual: Value = client
+        .get(&format!("{path}?origin=manual_trigger"))
+        .send()
+        .await
+        .json();
+    let runs = manual["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{manual}");
+    assert_eq!(runs[0]["origin"], "manual_trigger");
+    assert_eq!(runs[0]["nominal_fire_time"], Value::Null);
+
+    let page: Value = client.get(&format!("{path}?limit=1")).send().await.json();
+    assert_eq!(page["runs"].as_array().unwrap().len(), 1, "{page}");
+    let cursor = page["next_cursor"].as_str().expect("a next page");
+    let next: Value = client
+        .get(&format!("{path}?limit=1&cursor={}", urlencode(cursor)))
+        .send()
+        .await
+        .json();
+    assert_ne!(
+        next["runs"][0]["execution_id"],
+        page["runs"][0]["execution_id"]
+    );
+
+    for query in ["state=BOGUS", "origin=elsewhere", "limit=0", "since=soon"] {
+        client
+            .get(&format!("{path}?{query}"))
+            .send()
+            .await
+            .assert_status(400);
+    }
+    client
+        .get(&format!(
+            "/harvest/admin/schedules/{}/runs",
+            uuid::Uuid::new_v4()
+        ))
+        .send()
+        .await
+        .assert_status(404);
+    client
+        .get("/harvest/admin/schedules/not-a-uuid/runs")
+        .send()
+        .await
+        .assert_status(400);
+}
+
+/// Percent-encode the characters of a cursor that a query string reserves.
+fn urlencode(raw: &str) -> String {
+    raw.replace('%', "%25")
+        .replace('+', "%2B")
+        .replace('|', "%7C")
+        .replace(':', "%3A")
+}
+
+/// Outside `dev`, the run history route needs harvest admin, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anonymous_run_history_read_outside_dev_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "test", base());
+    client
+        .get(&format!(
+            "/harvest/admin/schedules/{}/runs",
+            uuid::Uuid::new_v4()
+        ))
+        .send()
+        .await
+        .assert_status(401);
+}
