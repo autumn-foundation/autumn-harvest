@@ -65,6 +65,7 @@ mod review_fixes_48d54b2;
 mod runtime_robustness;
 mod schedule_admin;
 mod schedule_fields;
+mod schedule_override_fields;
 mod schedule_override_fixture;
 mod schedule_overrides;
 mod schedules;
