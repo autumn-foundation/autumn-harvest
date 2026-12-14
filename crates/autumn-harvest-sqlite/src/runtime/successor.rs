@@ -70,9 +70,9 @@ impl SqliteRuntime {
     /// The successor of `exec`, or the message that fails `exec`.
     ///
     /// `new_workflow_type` is the type that the command names. The checks
-    /// are the Postgres ones, in the same order: a blank name, a DAG, an
-    /// unregistered type, the key of the target type, the input cap of the
-    /// target type and the quota key.
+    /// are the Postgres ones, in the same order. They refuse a blank name, a
+    /// DAG and an unregistered type. Then they check the key of the target
+    /// type, its input cap and its quota key.
     pub(super) fn successor_verdict(
         &self,
         exec: ExecutionId,
