@@ -406,9 +406,8 @@ impl SqliteRuntime {
                 Ok(outcome) => {
                     return Ok(BatchStartReport::Rejected {
                         message: format!(
-                            "atomic batch aborted: item {} has an existing execution for \
-                             workflow_id '{}'",
-                            index, workflow_id
+                            "atomic batch aborted: item {index} has an existing execution \
+                             for workflow_id '{workflow_id}'"
                         ),
                         rejected: vec![duplicate(index, &workflow_id, outcome.exec_id)],
                     });
