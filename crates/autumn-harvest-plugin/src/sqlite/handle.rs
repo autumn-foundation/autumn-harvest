@@ -9,8 +9,8 @@ use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
 use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowResult, WorkflowResultState};
 use autumn_harvest_sqlite::{
     Admission, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
-    HistoryFilter, HistoryPage, SignalDelivery, SignalWithStartOutcome, SqliteError, SqliteReader,
-    StartOptions, StartOutcome,
+    HistoryFilter, HistoryPage, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
+    SignalWithStartOutcome, SqliteError, SqliteReader, StartOptions, StartOutcome,
 };
 use autumn_web::AppState;
 use autumn_web::error::AutumnError;
@@ -593,6 +593,47 @@ impl HarvestSqlite {
                 reason,
                 reply,
             })
+            .await??)
+    }
+
+    /// Pause a run, as `SqliteRuntime::pause_workflow` does.
+    ///
+    /// A paused run runs no cycle until a resume. A repeat call answers with
+    /// `newly_paused: false` and the first provenance.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal, such as a terminal run or a reason
+    /// that is too long, or [`HarvestSqliteError::Stopped`].
+    pub async fn pause_workflow(
+        &self,
+        exec: ExecutionId,
+        reason: Option<&str>,
+        actor: &str,
+    ) -> Result<PausedWorkflowExecution, HarvestSqliteError> {
+        let reason = reason.map(ToOwned::to_owned);
+        let actor = actor.to_owned();
+        Ok(self
+            .run(move |runtime| runtime.pause_workflow(exec, reason.as_deref(), &actor))
+            .await??)
+    }
+
+    /// Resume a paused run, as `SqliteRuntime::resume_workflow` does.
+    ///
+    /// A run that is not paused answers with `newly_resumed: false` and its
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn resume_workflow(
+        &self,
+        exec: ExecutionId,
+        actor: &str,
+    ) -> Result<ResumedWorkflowExecution, HarvestSqliteError> {
+        let actor = actor.to_owned();
+        Ok(self
+            .run(move |runtime| runtime.resume_workflow(exec, &actor))
             .await??)
     }
 

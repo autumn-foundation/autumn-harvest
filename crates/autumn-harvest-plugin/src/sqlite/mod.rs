@@ -72,8 +72,8 @@ pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 pub use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, BatchAdmission, DebounceAdmission, ExecutionDescription,
     ExecutionFilter, ExecutionPage, ExecutionSummary, HistoryFilter, HistoryPage, ListCursor,
-    PagedEvent, SignalDelivery, SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome,
-    Stored, ThrottleAdmission,
+    PagedEvent, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
+    SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome, Stored, ThrottleAdmission,
 };
 
 use crate::api::HarvestApiState;
