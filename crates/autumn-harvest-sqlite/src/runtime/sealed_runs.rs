@@ -26,12 +26,21 @@ BEGIN
 END;";
 
 /// Take the runs sealed since the last call.
+///
+/// Most calls find the table empty. A `DELETE` opens a write transaction on
+/// the `TEMP` database even then, and SQLite builds a new page cache for it.
+/// So the drain reads first, and deletes only when it read a row.
 pub(super) fn drain(conn: &Connection) -> SqliteResult<Vec<ExecutionId>> {
-    let mut stmt = conn.prepare_cached("DELETE FROM temp.harvest_sealed_runs RETURNING exec_id")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT exec_id FROM temp.harvest_sealed_runs ORDER BY rowid")?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?.parse().map_err(|_| SqliteError::corrupt("exec_id"))?);
+    }
+    if !out.is_empty() {
+        conn.prepare_cached("DELETE FROM temp.harvest_sealed_runs")?
+            .execute([])?;
     }
     Ok(out)
 }

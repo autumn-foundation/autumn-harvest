@@ -88,3 +88,50 @@ Self cost inside the drain (toggle-collect, M=200):
 | `pthread_mutex_lock` | 778,924 | 3.57% |
 
 None of this work is needed when the table is empty.
+
+## Change
+
+The drain reads the table with a `SELECT`, which opens only a read
+transaction. It runs `DELETE FROM temp.harvest_sealed_runs` only when it
+read a row. A plain `DELETE` with no `WHERE` clears the table in one pass.
+The rows come back in `rowid` order, as `RETURNING` gave them.
+
+A seal that rolls back still leaves no row, and each seal is still drained
+once. Three unit tests in `sealed_runs.rs` lock that behavior. They pass
+before and after the change.
+
+## After
+
+Same harnesses, same machine, same session.
+
+| Harness | `Ir` before | `Ir` after | Delta |
+| ------- | ----------: | ---------: | ----: |
+| throughput, M=100, memory | 207,821,694 | 200,387,654 | -3.58% |
+| throughput, M=200, memory | 404,676,759 | 390,141,802 | -3.59% |
+| throughput, M=400, memory | 803,282,134 | 774,237,829 | -3.62% |
+| throughput, M=200, file (WAL) | 419,313,677 | 404,323,545 | -3.57% |
+| drive, N=100 | 67,134,271 | 65,429,148 | -2.54% |
+
+The drain itself falls from 21,852,056 to 7,153,229 `Ir` at M=200
+(-67.27%). An empty call now costs about 3,400 `Ir`. The 200 calls that
+find a row still pay for the rollback journal of their `DELETE`.
+
+`dhat`, whole process:
+
+| Harness | Bytes before | Bytes after | Delta | Blocks before | Blocks after | Delta |
+| ------- | -----------: | ----------: | ----: | ------------: | -----------: | ----: |
+| throughput, M=200 | 235,653,954 | 137,087,502 | -41.83% | 267,721 | 260,079 | -2.85% |
+| drive, N=100 | 27,050,158 | 16,969,301 | -37.27% | 43,163 | 42,350 | -1.88% |
+
+The bytes clear the 10% allocation floor. The instruction delta is under
+the 5% floor on its own. Peak heap does not change: the page cache was
+freed at the end of each call.
+
+## Not done
+
+- A Rust-side flag set by a user function in the trigger would skip the
+  `SELECT` as well. It needs the `functions` feature of `rusqlite`, and a
+  flag does not roll back with a seal.
+- A high-water `rowid` would skip most `DELETE`s. SQLite reuses the largest
+  `rowid` after a rollback, so a drain inside an open transaction could miss
+  a later seal.
