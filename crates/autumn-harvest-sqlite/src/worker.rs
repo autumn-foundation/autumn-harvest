@@ -1502,6 +1502,11 @@ impl SignalIngest {
 ///
 /// A completion also writes `llm_calls` to the cost ledger in the same
 /// transaction (issue #2275). Any other outcome drops them.
+///
+/// A task that is no longer `RUNNING` at its claimed attempt writes nothing,
+/// and the call returns `false`. An operator fail-now while the body ran has
+/// then recorded the one terminal event. The session steps call
+/// [`finalize_within_tx`] directly, because no body runs before them.
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_activity_result(
     conn: &mut Connection,
@@ -1514,6 +1519,11 @@ pub fn finalize_activity_result(
     llm_calls: &[LlmCall],
 ) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
+    // A result whose claim is lost writes nothing, not even its attempt row.
+    // An operator fail-now has then recorded the one terminal event.
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(false);
+    }
     let produced = finalize_within_tx(
         &tx,
         exec_id,
@@ -1931,6 +1941,11 @@ pub fn finalize_activity_timeout(
     timeout_type: TimeoutType,
 ) -> SqliteResult<()> {
     let tx = conn.transaction()?;
+    // A timeout of a lost claim writes nothing, as in
+    // [`finalize_activity_result`].
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(());
+    }
     finalize_timeout_within_tx(&tx, exec_id, task, timeout_type)?;
     tx.commit()?;
     Ok(())
@@ -1989,6 +2004,11 @@ pub fn finalize_heartbeat_timeout(
     failure_now: i64,
 ) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
+    // A silent attempt of a lost claim writes nothing, as in
+    // [`finalize_activity_result`].
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(false);
+    }
     let error = heartbeat_timeout_error(&task.name);
     let attempt_num = task.attempt + 1;
     store::record_attempt(&tx, exec_id, &task.name, attempt_num, &Err(error.clone()))?;
@@ -2758,6 +2778,10 @@ mod tests {
         )
         .unwrap();
         assert!(!retried, "the first failure retries");
+        // The retry is claimed again at its next attempt.
+        conn.execute("UPDATE harvest_tasks SET state = 'RUNNING'", [])
+            .unwrap();
+        let task = ClaimedTask { attempt: 1, ..task };
         let terminal = super::finalize_activity_result(
             &mut conn,
             exec,

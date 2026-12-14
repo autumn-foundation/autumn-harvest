@@ -34,6 +34,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_tasks SET state = 'CANCELLED', last_error = ?4 WHERE exec_id = ?1 AND activity_id ...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
 
+## `claim_is_current`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS(SELECT 1 FROM harvest_tasks WHERE task_id = ?1 AND state = 'RUNNING' AND attempt = ?2)` | `harvest_tasks`: Search on `sqlite_autoindex_harvest_tasks_1` |
+
 ## `claim_next_ready_task_tx`
 
 Statements: 2. Backend: SQLite. Tables with no usable index: none.

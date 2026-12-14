@@ -3,11 +3,13 @@
 //! Each call keeps the rules of the Postgres `force_retry_activity_now` and
 //! `force_fail_activity`.
 
-use autumn_harvest::ExecutionId;
+use autumn_harvest::failure::{self, IntoActivityErrorString};
+use autumn_harvest::{ActivityExecId, ExecutionId, WorkflowEvent};
 use jiff::Timestamp;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::store;
 
 use super::SqliteRuntime;
 
@@ -45,24 +47,83 @@ pub struct ForceFailActivityOutcome {
 }
 
 impl SqliteRuntime {
-    /// Make a backing-off activity task ready to run now.
+    /// Make a backing-off activity task ready to run now, as the Postgres
+    /// `force_retry_activity_now` does.
+    ///
+    /// A backing-off task is a `PENDING` row whose `run_at` is in the future.
+    /// The call moves `run_at` to now. It changes no other column, so the
+    /// attempt count stays. It writes no event: the forced attempt records
+    /// the events that a natural retry records. A task that can already run
+    /// is an idempotent no-op with `already_eligible` set.
+    ///
+    /// A hold, a rate limit or a concurrency cap can still defer the claim.
+    /// The call does not bypass them, as on Postgres.
     ///
     /// # Errors
     ///
-    /// Returns an error.
+    /// - [`SqliteError::ActivityTaskNotFound`] when `exec` has no task
+    ///   `task_id`.
+    /// - [`SqliteError::ActivityTaskConflict`] when the task is not
+    ///   `PENDING`.
+    /// - A persistence error.
     pub fn retry_activity_now(
         &mut self,
-        _exec: ExecutionId,
-        _task_id: uuid::Uuid,
+        exec: ExecutionId,
+        task_id: uuid::Uuid,
     ) -> SqliteResult<RetryActivityNowOutcome> {
-        Err(SqliteError::ActivityTaskConflict("retry-now".to_owned()))
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let row = load_task(&tx, exec, task_id)?;
+        if row.state != "PENDING" {
+            return Err(SqliteError::ActivityTaskConflict(format!(
+                "activity task {task_id} is in state '{}', not PENDING \u{2014} \
+                 only backing-off (PENDING) tasks can be force-retried",
+                row.state
+            )));
+        }
+        let already_eligible = row.run_at <= now;
+        if !already_eligible {
+            advance_task(&tx, task_id, now)?;
+        }
+        tx.commit()?;
+        let run_at = if already_eligible { row.run_at } else { now };
+        Ok(RetryActivityNowOutcome {
+            task_id,
+            queue_name: row.queue,
+            scheduled_at: autumn_harvest::time::from_millisecond_clamped(run_at),
+            advanced: !already_eligible,
+            already_eligible,
+        })
     }
 
-    /// Fail one running activity task now.
+    /// Fail one running activity task now, as the Postgres
+    /// `force_fail_activity` does.
+    ///
+    /// One transaction appends `ActivityFailed` with the
+    /// `OperatorForceFailed` error type and marks the task `FAILED`. The
+    /// failure is non-retryable, so each remaining retry is skipped. The
+    /// next drive of the run reads it, and the workflow takes its own
+    /// failure path. The run is not terminated.
+    ///
+    /// A late result of the body writes nothing. The finalize of the drain
+    /// checks that the task is still `RUNNING` at its claimed attempt.
+    ///
+    /// A repeat call on a forced task is an idempotent no-op with
+    /// `already_forced` set, even after the run ended. A pause does not
+    /// block the call.
+    ///
+    /// A body holds the runtime while it runs. So a call through the runtime
+    /// sees a `RUNNING` task only when another writer marked it.
     ///
     /// # Errors
     ///
-    /// Returns an error.
+    /// - [`SqliteError::ExecutionNotFound`] for an unknown run.
+    /// - [`SqliteError::ActivityTaskNotFound`] when `exec` has no task
+    ///   `task_id`.
+    /// - [`SqliteError::ActivityTaskConflict`] when the run has ended, when
+    ///   the task is not `RUNNING`, or when the history already holds a
+    ///   terminal event of the activity.
+    /// - A persistence error.
     pub fn fail_activity_now(
         &mut self,
         exec: ExecutionId,
@@ -76,14 +137,151 @@ impl SqliteRuntime {
     }
 }
 
+/// The columns of one task row that a retry-now or a fail-now reads.
+struct TaskRow {
+    name: String,
+    activity_id: String,
+    queue: String,
+    state: String,
+    attempt: u32,
+    run_at: i64,
+    last_error: Option<String>,
+}
+
+/// The task `task_id` of `exec`, or [`SqliteError::ActivityTaskNotFound`].
+fn load_task(conn: &Connection, exec: ExecutionId, task_id: uuid::Uuid) -> SqliteResult<TaskRow> {
+    conn.prepare_cached(
+        "SELECT name, activity_id, queue, state, attempt, run_at, last_error \
+         FROM harvest_tasks WHERE task_id = ?1 AND exec_id = ?2",
+    )?
+    .query_row(params![task_id.to_string(), exec.to_string()], |row| {
+        Ok(TaskRow {
+            name: row.get(0)?,
+            activity_id: row.get(1)?,
+            queue: row.get(2)?,
+            state: row.get(3)?,
+            attempt: row.get(4)?,
+            run_at: row.get(5)?,
+            last_error: row.get(6)?,
+        })
+    })
+    .optional()?
+    .ok_or(SqliteError::ActivityTaskNotFound {
+        execution_id: exec,
+        task_id,
+    })
+}
+
+/// Move the `PENDING` task `task_id` to `now`.
+fn advance_task(conn: &Connection, task_id: uuid::Uuid, now: i64) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET run_at = ?2 WHERE task_id = ?1 AND state = 'PENDING'",
+    )?
+    .execute(params![task_id.to_string(), now])?;
+    Ok(())
+}
+
+/// Mark the `RUNNING` task `task_id` `FAILED` with the stored `envelope`.
+fn fail_task(conn: &Connection, task_id: uuid::Uuid, envelope: &str) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'FAILED', last_error = ?2 \
+         WHERE task_id = ?1 AND state = 'RUNNING'",
+    )?
+    .execute(params![task_id.to_string(), envelope])?;
+    Ok(())
+}
+
+/// Whether the stored `last_error` is the envelope of an operator force-fail.
+fn is_forced(state: &str, last_error: Option<&str>) -> bool {
+    state == "FAILED"
+        && last_error
+            .and_then(failure::parse_typed_payload)
+            .is_some_and(|f| f.error_type == failure::ERROR_TYPE_OPERATOR_FORCE_FAILED)
+}
+
+/// Whether `history` holds a terminal event of `activity_id`.
+fn has_terminal_event(history: &[WorkflowEvent], activity_id: ActivityExecId) -> bool {
+    history.iter().any(|event| {
+        matches!(
+            event,
+            WorkflowEvent::ActivityCompleted { activity_id: id, .. }
+                | WorkflowEvent::ActivityFailed { activity_id: id, .. }
+                | WorkflowEvent::ActivityTimedOut { activity_id: id, .. }
+                if *id == activity_id
+        )
+    })
+}
+
 /// Fail the `RUNNING` task `task_id` of `exec`, in the caller's transaction.
+///
+/// The checks run in the Postgres order. An unknown run, then an unknown
+/// task, then the idempotent repeat, then the terminal run, then the task
+/// state, then the history.
 fn force_fail(
-    _conn: &Connection,
-    _exec: ExecutionId,
-    _task_id: uuid::Uuid,
-    _reason: Option<&str>,
+    conn: &Connection,
+    exec: ExecutionId,
+    task_id: uuid::Uuid,
+    reason: Option<&str>,
 ) -> SqliteResult<ForceFailActivityOutcome> {
-    Err(SqliteError::ActivityTaskConflict("fail-now".to_owned()))
+    let run_state = store::execution_state(conn, exec)?;
+    let task = load_task(conn, exec, task_id)?;
+    // The repeat check comes before the terminal check. A retry after a lost
+    // response then stays a no-op once the woken run has ended.
+    if is_forced(&task.state, task.last_error.as_deref()) {
+        return Ok(ForceFailActivityOutcome {
+            task_id,
+            queue_name: task.queue,
+            activity_name: task.name,
+            forced: false,
+            already_forced: true,
+        });
+    }
+    if !crate::pause::is_live(&run_state) {
+        return Err(SqliteError::ActivityTaskConflict(format!(
+            "workflow execution {exec} is already terminal ({run_state}); \
+             its activities cannot be force-failed"
+        )));
+    }
+    if task.state != "RUNNING" {
+        return Err(SqliteError::ActivityTaskConflict(format!(
+            "activity task {task_id} is in state '{}', not RUNNING \u{2014} only \
+             in-flight (RUNNING) activity tasks can be force-failed",
+            task.state
+        )));
+    }
+    let activity_id: ActivityExecId = task
+        .activity_id
+        .parse()
+        .map_err(|_| SqliteError::corrupt("harvest_tasks.activity_id"))?;
+    if has_terminal_event(&store::load_history(conn, exec)?, activity_id) {
+        return Err(SqliteError::ActivityTaskConflict(format!(
+            "activity '{}' (task {task_id}) already has a terminal \
+             event recorded in history; refusing to append a second terminal event",
+            task.name
+        )));
+    }
+    let envelope = failure::ActivityFailure::operator_force_failed(reason).into_error_payload();
+    let parsed = failure::parse_error_payload_full(&envelope);
+    store::append_event(
+        conn,
+        exec,
+        &WorkflowEvent::ActivityFailed {
+            activity_id,
+            error: parsed.message,
+            attempt: task.attempt.saturating_add(1),
+            error_type: parsed.error_type,
+            non_retryable: parsed.non_retryable,
+            details: parsed.details,
+        },
+    )?;
+    fail_task(conn, task_id, &envelope)?;
+    Ok(ForceFailActivityOutcome {
+        task_id,
+        queue_name: task.queue,
+        activity_name: task.name,
+        forced: true,
+        already_forced: false,
+    })
 }
 
 #[cfg(test)]

@@ -700,6 +700,20 @@ pub fn finish_task(conn: &Connection, task_id: &str) -> SqliteResult<()> {
     Ok(())
 }
 
+/// Whether `task_id` is still `RUNNING` at the claimed `attempt`.
+///
+/// A finalize reads it first. An operator fail-now moves a running task to
+/// `FAILED` while its body runs. The late result of that body then writes
+/// nothing, as a late result on Postgres finds its claim lost.
+pub fn claim_is_current(conn: &Connection, task_id: &str, attempt: u32) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM harvest_tasks \
+             WHERE task_id = ?1 AND state = 'RUNNING' AND attempt = ?2)",
+        )?
+        .query_row(params![task_id, attempt], |row| row.get(0))?)
+}
+
 /// The stored `state` of a task by id (used by the atomicity tests).
 #[cfg(test)]
 pub fn task_state(conn: &Connection, task_id: &str) -> SqliteResult<Option<String>> {
