@@ -438,6 +438,7 @@ match rt.run_until_blocked(exec).await? {
     RunState::TimedOut(error)   => println!("timed out: {error}"),
     RunState::Terminated(reason) => println!("terminated: {reason}"),
     RunState::ContinuedAsNew(next) => println!("continued as new; drive {next}"),
+    RunState::Paused            => println!("paused; resume it, then drive it again"),
     RunState::InProgress        => {} // not returned by run_until_blocked
 }
 
