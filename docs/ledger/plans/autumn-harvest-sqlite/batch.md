@@ -90,6 +90,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_batch_jobs SET completed = completed + ?2, failed = failed + ?3, errors_json = ?4,...` | `harvest_batch_jobs`: Search on `sqlite_autoindex_harvest_batch_jobs_1` |
 
+## `stamp_batch_source`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_executions SET start_source = ?2 WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
 ## `targets`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

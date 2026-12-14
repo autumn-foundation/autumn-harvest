@@ -90,21 +90,25 @@ fn item(workflow_name: &str, workflow_id: Option<&str>, input: Value) -> BatchSt
     }
 }
 
-fn request(items: Vec<BatchStartItem>, atomic: bool) -> BatchStartRequest {
+const fn request(items: Vec<BatchStartItem>, atomic: bool) -> BatchStartRequest {
     BatchStartRequest { items, atomic }
 }
 
 fn results(report: BatchStartReport) -> Vec<BatchStartItemResult> {
     match report {
         BatchStartReport::Results(results) => results,
-        other => panic!("expected per-item results, got {other:?}"),
+        other @ BatchStartReport::Rejected { .. } => {
+            panic!("expected per-item results, got {other:?}")
+        }
     }
 }
 
 fn rejected(report: BatchStartReport) -> (String, Vec<BatchStartItemResult>) {
     match report {
         BatchStartReport::Rejected { message, rejected } => (message, rejected),
-        other => panic!("expected an atomic rejection, got {other:?}"),
+        other @ BatchStartReport::Results(_) => {
+            panic!("expected an atomic rejection, got {other:?}")
+        }
     }
 }
 
@@ -134,15 +138,23 @@ fn workflow_id(path: &std::path::Path, exec: ExecutionId) -> String {
     .unwrap()
 }
 
-async fn assert_replays(rt: &SqliteRuntime, exec: ExecutionId) {
-    let report = WorkflowReplayer::new()
-        .register_fn("echo", echo_info().handler)
-        .replay_from_events(rt.load_history(exec).unwrap())
-        .await;
-    assert!(
-        matches!(report.status, ReplayStatus::ReplaySucceeded),
-        "{report}"
-    );
+/// Replays the history of `exec`. The function reads the store before it
+/// returns the future, so the future holds no reference to the runtime.
+fn assert_replays(
+    rt: &SqliteRuntime,
+    exec: ExecutionId,
+) -> impl Future<Output = ()> + Send + use<> {
+    let history = rt.load_history(exec).unwrap();
+    async move {
+        let report = WorkflowReplayer::new()
+            .register_fn("echo", echo_info().handler)
+            .replay_from_events(history)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
 }
 
 fn debounce_fresh_start(workflow_id: &str) -> String {
@@ -288,7 +300,7 @@ async fn a_throttled_and_debounced_item_is_rejected() {
         Some("start throttle is mutually exclusive with debounce")
     );
     assert_eq!(run_rows(&path), 0);
-    assert!(rt.pending_starts().unwrap().is_empty());
+    assert_eq!(rt.pending_starts().unwrap().len(), 0);
 }
 
 // A throttle defers the item past its burst, as on Postgres. The deferred
@@ -362,7 +374,10 @@ async fn an_oversized_input_rejects_its_item_only() {
 
     assert_eq!(results[0].status, BatchStartItemStatus::Rejected);
     let error = results[0].error.as_deref().unwrap();
-    assert!(error.contains("exceeds"), "{error}");
+    assert!(
+        error.starts_with("payload too large: workflow_input"),
+        "{error}"
+    );
     assert_eq!(results[1].status, BatchStartItemStatus::Started);
     assert_eq!(run_rows(&path), 1);
 }

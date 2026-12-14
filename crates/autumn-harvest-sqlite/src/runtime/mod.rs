@@ -5,6 +5,7 @@ mod admission;
 mod apply;
 mod batch_jobs;
 mod batch_reset;
+mod batch_start;
 mod block;
 mod cancel;
 mod cancel_seal;
@@ -57,6 +58,7 @@ pub use admission::{
 };
 pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
+pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,

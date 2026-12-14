@@ -1,6 +1,6 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/batch.rs`. See `docs/ledger/README.md`.
-# A request submits, reads and previews a job. A drive pass claims an open
-# job and records the progress of one chunk.
+# A request submits, reads and previews a job, and stamps a batch start. A
+# drive pass claims an open job and records the progress of one chunk.
 
 ["claim"]
 driver = "per_tick"
@@ -71,6 +71,14 @@ driver = "per_tick"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["stamp_batch_source"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
 

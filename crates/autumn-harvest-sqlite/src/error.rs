@@ -128,6 +128,13 @@ pub enum SqliteError {
     #[error("{0}")]
     InvalidBatch(String),
 
+    /// A batch start with more items than the Postgres cap.
+    ///
+    /// The text is the Postgres text. The management API answers `413`, as
+    /// on Postgres. The refusal writes nothing.
+    #[error("{0}")]
+    BatchTooLarge(String),
+
     /// An update reached a `PAUSED` run.
     ///
     /// An update can change the state of a workflow, so a pause refuses it

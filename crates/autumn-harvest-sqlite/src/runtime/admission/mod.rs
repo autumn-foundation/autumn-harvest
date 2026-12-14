@@ -100,6 +100,11 @@ impl AdmissionPolicy {
         self.debounce_key(input).is_some()
     }
 
+    /// Whether a start throttle of the type applies to `input`.
+    pub(super) fn resolves_throttle(&self, input: &Value) -> bool {
+        self.throttle_key(input).is_some()
+    }
+
     /// The debounce key of `input`, if the type debounces it.
     fn debounce_key(&self, input: &Value) -> Option<String> {
         self.debounce

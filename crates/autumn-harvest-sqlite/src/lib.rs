@@ -951,13 +951,13 @@ pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
-    BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, ConcurrencyUsage,
-    ContextActivityBody, ContextFn, DebounceAdmission, ExecutionOutcome, HeldBatch, HeldDebounce,
-    LedgerActivityBody, MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport,
-    PausedWorkflowExecution, PendingKind, PendingStart, QuotaUsage, ResumedWorkflowExecution,
-    RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime, StartOptions,
-    StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
-    UNSUPPORTED_FEATURE_ERROR_TYPE,
+    BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
+    BatchStartRequest, ConcurrencyUsage, ContextActivityBody, ContextFn, DebounceAdmission,
+    ExecutionOutcome, HeldBatch, HeldDebounce, LedgerActivityBody, MAX_PAUSE_REASON_LEN,
+    MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution, PendingKind, PendingStart,
+    QuotaUsage, ResumedWorkflowExecution, RunState, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
+    ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 pub use crate::session::{SessionRecord, SessionState};

@@ -8,9 +8,12 @@
 //!
 //! A batch job is a row of `harvest_batch_jobs`. The times of the row hold
 //! epoch microseconds.
+//!
+//! A run that a batch start creates records `batch` as its start source.
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::batch::{BatchJobView, BatchTargetError};
+use autumn_harvest::types::StartSource;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Number, Value};
 
@@ -380,6 +383,18 @@ pub fn mark_failed(conn: &Connection, id: &str, reason: &str, now: i64) -> Sqlit
            updated_at = ?2, errors_json = ?3 WHERE id = ?1",
     )?
     .execute(params![id, now, errors])?;
+    Ok(())
+}
+
+/// Mark the run `exec` as started by a batch start, as Postgres records
+/// `start_source`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn stamp_batch_source(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_executions SET start_source = ?2 WHERE exec_id = ?1")?
+        .execute(params![exec.to_string(), StartSource::Batch.as_str()])?;
     Ok(())
 }
 

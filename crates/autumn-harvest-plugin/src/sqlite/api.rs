@@ -444,7 +444,7 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
             details.insert("current".to_owned(), vec![current.to_string()]);
             AutumnError::validation(details).with_status(StatusCode::TOO_MANY_REQUESTS)
         }
-        SqliteError::PayloadTooLarge { .. } => {
+        SqliteError::PayloadTooLarge { .. } | SqliteError::BatchTooLarge(_) => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::PAYLOAD_TOO_LARGE)
         }
         SqliteError::UpdateRejected { .. }

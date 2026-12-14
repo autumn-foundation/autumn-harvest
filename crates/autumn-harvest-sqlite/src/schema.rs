@@ -199,8 +199,8 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     pause_reason TEXT,                     -- the operator reason of the pause, if any.
     pause_actor TEXT,                      -- who paused the run. NULL while the run
                                            -- is not PAUSED.
-    start_source TEXT,                     -- how the run started: `reset` or `fork`.
-                                           -- NULL for an ordinary start.
+    start_source TEXT,                     -- how the run started: `reset`, `fork`
+                                           -- or `batch`. NULL for an ordinary start.
     start_source_ref TEXT                  -- the run that this run started from. NULL
                                            -- for an ordinary start.
 );
