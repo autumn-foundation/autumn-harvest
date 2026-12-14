@@ -1,0 +1,5 @@
+error: invalid reversibility class: 'unknown'; expected 'clean', 'residue', or 'irreversible'
+ --> tests/compile_fail/workflow_mcp_bad_reversibility.rs:6:33
+  |
+6 | #[workflow(mcp, reversibility = "unknown")]
+  |                                 ^^^^^^^^^

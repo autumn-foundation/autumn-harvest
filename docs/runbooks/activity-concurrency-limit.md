@@ -184,6 +184,10 @@ harvest_activity_concurrency_in_flight >= harvest_activity_concurrency_limit
 / max by (activity, instance) (harvest_activity_latency_baseline_seconds)
 ```
 
+To see how a policy follows a change of dependency capacity before it
+ships, replay a capacity timeline with `limit_tape`. See
+[Policy tapes](../dag-and-retry-analyses.md#limit-tape-limit_tape).
+
 ## Troubleshooting
 
 **The cap stays at 4.** There are two common causes:

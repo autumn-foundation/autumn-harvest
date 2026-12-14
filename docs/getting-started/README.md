@@ -59,11 +59,16 @@ Start with [Chapter 1 →](01-project-skeleton.md)
 - **Disaster recovery.** [`cross-region-dr.md`](../cross-region-dr.md) — per-shard
   cross-region replication, a fencing mechanism, a measured RPO, and the
   operator-initiated failover runbook.
-- **Upgrading.** [`upgrading/0.11.0.md`](../upgrading/0.11.0.md) is the
-  current 0.10.0 → 0.11.0 upgrade guide — the `autumn-web` 0.11 bump, Harvest
-  runtimes as Autumn background tasks, the move from `chrono` to `jiff`, the
-  table, index and trigger migrations and the fleet rules for the new
-  features. [`upgrading/0.10.0.md`](../upgrading/0.10.0.md) covers the
+- **Upgrading.** [`upgrading/0.12.0.md`](../upgrading/0.12.0.md) is the
+  current 0.11.0 → 0.12.0 upgrade guide — the `autumn-web` 0.12 bump,
+  post-quantum key exchange on outbound and inbound TLS, the batch claim on
+  by default, the move of the crates under `crates/`, the agent answer
+  routes, the index migrations and the fleet rules for the new features.
+  [`upgrading/0.11.0.md`](../upgrading/0.11.0.md) covers the previous
+  0.10.0 → 0.11.0 hop: the `autumn-web` 0.11 bump, Harvest runtimes as
+  Autumn background tasks, the move from `chrono` to `jiff`, the table,
+  index and trigger migrations and the fleet rules for the 0.11.0 features.
+  [`upgrading/0.10.0.md`](../upgrading/0.10.0.md) covers the
   previous 0.9.0 → 0.10.0 hop: the `autumn-web` 0.10 bump, MSRV 1.97, the
   process-role defaults for `web` replicas, seven table and column migrations
   and the fleet rules for the 0.10.0 features.

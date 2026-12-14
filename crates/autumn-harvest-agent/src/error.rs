@@ -66,6 +66,9 @@ pub struct AgentError {
     kind: ErrorKind,
     message: String,
     authorization: Option<Box<AuthorizationRequest>>,
+    /// The adapter of an imported MCP tool refused the call before it sent
+    /// anything (issue #3060). Only crate code sets it, so it is sealed.
+    not_sent: bool,
 }
 
 impl AgentError {
@@ -76,6 +79,7 @@ impl AgentError {
             kind,
             message: message.into(),
             authorization: None,
+            not_sent: false,
         }
     }
 
@@ -101,7 +105,26 @@ impl AgentError {
             kind: ErrorKind::AuthorizationRequired,
             message: format!("authorization required for {:?}", request.integration),
             authorization: Some(Box::new(request)),
+            not_sent: false,
         }
+    }
+
+    /// The error marked as a refusal that the adapter of an imported MCP tool
+    /// made before the send (issue #3060).
+    ///
+    /// The harness trusts such a refusal as basis 4, because nothing reached
+    /// the server. Only crate code can set the mark.
+    #[must_use]
+    pub(crate) const fn not_sent(mut self) -> Self {
+        self.not_sent = true;
+        self
+    }
+
+    /// Whether the adapter of an imported MCP tool refused the call before
+    /// the send (issue #3060).
+    #[must_use]
+    pub(crate) const fn was_not_sent(&self) -> bool {
+        self.not_sent
     }
 
     /// The request of an [`ErrorKind::AuthorizationRequired`] error.

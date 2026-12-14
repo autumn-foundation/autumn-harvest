@@ -159,6 +159,7 @@ fn test_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -185,6 +186,7 @@ fn test_registry() -> Arc<HandlerRegistry> {
                 severity: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -211,6 +213,7 @@ fn test_registry() -> Arc<HandlerRegistry> {
                 severity: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -240,6 +243,7 @@ fn test_registry() -> Arc<HandlerRegistry> {
             // a source whose force-terminate fires `Terminated` triggers, plus the
             // two distinct targets the test registers triggers against.
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -266,6 +270,7 @@ fn test_registry() -> Arc<HandlerRegistry> {
                 severity: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -292,6 +297,7 @@ fn test_registry() -> Arc<HandlerRegistry> {
                 severity: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -2519,6 +2525,7 @@ async fn test_runner_startup_fails_on_sync_failure() {
     let built = autumn_harvest::HarvestBuilder::new()
         .workflows(vec![
             autumn_harvest::info::WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -2544,6 +2551,7 @@ async fn test_runner_startup_fails_on_sync_failure() {
                 severity: None,
             },
             autumn_harvest::info::WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,

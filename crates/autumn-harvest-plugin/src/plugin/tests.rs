@@ -145,7 +145,7 @@ fn contract_rejects_other_autumn_web_series() {
     use autumn_web::plugin_contract::{ContractVerdict, evaluate};
 
     let contract = harvest_plugin_contract();
-    for other in ["0.10.0", "0.12.0"] {
+    for other in ["0.11.0", "0.13.0"] {
         assert!(
             matches!(evaluate(&contract, other), ContractVerdict::Incompatible(_)),
             "autumn-web {other} must be outside the declared range"
@@ -376,6 +376,7 @@ async fn every_connector_is_cancelled_before_any_drain_is_awaited() {
 
 fn fake_workflow_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

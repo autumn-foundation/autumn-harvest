@@ -398,6 +398,7 @@ fn tool_turn(name: &str, interruptible: bool) -> ModelTurn {
         waived: Vec::new(),
         captures: Vec::new(),
         compensates: Vec::new(),
+        entry_digests: std::collections::BTreeMap::new(),
     }
 }
 
@@ -417,6 +418,7 @@ fn final_turn() -> ModelTurn {
         waived: Vec::new(),
         captures: Vec::new(),
         compensates: Vec::new(),
+        entry_digests: std::collections::BTreeMap::new(),
     }
 }
 

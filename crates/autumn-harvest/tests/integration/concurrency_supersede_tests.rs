@@ -1206,6 +1206,7 @@ async fn scheduled_tick_supersede_emits_the_counters() {
     });
 
     let info = autumn_harvest::WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         name: "sched_latest_wins",
         module: "concurrency_supersede_tests",

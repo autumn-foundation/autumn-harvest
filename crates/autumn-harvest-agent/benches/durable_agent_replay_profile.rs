@@ -220,6 +220,7 @@ fn turn(content: Vec<ContentPart>, stop: StopReason, calls: usize) -> ModelTurn 
         waived: Vec::new(),
         captures: Vec::new(),
         compensates: Vec::new(),
+        entry_digests: std::collections::BTreeMap::new(),
     }
 }
 

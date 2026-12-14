@@ -3143,6 +3143,7 @@ fn payload_policy_holds_the_declarative_handlers() {
 fn payload_policy_holds_each_workflow_policy() {
     fn wf(max_input_bytes: Option<u64>) -> WorkflowInfo {
         WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -3213,6 +3214,7 @@ fn payload_policy_holds_each_workflow_policy() {
 #[test]
 fn handler_registry_indexes_by_name() {
     let wf = WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -9232,6 +9234,7 @@ fn capability_miss_kind_labels_are_bounded() {
 fn registry_knowing(workflow: &'static str, activity: &'static str) -> HandlerRegistry {
     HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -11923,6 +11926,7 @@ fn local_retry_delay_ceiling_zero_clamps_a_positive_hint_to_an_immediate_retry()
 /// Minimal registered workflow type for the #803 target-resolution tests.
 fn can803_wf_info(name: &'static str) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

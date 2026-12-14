@@ -281,7 +281,8 @@ impl DurableRoute {
             tenant: autumn_web::tenancy::CURRENT_TENANT
                 .try_with(Clone::clone)
                 .ok()
-                .flatten(),
+                .flatten()
+                .map(autumn_web::tenancy::TenantId::into_string),
             extracted_at: Instant::now(),
             request_timeout,
             runtime: state.extension::<DurableRouteRuntime>(),

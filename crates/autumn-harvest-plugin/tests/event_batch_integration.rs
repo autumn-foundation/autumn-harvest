@@ -67,6 +67,7 @@ fn build_app(pool: &DbPool) -> HarvestApiApp {
     let registry = HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -92,6 +93,7 @@ fn build_app(pool: &DbPool) -> HarvestApiApp {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -121,6 +123,7 @@ fn build_app(pool: &DbPool) -> HarvestApiApp {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,

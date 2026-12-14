@@ -40,6 +40,7 @@ type ActFuture = Pin<Box<dyn std::future::Future<Output = Result<Value, String>>
 
 fn wf_info(name: &'static str, handler: WfHandler) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

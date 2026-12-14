@@ -1,6 +1,6 @@
-//! Guards the docs of agent write reversibility (issues #2993, #3010, #3032
-//! and #3052). They are ADR 0023 and its index row, the hub and each phase
-//! record. They are also the guide sections, the phase 2 and phase 3
+//! Guards the docs of agent write reversibility (issues #2993, #3010, #3032,
+//! #3052 and #3067). They are ADR 0023 and its index row, the hub and each
+//! phase record. They are also the guide sections, the phase 2, 3 and 4
 //! upgrade guides and the changelog entry.
 //!
 //! The design is in `docs/design/DESIGN-2972.md`. Section 9 of
@@ -9,8 +9,12 @@
 use std::path::{Path, PathBuf};
 
 use autumn_harvest_agent::harness::NOT_SAVED_NOTE;
+use autumn_harvest_agent::mcp_import::REFUSAL_CODES;
+use autumn_harvest_agent::mcp_import::proof::MAX_INVERSE_ARGS;
 use autumn_harvest_agent::reserved::TOOL_RECONCILE_PREFIX;
-use autumn_harvest_agent::reversibility::{Fence, Finding, OUTCOME_UNKNOWN, ReconcileVerdict};
+use autumn_harvest_agent::reversibility::{
+    ENTRY_DIGEST_CHANGED, ENTRY_UNCHECKED, Fence, Finding, OUTCOME_UNKNOWN, ReconcileVerdict,
+};
 use autumn_harvest_agent::{Reversibility, UNKNOWN_OUTCOME_ATTR};
 
 /// The guide that holds the section.
@@ -870,4 +874,323 @@ fn ci_runs_these_guards_on_docs_only_changes() {
         snippets.contains("--test reversibility_docs"),
         "the job doc-snippets must run these guards"
     );
+}
+
+/// The phase 4 record (issue #3067).
+const PHASE_4: &str = "DESIGN-2972-4-mcp.md";
+
+/// The anchor of the phase 4 gate.
+const PHASE_4_GATE: &str = "10-gate-and-what-it-ships";
+
+/// The anchor of the manifest section of the phase 4 record.
+const PHASE_4_MANIFEST: &str = "51-mcp-manifest";
+
+/// The heading of the test rows of the phase 4 record.
+const PHASE_4_TESTS: &str = "## 9. Tests";
+
+/// The heading of the gate of the phase 4 record.
+const PHASE_4_GATE_HEADING: &str = "## 10. Gate and what it ships";
+
+/// The mark of the gate walk in the phase 4 gate.
+const GATE_WALK: &str = "**Gate walk (#3067).**";
+
+/// The phase 4 upgrade guide.
+const UPGRADE_4: &str = "docs/upgrading/agent-mcp-import.md";
+
+/// The path of the phase 4 upgrade guide from the guide.
+const UPGRADE_4_FROM_GUIDE: &str = "upgrading/agent-mcp-import.md";
+
+/// The heading of the drain of the phase 4 upgrade guide.
+const UPGRADE_4_DRAIN: &str = "## Drain before an imported tool in an `Enforce` run";
+
+/// The GitHub anchor of [`UPGRADE_4_DRAIN`].
+const UPGRADE_4_DRAIN_ANCHOR: &str = "drain-before-an-imported-tool-in-an-enforce-run";
+
+/// The guide subsection of imported MCP tools.
+const IMPORTED: &str = "### Imported MCP tools (phase 4)";
+
+/// The GitHub anchor of [`IMPORTED`].
+const IMPORTED_ANCHOR: &str = "imported-mcp-tools-phase-4";
+
+/// The cells of each row of the Markdown table in `text`, trimmed. A row
+/// opens with `|`. The header and the rule row are skipped.
+fn table_rows(text: &str) -> Vec<Vec<String>> {
+    text.lines()
+        .filter(|line| line.starts_with('|'))
+        .map(|line| {
+            let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+            inner
+                .split('|')
+                .map(|cell| cell.trim().to_owned())
+                .collect()
+        })
+        .filter(|cells: &Vec<String>| {
+            !cells
+                .iter()
+                .all(|cell| cell.chars().all(|c| c == '-' || c == ':'))
+        })
+        .collect()
+}
+
+/// The text inside each pair of backticks in `cell`.
+fn code_spans(cell: &str) -> Vec<&str> {
+    cell.split('`').skip(1).step_by(2).collect()
+}
+
+/// The sentences of `cell`, each without its final full stop.
+fn sentences(cell: &str) -> Vec<String> {
+    cell.split(". ")
+        .map(|sentence| sentence.trim().trim_end_matches('.').to_owned())
+        .filter(|sentence| !sentence.is_empty())
+        .collect()
+}
+
+/// Each case of the phase 4 rows of the test table of the phase 4 record.
+fn phase_4_cases() -> Vec<String> {
+    let record = design(PHASE_4);
+    let mut cases = Vec::new();
+    for cells in table_rows(section(&record, PHASE_4_TESTS)) {
+        if let [_, case, phase] = cells.as_slice()
+            && phase == "4"
+        {
+            cases.extend(sentences(case));
+        }
+    }
+    cases
+}
+
+/// Each row of the gate walk of the phase 4 record: the case, the tests
+/// and the file that holds them.
+fn gate_walk_rows() -> Vec<(String, Vec<String>, String)> {
+    let record = design(PHASE_4);
+    let gate = section(&record, PHASE_4_GATE_HEADING);
+    let walk = gate
+        .split_once(GATE_WALK)
+        .unwrap_or_else(|| panic!("{PHASE_4_GATE_HEADING} of {PHASE_4} lacks `{GATE_WALK}`"))
+        .1;
+    let mut rows = Vec::new();
+    for cells in table_rows(walk) {
+        let [case, tests, file] = cells.as_slice() else {
+            continue;
+        };
+        let Some(file) = code_spans(file).first().copied() else {
+            continue;
+        };
+        let tests: Vec<String> = code_spans(tests).into_iter().map(str::to_owned).collect();
+        rows.push((
+            case.trim_end_matches('.').to_owned(),
+            tests,
+            file.to_owned(),
+        ));
+    }
+    rows
+}
+
+#[test]
+fn the_table_scans_read_rows_spans_and_sentences() {
+    let text = "| A | B | C |\n|---|---|---|\n| x. y | `t` and `u` | `f.rs` |\nno\n";
+    assert_eq!(
+        table_rows(text),
+        [
+            vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+            vec![
+                "x. y".to_owned(),
+                "`t` and `u`".to_owned(),
+                "`f.rs`".to_owned()
+            ],
+        ]
+    );
+    assert_eq!(code_spans("`t` and `u`"), ["t", "u"]);
+    assert_eq!(sentences("A b. C `d. e` f."), ["A b", "C `d", "e` f"]);
+}
+
+/// Issue #3067. Each case of the phase 4 test rows has a row in the gate
+/// walk. Each test that a row names exists in its file. So the gate
+/// cannot close over a case that no test covers.
+#[test]
+fn the_phase_4_gate_walk_names_a_test_for_each_case() {
+    let cases = phase_4_cases();
+    assert!(
+        cases
+            .iter()
+            .any(|case| case == "A missing entry fails closed"),
+        "{PHASE_4_TESTS} of {PHASE_4} no longer lists `A missing entry fails closed`; update this guard"
+    );
+    let rows = gate_walk_rows();
+    for case in &cases {
+        assert!(
+            rows.iter().any(|(walked, _, _)| walked == case),
+            "the gate walk of {PHASE_4} has no row for the case `{case}`"
+        );
+    }
+    for (case, tests, file) in &rows {
+        assert!(
+            !tests.is_empty(),
+            "the gate walk row `{case}` names no test"
+        );
+        let source = read(file);
+        for test in tests {
+            assert!(
+                source.contains(&format!("fn {test}(")),
+                "the gate walk row `{case}` names `{test}`, which {file} does not define"
+            );
+        }
+    }
+}
+
+/// Issue #3067. The hub marks phase 4 landed, and the phase 4 gate holds
+/// its gate walk and links the phase 4 upgrade guide.
+#[test]
+fn the_hub_marks_phase_4_landed_with_its_gate_walk() {
+    let hub = design(HUB_FILE);
+    let row = section(&hub, "### 6.2 Phase index")
+        .lines()
+        .find(|line| line.starts_with("| 4 | "))
+        .expect("the phase index has a row for phase 4");
+    assert!(
+        row.trim_end().ends_with("| landed |"),
+        "the phase index must mark phase 4 landed: {row}"
+    );
+    let record = design(PHASE_4);
+    let gate = section(&record, PHASE_4_GATE_HEADING);
+    assert!(
+        gate.contains(GATE_WALK),
+        "{PHASE_4_GATE_HEADING} must hold `{GATE_WALK}`"
+    );
+    let target = format!("../{}", UPGRADE_4.trim_start_matches("docs/"));
+    assert!(
+        links(gate).contains(&target),
+        "the phase 4 gate must link `{target}`"
+    );
+}
+
+/// Issue #3067. The phase 4 upgrade guide states the drain, the new fields
+/// and each signature that breaks. The upgrading README links it.
+#[test]
+fn the_phase_4_upgrade_guide_states_the_drain_and_the_struct_literals() {
+    let readme = read("docs/upgrading/README.md");
+    assert!(
+        links_file(&readme, "agent-mcp-import.md"),
+        "the upgrading README must link {UPGRADE_4}"
+    );
+    let upgrade = read(UPGRADE_4);
+    assert!(
+        anchors(&upgrade)
+            .iter()
+            .any(|known| known == UPGRADE_4_DRAIN_ANCHOR),
+        "{UPGRADE_4} lacks the anchor `{UPGRADE_4_DRAIN_ANCHOR}`"
+    );
+    let drain = section(&upgrade, UPGRADE_4_DRAIN);
+    let link = format!("../design/{HUB_FILE}#{DRAIN}");
+    assert!(
+        drain.contains(&format!("]({link})")),
+        "{UPGRADE_4_DRAIN} of {UPGRADE_4} must link `{link}`"
+    );
+    let text = flat(drain);
+    for fact in [
+        "no new patch id",
+        "`ToolCallRequest.entry_digest`",
+        "`agent_tool_effect`",
+        "`agent_tool_reconcile`",
+        "`Shadow`",
+    ] {
+        assert!(
+            text.contains(fact),
+            "{UPGRADE_4_DRAIN} of {UPGRADE_4} must state {fact}"
+        );
+    }
+    let text = flat(&upgrade);
+    for fact in [
+        "`WorkflowInfo`",
+        "`mcp_hints`",
+        "`McpWorkflowDescriptor`",
+        "`ModelTurn`",
+        "`entry_digests`",
+        "`ToolContext`",
+        "`Waiver::matches`",
+        "`reversibility = \"residue\"`",
+        "`additive_only`",
+        "`idempotent`",
+        "`io.autumn-harvest/reversibility`",
+    ] {
+        assert!(text.contains(fact), "{UPGRADE_4} must state {fact}");
+    }
+}
+
+/// Issue #3067. The guide tells an operator how to import an MCP tool. It
+/// names each refusal code and bound that the code defines, and links the
+/// phase 4 record, its gate and the phase 4 upgrade guide.
+#[test]
+fn the_guide_states_how_to_import_an_mcp_tool() {
+    assert_eq!(
+        anchors(&format!("{IMPORTED}\n")),
+        [IMPORTED_ANCHOR],
+        "the anchor constant must match the heading"
+    );
+    let guide = read(GUIDE);
+    let whole = section(&guide, SECTION);
+    assert!(
+        whole.contains(&format!("](#{IMPORTED_ANCHOR})")),
+        "{SECTION} must link `#{IMPORTED_ANCHOR}`"
+    );
+    let text = section(whole, IMPORTED);
+    for link in [
+        format!("design/{PHASE_4}#{PHASE_4_MANIFEST}"),
+        format!("design/{PHASE_4}#{PHASE_4_GATE}"),
+        format!("{UPGRADE_4_FROM_GUIDE}#{UPGRADE_4_DRAIN_ANCHOR}"),
+        "mcp-tools.md#export-hints-issue-3065".to_owned(),
+    ] {
+        assert!(
+            text.contains(&format!("]({link})")),
+            "{IMPORTED} must link `{link}`"
+        );
+    }
+    assert!(
+        text.contains("```rust\n"),
+        "{IMPORTED} must hold a Rust fence that the guide harness compiles"
+    );
+    let text = flat(text);
+    let mut facts: Vec<String> = [
+        "`Manifest::from_json`",
+        "`mcp_import::canonical::definition_digest`",
+        "`McpImportClient`",
+        "`ImportTransport`",
+        "`ImportTransport::authorization`",
+        "`ListChanges::observe`",
+        "`ListChanges::session_started`",
+        "`McpTool::new`",
+        "`McpTool::refresh`",
+        "`AgentHarness::tool`",
+        "`(External, Irreversible)`",
+        "`Clean`",
+        "`idempotentHint: true`",
+        "`readOnlyHint: true`",
+        "`openWorldHint: true`",
+        "`tools/list_changed`",
+        "`entry_digest`",
+        "`$.args`",
+        "`$.key`",
+        "`$.result`",
+        "`requires_key_readback`",
+        "`key_param`",
+        "`precondition_param`",
+        "`trusts_refusal`",
+        "`classify`",
+        "`readback`",
+        "`Unsupported`",
+        "`mcp` waiver",
+        "harvest agents demotion clear",
+    ]
+    .iter()
+    .map(|fact| (*fact).to_owned())
+    .collect();
+    facts.push(format!("`{ENTRY_DIGEST_CHANGED}`"));
+    facts.push(format!("`{ENTRY_UNCHECKED}`"));
+    facts.push(format!("{MAX_INVERSE_ARGS} bytes"));
+    for code in REFUSAL_CODES {
+        facts.push(format!("`{code}`"));
+    }
+    for fact in facts {
+        assert!(text.contains(&fact), "{IMPORTED} must state {fact}");
+    }
 }

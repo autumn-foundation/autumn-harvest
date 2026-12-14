@@ -1,0 +1,5 @@
+error: `idempotent` requires `mcp`: it describes the MCP start tool, so add `mcp` to `#[workflow(...)]`
+ --> tests/compile_fail/workflow_mcp_hint_without_mcp.rs:6:12
+  |
+6 | #[workflow(idempotent, mcp = false)]
+  |            ^^^^^^^^^^

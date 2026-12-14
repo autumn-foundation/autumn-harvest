@@ -16,7 +16,7 @@ pub const HARVEST_ROUTE_GROUP: &str = "harvest";
 ///
 /// It must equal the `autumn-web` requirement in this crate's `Cargo.toml`.
 /// A unit test enforces that, so a dependency bump cannot leave it stale.
-pub const AUTUMN_WEB_REQUIREMENT: &str = "0.11";
+pub const AUTUMN_WEB_REQUIREMENT: &str = "0.12";
 
 /// The compatibility contract that [`HarvestPlugin`] declares to Autumn.
 ///

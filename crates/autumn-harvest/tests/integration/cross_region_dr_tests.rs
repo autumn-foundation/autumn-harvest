@@ -892,6 +892,7 @@ async fn a_dr_fenced_decision_persist_records_its_fence_phase() {
     let queue = "fence-phase";
     let recorder = std::sync::Arc::new(PhaseRecorder::default());
     let workflow = autumn_harvest::info::WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

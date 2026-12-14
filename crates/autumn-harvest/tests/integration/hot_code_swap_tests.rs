@@ -2130,6 +2130,7 @@ mod one_worker_process {
     /// from a `#[workflow]`-generated registration.
     fn module_hosted_workflow(name: &'static str) -> WorkflowInfo {
         WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

@@ -15,7 +15,7 @@ description: >
 # autumn-harvest — Durable Workflow Engine for Rust
 
 **Repository**: https://github.com/autumn-foundation/autumn-harvest
-**Version**: 0.11.0 | **Edition**: 2024 | **MSRV**: 1.97.0
+**Version**: 0.12.0 | **Edition**: 2024 | **MSRV**: 1.97.0
 **Author**: autumn-foundation
 
 autumn-harvest is a Postgres-backed durable workflow engine — Temporal-style semantics
@@ -64,9 +64,9 @@ non-web or other-framework contexts.
 
 ```toml
 [dependencies]
-autumn-harvest = { version = "0.11", features = ["db"] }
-autumn-harvest-plugin = "0.11"
-autumn-web = { version = "0.11", features = ["ws"] }
+autumn-harvest = { version = "0.12", features = ["db"] }
+autumn-harvest-plugin = "0.12"
+autumn-web = { version = "0.12", features = ["ws"] }
 # ... plus standard deps (serde_json, jiff, uuid, tokio, tracing, etc.)
 ```
 
@@ -265,11 +265,13 @@ async fn weekly_digest(ctx: &WorkflowContext, user_id: i64) -> HarvestResult<()>
 
 ## Integrating with autumn-web
 
-Harvest 0.11 needs `autumn-web` 0.11. A leftover `autumn-web = "0.10"` builds a
+Harvest 0.12 needs `autumn-web` 0.12. A leftover `autumn-web = "0.11"` builds a
 second copy whose `Plugin` trait `HarvestPlugin` does not implement.
-`cargo tree -i autumn-web` must show one version.
+`cargo tree -i autumn-web` must show one version. From 0.12, each HTTPS
+listener offers post-quantum key exchange; `[server.tls] key_exchange =
+"post_quantum_only"` refuses a classical client (0.12.0).
 
-Harvest 0.11 runs its worker, scheduler, retention janitor and batch executor
+From 0.11, Harvest runs its worker, scheduler, retention janitor and batch executor
 as Autumn background tasks, placed by the process role (0.11.0). A
 `[roles.<name>]` preset places them through the capabilities
 `harvest.worker`, `harvest.scheduler` and `harvest.maintenance`. Dates and
@@ -287,8 +289,9 @@ Under the `prod` profile, `autumn-web` refuses unknown top-level config
 tables. `HarvestPlugin` declares `[harvest]`, so that table is accepted. See
 `docs/upgrading/0.8.0.md` for the 0.8.0 changes,
 `docs/upgrading/0.9.0.md` for the 0.9.0 changes,
-`docs/upgrading/0.10.0.md` for the 0.10.0 changes, and
-`docs/upgrading/0.11.0.md` for the 0.11.0 changes.
+`docs/upgrading/0.10.0.md` for the 0.10.0 changes,
+`docs/upgrading/0.11.0.md` for the 0.11.0 changes, and
+`docs/upgrading/0.12.0.md` for the 0.12.0 changes.
 
 ### Building the HarvestPlugin
 

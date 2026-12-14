@@ -108,6 +108,7 @@ fn iface_workflow<'a>(
 
 fn iface_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -136,6 +137,7 @@ fn iface_info() -> WorkflowInfo {
 
 fn plain_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -166,6 +168,7 @@ fn plain_info() -> WorkflowInfo {
 /// document must have all three arrays empty (AC3).
 fn empty_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

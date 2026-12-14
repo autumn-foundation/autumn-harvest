@@ -422,6 +422,7 @@ fn turn(text: &str) -> Value {
         waived: Vec::new(),
         captures: Vec::new(),
         compensates: Vec::new(),
+        entry_digests: std::collections::BTreeMap::new(),
     })
     .unwrap()
 }

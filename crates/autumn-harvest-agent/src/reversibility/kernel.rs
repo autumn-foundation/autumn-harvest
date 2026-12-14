@@ -548,7 +548,8 @@ pub const fn phase_rank(phase: Phase) -> u8 {
 
 /// The value that the harness records as `CallClass.retriable`.
 ///
-/// `listed` is true only for a sealed built-in on the trusted R list.
+/// `listed` is true only for a sealed built-in on the trusted R list, or
+/// for an imported MCP tool whose operator entry applies (issue #3056).
 /// `declared` is what the tool declares, as `declared_retriable` reads it.
 /// So an app tool records false, whatever it declares.
 /// `formal/verus/src/agent_reversibility.rs` proves the function.

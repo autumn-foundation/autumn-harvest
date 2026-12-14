@@ -408,7 +408,7 @@ ignore = [
     # RUSTSEC-2026-0543: chrono 0.4.45 is unmaintained. It reports no
     # vulnerability, and no safe upgrade exists. Harvest uses jiff (ADR
     # 0018), and the `bans` deny list keeps chrono out of every Harvest
-    # crate. autumn-web 0.11 uses jiff too. chrono arrives only through smop,
+    # crate. autumn-web uses jiff too, since 0.11. chrono arrives only through smop,
     # in xtask and examples/rhai-scripts. Neither is published. Revisit: smop
     # drops chrono.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, not a vulnerability, no safe upgrade: Harvest uses jiff (ADR 0018) and bans chrono. chrono arrives only through smop in xtask and examples/rhai-scripts (publish = false). Revisit: smop drops chrono." },

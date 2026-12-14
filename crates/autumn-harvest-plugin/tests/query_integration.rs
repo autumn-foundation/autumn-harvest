@@ -151,6 +151,7 @@ fn continue_as_new_workflow<'a>(
 
 fn progress_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -179,6 +180,7 @@ fn progress_info() -> WorkflowInfo {
 
 fn continue_as_new_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -247,6 +249,7 @@ fn deadline_probe_workflow<'a>(
 
 fn deadline_probe_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -275,6 +278,7 @@ fn deadline_probe_info() -> WorkflowInfo {
 
 fn spin_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

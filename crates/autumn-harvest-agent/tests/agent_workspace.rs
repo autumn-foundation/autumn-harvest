@@ -979,6 +979,7 @@ fn workspace_request(name: &str, path: &str, read_only: bool) -> ToolCallRequest
         approval: None,
         precondition: None,
         undo_intent: None,
+        entry_digest: None,
     }
 }
 

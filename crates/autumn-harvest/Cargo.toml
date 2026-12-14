@@ -109,9 +109,9 @@ chaos = ["db"]
 owner-disk-cache = ["db", "dep:rusqlite"]
 
 [dependencies]
-autumn-harvest-macros = { version = "0.11.0", path = "../autumn-harvest-macros" }
+autumn-harvest-macros = { version = "0.12.0", path = "../autumn-harvest-macros" }
 # The wasmtime sandbox of `wasm-activities` (issue #3087). It has no database.
-autumn-harvest-wasm = { version = "0.11.0", path = "../autumn-harvest-wasm", optional = true }
+autumn-harvest-wasm = { version = "0.12.0", path = "../autumn-harvest-wasm", optional = true }
 tokio = { workspace = true }
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }

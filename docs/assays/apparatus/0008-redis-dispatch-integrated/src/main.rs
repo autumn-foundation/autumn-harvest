@@ -288,6 +288,7 @@ fn act_noop(_ctx: &autumn_harvest::ActivityContext, _input: serde_json::Value) -
 
 fn workflow_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

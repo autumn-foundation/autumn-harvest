@@ -28,9 +28,9 @@ is [`DESIGN-2471.md`](design/DESIGN-2471.md).
 
 ```toml
 [dependencies]
-autumn-web = { version = "0.11", features = ["sqlite"] }
-autumn-harvest = { version = "0.11", default-features = false }
-autumn-harvest-plugin = { version = "0.11", features = ["sqlite"] }
+autumn-web = { version = "0.12", features = ["sqlite"] }
+autumn-harvest = { version = "0.12", default-features = false }
+autumn-harvest-plugin = { version = "0.12", features = ["sqlite"] }
 ```
 
 The feature is a backend flip, like `autumn-web/sqlite`, which it turns on.
