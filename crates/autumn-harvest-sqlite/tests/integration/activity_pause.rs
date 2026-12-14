@@ -472,6 +472,68 @@ async fn a_hold_credits_a_task_whose_start_deadline_is_not_set() {
     }
 }
 
+/// A job with a 10 s total deadline and no start budget.
+#[activity(schedule_to_close = "10s")]
+async fn late_close_job(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs `late_close_job` and reports a timeout as a value.
+#[workflow]
+async fn late_close_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx
+        .execute_activity::<_, i64>(&late_close_job_info(), n)
+        .await
+    {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// A workflow pause does not charge a total deadline that is not set yet.
+/// The task is scheduled at `T0` with no body, the run is paused from 1 s to
+/// 101 s, and the body is registered after the resume. The first claim sets
+/// the deadline from the schedule time plus the pause span, so 9 s remain.
+#[tokio::test]
+async fn a_workflow_pause_credits_a_total_deadline_that_is_not_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&late_close_wf_info());
+    let exec = rt.start_workflow("late_close_wf", json!(1)).unwrap();
+    let error = rt.run_until_blocked(exec).await.unwrap_err();
+    assert!(
+        matches!(error, SqliteError::UnregisteredActivity(_)),
+        "{error:?}"
+    );
+    assert_eq!(task_column(&path, exec, "schedule_to_close_at"), vec![None]);
+
+    clock.advance(1_000);
+    rt.pause_workflow(exec, None, "oncall").unwrap();
+    clock.advance(100_000);
+    rt.resume_workflow(exec, "oncall").unwrap();
+
+    rt.register_activity(&late_close_job_info());
+    assert_completed(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        &json!("completed 1"),
+        "the pause span is credited",
+    );
+    let deadline: i64 = task_column(&path, exec, "schedule_to_close_at")[0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(deadline, T0 + 110_000);
+    assert_replays(
+        "late_close_wf",
+        late_close_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+}
+
 // ── Idempotency, provenance and the read ─────────────────────────────────────
 
 /// A repeat pause succeeds and keeps the first provenance. A repeat resume
