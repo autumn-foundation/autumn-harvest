@@ -67,6 +67,26 @@ may not *add* one to a file it touches. The corpus is at zero. There is no
 baseline file to regenerate, so fix the flagged line. See
 `docs/audits/README.md`.
 
+## Postgres and SQLite Parity
+
+Postgres and SQLite have full parity. A feature that works on one backend
+works on the other, with the same behaviour and the same tests. Users read a
+feature on one backend as a feature of both. DAGs and continue-as-new each
+confused a user who expected them on SQLite.
+
+- Build a feature on both backends in the same PR. A Postgres migration
+  gets its SQLite twin in `crates/autumn-harvest-sqlite/src/schema.rs`.
+- Put shared logic in one backend-neutral module. Backend code stores,
+  claims and reads. Two copies of one rule drift apart.
+- Give each Postgres test a SQLite twin.
+- `cargo xtask audit parity-gaps --base origin/trunk-dev` runs in CI. Each
+  gap list may only shrink. Do not add an entry to make a gap pass.
+- A design record that says "Postgres-only" is a gap, not a scope. Ask the
+  user before you build a feature on one backend only.
+- If the user agrees to a gap, file an issue for the port. State the gap in
+  the docs of both backends. Never write a doc that implies parity that the
+  code does not have.
+
 ## Database Migrations
 
 ### Name every migration with a second-precision UTC timestamp
