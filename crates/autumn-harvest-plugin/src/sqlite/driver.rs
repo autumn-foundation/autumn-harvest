@@ -176,6 +176,9 @@ pub struct Registry {
     /// `WorkerConfig::labels`. An activity with `requires` runs only when
     /// they meet it, as on Postgres.
     pub worker_labels: std::collections::HashMap<String, String>,
+    /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
+    /// itself, as on Postgres.
+    pub max_workflow_pause_duration: Duration,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -202,6 +205,8 @@ impl Registry {
             scheduler_enabled: true,
             max_sessions: 0,
             worker_labels: std::collections::HashMap::new(),
+            max_workflow_pause_duration:
+                autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
         }
@@ -612,6 +617,7 @@ impl Driver {
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
         runtime.set_worker_id(registry.worker_id.clone());
+        runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
         Ok(runtime)
     }
 
