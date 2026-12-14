@@ -35,3 +35,74 @@ pub(super) fn drain(conn: &Connection) -> SqliteResult<Vec<ExecutionId>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connection with the one column pair that the trigger reads.
+    fn conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harvest_executions (exec_id TEXT NOT NULL, state TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(INSTALL).unwrap();
+        conn
+    }
+
+    fn running(conn: &Connection) -> ExecutionId {
+        let exec = ExecutionId::new();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, state) VALUES (?1, 'RUNNING')",
+            [exec.to_string()],
+        )
+        .unwrap();
+        exec
+    }
+
+    fn seal(conn: &Connection, exec: ExecutionId) {
+        conn.execute(
+            "UPDATE harvest_executions SET state = 'COMPLETED' WHERE exec_id = ?1",
+            [exec.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_empty_drain_returns_nothing() {
+        let conn = conn();
+        running(&conn);
+        assert_eq!(drain(&conn).unwrap(), Vec::<ExecutionId>::new());
+        assert_eq!(drain(&conn).unwrap(), Vec::<ExecutionId>::new());
+    }
+
+    #[test]
+    fn each_seal_is_drained_once() {
+        let conn = conn();
+        let a = running(&conn);
+        let b = running(&conn);
+        let c = running(&conn);
+        seal(&conn, a);
+        seal(&conn, b);
+        assert_eq!(drain(&conn).unwrap(), vec![a, b]);
+        assert_eq!(drain(&conn).unwrap(), Vec::<ExecutionId>::new());
+        seal(&conn, c);
+        assert_eq!(drain(&conn).unwrap(), vec![c]);
+        assert_eq!(drain(&conn).unwrap(), Vec::<ExecutionId>::new());
+    }
+
+    #[test]
+    fn a_rolled_back_seal_is_not_drained() {
+        let mut conn = conn();
+        let exec = running(&conn);
+        {
+            let tx = conn.transaction().unwrap();
+            seal(&tx, exec);
+            drop(tx);
+        }
+        assert_eq!(drain(&conn).unwrap(), Vec::<ExecutionId>::new());
+        seal(&conn, exec);
+        assert_eq!(drain(&conn).unwrap(), vec![exec]);
+    }
+}
