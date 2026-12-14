@@ -64,6 +64,7 @@ mod review_fixes;
 mod review_fixes_48d54b2;
 mod runtime_robustness;
 mod schedule_admin;
+mod schedule_backfill;
 mod schedule_calendars;
 mod schedule_decision_log;
 mod schedule_fields;
