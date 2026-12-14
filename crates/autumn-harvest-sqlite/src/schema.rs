@@ -687,7 +687,11 @@ CREATE TABLE IF NOT EXISTS harvest_start_throttle_buckets (
     last_refilled_at     INTEGER NOT NULL,
     override_refill_rate REAL,                 -- NULL = the declared rate
     override_burst       REAL,                 -- NULL = the declared burst
-    override_expires_at  INTEGER               -- NULL = no override
+    override_expires_at  INTEGER,              -- NULL = no override
+    created_at           INTEGER,              -- epoch milliseconds
+    updated_at           INTEGER,              -- the last operator or config write
+    baseline_set_at      INTEGER,              -- the last permanent operator baseline
+    last_registered_at   INTEGER               -- the last registration
 );
 
 -- The deferred throttled starts. A bucket admits its rows in `deferred_at`
@@ -710,12 +714,21 @@ CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_id
 
 -- The token buckets of the activity rate limits, as on Postgres. The first
 -- schedule of a key adds its row with a full bucket. A claim takes one token.
+-- An operator override replaces the rate or the burst until it expires. The
+-- times are epoch milliseconds. An old row has no create or update time.
 CREATE TABLE IF NOT EXISTS harvest_rate_limit_buckets (
-    bucket_key       TEXT    PRIMARY KEY,
-    tokens           REAL    NOT NULL,
-    refill_rate      REAL    NOT NULL,          -- tokens per second
-    burst            REAL    NOT NULL,
-    last_refilled_at INTEGER NOT NULL           -- epoch milliseconds
+    bucket_key           TEXT    PRIMARY KEY,
+    tokens               REAL    NOT NULL,
+    refill_rate          REAL    NOT NULL,      -- tokens per second
+    burst                REAL    NOT NULL,
+    last_refilled_at     INTEGER NOT NULL,
+    override_refill_rate REAL,                  -- NULL = the declared rate
+    override_burst       REAL,                  -- NULL = the declared burst
+    override_expires_at  INTEGER,               -- NULL = no override
+    created_at           INTEGER,
+    updated_at           INTEGER,               -- the last operator or config write
+    baseline_set_at      INTEGER,               -- the last permanent operator baseline
+    last_registered_at   INTEGER                -- the last registration
 );
 
 -- The operator holds on an activity type and on a queue, as on Postgres.
@@ -901,6 +914,10 @@ use crate::error::SqliteResult;
 ///   them. The built-in calendars are seeded once.
 /// - **workflow rerun** — `idx_harvest_executions_retry_of`, a partial index
 ///   on `retry_of_exec_id`. The column comes from issue #2029.
+/// - **bucket admin** — the override, create, update, baseline and
+///   registration columns of `harvest_rate_limit_buckets`, and the last four
+///   of them on `harvest_start_throttle_buckets`. Each is nullable, so an old
+///   row has no override and no operator baseline.
 ///
 /// # Errors
 ///
@@ -997,6 +1014,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     seed_calendars(conn)?;
     add_signal_key(conn)?;
     add_pause_columns(conn)?;
+    add_bucket_admin_columns(conn)?;
     add_start_source_columns(conn)?;
     add_schedule_origin_columns(conn)?;
     widen_ledger_model_check(conn)
@@ -1048,6 +1066,58 @@ fn add_pause_columns(conn: &Connection) -> SqliteResult<()> {
         )?;
     }
     Ok(())
+}
+
+/// Add the operator columns of the token buckets to an older file. An old
+/// row reads NULL in each column, so it has no override and no baseline.
+///
+/// A file opened by `SqliteRuntime::open` always has both tables, because
+/// the base [`SCHEMA`] creates them first. A bare older file may not.
+fn add_bucket_admin_columns(conn: &Connection) -> SqliteResult<()> {
+    if !table_exists(conn, "harvest_rate_limit_buckets")?
+        || !table_exists(conn, "harvest_start_throttle_buckets")?
+    {
+        return Ok(());
+    }
+    for (column, ddl) in [
+        ("override_refill_rate", "REAL"),
+        ("override_burst", "REAL"),
+        ("override_expires_at", "INTEGER"),
+        ("created_at", "INTEGER"),
+        ("updated_at", "INTEGER"),
+        ("baseline_set_at", "INTEGER"),
+        ("last_registered_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_rate_limit_buckets",
+            column,
+            &format!("ALTER TABLE harvest_rate_limit_buckets ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    for column in [
+        "created_at",
+        "updated_at",
+        "baseline_set_at",
+        "last_registered_at",
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_start_throttle_buckets",
+            column,
+            &format!("ALTER TABLE harvest_start_throttle_buckets ADD COLUMN {column} INTEGER"),
+        )?;
+    }
+    Ok(())
+}
+
+/// True iff the file has the table `name`.
+fn table_exists(conn: &Connection, name: &str) -> SqliteResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?)
 }
 
 /// Add the start provenance of a run to an older file. An old row reads

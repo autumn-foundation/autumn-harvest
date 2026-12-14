@@ -296,6 +296,33 @@ A drain runs one task at a time, so a cap above one does not add
 parallelism. The cap and the bucket still hold across runs of the file.
 `register_activity_raw` sets no dispatch option.
 
+#### Operator controls of breakers and buckets
+
+An operator can force a breaker and change the pacing of a bucket while the
+runtime runs. The admin routes of `HarvestPlugin` call these methods, as the
+Postgres routes change the breaker registry and the bucket table.
+
+- `rt.circuit_breakers()` returns the registry. A registration can build a
+  new one, so read it for each request.
+- `rt.force_circuit(activity, open)` forces a breaker open, or clears the
+  force and closes it. The next claim of the activity obeys it. An activity
+  with no breaker returns `None`.
+- `rt.set_rate_limit(key, rate, burst)` sets the permanent baseline of a
+  bucket. A new key starts full. A start throttle key writes the throttle
+  bucket. A later registration keeps the baseline.
+- `rt.set_rate_limit_override(key, declared, pacing)` sets a TTL'd override
+  of the rate, the burst or both. `rt.clear_rate_limit_override(key)` ends
+  it early. Each returns the stored baseline.
+
+A pacing write settles the balance at the old rate first, as on Postgres.
+It also moves each waiting first attempt of the bucket to now, so the next
+claim gates it at the new pacing. When an override ends inside a refill
+interval, each part accrues at its own rate. The shared
+`autumn_harvest::rate_pacing` module holds these rules for both backends.
+`SqliteReader::rate_limit_buckets` lists each activity and start throttle
+bucket. SQLite has no idle bucket sweep yet, so no read uses
+`baseline_set_at` or `last_registered_at`.
+
 ---
 
 ## 6. Starting a workflow
@@ -2062,8 +2089,6 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- The circuit breaker and rate limit admin routes, which answer `501`:
-  #2937.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.

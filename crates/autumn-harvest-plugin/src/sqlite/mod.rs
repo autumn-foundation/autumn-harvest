@@ -35,6 +35,7 @@ mod answers;
 mod api;
 mod batch;
 mod calendars;
+mod circuits;
 pub(crate) mod dags;
 mod driver;
 mod fleet;
@@ -47,6 +48,7 @@ mod outbox;
 #[cfg(test)]
 mod parity;
 mod pause;
+mod rate_limits;
 mod reads;
 mod replica;
 mod reset;

@@ -32,3 +32,16 @@ both backends. The shared `payload_depth::within_cap` checks and drops the
 value without recursion. Tests: `a_rerun_refuses_an_input_nested_past_the_depth_cap`
 on Postgres and on SQLite, `rerun_input_override_nested_past_the_depth_cap_is_rejected`
 on both plugins, and three unit tests of `within_cap`.
+
+**Circuit and rate-limit routes on SQLite (issue #2941).** The SQLite
+plugin serves the circuit list, get, force-open and force-close routes,
+the rate-limit list, the permanent baseline route and the TTL'd pacing
+override routes. Each answers the Postgres body, status codes and audit
+row. A force holds the next claim of the activity. The claim applies a
+pacing override at once, and accrues piecewise when the override ends
+mid-interval. The pure pacing rules move to `autumn_harvest::rate_pacing`,
+so both backends share them. An old Harvest file gains the bucket columns
+on open. The queue, worker and priority routes now name #2948 in the gap
+list, and `/admin/status` names #2949. Tests: `circuit_rate_parity` in the
+SQLite plugin suite, and the operator pacing tests in `dispatch_rate_limit`
+and `dispatch_circuit_breaker`.

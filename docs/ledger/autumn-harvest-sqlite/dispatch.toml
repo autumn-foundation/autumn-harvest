@@ -14,6 +14,13 @@ kind = ["read"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 
+["stored_bucket"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+
 ["take_token"]
 driver = "per_task"
 backend = ["sqlite"]

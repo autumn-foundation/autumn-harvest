@@ -272,6 +272,8 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::fork_rerun::routes(flags))
         .merge(super::batch::routes(flags))
         .merge(super::calendars::routes(flags))
+        .merge(super::circuits::routes(flags))
+        .merge(super::rate_limits::routes(flags))
         .merge(super::schedule_history::routes(flags))
         .merge(super::schedule_forecast::routes())
         .merge(super::schedule_backfill::routes())

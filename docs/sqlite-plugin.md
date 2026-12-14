@@ -650,6 +650,10 @@ stores, so it can be a subset of the Postgres body.
 | `GET /admin/queues/paused` | |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
+| `GET /admin/circuits`, `GET /admin/circuits/{activity_name}` | admin only. See [Circuit and rate-limit routes](#circuit-and-rate-limit-routes) |
+| `POST /admin/circuits/{activity_name}/force-open`, `/force-close` | admin only. Each force adds one audit row |
+| `GET /admin/rate-limits`, `POST /admin/rate-limits/{key}` | admin only. The list holds the start throttle buckets too |
+| `POST`, `DELETE /admin/rate-limits/{activity_name}/override` | admin only. Each write adds one audit row |
 | `POST /workflows/{id}/reset` | `?dry_run=true` answers the plan. See [Reset, fork, rerun and batch routes](#reset-fork-rerun-and-batch-routes) |
 | `POST /workflows/{id}/fork`, `/rerun` | admin only. An empty rerun body clones the source input |
 | `POST /workflows/batch_reset`, `/workflows/batch_start` | admin only |
@@ -774,6 +778,32 @@ An override of a start throttle replaces the declared rate or burst of the
 static bucket of a type until its `ttl_secs` ends. The cap is one day, as on
 Postgres. A start, the fire pass and the wake read use it. A type with a key
 expression answers `409`, and a type with no throttle answers `404`.
+
+### Circuit and rate-limit routes
+
+Each route answers the Postgres body, status codes and texts, and writes
+the Postgres audit row. The bodies are the Postgres types, so the field set
+cannot drift.
+
+- The circuit routes read the breakers of the runtime of the Harvest file
+  for each request. The drain reads the same breakers, so a force holds the
+  next claim of the activity. An activity with no breaker is a `404` with
+  no audit row.
+- `GET /admin/rate-limits` lists the activity buckets and the start
+  throttle buckets, sorted by key. Postgres keeps both kinds in one table.
+  One file is one shard, so `shard_disagreement` is always `false`.
+- `POST /admin/rate-limits/{key}` sets the permanent baseline of any key.
+  A start throttle key writes its throttle bucket. A later registration
+  keeps the baseline.
+- An override replaces the rate, the burst or both until its `ttl_secs`
+  ends. The cap is one day, as on Postgres. The next claim uses it, so a
+  waiting task runs at once. An unknown activity or one with no rate limit
+  is a `404`, and a dynamic per-key limit is a `409`. Each refusal adds one
+  failed audit row.
+
+Breaker state lives in each process on both backends. On Postgres, a
+force reaches the worker of the API process only. SQLite runs the routes
+and the drain in one process, so a force always reaches the drain.
 
 ### Agent answers
 

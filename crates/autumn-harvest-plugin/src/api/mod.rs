@@ -207,7 +207,10 @@ pub(crate) use queue_pause::{
 #[cfg(feature = "sqlite")]
 pub(crate) use quotas::quota_limit_fields;
 #[cfg(feature = "sqlite")]
-pub(crate) use rate_limits::PacingOverrideResponse;
+pub(crate) use rate_limits::{
+    PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,
+    SetRateLimitRequest, pacing_override_expiry,
+};
 pub use reserved_names::{
     AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
     RefusalAudit, ReservedSignal, ReservedWorkflowType, agent_answer_idempotency_key,

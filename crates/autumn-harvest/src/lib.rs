@@ -588,6 +588,8 @@ pub mod tx_retry;
 
 /// The keys of the dynamic rate-limit buckets. Each backend builds them.
 pub mod rate_bucket_key;
+/// The pure pacing rules of a token bucket. Each backend applies them.
+pub mod rate_pacing;
 /// `cfg(shuttle)` async-primitive shim (tokio under normal builds).
 ///
 /// Only the modules that opt into Shuttle model checking use it. See

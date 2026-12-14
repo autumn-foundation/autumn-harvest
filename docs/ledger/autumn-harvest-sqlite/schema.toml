@@ -88,6 +88,13 @@ tables = ["harvest_calendar_exclusions", "harvest_calendars"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
 
+["table_exists"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+
 ["widen_ledger_model_check"]
 driver = "setup"
 backend = ["sqlite"]

@@ -647,12 +647,13 @@ impl SqliteReader {
 
     /// Each token bucket, activity and start throttle, sorted by key.
     ///
+    /// Postgres keeps both kinds in one table, so its list holds both.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`] if the query fails.
-    #[allow(clippy::missing_const_for_fn, reason = "a stub until the port lands")]
     pub fn rate_limit_buckets(&self) -> SqliteResult<Vec<crate::RateLimitBucketRow>> {
-        Ok(Vec::new())
+        crate::rate_limit_admin::list_buckets(&self.conn)
     }
 
     /// The open runs of each concurrency key, as a supersede counts them.

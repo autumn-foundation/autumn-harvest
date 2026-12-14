@@ -969,6 +969,9 @@ pub struct Catalog {
     /// Each `#[activity]` by name: its default queue and whether it is
     /// local. The activity pause route refuses a local activity.
     pub activities: std::collections::BTreeMap<String, crate::api::ActivityCatalogEntry>,
+    /// The declared rate limit of each `#[activity]` that has one, by name.
+    /// The pacing override routes read it.
+    pub rate_limits: std::collections::BTreeMap<String, DeclaredRateLimit>,
     /// The declarative `#[signal]` handlers.
     pub signals: Vec<autumn_harvest::SignalHandlerInfo>,
     /// The declarative `#[query]` handlers.
@@ -1014,6 +1017,20 @@ impl Catalog {
                     (info.name.to_owned(), entry)
                 })
                 .collect(),
+            rate_limits: registry
+                .activities
+                .iter()
+                .filter_map(|info| {
+                    let rps = info.rate_limit_rps?;
+                    let declared = DeclaredRateLimit {
+                        refill_rate: rps,
+                        burst: info.rate_limit_burst.unwrap_or(rps),
+                        key: info.rate_limit_key.unwrap_or(info.name).to_owned(),
+                        key_expr: info.rate_limit_key_expr,
+                    };
+                    Some((info.name.to_owned(), declared))
+                })
+                .collect(),
             signals: registry.signals.clone(),
             queries: registry.queries.clone(),
             updates: registry.updates.clone(),
@@ -1039,6 +1056,19 @@ impl Catalog {
             .upgrade()
             .unwrap_or_else(autumn_harvest::context::empty_shared_state)
     }
+}
+
+/// The declared rate limit of one activity, as the Postgres override routes
+/// resolve it from the registry.
+pub struct DeclaredRateLimit {
+    /// The declared refill rate, in tokens per second.
+    pub refill_rate: f64,
+    /// The declared burst. It is the rate when the activity declares none.
+    pub burst: f64,
+    /// The static bucket key: `rate_limit_key`, or the activity name.
+    pub key: String,
+    /// The key expression of a dynamic per-key limit.
+    pub key_expr: Option<&'static str>,
 }
 
 /// The result of a chain walk (issue #2489).
