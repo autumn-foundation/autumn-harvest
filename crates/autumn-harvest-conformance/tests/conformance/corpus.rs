@@ -1215,6 +1215,35 @@ pub fn two_local_activities() -> Scenario {
 }
 
 #[workflow]
+pub async fn joins_two_locals_and_a_side_effect(
+    ctx: &WorkflowContext,
+    n: i64,
+) -> Result<i64, String> {
+    let info = local_double_info();
+    let (a, b, seven) = tokio::join!(
+        ctx.execute_local_activity::<_, i64>(&info, n),
+        ctx.execute_local_activity::<_, i64>(&info, n + 1),
+        async { ctx.side_effect("seven", || 7_i64) },
+    );
+    let seven: i64 = seven.map_err(err)?;
+    Ok(a.map_err(err)? + b.map_err(err)? + seven)
+}
+
+/// Two local activities and a side effect after them in one batch.
+///
+/// The side effect waits with the second local for the next cycle. So its
+/// event comes after the schedule event of that local on each backend.
+pub fn two_local_activities_and_a_side_effect() -> Scenario {
+    Scenario::new(
+        "two_local_activities_and_a_side_effect",
+        "joins_two_locals_and_a_side_effect",
+        || vec![joins_two_locals_and_a_side_effect_info()],
+        &[K::RunLocalActivity, K::RecordSideEffect],
+    )
+    .activities(shared_activities)
+}
+
+#[workflow]
 pub async fn abandons_an_activity(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     poll_once(ctx.execute_activity_raw("double", json!(n), "default"));
     Ok(n)

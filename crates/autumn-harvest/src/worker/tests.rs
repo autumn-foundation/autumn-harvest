@@ -6713,24 +6713,28 @@ fn local_command(name: &str) -> WorkflowCommand {
 
 #[test]
 fn extract_run_local_activity_keeps_the_first_of_two_locals() {
+    let marker = |name: &str| WorkflowCommand::RecordMarker {
+        name: name.to_string(),
+        details: serde_json::Value::Null,
+    };
     let commands = vec![
         local_command("first"),
+        marker("between"),
         local_command("second"),
-        WorkflowCommand::RecordMarker {
-            name: "after".to_string(),
-            details: serde_json::Value::Null,
-        },
+        marker("after"),
     ];
 
     let batch = extract_run_local_activity(commands);
 
     // The first local runs. The body emits the second on its next cycle, so
-    // replay matches each result to its own call.
+    // replay matches each result to its own call. An event after the second
+    // local waits for that cycle too. Otherwise it lands before the schedule
+    // event of the second local, and that match diverges on replay.
     assert_eq!(batch.run.name, "first");
     assert!(batch.pre_schedule_events.is_empty());
     assert!(matches!(
         batch.post_schedule_events.as_slice(),
-        [WorkflowEvent::MarkerRecorded { name, .. }] if name == "after"
+        [WorkflowEvent::MarkerRecorded { name, .. }] if name == "between"
     ));
 }
 

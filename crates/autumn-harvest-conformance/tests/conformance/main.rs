@@ -96,6 +96,7 @@ corpus! {
         unawaited_timer_in_last_cycle,
         unawaited_signal_wait_in_last_cycle,
         two_local_activities,
+        two_local_activities_and_a_side_effect,
         acquire_beside_cancellable_timer,
         external_beside_cancellable_timer,
         side_effect_after_external,

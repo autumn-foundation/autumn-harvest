@@ -152,6 +152,19 @@ async fn joins_two_locals(ctx: &WorkflowContext, n: i64) -> Result<i64, String> 
     Ok(a.map_err(|e| e.to_string())? + b.map_err(|e| e.to_string())?)
 }
 
+/// Joins two local activities with a side effect after them.
+#[workflow]
+async fn joins_two_locals_and_a_side_effect(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let info = double_info();
+    let (a, b, seven) = tokio::join!(
+        ctx.execute_local_activity::<_, i64>(&info, n),
+        ctx.execute_local_activity::<_, i64>(&info, n + 1),
+        async { ctx.side_effect("seven", || 7_i64) },
+    );
+    let seven = seven.map_err(|e| e.to_string())?;
+    Ok(a.map_err(|e| e.to_string())? + b.map_err(|e| e.to_string())? + seven)
+}
+
 /// Joins a local activity with a timer, which issue #950 forbids.
 #[workflow]
 async fn joins_local_with_timer(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -438,6 +451,26 @@ async fn two_local_activities_in_one_batch_run_in_order() {
         })
         .collect();
     assert_eq!(inputs, [&json!(1), &json!(2)], "{history:?}");
+    assert_replays(info.name, info.handler, history).await;
+}
+
+// An event after a deferred local waits for the cycle of that local. So the
+// schedule event of the second local comes before the side effect, and
+// replay matches each call.
+#[tokio::test]
+async fn a_side_effect_after_a_deferred_local_replays() {
+    let info = joins_two_locals_and_a_side_effect_info();
+    let mut rt = runtime(&info);
+    let exec = rt.start_workflow(info.name, json!(1)).unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    // double(1) + double(2) + 7 = 13.
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == 13),
+        "got {state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
     assert_replays(info.name, info.handler, history).await;
 }
 
