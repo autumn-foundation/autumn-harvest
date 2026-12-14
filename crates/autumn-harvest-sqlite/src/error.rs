@@ -80,6 +80,26 @@ pub enum SqliteError {
         reason: crate::HistoryCapReason,
     },
 
+    /// No activity task of this run has this id.
+    ///
+    /// A retry-now or a fail-now of an unknown task, or of a task of another
+    /// run, returns it, as Postgres returns `NotFound`. The management API
+    /// answers `404`.
+    #[error("activity task {task_id} not found for workflow {execution_id}")]
+    ActivityTaskNotFound {
+        /// The run that the call named.
+        execution_id: ExecutionId,
+        /// The task id that the call named.
+        task_id: uuid::Uuid,
+    },
+
+    /// The state of an activity task refuses a retry-now or a fail-now.
+    ///
+    /// The message is the Postgres message of the same refusal. The
+    /// management API answers `409`.
+    #[error("{0}")]
+    ActivityTaskConflict(String),
+
     /// A deadline extension targeted a token that is no longer `PENDING`.
     #[error("external task {token} is already terminal ({state}); cannot extend its deadline")]
     ExternalTaskNotPending {

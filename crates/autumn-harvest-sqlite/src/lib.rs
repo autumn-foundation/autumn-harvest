@@ -990,12 +990,12 @@ pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
     BatchStartRequest, ConcurrencyUsage, ContextActivityBody, ContextFn, DebounceAdmission,
-    ExecutionOutcome, HeldBatch, HeldDebounce, LedgerActivityBody, MAX_PAUSE_REASON_LEN,
-    MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution, PendingKind, PendingStart,
-    QuotaUsage, ResumedWorkflowExecution, RunState, SignalDelivery, SignalWithStart,
-    SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome,
-    ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
-    UNSUPPORTED_FEATURE_ERROR_TYPE,
+    ExecutionOutcome, ForceFailActivityOutcome, HeldBatch, HeldDebounce, LedgerActivityBody,
+    MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
+    PendingKind, PendingStart, QuotaUsage, ResumedWorkflowExecution, RetryActivityNowOutcome,
+    RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest,
+    SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
+    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

@@ -1,6 +1,7 @@
 //! The embedded, single-writer runtime: registration, start/signal ingress, the
 //! decision loop, and the two atomic-persist sites (dispatch + terminal).
 
+mod activity_ops;
 mod admission;
 mod apply;
 mod batch_jobs;
@@ -54,6 +55,7 @@ mod resident_tests;
 #[cfg(test)]
 mod tests;
 
+pub use activity_ops::{ForceFailActivityOutcome, RetryActivityNowOutcome};
 pub use admission::status as admission_status;
 pub use admission::{
     Admission, BatchAdmission, DebounceAdmission, PendingKind, PendingStart, ThrottleAdmission,

@@ -7,6 +7,7 @@
 
 mod activity_context;
 mod activity_info_features;
+mod activity_ops;
 mod activity_pause;
 mod activity_start_to_close;
 mod admission;
