@@ -72,7 +72,7 @@ pub async fn fork_workflow_execution(
     request: WorkflowForkRequest,
     registry: Option<&HandlerRegistry>,
 ) -> Result<ForkResult, WorkflowForkError> {
-    let request = request.normalized();
+    let request = crate::fork_plan::refuse_deep_payloads(request.normalized())?;
     let codecs = registry.map_or(&*crate::store::DEFAULT_PAYLOAD_CODECS, |reg| {
         reg.payload_codecs()
     });
@@ -104,7 +104,7 @@ pub async fn fork_workflow_execution_with_codecs(
     codecs: &PayloadCodecs,
     offloader: Option<&crate::payload_store::PayloadOffloader>,
 ) -> Result<ForkResult, WorkflowForkError> {
-    let request = request.normalized();
+    let request = crate::fork_plan::refuse_deep_payloads(request.normalized())?;
     crate::dispatch::buffered_settled(Box::pin(
         conn.transaction::<ForkResult, WorkflowForkError, _>(async |conn| {
             fork_in_transaction(conn, source_id, &request, None, codecs, offloader).await
@@ -132,7 +132,7 @@ pub async fn fork_workflow_execution_audited(
     registry: Option<&HandlerRegistry>,
     audit: &crate::models::NewAuditRecord<'_>,
 ) -> Result<ForkResult, WorkflowForkError> {
-    let request = request.normalized();
+    let request = crate::fork_plan::refuse_deep_payloads(request.normalized())?;
     let codecs = registry.map_or(&*crate::store::DEFAULT_PAYLOAD_CODECS, |reg| {
         reg.payload_codecs()
     });

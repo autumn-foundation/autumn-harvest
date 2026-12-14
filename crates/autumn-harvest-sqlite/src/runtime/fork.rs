@@ -133,7 +133,7 @@ impl SqliteRuntime {
         exec: ExecutionId,
         request: WorkflowForkRequest,
     ) -> SqliteResult<ForkResult> {
-        let request = request.normalized();
+        let request = autumn_harvest::fork_plan::refuse_deep_payloads(request.normalized())?;
         let now = (self.now_fn)();
         let new_exec = ExecutionId::new();
         let tx = self.conn.transaction()?;

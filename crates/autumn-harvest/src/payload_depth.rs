@@ -84,7 +84,7 @@ pub fn nests_past_cap(value: &Value) -> bool {
 /// `Value` drops its children by recursion. A tree of tens of thousands of
 /// levels overflows the stack when it drops, and the worker aborts. This
 /// function moves the children out first, and drops them one at a time.
-fn drop_without_recursion(value: Value) {
+pub(crate) fn drop_without_recursion(value: Value) {
     let mut pending = vec![value];
     while let Some(next) = pending.pop() {
         match next {

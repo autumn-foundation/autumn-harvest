@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::error::HarvestError;
 use crate::event::{ForkEffects, WorkflowEvent};
+use crate::payload_depth::{MAX_PAYLOAD_DEPTH, drop_without_recursion, nests_past_cap};
 use crate::reset_plan::{ResetInvalidPoint, ResetPlan, ResetPoint, ResetSkipReason};
 use crate::types::{ExecutionId, ShardId};
 
@@ -57,6 +58,48 @@ impl WorkflowForkRequest {
         // blank id is refused later.
         self
     }
+}
+
+/// Refuse a request whose input or override output nests past
+/// [`MAX_PAYLOAD_DEPTH`].
+///
+/// A stored payload past the cap makes each later load of the history fail.
+/// A recursive walk, such as a schema check or a serializer, overflows the
+/// call stack on a very deep value. So each backend calls this function first.
+/// The check and the drop of a refused request use no recursion.
+///
+/// # Errors
+///
+/// Returns [`WorkflowForkError::InvalidOverride`] for a payload past the cap.
+pub fn refuse_deep_payloads(
+    mut request: WorkflowForkRequest,
+) -> Result<WorkflowForkRequest, WorkflowForkError> {
+    let message = if request.input.as_ref().is_some_and(nests_past_cap) {
+        Some(format!(
+            "the input nests more than {MAX_PAYLOAD_DEPTH} levels"
+        ))
+    } else {
+        request
+            .activity_overrides
+            .iter()
+            .find(|item| nests_past_cap(&item.output))
+            .map(|item| {
+                format!(
+                    "the output of '{}' occurrence {} nests more than {MAX_PAYLOAD_DEPTH} levels",
+                    item.activity_name, item.occurrence
+                )
+            })
+    };
+    let Some(message) = message else {
+        return Ok(request);
+    };
+    if let Some(input) = request.input.take() {
+        drop_without_recursion(input);
+    }
+    for item in request.activity_overrides.drain(..) {
+        drop_without_recursion(item.output);
+    }
+    Err(WorkflowForkError::InvalidOverride { message })
 }
 
 fn non_empty_or(value: &str, fallback: &str) -> String {
@@ -497,6 +540,73 @@ mod tests {
     use super::*;
     use crate::fork_plan::test_events::*;
     use crate::types::ActivityExecId;
+
+    /// A value of `depth` nested one-element arrays, built without recursion.
+    fn nested_arrays(depth: usize) -> Value {
+        let mut value = Value::Null;
+        for _ in 0..depth {
+            value = Value::Array(vec![value]);
+        }
+        value
+    }
+
+    fn with_output(output: Value) -> WorkflowForkRequest {
+        WorkflowForkRequest {
+            activity_overrides: vec![ForkActivityOverride {
+                activity_name: "charge".to_string(),
+                occurrence: 2,
+                output,
+            }],
+            ..WorkflowForkRequest::default()
+        }
+    }
+
+    #[test]
+    fn a_payload_at_the_depth_cap_passes() {
+        let request = WorkflowForkRequest {
+            input: Some(nested_arrays(MAX_PAYLOAD_DEPTH)),
+            ..with_output(nested_arrays(MAX_PAYLOAD_DEPTH))
+        };
+        let kept = refuse_deep_payloads(request.clone()).unwrap();
+        assert_eq!(kept, request, "a request that fits stays as it was");
+    }
+
+    #[test]
+    fn an_input_past_the_depth_cap_is_refused() {
+        let request = WorkflowForkRequest {
+            input: Some(nested_arrays(MAX_PAYLOAD_DEPTH + 1)),
+            ..WorkflowForkRequest::default()
+        };
+        let Err(WorkflowForkError::InvalidOverride { message }) = refuse_deep_payloads(request)
+        else {
+            panic!("a deep input is refused");
+        };
+        assert!(message.contains("the input nests more than"), "{message}");
+    }
+
+    #[test]
+    fn an_override_output_past_the_depth_cap_is_refused() {
+        let Err(WorkflowForkError::InvalidOverride { message }) =
+            refuse_deep_payloads(with_output(nested_arrays(MAX_PAYLOAD_DEPTH + 1)))
+        else {
+            panic!("a deep override output is refused");
+        };
+        assert!(message.contains("'charge' occurrence 2"), "{message}");
+    }
+
+    // A recursive check or drop overflows the call stack long before this
+    // depth. The refusal must check and drop the value without recursion.
+    #[test]
+    fn a_huge_payload_is_refused_without_recursion() {
+        let request = WorkflowForkRequest {
+            input: Some(nested_arrays(1_000_000)),
+            ..with_output(nested_arrays(1_000_000))
+        };
+        assert!(matches!(
+            refuse_deep_payloads(request),
+            Err(WorkflowForkError::InvalidOverride { .. })
+        ));
+    }
 
     #[test]
     fn effects_default_to_recorded() {
