@@ -119,8 +119,8 @@ const fn held_count_sql(hold: Hold) -> &'static str {
 /// Every hold with its held backlog, oldest first, as on Postgres.
 ///
 /// The count is correlated, so it runs once per hold. A grouped count would
-/// read the whole `PENDING` backlog of the file, and that backlog is largest
-/// in the incident that the operator reads this for.
+/// read the whole `PENDING` backlog of the file. That backlog is largest in
+/// the incident that the operator reads this for.
 const fn list_sql(hold: Hold) -> &'static str {
     match hold {
         Hold::Activity => {
