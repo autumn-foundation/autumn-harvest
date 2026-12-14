@@ -484,6 +484,20 @@ pub enum SqliteError {
     #[error("schedule not found: {0}")]
     ScheduleNotFound(String),
 
+    /// No calendar has this name, as the Postgres `NotFound` of a calendar.
+    #[error("calendar '{0}' not found")]
+    CalendarNotFound(String),
+
+    /// A calendar of this name exists already, as on Postgres.
+    #[error("calendar '{0}' already exists")]
+    CalendarExists(String),
+
+    /// The calendar is built in, so a delete is refused, as on Postgres.
+    #[error(
+        "built-in calendar '{0}' cannot be deleted; create a custom calendar with the same name          to shadow it"
+    )]
+    BuiltInCalendar(String),
+
     /// A value stored in `SQLite` could not be parsed back into its Rust type.
     #[error("corrupt stored value: {0}")]
     Corrupt(String),

@@ -479,6 +479,27 @@ impl SqliteReader {
         crate::llm_ledger::spend_for_search_attribute(&self.conn, key, value, since)
     }
 
+    /// Every named calendar, by name. See
+    /// [`SqliteRuntime::list_calendars`](crate::SqliteRuntime::list_calendars).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_calendars(&self) -> SqliteResult<Vec<crate::CalendarRow>> {
+        crate::calendar::list_calendars(&self.conn)
+    }
+
+    /// The calendar `name` and its excluded dates, if it exists. See
+    /// [`SqliteRuntime::calendar`](crate::SqliteRuntime::calendar).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored date that does not
+    /// parse, and [`SqliteError::Sqlite`] if a query fails.
+    pub fn calendar(&self, name: &str) -> SqliteResult<Option<crate::CalendarDetail>> {
+        crate::calendar::calendar_detail(&self.conn, name)
+    }
+
     /// Every stored schedule, by workflow name (issue #2471). See
     /// [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules).
     ///

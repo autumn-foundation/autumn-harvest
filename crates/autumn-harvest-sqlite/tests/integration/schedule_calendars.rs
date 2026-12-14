@@ -5,6 +5,9 @@
 //! calendar that an operator writes filters the schedule tick, as on
 //! Postgres.
 
+// A `#[workflow]` must be `async`, even when its body has no `.await`.
+#![allow(clippy::unused_async)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -24,7 +27,8 @@ async fn tick(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 
 /// 2026-03-02T00:00:00Z in epoch milliseconds, a Monday.
 const MONDAY: i64 = 1_772_409_600_000;
-const MINUTE: i64 = 60_000;
+const NINE: i64 = 9 * 3_600_000;
+const DAY: i64 = 86_400_000;
 
 fn names(rt: &SqliteRuntime) -> Vec<String> {
     rt.list_calendars()
@@ -52,7 +56,7 @@ fn the_built_in_calendars_are_listed_by_name() {
     let us = rt.calendar("us-federal-holidays").unwrap().expect("seeded");
     assert!(us.exclusion_dates.contains(&date(2026, 1, 1)));
     let weekends = rt.calendar("weekends-off").unwrap().expect("seeded");
-    assert!(weekends.exclusion_dates.is_empty());
+    assert_eq!(weekends.exclusion_dates, []);
     assert!(rt.calendar("nope").unwrap().is_none());
 }
 
@@ -95,7 +99,7 @@ fn a_custom_calendar_round_trips() {
     // A new calendar of the same name starts with no dates.
     rt.create_calendar("ops-freeze", None).unwrap();
     let detail = rt.calendar("ops-freeze").unwrap().unwrap();
-    assert!(detail.exclusion_dates.is_empty(), "{detail:?}");
+    assert_eq!(detail.exclusion_dates, [], "{detail:?}");
 }
 
 // A missing calendar is not found for a replace and a delete. A built-in
@@ -154,7 +158,7 @@ fn the_reader_lists_and_gets_each_calendar() {
 #[tokio::test]
 async fn an_operator_calendar_filters_the_tick() {
     let dir = tempfile::tempdir().unwrap();
-    let clock = Arc::new(AtomicI64::new(MONDAY - MINUTE));
+    let clock = Arc::new(AtomicI64::new(MONDAY));
     let mut rt = SqliteRuntime::open(dir.path().join("harvest.db")).unwrap();
     let read_clock = clock.clone();
     rt.set_clock(move || Timestamp::from_millisecond(read_clock.load(Ordering::SeqCst)).unwrap());
@@ -163,13 +167,14 @@ async fn an_operator_calendar_filters_the_tick() {
     rt.replace_calendar_exclusions("ops-freeze", &[date(2026, 3, 2)])
         .unwrap();
     rt.upsert_schedule(
-        &WorkflowSchedule::new("tick", Schedule::Interval(Duration::from_secs(86_400)))
+        &WorkflowSchedule::new("tick", Schedule::Cron("0 9 * * *".to_string()))
             .with_input(json!(1))
+            .with_jitter(Duration::ZERO)
             .with_calendar(Some("ops-freeze".to_string())),
     )
     .unwrap();
 
-    clock.store(MONDAY + MINUTE, Ordering::SeqCst);
+    clock.store(MONDAY + NINE, Ordering::SeqCst);
     rt.poll_once().await.unwrap();
     let runs = rt
         .list_executions(&ExecutionFilter::new().workflow_name("tick"))
@@ -179,7 +184,7 @@ async fn an_operator_calendar_filters_the_tick() {
     let decisions = rt.schedule_decisions(Some("tick")).unwrap();
     assert_eq!(decisions[0].reason_code, "calendar", "{decisions:?}");
 
-    clock.store(MONDAY + 86_400_000 + MINUTE, Ordering::SeqCst);
+    clock.store(MONDAY + DAY + NINE, Ordering::SeqCst);
     rt.run_until_idle().await.unwrap();
     let runs = rt
         .list_executions(&ExecutionFilter::new().workflow_name("tick"))
