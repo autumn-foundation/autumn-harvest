@@ -26,7 +26,7 @@ plugin wiring in [step 3](#3-wire-the-plugin) below is different:
 [chapter 13](13-broker-connectors.md)'s `connectors` feature:
 
 ```toml
-autumn-harvest-plugin = { version = "0.11", features = ["webhooks"] }
+autumn-harvest-plugin = { version = "0.12", features = ["webhooks"] }
 ```
 
 Skipping this fails at the `.webhooks(webhooks![...])` call in step 3, not at
@@ -124,6 +124,9 @@ upstream provider `Idempotency-Key` header on the delivery is deliberately
 provider's key, not a Harvest start key), so it can neither collapse two
 distinct events that reuse a provider key nor trip the start-throttle/debounce/
 batch mutual-exclusion `400`.
+
+To collapse the retries of one provider event into one run, put a debounce
+on the workflow. Read [Debounced workflow starts](../debounce.md).
 
 ## Signaling a running workflow instead of starting one
 

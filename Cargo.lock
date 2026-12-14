@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "agent-loop-hit-rate"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-agent",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agent-mesh"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-agent",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "agent-strategies"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest-agent",
  "autumn-harvest-sqlite",
@@ -416,7 +416,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "autoresearch"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-agent",
@@ -435,8 +435,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "autumn-devtools-core"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "686a04ea1a5784dd92b3fb25e565d04bc6f001f01bdd9644bbe23c092358d5c9"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "autumn-harvest"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -505,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-agent"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-sqlite",
@@ -535,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "clap",
@@ -560,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-conformance"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-sqlite",
@@ -577,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-macros"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -586,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-plugin"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "autumn-harvest",
@@ -608,14 +617,16 @@ dependencies = [
  "futures",
  "jiff 1.1.0",
  "jiff-diesel",
- "jsonwebtoken",
+ "jsonwebtoken 11.1.0",
  "matchit 0.9.2",
  "maud",
  "percent-encoding",
  "postgresql_archive",
  "proptest",
+ "rcgen",
  "rdkafka",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -625,6 +636,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "tower",
@@ -635,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-redis"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "autumn-harvest",
@@ -660,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-sandbox-guest"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "libc",
@@ -669,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-sqlite"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "futures",
@@ -687,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-verify"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "clap",
@@ -705,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "autumn-harvest-wasm"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "lru 0.19.2",
  "rand 0.10.4",
@@ -720,9 +732,9 @@ dependencies = [
 
 [[package]]
 name = "autumn-macros"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cc0fd3fa36f4ef8faa285e1ee30837212f09d1fd56ecf0d41708661d0360bd7"
+checksum = "50a5140e32e6c828dc0796da096bddeb5b434e9ccb400e7fecde414e6ab1b2e3"
 dependencies = [
  "autumn-macros-support",
  "proc-macro-crate",
@@ -735,9 +747,9 @@ dependencies = [
 
 [[package]]
 name = "autumn-macros-model"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69fedf4dd4c2058a6c438d5ca9bf58027c179d497c590dd058ef9e44fa707c98"
+checksum = "20b01a8fe410f9bd6d285988400594fd45677a8826b49bdd0950d4ab972a9186"
 dependencies = [
  "autumn-macros-support",
  "autumn-schema-core",
@@ -749,9 +761,9 @@ dependencies = [
 
 [[package]]
 name = "autumn-macros-repository"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28d6fb74ab823c956852844b93da50cf6c113d47bdc4dfc81bd83803a3b04b87"
+checksum = "d7aa02496e897907fa21e24f051c9cdaa8bb76020f8c1ae18c877d12dc18dc75"
 dependencies = [
  "autumn-macros-support",
  "proc-macro-crate",
@@ -762,9 +774,9 @@ dependencies = [
 
 [[package]]
 name = "autumn-macros-support"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f6282d91b116307c24d3c6164d91a26cee7db057c8790de0fea53cde34a284c"
+checksum = "a5147e8977efc345c708e73d6ffaadbb9c25645310b9ffadb39faa3aaee978d6"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -775,23 +787,36 @@ dependencies = [
 
 [[package]]
 name = "autumn-schema-core"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47b4b726b6f64420277d895ed7e0148a006f9394deb2eb7b2502c0b24e3acc5c"
+checksum = "3bee2348de1dc1cbac13e3f94e1be8c59d8cf2eb6cc5483b4d3b37eaf21e4700"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "autumn-web"
-version = "0.11.0"
+name = "autumn-ui"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e6d46f4bff2a6f05c6aa306f8d120496847e852e52965cb985969a6f163615c"
+checksum = "919dec65a61f60183240394e05d9641c67533112170c247c4380256da6a77d8d"
+dependencies = [
+ "axum-core",
+ "http",
+ "maud",
+]
+
+[[package]]
+name = "autumn-web"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ded520e2655490a825d895044abf58a5e7131bfc3c5049378689f1cde5de064e"
 dependencies = [
  "aes-gcm",
+ "autumn-devtools-core",
  "autumn-macros",
  "autumn-macros-model",
  "autumn-macros-repository",
+ "autumn-ui",
  "axum",
  "base64 0.23.1",
  "bcrypt",
@@ -802,7 +827,7 @@ dependencies = [
  "diesel",
  "diesel-async",
  "diesel_migrations",
- "ed25519-dalek 2.2.0",
+ "ed25519-dalek 3.0.0",
  "fd-lock",
  "flate2",
  "foldhash",
@@ -818,7 +843,7 @@ dependencies = [
  "indexmap 2.14.2",
  "inventory",
  "jiff 1.1.0",
- "jsonwebtoken",
+ "jsonwebtoken 12.0.0",
  "libsqlite3-sys",
  "loom",
  "lru 0.19.2",
@@ -826,7 +851,7 @@ dependencies = [
  "maud",
  "moka",
  "multer",
- "nix 0.31.3",
+ "nix 0.32.0",
  "p256 0.14.0",
  "percent-encoding",
  "pin-project-lite",
@@ -858,6 +883,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "tower",
@@ -869,6 +895,7 @@ dependencies = [
  "uuid",
  "validator",
  "webpki-roots",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -1455,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "billing-autumn-web"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-plugin",
@@ -1564,6 +1591,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1907,7 +1935,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "claude-agent-daemon"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-agent",
@@ -2467,9 +2495,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.10"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c035cb64cba03dad2fb921f3e218785e8cf9a41790da5eb3a1400f62fa2be11"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -2477,6 +2505,7 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
+ "serdect",
  "subtle",
  "zeroize",
 ]
@@ -2499,6 +2528,16 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "getrandom 0.4.3",
  "hybrid-array",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "crypto-primes"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
+dependencies = [
+ "crypto-bigint 0.7.12",
  "rand_core 0.10.1",
 ]
 
@@ -2533,9 +2572,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.7"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2376ffd6f96d8a9db59875b4b6b0237d6900b5baf64279714e05493ce64828a"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2781,7 +2820,7 @@ dependencies = [
  "const-oid 0.9.6",
  "der_derive",
  "flagset",
- "pem-rfc7468",
+ "pem-rfc7468 0.7.0",
  "zeroize",
 ]
 
@@ -2792,6 +2831,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid 0.10.2",
+ "pem-rfc7468 1.0.0",
  "zeroize",
 ]
 
@@ -2995,6 +3035,7 @@ dependencies = [
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3111,6 +3152,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
+ "pkcs8 0.11.0",
  "signature 3.0.0",
 ]
 
@@ -3160,7 +3202,7 @@ dependencies = [
  "generic-array",
  "group 0.13.0",
  "hkdf 0.12.4",
- "pem-rfc7468",
+ "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1 0.7.3",
@@ -3175,13 +3217,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct 1.0.0",
- "crypto-bigint 0.7.10",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "digest 0.11.3",
  "ff 0.14.0",
  "group 0.14.0",
  "hkdf 0.13.0",
  "hybrid-array",
+ "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sec1 0.8.1",
@@ -3237,7 +3280,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3724,7 +3767,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-verify-corpus-boundary"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "harvest-verify-corpus-helpers",
@@ -3735,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-verify-corpus-clean"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "harvest-verify-corpus-helpers",
@@ -3747,7 +3790,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-verify-corpus-helpers"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "harvest-verify-corpus-helpers-deep",
  "rand 0.10.4",
@@ -3757,11 +3800,11 @@ dependencies = [
 
 [[package]]
 name = "harvest-verify-corpus-helpers-deep"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "harvest-verify-corpus-seeded"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "harvest-verify-corpus-helpers",
@@ -3826,7 +3869,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "history-load-gate"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-sqlite",
@@ -4519,13 +4562,34 @@ dependencies = [
  "hmac 0.12.1",
  "js-sys",
  "p256 0.13.2",
- "p384",
+ "p384 0.13.1",
  "rand 0.8.8",
- "rsa",
+ "rsa 0.9.10",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "signature 2.2.0",
+ "zeroize",
+]
+
+[[package]]
+name = "jsonwebtoken"
+version = "12.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "js-sys",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "rsa 0.10.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "signature 3.0.0",
  "zeroize",
 ]
 
@@ -4933,6 +4997,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4954,7 +5030,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5219,6 +5295,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p384"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
+dependencies = [
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
+ "fiat-crypto 0.3.0",
+ "primefield",
+ "primeorder 0.14.0",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5330,6 +5420,15 @@ name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+dependencies = [
+ "base64ct",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
 dependencies = [
  "base64ct",
 ]
@@ -5515,6 +5614,16 @@ dependencies = [
  "der 0.7.10",
  "pkcs8 0.10.2",
  "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs1"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -5717,7 +5826,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
 dependencies = [
- "crypto-bigint 0.7.10",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "ff 0.14.0",
  "rand_core 0.10.1",
@@ -5906,7 +6015,7 @@ checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quickstart"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-plugin",
@@ -6223,7 +6332,7 @@ dependencies = [
 
 [[package]]
 name = "recall-eval"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest-agent",
  "autumn-harvest-sqlite",
@@ -6462,7 +6571,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
- "crypto-bigint 0.7.10",
+ "crypto-bigint 0.7.12",
  "hmac 0.13.0",
 ]
 
@@ -6487,7 +6596,7 @@ dependencies = [
 
 [[package]]
 name = "rhai-scripts"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-sqlite",
@@ -6537,12 +6646,33 @@ dependencies = [
  "num-bigint-dig",
  "num-integer",
  "num-traits",
- "pkcs1",
+ "pkcs1 0.7.5",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "signature 2.2.0",
  "spki 0.7.3",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rsa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
+dependencies = [
+ "const-oid 0.10.2",
+ "crypto-bigint 0.7.12",
+ "crypto-common 0.2.2",
+ "crypto-primes",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "pkcs1 0.8.0",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha2 0.11.3",
+ "signature 3.0.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -6627,7 +6757,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6685,7 +6815,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6732,7 +6862,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saga-choreography"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "jiff 1.1.0",
@@ -6910,7 +7040,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a253edfdea34032da21af84e16fcc94f4c7a6ba237f9f3bc2dbf43cea8535c44"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -7513,7 +7643,7 @@ dependencies = [
 
 [[package]]
 name = "standalone-runner"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-cli",
@@ -7758,10 +7888,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9338,7 +9468,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9625,7 +9755,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "fancy-regex 0.21.0",
  "proc-macro2",

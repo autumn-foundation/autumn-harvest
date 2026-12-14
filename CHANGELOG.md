@@ -7,6 +7,137 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-13
+
+### Upgraded
+
+- **`autumn-web` 0.12.** `autumn-harvest-plugin` now depends on `autumn-web` 0.12, which moves every framework TLS config to `aws-lc-rs` with post-quantum key exchange first. An app that mounts `HarvestPlugin` bumps `autumn-web` to `"0.12"` in the same change. `HarvestPlugin` declares the range `0.12`. `autumn_web::tenancy::CURRENT_TENANT` now holds a `TenantId`, not a `String`. `autumn-web` 0.12 adds `jsonwebtoken` 12 and `rsa` 0.10 to the tree. See [`docs/upgrading/autumn-web-0.12.md`](docs/upgrading/autumn-web-0.12.md) and [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.1.
+
+- **Post-quantum key exchange on each TLS client that Harvest opens (issue #2865).** The new `pq-tls` feature builds the `aws-lc-rs` rustls provider, with `X25519MLKEM768` first. The default `tls` feature turns it on. Postgres, `harvest migrate`, Redis, the plugin and CLI HTTP clients and the agent model providers use it. No workspace crate selects `ring`. A classical server still connects. **Build change:** `aws-lc-rs` needs cmake and a C compiler. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.2 and §5.2.
+
+- **`rusqlite` 0.43 (PR #2790).** Entity SQL refuses blank SQL itself, so the refusal is the same on 0.42 and 0.43. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.15 and §5.3.
+
+- **`croner` 5 (PR #2963).** The cron parser refuses a weekday or month name outside its own field and a bare `L` in the day-of-week field. `SUN-SUN` now matches Sundays only. A stored schedule with a refused pattern stops firing, so fix each one before the roll. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.16.
+
+### Changed
+
+- **The workflow cache has a byte budget (issue #2914).** It evicts past `workflow_cache_bytes`, 256 MiB by default, as well as past its entry limit. `WorkerConfig` and `WorkerRuntimeConfig` gain `workflow_cache_bytes`. The gauge `harvest.workflow.cache_bytes` reports the charged total. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.17 and §1.20.
+
+- **SQLite `max_active_runs` counts direct starts (issue #2951).** A run that `start_workflow` or the start route started now fills a slot of the schedule of its type, as on Postgres. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.18.
+
+- **The sandbox pivot runs the code in a PID namespace (issue #3082).** `FsIsolation::Pivot` gives each run a private `/proc`, so `/proc/self/exe` works for rustup, `rustc` and `ps`. A host that refuses a PID namespace fails the run closed. Under a non-root worker, the process limit adds two. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.19.
+
+- **A rate limit burst below one token is refused (issue #2937).** Such a bucket never admitted a task. A declared `max_input_bytes` now also raises the input cap of the workflow context on Postgres. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.20.
+
+- **The batch claim is on by default, and a single claim sends a lean statement first (follows issues #2693 and #2680, PR #2809).** A claim loop takes up to 8 rows in one statement (`builder::DEFAULT_CLAIM_BATCH_MAX`). A claim of one row sends a lean claim statement in front of the window statement, and takes the same row. `with_claim_batch_max(1)` and `with_claim_lean(false)` restore the 0.11.0 claim. The slot gauges and `in_flight_count` no longer count the permits that a poll holds. `CHANGELOG.md` `[0.11.0]` said that the batch claim was off by default. That held for 0.11.0 only. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.3 and §1.4, [`docs/performance-claim-batch.md`](docs/performance-claim-batch.md) and [`docs/performance-claim-lean-tier.md`](docs/performance-claim-lean-tier.md).
+
+- **Agent answers move to their own routes (issue #2972).** Seven signal prefixes are reserved, such as `tool_approval:` and `tool_authorization:`. Each generic signal ingress refuses them with `403` `reserved_signal_namespace`. The answer routes `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` deliver an answer under the answer grant, for the kinds `approval`, `authorization`, `reconcile` (issue #3029), `demotion` (issue #3005) and `undo` (issue #3045). `harvest agents answer` and Vantage use them. The workflow type `agent_compensation` and the key prefix `agent_answer:` are reserved too. See [`docs/upgrading/agent-answer-routes.md`](docs/upgrading/agent-answer-routes.md) and [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.8.
+
+- **Agent tool-call fault paths act in every mode (issues #3018, #3019 and #3020).** A tool timeout ends inside the activity as `outcome_unknown`. A failed workspace save returns the output with a not-saved note, and no longer runs the tool again. A call with an earlier start runs again only when its tool is confined, a trusted read or idempotent. The built-in tools return `ErrorKind::Refused` for an argument error (issue #3012). See [`docs/upgrading/agent-unknown-outcome.md`](docs/upgrading/agent-unknown-outcome.md) and [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.9.
+
+- **The member crates move under `crates/` (issue #2822).** No crate is renamed and no dependency changes. A path dependency on a checkout adds `crates/`. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.6.
+
+- **The documented Postgres floor is 13+ (PR #2971).** On Postgres 12, `gen_random_uuid()` needs `pgcrypto`, and assay 18 measured a failed install in 2 of 4 setups. No code reads the server version. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.7.
+
+- **Breaking and behavior changes.** Inbound TLS offers `X25519MLKEM768` first (issue #2868). A spent LLM budget lets a cache hit through (issue #2913). A consolidation pass can replace and remove facts (ADR 0020). The tenant budget counts spend near the window start (PR #2858). A Vantage "Trigger now" honours the concurrency policy (issue #2969). The idle SQLite driver waits for its next deadline, and `harvest.sqlite.tick_ms` changes meaning (ADR 0021). `ToolContext`, `ToolCallRequest`, `ToolOutcome`, `AgentTask`, `WorkerConfig` and other types gain public fields and variants, and `Tool` is `'static`. Each has its own section in [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.
+
+- **Turn on the new features after the roll.** A `0.11.0` process cannot replay the new agent patches and activities, does not check a reserved signal name, and ignores the stored TLS policy. Upgrade every agent worker before a durable agent runs a heartbeat or a follow-up. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §3.
+
+### Added
+
+- **Resident workflows on SQLite (issue #2914).** `SqliteRuntime` keeps a parked workflow future beside its cached history, so a warm decision cycle resumes it and skips replay. It is on by default. `set_resident_workflows(false)` turns it off. Each cycle records `harvest.workflow.resident`, as on Postgres.
+
+- **SQLite activity dispatch options (issue #2937).** `register_activity` accepts `heartbeat_timeout`, `schedule_to_start`, `circuit_breaker`, the rate limit options, `max_concurrent` and `requires`, with the Postgres semantics. `autumn_harvest::rate_bucket_key` is now public.
+
+- **Post-quantum key exchange on inbound TLS (issue #2868).** Through `autumn-web` 0.12, the `[server.tls]` listener and the management API on it offer `X25519MLKEM768` first, and a classical client still connects. `[server.tls] key_exchange = "post_quantum_only"` (`AUTUMN_SERVER__TLS__KEY_EXCHANGE`) refuses a classical client. `pq_tls::install_default` now reports `require-pq` as not met when the process default is a provider that is not the Harvest one. The test `inbound_pq_tls` proves that the management API negotiates `X25519MLKEM768`. See [`docs/security-posture.md`](docs/security-posture.md#post-quantum-inbound-tls-issue-2868) and [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.5.
+
+- **Write reversibility, phase 0: the types (issues #2984 to #2993).** The module `autumn_harvest_agent::reversibility` adds the class, basis and role types, the wire fields of calls, tasks, reports and state, and the pure gate and unit kernels. `Tool` gains declaration methods, and each built-in declares its class. A startup lint logs `undeclared`, `clamped` and `unsafe_retriable`. Verus proves V1 to V6. Phase 0 records no new byte. See [ADR 0023](docs/adr/0023-write-reversibility.md).
+
+- **Write reversibility, phase 1: `Shadow` (issues #2997 to #3010).** A run opts in with `AgentTask::reversibility` or `AgentProfile::reversibility`, under `AgentHarness::reversibility_ceiling`. The patch `agent_reversibility` gates the mode read. `Shadow` counts the policy table, `attended` and operator waivers, units and the pivot rule, the follow-up seed, violations and demotions, durable peers, the fan-out and the speculative rule. It changes no decision. `harvest.agent.reversibility.*` metrics carry the counts, and `harvest agents demotion clear` clears a demotion.
+
+- **Write reversibility, phase 2: the unknown outcome and `Enforce` (issues #3012 to #3032).** `ToolOutcome.kind` tells a call that changed nothing from one whose outcome is unknown. Under `Enforce`, the new activity `agent_tool_reconcile` asks `Tool::reconcile` whether a call landed, and a pending gate holds the next call of the tool until a person answers. `AgentState.unresolved` and the search attribute `agent_unknown_outcome` keep and list the open entries. `ActivityContext::earlier_starts()` counts the earlier starts of an activity on Postgres and SQLite (issues #3015 and #3016). The patch `agent_reversibility_unknown` gates the phase. `reversibility_ceiling(RevMode::Enforce)` now returns `Ok` (issue #3031). See [`docs/upgrading/agent-unknown-outcome.md`](docs/upgrading/agent-unknown-outcome.md).
+
+- **Write reversibility, phase 3: compensation (issues #3035 to #3052).** Under `Enforce`, a tool captures the state before a write (`agent_tool_capture`), runs a guarded write (`agent_tool_effect`) and returns an undo token. `agent_tool_compensate` runs each inverse at most once, through the sealed `UndoSource`. A live `tool_undo` undoes a suffix of the open unit, also workspace calls and the `Clean` built-ins. `POST /workflows/{id}/agent-compensation` starts one `agent_compensation` run per tree after the root ends. Remote fences, a conformance kit, the undo window and an erasure hook (`erase::register_erasure_hook`) bound each undo. The class clamp lifts. The patch `agent_reversibility_compensation` gates the phase. See [`docs/upgrading/agent-compensation.md`](docs/upgrading/agent-compensation.md).
+
+- **Swarm mode (issue #2814).** Many durable agents work on one goal as flat peers, on a shared board with fenced claims and a merge gate that scores each merge on a hidden eval. `SwarmTools` gives six tools, and the board ships for memory, SQLite and Postgres. Migration `20261128001506` adds five tables. See [`docs/agent-swarm.md`](docs/agent-swarm.md).
+
+- **End-user authorization (issues #2954 and #2965).** A run acts for one end user. A tool can ask that user to connect an account, and the call waits durably and runs again after `connected`. `pending_authorizations` and `waiting_authorizations` list the open waits. See [ADR 0022](docs/adr/0022-end-user-authorization.md).
+
+- **Require post-quantum TLS, across a running fleet (issues #2866 and #2920).** `[harvest.tls] key_exchange = "require-pq"` refuses a classical server on each Harvest client. `PUT /admin/tls/key-exchange-policy` stores a policy that each plugin process applies within 5 seconds, with no restart. `harvest_tls_key_exchange_total{class}` counts the exchanges. The new public function `pq_tls::is_harvest_provider` tells the Harvest provider from another one. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §2.4.
+
+- **Post-quantum WASM publisher signatures (issue #2867).** A worker can trust ML-DSA-87 keys beside Ed25519 keys. The forms `mldsa87:` and `ed25519+mldsa87:` are new, and `SignatureRequirement` can require them.
+
+- **SQLite parity (epic #2019).** DAGs run on SQLite (issue #2934), and so do worker sessions (issue #2935) and the workflow admission options with their admin routes (issue #2936). SQLite keeps the entity state projection (issue #2259). `observe_statements` reports each SQLite statement to an embedder (PR #2932). See [`docs/sqlite-backend.md`](docs/sqlite-backend.md) §9b and §9c.
+
+- **Agent runs.** A tool policy reads that a run is unattended (issue #2929). A tool follows the cancel and the deadline of its activity (issue #2913). A consolidation pass can replace and remove facts (ADR 0020). The cost ledger accepts an OpenRouter alias with `~` (PR #2933).
+
+- **Read-write directories in the sandbox pivot (issue #2952).** `FsIsolation::Pivot` takes `read_write`: host directories that the code of a run can read and write, and that outlive the run.
+
+- **Pre-deploy analyses.** `DagSlotScheduler` answers how long a DAG run takes on a fixed slot count. `retry_ride_through` answers how long an outage a retry policy survives. The CLI crate adds the breaker, cost, debounce, limit and shed tapes (PR #2863 for the limit tape). Each replays a trace through the production policy. Each is pure and sends no SQL.
+
+### Fixed
+
+- **A durable op runs its queued readbacks (issue #3105).** A live undo that gives `NotLanded` for an unfenced token now reads back before the op ends, so a late forward cannot land after the undo and stay.
+
+- **A swarm re-claim after a conflict checks out the current main (issue #2917).** A member no longer loops on its old base. A submit from a workspace with a stale base logs `fenced` with `stale_base`.
+
+- **Tape rough edges (issue #2862).** The shed and breaker tapes no longer panic on a far offset. The debounce tape models poll lag (`replay_with_lag`, `sweep_with_lag`) and rejects an oversized key, as admission does.
+
+- **A trailing worker clock no longer drops tenant LLM spend (PR #2858).** The tenant run bound starts one hour before the window. Before, a tenant could pass its cap.
+
+- **A consolidation write checks the live row, and a braced reply parses (issue #2912).** A remove can no longer launder a taint, and a pass no longer writes facts into a cleared memory.
+
+- **A Vantage "Trigger now" honours the concurrency policy (issue #2969).**
+
+- **The SQLite mesh spend read is one statement, and a spent budget lets a cache hit through (issue #2913).**
+
+- **SQLite records the queue `default` for a DAG task with no queue, as Postgres does (issue #2942).**
+
+### Performance
+
+- **A cold workflow task reads its history once (issue #2914).** A Postgres worker with no cache entry read the full history twice before its first decision.
+
+- **The workflow log append reads one counter row (issue #2872).** It counted each stored line of the run on each decision cycle, 24.7% of the shared buffers at 1,000 lines per run. Migrations `20261213184556` and `20261213184557` add `harvest_workflow_log_counts` and its triggers. Migration `20261213192342` puts `pg_catalog` first in the `search_path` of the DLQ counter functions. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §2.6 and §2.7.
+
+- **The SQLite drive path costs 65% to 76% fewer instructions and syncs 27% less (PR #2780).** Statements stay compiled, the parsed history stays warm, a claim commit is not synced, and the executor lends the history back. The Postgres worker lends its history to a cold decision too. See [ADR 0019](docs/adr/0019-sqlite-drive-path.md), [`docs/performance-sqlite-hot-path.md`](docs/performance-sqlite-hot-path.md) and [`docs/performance-cold-decision-lent-history.md`](docs/performance-cold-decision-lent-history.md).
+
+- **An idle SQLite driver runs no pass between deadlines (ADR 0021).** With 1,000 parked runs, idle CPU falls from 86.9 to 4.7 ms each second, and a one-second timer fires 3.3 ms late, not 99.2 ms. See [`docs/performance-sqlite-driver-idle.md`](docs/performance-sqlite-driver-idle.md).
+
+- **An activity start and finish read their own events (issue #2784).** A partial index on `harvest_events` makes the read flat: 606 buffers fall to 5 for a 200-activity run. See [`docs/performance-activity-pending-read.md`](docs/performance-activity-pending-read.md).
+
+- **Ledger: indexes and reads that stay flat as history grows.** The mutex terminal sweep (PR #2775), the unsharded event-batch scanner (PR #2813), the mesh budget read (issue #2841) and the consolidation dispatcher read (issue #2540) each read by index. A scheduler tick reads its registered schedules once, so an idle tick sends 11 statements, not 1,610, for 800 schedules (PR #2851). Four redundant prefix indexes are gone (issue #2795). Each has its `docs/performance-*.md` page.
+
+- **An append binds encoded JSON text (issue #2804).** The row encode of a 2,270-event history costs 61.0% fewer instructions. See [`docs/performance-event-row-encode-text.md`](docs/performance-event-row-encode-text.md).
+
+- **`ClaudeModel` and the agent window.** A request hashes its context once, so a tool loop of 200 turns costs 95.45% fewer instructions. The answer key reuses the body hash (PR #3103), and the body moves each message (PR #3106). A turn with no prefix moves its window, and the transcript digest encodes hex from a table (PR #2924). See [`docs/performance-anthropic-turn-key.md`](docs/performance-anthropic-turn-key.md), [`docs/performance-anthropic-answer-key.md`](docs/performance-anthropic-answer-key.md), [`docs/performance-anthropic-body-copy.md`](docs/performance-anthropic-body-copy.md), [`docs/performance-agent-window-move.md`](docs/performance-agent-window-move.md) and [`docs/performance-transcript-hex.md`](docs/performance-transcript-hex.md).
+
+- **A recorded fork settles its held race losers in one pass per batch (PRs #2928, #2957 and #2976).** The source terminals, the decision verdicts, the race ranks and the held-loser positions each build once per batch. See [`docs/performance-fork-race-winner-index.md`](docs/performance-fork-race-winner-index.md), [`docs/performance-fork-decision-compare.md`](docs/performance-fork-decision-compare.md), [`docs/performance-fork-race-outcomes.md`](docs/performance-fork-race-outcomes.md) and [`docs/performance-fork-hold-index.md`](docs/performance-fork-hold-index.md).
+
+- **Analyses and replay.** `DagLeverage::rank` skips tasks on no longest path (PR #2735). `DagSlotScheduler::min_slots` starts at the work bound (PR #2911). `ShapeCensus::judge` copies no path ([`docs/performance-shape-census.md`](docs/performance-shape-census.md)). The retry budget hashes a name once per access. A side-effect replay match builds its diagnostic only on divergence.
+
+### Refactored
+
+- **Large modules split into files (issues #2833, #2842, #2850, #2859, #2864, #2876 to #2883, #2886, #2896, #2897, #2899, #2900, #2902 and #2903).** `worker`, `api`, `context`, `timeout`, `ui`, `partition`, `execution`, the SQLite runtime, the CLI root, `retention`, `queue`, `telemetry`, `scheduler`, `builder`, the Firecracker launcher, `stall_diagnosis`, `audit_export`, `workers`, `backup_verify` and `replication` each became a directory. Code moves verbatim, and every public path stays the same. The comments of the management API module now state why the code is as it is.
+
+- **The wasmtime sandbox is its own crate (issue #3087).** `autumn-harvest-wasm` holds the engine, the limits, the guest ABI and the journaled host call, with no database. The `wasm-activities` feature keeps its names. See [ADR 0024](docs/adr/0024-wasm-sandbox-crate.md).
+
+- **One start concurrency resolver (issue #2969).** Seven start paths call `HandlerRegistry::start_concurrency`.
+
+### Documentation
+
+- **0.12.0 upgrade guide.** [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) is new. The post-tag sections of the 0.11.0 guide (the lean claim, the batch claim on by default and the SQLite task index) move into it, and the 0.11.0 guide returns to the text that shipped with 0.11.0. The agent answer routes, the unknown outcome and compensation each have their own guide.
+
+- **Debounce guide.** [`docs/debounce.md`](docs/debounce.md) is new. It covers the debounce policy, the start route and the SQLite admission, the fire tick, keys, the options that a debounce refuses, the metrics and the admin route.
+- **Agent guide and records.** Section 29 of [`docs/agent-adapter.md`](docs/agent-adapter.md) covers reversibility, from the declarations to `Shadow`, `Enforce` and the lift of the class clamp. ADRs 0019 to 0024 are new.
+
+### Testing
+
+- **A SQLite parity guard (issue #2942).** CI fails when a Postgres feature ships without its SQLite port. Each gap sits in an allow list with its child issue, and the list only shrinks.
+
+- **New Verus proofs.** The swarm claim and gate, the connect wait, reversibility V1 to V24, the WASM sandbox bounds and the SQLite session steps are proved. Four cut contracts are stored in full (PR #2810).
+
+- **New gates.** `cargo xtask audit signal-send-sites` checks each plugin signal send (issue #2972). `redundant_prefix_index_tests` fails on a covered prefix index (issue #2795). `tests/reversibility_docs.rs` checks the reversibility docs.
+
 ## [0.11.0] - 2026-11-20
 
 ### Upgraded

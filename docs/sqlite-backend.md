@@ -85,8 +85,8 @@ them.
 
 ```toml
 [dependencies]
-autumn-harvest = { version = "0.11", default-features = false }
-autumn-harvest-sqlite = "0.11"
+autumn-harvest = { version = "0.12", default-features = false }
+autumn-harvest-sqlite = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -368,7 +368,7 @@ does.
 | `concurrency` | A start stores the key on the run. Under `cancel_running`, a new run asks the oldest open runs of its type and key to cancel, until the limit holds. The quota does not count a run that the start supersedes. An attach, a child and a successor never supersede. A `defer` limit always holds, because one workflow task runs at a time. |
 | `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock is zero: this backend has no dead letter queue. The LLM caps bound each activity attempt. A held start that a quota refuses at its fire waits 5 s. A schedule slot that a quota refuses stays due. |
 | `max_input_bytes` | Raises the input cap of the type. It never lowers the global cap. Each start path, the workflow context and replay use it. |
-| `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. |
+| `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. See [Debounced workflow starts](debounce.md). |
 | `batch` | `admit_start` adds the payload to the open batch of its key. The run gets a JSON array of the payloads, and its keys come from the first payload. A full batch starts its run at once. `max_size` must be 1 to 1000, and `max_wait` at most 24 hours. |
 | `throttle` | `admit_start` takes a token, or holds the start in order until a token is free. A schedule slot and a manual trigger take a token too. A held slot counts toward the run limit of its schedule. |
 

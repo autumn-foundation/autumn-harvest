@@ -256,6 +256,29 @@ let backend = ProcessBackend::new(ExecOptions {
 - A kill can make the init an orphan of a worker that is PID 1 or a
   subreaper. The executor reaps that init after the run, and also after
   a dropped run future.
+- **`read_write`** (issue #2952) lists host directories that the code can
+  read and write, at the same path. `FsIsolation::pivot()` lists none. A
+  change stays on the host after the run, so a project checkout or a tool
+  cache outlives it. Each entry must be a directory with no link on its
+  path. It must not overlap `/tmp`, the work directory, `/proc`, a device
+  node, a `read_only` entry or another `read_write` entry. The executor
+  opens each directory before the fork and binds that open directory, so a
+  rename after the check binds nothing else. The siblings of a
+  `read_write` directory stay hidden.
+
+  ```rust,ignore
+  use std::path::PathBuf;
+  use autumn_harvest::sandbox::fs_isolation::{FsIsolation, PIVOT_READ_ONLY};
+
+  let fs = FsIsolation::Pivot {
+      read_only: PIVOT_READ_ONLY.iter().map(PathBuf::from).collect(),
+      read_write: vec![PathBuf::from("/srv/checkouts/app")],
+  };
+  ```
+
+  Give each run its own directory when runs must not see each other. Two
+  runs that share a `read_write` directory can read and change each
+  other's files.
 - **`Mask`** fails open. A directory lists as empty, and the code cannot
   write it. A file, or a socket, reads as `/dev/null`. A mask hides a
   path, not an inode, so a hard link or a second path still reaches the

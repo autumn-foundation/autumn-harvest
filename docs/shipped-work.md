@@ -40699,6 +40699,4362 @@ folds fragments in here.
   - A test checks the closed form against a direct token-bucket model.
   - The waits are lower bounds. The scanner tick and the per-key fire cap only
     add delay. The module is pure and sends no SQL.
+- **Performance** (implemented): The mutex terminal sweep finds the waits of a run by index — see PR #2775. `mutex::sweep_terminal_holder_and_wake` runs at each workflow terminal transition. Its key read filtered `harvest_mutex_waiters` on `waiter_exec_id` alone. No index led with that column, so each run end scanned the whole waiter heap, also for a run that never took a mutex.
+
+  - **Migration `20261121172305_harvest_mutex_waiters_waiter_index`.** One
+    index, `idx_harvest_mutex_waiters_waiter`, on `(waiter_exec_id)`. Guarded
+    build: an operator can prebuild it `CONCURRENTLY`. The plain build takes
+    `SHARE` on `harvest_mutex_waiters`, 51 ms at 100,000 rows. No query text
+    change, no `WorkflowEvent` variant, no replay impact.
+  - **Measurement.** 200 runs on a fixture of other runs' mutex rows. The key
+    read takes 22 → 6, 189 → 5 and 1,872 → 6 buffers per run end at 1,000,
+    10,000 and 100,000 waiter rows. Workload buffers drop 1.2%, 10.8% and
+    55.7%. Each queued waiter insert writes about 74 more WAL bytes.
+    `docs/performance-mutex-waiter-holder-scan.md` has the full record.
+  - **Harness.** `cargo xtask perf mutex-waiter-holder-scan` runs
+    `mutex_waiter_holder_scan_perf::zz_capture_mutex_waiter_holder_scan_evidence`.
+    It checks that a sample sweep leaves the same fixture rows with and
+    without the index. `terminal_key_read_probes_the_waiter_index` always
+    runs and fails on a seq scan of the waiter heap.
+- **Performance** (implemented): The `SqliteRuntime` drive path costs 65% to 76% fewer instructions and syncs 27% less.
+  **Performance** (implemented): six changes to the decision cycle of `autumn-harvest-sqlite`. No stored format or public signature changed. One index of `harvest_tasks` changed, and `autumn-harvest` has one new entry point. `docs/performance-sqlite-hot-path.md` has each measurement, and [ADR 0019](adr/0019-sqlite-drive-path.md) has each decision.
+
+  - **Statements stay compiled.** 58% of the instructions of a short run compiled SQL. The drive sent most statements through the uncached `execute` and `query_row`. The bundled `SQLite` also compiled a cached statement again on each parameter bind, because its planner reads bound values for an index range. The drive path now uses `prepare_cached` with a cache of 128 statements, and the runtime connection turns on `SQLITE_DBCONFIG_ENABLE_QPSG`. A run of 3 activities went from 5,322,065 to 2,214,132 instructions.
+  - **The history stays warm.** Each cycle parsed the whole history of its run. The new `history_cache` module keeps the parsed history of each driven run within a byte budget (`DEFAULT_HISTORY_CACHE_BYTES`, 16 MiB). A cycle reads only the rows after the cached tail. The runtime connection only appends, a commit of another connection drops the cache through `PRAGMA data_version`, and each load checks the cached tail row. `SqliteRuntime::set_history_cache_bytes(0)` turns the cache off. A run of 160 activities went from 1,183,734,241 to 603,216,072 instructions.
+  - **A claim commit is not synced.** The claim of a frozen task only sets `RUNNING`, and each open undoes that. That commit now runs at `synchronous = NORMAL` in WAL mode. Every other commit stays at `FULL`. The claim that freezes a late-registered task (issue #1068), a file opened with `open_replicated`, and a file outside WAL mode keep the sync. A run of 3 activities on a file went from 11.18 to 8.18 `fsync` calls.
+  - **One read of the run row.** A cycle read seven columns of its run row with seven statements. `store::cycle_row` reads them with one.
+  - **The claim seeks its task.** A run keeps its finished task rows, and the claim read each of them and sorted the ready ones. The index `idx_harvest_tasks_exec_state_seq` on `(exec_id, state, seq)` replaces `idx_harvest_tasks_exec`. One claim at 160 activities went from 128,780 to 30,858 instructions, and a run of 320 activities costs 10.3% less. A short run on a file makes 12% more `pwrite` calls, with no more syncs, because each state change of a task moves one index entry.
+  - **The executor lends the history back.** Each cycle gave the executor a deep copy of the history and dropped it, 39% of a run of 160 activities. The new core entry point `run_workflow_lending_history` reads the history and returns it in `LentCycle::history`. A lent history matcher copies the output of each matched activity and leaves the event whole, where an owning matcher moves the output out. It gives nothing back under an open view cut or after a resident append, and the drive then reads the stored history again. A run of 160 activities went from 543,921,219 to 317,525,918 instructions. 
+  - **The Postgres worker lends its history too.** A cold decision gave the context a copy of the history (`history_events.clone()`). The worker now lends it, and `DriveResult::history` returns it. A cold decision over 100 activities went from 3,488,760 to 1,838,734 instructions when it ends its run, and from 3,539,383 to 1,861,783 when it stays resident. `docs/performance-cold-decision-lent-history.md` has the measurements.
+  - **A parked run has one history.** A resident workflow (issue #1798) held a second history of its run in its matcher, next to the one in the warm cache. A drive now gives every event back, and the matcher of a parked workflow holds none. The next warm decision lends the history again through `ResidentWorkflow::resume_lending_with`, and each step takes its delta events by a move. A warm decision over 100 activities went from 84,957 to 63,237 instructions. A history of another length declines the resume (`ResumeDeclined::HistoryMismatch`), and the decision replays cold.
+
+  **Invariant notes.** No new `WorkflowEvent` variant. The base schema builds the new index on each open, so the first open of an older file builds it once from the stored tasks. `harvest_events` stays append-only: the cache reads it and never writes it. A new writer of `harvest_events` on the runtime connection must only append, or it must clear the cache.
+
+  **Tests.** New unit tests cover the cache (a warm load, a foreign rewrite, a foreign append, a purge, the budget, and a mixed sequence of 600 operations that compares each load with a full load), the claim sync (each exit restores `FULL`, and the relaxed transaction never commits a freeze), the plan guarantee, `cycle_row`, the plan of the claim, its order, the index of an older file, the lent matcher, the matcher of a parked workflow, and the two entry points side by side. The resident equivalence tests drive each workflow with a lent history too. The new harness `benches/runtime_throughput_profile.rs` measures many short runs on one open database.
+- **Feature** (implemented): Activity pending read: a partial index — see issue #2784.
+  **Performance** (implemented): the pending read of an activity start, completion and failure now seeks an index. Its cost no longer grows with the history of the run.
+
+  - **Migration `20261204145925_harvest_events_activity_pending_index`.** A partial expression index, `idx_harvest_events_activity_pending`, on `harvest_events (workflow_exec_id, (event_data #>> '{data,activity_id}')) WHERE event_type IN ('ActivityScheduled', 'ActivityCompleted', 'ActivityFailed', 'ActivityTimedOut')`. The build is guarded: it accepts a valid prebuilt index with the same definition, and raises an error otherwise. The migration header gives the `CONCURRENTLY` recipe for a large table.
+  - **Read.** On the issue fixture, the read of a 200-activity run fell from 606 buffers to 5, in the generic plan that the worker caches.
+  - **Write.** Two index entries for each activity, about 360 WAL bytes, or about 9% more WAL on activity events. `ActivityStarted` and the other event types write no entry.
+  - **Layouts.** `harvest partition enable` replays the index on the partitioned parent.
+  - No column change, no data migration, no `WorkflowEvent` variant, no replay impact.
+
+  **Tests.** `activity_history_read_tests::the_pending_read_seeks_the_activity_pending_index` plans the exact statement text of the read and asserts that each scan of `harvest_events` seeks the index. It runs on the flat and the partitioned layout. Measurements: [`docs/performance-activity-pending-read.md`](performance-activity-pending-read.md).
+- **Feature** (implemented): Activity start and finish read their own events, not the full history — see issue #2784.
+  **Performance** (implemented): the start, the completion and the failure of an activity no longer load and decode the full history of the run under the execution row lock.
+
+  - **A narrow read.** A task row with an activity id reads the events of that id only, with their type and `name`, and `max(event_id)` of the run. No payload is decoded. A run of `n` sequential activities used to read about `3n²` rows across these writes. Each write now returns at most a few rows.
+  - **The same answers.** `pending_activity_from_events` returns the id, the `None` and the errors of the full scan. A proptest checks the two over random histories, built from the stored JSON of each event.
+  - **A task row with no activity id** still loads the full history, because it matches its schedule by name.
+  - **No migration, no new index.** Without an index the read still visits each heap page of the run. [`docs/performance-activity-pending-read.md`](performance-activity-pending-read.md) measures a partial index that makes it flat, and its WAL cost.
+  - **Not changed.** The timeout enforcer and the session paths keep their full history loads. The second full read of a cold decision (`DESIGN-2257` idea B12) is a separate change.
+
+  **Tests.** `activity_history_read_tests` counts decodes with a counting codec. Before the change the start and the failure each decoded 42 payloads on a run with 20 completed activities. After it they decode none. The same suite pins the terminal, mismatched-name, unscheduled and by-name outcomes.
+- **Agents** (implemented): A consolidation pass can replace and remove facts (ADR 0020). The pass of issue #2454 could only add facts, so a stale or wrong fact stayed until a person edited the block. littleguy proposed the change as its idea #13.
+
+  - **Verbs.** `ProposedFact` adds `verb` (`FactVerb`: `add`, `replace`,
+    `remove`) and `fact`, the id of a block entry. A reply with no verb is
+    an add, so a recorded reply replays the same. An unknown verb rejects
+    one fact, not the reply.
+  - **The block in the request.** The read loads each entry of
+    `facts_block` whose labels are a subset of the pass labels, into
+    `ConsolidateRead.facts`. The request lists them as `<fact id="f1">`. An
+    entry with more labels stays hidden, so the pass takes no new taint.
+  - **Edits.** `fact_ops` turns the reply into `PassFact` edits with a
+    unique target. A remove names the subject of its entry and needs no
+    episode. `fact_entries` keeps its signature and rejects each edit.
+  - **Taint guard.** The write drops a remove of an entry with a label that
+    the pass lacks, so a remove cannot launder a taint. A dropped edit
+    consumes its episodes, so the next pass does not propose it again.
+    `ConsolidationReport` adds `facts_removed`, `edits_dropped` and
+    `edit_drops`. A reason names the entry by its `fact_hash`.
+  - **Dates.** Each episode in the request has `date="YYYY-MM-DD"` (UTC).
+    `PASS_SYSTEM` asks for a volatile value as of that date.
+
+  No `WorkflowEvent` variant, no migration. Each new field decodes with a
+  default, and an add-only `PassFact` serializes as before, so an old
+  history replays the same.
+
+  Tests: `consolidate::tests` covers the verb decode, the edit rules, the
+  request, the date and the write guard. `tests/episodes.rs` runs a pass
+  that retracts a stale fact, a remove that loses a race to a tainted
+  writer, and a pass that never sees a tainted entry.
+- **Performance** (implemented): Lean claim tier (follows issue #2680). A worker claim of one row now sends a lean claim statement in front of the window statement of issue #2680. A batch claim sends none. See the second entry of this file. The lean statement drops the plan nodes of concurrency keys, rate limits, build pins and capability requirements. It is exact for a seek window whose rows use none of those. When its window holds a row and it locks none, it claims no row and changes no row, and it sets a flag. The causes are a row that uses one of those features, a parked row of a paused or expired run, and rows that peer claims hold. The claim then sends the unchanged window statement in the same transaction. So a claim takes the same row with and without the lean statement.
+
+  A lean statement that sets its flag takes no bucket lock. It keeps one row
+  lock in one case: a peer commits a change of a window row between its
+  snapshot and its row lock. The claim keeps the lock of that skipped row
+  until its transaction ends, as the window statement does.
+
+  - **Text.** `queue::lean_claim_query_for` derives each of the twelve lean
+    texts from the final window text of its variant. Each edit replaces an
+    exact text and asserts its count, so a changed gate panics at first use.
+    No existing claim text changed. The batch claim, the by-id claim and the
+    by-execution claim have no lean form.
+  - **Plan shape.** A second step of the derivation changes how the lean
+    text reads the pauses. It reads each pause array through a scalar
+    subquery, with no join. It builds each array with `ARRAY(SELECT ...)`,
+    with no aggregate. The paused activity array also holds the saturated
+    names of `$6`, so each scan has one activity test less. Each step is one
+    entry of `LEAN_PLAN_REWRITES`, and it asserts the count of each text that
+    it replaces.
+  - **Dispatch.** `queue::claim_task_with_lean` takes the `LeanSkips` of the
+    calling claim loop. A lean flag makes the next claims of that loop send
+    the window statement first. Each flag adds 4 claims to the skip, up to
+    64. Each lean statement that takes a row takes 1 claim off the next skip.
+    So one skip sends one wasted lean statement in 5 of its claims at most. A
+    loop of plain and keyed windows in turn moves to the window statement
+    first.
+    The skip counts claims and reads no clock. Each poll loop and each
+    follower holds one skip per shard and per claim kind. A worker with queue
+    weights also holds one skip per queue. A caller with no state, such as
+    `queue::claim_task`, keeps the window statement first.
+  - **Switch.** `WorkerConfig::with_claim_lean(false)` turns the lean
+    statement off. It is on by default. `GET /admin/config` reports
+    `claim_lean`. `WorkerConfig` and `WorkerRuntimeConfig` gain the public
+    field `claim_lean`. Add `claim_lean: true` to a struct literal. The
+    operator guide is `docs/operations/claim-lean.md`.
+  - **Census.** The `claim_forms.sql` scripts of
+    `docs/perf-artifacts/claim-window-split/` and
+    `docs/perf-artifacts/claim-batch/` count the lean form. The lean text
+    does not start with the `worker_info` CTE, so the old filter dropped it.
+  - **Memory.** Each pooled connection keeps one more cached plan for each
+    lean variant that it runs, 0.7 MB to 1.0 MB on PostgreSQL 16.
+  - **No migration, no new event.** The change adds no table, no column and
+    no `WorkflowEvent` variant.
+
+  Evidence: `formal/verus/src/claim_window.rs` proves the model of the lean
+  step and the skip bound. `lean_claim_db_tests.rs` compares the lean-first
+  claim with the window-first claim over random queue states for the twelve
+  variants, in owner mode and with an open and a closed fence. It commits a
+  peer claim between the snapshot and the row lock of a lean statement. It
+  counts the statements of a claim loop on a plain queue, on a queue with a
+  keyed row at its head, over two claim kinds, and of a worker with queue
+  weights. It counts the lean claims that a paused queue, a
+  paused activity and each `$6` name decided. It pins the plan of each lean
+  text on a deep backlog of one queue, with fresh and with idle statistics.
+
+  Measured: `docs/performance-claim-lean-tier.md`. One lean claim alone costs
+  0.55 ms against 0.80 ms for the window form. On the e2e `throughput` cell,
+  with one row per claim, the lean form is faster in six of six rounds, by a
+  median of 1.17 times.
+- **Feature** (implemented): Batch claim on by default (follows issue #2693). The batch claim of issue #2693 is now on by default. `WorkerConfig::default()` sets `claim_batch_max` to the new public const `builder::DEFAULT_CLAIM_BATCH_MAX`, 8 rows. `worker` re-exports the const. A claim loop takes up to its share of the free slots in one statement, 2, 4 or 8 rows. A batch claim sends no lean statement. So the lean statement of the entry above serves the claims of one row.
+
+  - **The cap and why.** The batch size is the smallest share of the free
+    permits per kind over the claim loops, capped at the default. On a worker
+    whose share rarely passes 4, a cap of 8 forms batches no larger than a
+    cap of 4 does. It measures the same within noise there. A worker with many
+    free slots forms batches of 8, and it is faster. The hazards that grow
+    with the cap grow only where batches of 8 form. A loop rounds its share
+    down to 2, 4 or 8 before it takes permits, so it holds no permit that its
+    batch cannot use. The worker has no backlog gate and no slow start.
+  - **Switch.** `with_claim_batch_max(1)` keeps one row per claim, and so
+    does `0`. `with_claim_batch_max(4)` keeps the smaller cap of 4 rows. A
+    value above 8 still claims 8 rows at most, and the field keeps the value
+    as given. No environment variable or config key sets the cap. A struct
+    literal of `WorkerConfig` or `WorkerRuntimeConfig` names its own value:
+    `NonZeroU8::new(builder::DEFAULT_CLAIM_BATCH_MAX)` gives the default.
+  - **Unchanged.** Queue weights, fairness keys, priority ageing, an owned
+    workflow claim, an adaptive limit, a cost hold and a dispatch channel
+    keep one row per claim. The SQLite backend reads no claim knob. The
+    change adds no migration and no `WorkflowEvent` variant.
+  - **Slot counts.** A Postgres poll holds one permit for each row that it
+    may claim, and no task runs on those permits. The slot gauges, the slot
+    tuner and the fleet heartbeat read raw `available_permits`, so they
+    counted those permits as slots in use. `slot_tuner::PollHeldPermits` now
+    counts them, and `slot_tuner::slots_in_use` takes them off each reading.
+    `harvest.worker.slots_in_use`, `SlotObservations::in_use` and
+    `harvest_workers.in_flight_count` then count the slots that a task holds.
+    An idle worker reads 0. `slots_in_use + slots_available` still equals the
+    target. A reading takes the count, then the semaphore, and it reads both
+    again when a poll changed the count between the two. So a moving poll can
+    hide a task for one sample, and it never reads as a task. An owner take
+    of the owner decider holds its workflow permit in the same count.
+    Admission does not change: the semaphores decide what a poll may claim.
+  - **Public API.** `workers::compute_in_flight` takes a fifth argument,
+    `&PollHeldPermits`. `workers::spawn_worker_heartbeat` takes a last
+    argument, a `PollHeldPermits`. `slot_tuner::TunedSlot` gains the public
+    field `poll_held`. `PollHeldPermits::default()` counts none, for a caller
+    that does not poll.
+  - **Telemetry.** Nothing new is recorded. A batch statement records one
+    `harvest.db.query.duration{op="claim"}` sample for all its rows. Its
+    `kind` is `workflow` when any row is a workflow task. So the sample count
+    is a statement count, and `harvest.queue.dispatched` counts the rows.
+  - **Bench variable.** `e2e_bench` and the capacity bench keep one row per
+    claim when `HARVEST_BENCH_CLAIM_BATCH` is unset, as for `0`, `1` and
+    `off`. The published baselines were taken that way, and the reproduction
+    check is two-sided. A number above 1 sets that cap. The word `default`
+    takes the worker default. The report header prints the claim loops and
+    the rows per claim statement. `docs/benchmarks.md` lists the variable and
+    the row `rows per claim statement` of the published configuration.
+  - **Known limits.** One worker can take a burst that single claims spread
+    over the fleet: up to 16 rows in two statements on a default worker. A
+    batch can wait on the bucket lock of a rate-limit key in first place. It
+    then holds the row locks of up to 7 other rows. A crash right after a
+    claim gives one crash strike to each row of the batch, up to 8 rows. A
+    claim in flight locks up to 8 rows of the seek window. A claim loop holds
+    up to 8 permits of each kind across a claim. Each pooled connection can
+    cache 9 more claim plans, or 18 with a DR fence. `with_claim_batch_max(4)`
+    keeps the bounds of a cap of 4, and caches 6 plans, or 12 with a fence.
+    `docs/operations/claim-batch.md` states each limit.
+  - **Supersedes.** `CHANGELOG.md` `[0.11.0]` says of claim slots and the
+    batch claim: "Both are off by default." `docs/shipped-work.md` heads the
+    entry of issue #2693 "Batch claim, off by default", and it says to add
+    `claim_batch_max: None` to a struct literal. The batch claim is now on by
+    default. The collation corrects those lines.
+
+  Evidence: `claim_batch_db_tests.rs` gains three tests.
+  `each_batch_text_keeps_a_bounded_plan_on_a_deep_backlog_of_one_queue` pins
+  the plan of each batch text on a deep backlog, with fresh and with idle
+  statistics. `random_states_give_a_batch_the_rows_of_a_run_of_single_claims`
+  compares a batch with a run of single claims over random queue states. A
+  batch takes a prefix of those rows: each row when the state has no keyed
+  row, and one keyed row at most, in first place.
+  `a_default_worker_claims_a_backlog_in_batches_and_one_row_turns_it_off`
+  runs a worker from `WorkerConfig::default()` on a backlog. In
+  `lean_claim_db_tests.rs`,
+  `a_worker_claim_loop_sends_the_lean_form_unless_the_switch_is_off` gains a
+  leg: an idle default worker sends batch statements only. Unit tests cover
+  the default (`claim_batch_max_is_on_by_default_and_one_row_is_off`,
+  `a_worker_from_the_default_config_claims_in_batches`), the kind of a batch
+  sample and the slot counts.
+  `an_idle_tuned_worker_with_batch_claims_shows_no_slot_in_use` runs a tuned
+  worker with batch claims. Some tests count or time single claims, and they
+  pin one row per claim. They are the claim slot suite, the claim concurrency
+  suite, two legs of the lean worker test and the owner decider claim count.
+  The conformance worker takes the default.
+
+  Measured: `docs/performance-claim-batch.md`, section "On by default". The
+  rounds ran on the e2e `throughput` cell: six rotated rounds of one binary
+  for each load level. A cap of 4 gives 1.09 times the throughput of the lean
+  single claim at 4 workflows in flight. It gives 1.07 times at 32 and at 64.
+  It is faster in 4 of 6, 6 of 6 and 6 of 6 rounds. Caps of 2 and 8 measure
+  the same within noise on that worker, whose share never passes 4. Take a
+  queue where every row has a concurrency key. One batch statement costs
+  1.16 ms there, against 1.13 ms for the window statement.
+
+  Measured for the cap of 8: the same section, part "Cap of 8". Each worker
+  has two claim loops. Take a worker with 20 workflow and 50 activity slots.
+  There a cap of 8 gives 0.98 times the throughput of a cap of 4 at 80 in
+  flight. It gives 0.99 times at 160, within noise. A batch or window
+  statement returns 3.37 rows at a cap of 4 and 3.34 at a cap of 8 there. Take
+  a worker with 64 workflow and 128 activity slots, at 256 in flight. There a
+  cap of 8 gives 1.16 times the throughput of a cap of 4, in 6 of 6 rounds.
+  Its batch statements return 7.63 rows, against 3.92. Its arm held under the
+  90% in-flight gate of `e2e_bench`, so its rate understates it. Each ratio is
+  the median of the six per-round ratios. The raw files are in
+  `docs/perf-artifacts/claim-batch-default/`.
+- **Tooling** (implemented): Verus contract list: four cut contracts stored in full — see PR #2810. `formal/verus/contracts.txt` stores the contract of each Verus item. The parser of that list reads the first `{` outside parentheses as the body of a fn. Four `ensures` clauses held a bare block or a bare `if`. So the list stored each of those contracts cut at that brace, with the proof body in place of the rest of the clause. A weaker clause there left the list unchanged.
+
+  - **Items.** `theorem_a_result_stays_under_the_ceilings` and
+    `theorem_default_ceilings_only_narrow` in `agent_overlay.rs`,
+    `lemma_remove` in `agent_vote.rs`, and `lemma_restore_then_direct` in
+    `restore_target.rs`.
+  - **Fix.** Each clause now sits inside parentheses. The list holds the
+    whole clause of each item.
+  - **Guard.** `verus_proofs_coverage::no_stored_contract_is_cut_at_a_brace`
+    checks every Verus file for a cut contract.
+  - **No proof change, no runtime change.** Verus reports the same count of
+    verified items before and after, with 0 errors.
+- **Performance** (implemented): The unsharded event-batch scanner reads its next due row by index — see PR #2813. `event_batch::fire_due_on_conn` fires one due batch per transaction. Its unsharded read filtered on `fire_at <= $1` and ordered on `fire_at`. The only scanner index was `(shard_id, fire_at)`, so each fire read and sorted every due row. A tick that fired `D` rows read about `D * D / 2` rows.
+
+  - **Migration `20261127173207_harvest_event_batches_fire_at_index`.** One
+    index, `idx_harvest_event_batches_fire_at`, on `(fire_at)`. Guarded
+    build: an operator can prebuild it `CONCURRENTLY`. The plain build takes
+    `SHARE` on `harvest_event_batches`, 74 ms at 100,000 rows. No query text
+    change, no `WorkflowEvent` variant, no replay impact. The sharded read
+    keeps the `(shard_id, fire_at)` index.
+  - **Measurement.** One tick and 200 admissions. The due read takes
+    28.2 → 5.8, 220.1 → 5.9 and 1,628.0 → 11.4 buffers per fire at 1,000,
+    10,000 and 100,000 open batches. Workload buffers drop 2.8%, 72.1% and
+    94.7%. Each admission writes about 65 to 85 more WAL bytes.
+    `docs/performance-event-batch-fire-scan.md` has the full record.
+  - **Harness.** `cargo xtask perf event-batch-fire-scan` runs
+    `event_batch_fire_scan_perf::zz_capture_event_batch_fire_scan_evidence`.
+    It checks that both arms start the same runs in the same order and leave
+    the same rows. `event_batch_fire_index_does_not_change_what_fires` always
+    runs and covers shard ids, `fire_at` ties and rows not yet due. It starts
+    its own Postgres container when `HARVEST_TEST_DATABASE_URL` is unset.
+- **Agents** (implemented): Swarm mode: a shared board, fenced claims and a merge gate — see issue #2814. Many durable agents can now work on one goal as flat peers. The `swarm` module of `autumn-harvest-agent` follows the Hugging Face swarm study: a shared board, small claims, and a merge that must beat main on an eval that the members never see. The guide is `docs/agent-swarm.md`, and the design is `docs/design/DESIGN-2814.md`.
+
+  - **Board.** Work items in lanes, and posts on channels. A member reads the
+    posts after a cursor. A post and a verdict take their `seq` under the lock
+    of a counter row, so a reader never skips one.
+  - **Fenced claims.** A take increments the epoch of the item. A renew, a
+    release and a submit pass only for the holder at the current epoch. The
+    fence does not check the lease end, as the decision owner fence does not.
+    A member holds `SwarmPolicy::max_claims` items, 1 by default.
+  - **Main and the gate.** A claim checks main out under `SwarmPolicy::root`
+    and records the base snapshot. A submit merges the files of the member
+    onto the current main per file, against the base. The `SwarmJudge` of the
+    operator scores the merged files, and the merge lands only when it passes
+    the `Bar` over the stored score of main. One transaction moves main,
+    closes the item and logs the verdict. A merge that loses to another one
+    merges again onto the newer main.
+  - **Hidden eval.** The judge is no tool. A verdict shows the scores only
+    with `SwarmPolicy::reveal_scores`.
+  - **Tools.** `SwarmTools` gives `swarm_board`, `swarm_post`, `swarm_claim`,
+    `swarm_renew`, `swarm_release` and `swarm_submit`. The member is the
+    session of the run, so a durable agent is one member. A submit that runs
+    again after a crash returns its first verdict.
+  - **Stores.** `InMemorySwarmStore`, `SqliteSwarmStore` and
+    `PostgresSwarmStore`. A store keeps rows and compares versions, and the
+    `swarm::kernel` decides. `Swarm::prune` deletes the main snapshots that no
+    claim and no gate in flight needs.
+
+  **Migration.** `20261128001506_harvest_swarm_board` adds
+  `harvest_swarm_items`, `harvest_swarm_posts`, `harvest_swarm_mains`,
+  `harvest_swarm_merges` and `harvest_swarm_counters`. A trigger refuses each
+  `UPDATE` of a post or a verdict. No existing table changes. No
+  `WorkflowEvent` variant, no recorded payload change, no replay impact.
+
+  Tests: `formal/verus/src/agent_swarm.rs` proves the claim, the fence, the
+  three-way pick and the bar for every input. `swarm::kernel::tests` and
+  `swarm::merge::tests` add unit tests and proptests. `tests/swarm_store.rs`
+  and `tests/swarm_store_postgres.rs` run one suite on the three stores, with
+  the guards of each backend and a race of 24 concurrent posts on Postgres.
+  `tests/swarm.rs` drives the tools, and two durable agents on one SQLite
+  runtime that share the board and the gate.
+- **Refactor** (implemented): Member crates move under `crates/` — see issue #2822. The ten member crates now sit under `crates/`: `autumn-harvest`, `autumn-harvest-agent`, `-cli`, `-conformance`, `-macros`, `-plugin`, `-redis`, `-sandbox-guest`, `-sqlite` and `-verify`. The root `Cargo.toml` stays a virtual manifest, and its `members` list points at the new paths. `xtask/`, `examples/`, `fuzz/`, `formal/` and `benchmarks/` stay at the root.
+
+  The move is structural only. No crate is renamed, no dependency changes,
+  and no code changes beyond paths. `git mv` keeps history, so
+  `git log --follow crates/autumn-harvest/src/queue.rs` reaches the old path.
+
+  Every hardcoded path follows the move: the CI workflows, the xtask gates,
+  `deny.toml`, the Ledger profiles, the Verus mirrors, the license symlinks,
+  the fuzz and assay manifests, and the docs links. A `CARGO_MANIFEST_DIR`
+  path that leaves a crate gains one `..`, and a repository-root helper gains
+  one `parent()` hop.
+
+  The Ledger catalog keeps its layout. `docs/ledger/autumn-harvest/queue.toml`
+  still profiles `crates/autumn-harvest/src/queue.rs`, because
+  `catalog_path` drops the `crates/` prefix. A census frame now records the
+  repository-relative `crates/<crate>/src/...` path.
+
+  Released history keeps the old paths: `CHANGELOG.md`, `RELEASE_NOTES.md`
+  and `docs/perf-artifacts/` describe the tree as it was at each run.
+- **Refactor** (implemented): The worker module splits into files — see issue #2833. `crates/autumn-harvest/src/worker.rs` held 63,285 lines. It is now the directory `crates/autumn-harvest/src/worker/`, with one file for each concern: the handler registry, the activity task path, the workflow task path, continue-as-new, child workflows, capability misses, the dispatch loop, the samplers and so on. The trailing test module moves verbatim to `worker/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name
+  or signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that a sibling file uses is `pub(super)`.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs`
+    re-exports it as `pub(crate)`. So `clippy::redundant_pub_crate` stays
+    quiet, and every caller outside the module keeps its path.
+  - Each file lists its imports. `clippy::wildcard_imports` rejects
+    `use super::*` outside a test module.
+  - An inline test module moves to the end of its file, for
+    `clippy::items_after_test_module`.
+
+  The guards that read the worker as text follow the code. The source scans
+  of `codec_rotation.rs` and `mutex.rs` read `crate::worker_source`, every
+  worker file joined, so they still scan the whole module. The other guards
+  name the file that now holds their line. The Ledger catalog moves to
+  `docs/ledger/autumn-harvest/worker/`, one TOML file for each source file.
+  The coverage floor of the worker moves to the key
+  `crates/autumn-harvest/src/worker/`. A baseline key that ends in `/` now
+  sums the rows of each file under it.
+
+  The build and clippy pass with each feature combination that CI builds.
+- **Feature** (implemented): An idle driver waits for its next deadline, not the tick.
+  **Performance and latency** (implemented): the SQLite driver task of `autumn-harvest-plugin` no longer polls on a fixed tick. [ADR 0021](adr/0021-sqlite-driver-deadline-wait.md) has the decision.
+
+  - **A due item fires at its time.** After an idle pass, the driver reads `SqliteRuntime::next_wake_after(pass_started)`. It sleeps until that deadline, until the next retention pass, or until the ceiling, whichever comes first. A command still wakes it at once. A due timer, retry backoff, run backoff, run deadline or schedule slot thus fires at its time, not up to one tick (250 ms by default) late.
+  - **An idle driver runs no pass between deadlines.** It used to run a full `poll_once` pass on each tick, four each second by default, even with no work due for hours.
+  - **A ceiling bounds each wait.** The ceiling is 5 seconds, or the tick when the tick is longer. The sleep runs on the monotonic clock, so a jump of the wall clock delays a deadline by at most the ceiling.
+  - **A failed pass waits one tick.** A broken run thus retries at the old rate and cannot spin the task. A healthy deadline that comes sooner still ends the wait.
+  - **No update hook and no `PRAGMA data_version` watch.** The writer lock refuses a second writer, and each write of this process is a driver command. A hook or a watch would have nothing to detect.
+  - **`harvest.sqlite.tick_ms` changes meaning.** It now sets the wait after a failed pass and the interval of the tenant wake sweep. It no longer bounds how late a due item of an open file fires.
+
+  **Measurements.** [`docs/performance-sqlite-driver-idle.md`](performance-sqlite-driver-idle.md) has the method and each number. The new harness `crates/autumn-harvest-plugin/benches/sqlite_driver_idle_profile.rs` ran on the base commit and on the change.
+
+  - An idle pass costs about 151,000 instructions for each parked run (callgrind). With 1,000 parked runs, the idle driver went from 604 million to 31 million instructions each second, and the idle app from 86.9 to 4.7 ms of CPU each second (−95%).
+  - Under traffic, a durable timer of one second fired 99.2 ms late on average (p90 197 ms, max 250 ms) before, and 3.3 ms (p90 4 ms, max 5 ms) after.
+  - One `next_wake_after` read costs about 3% of an idle pass.
+
+  **Invariant notes.** No new `WorkflowEvent` variant, no migration and no new query. `next_wake_after` already has its Ledger profile.
+
+  **Tests.** `an_idle_driver_wakes_at_the_next_deadline_not_the_tick` runs a 1-second durable timer under a 60-second tick and expects it to finish within 10 seconds. It failed before the change. Unit tests cover the clean wait, the failed wait and `until_ms` at its extremes. A property test checks that each wait stays within the ceiling, the deadline and, after a failure, the tick.
+- **Performance** (implemented): The mesh budget read stays flat as history grows — see issue #2841. A `MeshBudget` read the spend of its mesh before each model turn with `llm_ledger::spend_for_search_attrs`. The GIN index on `search_attrs` named every run of the mesh that retention keeps, so the read fetched each of them from the heap. Its cost grew with the history.
+
+  - **New read `llm_ledger::spend_for_mesh`.** It reads only the runs that are
+    active, or that ended in the window. A ledger row is never newer than the
+    end of its run, so no other run can hold a row in the window. The result
+    equals `spend_for_search_attrs` with `{"agent_mesh": mesh}`. The end bound
+    starts one hour before the window, because the worker clock stamps
+    `completed_at` and the database clock stamps `recorded_at`.
+    `postgres::LedgerSpend` in the agent crate calls it.
+    `llm_ledger::MESH_SEARCH_ATTR` names the key, and the agent's `MESH_ATTR`
+    now comes from it.
+  - **Migration `20261202193954_harvest_we_agent_mesh_index`.** A partial
+    index, `idx_harvest_we_agent_mesh`, on the mesh and the run end, and a
+    statistics object, `harvest_we_agent_mesh_stats`, on the same expressions.
+    Guarded build: an operator can prebuild the index `CONCURRENTLY`. The
+    statistics need Postgres 14. Run `ANALYZE harvest_workflow_executions` after
+    the migration. No `WorkflowEvent` variant, no replay impact.
+  - **Measurement.** The daily read takes 3,775 → 1,093, 15,849 → 1,102 and
+    45,122 → 1,111 buffers per call at 7, 30 and 90 days of history. A monthly
+    window that covers the whole history costs what it did. Each agent run
+    writes about 115 to 145 more WAL bytes.
+    `docs/performance-mesh-spend-window.md` has the full record.
+  - **Harness.** `cargo xtask perf mesh-spend-window` runs
+    `mesh_spend_window_perf::zz_capture_mesh_spend_window_evidence`. Two checks
+    always run: the reads agree on an edge fixture, and the plan stays on the
+    index with a flat buffer count at three history lengths.
+- **Refactor** (implemented): The management API module splits into files — see issue #2842. `crates/autumn-harvest-plugin/src/api.rs` held 64,501 lines. It is now the directory `crates/autumn-harvest-plugin/src/api/`, with one file for each route group: workflow start, signal-with-start, update-with-start, the lifecycle routes, schedules, backfill, dead letters, queue pause, rate limits, build routing, eligibility, the streams and so on. The router, the auth gates and the contract tables have their own files. The trailing test module moves verbatim to `api/tests.rs`. Each file starts with a one-line `//!` summary. This is the second split of issue #2833.
+
+  The split is structural only. Code moves verbatim, and no behavior, name
+  or signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that a sibling file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs`
+    re-exports it as `pub(crate)`. So `clippy::redundant_pub_crate` stays
+    quiet, and every caller outside the module keeps its path. A re-export
+    that only a feature uses carries that feature's `cfg`.
+  - Each file lists its imports. `clippy::wildcard_imports` rejects
+    `use super::*` outside a test module.
+  - An inline test module moves to the end of the file that holds the code
+    it tests, for `clippy::items_after_test_module`.
+  - The four backfill statement macros and `reject_pacing_override` are
+    re-exported by path, so a sibling file can call them.
+
+  The guards that read `api.rs` as text follow the code. The router guards
+  of `contract_regression.rs`, `codec_column_writers_guard.rs` and the
+  `openapi-response-coverage` audit read every file of `api/` joined, so
+  they still scan the whole module. `retry_override_guard.rs` scans every
+  file of `api/`, and `concurrency_override_guard.rs` names the files that
+  now hold its lines. The Ledger catalog moves to
+  `docs/ledger/autumn-harvest-plugin/api/`, one TOML file for each source
+  file.
+
+  The build and clippy pass with each feature combination that CI builds.
+- **Tooling** (implemented): The management API module comments explain the code. Every comment in `crates/autumn-harvest-plugin/src/api/` is rewritten. Issue numbers, review labels and acceptance-criteria tags are gone, and so is wording about how the code used to behave. Each comment now states why the code is as it is. A comment that only restated the code is deleted. The rationale blocks stay, split into short sentences.
+
+  The change touches comments only. No code, name or behavior changes.
+- **Performance** (implemented): Drop four redundant prefix indexes — see issue #2795, PR #2852. A catalog audit of all 75 tables found four non-unique indexes whose key is the leading prefix of another index on the same table. Neither index of a pair has a predicate. So the shorter index served no query that the longer one could not serve, and only added write cost.
+
+  - **Migration `20261202192955_harvest_drop_redundant_prefix_indexes`.**
+    Drops `idx_harvest_payload_refs_key`,
+    `idx_harvest_completion_deliveries_exec`,
+    `idx_harvest_start_throttle_bucket` and
+    `harvest_calendar_exclusions_name_idx`. None backs a constraint. None of
+    the tables is hot. `lock_timeout` bounds the wait, and the header gives
+    the `DROP INDEX CONCURRENTLY` recipe for a large deployment. No column
+    change, no `WorkflowEvent` variant, no replay impact.
+  - **Measurement.** A payload ref insert writes 40.5% less WAL. A completion
+    delivery insert writes 23.2% less, and an outcome update 22.8% less. Each
+    reader moves to the covering index with the same buffer count.
+    `docs/performance-redundant-prefix-indexes.md` has the full record.
+  - **Gate.** `redundant_prefix_index_tests` reads the catalog of a migrated
+    database and fails on any covered prefix index. A probe test proves that
+    the query flags a plain prefix and spares the unique, partial, `INCLUDE`,
+    expression, sort order and operator class shapes.
+  - The Ledger plan pages name the covering index for each statement that
+    named a dropped one.
+- **Refactor** (implemented): The context module splits into files — see issue #2850. `crates/autumn-harvest/src/context.rs` held 34,909 lines. It is now the directory `crates/autumn-harvest/src/context/`. The shared types sit at the top level. The methods of `WorkflowContext` sit in `context/workflow/`, one file for each concern: timers, signals, child workflows, fan-out, races, handlers and so on. The activity side sits in `context/activity/`. The trailing test module moves verbatim to `context/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are impl blocks, visibility and imports:
+
+  - The impl block of each context struct splits into one block per file.
+  - Both context structs stay in `context/mod.rs`. Each file under `context/`
+    reads their private fields, so no field changes visibility.
+  - A private item that another file uses is `pub(super)`, or
+    `pub(in crate::context)` when its user is outside the parent directory.
+  - A `pub(crate)` item that a caller outside the module uses is `pub` in its
+    private file, and `mod.rs` re-exports it as `pub(crate)`.
+  - Each file lists its imports. An import that only a feature or a test uses
+    carries that `cfg`.
+
+  The guards that read the context as text follow the code. The source scans of
+  `codec_rotation.rs` and the constructor guard read
+  `crate::module_source("context")`, each file of the directory joined. The
+  method census of `autumn-harvest-verify` parses each file under `context/`.
+  The model file, the docs guards and ADR 0009 name the file that now holds
+  their line. The Ledger profile moves to
+  `docs/ledger/autumn-harvest/context/activity/info.toml`.
+- **Performance** (implemented): Append rows bind encoded JSON text — see issue #2804. The append path no longer clones each event to build a `Value`. The new public `PayloadCodecs::encode_event_json` writes a borrowed event straight to JSON text when the identity codec is active and no node is shaped like a codec envelope. Otherwise it writes the text of `encode_event`. The stored `jsonb` value does not change. `append_events_with_codecs`, the decision boundary and the un-offloaded child batch path bind the text through a crate-private `EventInsertRow`. No public signature changes, and no migration or event variant is added.
+
+  The new `event_row_encode_profile` harness measures the row encode on a
+  2,270-event history: 61.0% fewer instructions and 92.6% fewer allocation
+  blocks (`docs/performance-event-row-encode-text.md`). Unit tests check the
+  text against `encode_event` for every variant, edge case and codec kind. A
+  Postgres test reads the raw rows back and compares them with `encode_event`.
+- **Fix** (implemented): A trailing worker clock no longer drops tenant LLM spend — see PR #2858. The tenant LLM budget read found runs by their end time. `completed_at` comes from the worker clock, and the ledger `recorded_at` comes from the database clock. A worker clock that trailed the database could stamp an end before the window start on a run whose last row was inside the window. The tenant sum then dropped that spend, so a tenant could pass its cap. The run bound now starts one hour before the window (`llm_budget::TENANT_SPEND_CLOCK_MARGIN_SQL`), as PR #2853 does for the mesh read. `recorded_at` still decides each row.
+
+  No migration, no `WorkflowEvent` variant, no replay impact. The edge fixture of
+  `llm_spend_covering_index_does_not_change_the_spend` gains a skewed run, which
+  failed before the fix. A harness re-run shows `idx_harvest_we_llm_tenant` still
+  serves the read, at under 1% more buffers.
+- **Refactor** (implemented): The timeout module splits into files — see issue #2859. `crates/autumn-harvest/src/timeout.rs` held 9,002 lines. It is now the directory `crates/autumn-harvest/src/timeout/`. There is one file for each concern: the query builders, the scan lanes, the row locks, each enforcer, the three external outbox enforcers, the pass and the checker tasks. The trailing test module moves verbatim to `timeout/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)`.
+  - Each file lists its imports.
+
+  The guards that read the timeout scanner as text follow the code. The source
+  scans of `codec_rotation.rs` and `queue_pause.rs` and the lock-order
+  self-scan read `crate::module_source("timeout")`. The self-scan bounds each
+  function at its closing brace, because a `pub(super)` function no longer
+  starts with `async fn`. The lifecycle table, the scanner liveness guard and
+  ADR 0009 name the file that now holds their function. The Ledger catalog
+  splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/timeout/`.
+
+  The coverage key of the module is now `crates/autumn-harvest/src/timeout/`.
+  `cargo-llvm-cov` skips `tests.rs`, so the floor comes from a run on the
+  branch.
+- **Feature** (implemented): Post-quantum TLS key exchange for every client Harvest opens — see issue #2865. Epic #2870 moves the public surfaces to post-quantum cryptography, after the NSA advisory of 2 December 2026. This is its first change.
+
+  - New `autumn_harvest::pq_tls` module, behind the new `pq-tls` feature. The
+    `tls` feature turns it on. It builds the `aws-lc-rs` rustls provider with
+    the key exchange groups `X25519MLKEM768`, `MLKEM1024`, `X25519`,
+    `secp256r1` and `secp384r1`, in that order.
+  - `pg_tls`, `harvest migrate`, the Redis adapter, the plugin HTTP client,
+    the agent model providers, the CLI HTTP client and the standalone-runner
+    acceptance test use it. No workspace crate selects the `ring` provider any
+    more.
+  - A peer without ML-KEM falls back to a classical group through a
+    `HelloRetryRequest`, so no existing server breaks.
+  - **Build change:** `aws-lc-rs` needs cmake and a C compiler. The `ring`
+    provider has no post-quantum group.
+  - The agent `anthropic` and `openai` features no longer add a direct `rustls`
+    dependency. They turn on `autumn-harvest/pq-tls`.
+
+  Tests: in-memory handshakes against a server that offers only
+  `X25519MLKEM768`, only `MLKEM1024`, every group, and only `secp384r1`. Each
+  asserts the negotiated group. A guard test fails on any workspace source that
+  selects the `ring` provider. It failed on six call sites before the change.
+- **Feature** (implemented): Operator policy to require post-quantum TLS key exchange — see issue #2866. Part of epic #2870. It builds on the hybrid key exchange of #2865.
+
+  - New `[harvest.tls] key_exchange` setting, `prefer-hybrid` (the default) or
+    `require-pq`, with the environment variable
+    `AUTUMN_HARVEST_TLS__KEY_EXCHANGE`. An unknown value or key stops the boot.
+  - `require-pq` offers only post-quantum groups on every client that Harvest
+    opens: Postgres, Redis, the plugin and CLI HTTP clients and the agent model
+    providers. A classical-only server fails the handshake. The client also
+    refuses a classical group that a server picks, with an error that names
+    the policy.
+  - `require-pq` refuses TLS 1.2, a resumed TLS 1.2 session included. A group
+    cached from a classical server does not block the hybrid group later.
+  - The `harvest` CLI reads `AUTUMN_HARVEST_TLS__KEY_EXCHANGE` at start, and an
+    unknown value stops it. `autumn_harvest::pq_tls::policy_from_env` reads the
+    variable for other binaries.
+  - `autumn_harvest::pq_tls::set_policy` changes the policy for every later
+    handshake of the process, with no restart. Each key exchange group is
+    wrapped in a gate that reads the policy when the exchange starts, because
+    `reqwest` and `redis` read a process default provider that rustls installs
+    once.
+  - The gate also withdraws the X25519 part of the hybrid share under
+    `require-pq`. Without that, an X25519-only server could accept that part
+    with no `HelloRetryRequest`.
+  - `autumn_harvest::pq_tls::kx_stats` counts the completed post-quantum and
+    classical exchanges and the refusals, so an operator finds the servers that
+    still fall back before turning on `require-pq`.
+    The refused count covers the client gates only. A classical-only server
+    usually ends the handshake itself, which shows as a connection error.
+
+  Tests: in-memory handshakes prove that `require-pq` refuses a `secp384r1`-only
+  server, an X25519-only server and a TLS 1.2-only server, and still connects
+  to a hybrid server. They also prove that the TLS 1.2 record layer refuses
+  each record under `require-pq`, that a resumed TLS 1.2 session fails, and
+  that a cached classical group does not block the hybrid group.
+  `prefer-hybrid` connects to classical servers and counts
+  them. A policy change reaches the next handshake of an existing provider.
+  Config tests cover TOML, the environment override, and the refusal of an
+  unknown value and an unknown key. Two CLI tests run the `harvest` binary with
+  the variable set.
+- **Feature** (implemented): Post-quantum publisher signatures for WASM modules — see issue #2867. Part of epic #2870.
+
+  - A worker can trust ML-DSA-87 (FIPS 204) publisher keys beside Ed25519
+    keys, with `HarvestBuilder::wasm_trusted_ml_dsa_publisher_key`. The keys
+    come from `aws-lc-rs`, the audited backend of the post-quantum TLS.
+  - Two new signature forms: `mldsa87:<hex>`, and the composite
+    `ed25519+mldsa87:<ed25519 hex>.<ml-dsa hex>`. New signing helpers are
+    `wasm_signing::sign_wasm_module_ml_dsa` and
+    `wasm_signing::sign_wasm_module_composite`. `MlDsaSigningKey` generates
+    a seed and derives a key from it.
+  - `HarvestBuilder::wasm_signature_requirement` takes a
+    `SignatureRequirement`. The default `Any` keeps every Ed25519 signature
+    valid. `MlDsa` refuses an Ed25519-only module. `Composite` accepts only a
+    module that both algorithms signed.
+  - Both new forms sign a v2 message with the new domain
+    `harvest-wasm-module-v2` and the scheme tag. So an old signature cannot be
+    replayed as a new one, and a composite cannot be stripped to one part.
+  - `WasmTrustPolicy::from_config` builds a policy from a `WasmTrustConfig`.
+    `from_public_keys` is unchanged.
+
+  **API changes.** `WasmSignatureError` gains `SchemeRefused`, and its
+  `Malformed` message changes. `HarvestBuilderError` gains
+  `WasmTrustedMlDsaKeyInvalid` and `WasmSignatureRequirementUnmet`. The
+  `wasm-activities` feature now builds `aws-lc-rs`, which the lockfile already
+  holds through `rustls`.
+
+  No migration. The `signature` column is `TEXT`, so it holds each form.
+
+  The publisher guide in `docs/security-posture.md` covers key generation,
+  signing, and rotation from Ed25519.
+- **Refactor** (implemented): The Vantage dashboard module splits into files — see issue #2864. `crates/autumn-harvest-plugin/src/ui.rs` held 21,016 lines. It is now the directory `crates/autumn-harvest-plugin/src/ui/`. Each page has a handler file and a render file: workflows, DAGs, dead letters, workers, schedules, build routing and gates. The stylesheet sits in `ui/style.rs`. The trailing test module moves verbatim to `ui/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and one file move:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads, and a private type that a
+    sibling uses through inference.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)`.
+  - Each file lists its imports.
+  - `ui_live.js` moves into `ui/`, so its `include_str!` path is unchanged.
+
+  The guards that read the dashboard as text follow the code. The codec writer
+  guard of the plugin and the retry override guard read each file of `ui/`. The
+  four Vantage audits of `cargo xtask` join the files of `ui/`, and report each
+  site by its file and line. The Ledger catalog splits into one catalog for each
+  file under `docs/ledger/autumn-harvest-plugin/ui/`.
+- **Refactor** (implemented): The partition module splits into files — see issue #2877. `crates/autumn-harvest/src/partition.rs` held 7,749 lines. It is now the directory `crates/autumn-harvest/src/partition/`. There is one file for each concern: the constants, the cohort algebra, the options and reports, the catalog, partition creation, the refusal checks, enable, disable, the sweeper, partition drops, the `DEFAULT` drain, maintenance and the migration plan. The module doc, with the `cohort` key argument, stays in `partition/mod.rs`. The trailing test module moves verbatim to `partition/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. Every public path under `autumn_harvest::partition` stays
+  the same. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)`.
+  - Each file lists its imports. An import that only the `db` feature needs
+    carries that `cfg`. `sweep.rs`, `reclaim.rs` and `drain.rs` hold only
+    `db` items, so `mod.rs` gates each of them whole.
+  - An intra-doc link to an item in a sibling file gets an explicit target,
+    such as `(super::enable_partitioning)`. The link text does not change.
+
+  The Ledger catalog splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/partition/`. ADR 0009, `CLAUDE.md`, the
+  comment-hygiene docs and three source comments name the new files.
+
+  The coverage baseline has no key for this module, so no floor moves.
+- **Refactor** (implemented): The execution module splits into files — see issue #2879. `crates/autumn-harvest/src/execution.rs` held 11,510 lines. It is now the directory `crates/autumn-harvest/src/execution/`. There is one file for each concern: the start parameters, start admission, the start path and its wrappers, replace, cancel, the retry chain, pause, resume, triage, reactivate, the parent-close cascade, terminate, the loads, business-id resolution, the three with-start routes, rerun, the schedule runs, the counts, the external await outcome and the unfinished handler check. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)`. `REPLACEABLE_PRIOR_STATES` was `pub(crate)`, and no
+    other module used it, so it is now private.
+  - Each file lists its imports. `with_start.rs` re-exports the
+    `with_start_params!` macro to the two with-start routes.
+
+  The 14 inline test modules move with their code, to the end of the file
+  that holds their subject. No `tests.rs` is added, so `cargo-llvm-cov` still
+  measures every test line.
+
+  The guards that read the execution module as text follow the code. The
+  three source scans of `codec_rotation.rs` read
+  `crate::module_source("execution")`. The lifecycle table, ADR 0009 and the
+  two quota and timeout guards name the file that now holds their code. The
+  Ledger catalog splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/execution/`.
+- **Refactor** (implemented): The SQLite runtime splits into files — see issue #2881. `crates/autumn-harvest-sqlite/src/runtime.rs` held 8,409 lines. It is now the directory `crates/autumn-harvest-sqlite/src/runtime/`. `mod.rs` keeps the `SqliteRuntime` struct and the re-exports. The one large `impl SqliteRuntime` block splits into one block for each concern: open, registration, start, signals, cancel, updates, external hand-offs, reads, schedules, purges, queries, the drivers, the decision cycle and command application. The free functions go to their own files. The test modules move verbatim to `runtime/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - `ActivityRunner` is `pub` in its private file, and `mod.rs` re-exports it.
+  - Each file lists its imports.
+
+  The conformance coverage guard reads every file in `runtime/` in place of
+  the old `include_str!`. The Ledger profile of `SqliteRuntime::prepare`
+  moves to `docs/ledger/autumn-harvest-sqlite/runtime/open.toml`.
+- **Refactor** (implemented): The CLI crate root splits into files — see issue #2882. `crates/autumn-harvest-cli/src/lib.rs` held 20,979 lines. It now holds the crate doc, the constants, the module declarations and the re-exports. The rest moves to 26 flat files beside it: the clap argument trees, the error type, `run_cli`, one file for each database-direct command, the HTTP transport, the table renderers and the request builders. The 24 test modules move verbatim to `tests.rs` and keep their names. Each new file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. Every public path of `autumn_harvest_cli` stays the same.
+  The other edits are visibility and imports:
+
+  - A private item that another file uses is `pub` in its private file. So
+    is a private type that a sibling uses through inference. The files are
+    private modules of the crate root, so nothing outside the crate sees them.
+  - A private field or method of a public type that another file uses is
+    `pub(crate)`, so the public API does not grow.
+  - A `pub(crate)` item is `pub` in its private file, and the crate root
+    imports it.
+  - Each file lists its imports.
+
+  The guards that read the file as text follow the code. The
+  `libpq-keyword-sync` audit of `cargo xtask` reads `is_connection_keyword`
+  from `migrate.rs`. The Ledger catalog of the two `dr` queries is now
+  `docs/ledger/autumn-harvest-cli/dr.toml`.
+- **Refactor** (implemented): The retention module splits into files — see issue #2876. `crates/autumn-harvest/src/retention.rs` held 6,495 lines. It is now the directory `crates/autumn-harvest/src/retention/`. There is one file for each concern: the config, the summary policy, the archiver hook, the monitor, the maintenance passes, the runtime, the scan types, the audit purge, the shard tick, the candidate delete, the summary reads and GC, the skip predicates and the legal hold. The trailing test module moves verbatim to `retention/tests.rs`. The archive fetch tests stay inline in `retention/archiver.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - `purge_expired_summaries` and `purge_expired_trigger_fires` were
+    `pub(crate)`. Only the runtime calls them, so they are now `pub(super)`.
+  - Each file lists its imports.
+
+  The guards that read the retention janitor as text follow the code. The two
+  source scans of `codec_rotation.rs` read `crate::module_source("retention")`.
+  The scanner liveness guard names `retention/runtime.rs`. The tenant
+  isolation guard reads `retention/config.rs`. ADR 0009 names
+  `retention/candidate.rs`. The Ledger catalog splits into one catalog for
+  each file under `docs/ledger/autumn-harvest/retention/`.
+
+  The module has no coverage floor key, so no floor moves.
+- **Refactor** (implemented): The queue module splits into files — see issue #2880. `crates/autumn-harvest/src/queue.rs` held 20,731 lines. It is now the directory `crates/autumn-harvest/src/queue/`. There is one file for each concern: enqueue, the claim SQL macros, the claim entry points and variants, owner mode, fairness, the rechecks, the claim fence, requeue, park and wake, rate limits, the sweeps and the batched claim. The trailing test module moves verbatim to `queue/tests.rs`. The inline `claim_window` module moves to `queue/claim_window.rs`, and its tests to `queue/claim_window/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)`.
+  - `claim_sql.rs` is declared first with `#[macro_use]`. So the claim SQL
+    macros stay in scope for each module after it.
+  - Each file lists its imports.
+
+  The guards that read the queue as text follow the code. The two self-scans
+  in the test module and the `performance_docs` guard read every production
+  file under `queue/`. ADR 0009, the decision owner guard and the Verus
+  mirror markers name the file that now holds their function. The Ledger
+  catalog splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/queue/`.
+
+  The coverage key of the module is now `crates/autumn-harvest/src/queue/`.
+  `cargo-llvm-cov` skips `tests.rs`, so the line floor comes from a run on
+  the branch: 97.09, down from 98.11. No production line lost a test.
+- **Refactor** (implemented): The telemetry module splits into files — see issue #2883. `crates/autumn-harvest/src/telemetry.rs` held 6,988 lines. It is now the directory `crates/autumn-harvest/src/telemetry/`. The span attribute names, the metric names, the label keys, the label values, the trace context, the `MetricsRecorder` trait, the emit helpers, the user metrics and the `TelemetryConfig` bundle each have their own file. The metric names fill three files: `names_core.rs`, `names_lifecycle.rs` and `names_control.rs`. The trailing test module moves verbatim to `telemetry/tests.rs`. Each file starts with a short `//!` summary.
+
+  `recorder.rs` stays about 1,850 lines. A trait cannot span files, and each
+  default method of `MetricsRecorder` documents its metric.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. Every `autumn_harvest::telemetry::*` path stays the same.
+  The other edits are visibility, imports and doc links:
+
+  - A `pub(crate)` function is `pub` in its private file, and `mod.rs`
+    re-exports it as `pub(crate)`. The re-export of `recorder_key` needs the
+    `db` feature, as the function does.
+  - Each file lists its imports.
+  - A doc link to an item of a sibling file names its target through
+    `super::`, so the link resolves without an unused import.
+
+  The guards that read the telemetry surface as text follow the code. The
+  dashboard pack, alert pack and both semantic-convention guards read
+  `docs_guard_support::telemetry_source()`. It joins each file of
+  `telemetry/` except `tests.rs`. The model rows of `harvest-verify` cite
+  `telemetry/user_metrics.rs`. ADR 0001, the architecture module table and
+  the telemetry, dashboard and semantic-convention pages name the directory.
+
+  No coverage floor moves. The telemetry module has no row in the coverage
+  baseline.
+- **Refactor** (implemented): The scheduler module splits into files — see issue #2886. `crates/autumn-harvest/src/scheduler.rs` held 11,477 lines. It is now the directory `crates/autumn-harvest/src/scheduler/`. There is one file for each concern: the runtime, registration, shard routing, the tick, DAG schedules, schedule rows, updates, the fire path, overdue detection, catchup, overlap, the buffered drain and the failure counter. The trailing test module moves verbatim to `scheduler/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)`.
+  - Each file lists its imports.
+
+  The guards that read the scheduler as text follow the code. The source scan
+  of `codec_rotation.rs` reads `crate::module_source("scheduler")`. The fire-id
+  self-scan reads `tick_one.rs` and `buffered_drain.rs`. The scanner liveness,
+  retry override and concurrency override guards name the new files. The
+  Ledger catalog splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/scheduler/`.
+
+  The coverage key of the module is now `crates/autumn-harvest/src/scheduler/`.
+  `cargo-llvm-cov` skips `tests.rs`, so the floor comes from a run on the
+  branch.
+- **Refactor** (implemented): The builder module splits into files — see issue #2878. `crates/autumn-harvest/src/builder.rs` held 9,649 lines. It is now the directory `crates/autumn-harvest/src/builder/`. There is one file for each concern: the default constants, the error type, the accessors of `BuiltHarvest`, four slices of the `HarvestBuilder` setters, `try_build`, three groups of build-time checks, `WorkerConfig` and two slices of its setters. The trailing test module moves verbatim to `builder/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - The `HarvestBuilder` and `BuiltHarvest` structs stay in `mod.rs`, so each
+    child file reads their private fields.
+  - A private item that another file uses is `pub(super)`.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)`.
+  - Each file lists its imports.
+
+  The `HarvestBuilder` rustdoc now sits on the struct. Before, the default
+  constants sat between the two, so rustdoc showed it on
+  `DEFAULT_MAX_ACTIVITY_INPUT_BYTES`.
+
+  The guards that read the builder as text follow the code. The alert pack
+  guard reads each file under `builder/`. The concurrency and chain cap guards
+  exempt `builder/validate_workflows.rs`, which holds the startup checks.
+  `builder.rs` had no coverage key, so no floor moves.
+- **Refactor** (implemented): The Firecracker launcher splits into files — see issue #2899. `crates/autumn-harvest/src/sandbox/firecracker/launcher.rs` held 5,770 lines. It is now the directory `launcher/`. There is one file for each concern: the launcher start, the configuration checks, the tenancy and lease, the image pin, the version check, the sweep, the launch, golden snapshots and the running microVM. The trailing test module moves verbatim to `launcher/tests.rs`. Each file starts with a `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - `mod.rs` re-exports each public item, so every public path stays the same.
+  - The one `impl FirecrackerLauncher` block splits into one block per file.
+  - Each file lists its imports.
+
+  The isolation gate scans `src/sandbox` recursively, so it reads the moved
+  tests. The module has no coverage key, so no floor moves.
+- **Refactor** (implemented): The stall diagnosis module splits into files — see issue #2902. `crates/autumn-harvest/src/stall_diagnosis.rs` held 5,878 lines. It is now the directory `crates/autumn-harvest/src/stall_diagnosis/`. There is one file for each concern: the health verdict, the `BlockedOn` verdict, the fact snapshots, the pending activity classifier, the workflow task checks, the execution classifier and the summary. The trailing test module moves verbatim to `stall_diagnosis/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and doc links:
+
+  - A private item that another file or the test module uses is `pub(super)`.
+  - Each file lists its imports.
+  - An intra-doc link to an item in a sibling file names its path.
+
+  No guard reads the module as text. The module has no coverage floor key, so
+  no floor moves.
+- **Refactor** (implemented): The audit export module splits into files — see issue #2900. `crates/autumn-harvest/src/audit_export.rs` held 5,702 lines. It is now the directory `crates/autumn-harvest/src/audit_export/`. There is one file for each concern: the wire shape, the sink seam, the pure decisions, the builder and runtime configuration, the claim, the lazy claim-scan index, decommission, the outcome, status, redrive, the scanner and the dedicated export task. The trailing test module moves verbatim to `audit_export/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    method that the tests call.
+  - `mod.rs` re-exports each `pub` and `pub(crate)` item, so every public path
+    stays the same.
+  - Each file lists its imports. A doc link to an item in another file names
+    its path.
+
+  The guards that read the exporter as text follow the code. The
+  `audit_export_docs` guards read every file of the module, with `mod.rs`
+  first. The scanner liveness guard names `audit_export/checker.rs`. The
+  Ledger catalog splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/audit_export/`.
+
+  The module has no coverage floor. `cargo-llvm-cov` skips `tests.rs`, so the
+  workspace report loses about 1,350 test lines.
+- **Refactor** (implemented): The workers module splits into files — see issue #2903. `crates/autumn-harvest/src/workers.rs` held 5,887 lines. It is now the directory `crates/autumn-harvest/src/workers/`. There is one file for each concern: registration, status, list filters, outlier state, the cohort key, task-stats snapshots, fleet queries, drain controls and the heartbeat task. The trailing test module moves verbatim to `workers/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file or the tests read.
+  - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
+    it as `pub(crate)` where code outside the module uses it.
+  - Each file lists its imports.
+
+  The cohort-key self-scan reads `outlier.rs`, which holds `cohort_and_epoch`.
+  The Ledger catalog splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/workers/`. The module has no coverage key, so no
+  floor moves.
+- **Refactor** (implemented): The backup verifier splits into files — see issue #2896. `crates/autumn-harvest/src/backup_verify.rs` held 5,363 lines. It is now the directory `crates/autumn-harvest/src/backup_verify/`. The pure half has one file for each concern: the finding vocabulary, the reports, the DSN guard, the run options and the completion-trigger fire routing. The db half, `probes`, is its own directory: the shard probe pass, the reference scan, the trigger fire scan, the replay sample, the reference adjudication and the trigger fire adjudication. The trailing test module moves verbatim to `backup_verify/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  public signature changes. Every public path under `autumn_harvest::backup_verify`
+  stays the same. The other edits are visibility, imports, paths and doc links:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field that another file reads.
+  - `is_await_transport_failure` is `pub(in crate::backup_verify)`, because the
+    unit tests read it through `probes`.
+  - `options` and `trigger_routing` hold only `db` and `testing` items, so the
+    module declaration carries that `cfg` once.
+  - `verify_shard` loses its `#[allow(clippy::too_many_lines)]`. Five helpers
+    take its probe list, its layout-dependent probes, its probe loop, its
+    population reads and its fire collection. The query order and the
+    soft-error order stay the same.
+  - Each file lists its imports. Doc links that lost their import name their
+    target.
+
+  The Ledger catalog splits into one catalog for each file under
+  `docs/ledger/autumn-harvest/backup_verify/probes/`. The comments that cite
+  `parse_dsn_identity` name `backup_verify/dsn.rs`.
+
+  The module has no coverage floor key, so no floor moves.
+- **Refactor** (implemented): The replication module splits into files — see issue #2897. `crates/autumn-harvest/src/replication.rs` held 5,273 lines. It is now the directory `crates/autumn-harvest/src/replication/`. Four files hold the part that needs no database: the generation and lag readings, the DR configuration, the fence registry and the identifier quoting. The old inline `mod db` becomes `replication/db/`, with one file for each concern: the generation row, the pass locks and backends, the fenced connections, the pass guard, the colocated-group fences, the checked passes, the persist fence, the DR marker probe, the startup pin, the lag views, the watermark trail and the sequence advance. The trailing test module moves verbatim to `replication/tests.rs`. Each file starts with a one-line `//!` summary.
+
+  The split is structural only. Code moves verbatim, and no behavior, name or
+  signature changes. The other edits are visibility, imports and paths:
+
+  - A private item that another file uses is `pub(super)`. So is a private
+    field or method that another file reads.
+  - A `super::` path in the database code is now `super::super::`, because
+    that code sits one module deeper.
+  - Each file lists its imports.
+
+  The guards that read the module as text follow the code. The decision owner
+  ADR guard reads `replication/db/fence_assert.rs` and
+  `replication/db/generation.rs`. The Ledger catalog splits into one catalog
+  for each file under `docs/ledger/autumn-harvest/replication/db/`.
+
+  The module has no coverage floor key, so no floor moves. Its unit tests now
+  sit in a file named `tests.rs`, which cargo-llvm-cov leaves out by default.
+  So the measured line coverage of the module drops, as it did for `worker/`
+  (issue #2846).
+- **Agents** (implemented): Consolidation writes check the live row, and a braced reply parses — see issue #2912. Found and first fixed by @sorcerai in #2800. This entry redoes that fix on the current tree.
+
+  - **Race.** `write_facts` checked each edit on a snapshot, then wrote in a
+    separate call. Another run could taint the target between the two, and
+    the remove then took the taint out of the block. A memory reset could
+    land after the episode generation check, and the pass then wrote facts
+    into the cleared memory.
+  - **Fix.** `MemoryStore` has two new methods with working defaults.
+    `generation` returns the reset generation of a scope, and each `clear`
+    moves it on. `apply_guarded` runs a `WriteGuard` inside the atomic write.
+    `InMemoryMemoryStore` runs it under its lock. `DbMemoryStore` runs it in
+    the compare-and-swap closure, so each attempt checks the row that it
+    swaps against. A stored key returns its stored result and skips the
+    guard, so a retry stays idempotent. The pass reads the memory generation
+    with its facts, and the write stops as `reset` when a clear moved it on.
+  - **Custom stores.** The default `generation` returns `None`. The default
+    `apply_guarded` checks a fresh read and then calls `apply_labelled`. It
+    never fails for a missing method, so a custom store, such as the test
+    stores in `tests/episodes.rs`, `examples/autoresearch` and downstream
+    stores, keeps working. It closes the race only when it overrides the
+    method.
+  - **Stored form.** The memory row of the durable stores holds a
+    `generation` field after its first clear. A row from before it reads as
+    generation 0. The erase tombstone is now `{"generation":1}`, not `{}`. It
+    still holds no entry text. No migration, no `WorkflowEvent` variant.
+    `ConsolidateRead` and `FactWrite` gain `memory_generation`, a serde
+    default, so a recorded read from before it replays with no memory
+    generation check.
+  - **Reply parse.** `parse_reply` tried the text from the first `{` to the
+    last `}`. A brace in the prose broke it. It now decodes one JSON value
+    from each `{` in turn and takes the first that holds a reply.
+  - **Scope.** A replace keeps its target's labels and still has no label
+    check (ADR 0020). That policy is unchanged.
+  - **Tests.** `a_remove_raced_by_a_taint_is_dropped_and_keeps_the_taint`,
+    `a_reset_after_the_generation_check_resurrects_no_fact`, three parse
+    regressions and the proptest `a_reply_parses_inside_any_braced_prose`
+    failed before the fix. Store tests cover the guard, the generation, a
+    stored key and the trait defaults on a custom store.
+- **Feature** (implemented): Agent tool cancellation, the SQLite mesh spend read and budget caps on cache hits — see issue #2913. Reported by Aria (@sorcerai) in #2801, and fixed fresh on `trunk-dev`.
+
+  **The sandbox tool follows its activity.** `ToolContext` gains two fields:
+  `cancel`, a `CancellationToken`, and `deadline`, the end of the attempt.
+  `ToolContext::time_left` reads the time left. The `agent_tool_call`
+  activity fills both. It polls `ActivityContext::check_cancellation` every
+  25 ms, as the engine sandbox activity does, and fires the token on a cancel
+  or a lost lease. A failed read of the task row is not a cancellation. The
+  run is never dropped, so a cancelled tool keeps its cleanup time.
+  `AgentHarness::tool_call_with` takes the token and the deadline.
+  `AgentHarness::tool_call` keeps its signature and passes neither.
+  `SandboxTool` hands both to `SandboxRuntime::run_with`. A cancelled run
+  stops with its cleanup grace, and a run that cannot finish before the
+  deadline is refused. The SQLite backend registers the tool call as a closure
+  with no activity context, so there the token never fires.
+
+  **Breaking:** `ToolContext` has two new public fields and no longer derives
+  `PartialEq` or `Eq`, because a token has no equality. A struct literal must
+  add the fields. Build a context with the new `ToolContext::new(run_id,
+  call_id)` and `..` instead. `tokio-util` is now a plain dependency of
+  `autumn-harvest-agent`; the `sandbox` feature no longer adds it.
+
+  **The SQLite spend read is one statement.** `sqlite::LedgerSpend` read every
+  run of the mesh into a set, then every ledger row since the window start
+  into memory, before each model turn of a mesh with a budget. It now calls
+  `SqliteReader::llm_spend_for_search_attribute`, one `JOIN` and `SUM`. The
+  semantics match Postgres: rows at or after `since`, no upper bound, child
+  runs included, totals capped at `i64::MAX`. `SUM` raises an error on an
+  integer overflow, so each column is summed in a high and a low 32-bit half
+  and joined in 128 bits. The `recorded_at` index drives the join; a test
+  reads `EXPLAIN QUERY PLAN` to guard it. A new Ledger profile covers the
+  query.
+
+  **A spent budget lets a cache hit through.** The run and tenant LLM budget
+  check and the mesh budget check ran before the response cache lookup. So a
+  spent cap refused a turn that the cache could answer at no cost. Both checks
+  now run only before a live model call, including the fallback call when a
+  cached turn exceeds the result cap. A refused turn still calls no model, so
+  a retry pays nothing. Mark chose this behaviour for every harness, with no
+  setting. `docs/agent-adapter.md` described the old order, and now describes
+  the new one.
+- **Feature** (implemented): Change the TLS key exchange policy across a running fleet — see issue #2920. Part of epic #2870. It builds on the `require-pq` policy of #2866.
+
+  - New table `harvest_tls_policy` on the default shard (migration
+    `20261206020511_harvest_tls_policy`). It holds one row: the stored policy,
+    a revision, the actor and the time of the last change.
+  - New `GET`, `PUT` and `DELETE /admin/tls/key-exchange-policy`. `PUT` stores
+    `prefer-hybrid` or `require-pq`. `DELETE` resets, so the config decides
+    again. Both are `Mutating` admin routes, and each request writes a
+    `harvest_audit_log` row (`tls.key_exchange_policy.set` or `.reset`).
+  - A stored policy beats `[harvest.tls] key_exchange`. Each `HarvestPlugin`
+    process reads the row every 5 seconds and applies it with no restart. A
+    failed read keeps the policy that the process has.
+  - `GET /admin/config` gains a `tls` key: the policy of the process, its
+    config, the stored row and the `kx_stats` counters.
+  - New counter `harvest_tls_key_exchange_total{class}`, with the classes
+    `post_quantum`, `classical` and `refused`. The dispatch sampler sets it
+    from `kx_stats`. The metrics-rs adapter and the built-in scrape endpoint
+    both export it, and the starter dashboard has a panel for it.
+  - New `autumn_harvest::pq_tls::store` (`read`, `store`, `refresh`) and
+    `pq_tls::set_config_policy`, for an embedder that runs no `HarvestPlugin`.
+    A boot path now calls `set_config_policy`, so a reset knows the config.
+
+  Tests: a stored `require-pq` reaches a second process within one refresh, and
+  that process refuses a classical-only server. A reset returns each process to
+  its config. An unreadable table keeps the last policy. Through the HTTP
+  router, a viewer and a read token get 403 and nothing changes, a bad body is
+  an audited 400, and `/admin/config` carries the policy and the counters.
+- **Performance** (implemented): The consolidation dispatcher read stays flat as history grows — see issue #2540. Each firing of `agent_consolidate_all` read the last pass of each due agent with `execution::latest_with_search_attrs`. The GIN index on `search_attrs` named every pass of the agent that retention keeps, so each read fetched all of them from the heap and sorted them to return one row.
+
+  - **New read `execution::latest_consolidation_pass`.** It equals
+    `latest_with_search_attrs` with `{"agent_consolidation_of": agent}`, and
+    walks an index in the order of the result, so it stops at the first row.
+    `postgres::Directory::last_pass` in the agent crate calls it.
+    `execution::CONSOLIDATION_PASS_ATTR` names the key. A test checks that the
+    agent's `CONSOLIDATION_ATTR` equals it.
+  - **Migration `20261204171938_harvest_we_consolidation_pass_index`.** A
+    partial index, `idx_harvest_we_consolidation_pass`, on the workflow name,
+    the agent, `state = 'RUNNING'` and the start. Guarded build: an operator can
+    prebuild the index `CONCURRENTLY`. No `WorkflowEvent` variant, no replay
+    impact.
+  - **Measurement.** One firing over 1,000 agents takes 27,619 → 15,008,
+    57,065 → 15,310 and 143,522 → 14,813 buffers at 7, 30 and 90 days of
+    history. The read takes 18.8 → 3.0, 56.7 → 4.0 and 163.7 → 4.0 buffers per
+    call. Each pass run writes about 330 more WAL bytes. Other runs write no
+    entry. `docs/performance-consolidation-last-pass.md` has the full record.
+  - **Harness.** `consolidation_last_pass_perf` in the agent crate drives one
+    firing through `postgres::consolidate_all` on a worker. Three checks always
+    run: the attribute names match, the reads agree on an edge fixture and a
+    production fixture, and the read stays on the index with a flat buffer
+    count at three history lengths. The `#[ignore]`d capture writes
+    `docs/perf-artifacts/consolidation-last-pass/`.
+- **Feature** (implemented): A tool policy reads that a run is unattended — see issue #2929. `RunInfo` gains `unattended`. The harness sets it from the new `ModelTurnRequest::unattended`, which the workflow copies from `AgentTask::unattended`. A heartbeat tick and each woken follow-up segment are unattended. An app can then narrow such a run beyond the read-only rule, for example let a tick with `allow_actions` change its workspace and refuse every other write.
+
+  The new request field has `serde(default)` and is skipped when false.
+  Strict replay compares the raw input of each activity, so the field sits
+  behind the patch `agent_unattended_turn`. Only an unattended segment asks
+  the gate, so an attended run records no marker. A history from before the
+  gate has no marker, so its turns replay without the field, as they ran. No
+  `WorkflowEvent` variant and no migration.
+
+  `RunInfo` and `ModelTurnRequest` gain a field, so a struct literal of either
+  needs `unattended`.
+
+  Tests: `a_policy_reads_that_a_tick_is_unattended`,
+  `a_policy_reads_that_a_followup_segment_is_unattended`,
+  `an_unattended_history_from_before_the_field_still_replays` and
+  `an_attended_run_records_no_unattended_marker` in
+  `crates/autumn-harvest-agent/tests/always_on.rs`.
+- **Feature** (implemented): Accept an OpenRouter alias in the cost ledger model id. OpenRouter names a moving alias with a leading `~`, such as `~google/gemini-neon-latest`. The cost ledger refused `~`, so the agent harness recorded each turn of such a model under the model `unknown`.
+
+  - `llm_ledger::MODEL_ID_PUNCTUATION` is now `._:/@+~-`. The new set holds
+    every id that the old set held.
+  - New migration `20261206190355_harvest_llm_ledger_model_tilde` swaps
+    `harvest_llm_ledger_model_check` for the wider check. It adds the check
+    `NOT VALID` and scans no row, because each stored row already meets it.
+    `down.sql` restores the old check `NOT VALID`, so a stored row with `~`
+    stays.
+  - The SQLite backend rebuilds an older `harvest_llm_ledger` in `migrate`,
+    because `CREATE TABLE IF NOT EXISTS` keeps the old check. The rows and
+    the index come over in one transaction.
+  - No `WorkflowEvent` variant, no event rewrite, no replay impact.
+
+  Tests: the core and both table checks accept `~google/gemini-neon-latest`
+  and still refuse a space. An old SQLite file keeps its rows after the
+  rebuild and then accepts the alias. The agent harness records a turn of an
+  alias model under its own id. The migration ran up, down and up again on
+  Postgres 16.
+- **Feature** (implemented): DAGs run on the SQLite backend — see issue #2934. Epic #2019 listed DAGs as a "single-writer non-goal" of `autumn-harvest-sqlite`. That was a category error. Since issue #256 a unified DAG lowers onto a shadow workflow, so the walker (`autumn_harvest::dag::run_unified_dag`) and the replay are the same code on both backends. This change ships the parts around the walker.
+
+  - **Engine.** `SqliteRuntime::register_dag` registers a `#[dag]` with the checks of the Postgres builder: a graph that does not build and a node or compensator that names a local activity both panic at setup. `SqliteRuntime::trigger_dag` follows `trigger_unified_dag`: the run's `workflow_id` is `<dag>-<uuid>`, a paused DAG schedule or one at its `max_active_runs` refuses the trigger (`SqliteError::DagTriggerRejected`), and an unknown DAG is `SqliteError::UnknownDag`. A DAG with no schedule row gets a `Manual` row at its first trigger, as `ensure_dag_schedule` does on Postgres, so an on-demand DAG keeps its `max_active_runs` and `AllowAll` policy. Each trigger refreshes that row from the code, and never installs the cadence of a scheduled DAG. `upsert_schedule` accepts a `dag_name` equal to the `workflow_name` of a registered DAG. The crate now turns on `autumn-harvest/unified-dag-execution`.
+  - **Plugin.** `HarvestPlugin::dags` no longer fails the SQLite build. The driver registers each DAG. `GET /dags`, `GET /dags/{dag_name}/runs`, `GET /dags/{dag_name}/runs/{run_exec_id}` (the run graph) and `POST /dags/{dag_name}/trigger` serve with the Postgres shapes, and the trigger writes its audit row. The run graph keeps its Postgres admin guard. The routes also serve on a tenant under `/tenants/{key}`. The MCP `start_{dag}` tool uses the same trigger. `PATCH /dags/{dag_name}` answers `501` naming #2940, and a run retry answers `501` naming #2939.
+  - **Core.** `DagInfo` derives `Clone`.
+  - **Docs.** `docs/sqlite-backend.md` gains §9b. Its §12, the crate README and the crate docs drop the "non-goals" list for a gap list with one issue per gap (#2935-#2949).
+
+  No new `WorkflowEvent` variant and no migration.
+
+  Tests: `crates/autumn-harvest-sqlite/tests/integration/dag_workflows.rs` (17 tests: an on-demand DAG's run limit, bindings, mapped CollectAll fan-out, trigger rules, condition skip marker, compensation, signal gate, gate timeout, cron schedule, paused and `max_active_runs` refusals, conf, unknown DAG, local-activity refusal in both registration orders, every history replayed on the core `WorkflowReplayer`). `crates/autumn-harvest-plugin/tests/sqlite_plugin/dag_parity.rs` (7 tests: the admin guard of the run graph, list, trigger and run graph, 404s, a `409` on a paused schedule, the two `501`s, and the MCP start tool), and a tenant DAG test in `sqlite_plugin_fleet.rs`.
+- **Feature** (implemented): Read-write directories in the sandbox pivot — see issue #2952. `FsIsolation::Pivot` takes `read_write`: host directories that the code of a run can read and write, at the same path, and that outlive the run. A coding agent keeps its checkout and its tool cache there (littleguy ADR `coding-in-a-project`). Each one is an absolute directory with no link on its path, apart from `/`, `/tmp`, the work directory, `/proc`, the device nodes, each `read_only` entry and each other `read_write` entry. The parent opens it with `O_NOFOLLOW` and checks the descriptor path. The child opens it again after `unshare`, checks the inode, and binds that descriptor `nosuid,nodev`, as it binds the work directory.
+
+  Breaking: a struct literal of `FsIsolation::Pivot` needs the new field.
+  `FsIsolation::pivot()` sets it empty.
+
+  No `WorkflowEvent` change and no migration. Tests:
+  `a_read_write_directory_outlives_the_run`,
+  `a_read_write_directory_hides_its_siblings` and
+  `a_read_write_path_must_stand_alone`, run as root and as a non-root user.
+- **Agents** (implemented): Act for an end user, and wait while the user connects an account — see issue #2954, PR #2955. A run of `autumn-harvest-agent` can now act for one end user. A tool can ask that user to connect an account. The call then waits durably and runs again after the user connects. [ADR 0022](adr/0022-end-user-authorization.md) gives the decision. Section 5 of `docs/agent-adapter.md` shows the use.
+
+  - **Principal.** `AgentTask::principal`, `ToolCallRequest::principal` and
+    `ToolContext::principal` name the end user (`Principal`, `EndUserId`). A
+    delegated child keeps it. A durable agent takes it from
+    `UserMessage::principal`, set with `AgentOp::acting_for`. A heartbeat, a
+    follow-up and a peer message act for nobody. A steer of another end user
+    never joins a running op: `Steer::principal` carries the user, and the op
+    runs on its own.
+  - **Ask.** A tool returns `AgentError::authorization_required` with an
+    `AuthorizationRequest`: the integration, the connect page of the app and a
+    reason. `ErrorKind::AuthorizationRequired` is new. The harness checks the
+    request and puts it on `ToolOutcome::authorization`.
+  - **Wait.** The loop sends one notice, the new activity
+    `agent_authorization_notice` (`Delivery::notify_authorization`). It waits
+    on `tool_authorization:<round>:<position>:<wait>:<call_id>` until an
+    `AuthorizationAnswer`, an interrupt or `authorization_timeout_secs`
+    (default one hour, also on `AgentProfile`). `sqlite::authorize` and
+    `postgres::authorize` send the answer.
+  - **Resume.** Only `connected` runs the call again, with the same
+    idempotency key. `ToolContext::authorization_waits` counts the waits. A
+    call waits at most `MAX_AUTHORIZATION_WAITS` (3) times. A probe and an
+    unattended run never park. Each refusal gives the model the link.
+  - **Replay.** The patch `agent_tool_authorization` gates the wait. A
+    history from before it replays a call that asks as a plain error. The
+    default timeout and a missing principal are not serialized, so a child
+    run of an old history starts with its recorded input. No `WorkflowEvent`
+    variant and no migration.
+  - **Proof.** `formal/verus/src/agent_authorization.rs` mirrors `ask_step` and
+    `resume_step`. It proves that a call runs at most
+    `MAX_AUTHORIZATION_WAITS` + 1 times, that only a `Connected` end runs it
+    again, and that a run that cannot wait never parks. 469 items verify.
+  - **Tests.** `tests/tool_authorization.rs` (11 tests, SQLite), plus `a_steer_of_another_end_user_runs_as_its_own_op`: connect and
+    resume with the same key, decline, unreadable answer, deadline, the bound,
+    an unattended run, a bad link, a durable agent op, a durable resume, an
+    interrupt, and a strict replay of each history.
+  - **Breaking for struct literals.** `ToolCallRequest`, `ToolOutcome`,
+    `AgentTask`, `UserMessage` and `AgentProfile` have new public fields. The
+    constructors set them.
+- **Agents** (implemented): List the open connect waits — see issue #2965. An app can now find the open connect waits of `autumn-harvest-agent` itself, for example when a San Mateo connection webhook says that a user connected an account. Section 5 of `docs/agent-adapter.md` shows the use.
+
+  - **By run.** `postgres::pending_authorizations` and
+    `sqlite::pending_authorizations` return the open waits of one run as
+    `PendingAuthorization` values: the execution id, the signal and the
+    notice.
+  - **By end user.** `postgres::waiting_authorizations` and
+    `sqlite::waiting_authorizations` return the open waits of one
+    `EndUserId` over every running agent run.
+  - **Run state.** `postgres::run_state` reports an open connect wait as
+    `RunState::WaitingSignal` when the run has no open approval wait.
+  - **Mark.** A run that parks a call sets the search attribute
+    `agent_authorization` (`AUTHORIZATION_ATTR`). The read appends no event,
+    so each history replays as before.
+- **Refactor** (implemented): One start concurrency resolver — see issue #2969. `HandlerRegistry::start_concurrency(workflow_name, input)` returns the concurrency key, limit and `on_conflict` of a new run. The limit comes from `concurrency_policy`, so an operator override wins (issue #2407). A type with no policy gets no key, no limit and `Defer`.
+
+  Seven start paths resolved this triple by hand: the scheduler tick, the
+  buffered drain, the API start, the API and UI trigger-now, and the signal
+  and update with-start routes. Each now calls the method. The copies were
+  edited together in `f138c3b0` and `bfab79a2`, and one path missed the fix
+  in `ea6c173c` (fixed in PR #2977).
+
+  Behavior is unchanged. The public API gains one method. No migration. Test:
+  `a_start_resolves_its_concurrency_triple` in `worker/registry.rs`.
+- **Fix** (implemented): A Vantage trigger-now honours the concurrency policy — see issue #2969. A "Trigger now" in the Vantage schedules page started a run with no per-key concurrency limit. The API trigger-now of the same schedule resolved the limit. Commit `ea6c173c` added that resolution to the API route only, and the UI path never got it.
+
+  `execute_schedule_trigger_ui` now resolves the policy through
+  `HandlerRegistry::concurrency_policy`, as the API trigger-now does. The run
+  takes the key from the schedule input, the declared limit and
+  `on_conflict`. An operator override of the limit wins (issue #2407).
+
+  No migration. No new `WorkflowEvent` variant. Test:
+  `ui_trigger_now_takes_the_concurrency_policy_and_its_override` in
+  `crates/autumn-harvest-plugin/tests/ui_integration.rs`.
+- **Agents** (implemented): Reserve the agent answer signal names — see issue #2972.
+  **Behaviour change.** Before this change, any caller that could send an
+  ordinary signal could also answer an agent wait. A `mutate` token could post
+  a forged `tool_approval:` `Edit` to the generic signal route and run a
+  gated tool with arguments of its choice. Now each generic signal ingress
+  refuses a name under a reserved prefix with `403` and the error code
+  `reserved_signal_namespace`. A client that answers an approval or an
+  authorization on a generic ingress moves to the answer route of its kind.
+  [The upgrade note](upgrading/agent-answer-routes.md) gives the steps.
+  Section 1.6 of [`DESIGN-2972.md`](design/DESIGN-2972.md) holds the design
+  and an "As built" record.
+
+  These clients change:
+
+  - `harvest workflow signal` with a reserved name. It now prints the server
+    message and the `harvest agents answer` command of the kind, and exits
+    with 1 (`CliError::ReservedSignalName`).
+  - The Vantage signal form. It shows the refusal and names the answer route.
+  - An MCP Tasks client. A reserved wait is never an elicitation. The task
+    reads `working`, with the status text
+    `waiting for an agent answer: <name> (answer it on <route>)`.
+    `tasks/update` refuses an answer to it with JSON-RPC `-32602`.
+  - The MCP tool `signal_{wf}`, on both backends.
+  - An app relay that posts an answer to `POST /workflows/{id}/signal/...`,
+    to the by-id signal route or to signal-with-start.
+
+  What shipped:
+
+  - **Reserved prefixes.** `autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES`
+    holds `tool_approval:`, `tool_authorization:`, `tool_reconcile:`,
+    `tool_undo:`, `undo_authorization:` and `undo_request:`. The match is
+    exact: case-sensitive, colon included, no trim and no case folding. It
+    runs on the decoded name, so a percent-encoded name is refused too.
+    `reserved_signal_prefix`, `is_reserved_signal_name` and `AnswerKind` are
+    new in the agent crate (`reserved.rs`).
+  - **Generic ingresses refuse a reserved name** before any delivery, keyed
+    replay probe, business id lookup or start. On Postgres: the signal route,
+    the by-id signal route, signal-with-start (so also the webhook receiver
+    and connector dispatch), the batch `Signal` action at submit, the Vantage
+    signal form, the MCP tool `signal_{wf}` and MCP Tasks. On SQLite: the
+    signal route, the by-id signal route, signal-with-start, the MCP tool and
+    MCP Tasks. The `403` body is `{error, error_code, reserved_prefix,
+    answer_kind, answer_route}`. Each refusal writes one failed audit row
+    under the operation of its ingress, with the `error_summary`
+    `reserved_signal_namespace` and the actor.
+  - **Reserved workflow type.** `RESERVED_WORKFLOW_TYPES` holds
+    `agent_compensation`. The design planned it for phase 3, and the fix
+    reserves it now. A generic start ingress refuses it with `403` and the
+    error code `reserved_workflow_type`. On Postgres: start, signal-with-start,
+    update-with-start, `batch_start`, schedule create and update, rerun, fork,
+    the DAG trigger and the completion trigger. On SQLite: start,
+    signal-with-start, schedule create and the DAG trigger. The MCP tool list
+    leaves out each reserved type.
+  - **Answer routes.** `POST /workflows/{id}/agent-answers/approval/{signal_name}`
+    and `.../authorization/{signal_name}`, and the same pair under
+    `/workflows/by-id/{workflow_name}/{workflow_id}`, on Postgres and SQLite.
+    The kind segment is literal, so a custom role can name one kind. The
+    `approval` kind takes `tool_approval:` names and an `Approval`. The
+    `authorization` kind takes `tool_authorization:` and `undo_authorization:`
+    names and an `AuthorizationAnswer`. A name of another kind gets `400`
+    `answer_kind_mismatch`. A payload that does not decode gets `400`
+    `undecodable_answer`, and nothing is delivered. The routes are `Mutating`
+    and in `ADMIN_SCOPE_ROUTES`, behind `require_admin`. The answer grant is
+    the `admin` scope or a custom role that names the route.
+  - **New audit operation.** `workflow.agent_answer`
+    (`OP_WORKFLOW_AGENT_ANSWER`) is in `AUDITED_OPERATIONS`. Each answer
+    request writes one row with the actor. The row route holds the decoded
+    signal name.
+  - **Reserved idempotency keys.** An answer route stores a caller key `K` as
+    `agent_answer:{len}:{signal_name}:K`, where `len` is the byte length of
+    the name. Each generic ingress that takes a key refuses a key under
+    `agent_answer:` with `400`, as it refuses `conn:`. So a forger cannot
+    claim the key of a real answer first.
+  - **Clients.** `harvest agents answer <exec> <kind> <signal_name>`, or
+    `--by-id <workflow_name> <workflow_id> <kind> <signal_name>`, with
+    `--payload-json`, `--payload-file` and `--idempotency-key`. Vantage has an
+    "Answer agent wait" form on the workflow detail page, for an admin
+    session only (`POST /ui/workflows/{id}/agent-answers/{kind}`).
+  - **Build check.** A connector binding or a webhook trigger that names a
+    reserved signal fails `HarvestPlugin::build`.
+  - **New xtask audit.** `cargo xtask audit signal-send-sites` runs in the
+    `lint` job. Each plugin call of an engine signal-send function must be in
+    its allow list, marked `reserved-checked` or `embedder-api`.
+  - **What stays open.** Engine calls (`signal::send_signal*`,
+    `postgres::decide`, `postgres::authorize` and their SQLite twins) and
+    workflow calls (`ctx.signal_external_workflow*`) are embedder code. They
+    do not check the names. `harvest.entity.op` and `refine_approval:` stay
+    on the generic route.
+  - **No `WorkflowEvent` variant, no migration, no new writer of
+    `harvest_events`.** The API contract and the OpenAPI document list the
+    four routes and the new `403` and `400` responses.
+  - **Tests.** `tests/reserved_signal_namespaces.rs` with its answer, route
+    walk and Vantage walk modules (Postgres), the `reserved_parity` and
+    `auth_parity` modules of `tests/sqlite_plugin.rs`, the MCP tool and Tasks
+    suites, `custom_roles.rs`, `connector_integration.rs`, the CLI request
+    mapping tests and the `signal-send-sites` self-test.
+- **Agents** (implemented): Add the reversibility types — see issue #2984. Part of epic #2972, phase 0 ("agree the types"). This change adds types only. No runtime path reads them, and no recorded byte changes.
+
+  What shipped, in the new module `autumn_harvest_agent::reversibility`:
+
+  - **`Reversibility`**: `Clean`, `Residue`, `Irreversible` and the
+    catch-all `Unknown`. It is a bare snake_case string on the wire.
+    `Reversibility::rank` gives the order, and `Unknown` ranks as top. No
+    wire enum derives `Ord` or `Default`.
+  - **`Basis`**: `HarnessVerified`, `CapabilityDerived`,
+    `Probed { evidence }`, `Declared` and the catch-all `Unknown`, tagged on
+    `kind`. `Basis::trust_rank` gives the trust order
+    `HarnessVerified < CapabilityDerived < Probed < Declared`, with
+    `Unknown` as the least trusted.
+  - **`CallClass`**: `scope`, `class`, `basis`, `retriable`, `confined` and
+    `declared`. A missing `retriable` decodes as `false`, which reads as P.
+    `declared` is omitted when unset, and a missing one decodes as `None`.
+    `scope` stays the strict `ToolEffect`.
+  - **`Residue`**: five kinds tagged on `kind`, each with a fixed `code`,
+    and the catch-all `Unknown`. `Residue::code` reads the code.
+  - **`Confined` and `Builtin`**: sealed markers with a private field.
+    Outside code cannot build them. Issue #2990 adds their crate-private
+    constructors.
+  - **`Role`** (`Local`, `C`, `R`, `P`) and **`Phase`** (`Open`,
+    `Committed`, `Breached`), with no serde, for the pure kernel.
+
+  Each type derives `Eq`. The crate root re-exports `Reversibility`,
+  `Basis`, `CallClass`, `Residue`, `Confined` and `Builtin`.
+
+  No new `WorkflowEvent` variant, no migration, no SQL and no patch id.
+
+  Tests: the unit tests in `reversibility/mod.rs` cover the catch-all decode
+  (`unknown_values_decode_to_their_catch_all`), the class order and the
+  basis trust order, the wire shape and round trip of each known value, the
+  omitted `declared` field, the default of `retriable` and the strict scope.
+  A `compile_fail` doc test on each marker shows that outside code cannot
+  build it.
+- **Agents** (implemented): The Tool reversibility methods — see issue #2985. Part of epic #2972, phase 0 ("agree the types"). This change adds declarations only. No gate reads them, and no recorded byte changes.
+
+  `Tool` gains five provided methods. Each default keeps the behaviour of
+  every existing tool, so no app tool needs a change:
+
+  - **`reversibility()`**: `Reversibility::Irreversible`.
+  - **`idempotent()`**: `false`.
+  - **`retriable()`**: `false`. It counts only together with `idempotent()`.
+  - **`confinement()`**: `None`. `Confined` is sealed.
+  - **`builtin()`**: `None`. `Builtin` is sealed, so an app tool that copies
+    a built-in name cannot claim built-in trust.
+
+  The free function `declared_retriable` reads the effective flag. A tool
+  that declares `retriable()` without `idempotent()` reads as not retriable.
+
+  `FnTool` gains the setters `reversibility`, `idempotent` and `retriable`.
+  It has no setter for the sealed values.
+
+  No new `WorkflowEvent` variant, no migration, no SQL and no patch id.
+
+  Tests: the `tool.rs` unit tests
+  `a_tool_that_declares_nothing_reads_as_irreversible`,
+  `retriable_without_idempotent_reads_as_not_retriable` and
+  `a_fn_tool_forwards_its_plain_flags`. A `compile_fail` doc test on
+  `Tool::builtin` shows that an app tool cannot build the marker.
+- **Agents** (implemented): The pure reversibility gate kernel — see issue #2986. Part of epic #2972, phase 0 ("agree the types"). This change adds a pure kernel and its proofs only. No runtime path calls it yet, and no recorded byte changes. Issue #2999 wires the table into `decide_calls`.
+
+  `autumn_harvest_agent::reversibility::kernel` holds the rules of section
+  1.4 of `docs/design/DESIGN-2972.md`. Each function is `const` and does no
+  I/O:
+
+  - **`leq` and `join`**: the product order of the scope ladder and the
+    class chain, over `Cell { scope, class }`. It is a lattice and not total.
+  - **`clamp`**: until phase 3, a basis other than `HarnessVerified` reads
+    as `Irreversible`. The clamp never lowers a class. `verified` reads the
+    basis.
+  - **`gated`**: the gated cell. A `ReadOnly` scope above `Clean` reads as
+    `Internal`. An unknown tool and an `Unknown` class read as `Gated::Top`.
+    `gated_class` reads a recorded `CallClass`.
+  - **`table`**: the 4 by 3 policy table, total over every cell.
+  - **`cell_gate`**: the modifiers. A waiver lowers Ask to Allow on a known
+    cell. `attended` lowers Ask to Allow in the `Clean` and `Residue` rows
+    only. An operator Deny is absolute, and no modifier lowers Deny.
+  - **`final_gate`**: the strictest of the cell, the app layers, the
+    speculative rule, the pivot rule and the pending gate.
+
+  `formal/verus/src/agent_reversibility.rs` proves V1 to V4 of the phase 0
+  record. Each copy carries a `// mirror:` marker, and
+  `formal/verus/contracts.txt` holds the new contracts.
+
+  No new `WorkflowEvent` variant, no migration, no SQL and no patch id.
+
+  Tests: the `kernel.rs` unit test
+  `gate_functions_over_their_full_input_space` checks each of the 512 gate
+  inputs against the hub table. Other unit tests check the lattice laws, the
+  monotonicity over every pair of inputs, the modifiers, the `ReadOnly` fold,
+  the top cell and the final rule. `cargo xtask check verus-proofs` and the
+  guard suite `verus_proofs_coverage.rs` pass.
+- **Agents** (implemented): The pure unit kernel of the pivot rule — see issue #2987. Part of epic #2972, phase 0 ("agree the types"). This change adds pure functions and their proofs only. No runtime path calls them yet, and no recorded byte changes. Phase 1 holds the unit state in `Tree` and wires the pivot rule.
+
+  `autumn_harvest_agent::reversibility::kernel` now also holds the rules of
+  section 1.5 of `docs/design/DESIGN-2972.md`. Each function is `const` and
+  does no I/O:
+
+  - **`role`**: Local, C, R or P from the scope, the class, the basis, the
+    sealed confinement and the recorded R flag. The class goes through the
+    clamp first. `role_of` reads a recorded `CallClass`, and an unknown tool
+    is P.
+  - **`trusted_retriable`**: the recorded R flag. It holds only for a listed
+    built-in that declares it, so an app tool is never R.
+  - **`pivot_gate`**, **`advance`** and **`opened`**: the phase machine. An
+    approval of its Ask opens the next unit.
+  - **`outcome_role`**: the role of the merged outcome. `Landed` names the
+    three cases that the kernel reads.
+  - **`violated`**, **`violate`** and **`settle`**: a violation, and the
+    phase after the outcome and the violation. No input lowers the phase.
+  - **`strike`**, **`record`** and **`open_unit`**: a `Ledger` of the unit
+    number, the phase and the cumulative violation count. A boundary keeps
+    the count, and the count saturates.
+
+  `formal/verus/src/agent_reversibility.rs` proves V5 and V6 of the phase 0
+  record. Each copy carries a `// mirror:` marker, and
+  `formal/verus/contracts.txt` holds the new contracts. The gate reads the
+  bound role, but the phase moves on the outcome role, which can sit below
+  the bound. So the V5 model composes `outcome_role`, `violated` and
+  `settle`. After a step of a unit lands as P or R, or breaks its bound,
+  each later shared step of that unit has bound R. A later step that lands
+  as P breaks its bound. The demotion clause of V6 waits for phase 1, which
+  first stores a demotion.
+
+  No new `Tree` field, no `AgentStop` variant, no `WorkflowEvent` variant,
+  no migration, no SQL and no patch id.
+
+  Tests: the `kernel.rs` unit test
+  `unit_functions_over_their_full_input_space` checks each unit function
+  against the hub tables. A fold checks that every honest role sequence up to
+  length 7 makes units that match `C* P? R*`, and that each boundary is
+  needed. A second fold checks V5 over every composed step sequence up to
+  length 3. Other unit tests check that an app `retriable()` call is P, that a
+  waived `External` call after a pivot still asks, that a violation only
+  raises the phase, and that the count crosses every boundary.
+  `cargo xtask check verus-proofs` and the guard suite
+  `verus_proofs_coverage.rs` pass.
+- **Agents** (implemented): The call and outcome wire fields of reversibility — see issue #2988. Part of epic #2972, phase 0 ("agree the types"). This change adds wire types and fields only. No code sets or reads them yet, and no recorded byte changes. Each later phase first sets its own fields.
+
+  `autumn_harvest_agent::reversibility` now holds the call and outcome types
+  of section 1.3 of `docs/design/DESIGN-2972.md`, as issue #2983 decided
+  them. Each type derives `Eq`, and the crate root re-exports each one:
+
+  - **`RevMode`**: `off`, `shadow`, `enforce` and a catch-all `unknown`.
+    `RevMode::rank` gives the order, and `unknown` ranks highest.
+  - **`RevCall`**: the bound, the scope, the recorded R flag, the speculative
+    flag, the mode and the vocab of an opted-in call. Every field is
+    required, and an unknown field fails the decode. The bound is a
+    `Reversibility`, so no separate class enum ships.
+  - **`IrreversibleEffect`**: `delivered` with a fixed code, and a catch-all
+    `unknown`.
+  - **`OutcomeKind`**: `no_effect`, `effect`, `unknown`,
+    `awaiting_authorization` and a catch-all `other`.
+  - **`UnknownOutcome`** and **`UnknownCause`**: the cause, the reconcile
+    flag and the attempt of an unknown outcome. `UnknownCause` has a
+    catch-all `other`.
+
+  New fields, each `serde(default)` and omitted when unset:
+
+  - `ModelTurn.classes` (a `CallClass` per call) and `ModelTurn.waived`;
+  - `ToolCallRequest.rev` and `ToolCallRequest.approval`;
+  - `ToolOutcome.class`, `residue`, `irreversible`, `kind` and `unknown`.
+
+  The phase 3 and 4 fields (`precondition`, `undo_intent`, `entry_digest`
+  and `undo`) are not part of this change. No `AgentStop` variant, no
+  `WorkflowEvent` variant, no migration, no SQL and no patch id.
+
+  Tests: the `reversibility/wire.rs` unit test
+  `old_call_payloads_decode_and_reencode_unchanged` decodes each tool-call
+  request, model turn and tool outcome of three recorded histories and
+  encodes it to the same value. Pinned payloads also encode to the same
+  bytes. Other unit tests check that each new field is omitted when unset,
+  that an unknown value decodes to its catch-all, and that a `RevCall` with
+  a missing or an unknown field fails the decode.
+- **Agents** (implemented): The task, profile, state and report wire fields of reversibility — see issue #2989. Part of epic #2972, phase 0 ("agree the types"). This change adds wire types and fields only. No code sets or reads them yet, and no recorded byte changes. Each later phase first sets its own fields.
+
+  `autumn_harvest_agent::reversibility` now holds the rest of the types of
+  section 1.3 of `docs/design/DESIGN-2972.md`, as issues #2981, #2982 and
+  #2983 decided them. Each type derives `Eq`, and the crate root re-exports
+  each one:
+
+  - **`Waiver`**: an operator grant that lowers one cell of the policy table
+    from Ask to Allow. It is internally tagged on `kind`, with `native`, `mcp`
+    and a catch-all `unknown` that matches nothing. A known variant refuses
+    an unknown key, and `expires_at` is a required key (`null` is never).
+  - **`WaiverSource`**: `run`, `heartbeat`, `followup`, `peer` and a
+    catch-all `unknown`. The known names equal the names of `ReportSource`.
+  - **`RevTurn`**: the mode, vocab, attended flag, waivers and speculative
+    flag of an opted-in model turn. Every field is required, and an unknown
+    field fails the decode.
+  - **`SeedPhase`**, **`UnitSeed`** and **`Demotion`**: the follow-up seed
+    and the demotion of a tool. `SeedPhase::to_phase` reads an unknown phase,
+    a phase outside the vocab or a missing phase as `Breached`.
+  - **`RevCounters`**, **`BasisCells`**, **`CellCounts`** and
+    **`UnknownCounts`**: integer counts, each omitted when zero, so empty
+    counters encode as `{}`.
+
+  New fields, each `serde(default)` and omitted when unset:
+
+  - `ModelTurnRequest.rev`;
+  - `AgentTask.attended`, `reversibility` and `waivers`;
+  - `AgentProfile.reversibility` and `waivers`;
+  - `AgentState.followup_unit`, `demoted`, `violations` and `reversibility`;
+  - `AgentReport.reversibility`.
+
+  `child_task` writes the defaults, so a child of a run with no opt-in
+  starts with the same input bytes. The new `refine::policy::GATE_KEYS`
+  (`waivers`, `attended` and `reversibility`) sits beside `POLICY_KEYS`, so
+  an `AgentOp`, an overlay and a refine input refuse each key.
+
+  `AgentState.unresolved` and the phase 3 and 4 fields are not part of this
+  change. No `AgentStop` variant, no `WorkflowEvent` variant, no migration,
+  no SQL and no patch id.
+
+  Tests: the unit test `old_task_and_state_payloads_decode_and_reencode_unchanged`
+  decodes each task, report, model-turn request, state and profile of four
+  recorded histories and encodes it to the same value. The workflow unit
+  test `child_task_input_bytes_unchanged_without_opt_in` compares a child
+  input with a pinned fixture. Other unit tests check the waiver decode
+  rules, the catch-alls, the seed phase map and the size of full counters.
+- **Agents** (implemented): The reversibility class of each native built-in tool — see issue #2990. Part of epic #2972, phase 0 ("agree the types"). This change adds declarations only. No runtime path reads them yet, and no recorded byte changes.
+
+  Each native built-in now declares its row of section 5.4 of
+  `docs/design/DESIGN-2972-0-types.md`, through the `Tool` methods of issue
+  #2985:
+
+  - **`load_skill`** and **`swarm_board`**: `(ReadOnly, Clean)`,
+    idempotent and retriable, on the `HarnessVerified` list.
+  - **`memory`** (the memory store tool): `(Internal, Residue)`, idempotent
+    and retriable, on the trusted R list. The clamp reads the class as
+    `Irreversible` until phase 3.
+  - **`swarm_post`** and **`swarm_submit`**: `(Write, Irreversible)`,
+    idempotent and not retriable.
+  - **`swarm_claim`**: `(Write, Residue)`, neither idempotent nor retriable.
+  - **`swarm_renew`**: `(Write, Irreversible)`, neither idempotent
+    nor retriable, on the Local-by-name list. A repeat sets the lease end again. The derivation gives it no role from the name.
+  - **`swarm_release`**: `(Write, Irreversible)`, idempotent and retriable,
+    on the trusted R list.
+  - **`SandboxTool`**: a microVM with no network is `(Internal, Clean)`,
+    confined, and neither idempotent nor retriable. A repeat runs the code
+    again on the mounted workspace. Any other sandbox is `Irreversible`, on a
+    `CapabilityDerived` basis.
+
+  `autumn_harvest_agent::reversibility` adds the fixed lists
+  `HARNESS_VERIFIED`, `TRUSTED_RETRIABLE` and `LOCAL_BY_NAME`,
+  `local_by_name` and `declared_class`. `declared_class` derives the
+  `CallClass` that a tool declares. Only a tool with a `Confined` value of
+  its own, or a built-in on `HARNESS_VERIFIED`, gets `HarnessVerified`.
+  Only a built-in on `TRUSTED_RETRIABLE` that declares both `retriable` and
+  `idempotent` records `retriable`. A workspace tool that is not confined
+  never gets `HarnessVerified`, and with a class below `Irreversible` it gets
+  at best `Declared`.
+
+  The sealed markers now name the concrete type of the tool that built them,
+  and a `Builtin` marker also names its list entry. An app tool that copies a
+  built-in name, wraps a built-in and forwards its marker, or renames a
+  sandbox gains no trust. For that check, `Tool` now has `Any` as a
+  supertrait, so each tool type is `'static`. A tool behind `Arc<dyn Tool>`
+  already was. `skill::load_skill_tool` returns the built-in `load_skill`
+  tool.
+
+  Tests: the new `tests/agent_reversibility.rs` checks each built-in row:
+  scope, class, clamped class, basis, both declared flags, the recorded
+  retriable flag and the role. It also checks that an app tool named like a
+  built-in and a wrapper of a built-in gain no trust, that only a microVM
+  sandbox with no network is confined, and that an unconfined `Clean`
+  workspace tool gets at best `Declared`.
+- **Agents** (implemented): The reversibility class of each workflow-run tool — see issue #2991. Part of epic #2972, phase 0 ("agree the types"). This change adds a static table only. No runtime path reads it yet, and no recorded byte changes.
+
+  The workflow runs five tool names itself, each only under its task
+  setting. The harness sees each one through a generic `Internal` stand-in,
+  so the class of these tools comes from a static table in
+  `autumn_harvest_agent::reversibility`. It follows section 5.4 of
+  `docs/design/DESIGN-2972-0-types.md`:
+
+  - **`schedule_followup`**, **`save_progress`**, state **`memory`** and an
+    inline **`delegate`**: `(Internal, Clean)`, `HarnessVerified`, Local in
+    every case. Only `schedule_followup` is idempotent and retriable. The
+    other three do not read the call key, so a repeat lands again.
+  - **Durable `delegate`**: `(Internal, Irreversible)`. It is
+    `HarnessVerified` and Local only under `Enforce` with a read-only
+    outbound mandate. Any other case is `Declared` and P.
+  - **`sweep`**: `(Internal, Clean)`, `HarnessVerified` and Local under
+    `Enforce`, and under `Shadow` when each draw is read-only. Any other case
+    is `(Internal, Irreversible)`, `Declared` and P.
+
+  New public items: `WORKFLOW_TOOLS` (each name with its `TaskSetting`),
+  `TaskSetting::holds`, `WorkflowRun` with `class` and `role`, `Case` (the
+  mode, the outbound mandate and the draw effects) and `workflow_run`, which
+  looks a call up. A name without its setting is not a workflow-run tool, so
+  it gets no trust.
+
+  `HARNESS_VERIFIED` now holds typed `Entry` values: a native built-in by the
+  name its sealed marker binds, or a `WorkflowRun`. So the state memory entry
+  gives the memory store tool no trust, although both are named `memory`.
+
+  Tests: `tests/agent_reversibility.rs` adds `workflow_builtin_declarations`,
+  which checks each tool in each mode, for each mandate and draw-effect set,
+  and `a_workflow_tool_name_without_its_setting_is_not_harness_verified`.
+- **Agents** (implemented): A startup lint of the reversibility declarations — see issue #2992. Part of epic #2972, phase 0 ("agree the types"). The lint only logs. It changes no behaviour, startup never fails, and no recorded byte changes.
+
+  `AgentHarness::tool` now runs the lint on each app tool, beside the
+  reserved-name warning. It logs each finding with `tracing`:
+
+  - **`undeclared`** (`warn`): the tool declares nothing that the harness can
+    read, so it keeps the default `Irreversible` class. A declared `Unknown`
+    class is also undeclared. A tool that declares `idempotent()` or
+    `retriable()` is declared.
+  - **`clamped`** (`warn`): the tool declares `Clean` or `Residue` on a basis
+    other than `HarnessVerified`. Until phase 3 the harness holds no undo for
+    it, so the clamp reads it as `Irreversible`.
+  - **`unsafe_retriable`** (`error`): the tool declares `retriable()` but not
+    `idempotent()`, so the flag reads as `false`.
+
+  A built-in whose own sealed `Builtin` marker binds is skipped, because the
+  declaration table test pins each built-in. A wrapper that forwards the
+  marker of another tool is linted as an app tool.
+
+  New public items in `autumn_harvest_agent::reversibility`: `lint_tool`,
+  `startup_lint`, `ToolLint`, `Finding` (with `severity` and `code`) and
+  `Severity`.
+
+  Tests: `tests/agent_reversibility.rs` adds
+  `startup_lint_lists_undeclared_and_unsafe_retriable_tools`,
+  `the_builtin_set_gives_no_finding`,
+  `the_harness_logs_each_finding_and_keeps_each_tool` and, with the
+  `sandbox` feature, `the_startup_lint_skips_each_sandbox_builtin`.
+- **Agents** (implemented): Document phase 0 of write reversibility — see issue #2993. Part of epic #2972, phase 0 ("agree the types"). This change closes phase 0. It adds docs and a docs guard only.
+
+  - **Guide.** [Section 29 of the agent guide](agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
+    shows an app author the new `Tool` methods, the `FnTool` setters and the
+    startup lint codes. It links the built-in declaration table of the
+    [phase 0 record](design/DESIGN-2972-0-types.md) and does not copy it.
+    Its Rust fence compiles under the guide doctest harness.
+  - **ADR.** [ADR 0023](adr/0023-write-reversibility.md) now names its
+    tracking issue, records that phase 0 has landed and links the guide
+    section. It stays `Proposed`.
+  - **Records.** [The hub](design/DESIGN-2972.md) links the guide section
+    and marks phase 0 as landed. The phase 0 record names the three test
+    cases of its section 9 that land in phase 1: `emit(c, vocab)` (#2999),
+    the counter folds (#2998) and the waiver rows of the lint (#3001).
+  - **Guard.** `crates/autumn-harvest-agent/tests/reversibility_docs.rs`
+    checks that the ADR and its index row, the hub, each phase record, the
+    guide section and this entry exist and link each other. It resolves each
+    cross link and its heading anchor. It also checks that the section names
+    each method of record section 5.2 and each code of `Finding::code`, and
+    that it copies no record table. The `doc-snippets` CI job runs it, also
+    on a docs-only change.
+
+  Phase 0 as a whole changes no runtime behaviour. No new `WorkflowEvent`
+  variant, no new writer of `harvest_events` and no patch id. No migration.
+  A run with no opt-in records the same bytes as before.
+- **Agents** (implemented): Read the reversibility mode at run start and at each op — see issue #2997. Part of epic #2972, phase 1 ("Shadow"). A run that opts in now reads its reversibility mode once, behind the new `agent_reversibility` patch. A run with no opt-in asks nothing and records the same bytes as before. No decision changes yet: later phase 1 changes read the mode.
+
+  - **The ceiling.** `AgentHarness::reversibility_ceiling(mode)` sets the
+    highest mode that a run of the worker may use. The default is `Off`. The
+    builder refuses `Enforce` with `CeilingRefused::EnforceNotYet` until
+    issue #3031 lands, and refuses `Unknown` always.
+  - **The five steps** of section 2.1 of `docs/design/DESIGN-2972.md` run at
+    `drive()` start and in `open_op` at each durable op start: the signal
+    probe `agent.reversibility.probe`, the `agent_reversibility` patch, the
+    side effect `agent.reversibility.mode`, the recorded mode and the value
+    patches. The side effect records `effective(opt_in, ceiling)`, the lower
+    rank of the two. `None` and `Some(Off)` ask nothing. An `Unknown` opt-in
+    takes the ceiling. A recorded mode that the binary does not know fails
+    the workflow task through the contained-panic path (hub M7).
+  - **The opt-in.** An `agent_loop` run reads `AgentTask.reversibility`. A
+    durable op reads `AgentProfile.reversibility`. A fan-out child and a draw
+    take the mode of their parent task and ask no value patch.
+  - **The vocab.** `vocab` is 1 plus the leading run of the
+    `agent_reversibility_value_<name>` patches that pass. Phase 1 adds no
+    enum value, so the list is empty and the vocab is 1.
+  - **The tree.** `Tree.mode` holds the mode and the vocab that the run or
+    the op read. The segment task carries the mode when it is not `Off`.
+    `child_task` copies it only then, so a child of a run with no opt-in
+    keeps its old input bytes. `attended` and `waivers` stay the defaults
+    until issue #3001.
+  - **SQLite.** `SqliteRuntime::insert_shared_state` adds one value to the
+    app state and keeps the others. `autumn_harvest_agent::sqlite::register`
+    uses it, so the workflow reads the ceiling of the harness. On Postgres
+    and under `HarvestPlugin`, `register` already installs the harness as
+    state.
+
+  An in-flight run at the deploy meets no marker where the patch asks, so it
+  stays `Off`. Raise the ceiling, and set the opt-in, only after the workers
+  of the previous release drain.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL. The opted-in run records one `patch:` marker and one
+  side effect, both existing event kinds.
+
+  Tests: `tests/agent_reversibility.rs` replays a pinned history from
+  `trunk-dev` (`tests/fixtures/pre_2997_history.json`) strictly on a worker
+  with a `Shadow` ceiling. It holds an `agent_loop` run and an `agent` op,
+  each with no opt-in and with a `Shadow` opt-in, each with an approved call
+  and a fan-out of two children. A fresh run with no opt-in records no marker
+  and starts its children with the pinned input bytes. An opted-in run
+  records the mode once and its children take it. A history whose mode is
+  unknown fails with a contained panic. Unit tests cover the effective mode,
+  the vocab, the ceiling refusal and the `child_task` copy rule. The SQLite
+  integration tests cover `insert_shared_state`.
+- **Agents** (implemented): Carry the reversibility counters in the run tree, the report and the state — see issue #2998. Part of epic #2972, phase 1 ("Shadow"). A run whose effective mode is not `Off` now carries its `RevCounters`. A run with no opt-in reports `None` and records the same bytes as before. No decision changes.
+
+  - **The tree.** `Tree.rev` holds the counters of one run tree. Each
+    `agent_loop` run and each durable op starts it empty. An inline child
+    counts in the shared tree. `Progress.delegated_rev` holds the counters
+    that the reports of fan-out children bring through `merge_child`. An
+    inline child passes its own `delegated_rev` up to its parent.
+  - **`AgentReport.reversibility`.** It is `Tree.rev` plus
+    `Progress.delegated_rev`, so it covers the whole run tree, fan-out
+    children included. It is `None` when the effective mode is `Off`, so the
+    report bytes of a run with no opt-in do not change. A failed run reports
+    what it counted before it failed.
+  - **`AgentState.reversibility`.** `open_op` sets it to `Some` at the first
+    op whose effective mode is not `Off`, also when the op later fails.
+    `fold_segment` adds the total of each op. The sum crosses ops and
+    continue-as-new, and an `Off` op keeps it. It never holds the mode.
+  - **The calls.** `run_round` counts the recorded `CallClass` of each call
+    of the turn in `calls`, at its declared class, its scope and its basis.
+    An attended task also counts it in `attended_calls`. A call counts at
+    decision time, whether it runs or not, as a would-be gate counts. The
+    cell folds as the gate folds it: an `Unknown` class counts as
+    `irreversible`, a `ReadOnly` scope above `Clean` counts in the
+    `internal` row, an unknown basis counts under `declared`, and an unknown
+    tool counts at `external_irreversible` under `declared`. Until issue
+    #2999 fills `ModelTurn.classes`, no call counts.
+  - **New counts.** `RevCounters` gains `receiver_refusals` (issue #2994)
+    and `demotions_cleared` (issue #2996). Both are skipped when zero, so an
+    older reader drops them and no grant widens. Later phase 1 changes fill
+    them.
+  - `RevCounters::merge` adds every count with `saturating_add`. It names
+    each field, so a new count does not compile until it merges.
+
+  No metric is emitted (issue #3009 owns the metrics). No gate, kernel
+  function or mode read takes a `RevCounters`. No new `WorkflowEvent`
+  variant, no new writer of `harvest_events`, no migration and no SQL. The
+  counters are rebuilt from history on replay. The only new bytes are the
+  `reversibility` field of an opted-in report and state.
+
+  Tests: `tests/agent_reversibility.rs` runs an `agent_loop` run with a
+  `Shadow` opt-in: its report and each fan-out child report hold `{}`, and
+  the history replays strictly. A run with no opt-in has no `reversibility`
+  key in its report or its child reports. An opted-in durable op leaves
+  `Some` zero counters in the state, and a plain op leaves `None`. Unit
+  tests cover the fold of each class to its cell and basis, the declared
+  key, the attended subset, the saturating merge, the report rule and the
+  crossing of the state counters over ops and continue-as-new. The #2997
+  byte-identical cases stay green.
+- **Agents** (implemented): Classify each call in the model turn and add the reversibility table layer — see issue #2999. Part of epic #2972, phase 1 ("Shadow"). An opted-in model turn now records the class of each call, and the reversibility table of hub section 1.4 is its own `Strictest` layer. Under `Shadow` no decision changes, and the workflow counts each would-be Ask or Deny. A run with no opt-in sends no reversibility input, records no class and keeps its bytes.
+
+  - **The request.** The workflow sets `ModelTurnRequest.rev` only when the
+    effective mode is not `Off`. It carries the mode, the vocab, `attended`
+    and whether the run is a draw or a probe. Issue #3001 fills its waivers.
+  - **The class.** The model-turn activity records one `CallClass` for each
+    call in `ModelTurn.classes`, a denied call included. The bound is the
+    declared class after the kernel clamp. When the clamp raises it,
+    `declared` keeps the declaration for the counters. An unknown tool
+    records `(External, Irreversible, Declared)`.
+  - **The vocab clamp.** The new kernel functions `inside` and `emit` clamp
+    each recorded class to the vocab of the run (hub section 1.3). `emit`
+    never gives `Unknown` and never lowers a class. A basis outside the vocab
+    records as `Declared`. Verus proves V7 of the phase 1 record:
+    `theorem_an_emitted_class_is_inside_the_vocab_and_at_least_the_true_class`,
+    `theorem_emit_raises_a_class_no_further_than_it_must` and
+    `theorem_emit_is_monotone`.
+  - **The table layer.** The activity applies the table after the app
+    policy and the flow rules. Under `Enforce` the stricter answer wins, and
+    on a tie the app decision keeps its reason. So an app `by_name` Allow
+    cannot lower a table Ask (R21). Under `Shadow`, and under a request mode
+    that this binary does not know, the app decision stays. The activity
+    skips the stand-in of a tool that the workflow runs itself.
+  - **The workflow read.** Before each round the workflow reads the turn
+    once. Each call counts in `calls` at its declared class. A call counts
+    in `would_ask` or `would_deny` at its gate cell when the table is
+    stricter than the app layers. A tool that the workflow runs itself takes
+    the class of `WorkflowRun::class`. Under `Enforce` the workflow adds the
+    table term of those calls itself.
+  - **Unclassified turns.** A turn with calls and no classes, from an old
+    model-turn worker, counts in `unclassified_turns`. Under `Enforce` each
+    of its calls that the workflow does not run itself is denied with "call
+    the tool again".
+  - **Unknown values.** A recorded class, declared class or basis outside
+    the vocab of the run fails the workflow task through the contained panic
+    of hub M7. It never reads as a known value.
+
+  Phase 1 still refuses an `Enforce` ceiling, so the `Enforce` paths run in
+  unit tests only. #3030 owns the `Enforce` halves of record rows 1 and 8.
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL. The only new bytes are the `rev` field of an
+  opted-in turn request and the `classes` of its recorded turn.
+
+  Tests: a unit test of the `turn` module checks all twelve cells, with a
+  verified and a declared basis, under each app answer, `Shadow` and
+  `Enforce`. It also checks the workflow-run classes, the unclassified rule,
+  the recorded modifiers and the M7 panic. Kernel tests check `emit` over
+  its input space. `tests/agent_reversibility.rs` checks the activity with
+  no opt-in, under `Shadow` and under `Enforce`. A `Shadow` `agent_loop` run
+  on SQLite records would-be Asks at the reachable cells, runs every call as
+  before and replays strictly. A history with an unknown recorded class fails
+  its replay with a contained panic. The #2998 report test now expects the
+  counts of its calls.
+- **Agents** (implemented): Re-check the class of each opted-in tool call in its activity — see issue #3000. Part of epic #2972, phase 1 ("Shadow"). The decision and the call can run on workers with different tools. So the tool-call activity of an opted-in run reads the class of the tool again, compares it with the bound that the gate read, and records it on the outcome. Under `Shadow` every call runs as before. A run with no opt-in sends no reversibility input and keeps its bytes.
+
+  - **The request.** The workflow sets `ToolCallRequest.rev` only when the
+    effective mode is not `Off`. It carries the class that the turn recorded
+    as the bound, with its scope and its R eligibility. It also carries the
+    mode, the vocab and whether the run is a draw or a probe. A call of a turn
+    with no classes gets the bound `Unknown`.
+  - **The live class.** The activity computes the class of the resolved tool
+    with the clamps of the model-turn activity, the vocab clamp `emit`
+    included (R13). It sets `ToolOutcome.class` on each outcome once the tool
+    resolves, a refusal and an error included. A mandate refusal and an
+    unknown tool come before the tool resolves, so they record no class.
+    `residue` and `irreversible` stay empty until phase 3.
+  - **The re-check.** The new kernel function `exceeds` is true when the
+    live cell is not at or below the bound cell, or when the bound has R
+    eligibility and the live call does not. Under `Enforce` the activity
+    refuses such a call before `execute`, and the text ends "call the tool
+    again". It also refuses a bound that is `Unknown` or outside the vocab.
+    The refusal records the live class, so the workflow can count it as a
+    violation (#2995).
+  - **Shadow.** Under `Shadow`, and under a request mode that this binary
+    does not know, the call runs. Its outcome records the live class, so any
+    excess over the bound is in the history. Issue #3005 counts it.
+  - **Verus.** `formal/verus/src/agent_reversibility.rs` holds a copy of
+    `exceeds` and proves two theorems:
+    `theorem_a_call_that_passes_the_recheck_stays_within_its_bound` and
+    `theorem_the_recheck_is_monotone_in_the_live_class`.
+
+  Phase 1 still refuses an `Enforce` ceiling, so the `Enforce` refusal runs
+  in unit tests and through the public `tool_call` activity only. No new
+  `WorkflowEvent` variant, no new writer of `harvest_events`, no migration
+  and no SQL. The only new bytes are the `rev` field of an opted-in tool-call
+  request and the `class` of its recorded outcome. Phase 1 has not shipped,
+  so no recorded opted-in history holds a tool-call request without `rev`.
+
+  The class makes an outcome larger, so the activity fits the outcome again
+  after it adds the class. An outcome that fits keeps its bytes. Otherwise
+  the content is cut until the outcome fits the result cap. Without the cut
+  the engine rejects the result, and `Shadow` changes the run. A cap too
+  small for the class drops the class, so the outcome counts as
+  unclassified.
+
+  Tests: kernel and `call` module unit tests check `exceeds` over its whole
+  input space and the `Enforce` refusal. `tests/agent_reversibility.rs`
+  checks the activity: a `Shadow` call above its bound runs and records the
+  live class, an `Enforce` call above its bound never runs, an unreadable
+  bound refuses under `Enforce` and runs under `Shadow`, a refusal records the
+  class, and a request with no `rev` keeps its bytes. A `Shadow` `agent_loop`
+  run on SQLite records the bound on each tool-call input and the live class
+  on each output, and replays strictly.
+- **Agents** (implemented): Lower table cells with `attended` and operator waivers — see issue #3001. Part of epic #2972, phase 1 ("Shadow"). The policy table asks before each `Write` and `External` call, also when a person watches. An opted-in run now applies the two modifiers of the table: `attended` and the operator waivers of #2981. Under `Shadow` every decision stays the same, and the counters stop counting a would-be Ask that a modifier lowers. A run with no opt-in sends no reversibility input and keeps its bytes.
+
+  - **`attended`.** `AgentTask::attended()` marks a run that a person
+    watches. A durable op from a message is attended. A follow-up segment, a
+    heartbeat tick and a peer segment are not. `attended` lowers an Ask to
+    Allow in the `Clean` and `Residue` rows only, so an attended
+    `(Write, Irreversible)` call still asks.
+  - **Waivers.** A live waiver lowers its own exact gated cell from Ask to
+    Allow. It is live when its `sources` hold the segment source and
+    `expires_at` is null or after the clock of the model-turn activity. The
+    workflow never reads a clock for a waiver. The activity records the index
+    of each lowered call in `ModelTurn.waived`, and the workflow reads it
+    back on replay.
+  - **Sources.** `drive` keeps the waivers of the segment source once per
+    segment. A durable op keeps the profile waivers of its op source, so a
+    peer segment gets a waiver only when its sources hold `peer`. A model
+    turn sends only the waivers for a tool of the run mandate. An inline
+    child inherits the segment waivers. A durable peer gets none. A
+    standalone heartbeat tick carries none.
+  - **Generic starts.** Any client can start `agent_loop`, so the activity
+    honours a task waiver only when the harness holds an equal one. The new
+    `AgentHarness::waiver` adds an app-level waiver, and a profile of
+    `AgentHarness::agent` adds its own. `AgentHarness::waiver` refuses a
+    waiver with no source and a waiver of an unknown kind (`WaiverRefused`).
+  - **Matching.** A `native` waiver matches the exact tool name and gated
+    cell of a registered tool. An `mcp` waiver matches nothing until phase 4
+    adds imported tools. An `Unknown` class, kind or source matches nothing.
+    A waiver never lowers a call that the workflow runs itself.
+  - **Child tasks.** `child_task` copies `attended` and the waivers only when
+    the mode is not `Off`, so a run with no opt-in keeps its child input
+    bytes.
+
+  The gate keys `waivers`, `attended` and `reversibility` sit beside
+  `POLICY_KEYS` since #2989. An overlay, an op and a refine input refuse
+  each one (R22). No new `WorkflowEvent` variant, no new writer of
+  `harvest_events`, no migration and no SQL.
+
+  Tests: unit tests check record row 2 with constructed `HarnessVerified`
+  classes, waiver expiry, matching and the source filter.
+  `tests/agent_reversibility.rs` checks the activity under `Enforce` and
+  `Shadow`, the harness rule for a task waiver, and the refusal of an inert
+  waiver. A `Shadow` `agent_loop` run and a durable message op on SQLite each
+  count an attended `(Write, Irreversible)` call as a would-be Ask and a
+  waived cell as Allow, and replay strictly.
+- **Agents** (implemented): Track the unit and its phase under `Shadow` — see issue #3002. Part of epic #2972, phase 1 ("Shadow"). A run had no unit, and nothing marked the point of no return. An opted-in run now keeps the unit of the pivot rule in its run tree. Under `Shadow` every decision stays the same, and the counters record what the pivot rule would add. A run with no opt-in reads no unit and keeps its bytes.
+
+  - **Units.** An `agent_loop` run opens one unit at its start, and each
+    durable op opens one at its start. Its follow-up segments stay in that
+    unit. Each unit counts in `units`.
+  - **Inline children.** An inline delegation runs on the unit of its
+    parent. So a parent pivot, then a child `External` write, asks.
+  - **The gate.** Each call takes its bound role from the class that its
+    turn recorded, or from the class of a workflow-run tool. The pivot rule
+    answers it from the phase of the unit.
+  - **Would-be Asks.** Under `Shadow` the run treats a pivot-rule Ask as
+    approved. The call runs, and the assumed approval opens the next unit.
+    The Ask counts in `pivot_asks` only when the table and the app layers
+    allow the call. A person's approval of a pivot-rule Ask also opens the
+    next unit.
+  - **The phase.** The phase moves on the landing of the call, by the
+    mapping of #2995. A call that did not run, or that asked for an
+    authorization, changes nothing. An error, an interrupt and an outcome
+    with no class land `Unknown`. So a shared call counts as P, a Local call
+    stays Local, and a `HarnessVerified` C keeps C (R11).
+  - **Violations.** The fold passes the role that the call actually took to
+    the kernel check, which V5 needs. A violation raises the phase and adds
+    to the observational `violations` count. Issue #3005 demotes the tool
+    and keeps the count in the state.
+  - **App retriable.** An app tool that declares `retriable()` records no
+    trusted R, so its call is P. After a pivot it still asks, also when its
+    cell is waived.
+
+  Under `Enforce`, which the harness still refuses, an approval of a
+  pivot-rule Ask opens the next unit. A call that runs past that Ask with no
+  approval breaks its bound. Issue #3003 parks the call instead. The state
+  is rebuilt from the recorded classes and outcomes on replay. No new
+  `WorkflowEvent` variant, no new writer of `harvest_events`, no migration
+  and no SQL.
+
+  Tests: unit tests check the landing table, the fold (R11), the phase
+  machine under `Shadow` and `Enforce`, record rows 4 and 5, and the load
+  rule of `pivot_asks`. `tests/agent_reversibility.rs` runs record row 6, the
+  `Shadow` analog of row 3 and row 4 on SQLite, and replays each strictly.
+- **Agents** (implemented): Park a pivot-rule Ask with the boundary text under `Enforce` — see issue #3003. Part of epic #2972, phase 1 ("Shadow"). Under `Enforce` the pivot rule must stop a call at the point of no return, and must tell the person what an approval costs. A run under `Enforce` now parks that call. Its approval opens the next unit. The harness still refuses an `Enforce` ceiling until #3031, so only unit tests run this path. `Shadow` and `Off` do not change.
+
+  - **The boundary decision.** The new kernel function `boundary` holds
+    exactly where the pivot rule asks: a C or a P call in a `Committed`
+    unit, and each shared call in a `Breached` unit. Verus proves it.
+  - **The park.** Before the workflow acts on a decision, `park` reads the
+    unit. A pivot-rule Ask turns an Allow into `RequireApproval`. The
+    reason is the boundary text, for example "point of no return:
+    approving ends unit 1, and its 2 earlier steps can no longer be
+    undone". The text leads the reason of an app Ask, so the 256-byte reason
+    cut keeps it. A Deny stays a Deny.
+  - **The notice.** `gated_call` carries the reason into `ParkedCall` as
+    before. `ParkedCall` gains no field, so a recorded notice input from an
+    older release decodes and keeps its bytes.
+  - **The approval.** Any approval, `Edit` included, opens unit `seq + 1`.
+    An approval of a Local call is no boundary, so an `Edit` of a Local call
+    keeps the unit. With no approval no unit ends: a reject, a timeout or an
+    unreadable answer leaves the unit as it was.
+  - **The count.** A parked pivot-rule Ask counts once in `pivot_asks`, when
+    the table and the app layers allow the call. The approval adds no second
+    count.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL. The text comes from the unit state, which the
+  workflow rebuilds from recorded values on replay.
+
+  Tests: kernel and unit-state tests check the boundary decision over every
+  phase and role, the boundary text and the park of an app Ask and a Deny.
+  Workflow unit tests park a second pivot, open the next unit on its
+  approval, and keep the unit on an `Edit` of a Local call. A delivery test
+  decodes an old `ParkedCall`.
+- **Agents** (implemented): Open a unit per durable op and carry the follow-up seed — see issue #3004. Part of epic #2972, phase 1 ("Shadow"). A durable agent must not get a fresh pivot budget by booking a follow-up. A follow-up op now continues the unit of the op that booked it. Under `Shadow` no decision changes, and the counters show each would-be pivot Ask of the follow-up. An agent with no opt-in records the same bytes as before.
+
+  - **A unit per op.** A message, a peer message and a heartbeat tick each
+    open a fresh unit. A steer joins the running op, so it opens none. An
+    interrupt ends the op and its unit. An interrupted op books no
+    follow-up, so nothing continues its unit.
+  - **The seed.** A booking writes `AgentState.followup_unit` with the
+    sequence number of the unit and its frozen phase. An op end freezes the
+    registry, so a shared step makes the seed at least `Committed`. A
+    `Breached` unit stays `Breached`. A later booking replaces the seed, and
+    an op that is `Off` writes none.
+  - **The follow-up.** A `FollowupDue` op takes the seed and continues its
+    unit. It counts no new unit. A missing seed starts `Committed`, so a
+    follow-up after an old worker or an `Off` booking asks for its first C
+    or P step. A seed phase that the op cannot read starts `Breached`.
+  - **Verus.** The kernel functions `frozen` and `resumed` have Verus
+    copies. The theorem `theorem_a_followup_after_a_pivot_starts_committed`
+    proves V8 of section 7 of the phase 1 record.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL. The seed is a field of the durable state, which
+  continue-as-new already carries.
+
+  Tests: `durable_agent` runs record row 14 and criterion 8.2: a follow-up
+  after a pivot starts `Committed`, with and without continue-as-new, and a
+  follow-up with no seed starts `Committed`. `agent_reversibility` runs the
+  `Shadow` analog of record row 11 with two heartbeat ticks, an interrupt
+  that ends its unit and a steer that joins one. Kernel, unit-state and
+  agent unit tests cover the freeze, the resume and each op source.
+- **Agents** (implemented): Count class violations and demote the lying tool — see issue #3005. Part of epic #2972, phase 1 ("Shadow"). A tool whose live class is above the bound of its step lied about its class. The harness now counts each such violation and demotes the tool until an operator clears it. Under `Shadow` no decision changes, but the counters show each Ask that the demotion would cause. An agent with no opt-in records the same bytes as before.
+
+  - **The violation.** The landing fold raises the phase when the live
+    outcome class exceeds the bound, by the kernel `exceeds`. A violation
+    counts once in the unit and in `AgentState.violations`. An app tool is
+    P, so its first violation breaches the unit.
+  - **The demotion.** A violation adds the tool to `AgentState.demoted`, by
+    the tool key of a waiver. The gate reads each later call of the tool at
+    the top cell `(External, Irreversible)`. A waiver of a demoted tool
+    matches nothing. The map crosses ops, approvals, heartbeats and
+    continue-as-new. A demotion only raises a gate: the receiver rule and
+    the unclassified Deny still read the class before the demotion, also
+    after an `Edit`.
+  - **The clear.** `tool_demotion:` is the seventh reserved signal prefix.
+    The new answer kind `demotion` serves it on
+    `POST /workflows/{id}/agent-answers/demotion/{signal_name}` and its
+    by-id form, on Postgres and SQLite, under the answer grant. The body is
+    a `DemotionClear` that names one entry and its count. The route stamps
+    `cleared_by` from the audit actor and writes one `workflow.agent_answer`
+    row. It refuses an unknown target kind with `400 undecodable_answer`.
+  - **The workflow side.** Each op drains `tool_demotion:clear` into
+    `AgentState.pending_clears`. An op that is not `Off` applies them at its
+    start. A clear applies only when the count matches. It keeps the entry
+    and records the cleared count, so the count never goes back and a stale
+    clear cannot erase a later demotion. A stale
+    count, a missing entry or a bad payload sets `last_error`. It counts
+    no failed op, so a completed peer op replies with no error.
+    `RevCounters.demotions_cleared` counts each clear that applied. No
+    control op, overlay, refine decision or model turn writes the map.
+  - **The CLI.** `harvest agents demotion clear <id> (--tool <name> | --mcp
+    <server> <tool> <digest> | --all) [--reason <text>]` reads the state and
+    sends one checked clear for each entry. `harvest agents answer` accepts
+    the `demotion` kind. Vantage has a "Clear demotion" button.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no new SQL. The drain claims recorded signals and adds no
+  command, so it needs no patch. The new state fields are omitted when
+  empty.
+
+  Tests: `agent_reversibility` runs the phase 1 half of record row 7: a class
+  above the bound demotes the tool, a later call asks at the top cell, the
+  demotion holds across continue-as-new, a stale clear fails, and a matching
+  clear ends the demotion and keeps the entry. It also checks a bad clear, a clear sent under
+  `Off` and every control op, each with a strict replay.
+  `reserved_signal_namespaces` checks the demotion route on Postgres, and
+  `sqlite_plugin` checks its parity. `custom_roles` checks that a role of the
+  approval routes gets `403`. `agents_cli` checks the CLI command.
+- **Agents** (implemented): Bound the fan-out under Enforce and count siblings under Shadow — see issue #3006. Part of epic #2972, phase 1 ("Shadow"). Fan-out siblings run in their own histories, so N children could each send an email outside the pivot rule of their parent (R17). A run that opts in now bounds or counts them. A run with no opt-in plans and records each round as before.
+
+  - **The bound.** The kernel function `fan_out_bound` gives the fan-out
+    bound of a round. Under `Enforce` it is at most 1, so each delegation
+    runs inline on the shared run tree, with no `SerialReason`. The pivot
+    rule then sees each child call. `Off` and `Shadow` keep the
+    `parallel_children` bound of the task. The bound reads the recorded
+    mode, so it is gated on the `agent_reversibility` patch.
+  - **The count.** Under `Shadow` the siblings still run at the same time.
+    The parent counts each sibling that starts as one opaque P step of its
+    unit, in input order. The step counts `opaque_steps`, and a would-be
+    pivot Ask counts `pivot_asks` and opens the next unit. A read-only
+    sibling counts as P too, as issue #2994 decided, so the ticket's
+    read-only exception does not apply.
+  - `Enforce` stays refused by the harness until #3031. Its path is
+    covered by a kernel test and a plan property test. #3030 owns the
+    `Enforce` half of record row 12.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL.
+
+  Tests: `fan_out` runs the `Shadow` analog of record row 12. Two
+  delegations still start two child runs, count two opaque P steps and one
+  would-be pivot Ask, and replay strictly. A run with no opt-in counts
+  nothing. The `agent_reversibility` report test now counts the opaque steps
+  of its fan-out.
+- **Agents** (implemented): Give a durable-peer Ask its unit role and add the receiver rule — see issue #3007. Part of epic #2972, phase 1 ("Shadow"). A durable peer runs its own op in its own workflow. It can pivot there and never reply, and no `PeerReply` field can carry that (R18). A run that opts in now counts the Ask at its send, and a receiver with a read-only mandate applies the receiver rule that issue #2994 decided. A run with no opt-in records the same bytes as before.
+
+  - **The role.** A durable-peer Ask is P in every mode, also with a
+    read-only outbound mandate. The caller cannot see the mode of the
+    receiver. This changes the durable `delegate` row of #2991: its
+    `WorkflowRun::class` is `Irreversible` and not Local in every case, and
+    `HARNESS_VERIFIED` drops its entry, from 8 entries to 7.
+    `Case.read_only_mandate` stays for question 18 of the phase 1 record.
+  - **The send.** The Ask folds once, when its message goes out, as one
+    opaque P step. It counts `opaque_steps` and commits an `Open` unit. A
+    reply, a timeout or an interrupted wait folds as not run. A delegation
+    that the caller refuses before any child runs or any message goes out
+    lands nothing, so it keeps the phase.
+  - **An `Edit`.** An approval that edits a `delegate` call reads its bound
+    again, so an `Edit` from an inline peer to a durable peer becomes P. Any
+    such approval is the boundary when the edited call still needs one.
+  - **The receiver rule.** The kernel function `receiver_refuses` refuses
+    each `Internal` call that is not Local in a run whose task mandate is
+    read-only. The signal is `task.mandate.read_only`, not `task.read_only`,
+    so a heartbeat tick and a read-only draw still run the memory tool.
+    Under `Enforce` the workflow denies such a call with "this run may only
+    read data" before it acts on the recorded decision. Under `Shadow` it
+    counts the call in `receiver_refusals`, once, and only when no table
+    Deny and no app Deny already refused it. A read-only receiver under its
+    own `Enforce` cannot forward a durable Ask, because that Ask is P.
+  - `Enforce` stays refused by the harness until #3031. #3030 owns the
+    `Enforce` half of the `durable_peers.rs` record row.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  `PeerEnvelope`, `PeerReply` or `Mandate` field, no migration and no SQL.
+
+  Verus proves V9 in `formal/verus/src/agent_reversibility.rs`: a
+  durable-peer Ask commits its unit, an unverified `Internal` call is never
+  Local, and `receiver_refuses` holds exactly for a shared `Internal` call
+  under a read-only mandate.
+
+  Tests: `durable_peers` runs the `Shadow` analog of the record row. An Ask,
+  read-only or not, commits the unit at its send, also when the reply times
+  out. A refused send commits nothing. A read-only receiver runs an app
+  `Internal` tool and counts one refusal, a writable receiver counts none,
+  and a receiver with no opt-in records no counters. Each run replays
+  strictly. `agent_reversibility` pins that each `HarnessVerified` built-in
+  declares `Clean`.
+- **Agents** (implemented): Limit draws, probes and sweeps to calls that they can discard — see issue #3008. Part of epic #2972, phase 1 ("Shadow"). A draw kept `Write` and `External` when its policy allowed them, so a best-of-N op could run N irreversible writes and keep one answer (R20). A run that opts in now applies the speculative rule to each draw and probe, and counts a sweep or a draw batch that may write. A run with no opt-in records the same bytes as before.
+
+  - **The rule.** The kernel function `speculative_refuses` admits a call of
+    a draw or a probe only with a `HarnessVerified` basis, the class `Clean`
+    and a scope at or below `Internal`. So it refuses each app tool, an app
+    read and an app workspace tool that declares `Clean` included. Phase 1
+    has no basis for a read that an operator pins.
+  - **Where it binds.** The model-turn activity adds the rule after the
+    policy table, and the tool-call activity checks it first in its
+    re-check. Both deny with "a draw or a probe may only run a call that it
+    can discard", under `Enforce` only. The workflow reads the rule for its
+    own tools and for an `Edit` of a workflow-run call. `draw_task` takes
+    the mode of the caller, and under `Enforce` a draw keeps only the
+    `ReadOnly` effect, so an old worker still refuses each write.
+  - **Shadow.** Each call runs. The workflow counts each call that the rule
+    refuses in `speculative_refusals`, once. A table Deny wins, then the
+    speculative rule, then the receiver rule of #3007, then a table Ask.
+  - **Sweeps and draw batches.** A `sweep` call whose draws may do more
+    than read is one opaque P step under `Shadow`, as #2991 decided. The
+    sweep reads its draw effects from `task.allowed_effects`, and a task
+    with no bound fails closed to P. Only a sweep that starts its child
+    counts. A strategy op of a durable agent counts one opaque step for a
+    draw batch that may write. `SweepInput` and `SampleInput` carry the
+    opt-in of the caller as `reversibility`, which is absent for an `Off`
+    run. `agent_sample` reads its effective mode with the harness ceiling,
+    under the patch, before its draws. So a raw `enforce` from a client
+    never clamps a draw below the ceiling.
+  - `Enforce` stays refused by the harness until #3031. #3030 owns record
+    row 15 and acceptance criterion 8.3. #3009 owns the metrics.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL. The new input fields sit behind the
+  `agent_reversibility` opt-in.
+
+  Verus proves V10 in `formal/verus/src/agent_reversibility.rs`: a
+  speculative run admits only a `HarnessVerified` `Clean` call at or below
+  `Internal`, each admitted call is Local, a run that is not speculative
+  refuses nothing, and the rule is monotone.
+
+  Tests: `draws` runs the `Shadow` analog of record row 15. A draw runs
+  each app call and counts three speculative refusals, and its turn and
+  tool-call inputs carry `speculative`. A draw with no opt-in counts
+  nothing. `sweep_tool` shows that a `Shadow` sweep with write effects
+  counts one opaque P step and passes the mode to its children, a
+  read-only sweep counts none, and a refused sweep is no step.
+  `agent_strategies` shows the same for a draw batch of a strategy op.
+  Each run replays strictly. Unit tests cover the rule over its full input
+  space and the `Enforce` denial of each activity.
+- **Agents** (implemented): Emit the reversibility counters as metrics — see issue #3009. Part of epic #2972, phase 1 ("Shadow"). An operator reads the shadow load across runs before an agent kind moves to `Enforce`. Workflow code replays, so a metric that it emits could count twice. The counters of an opted-in run now reach the metrics backend once. A run with no opt-in emits nothing and reads no replay position.
+
+  - **The metrics.** The four counters that issue #2982 decided:
+    `harvest.agent.reversibility.calls{mode, scope, class, basis}`,
+    `harvest.agent.reversibility.would_ask{mode, scope, class}`,
+    `harvest.agent.reversibility.would_deny{mode, scope, class}` and
+    `harvest.agent.reversibility.events{mode, kind}`. Each label value comes
+    from a closed set, so no label holds a tool name, an agent kind, a tenant
+    or a run id. `attended_calls` stays in the reports only. The name
+    `harvest.agent.reversibility.unknown_outcomes` and the `pending_gate`
+    kind are reserved for #3028.
+  - **The emit point.** `agent_loop` emits its run tree at each exit of
+    `drive`, an error included. A durable op emits its tree before
+    `fold_segment`. Each tree starts empty, so each emit is a delta, and a
+    fan-out child emits its own tree. A durable op emits its `start` and
+    `demotion_cleared` counts when it opens, because they count before its
+    tree exists. A strategy op has no tree, so it emits its opaque step
+    after its draws.
+  - **The replay gate.** The new `WorkflowContext::agent_reversibility_metrics`
+    handle uses the durable replay check of `publish_durable_progress`. The
+    raw check of `ctx.metrics()` counts a signal that waits at the cursor as
+    replay, so it would drop the op-end emit of a busy durable agent. With
+    telemetry off the handle reads no replay position.
+  - **`shadow_starts`.** Each run start and durable op start under `Shadow`
+    now counts in `RevCounters.shadow_starts`, and `Enforce` in
+    `enforce_starts`. So each opted-in report gains a `shadow_starts` count,
+    a fan-out child report included.
+  - **One projection.** `reversibility::metrics::samples` destructures
+    `RevCounters`, `BasisCells` and `CellCounts` with no `..`. So a new count
+    does not compile until it maps to a metric or names its owner.
+  - **Core.** New `METRIC_AGENT_REVERSIBILITY_*` names, the label keys
+    `METRIC_LABEL_MODE` and `METRIC_LABEL_BASIS`, four `MetricsRecorder`
+    methods with no-op defaults, the metrics-rs bridge, a starter-dashboard
+    row and the `docs/telemetry.md` rows.
+  - **SQLite.** New `SqliteRuntime::set_metrics`. `ctx.metrics()` in a
+    workflow and the agent counters reach the recorder of the runtime.
+    Activities, queries and update replays still record nothing.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL. The emit pushes no command, so a history replays
+  byte-identically.
+
+  Tests: `agent_reversibility` checks that a `Shadow` run, its fan-out
+  children and a durable op emit series that sum to their reports, and that
+  a run with no opt-in emits nothing. A second test sends a message to a busy
+  agent, so the op signal waits while the first op ends. The series still
+  sum to the state counters across every replayed cycle, and a strict replay
+  emits nothing. Core unit tests cover the replay gate, the waiting signal
+  and the metrics-rs bridge. A unit test pins each `kind` and label value.
+- **Agents** (implemented): Document the `Shadow` mode of write reversibility — see issue #3010. Part of epic #2972, phase 1 ("Shadow"). This change closes phase 1. An operator needs one guide to opt in to `Shadow` safely, and the drain precondition is easy to miss.
+
+  - **The guide.** Section 29 of
+    [`docs/agent-adapter.md`](agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
+    gains a `Shadow` part. It covers the opt-in and the ceiling, the patch
+    ids, the drain precondition and its order of steps, and why the harness
+    allows `Shadow` only. It also covers the table layer, `attended` and the
+    waivers, units and the pivot rule, the follow-up seed, violations and
+    demotions, durable peers and the receiver rule, the fan-out, the
+    speculative rule, and the counters and their metrics. A compiled example
+    sets the ceiling, a waiver and a task opt-in. The guide links the hub
+    and the [phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
+    for each table, so it copies none.
+  - **The record.** Section 9 row 5 of the phase 1 record (a memory write
+    commits the unit, and a later suffix undo gets `unit_committed`) is now
+    marked phase `1, 3`. The phase 3 record cites it.
+  - **A counter that no slice filled.** `RevCounters.unclassified_outcomes`
+    now counts each outcome of a call that ran with no class: an old worker
+    that dropped `rev`, a mandate refusal or an unknown tool. Section 5.3 of
+    the phase 1 record asked for it. The landing and the unit phase do not
+    change.
+
+  No new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  migration and no SQL. A run with no opt-in records the same bytes as
+  before.
+
+  Tests: `reversibility_docs` gains a guard that reads the patch table of the
+  hub. The guide section must name each patch id of phase 1 and link the gate
+  of the phase 1 record and the hub drain precondition. A second case pins
+  the table scan. A workflow unit test checks the `unclassified_outcomes`
+  count. The guide doctests compile the new example.
+- **Agents** (implemented): `ErrorKind::Refused` for a call that changed nothing — see issue #3012. Part of epic #2972, phase 2 ("the unknown outcome"). Record row R9 of `docs/design/DESIGN-2972-2-unknown-outcome.md`: a validation error must not read as an unknown outcome and gate its tool.
+
+  - `ErrorKind::Refused` (`refused`) is new. The tool checked its input before
+    it acted and changed nothing. It is not retryable.
+    `AgentError::refused(message)` builds one.
+  - The built-in argument errors move to it: each check of the `memory` tool
+    and of `memory::apply_op`, the swarm input and context checks, the
+    `run_code` input decode, and the `load_skill` and workflow-run stand-ins.
+  - `SwarmError::Invalid`, `NoMain` and `NoItem` convert to `Refused`.
+    `Contended`, `Workspace` and `Backend` stay `Tool`.
+  - A workspace over its cap after the tool ran stays `Tool`, so the model
+    still reads it. So does a sandbox policy denial.
+  - Consolidation and the refine lesson write read a refused memory edit as
+    before. They accept `Tool` too, for an app store and for an error that an
+    older build stored.
+  - The refine lesson write records the text of a failed write, which names
+    the kind. A refused edit keeps the name `Tool` there, so the recorded
+    bytes stay the same. So does a state-memory edit, which the workflow
+    makes. Its text reaches the input of the next model turn, so a strict
+    replay of an older history still matches.
+  - A memory store keeps the kind of a failed edit as text. A build before
+    this change reads `refused` as `tool`.
+  - The `FileMemoryStore` of the autoresearch example keeps the kind of a
+    failed edit too, so a retry of its key returns `Refused`. A file from an
+    older build holds the message only, and it reads as `Tool`.
+
+  No new `WorkflowEvent` variant, no migration, no SQL and no patch id. The
+  model reads only the message of a tool error, and no message changes, so a
+  run records the same tool result bytes as before.
+
+  Upgrade guide: `docs/upgrading/agent-unknown-outcome.md`, section 1.
+
+  Tests: `error.rs` `refused_is_not_retryable`;
+  `reversibility/refused_tests.rs` `each_compiled_in_tool_refuses_invalid_arguments`
+  (a table over each compiled-in tool) and
+  `a_refused_memory_edit_changes_nothing`; `refine/lessons.rs`
+  `a_refused_lesson_write_records_the_text_of_before`; `swarm/mod.rs`
+  `a_check_before_the_write_is_a_refusal`; `stores.rs`
+  `a_stored_refusal_round_trips_and_an_older_build_reads_it_as_tool`; the
+  store suite `a_failed_memory_edit_keeps_its_error` on SQLite and Postgres;
+  `agent_workspace.rs` `a_workspace_cap_still_reaches_the_model`.
+- **Agents** (implemented): The unknown-outcome kernel and its Verus proofs — see issue #3013. Part of epic #2972, phase 2 ("the unknown outcome"). Section 7 of `docs/design/DESIGN-2972-2-unknown-outcome.md` states V11 to V16. This change adds the pure rules. Later phase 2 tickets wire them into the tool-call activity and the workflow.
+
+  New in `reversibility::kernel`:
+
+  - `may_execute(earlier_starts, confined, read_only_trusted, idempotent)`:
+    the re-run guard. A tool that started before runs again only when it is
+    confined, a trusted read or idempotent (V11).
+  - `CallPath` and `classify_outcome`: the outcome kind of a call from how it
+    ended. Only five bases give `NoEffect`. The authorization arm is never
+    `Unknown`. The post-execute discard, the read-only refusal or the save
+    cap after `execute`, is `NoEffect` for a tool that the harness holds and
+    `Effect` otherwise (V12).
+  - `Verdict` and `merge`: the kind after a reconcile. `NoEffect` comes only
+    from `NotLanded`, and `Effect` only from `Landed` (V15).
+  - `gate(decision, pending, probe)`: the pending gate. A pending tool asks,
+    and refuses at once in a probe. Deny stays Deny (V14).
+  - `PendingTool`, `PendingEvent`, `MAX_PENDING`, `pends`, `gates` and
+    `fold_pending`: the pending state of one tool. It keeps at most four
+    entries and a sticky overflow flag that only `ClearAll` clears. A
+    person's `NotLanded` or a `ClearAll` sets `ask_once`, so the next call
+    asks once. Only an approval clears it, and an approval never removes an
+    entry (V16).
+
+  `formal/verus/src/agent_reversibility.rs` proves V11 to V16 for every
+  input, with a copy of each function that equals its body. V13 restates the
+  authorization bound of `agent_authorization.rs` beside the re-run guard.
+  `formal/verus/contracts.txt` and `docs/testing/formal-methods.md` list the
+  new items.
+
+  No code calls the new functions yet. So no run records new bytes, and
+  there is no new `WorkflowEvent` variant, migration, SQL or patch id.
+
+  Tests: `reversibility/kernel.rs` module `unknown_tests`, with
+  `may_execute_refuses_a_rerun_of_a_plain_write`, one test per `NoEffect`
+  basis, a sweep of the whole input space of `classify_outcome`, `merge` and
+  `gate`, and the fold cases of the record.
+- **Agents** (implemented): `Tool::reconcile`, `Reconciled` and the `ToolContext` attempt and approval — see issue #3014. Part of epic #2972, phase 2 ("the unknown outcome"). Record sections 5.1 and 5.2 of `docs/design/DESIGN-2972-2-unknown-outcome.md`, with the signature that #3011 decided.
+
+  - `Tool::reconciles()` is new. It defaults to `idempotent()`.
+  - `Tool::reconcile(input, capture: Option<&Classified>, ctx)` is new. It
+    returns `Result<Reconciled, AgentError>`. The default checks
+    `idempotent()` (hub M2). An idempotent tool runs the call again under the
+    same key: `Ok` maps to `Reconciled::landed`, and `Err` passes through.
+    Any other tool gets `Unknowable`. The default never gives `NotLanded`.
+  - `Reconciled { Landed, NotLanded, Unknowable }` is new, at
+    `reversibility::Reconciled` and the crate root. The enum and each variant
+    are `#[non_exhaustive]`. It has no serde and is not a wire type. Build it
+    with `landed`, `not_landed` and `unknowable`. Its doc states the
+    `NotLanded` contract of hub M4: a strongly consistent lookup by the key
+    found nothing, and the reconcile applied a fence.
+  - `reversibility::Classified` and `reversibility::UndoToken` are new
+    opaque, `#[non_exhaustive]` structs. Code outside the crate cannot build
+    one, so `capture` and `Landed.undo` stay `None` until phase 3 fills them.
+  - `ToolContext.attempt: u32` and `ToolContext.approval: Option<String>`
+    are new. `ToolContext::new` sets 1 and `None`. The harness does not set
+    them yet. Later phase 2 tickets wire `earlier_starts` and the approval
+    signal into them.
+
+  App tools keep building with no change, because each new method has a
+  default. A `ToolContext` full struct literal breaks. A literal that ends in
+  `..ToolContext::new(..)` keeps working.
+
+  No new `WorkflowEvent` variant, no migration, no SQL and no patch id.
+  Nothing calls `reconcile` yet, and no recorded byte changes.
+
+  Upgrade guide: `docs/upgrading/agent-unknown-outcome.md`, section 2.
+
+  Tests: `tool.rs` `default_reconcile_is_unknowable_for_a_tool_that_is_not_idempotent`,
+  `an_idempotent_fn_tool_reconciles_to_landed_under_the_same_key`,
+  `the_default_reconcile_passes_an_error_through_and_never_says_not_landed`,
+  `a_tool_may_reconcile_without_being_idempotent` and
+  `a_new_context_is_the_first_attempt_with_no_approval`;
+  `reversibility/reconcile.rs` the compile-time `Send + Sync + Unpin`
+  assertion and `the_constructors_build_each_variant`; doctests that code
+  outside the crate cannot build `Classified`, `UndoToken` or a
+  `Reconciled` variant literal.
+- **Feature** (implemented): `ActivityContext::earlier_starts()` on Postgres — see issue #3015. Part of epic #2972, phase 2 ("the unknown outcome"), fault path P3 of `docs/design/DESIGN-2972-2-unknown-outcome.md` (option O6). An agent tool reads the count to refuse a second run of a plain write. `attempt() > 1` is not enough for that: a dead-letter redrive puts a new row on the queue at attempt 1 (hub correction K1).
+
+  New public API on `ActivityContext`:
+
+  - `earlier_starts() -> u32`: the earlier claims of this activity whose
+    handler may have started. It is `max(attempt() - 1, n)`, where `n` is
+    the count that the backend found. With no backend count it is
+    `attempt() - 1`. It is `0` on a first claim and after a release of a
+    claim that never started. A reclaim or a lease giveback after a start
+    keeps `attempt`, so it counts. The count can be too high, never too low.
+  - `with_earlier_starts(n)`: sets the backend count. The engine calls it.
+    A test calls it to stand in for a backend.
+
+  On Postgres, `n` counts the `ActivityStarted` events of the activity
+  before this claim. Only the full-history branch of the start transaction
+  counts them. That branch runs for a task row with no activity id, which is
+  the redrive row. It reads the history that the branch already loads, so no
+  query changes and no query is added. The lost-start reconcile read gives
+  the same count. Its history also holds the start of this claim, so it
+  leaves that one out. A row with an activity id gives `n = 0`, because
+  `attempt` already counts its earlier claims.
+
+  The SQLite backend keeps `attempt() - 1` until issue #3016 adds its
+  `reclaims` column.
+
+  Determinism: the count is activity-side. No workflow reads it, and no
+  event records it. There is no new `WorkflowEvent` variant, no migration
+  and no new SQL. `harvest-verify.model.toml` (version 2026.12.11) lists
+  `earlier_starts` as an activity-side non-sink.
+
+  Tests: `tests/integration/activity_earlier_starts_db_tests.rs` (new) runs a
+  real worker against Postgres. `earlier_starts_counts_the_starts_of_a_redriven_task`
+  quarantines a started claim at threshold 1, redrives it, and sees
+  attempt 1 with one earlier start. Other cases cover a first claim (0), an
+  unstarted release (0), an orphan reclaim (at least 1), a lease giveback
+  (at least 1) and the lost-start reconcile read. Unit tests cover the getter
+  floor and the start count.
+- **Feature** (implemented): Count reclaims in `ActivityContext::earlier_starts()` — see issue #3016. Part of epic #2972, phase 2 ("the unknown outcome"), fault path P3 and risk R2 of `docs/design/DESIGN-2972-2-unknown-outcome.md` (option O6). Before this change, a SQLite crash re-run read `earlier_starts() == 0`. The open put each `RUNNING` task back to `PENDING` with no counter, and a reclaim consumes no attempt. So an agent tool could not see that its earlier start may have run.
+
+  What shipped:
+
+  - `harvest_tasks.reclaims INTEGER NOT NULL DEFAULT 0`, in the base schema
+    and as an additive `schema::migrate` step. An older file gains the
+    column on open, and an existing row reads `0`.
+  - `reclaim_orphaned_running` (the open) and `reclaim_running_for_execution`
+    (the start of a drive) add 1 to `reclaims` on each row that they flip.
+    A retry requeue and a finish keep the count, so it never goes back.
+  - The claim reads the column. The worker sets
+    `with_earlier_starts(attempt + reclaims)`. A re-run after a crash or a
+    dropped drive reads at least `1`, and its `attempt` stays the same.
+  - The Ledger plan page of the three changed statements is regenerated
+    with `cargo xtask audit ledger-census plan-sqlite`. The census artifact
+    carries the new statement text, the new `ALTER` and the existing reclaim
+    probe, which it had missed.
+
+  Invariants: no new `WorkflowEvent` variant and no Postgres migration. The
+  SQLite task table is not append-only, so no guard changes. The count is
+  activity-side, and no event records it, so replay bytes do not change.
+
+  Tests:
+
+  - `schema.rs`: `migrate_adds_the_reclaim_count` and
+    `a_fresh_table_has_the_reclaim_count_and_migrate_keeps_it`.
+  - `queue.rs`: `each_reclaim_counts_on_the_rows_that_it_flips` and
+    `the_claim_reads_the_reclaim_count`.
+  - `tests/integration/activity_context.rs`: `earlier_starts` is 0 on a
+    first claim, and `(attempt, earlier_starts)` is `(1, 1)` after a dropped
+    drive and after a crash and reopen.
+  - Conformance scenario `earlier_starts_counts_a_reclaim`: a first claim
+    reads 0, and a claim after a reclaim reads at least 1, on Postgres and
+    on SQLite. A new `Step::Reclaim` stops the Postgres worker while the
+    body waits, or drops the SQLite drive. A new `Scenario::output` makes
+    each backend complete with a named value. The Postgres case of an
+    unstarted release stays in the core suite of issue #3015.
+- **Agents** (implemented): The tool-call activity sets the outcome kind of an opted-in call — see issue #3017. Part of epic #2972, phase 2 ("the unknown outcome"). Section 5.4 of `docs/design/DESIGN-2972-2-unknown-outcome.md` names the bases.
+
+  The tool-call activity now sets `ToolOutcome.kind` on each outcome of a
+  request that carries `rev`. It sets `ToolOutcome.unknown` when the kind is
+  `Unknown`. It reads the kind with `kernel::classify_outcome`:
+
+  - A harness refusal before dispatch is `NoEffect`. That covers the mandate,
+    an unknown tool, a probe, the read-only rule, the effect set, the labels,
+    a missing skill and the re-check. A refused authorization request is
+    `NoEffect` too.
+  - Any failure of a confined tool, or of a trusted read, is `NoEffect`. A
+    trusted read is a `ReadOnly` call with the basis `HarnessVerified`.
+  - `ErrorKind::Refused` from a compiled-in tool is `NoEffect`. Every tool
+    that a harness holds today is compiled in. Issue #3060 adds the imported
+    tool, whose refusal is `Unknown`.
+  - Any other tool error is `Unknown` with the cause `tool_error`. A time-out
+    is `Unknown` with the cause `timeout`. `reconcilable` is
+    `Tool::reconciles`, and `attempt` is `ToolContext::attempt`.
+  - A result is `Effect`, and an authorization request is
+    `AwaitingAuthorization`.
+  - The read-only refusal and the save cap drop a change after a result. That
+    is `NoEffect` for a confined tool or a trusted read, and `Effect` for any
+    other tool.
+
+  The kind and its facts fit under the result cap. The content is cut first.
+  A cap too small for them drops the class, then the kind. The opted-in
+  outcome keeps the error flag, the authorization request and the head of an
+  outcome with no `rev`.
+
+  A request with no `rev` gets no kind, so a run that does not opt in records
+  the same bytes as before. No workflow code reads the kind yet. Issue #3022
+  reads it behind the `agent_reversibility_unknown` patch.
+- **Agents** (implemented): End a tool timeout inside the activity as an unknown outcome — see issue #3018. Part of epic #2972, phase 2 ("the unknown outcome"), fault path P1 and risk R5 of `docs/design/DESIGN-2972-2-unknown-outcome.md`. Before this change, the open, the execute and the save of a tool call each had the full tool time budget. Together they could pass the 10-minute `start_to_close` of `agent_tool_call`, and that timeout failed the run.
+
+  - The open and the execute end at the deadline of the attempt less the new
+    `harness::SAVE_RESERVE`, one minute. The save ends five seconds before
+    the deadline. A deadline shorter than four reserves keeps a quarter of
+    the time left as the reserve.
+  - At the end of its budget the call gets its own cancellation, a child of
+    the activity token. The tool gets a grace of at most 10 seconds to stop.
+    The harness then drops it.
+  - `ToolContext::deadline` is the end of the execute budget. On SQLite the
+    call now has a deadline too, from the `start_to_close` of
+    `agent_tool_call`, because SQLite checks that bound after the body ends.
+  - A timed-out call of a tool that is neither confined nor a trusted read is
+    `Unknown` with the cause `timeout`. The model reads `outcome_unknown`,
+    which promises no check, because only `Enforce` reconciles the call. A
+    confined tool or a trusted read is `NoEffect`, and its head does not move.
+  - The timeout is a fault path, so its kind is set in every mode (M9). A run
+    that meets no timeout records the same bytes as before.
+
+  The new public names are `harness::SAVE_RESERVE` and
+  `reversibility::OUTCOME_UNKNOWN`. Section 4 of
+  `docs/upgrading/agent-unknown-outcome.md` states the change for apps.
+- **Agents** (implemented): Return the tool output with a not-saved note after a failed workspace save — see issue #3019. Part of epic #2972, phase 2 ("the unknown outcome"), fault path P2 and risk R4 of `docs/design/DESIGN-2972-2-unknown-outcome.md`. Before this change, a workspace save that failed after a tool succeeded failed the activity with a retryable error. The workflow then ran the tool again, up to three times. A tool with an effect outside the workspace, such as a `git push`, could land that effect three times.
+
+  - A confined tool keeps the re-run. Only a microVM sandbox with no network
+    is confined today, and its only effect was the dropped change.
+  - Any other tool runs once. The call returns its output, led by the new
+    `harness::NOT_SAVED_NOTE`, with no head. The result is not an error, and
+    the kind is `Effect`.
+  - A failed open keeps its retryable error and its re-run, because the tool
+    never ran. `call_tool` does not change.
+  - The failed save is a fault path, so its kind is set in every mode (M9). A
+    run whose saves succeed records the same bytes as before.
+
+  Section 5 of `docs/upgrading/agent-unknown-outcome.md` states the change
+  for apps.
+
+  There is no new `WorkflowEvent` variant, no migration, no SQL and no patch
+  id. Tests: `tests/agent_workspace.rs` runs a write once after a lost save,
+  keeps the head, and runs a confined sandbox up to three times. A failed
+  open still runs the call again, and the tool body runs once. The unit test
+  `a_not_saved_outcome_fits_the_result_cap_and_keeps_its_note` checks escape-heavy
+  output at small result caps.
+- **Agents** (implemented): Do not run a tool call again after a re-dispatch — see issue #3020. Part of epic #2972, phase 2 ("the unknown outcome"), fault path P3 and risks R1 to R3 of `docs/design/DESIGN-2972-2-unknown-outcome.md`. Before this change, a crash, an orphan reclaim, a lease giveback or a DLQ redrive ran a tool call again. A send could land twice.
+
+  - New `AgentHarness::tool_call_with_starts` takes the count of the earlier
+    starts of the activity. `agent_tool_call` passes
+    `ActivityContext::earlier_starts()`. `tool_call_with` is the first start.
+  - The harness applies the kernel guard `may_execute` (V11) after its
+    checks and before the open of the workspace. A call with an earlier start
+    runs only when its tool is confined, a trusted read or idempotent.
+  - A harness check that refuses a call with an earlier start is
+    `Unknown{Rerun}` too, unless the tool is confined or a trusted read. The
+    earlier start may have acted on a worker with another build. The kernel
+    `refused_path` holds the rule, and V12 proves it.
+  - Any other call ends as `Unknown{Rerun}`, and the model reads
+    `outcome_unknown`. The refused re-run is a fault path, so its kind is set
+    in every mode (M9).
+  - `ToolContext.attempt` is now `earlier_starts + 1`.
+  - New `AgentHarness::rerun_in_doubt(true)` turns the guard off for an app
+    that relied on at-least-once runs.
+  - On SQLite the tool call now runs a body with its context, so it reads
+    the reclaims count of #3016. The new
+    `SqliteRuntime::register_activity_with_context` registers it. The body
+    holds the harness, so an app that holds or later replaces the shared
+    state keeps its tool calls and the guard.
+
+  Section 7 of `docs/upgrading/agent-unknown-outcome.md` states the change
+  for apps.
+
+  There is no new `WorkflowEvent` variant, no migration, no SQL and no patch
+  id. Tests: `tests/crash_resume.rs` aborts a process inside a tool call. A
+  plain write does not run again, and the model reads `outcome_unknown`. An
+  idempotent write runs again at attempt 2. The new
+  `tests/agent_reversibility_postgres.rs` quarantines a started call at
+  threshold 1, redrives it, and the tool does not run. `tests/tool_authorization.rs`
+  shows that a run after a connect has attempt 1. The unit tests in
+  `src/reversibility/rerun_tests.rs` cover each safe repeat, the opt-out,
+  the order before the workspace open, and small result caps.
+- **Agents** (implemented): Add the `agent_reversibility_unknown` patch and pass the approval name to a tool — see issue #3021. Part of epic #2972, phase 2 ("the unknown outcome"), sections 5.3, 5.5 and 6.2 of `docs/design/DESIGN-2972-2-unknown-outcome.md`. Phase 2 changes workflow commands, so an older run must replay unchanged. This change adds the patch that gates those commands.
+
+  - An opted-in run whose effective mode is not `Off` asks the
+    `agent_reversibility_unknown` patch right after its mode (hub section
+    2.1, step 5). A durable agent asks it at each op start. A fan-out child
+    and a draw ask it too.
+  - An opted-in run under a ceiling of `Off` records the
+    `agent_reversibility` marker only.
+  - A run that passed the patch sets `ToolCallRequest.approval` to the name
+    of the approval signal of an approved call, after an `Approve` or an
+    `Edit`. The tool-call activity copies it into `ToolContext.approval`.
+  - `AgentHarness::enforce_ceiling_for_tests` is a hidden hook that raises
+    the ceiling to `Enforce`, so the phase 2 tests can run that mode. The
+    public builder still refuses `Enforce`. Issue #3031 removes the hook.
+
+  A run with no opt-in and no fault records the same bytes as before. A
+  history from before the patch replays strictly. Section 6 of
+  `docs/upgrading/agent-unknown-outcome.md` states the drain rule.
+
+  There is no new `WorkflowEvent` variant, no migration and no SQL. Tests:
+  `tests/agent_reversibility.rs` checks the markers under an `Off`, a
+  `Shadow` and an `Enforce` ceiling, and the approval name of an approved
+  call. It replays a history pinned before the patch,
+  `tests/fixtures/pre_3021_history.json`, under `Shadow` and `Enforce`.
+- **Agents** (implemented): Read the outcome kind of a tool call in the workflow — see issue #3022. Part of epic #2972, phase 2 ("the unknown outcome"), section 6.2 of `docs/design/DESIGN-2972-2-unknown-outcome.md` and hub sections 2.3 and M7. Phase 1 read every error as an unknown outcome, because it had no outcome kind.
+
+  - A run that passed the `agent_reversibility_unknown` patch folds each
+    tool call by its recorded `ToolOutcome.kind`. `no_effect` and
+    `awaiting_authorization` land nothing. `effect` takes the role of its
+    live class, or reads as `unknown` with no class. `unknown` is P for a
+    shared call.
+  - An outcome with no kind reads as `unknown` when it is an error, and as
+    `effect` otherwise (K3). The read writes no kind.
+  - A catch-all `OutcomeKind::Other`, or a catch-all `UnknownCause::Other`,
+    fails the workflow task through the contained-panic path, so a newer
+    worker can run it.
+  - A run without the patch keeps the phase 1 rule, also when a phase 2
+    activity serves it.
+
+  There is no new `WorkflowEvent` variant, no migration, no SQL and no new
+  patch id. A run with no opt-in records the same bytes as before. Tests:
+  `reversibility::landing` unit tests cover each mode, each kind and both
+  catch-alls. `tests/agent_reversibility.rs` runs an app `Clean` workspace
+  tool whose `Unknown` outcome is P, and whose `Refused` error lands nothing,
+  with a strict replay. Section 8 of `docs/upgrading/agent-unknown-outcome.md`
+  states the change.
+- **Agents** (implemented): Reconcile an unknown outcome with `agent_tool_reconcile` — see issue #3023. Part of epic #2972, phase 2 ("the unknown outcome"), section 5.5 of `docs/design/DESIGN-2972-2-unknown-outcome.md`, R10 and hub section 2.1. Many tools can say whether a write landed. Harvest now asks them.
+
+  - New activity `agent_tool_reconcile` (`start_to_close` 2 minutes,
+    `schedule_to_close` 10 minutes, exponential retry), in `activities()`
+    and in `sqlite::register`. Its input is the new
+    `ReconcileRequest { call, unknown }`, which refuses an unknown field.
+  - The activity repeats the harness checks of the last dispatch of the
+    call, so a call after a connect wait keeps its `authorization_waits`.
+    It then calls
+    `Tool::reconcile` with the key of the call and the recorded attempt plus
+    one. `Landed` is `effect`, `NotLanded` is `no_effect`, and `Unknowable`,
+    a failed check or an error that is not retryable is `unknown`. A
+    retryable error runs again until `schedule_to_close`.
+  - `AgentHarness::tool_reconcile` runs one reconcile, and
+    `harness::RECONCILE_FAILED` names its retryable error.
+  - Under `Enforce` and the phase 2 patch, `run_tool` runs the reconcile
+    inline after a reconcilable `unknown` outcome. The kernel `merge` (V15)
+    gives the kind. The model reads one result per call id: the output, the
+    readback text, or a text that a person must confirm the call.
+  - An activity error, a timeout, an input over the caps or an undecodable
+    result leaves the call unresolved, and never fails the run (R10).
+  - An evaluation stubs the reconcile, so the call stays unresolved.
+
+  There is no new `WorkflowEvent` variant, no migration, no SQL and no new
+  patch id. Under `Off` and `Shadow` no reconcile runs, and a run with no
+  opt-in records the same bytes as before. Tests: `tests/agent_reversibility.rs`
+  runs each result, a reconcile that fails until `schedule_to_close` and a
+  `Shadow` run, each with a strict replay. `reversibility::reconcile_tests`
+  covers the checks, the result cap, the request decode and the merge.
+  Section 9 of `docs/upgrading/agent-unknown-outcome.md` states the change.
+- **Agents** (implemented): Gate the next call of a tool with an unresolved outcome — see issue #3024. Part of epic #2972, phase 2 ("the unknown outcome"), section 5.5 of `docs/design/DESIGN-2972-2-unknown-outcome.md` and R6. The model can call a timed-out tool again under a new call id. Under `Enforce` that call now needs a person.
+
+  - Under `Enforce` and the phase 2 patch, a call whose merged outcome stays
+    `unknown` adds an entry for its tool to the run tree. The kernel
+    `fold_pending` (V16) keeps at most 4 entries per tool. A fifth sets a
+    sticky overflow flag.
+  - New public API: `reversibility::reconcile_signal`, which builds
+    `tool_reconcile:{round}:{position}:{call_id}`, and the signal payload
+    `ReconcileAnswer { verdict, answered_by }` with `ReconcileVerdict`
+    `landed`, `not_landed` or `clear_all`. Both types are also at the crate
+    root.
+  - Before it decides the next call of the tool, the workflow drains the
+    signal of each entry. `landed` and `not_landed` lift their own entry. An
+    unreadable payload lifts nothing. Only `clear_all` lifts the overflow
+    flag.
+  - With an entry left, the kernel `gate` (V14) makes an Allow or an Ask an
+    approval wait, and a probe refuses at once. The notice reason names the
+    signal. An approval releases one call and never lifts an entry.
+  - A person's `not_landed` and an operator `clear_all` apply no fence, so
+    the next call of the tool still asks once.
+
+  There is no new `WorkflowEvent` variant, no migration, no SQL and no new
+  patch id. Under `Off` and `Shadow` nothing is added, drained or gated, so a
+  run with no opt-in records the same bytes as before. `Enforce` stays refused
+  until #3031. Tests: `tests/agent_reversibility.rs`, module `pending_gate`,
+  covers a timeout in an attended and an unattended run, reconcile results in
+  turn, five unknowns with four answers, and a person's `not_landed`, each
+  with a strict replay. The unit tests of `reversibility/pending.rs` cover the
+  fold, the drain, the answer decode and the decision, a probe included.
+- **Agents** (implemented): Keep the pending entries of a durable agent across ops — see issue #3025. Part of epic #2972, phase 2 ("the unknown outcome"), sections 5.3 and 5.5 of `docs/design/DESIGN-2972-2-unknown-outcome.md`. A pending entry of the gate of #3024 used to vanish at the end of its op.
+
+  - New field `AgentState.unresolved`, the pending state of each tool by tool
+    name. An op under `Enforce` that passed the phase 2 patch reads it at its
+    start and writes it back at its end. It crosses ops and continue-as-new.
+  - No control op clears it. `ClearTranscript`, `ResetMemory` and
+    `ResetWorkspace` keep each entry and the sticky overflow flag.
+  - An empty map writes no key, and an op that is not under `Enforce` with
+    the patch keeps the field as it was. So a run with no opt-in records the
+    same bytes as before.
+  - `reversibility::Unresolved`, `Pending` and `Unresolveds` are public. The
+    stored form writes only the parts that a state holds, and a stored state
+    over the bound of 4 keeps its gate.
+
+  There is no new `WorkflowEvent` variant, no migration, no SQL and no new
+  patch id. `Enforce` stays refused until #3031. Tests: `tests/agent_reversibility.rs`,
+  module `pending_state`, runs a durable agent with five unknown outcomes
+  through every control op and continue-as-new, with a strict replay. It
+  also replays a pinned history from before the patch, with a timeout in two
+  ops, on an `Enforce` worker. The unit tests cover the stored form and the
+  mode rule of the op.
+- **Agents** (implemented): List the runs with a pending entry by `agent_unknown_outcome` — see issue #3026. Part of epic #2972, phase 2 ("the unknown outcome"), sections 5.5 and 6.2 of `docs/design/DESIGN-2972-2-unknown-outcome.md`. Workflow code cannot read its own search attributes, so an operator had no way to find a run that waits for a reconcile answer.
+
+  - New constant `UNKNOWN_OUTCOME_ATTR` (`agent_unknown_outcome`), exported
+    from the crate root beside `AUTHORIZATION_ATTR` and from
+    `reversibility`.
+  - A run sets it to `true` when its pending map gains a tool, and removes it
+    when the map becomes empty. An overflow flag keeps it until `clear_all`.
+    An ask-once state keeps it until the approval of the next call.
+  - A durable agent sets it again from its state at each op, so each run
+    after a continue-as-new carries it.
+  - A list query finds the run on Postgres (`list_running_with_search_attrs`)
+    and on SQLite (`ExecutionFilter::search_attribute`).
+
+  The upsert appends no event, so replay does not change. There is no new
+  `WorkflowEvent` variant, no migration, no SQL and no new patch id.
+  `Enforce` stays refused until #3031. Tests: `tests/agent_reversibility.rs`
+  (modules `pending_gate` and `pending_state`) and
+  `tests/agent_reversibility_postgres.rs`, with a strict replay of each
+  SQLite run.
+- **Agents** (implemented): The workflow sets the kind of its own outcomes, and an interrupted call is unknown — see issue #3027. Part of epic #2972, phase 2 ("the unknown outcome"), sections 5.4 and 5.5 of `docs/design/DESIGN-2972-2-unknown-outcome.md`. An interrupt can cancel an `interruptible` call that is half done (P4). The workflow gave no kind to such a call, nor to the other outcomes that it makes itself.
+
+  - In a run that passed the `agent_reversibility_unknown` patch, a policy
+    Deny, a rejection, an approval timeout, an unreadable decision, a probe
+    refusal, an interrupted approval wait, a refused authorization and an
+    interrupted connect wait are `no_effect`.
+  - A tool that the workflow runs is `effect` when it acts and `no_effect`
+    when it refuses. An inline delegation whose child does not complete, and
+    a sweep whose child fails, are `unknown`. The fold and the `unknown`
+    counters read the kind of a failed sweep.
+  - An interrupted call is `unknown` with the cause `interrupted`. It is
+    `no_effect` when the turn recorded it as confined or as a trusted read.
+    It folds as P for a shared call. Under `Enforce` it adds a pending entry,
+    so the next call of the tool asks.
+
+  No history records these outcomes, and a run without the patch keeps the
+  rule of phase 1, so every history replays strictly. There is no new
+  `WorkflowEvent` variant, no migration, no SQL and no new patch id.
+  `Enforce` stays refused until #3031. Tests: `tests/agent_reversibility.rs`
+  (module `interrupted_calls`, with a strict replay of each run) and the unit
+  tests of `workflow.rs`, `reversibility/made.rs` and
+  `reversibility/landing.rs`.
+- **Agents** (implemented): Count unknown outcomes and would-be pending gates under Shadow — see issue #3028. Part of epic #2972, phase 2 ("the unknown outcome"). Hub section 2.1 says that `Shadow` computes the pending set. R9 and open question 6 of `docs/design/DESIGN-2972-2-unknown-outcome.md` need that data before an operator turns on `Enforce`.
+
+  - A `Shadow` run that passed the `agent_reversibility_unknown` patch folds
+    a shadow pending set with the kernel fold of `Enforce`. The set never
+    gates a call, drains no signal, writes no search attribute and is not
+    stored. Each run and each durable op starts it empty.
+  - `RevCounters.pending_gates` counts a call that only the pending gate
+    asks for, or would ask for. The table, the run rules and the app layers
+    must allow the call. When the pivot rule also asks, the call counts in
+    `pending_gates` and not in `pivot_asks`, so the added-load counts stay
+    disjoint.
+  - `RevCounters.unknown` counts each outcome that the unit fold reads as
+    `Unknown`, by its cause. Under `Enforce` a call that its reconcile
+    resolved counts nothing.
+  - The counts mean the same under `Enforce`. `Off`, and a run that did not
+    pass the patch, count nothing new.
+  - New metric `harvest.agent.reversibility.unknown_outcomes`, with the
+    labels `mode` and `reason`. The events metric gains the kind
+    `pending_gate`. The core crate adds
+    `METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES`,
+    `MetricsRecorder::record_agent_reversibility_unknown_outcomes` (a no-op
+    by default), `AgentReversibilityMetrics::unknown_outcomes` and the
+    metrics-rs bridge. The starter dashboard pack gets a panel.
+
+  The counters are not recorded in history. A report holds them, and only a
+  run that passed the patch counts the new ones, so an old history replays
+  to the same report. There is no new `WorkflowEvent` variant, no
+  migration, no SQL and no new patch id. Tests: `tests/agent_reversibility.rs`
+  (module `shadow_pending`: a `Shadow` timeout counts one `Unknown{Timeout}`
+  and the next call one would-be gate, with no park and no reconcile; `Off`
+  adds no counter; `Enforce` counts the same; each run replays strictly and
+  its metrics sum to its report), and the unit tests of `workflow.rs`,
+  `reversibility/metrics.rs`, the telemetry names and the metrics-rs bridge.
+- **Agents** (implemented): Reconcile answer routes — see issue #3029. Part of epic #2972, phase 2 ("the unknown outcome"). The pending gate of issue #3024 waits for a `tool_reconcile:` answer. That prefix is reserved, so no generic signal ingress delivers it. This change adds the routes that deliver it, under the reserved signal namespace of hub section 1.6.
+
+  - `AnswerKind::Reconcile` has the route segment `reconcile` and accepts
+    `tool_reconcile:` only.
+  - New routes, on Postgres and on SQLite:
+    `POST /workflows/{id}/agent-answers/reconcile/{signal_name}` and
+    `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}`.
+    `audit::AGENT_ANSWER_ROUTES` now holds eight routes.
+  - Each op of a durable agent folds the answers of every pending entry at
+    its start. An answer that arrives while the agent is idle then survives
+    the next continue-as-new, also when no op calls the tool.
+  - Each route takes `require_admin` as a route layer, so it needs the answer
+    grant. A `mutate` token and a role that names only the approval routes
+    get `403`.
+  - The route decodes a `ReconcileAnswer` and sets `answered_by` to the audit
+    actor, over any value that the client sent. An undecodable body, and a
+    verdict other than `landed`, `not_landed` or `clear_all`, get `400`
+    `undecodable_answer`. A name of another kind gets `400`
+    `answer_kind_mismatch`.
+  - Each request writes one `workflow.agent_answer` audit row, as the other
+    answer routes do.
+  - `harvest agents answer` takes the kind `reconcile`. The workflow detail
+    page of Vantage has an "Answer reconcile" button. The API contract and
+    both OpenAPI documents list the routes.
+
+  No migration, no new `WorkflowEvent` variant and no new recorded byte. A
+  run that never holds a pending entry records the same history as before.
+
+  Tests: `tests/reserved_signal_namespaces/answers.rs` proves the grant, the
+  `400` cases, the actor stamp and a Postgres run whose forged generic answer
+  gets `403` while its entry stays, and whose route answer lifts it.
+  `tests/custom_roles.rs` proves the role grant.
+  `tests/sqlite_plugin/reserved_parity.rs` and
+  `tests/sqlite_plugin_agent.rs` prove the same on SQLite.
+- **Agents** (implemented): Run the phase 1 reversibility rows under Enforce — see issue #3030. Part of epic #2972, phase 2 ("the unknown outcome"). Phase 1 allowed only `Shadow`, so its test rows that name `Enforce` could not run. They now run under the `Enforce` test hook of #3021, and each run replays strictly.
+
+  - Record row 1: each reachable cell of an app turn parks. An app `by_name`
+    Allow does not lower a table Ask, and an app Deny stays a Deny.
+  - Record row 3 and phase 1 criterion 8.1: a second pivot in one unit
+    parks with the boundary text, and its approval opens the next unit.
+    Rows 4 and 6 run under `Enforce` too.
+  - Record row 8: a turn with no classes denies each call with "call the
+    tool again", and the tool does not run.
+  - Record row 11: an unwaived heartbeat tick parks with a notice. A
+    `[heartbeat]` waiver lets each tick pass.
+  - `fan_out.rs`: two delegations run inline, one after the other, with no
+    serial reason, and the second pivot asks.
+  - `durable_peers.rs`: an Ask to a durable peer commits its unit at the
+    send. A post-pivot Ask parks before the send. A read-only receiver
+    denies an app `Internal` tool and runs a confined sandbox.
+  - `draws.rs` and phase 1 criterion 8.3: a draw or a probe never
+    dispatches a call that it cannot discard. A trusted read still runs, and
+    a probe sandbox moves no workspace head.
+
+  Fix: the reason of a table Ask or Deny now reads "an internal call" and
+  "an external call", where it read "a internal call". Only an `Enforce`
+  turn records this text, and no released ceiling allows `Enforce`, so no
+  stored history changes. There is no new `WorkflowEvent` variant, no
+  migration, no SQL and no new patch id.
+- **Agents** (implemented): Allow an Enforce ceiling and close the phase 2 gate — see issue #3031. Part of epic #2972, phase 2 ("the unknown outcome"). This ticket closes the phase 2 gate, so the harness now allows the `Enforce` mode.
+
+  - `AgentHarness::reversibility_ceiling(RevMode::Enforce)` returns `Ok`.
+    Phase 1 refused it with `CeilingRefused::EnforceNotYet`, because outcome
+    kinds first exist in phase 2. That variant is removed. It never shipped
+    in a release. `CeilingRefused` keeps `Unknown`, which the builder always
+    refuses.
+  - The ceiling still defaults to `Off`. Raise it only after the workers of
+    the previous release drain, and turn `Enforce` on only from shadow data.
+  - The clamp stays until phase 3. A class whose basis is not
+    `HarnessVerified` still reads `Irreversible` under `Enforce`.
+  - A model-turn or tool-call activity that decodes a request mode that it
+    does not know now acts as `Enforce`, the strictest mode that it
+    implements (hub section 2.1). A phase 1 activity acted as `Shadow`.
+  - The hidden hook `AgentHarness::enforce_ceiling_for_tests` of #3021 is
+    removed. Each test that used it now calls
+    `reversibility_ceiling(RevMode::Enforce)`.
+  - The `Enforce` heartbeat test of record row 11 now replays each run of
+    the agent strictly.
+
+  Gate walk: V11 to V16, the phase 2 rows of record section 9, the phase 1
+  rows that name `Enforce`, the `earlier_starts` conformance scenario and the
+  hub section 1.6 tests each pass. Hub section 5 criterion 2 holds for phase
+  2: no new `WorkflowEvent` variant, no new writer of `harvest_events`, no
+  Postgres migration, and no change to `CLAUDE.md`. The phase 2 record,
+  section 10, lists where each row lives.
+
+  Tests: `agent_reversibility.rs` `enforce_ceiling::enforce_ceiling_is_accepted`
+  (red first on `EnforceNotYet`), `tool_call_recheck::an_unknown_request_mode_acts_as_enforce`,
+  and the unit tests of `reversibility::call` and `reversibility::turn`. There
+  is no new `WorkflowEvent` variant, no migration, no SQL and no new patch id.
+- **Documentation** (implemented): The unknown outcome, the drain order and the rollback limit — see issue #3032. Part of epic #2972, phase 2 ("the unknown outcome"). This ticket documents how an operator deploys phase 2, and when a rollback is safe.
+
+  - The upgrade guide `docs/upgrading/agent-unknown-outcome.md` opens with two
+    sections. "Drain before the opt-in or a ceiling above `Off`" gives the
+    deploy order. It also says why the fault paths and the SQLite column need
+    no drain. "No rollback below phase 2 while `agent_unknown_outcome` is set"
+    says why a rollback loses the pending entries. It lists the queries that
+    find each run, and the steps that clear one.
+  - Sections 6, 10, 11 and 14 of the upgrade guide now link those sections.
+    Sections 10 and 11 no longer say that `Enforce` stays refused, and
+    section 1 names issue #3017 as the reader of `Refused`.
+  - `docs/agent-adapter.md`:
+    - section 5 has a new table of what the model reads after each fault, and
+      the pending gate names the rollback limit;
+    - section 6 explains `ActivityContext::earlier_starts` on each backend,
+      the re-run guard, `AgentHarness::rerun_in_doubt` and a crash inside a
+      reconcile;
+    - section 29 says that a run with no opt-in records a kind on a fault
+      path. Its `Enforce` part links the drain order and the rollback limit.
+  - The phase 2 record has an "As built (#3032)" note in section 6.2.
+
+  Tests: four new guards in `tests/reversibility_docs.rs`, red first on the
+  missing sections and links. They read the patch ids from the hub table and
+  the texts from public constants (`OUTCOME_UNKNOWN`, `NOT_SAVED_NOTE`,
+  `UNKNOWN_OUTCOME_ATTR`, `TOOL_RECONCILE_PREFIX` and the `ReconcileVerdict`
+  wire names), so no guard holds a copied list. Docs and tests only: no
+  `WorkflowEvent` variant, no migration, no SQL and no patch id.
+- **Agents** (implemented): Effect keys, the phase 3 `Tool` methods and the undo wire types — see issue #3035. Part of epic #2972, phase 3 ("compensation"). Record sections 5.1, 5.3, 5.4, 6, 7 and 9 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **Effect keys (K6).**
+
+  - `reversibility::kernel::{KeyPurpose, purpose_byte, key_preimage}` are
+    new. The preimage is `"AH" || 0x01 || purpose || u64be(len run_id) ||
+    run_id || u32be(step) || u64be(len call_id) || call_id`.
+  - `reversibility::effect_key(purpose, run_id, step, call_id)` hashes it
+    with SHA-256. A key is `ah1f-`, `ah1u-` or `ah1x-` plus 64 hex digits,
+    69 characters (`EFFECT_KEY_LEN`).
+  - `ToolContext::effect_key()` and `ToolContext::compensation_key()` are
+    new. They read only the run id, the step and the call id, so they stay
+    the same across the workspace re-run and the authorization re-run.
+  - `("r", 2, "3:c")` and `("r:2", 3, "c")` join alike with `:`, and their
+    keys differ. A forward key never equals an undo key.
+  - The memory store and the swarm board keep their legacy keys in v1
+    (record section 5.2).
+
+  **The phase 3 `Tool` methods.** Each has a safe default, so no app tool
+  breaks:
+
+  - `compensates()` and `captures()` default to `false`.
+  - `classify(input, ctx)` returns the static bound `reversibility()` with
+    the basis `Declared`.
+  - `execute_effect(input, ctx)` wraps `execute` and returns `Executed` with
+    no token and no echo.
+  - `compensate(token, ctx)` returns `CompensationStatus::Unsupported`.
+
+  `ToolContext.precondition` and `ToolContext.undo_deadline` (#3033) are new.
+  `ToolContext::new` sets `None`, and no activity sets them yet.
+
+  **The undo wire types.** Phase 3 fills the opaque `Classified` and
+  `UndoToken` of phase 2 in place (#3011). Both keep their path, derive no
+  `Hash` or `Default`, and stay `Send` and `Sync`.
+
+  - `Precondition`, `BeforeImage`, `BeforeImageRef`, `Inverse`, `Fence`,
+    `CompensationStatus` and `UndoIntent` are new. Each decodes an unknown
+    kind to its catch-all `Unknown`.
+  - `UndoToken` is a struct with the version `v`. Each later field takes a
+    serde default. A token of an unknown `v` decodes, and `is_supported()`
+    reads false.
+  - `UndoToken::with_valid_until` only lowers the bound (#3033).
+    `BeforeImage::remote` and `BeforeImageRef::remote` take an expiry, so a
+    tool cannot leave it out. A decoded `Remote` with no expiry still decodes.
+  - `TargetRef` holds at most 512 bytes. A longer decoded ref reads as
+    invalid, never as a decode error.
+  - `Executed` is the result of `execute_effect`. It has no serde.
+  - `Reconciled::with_undo` sets the token of a `Landed` result.
+
+  **Fields on existing types.** Each takes `serde(default,
+  skip_serializing_if)`, so old JSON decodes and an unset field writes no
+  byte:
+
+  - `ToolCallRequest.precondition` and `ToolCallRequest.undo_intent`;
+  - `ToolOutcome.undo: Option<Box<UndoToken>>`.
+
+  `fit_recorded` in the harness keeps an outcome with a token under the
+  result cap. A token larger than one result share is dropped at once. A
+  cap with no room drops the token before the class. A dropped token fails
+  closed: the call has no undo, and the run goes on.
+
+  **The undo signals.** `undo_signal(round, position, call_id)` builds
+  `tool_undo:{round}:{position}:{call_id}`. `undo_authorization_signal(call_ref,
+  wait)` builds `undo_authorization:{call_ref}:{wait}`. `UNDO_REQUEST_TREE` is
+  `undo_request:tree`. Each sits under its reserved prefix. Their payloads
+  are `UndoRequest { requested_by }` and `TreeUndoRequest { calls:
+  Vec<CallRef>, requested_by }`, refs only.
+
+  **Verus.** V17 is proved in `formal/verus/src/agent_reversibility.rs`:
+  `key_preimage` is injective over `(purpose, run_id, step, call_id)`, and a
+  forward preimage never equals an undo preimage. The copies of
+  `purpose_byte`, `push_u64`, `push_u32`, `push_bytes` and `key_preimage`
+  mirror the kernel.
+
+  No new `WorkflowEvent` variant, no migration, no SQL and no patch id.
+  Nothing sets the new fields yet, so no recorded byte changes.
+
+  Tests: kernel `two_tuples_that_join_alike_give_different_preimages`;
+  `key.rs` `a_naive_join_collides_and_the_key_does_not`, `the_key_is_stable`
+  and two property tests; `undo.rs` `each_catch_all_decodes`,
+  `a_token_of_an_unknown_version_decodes_and_is_not_supported`,
+  `the_valid_until_only_goes_down` and `old_json_decodes_and_keeps_its_bytes`;
+  `undo_signal.rs` `each_undo_name_builder_returns_a_reserved_name`; `tool.rs`
+  `the_phase_3_methods_default_to_no_undo` and
+  `the_keys_of_a_call_are_stable_across_re_runs`; `harness.rs`
+  `an_outcome_with_an_undo_fits_the_result_cap`.
+- **Agents** (implemented): Capture the before-image before dispatch — see issue #3036. Part of epic #2972, phase 3 ("compensation"). Record sections 5.4 and 6 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **The patch.** An opted-in run that passed the `agent_reversibility_unknown`
+  patch now asks `agent_reversibility_compensation` next
+  (`reversibility::COMPENSATION_PATCH`). `RevRun.compensation` holds the
+  answer. A run with no opt-in, or under a ceiling of `Off`, asks neither.
+
+  **What the workflow knows.** A run that passed the patch sets
+  `RevTurn.compensation`. The model-turn activity then lists in
+  `ModelTurn.captures` the index of each call whose tool has `captures()`
+  and does not use the workspace. The workflow reads that recorded list, so
+  replay never asks a tool. Both fields take `serde(default,
+  skip_serializing_if)`, so a run that does not opt in writes no new byte.
+
+  **The `agent_tool_capture` activity.** It runs on Postgres and on SQLite.
+  The workflow schedules it after the approval gate and before
+  `agent_tool_call`, for a listed call only. A workspace call gets no
+  capture.
+
+  - The activity repeats the harness checks first: the opt-in, the mandate,
+    the tool name, the capture flag and the second checks. Then it calls
+    `Tool::classify` with the edited arguments.
+  - `capture::check` refuses an `Unknown` class, precondition, before-image
+    or fence, a `Remote` image with no expiry and an invalid target.
+  - `MAX_CAPTURE_BYTES` is 128 KiB. `capture_limit(cap)` keeps a capture
+    under the result cap and under the offload threshold of 256 KiB, after
+    base64 growth.
+  - A retryable tool error or a timeout fails the attempt as
+    `CaptureFailed`. The activity makes at most three attempts.
+
+  **Fail closed (lesson a).** Each of these refuses the call, and the call
+  runs nothing:
+
+  - a capture over the limit (`capture_too_large`);
+  - a failed capture or a failed activity (`capture_failed`);
+  - an invalid capture (`capture_invalid`);
+  - a refused harness check (`capture_refused`);
+  - an input that does not fit the activity (`capture_too_large`, checked
+    in a side effect).
+
+  The refusal text names the code only, never tool text.
+
+  **Not yet built.** The capture result is recorded and then dropped. Issue
+  #3037 copies its precondition into the dispatch. No activity sets
+  `undo_deadline` yet.
+
+  No new `WorkflowEvent` variant, no migration and no SQL. An old phase 2
+  worker refuses a `RevTurn` with `compensation`, so drain phase 2 workers
+  before a run passes the patch. A history from before the patch replays
+  strictly (`tests/fixtures/pre_3036_history.json`).
+
+  `harvest-verify --strict` proves all 10 workflows of `autoresearch` and
+  `autumn-harvest-agent`. `Captured` holds its `Classified` inline, because a
+  box deref is a raw pointer in MIR.
+
+  Tests: `tests/agent_reversibility.rs` module `capture`:
+  `the_capture_is_recorded_before_dispatch_and_survives_a_crash_after_execute`,
+  `a_failed_capture_runs_nothing`, `a_capture_too_large_runs_nothing`,
+  `a_workspace_tool_gets_no_capture`, `a_run_that_is_off_schedules_no_capture`,
+  `the_capture_runs_after_the_approval_gate` and
+  `a_durable_agent_op_captures_before_the_dispatch`;
+  `a_history_from_before_the_compensation_patch_replays_strictly`;
+  `tests/agent_reversibility_postgres.rs`
+  `a_capture_is_recorded_before_the_dispatch_on_postgres`; the harness
+  capture tests in `reversibility/capture_tests.rs`, with the size limit at
+  five result caps and a slow capture that ends inside its deadline.
+- **Agents** (implemented): Run guarded writes through `agent_tool_effect` — see issue #3037. Part of epic #2972, phase 3 ("compensation"). Record sections 4, 5.4 and 6 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **The route.** A run that passed the `agent_reversibility_compensation`
+  patch sends a call to the new activity `agent_tool_effect` when the call
+  holds a capture, a precondition or an undo intent (M6). Every other call
+  stays on `agent_tool_call`. A run with no opt-in, or under a ceiling of
+  `Off`, never schedules the new activity.
+
+  - The workflow copies `Classified.precondition` of the capture into
+    `ToolCallRequest.precondition`. It never copies the before-image.
+  - The workflow sets `ToolCallRequest.undo_intent` only for a tool with
+    `compensates()`. The model-turn activity lists those calls in the new
+    field `ModelTurn.compensates`, under the patch only.
+  - `agent_tool_effect` sets `ToolContext.precondition` and calls
+    `Tool::execute_effect`. It runs on Postgres through `activities()` and
+    on SQLite through `sqlite::register`.
+
+  **Refusals.** Each of these is refused before the tool runs, as
+  `NoEffect`:
+
+  - on `agent_tool_effect`: a request with no opt-in, an `Unknown`
+    precondition, a precondition for a tool that does not capture or that
+    uses the workspace, and an `Unknown` undo intent;
+  - on `agent_tool_call`: a request that carries a precondition or an undo
+    intent.
+
+  **The echo.** A tool returns `Executed.precondition_echo`. A missing or
+  different echo records `Violation::PreconditionEcho` in the new field
+  `ToolOutcome.violations`, and drops the undo token. The workflow counts
+  that outcome as a violation: the unit commits or breaches, the tool is
+  demoted, and each later shared step asks. The token stays only for the
+  intent `Token` and a tool with `compensates()`.
+
+  **Old workers (R12).** A worker of an earlier release has no handler for
+  `agent_tool_effect`. On Postgres it releases the workflow task that would
+  schedule the activity by capability miss, so it never runs the write
+  unguarded. Past the redelivery budget such a run fails. So
+  drain the workers of the previous release, and register
+  `agent_tool_effect` on each worker, before a ceiling above `Off` reaches
+  a tool with `captures()` or `compensates()`.
+
+  Both new fields take `serde(default, skip_serializing_if)`, so a run that
+  does not opt in writes no new byte. No new `WorkflowEvent` variant, no
+  migration and no SQL. A history from before the patch still schedules
+  `agent_tool_call` on replay, also on a worker whose tool now captures and
+  compensates.
+
+  Tests: `tests/agent_reversibility.rs` module `effect`:
+  `an_old_fleet_never_runs_a_request_with_a_precondition`,
+  `a_guarded_write_runs_through_the_effect_activity`,
+  `a_concurrent_write_after_the_capture_gives_no_effect`,
+  `a_missing_echo_halts_with_a_violation`,
+  `only_a_compensating_tool_gets_an_undo_intent` and
+  `a_run_that_is_off_never_schedules_the_effect`;
+  `a_history_from_before_the_compensation_patch_replays_strictly`;
+  `tests/agent_reversibility_postgres.rs`
+  `a_capture_is_recorded_before_the_dispatch_on_postgres` and
+  `an_old_fleet_releases_a_guarded_write_on_postgres`; the harness tests
+  in `reversibility/effect_tests.rs`; and
+  `an_outcome_with_a_violation_fits_the_result_cap`.
+- **Agents** (implemented): Compensate an undo token at most once with `agent_tool_compensate` — see issue #3038. Part of epic #2972, phase 3 ("compensation"). Record sections 5.4 and 7 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **The activity.** The new activity `agent_tool_compensate` runs the
+  inverse of one undo token. It runs on Postgres through `activities()` and
+  on SQLite through `sqlite::register`. Its input `CompensateRequest` holds
+  refs only: the root of the run tree and a `CallRef`. Its result
+  `Compensated` holds a `CompensationStatus` with a fixed code, never tool
+  text. No workflow schedules it yet: the registry of #3041 and the run
+  `agent_compensation` of #3048 do.
+
+  **The checks.** `AgentHarness::compensate_call_with_starts` checks the
+  recorded forward call and its token before the inverse, in this order:
+
+  - a token of an unknown version gives `Unsupported`, and a target over
+    its cap gives `target_invalid`;
+  - a forward call with no opt-in gives `not_opted_in`;
+  - the token key must equal the forward key, recomputed from the run id,
+    the step and the call id (`key_mismatch`);
+  - the tool must be in the recorded mandate (`tool_missing`), and must
+    compensate without the workspace (`Unsupported`);
+  - the tool effect must not be wider than the recorded scope and effect
+    sets (`effect_wider`), and its labels must not grow (`labels_changed`);
+  - a token with no `valid_until`, or a past one, gives `Expired`.
+
+  **At most once (V20).** The kernel adds `may_compensate`, `fold_token`,
+  `settles` and `after_failure`. A re-dispatch after the inverse landed
+  gives `InDoubt` and runs nothing. A refusal after an earlier start gives
+  `InDoubt` too. A failure or a timeout of the inverse gives `InDoubt` with
+  no retry. Only a token built with the new
+  `UndoToken::with_idempotent_inverse` runs again after an earlier start,
+  and retries a transient failure with `RetryPolicy::exponential(3, 1s)`.
+  `rerun_in_doubt` does not reach this guard. The fold never goes back: a
+  settled token stays settled, whatever status follows. Only
+  `undo_source_missing`, `source_unreadable` and `NeedsAuthorization` leave
+  a token open. Verus proves V20 for recorded statuses; issue #2975 owns an
+  attempt with no recorded result.
+
+  **The principal.** The inverse runs `Tool::compensate` under the recorded
+  `ToolCallRequest.principal` of the forward call, never a principal of
+  the input. A refusal of the tool keeps no tool code (`tool_refused`). An
+  authorization ask gives `NeedsAuthorization`.
+
+  **The source.** The sealed `UndoSource` reader ships with #3046. Until
+  then each compensation gives `Refused { code: "undo_source_missing" }`,
+  and the token stays open.
+
+  `UndoToken` gains the field `idempotent`, which takes
+  `serde(default, skip_serializing_if)`. A run that does not opt in records
+  the same bytes. No new `WorkflowEvent` variant, no patch, no migration and
+  no SQL.
+
+  Tests: `tests/agent_reversibility.rs` module `compensate`, starting with
+  `a_redispatch_after_the_inverse_landed_is_in_doubt_and_the_inverse_ran_once`;
+  `reversibility/compensate_tests.rs`; `tests/engine_activities.rs`; and the
+  V20 theorems in `formal/verus/src/agent_reversibility.rs`.
+- **Agents** (implemented): Fence remote targets with `VersionCas` and `KeyedCreate` — see issue #3039. Part of epic #2972, phase 3 ("compensation"). Record sections 4, 5.4, 7 and 8 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **The fence branch (O16).** The kernel adds `fence_step`, `fence_guard`
+  and `fence_status`. A compensation reads the target and branches:
+
+  - at the post-call version, it restores or deletes, guarded by
+    `If-Match post_version`, and reports `Restored`;
+  - at the pre-call state, it makes a fencing write guarded by that state,
+    and reports `Fenced`. For `VersionCas` that is a no-op write with
+    `If-Match v0`. For `KeyedCreate` it is a tombstone at the key name with
+    `If-Absent`;
+  - elsewhere, it writes nothing and reports `Conflict`.
+
+  A guard that fails between the read and the write also gives
+  `Conflict`. So a restore never overwrites a concurrent write (R25). A
+  `KeyedCreate` delete keeps the name reserved, so a late create fails.
+
+  **Tool helper.** `reversibility::plan_fence(token, before, current)`
+  returns a `FencePlan` with the step, the guard and `status(landed)`. It
+  returns `None` for a token with no remote fence.
+
+  **Remote targets are `Clean` only with a fence.** `kernel::remote_fence`
+  holds only for `VersionCas` and `KeyedCreate`. `kernel::fenced_class`
+  caps a `Clean` class at `Residue` without one. The capture activity
+  applies it before it records the capture. A fence counts only with its
+  predicate on the forward: `If-Match` for `VersionCas`, and `If-Absent` at
+  a name that holds the forward key for `KeyedCreate`. Each other claim
+  records `Fence::None`. The `Fence` doc lists the non-fences: a key dedupe
+  with no pre-emption, a content-hash `ETag`, a delete by id, a harness-side
+  tombstone and any MCP server claim.
+
+  **Verus (V18).** `formal/verus/src/agent_reversibility.rs` proves that the
+  branch restores or deletes only at the post-call version and bumps only
+  at `v0`. A write between the read and the write never gets overwritten.
+  In every branch the write counter ends above `v0`, so a late forward
+  never lands. `fenced_class` never raises a class.
+
+  **Determinism.** The capture runs only in a run that passed the
+  `agent_reversibility_compensation` patch. A run that does not opt in
+  records the same bytes. No `WorkflowEvent` variant, no migration and no
+  SQL are new.
+- **Agents** (implemented): Add the conformance kit of the remote fences — see issue #3040. Part of epic #2972, phase 3 ("compensation"). Record sections 5.4 and 9 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **Declared fence.** `Tool::fence` declares the remote fence of a tool. The
+  default is `Fence::None`. The capture activity accepts a claimed fence only
+  when it equals the declared one. A claim of another fence records no fence,
+  so a `Clean` capture records `Residue`.
+
+  **The kit.** `reversibility::conformance` proves that the target of a tool
+  enforces its fence atomically. A tool gives a `FenceCase` with
+  `Tool::fence_case`. The case builds a fresh tool over a `FenceTarget`,
+  which another writer can change during each call. `conformance::check`
+  runs five scenarios through the capture, effect and compensate paths of
+  the harness:
+
+  - a forward after a concurrent write fails and writes nothing (R24);
+  - a concurrent write inside the forward makes it fail, and it writes
+    nothing;
+  - an undo after a concurrent write gives `Conflict` and keeps the bytes of
+    the other writer (R25);
+  - a concurrent write inside the undo makes it give `Conflict`;
+  - after a `Restored` undo, the same forward fails (V18).
+
+  A fixture that skips the atomic check fails one scenario, and the error
+  names it. `conformance::check_each` runs the kit for each tool of a list
+  that declares a remote fence.
+
+  **Startup lint.** The lint adds `Finding::NoFenceCase` (code
+  `no_fence_case`, a warning) for a tool that declares a remote fence and
+  gives no case. Startup never fails.
+
+  **Upgrade.** `Tool` gains two methods with defaults, so no app tool breaks.
+  A tool whose capture claims `VersionCas` or `KeyedCreate` must now declare
+  it with `Tool::fence`, or the capture records no fence. `Finding` gains a
+  variant, so an exhaustive match of it must add `NoFenceCase`.
+
+  **Determinism.** No patch, `WorkflowEvent` variant, migration or SQL is new.
+  A run that does not opt in records the same bytes.
+- **Agents** (implemented): Fold the compensation registry and undo a live run with `tool_undo` — see issue #3041. Part of epic #2972, phase 3 ("compensation"). Record sections 5.4 and 7 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **The registry.** A run that passed the patch
+  `agent_reversibility_compensation` folds a registry from its recorded
+  outcomes. Each outcome that holds an undo token adds one entry, with refs
+  only: the round, the position, the call id, the step and the unit. Each
+  recorded compensation status folds into its entry with
+  `kernel::fold_token`, so a settled token never compensates again. Replay
+  rebuilds the registry from history. The registry does not use `Saga`.
+
+  **The triggers.**
+
+  - A person sends `tool_undo:{round}:{position}:{call_id}` with an
+    `UndoRequest` payload. The run reads the undo signal of each entry
+    before each turn. The `undo` answer routes of #3045 deliver it. Until
+    then an embedder sends it through the engine.
+  - The end of a probe (`task.probe`) and of a draw (`task.draw`)
+    compensates each open token of the tree.
+  - A cancel alone compensates nothing.
+
+  **The pass (V22).** An undo covers the suffix from the newest entry back
+  to the named step. It runs newest first, one `agent_tool_compensate` for
+  each open token, and stops at the first status that is not a success.
+  The kernel adds `compensated`, `Pass`, `pass_step`, `pass_runs` and
+  `undo_allowed`. Only `Restored`, `AlreadyRestored`, `Fenced` and
+  `NotLanded` are a success. The undo needs the unit of the named step to
+  be open. After a pivot, or in a later unit, the workflow refuses the whole
+  undo with `Refused { code: "unit_committed" }`, and no inverse runs. A
+  token with no `valid_until` gives `Expired` and runs nothing. A failed
+  activity reads as `InDoubt`.
+
+  **The note.** After a live undo, the workflow appends a fixed-text user
+  message to the transcript before the next turn. It starts with
+  `reversibility::UNDO_NOTE_HEAD`, names each call that the undo reached
+  with its status, and names at most 16 calls one by one. It holds no
+  requester text, no tool text and no code that is not fixed.
+
+  While the class clamp holds (until #3052), an app tool with a token is a
+  pivot, so its undo gets `unit_committed`. The compensate reads the
+  forward call through the source reader of #3046. Until then a live undo
+  gives `undo_source_missing`, the token stays open, and the pass stops.
+
+  An evaluation stubs `agent_tool_compensate` with `undo_source_missing`.
+  A run that does not opt in records the same bytes and reads no undo
+  signal. No new `WorkflowEvent` variant, no new patch, no migration and no
+  SQL.
+
+  Tests: `tests/agent_reversibility.rs` module `live_undo`, starting with
+  `the_note_reaches_the_model_before_the_next_turn`;
+  `reversibility/registry_tests.rs` (the suffix, the stop at a failure,
+  `unit_committed` after a memory write, the probe end, the fork end and a
+  cancel); `reversibility/registry.rs`; the kernel `pass_tests`; and the V22
+  theorems in `formal/verus/src/agent_reversibility.rs`.
+- **Agents** (implemented): Compensate an unknown outcome only on proof of presence by key — see issue #3042. Part of epic #2972, phase 3 ("compensation"). Record sections 5.4 and 7 of `docs/design/DESIGN-2972-3-compensation.md`. A zombie forward can land after a readback (R7), so a reconcile now proves presence or absence by key before its answer counts.
+
+  **Placement.** `Tool::key_placement` declares a `KeyPlacement`:
+  `ClientAssignedName`, `RemoteKeyLookup` or `Metadata {
+  strongly_consistent }`. The default is `None`. An unknown kind decodes to
+  the catch-all `Unknown`, which reads as no placement.
+
+  **The capture reaches the reconcile.** `ReconcileRequest.capture` carries
+  the recorded capture of the call, and `Tool::reconcile` now receives it.
+  `ToolContext::fence_key` gives the `ah1x-` key for the fencing write of a
+  reconcile.
+
+  **The `IfPresent` rule (V19).** It binds a call with a capture or an undo
+  intent. Each other call keeps the phase 2 contract.
+
+  - `NotLanded` stays only under a strong lookup at the pre-call state.
+    Name that state with `Reconciled::with_absence(Absence::at_version(v0))`
+    or `Absence::name_absent(name)`. An eventually consistent placement, no
+    placement and another state give `Unknowable`.
+  - A token of a `Landed` compensates only with a proof by key:
+    `Reconciled::with_presence(Presence::key_name(name))`, or
+    `Presence::key_stamp(key, version)` at the post-call version. The token
+    must name the forward key. Else the output stays, the token goes, and
+    the call is P.
+  - The recorded reconcile result holds the kept token, so the registry
+    adds an entry for the call.
+
+  **Readback.** A compensation that gives `NotLanded` for a token with no
+  remote fence queues one readback. The run waits one durable timer of
+  `2 × tool_timeout + slack` (1260 s) before it ends, then compensates the
+  call again. A late landing is restored. Any other status logs a warning
+  for a person.
+
+  **Kernel and proofs.** The kernel adds `Lookup`, `Provenance`,
+  `strong_lookup`, `key_proved`, `kept_verdict`, `if_present` and
+  `readback_due`. Verus proves V19 in
+  `formal/verus/src/agent_reversibility.rs`.
+
+  **Compatibility.**
+
+  - `Reconciled::Landed` gains `presence` and `Reconciled::NotLanded` gains
+    `absence`. Both variants are `#[non_exhaustive]`, so code outside the
+    crate that matches them with `..` keeps working.
+  - A phase 2 worker refuses a reconcile request with a capture, so that
+    call stays unresolved. Drain the old workers first.
+  - A run that does not opt in records the same bytes. No `WorkflowEvent`
+    variant, migration or SQL is new.
+- **Agents** (implemented): Undo a suffix of workspace calls with one guarded head move — see issue #3043. Part of epic #2972, phase 3 ("compensation"). Record sections 5.4 and 7 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **Workspace links.** In a run that passed the
+  `agent_reversibility_compensation` patch, a call that moves the workspace
+  head joins the compensation registry. Its link holds the head before the
+  call and the head after it, both from history. The call gets no token and
+  no capture, and no new value is recorded.
+
+  **One head move.** A live `tool_undo` walks the links of its suffix newest
+  first. The newest link must end at the head, and each older link must end
+  where the next one starts. The head then moves once, to the head before the
+  oldest link of the suffix. That can be the head at the op start, of an
+  older generation. No activity runs. A link that does not chain gives
+  `Refused { code: "not_tail" }` (`reversibility::NOT_TAIL`), and the head
+  stays. An undo of a call that is not the newest never restores that call
+  alone.
+
+  **The window ends at `retain`.** A workspace token takes no clock. The
+  `retain` at the end of a durable op ends each open workspace token of the
+  op. A later undo of one gets `Expired`. The new field
+  `AgentState::expired_undos` keeps the names, up to 256. It is skipped when
+  empty, so a run that does not opt in records the same bytes.
+
+  **Model.** `formal/tla/AgentWorkspaceRetention.tla` gets the actions
+  `Begin`, `Write`, `Undo` and `End` and the invariant `BeforeImagesPresent`.
+  No `retain` or `reset` attempt, a stale one included, deletes the
+  before-image of a live token. Two configs join `formal/tla/models.txt`:
+  `AgentWorkspaceRetentionTokenOutlivesRetain.cfg` shows that a token that
+  outlives its `retain` loses its before-image, and
+  `AgentWorkspaceRetentionRestoreReach.cfg` shows that an undo reaches the
+  op-start head.
+
+  No `WorkflowEvent` variant, no migration and no SQL are new.
+- **Agents** (implemented): Undo each Clean built-in through harness history — see issue #3044. Part of epic #2972, phase 3 ("compensation"). Record section 5.4 of `docs/design/DESIGN-2972-3-compensation.md` and section 5.4 of `docs/design/DESIGN-2972-0-types.md`.
+
+  **Harness-held undo.** In a run that passed the
+  `agent_reversibility_compensation` patch, `schedule_followup`,
+  `save_progress`, state memory and an inline `delegate` join the
+  compensation registry. The workflow keeps the state that the call changes,
+  as it was before the call. A live `tool_undo` puts it back in workflow
+  code. The fence is `Fence::HarnessHistory`. No activity runs, and no new
+  value is recorded, so a run with no undo replays byte-identically.
+
+  **Inline delegation.** The entry of a delegation comes before the entries
+  of its child. An undo of the delegation runs over each child call, newest
+  first, and each child call reads `AlreadyRestored`. A child reads only its
+  own entries, so it never restores the state of its parent.
+
+  **A second undo.** An entry with no token that settled with a success
+  reads back `AlreadyRestored`. That covers the held undos and the workspace
+  links of #3043.
+
+  **Windows.** A follow-up that started settles its open booking entries
+  with `Expired`. The end of a durable op adds the names of its open held
+  undos to `AgentState::expired_undos`, so the next op answers them with
+  `Expired`. The no-network microVM sandbox keeps its workspace link undo.
+
+  No `WorkflowEvent` variant, no migration and no SQL are new.
+- **Agents** (implemented): Undo answer routes — see issue #3045. Part of epic #2972, phase 3 ("compensation"). A live run reads a `tool_undo:` signal before its next turn (issue #3041). That prefix is reserved, so no generic signal ingress delivers it. This change adds the routes that deliver it, under the reserved signal namespace of hub section
+  1.6. Record section 5.4 of `docs/design/DESIGN-2972-3-compensation.md`
+  holds the rules.
+
+  - `AnswerKind::Undo` has the route segment `undo` and accepts `tool_undo:`
+    only. No answer kind accepts `undo_request:`.
+  - New routes, on Postgres and on SQLite:
+    `POST /workflows/{id}/agent-answers/undo/{signal_name}` and
+    `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}`.
+    `audit::AGENT_ANSWER_ROUTES` now holds ten routes.
+  - Each route takes `require_admin` as a route layer, so it needs the answer
+    grant. A `mutate` token and a role that names only the approval routes
+    get `403`.
+  - The route decodes an `UndoRequest` and sets `requested_by` to the audit
+    actor, over any value that the client sent. A body that does not decode
+    gets `400` `undecodable_answer`. A name of another kind gets `400`
+    `answer_kind_mismatch`. That includes an `undo_request:` name, on the
+    `undo` route and on the `authorization` route.
+  - Each request writes one `workflow.agent_answer` audit row, as the other
+    answer routes do.
+  - `harvest agents answer` takes the kind `undo`. The workflow detail page
+    of Vantage has an "Undo call" button. The API contract and both OpenAPI
+    documents list the routes.
+
+  `AnswerKind` gained a variant, so an exhaustive match of it in app code
+  fails to compile until it handles `Undo`.
+
+  No migration, no new `WorkflowEvent` variant and no new recorded byte. A
+  run with no opt-in ignores a `tool_undo:` signal, as before.
+
+  Tests: `tests/reserved_signal_namespaces/undo.rs` proves the grant, the
+  `400` cases and the actor stamp on Postgres. It also runs an agent whose
+  forged `tool_undo` on each generic route gets `403` and reaches no
+  registry, and whose route undo reaches the registry before the next turn.
+  `tests/custom_roles.rs` proves the role grant.
+  `tests/sqlite_plugin/reserved_parity.rs` proves the routes on SQLite, and
+  `tests/sqlite_plugin/builtin_undo.rs` restores a state memory edit of a
+  durable agent through the route.
+- **Agents** (implemented): Read the source of an undo token through the sealed `UndoSource` — see issue #3046. Part of epic #2972, phase 3 ("compensation"). Record sections 4, 5.4 and 11 (question 12) of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **The reader.** `agent_tool_compensate` now reads the recorded forward
+  call of a token through `reversibility::UndoSource`. The trait is sealed:
+  only `postgres::Sources` and `sqlite::Sources` implement it, over their
+  refine reads. No query is new. Install one with the new
+  `AgentHarness::undo_source`. Without one, each compensation still gives
+  `Refused { code: "undo_source_missing" }`, and the token stays open.
+
+  **Erasure (R26).** The reader walks the parent chain from the run of the
+  call to the root. A tombstone in any run of the chain gives `Erased`,
+  before any payload is decoded. Erasure reaches only children on the same
+  shard, so the walk covers a child on another shard too.
+
+  **Statuses.**
+
+  - A ref outside the tree of the root gives `not_in_tree`.
+  - A missing run, or a history that retention deleted, gives `Expired`.
+  - A failed read gives `source_unreadable`, and the token stays open. A
+    Postgres reader with the wrong codecs fails closed this way. A SQLite
+    database in memory has no file, so it cannot serve undo.
+  - A ref with no recorded token gives the new code `no_token`.
+  - A ref that matches tokens of two runs gives the new code
+    `call_ambiguous`. An inline delegate can repeat the step and call id of
+    its parent.
+  - After an earlier start, a status that leaves the token open gives
+    `InDoubt`. The earlier start may have run the inverse.
+
+  The read keeps the cancel grace of its attempt. The reader finds a token
+  in an `agent_tool_effect` result, and in an `agent_tool_reconcile` result
+  that the `IfPresent` rule kept.
+
+  `holds_tombstone` moved from the eval module to `reversibility`, so the
+  compensator and `eval::task_of` share one predicate.
+
+  No new `WorkflowEvent` variant, no patch, no migration and no SQL. A run
+  that does not opt in records the same bytes.
+
+  Tests: `reversibility/source_tests.rs`; `tests/agent_reversibility.rs`
+  module `undo_source`; `tests/agent_reversibility_postgres.rs`, starting
+  with `an_erased_postgres_source_gives_erased_with_no_decode`; and the
+  registry tests, which now read through `sqlite::Sources`.
+- **Agents** (implemented): Expire and discard remote before-images on compensation and erasure — see issue #3047. Part of epic #2972, phase 3 ("compensation"). Record sections 5.4 and 6 of `docs/design/DESIGN-2972-3-compensation.md`. A `Remote` before-image is a copy of payload data outside Harvest, so erasure must reach it.
+
+  **The undo window (#3033).** No other ticket built it, so this one does.
+  `DEFAULT_UNDO_WINDOW` (24 h), `MAX_UNDO_WINDOW` (720 h) and
+  `AgentHarness::undo_window` ship. The capture gives the tool
+  `ctx.undo_deadline`. The effect and the reconcile clamp each token to the
+  lower of the tool bound and their clock plus W, through the new kernel
+  function `undo_valid_until`. A window of zero keeps no token.
+
+  **Expiry.** The capture refuses a copy that expires after the deadline,
+  or has no expiry, as `capture_late_expiry`, and deletes it. A token whose
+  copy outlives its `valid_until` is dropped with the new
+  `Violation::LateExpiry`. A copy from a tool that cannot delete it caps the
+  class at `Residue`.
+
+  **Discard.** `Tool::discards_before_image` and
+  `Tool::discard_before_image` are new provided methods. The default
+  refuses. The harness deletes a copy under the context of the recorded
+  call when it refuses the capture, drops the token, or settles the token by
+  a compensation, on both backends. Each delete keeps the cancel grace, at
+  most `DISCARD_TIMEOUT` (30 s). An expired copy is skipped.
+
+  **Erasure hook.** The engine adds `erase::ErasureHook` and
+  `register_erasure_hook`. The three Postgres erase entry points run each
+  hook for each execution node, before the tombstone, inside the erase
+  transaction. The hook gets the connection and the execution id only. A
+  copy that a hook cannot delete is an `EraseFailure` of its node, and so
+  is a history or an activity that does not decode. A hook error, such as a
+  failed read, fails the whole erasure. `postgres::Discards` is the agent hook. It
+  reads the history through the erase connection and deletes each recorded
+  copy. Register it in each process that serves the erase route.
+
+  **Kernel and proof.** `undo_valid_until` and `remote_expiry_kept` are
+  mirrored in `formal/verus/src/agent_reversibility.rs` (V24). The clamp
+  never raises a tool bound, and the window bounds the life of each kept
+  copy.
+
+  No migration, no new query and no new `WorkflowEvent` variant. A run that
+  does not opt in records the same bytes. `harvest_events` gains no writer:
+  the hook reads before the erasure writes.
+
+  Tests: `reversibility/discard_tests.rs` and `kernel.rs` `window_tests`;
+  `tests/agent_reversibility.rs` mod `remote_copy`;
+  `tests/agent_reversibility_postgres.rs`
+  `a_postgres_erasure_discards_the_remote_image`; and
+  `tests/integration/erasure_hook_db_tests.rs` in the engine.
+- **Agents** (implemented): Serialize post-terminal undo in one `agent_compensation` run per tree — see issue #3048. Part of epic #2972, phase 3 ("compensation"). Record sections 4, 5.4, 6, 7 and 8 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **The workflow.** `agent_compensation` ships under the reserved name of
+  #2979. One run serves one tree, under the business id
+  `agent_compensation:<root>` (O18). `postgres::undo_tree` and
+  `sqlite::undo_tree` send a `TreeUndoRequest` through signal-with-start
+  with `AllowDuplicate`, so concurrent requests attach to one run. The
+  post-terminal route of #3049 calls the same helper. The search attribute
+  `agent_compensation_of` names the root. Input, history and report hold
+  refs, statuses and timestamps only.
+
+  **Admission (V21).** The new activity `agent_compensation_admit` reads
+  the tree through the sealed undo source. It refuses a root that still
+  runs, a root that continued as new or moved shards, and a durable agent.
+  It admits only a token of a unit that stayed open to the end of its run,
+  with a bound after the clock. The source run names those tokens in the
+  new field `AgentReport.open_undos`. A run with no report admits nothing.
+  The admission folds the statuses of every earlier run of the tree, so a
+  restart compensates no token twice. A compensate that failed for good
+  reads `InDoubt`.
+
+  **The window (#3033).** The run waits on `undo_request:tree` up to the
+  latest admitted bound. At the close the new activity
+  `agent_compensation_close` deletes the remote copies of each open call,
+  and the run records `Expired` for it. After 64 compensations the run
+  continues as new and carries its fold.
+
+  **Engine.** `execution::list_runs_by_workflow_id` lists the runs of one
+  business id. It is index-backed and has a Ledger profile. SQLite pages
+  the existing execution list.
+
+  **Kernel and proof.** `kernel::root_undoable` and
+  `kernel::token_undoable` are mirrored in
+  `formal/verus/src/agent_reversibility.rs` (V21).
+
+  **Breaking.** A struct literal of `AgentReport` must add
+  `open_undos: Vec::new()`, or use `..`. A run with no opt-in records the
+  same bytes: the field is empty and not serialized. No migration and no
+  new `WorkflowEvent` variant.
+
+  Tests: `tests/agent_reversibility.rs` mods `compensation_run` and
+  `remote_copy`; `reversibility/compensation_tests.rs`;
+  `tests/agent_reversibility_postgres.rs`.
+- **Agents** (implemented): Post-terminal undo route — see issue #3049. Part of epic #2972, phase 3 ("compensation"). The `agent_compensation` workflow undoes calls of a run tree after its root ended (issue #3048). Its type and the `undo_request:` prefix are reserved, so no generic route reaches it. This change adds the management API route that starts it. Record section 5.4 of `docs/design/DESIGN-2972-3-compensation.md` holds the rules.
+
+  - New route, on Postgres and on SQLite:
+    `POST /workflows/{id}/agent-compensation`. The id is the root execution,
+    and the body is a `TreeUndoRequest`. `audit::AGENT_COMPENSATION_ROUTE`
+    names it.
+  - The route is `Mutating`, in `audit::ADMIN_SCOPE_ROUTES`, and takes the
+    admin gate as a route layer. So it needs the answer grant. A `mutate`
+    token and the `harvest-operator` role get `403`. A custom role that names
+    the route passes.
+  - The route calls signal-with-start with `allow_duplicate`, the business id
+    `agent_compensation:{root}` and the signal `undo_request:tree`. A request
+    attaches to the run in flight with `200`, or starts a fresh run with
+    `201`.
+  - The route sets `requested_by` to the audit actor, over any value that the
+    client sent. Each request writes one `workflow.agent_answer` audit row.
+  - A body that does not decode gets `400` `undecodable_answer`. A body that
+    names no valid call gets `400` `invalid_undo_request`. An unknown root
+    gets `404`. A child run gets `400` `not_root`.
+  - `reversibility::tree_request_refusal` and `reversibility::NOT_ROOT` are
+    new public items of `autumn-harvest-agent`.
+  - The API contract and both OpenAPI documents list the route.
+
+  Fix of #3048: the admission of `agent_compensation` accepted a child run as
+  the root. A second compensation run of one tree holds a second fold, so a
+  token could compensate twice. The admission now refuses such a root with
+  the open code `not_root`, and each token stays open.
+
+  The Postgres generic signal-with-start handler now calls an inner
+  function past its reserved-type check. Its behaviour does not change.
+
+  No migration, no new `WorkflowEvent` variant, no new SQL and no new
+  recorded byte. A run with no opt-in records nothing new.
+
+  Tests: `tests/reserved_signal_namespaces/compensation.rs` proves the grant,
+  the `400` and `404` cases, one run per tree, the actor stamp and the audit
+  rows on Postgres. A generic forge of the type or the signal gets `403`. A
+  fork and a rerun of a live compensation run get `403`
+  `reserved_workflow_type`. `tests/custom_roles.rs` and
+  `tests/sqlite_plugin/auth_parity.rs` prove the role grant.
+  `tests/sqlite_plugin/reserved_parity.rs` starts a compensation on SQLite.
+- **Agents** (implemented): Connect waits of a compensation — see issue #3050. Part of epic #2972, phase 3 ("compensation"). An inverse can need the end user to connect an account. Record section 5.4 of `docs/design/DESIGN-2972-3-compensation.md` holds the rules ("As built (#3050)").
+
+  - The inverse runs under the recorded principal of the forward call. The
+    input of `agent_tool_compensate` holds refs only and refuses an unknown
+    field, so a client cannot choose the principal or the signal.
+  - A live run that can wait, and a post-terminal undo that a person asked
+    for, park on `undo_authorization:{exec}:{step}:{call_id}:{wait}`. The
+    harness sends one `AuthorizationNotice` to the end user of the forward
+    call, for the run that waits. The `authorization` answer route resumes
+    the wait. `Connected` runs the inverse again on a new activity.
+  - A probe, an unattended run and an `undo_tree` call with no
+    `requested_by` record `NeedsAuthorization`, log it at `warn` and leave the
+    token open. So does any other end of a wait. No route is new.
+  - New public items of `autumn-harvest-agent`: `reversibility::UndoPark`,
+    `reversibility::undo_authorization_name`,
+    `CompensateRequest::park` with `CompensateRequest::with_park`,
+    `Compensated::parked` (a field and a constructor) and
+    `CompensationInput::attended`. Each new field takes a serde default and
+    writes no bytes when empty.
+  - The connect wait of a forward call now waits through the shared
+    `await_answer`. Its recorded commands do not change.
+
+  No migration, no new `WorkflowEvent` variant, no new SQL and no new patch.
+  A run with no opt-in records nothing new. An opted-in run records the new
+  `park` field only on an attended compensate, behind the
+  `agent_reversibility_compensation` patch. The compensation history holds no
+  request and no end user.
+
+  Tests: `reversibility/authorization_tests.rs` runs the workflow waits on
+  SQLite. A live undo waits and restores after `Connected`, and a declined
+  wait records `NeedsAuthorization`. A probe end records it with no notice. A
+  post-terminal undo with an actor waits, and one with no actor leaves the
+  token open for a later request. Each run replays strictly.
+  `tests/agent_reversibility.rs` mod `undo_authorization` runs the activity
+  against a real forward call of an app tool, and refuses a request that
+  names a principal. `tests/sqlite_plugin/reserved_parity.rs` proves that a
+  forged `Connected` gets `403` and that the `authorization` route resumes a
+  parked run.
+- **Agents** (implemented): Compensate memory edits and swarm claims under their legacy keys — see issue #3051. Part of epic #2972, phase 3 ("compensation"). Record sections 5.2 and 5.5 of `docs/design/DESIGN-2972-3-compensation.md`.
+
+  **Memory.** The memory store tool returns an undo token from the
+  `agent_tool_effect` activity. A tracked edit stamps its legacy
+  `EditKey` on the entry that it writes, in the new field
+  `MemoryBlock::writers`. The undo of an `add` removes only that entry. An
+  `add` of text that is already there returns `Inverse::Discard`, and its
+  undo is `AlreadyRestored`. The undo of a `replace` or a `remove` restores
+  the old text with its flow labels and its place. After a clear it gives
+  `Conflict`, so it never brings back erased text. The store applies each
+  undo once for its undo key.
+
+  **Store API.** `MemoryStore` gains `compensates`, `apply_tracked` and
+  `undo_edit`, each with a safe default. The in-memory, SQLite and Postgres
+  stores implement them. `MemoryBlock` gains a public field, so a struct
+  literal of it outside the crate breaks. Use `MemoryBlock::new`.
+
+  **Swarm.** `swarm_claim` compensates by a release at its claimed epoch, as
+  the member of the forward session. A claim of an item that the member
+  already held returns `Inverse::Discard`, so its undo keeps the older
+  claim.
+
+  **Harness.** `agent_tool_compensate` no longer refuses a workspace tool
+  that compensates. Its token covers its target outside the workspace, and
+  the registry undoes its files by a head move.
+
+  A re-run matches its write by the legacy key. A re-run that cannot tell
+  what the first run changed keeps no token. The class clamp still holds,
+  so both tools stay P or R in a unit until it lifts. No `WorkflowEvent`
+  variant, no migration and no SQL are new. A run with no opt-in runs the
+  plain call and writes the same bytes.
+- **Agents** (implemented): Lift the class clamp and close the phase 3 gate — see issue #3052. Part of epic #2972, phase 3 ("compensation"). Record sections 1, 5.5, 7, 8 and 10 of `docs/design/DESIGN-2972-3-compensation.md`, and hub sections 1.1 and 6.2 of `docs/design/DESIGN-2972.md`.
+
+  **The lift.** Until now the harness read each class below `Irreversible`
+  as `Irreversible`, unless its basis was `HarnessVerified`. In an `Enforce`
+  run that passed the `agent_reversibility_compensation` patch, on a worker
+  whose undo window is above zero, a class below `Irreversible` now counts
+  when the harness holds the undo or the tool returns `true` from
+  `compensates()`.
+  Such a call is a C step. A C step with no token is a violation, so the unit
+  commits or breaches and the tool is demoted.
+
+  **`Shadow` only records.** A `Shadow` run asks the phase 3 patch in the
+  same place, but no phase 3 command acts in it (`RevRun::acts`). It
+  schedules no capture, so a failed capture refuses nothing. Each call takes
+  the plain path of phase 2, with no precondition and no undo intent, so it
+  mints no token. The run keeps no registry, so end compensation, the
+  readback and a live `tool_undo` never act. Its classes keep the clamp, so
+  the lift adds no R19 violation and no demotion, and its counters equal
+  those of phase 2. Phase 3 is not on `trunk-dev` and not in a release. So a
+  history that a `Shadow` run of this branch recorded with a phase 3
+  activity needs no versioning patch.
+
+  **R19.** A tool that declares a class below `Irreversible` and does not
+  compensate still reads as `Irreversible`. A call of it that runs with no
+  token is now a violation in a lifted run. A read and a trusted R call claim
+  no undo. `FnTool` has no `compensates` setter, so declare `Irreversible` on
+  an `FnTool` that writes.
+
+  **Built-ins.** The memory store tool on a store that compensates, and
+  `swarm_claim`, now read as `Residue` and C. A live undo of either now
+  compensates, where it got `unit_committed` before. The #2992 exemption of
+  the marked built-ins holds: the declaration table test pins each lifted
+  row.
+
+  **Kernel and proofs.** `kernel::lift`, `kernel::accepted_class`,
+  `kernel::harness_verified`, `kernel::rev_at` and `kernel::lifted_role` are
+  new. Verus proves V23 and V24 in `formal/verus/src/agent_reversibility.rs`.
+  Only a precondition that the target enforced lowers the class of a captured
+  call. `declared_class` reads `harness_verified`, and the compensate check
+  reads `rev_at`.
+
+  **Routes.** The phase 3 route walk proves that of the management API routes
+  only the `undo` answer routes and the post-terminal route accept an undo,
+  each under the answer grant. The Postgres route undo test now restores a C
+  step through an installed `postgres::Sources`.
+
+  **Docs.** The new upgrade guide `docs/upgrading/agent-compensation.md`
+  lists the drain, the registrations, the undo source, the lift and each
+  struct literal that breaks. Guide section 29 gains "The lift of the class
+  clamp". The hub phase index marks phase 3 landed.
+
+  A run with no opt-in and a run without the patch record the same bytes as
+  before. No migration, no new query, no new patch and no new
+  `WorkflowEvent` variant.
+
+  **Tests.** `agent_reversibility.rs` mod `lift` holds the failing-first
+  case and both halves of phase 1 row 7. The declaration table test pins
+  the lifted rows. Kernel, fold and workflow unit tests cover `lift`,
+  `accepted_class`, `harness_verified`, `rev_at`, `lifted_role` and the R19
+  fold. The plugin route walk, the Postgres route undo and the SQLite
+  parity suites pass. A TLC run of `AgentWorkspaceRetention.tla` passes.
+
+  **Review fixes (issue #3052).**
+
+  The review of phase 3 found these defects. Each fix has a unit test that
+  failed before it.
+
+  - The fold, the admission and the compensation input key each call on the
+    canonical execution id, so a second spelling never reopens a token.
+  - A compensate that failed or timed out for good records `InDoubt`. The
+    compensation run no longer fails on it.
+  - A `NotLanded` compensate that queues a readback keeps the remote copies.
+    `CompensateRequest.readback_follows` carries that, and it is absent from
+    the bytes when false.
+  - A tool token counts only after the `token_holds` and remote fence checks.
+    A refused token is reported as `Violation::TokenRefused`.
+  - `KeyedCreate` counts only for an `IfAbsent` at the forward key itself.
+  - A compensating tool that `undo_window(ZERO)` clamps claims no undo.
+  - The discard scan keeps the principal of each call.
+  - The plugin route starts the compensation run on the queue of the root.
+  - The compensation run drains requests that came during its close.
+  - An undo anchors in the open unit only.
+  - A reset or fork copy refuses each copied token with `copied_token`.
+  - The agent-compensation route lists its 200, 409 and 429 answers in the
+    OpenAPI spec.
+  - `Shadow` only records under the phase 3 patch. The tests of each acting
+    path run under `Enforce`. V22 is narrowed to one run, with a known limit
+    across runs.
+  - A tracked memory `replace` onto the text of another entry is now
+    refused. The writer key of an entry is held per text, so the edit took
+    the writer of the other entry, and a newest-first undo could report
+    success with an entry left behind.
+  - The undo of a tracked memory `replace` whose old text another entry
+    now holds gives `Conflict`, and the block is unchanged.
+  - The effect activity now records the residue and the irreversible
+    effects that a tool reports. A reported irreversible effect raises the
+    recorded class to `Irreversible`, so the call is no C step. An
+    accepted class from an enforced precondition never lowers that floor.
+  - A post-terminal undo now keeps the remote copies of an unfenced
+    `NotLanded` and reads the target again after a timer of
+    `READBACK_SECS`, as a live undo does. A late landing is compensated
+    inside the undo window.
+
+  No migration, no new query and no new `WorkflowEvent` variant.
+- **Feature** (implemented): Entity SQL refuses blank SQL on every rusqlite version. `entity_sql::run` checks for blank SQL before `prepare`. Blank SQL holds only whitespace, `--` and `/* */` comments, and semicolons. It returns `EntitySqlError::Refused("the SQL holds no statement")`. rusqlite 0.43 returns its own `Error::Empty` for such SQL, which Harvest reported as `EntitySqlError::Sql`. The check makes the refusal the same on rusqlite 0.42 and 0.43, and unblocks Dependabot PR #2790.
+
+  Tests: `an_empty_statement_is_refused` covers block, open-block and mixed
+  comments and lone semicolons. `blank_sql_holds_only_whitespace_comments_and_semicolons`
+  tests the helper, including near-misses such as `- 1` and `; SELECT 1`.
+- **Refactor** (implemented): The wasmtime sandbox is its own crate — see issue #3087. The new `autumn-harvest-wasm` crate holds the sandbox of WASM activities: the engine, the epoch ticker, the module cache, `WasmCapabilities`, `WasmLimits`, the guest ABI and the journaled `harvest::host_call`. It has no database and no engine type, so a host such as San Mateo can run a guest without the engine. `WasmFailure` carries the error-type names and retry classes of `ActivityFailure`.
+
+  The `wasm-activities` feature now depends on the crate. Its public API keeps
+  its names: `WasmModuleStore` wraps the crate engine and adds the trust
+  policy, and each invoke function maps the failure. No `WorkflowEvent`
+  variant and no migration.
+
+  The bounds of a run are pure kernels in `kernel.rs`, and
+  `formal/verus/src/wasm_sandbox.rs` proves them: the deadline ticks, the
+  guest budget, the guest range, the output check before the parse, the
+  output unpack, the host-call admission and the replay of a revoked grant.
+  ADR 0024 records the split.
+- **Feature** (implemented): A parity guard keeps the gaps from growing — see issue #2942. Part of epic #2019. CI now fails when a Postgres feature ships without its SQLite port. Each SQLite gap is in an allow list with its child issue. A list only shrinks. A stale entry fails its test, and `cargo xtask audit parity-gaps --base` fails the `lint` job on a branch that adds an entry.
+
+  - The runtime refusals of workflow, activity and schedule options read one
+    table each. A census destructures each option struct with no `..`, so a
+    new field does not compile until it has a class. An ignored field is a
+    gap. The list is `RUNTIME_GAPS`.
+  - The plugin lists each option that the SQLite build checks. A new refused
+    option must be in `OPTION_GAPS`. The list keys an option by its name, so
+    a new wording of its reason is not a new gap.
+  - A test boots the SQLite plugin and calls each route of the Postgres
+    router. A `501` or a `405` must be in `ROUTE_GAPS`.
+  - The conformance suite runs a scenario for each `#[dag]` feature on both
+    backends. One scenario can cover several features. Each command
+    rejection on SQLite is in `COMMAND_GAPS` or in `POSTGRES_RULES`, the
+    shapes that Postgres also refuses.
+
+  Each allow-list entry and each plugin option refusal cites its child issue.
+
+  The DAG scenarios found one difference. SQLite recorded the queue `""` for
+  a DAG task with no queue, and Postgres records `default`. SQLite now
+  records `default` too.
+
+  This change adds no `WorkflowEvent` variant and no migration.
+
+  Test evidence: the parity tests of `autumn-harvest-sqlite` and of the
+  plugin, `route_parity` in `tests/sqlite_plugin.rs`, the coverage guards of
+  the conformance suite, the DAG scenarios on Postgres 16 and SQLite with
+  `ReplaySucceeded` on both histories, the `empty_queue_tests` unit test, and
+  `cargo xtask audit parity-gaps --self-test`.
+- **Feature** (implemented): Worker sessions run on the SQLite backend — see issue #2935. `ctx.create_session(..)` failed on SQLite: the runtime refused the session fields of `ScheduleActivity` and sealed the run `FAILED` with `UnsupportedFeature`. It now runs, with the same events as Postgres, so a session history replays on the core `WorkflowReplayer`.
+
+  - **Engine.** A new `harvest_sessions` table holds each session, and `harvest_tasks` gains `session_id`, `session_worker_id` and `schedule_to_start_at` (nullable, added on open). The drain runs the reserved acquire, release and drop release in the transaction of their terminal event. It checks each member at its claim. A member runs only on an `ACTIVE` session of this worker with a live lease. It pushes the lease when the drain admits it and again when it completes. A session past its lease holds no slot. A lost host, an expired lease or an ended run breaks the session with the Postgres reason, and its member fails with `SessionBroken`. A full slot cap defers an acquire with no attempt. A deadline past the acquisition timeout records `ActivityTimedOut { ScheduleToStart }`. A drop release leaves a dedicated batch and the last cycle, as on Postgres. A retention purge deletes the session rows of a run with the run. A cancel fails a pending acquire or release with `CancelSealed`.
+  - **API.** `SqliteRuntime::worker_id`, `set_worker_id`, `max_concurrent_sessions`, `set_max_concurrent_sessions` and `session`, and the `SessionRecord` and `SessionState` types. Each open draws a random worker id, as a Postgres worker does. The default has no cap. `0` turns sessions off.
+  - **Core.** The reserved session activity names and `is_reserved_session_activity_name` are public under `autumn_harvest::context`.
+  - **Plugin.** The SQLite driver passes `WorkerConfig::max_concurrent_sessions` to the runtime, so a plugin app keeps the Postgres default (off). It draws one worker id per process, so a fleet that reopens a tenant keeps its sessions.
+  - **Proof.** `formal/verus/src/session_steps.rs` proves the acquire and member steps.
+  - **Docs.** `docs/sqlite-backend.md` gains §9c and drops the gap. The crate README and docs drop it too.
+
+  No new `WorkflowEvent` variant and no Postgres migration.
+
+  Tests: `crates/autumn-harvest-sqlite/tests/integration/worker_sessions.rs` and `worker_session_edges.rs`. It covers pinning, worker ids, the timeout and the slot cap. It also covers a reopen with a new and a fixed id, lease expiry, the run end and drop releases. The edge tests cover the lease push at completion, the slot count, the cancel seal, the attempt of a broken member and a drop release beside a live member or a local activity. Each history replays on the core. The conformance scenario `worker_session` compares Postgres and SQLite. The tests that used a session as a refused feature now use a mutex acquire beside a signal.
+- **Feature** (implemented): Workflow admission options — see issue #2936. `SqliteRuntime::register_workflow` no longer panics on an admission option. `unsupported_workflow_feature` is gone. Each option now runs on SQLite with the Postgres semantics:
+
+  - **`concurrency`.** `concurrency_key` is stamped on the run.
+    `cancel_running` asks the oldest open runs of the key to cancel, with the
+    Postgres reason. The quota does not count a run that the start
+    supersedes.
+  - **`quota`.** Admission counts the active runs and history bytes of the
+    key, and refuses with `SqliteError::QuotaExceeded`. A parent whose child
+    a quota refuses retries after a jittered backoff of 0.5 to 3 s. A held
+    start that a quota refuses at its fire waits 5 s. A schedule slot that a
+    quota refuses stays due. A batch run takes its keys from its first
+    payload. The LLM budget of the key reaches each
+    activity through `ActivityContext`. This backend has no dead letter
+    queue, so `max_dead_letters` never refuses.
+  - **`max_input_bytes`.** The start cap is the larger of the declared and the
+    global caps.
+  - **`debounce`, `batch`, `throttle`.** `SqliteRuntime::admit_start` holds a
+    start in `harvest_debounce`, `harvest_event_batches` or
+    `harvest_start_throttle`. Pass 0 of each drive fires due rows. The next
+    wake includes their deadlines. `pending_starts` lists the held rows.
+    `start_workflow` refuses a deferrable start with
+    `SqliteError::DeferrableStart`. A signal-with-start that creates a
+    debounced run is refused too. The outbox relay starts at once, as on
+    Postgres. Two options that apply to one input are refused with the
+    Postgres messages, and so is a batch outside the Postgres bounds.
+    `register_workflow` panics on a zero concurrency limit or a throttle that
+    can never admit, as the Postgres build refuses them.
+
+  The plugin start route answers `202` for a held start and the flat `429`
+  body for a quota refusal, as on Postgres. `HarvestSqlite::admit` gives an
+  embedder the same admission.
+
+  The SQLite plugin serves the admission admin routes with the Postgres
+  bodies: `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`,
+  `/admin/quotas` and `/batches/pending`. `GET`, `POST` and `DELETE
+  /admin/start-throttle/{workflow_name}/override` set, clear and read a TTL
+  override of a static throttle. `SqliteRuntime::set_throttle_override` and
+  `clear_throttle_override` give an embedder the same override, and
+  `SqliteReader` gives the views. The route parity guard no longer lists a
+  gap of this issue.
+
+  **Invariants.** No new `WorkflowEvent` variant. `harvest_events` stays
+  append-only. The SQLite schema adds four tables, two key columns and their
+  partial indexes. The runtime parity guard classes each admission field as
+  honored.
+
+  **Tests.** `crates/autumn-harvest-sqlite/tests/integration/admission/` has
+  a test file per option. Each one mirrors its Postgres test, and each new
+  history replays with `ReplaySucceeded` on `WorkflowReplayer`.
+  `tests/sqlite_plugin/admission_parity.rs` covers the HTTP answers and the
+  admin routes. The
+  planning record is [`DESIGN-2936.md`](design/DESIGN-2936.md).
+- **Performance** (implemented): An agent model turn with no prefix moves its window. `AgentHarness::window` cloned the messages of a turn with no `PrefixRef` into the window, then dropped the originals. It now moves them. With a prefix, it moves the added messages onto the held window. The window and its digest stay the same. No behavior, event or API change.
+
+  Measured by `agent_model_turn_profile` at T=200: the `full` total falls from
+  179,170,220 to 98,613,866 instructions (-44.96%), and its `model_turn` body
+  by 72.21% (callgrind). `dhat` allocations fall from 330,070 to 169,870 blocks
+  (-48.54%) and from 79,109,130 to 40,645,730 bytes (-48.62%). `delta` moves by
+  -0.13%. See `docs/performance-agent-window-move.md`.
+- **Performance** (implemented): `ClaudeModel` keys each answer from the hash of its request body. After each response, `ClaudeModel` keyed the raw turn of the answer. It built the whole context of the request again and hashed all of it, although the body of the same request had just hashed that context. The body now returns its running hash, and the answer key adds only its own blocks. The keys are byte-identical, so a durable `TurnStore` keeps its turns. No behavior, event or API change.
+
+  Measured by `anthropic_tool_loop_profile` (callgrind): T=100 falls from
+  1,644,828,770 to 1,090,699,496 instructions (-33.69%), and T=200 from
+  6,470,950,216 to 4,267,740,901 (-34.05%). `dhat` at T=100: allocations fall
+  from 1,100,152 to 820,170 blocks (-25.45%) and from 226,601,934 to
+  180,934,918 bytes (-20.15%). See `docs/performance-anthropic-answer-key.md`.
+- **Performance** (implemented): `ClaudeModel` moves each message into its request body. `serde_json::json!` takes each value by reference and serializes a copy. The request body of `ClaudeModel` copied each message content, each replayed raw turn and the whole message list that way, then dropped the originals. The body now moves each owned `Value` in place. The JSON text of the body and the turn keys are the same. No behavior, event or API change.
+
+  Measured by `anthropic_tool_loop_profile` (callgrind): T=100 falls from
+  1,089,823,891 to 831,729,623 instructions (-23.68%), and T=200 from
+  4,268,002,573 to 3,234,047,887 (-24.23%). `dhat` at T=100: allocations fall
+  from 820,165 to 350,466 blocks (-57.27%) and from 180,852,998 to 102,327,803
+  bytes (-43.42%). See `docs/performance-anthropic-body-copy.md`.
+- **Performance** (implemented): `ClaudeModel` hashes the context of a request once. A request of `ClaudeModel` replays each earlier raw turn by its turn key. It hashed the whole context again for each earlier assistant turn, through a `Value` copy and a `String`. So a tool loop of T turns cost O(T³). A request now keeps one running SHA-256 of its context, and each key adds only its own blocks. The keys are byte-identical, so a durable `TurnStore` keeps its turns. No behavior, event or API change.
+
+  Measured by `anthropic_tool_loop_profile` (callgrind): T=100 falls from
+  18,660,325,405 to 1,649,456,772 instructions (-91.16%), and T=200 from
+  142,774,100,783 to 6,493,318,743 (-95.45%). `dhat` at T=100: allocations fall
+  from 6,711,392 to 1,100,193 blocks (-83.61%) and from 1,758,609,471 to
+  226,954,582 bytes (-87.09%). See `docs/performance-anthropic-turn-key.md`.
+- **Feature** (implemented): DagLeverage::rank skips tasks that lie on no longest path. `DagLeverage::rank` re-ran a full DAG pass for every task. It now computes the longest path through each task once. A task on no longest path keeps the run time when it takes no time, so `rank` reuses the base run time for it. Only tasks on a longest path run the full pass. The result is identical. Callgrind on the new `dag_leverage_profile` harness: 500 tasks 30.3M to 5.93M instructions, 1000 tasks 114.5M to 15.7M. dhat bytes at 500 tasks: 8.88M to 1.55M.
+- **Feature** (implemented): DagSlotScheduler::min_slots starts at the work bound. `min_slots` built the downstream edge lists and a full placement list for every slot count that it probed. It now builds the edge lists once, and builds placements only for the slot count that it returns. The scan starts at `ceil(work / target)` slots, because fewer slots cannot hold the work in time. The result is identical. Callgrind on the new `dag_slot_schedule_profile` harness at 2000 tasks: 90.8M to 15.7M instructions. dhat blocks: 111,390 to 20,223.
+- **Performance** (implemented): A recorded fork compares each decision once per batch. `fork::settle_holds` compared every command of the source and fork decisions again for each held race loser. A batch of K losers compared K × K inputs. It now keeps one verdict per decision pair for the batch. The result is identical.
+
+  Measured by `fork_resolve_profile` (`FORK_RESOLVE_PROFILE_SHAPE=hold`) under
+  callgrind: K=400 235,411,713 → 71,622,081 instructions (-69.6%), K=800
+  915,950,749 → 266,849,911 (-70.9%). See
+  `docs/performance-fork-decision-compare.md`.
+- **Performance** (implemented): A recorded fork indexes its held losers once per batch. `fork::settle_holds` walked the fork and the source histories again for each held race loser. It found the scheduled position, the occurrence, the source position, the decision run and the winner timer state each time. A batch of K losers cost O(K × N). It now finds each answer once per batch, so the hold path is linear in K. The result is identical.
+
+  Measured by `fork_resolve_profile` (`FORK_RESOLVE_PROFILE_SHAPE=hold`) under
+  callgrind: K=400 34,821,283 → 24,306,902 instructions (-30.2%), K=800
+  119,108,546 → 75,099,344 (-36.9%). See
+  `docs/performance-fork-hold-index.md`.
+- **Performance** (implemented): A recorded fork ranks each race once per batch. `fork::settle_holds` walked every sibling of a decision again for each held race loser, to find the winner of its race. A batch of K losers made K × K lookups. It now ranks the siblings of each decision by resolve position once per batch, and answers each loser from that ranking. The result is identical.
+
+  Measured by `fork_resolve_profile` (`FORK_RESOLVE_PROFILE_SHAPE=hold`) under
+  callgrind: K=400 71,660,253 → 34,816,500 instructions (-51.4%), K=800
+  266,973,945 → 119,103,838 (-55.4%). See
+  `docs/performance-fork-race-outcomes.md`.
+- **Performance** (implemented): A recorded fork settles its race losers in quadratic time. `fork::settle_holds` scanned the source history once per sibling of each held race loser. A fork of `race(join_all(K), timer)` or of a cancelled scope cost O(K³) in its decision transaction. It now indexes the source terminals once per batch, so the path is O(K²). The result is identical, and a batch with no held loser builds no index.
+
+  Measured by `fork_resolve_profile` (`FORK_RESOLVE_PROFILE_SHAPE=hold`) under
+  callgrind: K=400 1,331,229,569 → 235,400,337 instructions (-82.3%), K=800
+  9,779,136,088 → 915,729,320 (-90.6%). See
+  `docs/performance-fork-race-winner-index.md`.
+- **Performance** (implemented): The retry budget hashes the activity name once per access. `RetryBudgetRegistry` looked up a bucket with `contains_key` and then `get_mut`. Each `admit` and `commit` hashed the activity name twice. A hit now uses one `get_mut`. Only the first call of a type inserts a key. No behavior, SQL or replay change.
+
+  Measured by `retry_storm_profile` (`RS_MODE=budget`) under callgrind:
+  7,505,782,398 → 6,341,417,854 instructions (-15.5%). The no-budget run is
+  unchanged at 209,231,862.
+- **Performance** (implemented): `ShapeCensus::judge` finds the dominant shape without copying every path. `ShapeCensus::judge` called `dominant()`. That call built a `ShapeSummary` for every distinct shape, copied each path and sorted the list, only to read the first entry. `judge` now scans the shapes once and copies no path. The result is the same: the first shape in shape order with the highest count. No `WorkflowEvent` variant, no SQL and no replay impact.
+
+  Measured by `shape_census_profile` under valgrind: instructions
+  1,397,239,460 → 756,894,211 (-45.8%). Allocation blocks 691,543 → 87,543
+  (-87.3%). Bytes 1,551,803,022 → 35,003,022 (-97.7%).
+  See `docs/performance-shape-census.md`.
+- **Performance** (implemented): The SQLite run reclaim probes before its `UPDATE`. Each `SqliteRuntime` drive cycle reclaims the `RUNNING` tasks of its run (issue #2024). The `UPDATE` changes a column of the index that it searches, so SQLite built an ephemeral b-tree of about 95 KB on every cycle, even when no row matched. A covering read probe now runs first, and the `UPDATE` runs only when the probe finds a row. No behavior, schema or signature change.
+
+  Measured by `runtime_throughput_profile` (3 activities, per run): bytes
+  allocated 920,505 → 533,442 (−42.0%, dhat), instructions 1,839,903 →
+  1,779,706 (−3.3%, callgrind).
+- **Performance** (implemented): The agent transcript digest encodes hex from a table. `transcript::hex` formatted each digest byte with `write!("{byte:02x}")`. The prefix check of each delta model turn calls it once for each message of the window. It now looks up each half byte in a digit table. The output is the same, so recorded digests still match. No behavior, event or API change.
+
+  Measured by `agent_model_turn_profile` at T=200 under callgrind:
+  `delta` 2,494,090,602 → 2,185,590,277 instructions (-12.37%), `cache`
+  4,005,810,787 → 3,697,309,730 (-7.70%), `full` unchanged. `dhat`
+  allocations are unchanged. See `docs/performance-transcript-hex.md`.
+- **Performance** (implemented): One read for the registration pass of each scheduler tick. Each scheduler tick checked each code-declared workflow schedule against its stored row with two point reads, also on a converged shard. An idle tick sent `2N + 10` statements for `N` schedules, every second, on every worker.
+
+  - **Change.** `register_workflow_schedules_fenced` reads the rows of all its
+    schedules once, with `load_registered_rows`, and checks each schedule in
+    memory with `converged_workflow_row`. After a write, each later check of the
+    pass reads its own rows only, so it sees the write and the row transfer of
+    a pass with many writes stays linear. No migration, no
+    schema change, no `WorkflowEvent` variant, no replay impact.
+  - **Measurement.** Statements per idle tick fall from 110, 410 and 1,610 to
+    11 for 50, 200 and 800 schedules. Buffers fall 92.3%, 96.9% and 98.4%.
+    `docs/performance-scheduler-registration-pass.md` has the full record.
+  - **Harness.** `scheduler_registration_pass_perf::zz_capture_scheduler_registration_pass_evidence`.
+    The normalized table digest is identical before and after, after the idle
+    window and after a drift tick.
+- **Feature** (implemented): Breaker tape (Nova). `autumn_harvest_cli::breaker_tape` replays a traffic trace through the production `CircuitBreakerRegistry`. It answers how fast one breaker policy detects an outage, how many calls it wastes on a dead dependency, and how long it keeps a healed dependency dark.
+
+  `replay` takes call times and outages. A call inside an outage fails with a
+  retryable error, and every other call succeeds. The report lists each call as
+  dispatched, probed or short-circuited. It counts wasted, shielded and blocked
+  healthy calls. `OutageScore` gives the detection lag and the recovery lag of
+  each outage. `steady_calls` builds a uniform trace. The module lives in the
+  CLI crate, not in core, and uses only the public registry API. It is pure and
+  in-memory. It adds no event, no migration and no query.
+
+  Ten unit tests and one doctest in `breaker_tape.rs` cover a healthy tape, a
+  dense outage, probes, sparse traffic, an outage past the tape, a short outage,
+  back-to-back outages, the rolling window and unsorted input.
+- **Feature** (implemented): Cost tape (Nova). `autumn_harvest_cli::cost_tape` replays a cost-signal trace, such as grid carbon intensity or a power price, through a `CostHold`. It answers two questions before deploy. How much cost does a threshold move out of the expensive windows? How many held tasks does it lose?
+
+  `replay` asks the production `CostHold` for each claim, through
+  `is_deferrable` and `holds`. A held task waits on the poll grid until a claim
+  sees a low signal. The report gives each task its arrival cost, its claim
+  cost and its outcome. An outcome is `Ran`, `TimedOut` or `Stranded`. A
+  `TimedOut` task waited longer than its `schedule_to_start`, which a cost hold
+  does not suspend. A `Stranded` task has no deadline and saw a signal that never fell. The report
+  also lists each high window and sums the baseline, held and avoided cost.
+  `sweep` replays one tape for a list of thresholds. `best` picks the threshold
+  that avoids the most cost and loses no task.
+
+  The signal is high above the threshold, and before the first sample. That
+  matches `[cost] defer_threshold` of the autumn plugin. The module lives in
+  the CLI crate and uses only the public `cost_hold` API. It is pure and
+  in-memory. It adds no event, no migration and no query.
+
+  Seventeen unit tests and one doctest in `cost_tape.rs` cover an empty tape, a
+  held task, an unheld type, the exclusive threshold, the time before the first
+  sample, a deadline that fails a task, a wait equal to the deadline, a
+  stranded task, a deadline that ends a never-falling signal, the poll grid, a poll that lands in the next window, a sweep,
+  a sweep that loses a task at every threshold, unsorted input, non-finite
+  input and the sample builder.
+- **Feature** (implemented): DAG slot-bounded schedule (Nova). `DagSlotScheduler` joins the slack report and the concurrency profile. It answers how long a DAG run takes on a fixed number of worker slots, and the fewest slots that still meet a target run time.
+
+  The scheduler is classic list scheduling. A free slot takes the ready task
+  with the earliest latest start, so critical work goes first. A task with zero
+  duration takes no slot. `min_slots` scans every slot count from one, because
+  list scheduling is not monotone in the slot count. The module is pure and
+  in-memory. It adds no event, no migration and no query.
+
+  Ten unit tests in `dag_slot_schedule.rs` cover the unbounded case, a one-slot
+  diamond, slot exclusivity, utilization, the minimum pool search and the edge
+  cases.
+- **Feature** (implemented): Debounce tape (Nova). `autumn_harvest_cli::debounce_tape` replays a trigger log through a `DebouncePolicy`. It answers how many runs a window starts, how many triggers it collapses, and how long the first trigger of a burst waits for its run.
+
+  `replay` resolves each key with `resolve_debounce_key` and takes each deadline
+  from `admission_deadlines` and `compute_fire_deadline`, the functions that the
+  admission path uses. A trigger with no key starts its own run at once. The
+  report lists each run with its key, first and last trigger, start offset and
+  trigger count. It flags each run that `max_wait` fired before the trailing
+  edge. `sweep` replays one tape for a list of windows, so an operator can pick
+  a window from a real webhook log. The module lives in the CLI crate, not in
+  core, and uses only the public debounce API. It is pure and in-memory. It adds
+  no event, no migration and no query.
+
+  Twelve unit tests and one doctest in `debounce_tape.rs` cover an empty tape,
+  a burst, a quiet gap, a trigger at the deadline, the `max_wait` cap, the
+  default cap, independent keys, keyless triggers, numeric keys, unsorted
+  input, a zero window and a window sweep.
+- **Feature** (implemented): Limit tape (Nova). `autumn_harvest_cli::limit_tape` replays a dependency capacity timeline through an `AdaptiveLimitPolicy`. It answers how fast the cap follows a capacity loss or gain, where it settles, and how many attempts fail on the way.
+
+  A tape is a list of phases. Each phase has a base latency and a knee. Above
+  the knee, latency grows with the concurrency. A phase can also fail every
+  attempt above its knee, as a hard pool or rate limit does. `replay` drives
+  the production `AdaptiveLimitRegistry` with `try_acquire` and
+  `LimitPermit::complete` in virtual time. So the tape shows the real windows,
+  the real probes and the real backoff. The report lists each cap change and,
+  for each phase, the settled cap, the analytic fixed point, the time to reach
+  its band, the goodput and the overload share. `sweep` replays one tape for a
+  list of policies. The module lives in the CLI crate, not in core, and uses
+  only the public adaptive-limit API. It is pure and in-memory. It adds no
+  event, no migration and no query.
+
+  Seventeen unit tests and one doctest in `limit_tape.rs` cover a steady
+  dependency, a capacity loss, a capacity gain, a hard capacity, the error
+  threshold against a hard capacity, a slower dependency, the slot bound,
+  reproducibility, the first step, attempts in flight at the end, a phase past
+  the end, the attempt bound, a truncated horizon, bad tapes, a sweep, the fixed-point clamp and the
+  settled cap.
+- **Feature** (implemented): Outage ride-through (Nova). `retry_ride_through` joins the retry envelope and the retry storm model for one call. It answers how long an outage a retry policy always survives before its deadline, and how long a healed dependency waits for the next try.
+
+  `profile` lists the start window of each attempt during an outage. A failed
+  attempt takes `failure_cost`, so the same policy can be checked against a
+  refused connection and against a hang. `recovery` classifies one outage as
+  guaranteed, possible or exhausted for every jitter seed.
+  `guaranteed_ride_through` gives the longest outage that every seed survives.
+  `worst_recovery_lag` gives the longest wait after the outage ends. The module
+  is pure and in-memory. It adds no event, no migration and no query.
+
+  Twelve unit tests and one doctest in `retry_ride_through.rs` cover the windows,
+  the deadline, jitter, a hang, the conditional failure window, the recovery
+  lag and the attempt horizon.
+- **Feature** (implemented): Shed tape (Nova). `autumn_harvest_cli::shed_tape` replays a backlog-age trace through a `LoadShedPolicy`. It answers how often a band trips, which starts it sheds, and how many starts leak through when the sampler falls behind.
+
+  `replay` drives the production `LoadShedder` with `observe` and `check`. So
+  the tape shows the real hysteresis, the real stale bound and the real
+  fail-open behavior. The report lists each shed episode with its trip time, end
+  time, end reason and peak age. An episode ends `Cleared`, `FailedOpen` or
+  `Open`. A start that the gate admits only because its last sample went stale
+  counts as leaked. `sweep` replays one tape for a list of policies, so an
+  operator can pick a band from a real backlog trace. The module lives in the
+  CLI crate, not in core, and uses only the public load-shed API. It is pure and
+  in-memory. It adds no event, no migration and no query.
+
+  Twelve unit tests and one doctest in `shed_tape.rs` cover an empty tape, a
+  spike, the hysteresis band, the inclusive thresholds, a flapping band, a
+  sample gap that fails open, a late clear, a start at a tripping sample,
+  unsorted input, the interval clamp and the sample builder.
+- **Performance** (implemented): Side-effect replay match builds its diagnostic only on divergence. `HistoryMatcher::match_side_effect_event` built the `expected` string and the legacy marker name on every call. Now it builds `expected` only when the match diverges, and compares the legacy marker name without an allocation. On a 1000-event mixed history, callgrind drops from 1,795,744 to 1,099,454 instructions, and dhat drops from 1,762 to 512 allocations.
+- **Documentation** (implemented): The documented Postgres floor is now 13+. The README requirement moves from Postgres 12+ to Postgres 13+. On Postgres 12, `gen_random_uuid()` exists only through `pgcrypto`. An install outside `public`, or a second install in another schema, then fails with `gen_random_uuid() does not exist`. Assay 18 (`docs/assays/0018-postgres-12-pgcrypto-schema.md`) measured that failure in 2 of 4 setups. Postgres 14 and 16 passed every setup.
+
+  No code, schema or migration changes. No engine code reads the server version,
+  so an existing Postgres 12 install keeps running as before. It is no longer a
+  supported target. CI still tests Postgres 16 only.
+- **Feature** (implemented): SQLite entity state projection — see issue #2259. The SQLite backend now keeps `harvest_entity_state`, the newest state snapshot of each entity key, as the Postgres engine does. An `AFTER INSERT` trigger on `harvest_events` writes the row in the transaction that appends a `SideEffectRecorded` event of kind `EntityState`. A row of the same run moves forward by `seq`. A row of another run moves when the new event has a larger `rowid`. Retention deletes the row with its run.
+
+  `SqliteRuntime::entity_state` and `SqliteReader::entity_state` read it. A key
+  with no snapshot since the upgrade has no row, and the caller reads the
+  history. A reader of a file that no runtime of this version opened finds no
+  row.
+
+  Why: littleguy read the state of its assistant by a walk of the events of a
+  long run, newest first, with `json_extract` on each event. On a Sprite that
+  read took 0.3 s to 1.5 s. A read of the projection takes one row.
+
+  No new `WorkflowEvent` variant. No change to `harvest_events`. The schema step
+  is idempotent, so an older file gains the table and the trigger at its next
+  open.
+
+  Tests: `tests/integration/entity_state_projection.rs` (newest snapshot,
+  continue-as-new, delete and retention, an older file, only snapshot events,
+  commit atomicity and forward-only moves) and the plan check
+  `entity_state::tests::the_read_seeks_by_key`.
+- **Performance** (implemented): The SQLite runtime reports its statements and caches its listing. `SqliteRuntime::observe_statements` and `SqliteReader::observe_statements` call an observer after each statement that the connection finishes. A `StatementTrace` holds the statement text with its placeholders, its time, the run count of the prepared statement and the `SQLite` counters for full scans, sorts, automatic indexes and steps. An embedder such as littleguy adds the engine's statements to its own SQL profile. The observer never sees a bound value. `stop_observing_statements` removes it. `rusqlite` gains its `trace` feature.
+
+  A valgrind profile of `lg serve` found `sqlite3Prepare` at 18% of its
+  instructions. The listing compiled its query on each call, and so did its
+  column probe through `pragma_table_info`, which compiles an inner `PRAGMA`
+  each time. An agent lists its current run on each drive. The listing now
+  uses `prepare_cached`. The column probes of the listing and of the history
+  page read the column names of a cached `SELECT * ... LIMIT 0`, which
+  compiles again after a schema change. The reads of the overlay log, the
+  policy log, the swarm board and the auth store use `prepare_cached` too.
+  No `WorkflowEvent` variant and no migration.
+
+  Tests: `the_drive_prepares_each_statement_once` drives runs with activities,
+  a timer and a signal, and lists runs, and fails on any statement whose run
+  count never passes 1. Transaction statements are exempt, because the
+  `Transaction` of rusqlite sends them through `execute_batch`.
+  `a_stopped_observer_sees_nothing` covers the removal. Both are in
+  `crates/autumn-harvest-sqlite/tests/integration/statement_reuse.rs`.
+- **Performance** (implemented): A line counter for the durable workflow log — see issue #2872. `store::append_workflow_logs` counted every stored line of the run on each decision cycle. At 1,000 lines per run, Ledger measured that count as the largest statement by shared buffers: 24.7% of the workload (issue #2872). Its cost grew with the stored lines, so a run paid O(lines²) over its life.
+
+  - New table `harvest_workflow_log_counts`, one row per run. Statement
+    triggers on `harvest_workflow_logs` keep it exact: an insert adds the new
+    real lines, a delete subtracts them, and a truncate resets the counter.
+    The truncation marker is not a line. When a run has no row, an insert or
+    a delete seeds it, so a delete that races a first insert stays exact.
+  - The insert trigger seeds a missing row with the full count of the run.
+    So the migrations count no stored line and hold their locks for a moment
+    only. Two first inserts of one run race on the primary key, and the
+    second adds only its own lines.
+  - The append now runs one read and the insert. The read probes the marker,
+    reads the counter through `harvest_workflow_log_lines(uuid)` and checks
+    the seqs of the batch. A run with no counter row counts its lines once.
+    A truncated run pays for the probe only.
+  - The functions are `SECURITY DEFINER`, so no role needs a new grant.
+    Their `search_path` puts `pg_catalog` first, so a role that can create
+    objects in the schema cannot replace an operator in a body.
+  - New migration `20261213192342_harvest_dead_letter_count_search_path`
+    puts `pg_catalog` first for the four DLQ counter functions of issue
+    #2677, which had the unsafe order.
+  - New migrations `20261213184556_harvest_workflow_log_counts` (the table
+    and the functions) and `20261213184557_harvest_workflow_log_count_triggers`
+    (the triggers). They are separate, so no transaction locks both
+    `harvest_workflow_executions` and `harvest_workflow_logs`. The `down.sql`
+    of the triggers empties the counter, so a redo starts exact.
+  - Restore: after a data-only restore, run
+    `TRUNCATE harvest_workflow_log_counts` before workers start. See
+    `docs/runbooks/backup-restore.md`.
+  - `count_workflow_logs` keeps the full count. It is an operator read and the
+    ground truth of the tests.
+  - No `WorkflowEvent` variant, no event rewrite, no replay impact.
+
+  Tests: `workflow_log_counts_tests`. An append of 5 lines over 600 stored
+  lines read 600 log rows before and reads 5 now (the test bound is 20). A
+  seeded random sequence of appends, re-drives, the cap and erasures keeps
+  the counter exact. A run with lines from before the migrations keeps its
+  cap. Two first appends, and a delete against a first insert in each order,
+  stay exact. Each race commits only once the second write waits for its
+  lock. A redo of the trigger migration, one statement over two runs, a
+  delete, an erasure, a cascade and a truncate keep the counter exact. A role
+  with no counter grant appends and erases. Each `SECURITY DEFINER` function
+  puts `pg_catalog` first. The log and DLQ counter suites pass. Plan:
+  `docs/design/DESIGN-2872.md`.
+- **Feature** (implemented): `max_active_runs` counts direct starts — see issue #2951. On SQLite, `max_active_runs` counted only the runs that the schedule started. A run that `start_workflow` or `POST /workflows/{name}/start` started did not count. So a DAG at `max_active_runs = 1` with an active direct run still accepted a `trigger_dag`. A schedule tick under `skip` and `trigger_schedule` had the same gap.
+
+  `schedule::active_runs` now counts as the Postgres
+  `schedule_running_basis` does. A `RUNNING` run counts when its type or its
+  schedule name is the schedule name. One `COUNT(*)` reads each row once, so
+  a scheduled run of the type counts once. SQLite refuses a cross-type
+  successor until issue #2943. That successor keeps the schedule name, so it
+  counts. Postgres also counts `PAUSED`. Issue #2938 adds that state to
+  SQLite.
+
+  - **Index.** `idx_harvest_executions_type_state` on
+    `harvest_executions (workflow_name, state)`. `migrate` builds it on each
+    open, so an older file gets it. Each term of the count seeks on an index
+    with the state, so a tick does not read the closed history of the type.
+    `operator::count` now scans this index, not the table.
+    The index is not partial. A partial `RUNNING` index would stop serving
+    the count once issue #2938 adds `PAUSED`. Each insert and each state
+    change updates it. The first open of an older file builds it once.
+  - **Ledger.** The census holds the new statement and the new index. It
+    also gains the three `harvest_start_throttle` statements of
+    `runtime/open.toml`, which the plan of the count reads. The plan pages
+    of `schedule` and `operator` are regenerated.
+  - **Behavior change.** An active direct run now fills a slot of the
+    schedule of its type. This matches Postgres.
+  - **`autoresearch`.** The nightly schedule now has `max_active_runs = 2`.
+    A night still starts beside a `run` session and waits for the lab mutex,
+    as its e2e test and README say. With one, the `run` session filled the
+    limit, on Postgres before and on SQLite now.
+  - **No migration.** No `WorkflowEvent` variant and no Postgres change.
+  - **Tests.** `a_directly_started_run_counts_toward_max_active_runs`
+    (`trigger_dag`), `skip_counts_a_directly_started_run` (the tick),
+    `a_trigger_under_skip_counts_a_directly_started_run`
+    (`trigger_schedule`). Unit tests in `schedule.rs` prove the cross-type
+    successor, the single count, the closed run, and the plan of the count.
+- **Feature** (implemented): A private `/proc` in the sandbox pivot — see issue #3082. `FsIsolation::Pivot` now gives each run its own PID namespace and a new procfs at `/proc`. Programs that read `/proc/self/exe` work in the new root: the rustup proxies, `rustc`, `rustdoc` and `clippy-driver` through `$ORIGIN`, the `lld` wrapper and `ps`.
+
+  - The child setup makes three processes. A relay stays in the namespace of
+    the worker and exits with the status of the code, signal included. A
+    small init is PID 1. It makes the mounts, starts the code and reaps each
+    orphan. The code is its child, so `SIGXCPU` and `SIGPIPE` act as before.
+  - The procfs is `nosuid,nodev,noexec,hidepid=2`. It mounts before the old
+    root leaves, as a user namespace requires. The init is not dumpable, so
+    `hidepid=2` hides it and the worker command line in its memory.
+  - Under a root worker, `/proc/sys`, `/proc/bus`, `/proc/fs` and `/proc/irq`
+    are read-only, and the runc list of kernel controls is masked.
+  - A kill of the run kills the init, so the kernel kills each process of the
+    run, also one that called `setsid`, with no cgroup.
+  - Under a non-root worker, the process limit of the code adds two for the
+    relay and the init, which share its uid.
+  - The relay and the init start each signal at its default action, so no
+    handler of the worker runs in them.
+  - A host that refuses a new procfs, such as a rootless container with a
+    masked `/proc`, runs the code with an empty `/proc`, as before.
+    `fs_isolation::pivot_proc_available()` probes the host. A host that
+    refuses the PID namespace fails the run closed with its own message.
+  - `exec::check_limits_for` checks the limits for the options, so the two
+    extra processes count. `ProcessBackend` uses it.
+  - Known cost: the relay and the init are copies of the worker that do not
+    exec, so each page that the worker writes during a run is copied.
+  - A worker that is PID 1 or a subreaper adopts the init of a killed run.
+    The executor reaps it through a pidfd, also after a dropped run future.
+
+  No API change, no `WorkflowEvent` change and no migration. Design:
+  `docs/design/DESIGN-3082.md`. Tests in `sandbox::fs_isolation` and
+  `sandbox::pid_ns`: `a_pivot_proc_names_the_program`,
+  `a_pivot_proc_lists_only_the_run`, `a_pivot_runs_ps`,
+  `a_pivot_proc_shows_no_host_pid`,
+  `a_pivot_proc_is_nosuid_nodev_noexec`,
+  `root_a_pivot_proc_hides_the_kernel_controls`,
+  `a_cancel_stops_each_process_of_a_pivot_run`,
+  `a_killed_pivot_run_leaves_no_zombie_under_a_subreaper`,
+  `a_pivot_keeps_the_process_budget_without_root`,
+  `a_pivot_keeps_the_exit_status_of_the_code` (with `SIGXCPU` from the
+  CPU limit),
+  `a_pivot_runs_cargo_through_the_rustup_proxies` (`cargo build`, `cargo
+  test` with a doc test and `cargo clippy`), and the relay and init tests.
+  Run as root and as a non-root user.
+- **Agents** (implemented): Run queued readbacks at the end of a durable op — see issue #3105. Part of epic #2972, phase 3 ("compensation"). Record section 5.4 of `docs/design/DESIGN-2972-3-compensation.md`, "As built (durable op readback, #3105)".
+
+  **The defect.** A live undo in a durable op can give `NotLanded` for a
+  token with no remote fence. The registry then queues a readback, and the
+  compensate keeps the remote copies for it. Only `drive_tree` ran the queue.
+  A durable op folded its tree in `fold_segment`, so the queue was dropped.
+  A late forward could then land after the undo and stay.
+
+  **The fix.** `run_segment_as` takes the queue with `DueReadbacks::take`
+  before `fold_segment`. `AgentRun::handle` runs it after the op, so the peer
+  reply and the delivery do not wait. The op waits one durable timer of
+  `READBACK_SECS`, then compensates each queued entry again. The snapshot of
+  the state comes after the readback. It acts only under `Enforce` with the
+  phase 3 patch (`RevRun::acts`). The harness gives `Expired` after the
+  bound of a token. A failed op runs its readbacks too, because the agent
+  lives on. The run end of `drive_tree` uses the same code.
+
+  **Durable timer.** The timer waits inside the op. An op that arrives
+  during the wait stays in the inbox and runs after it. The checkpoint comes
+  after the readback. An interrupt during the wait stops no readback. The
+  next op drops the interrupt.
+
+  **Invariants.** No new `WorkflowEvent` variant and no migration. Phase 3
+  is not in a release, so the timer needs no versioning patch.
+
+  **Tests.** The tests are in `reversibility::op_readback_tests`, on SQLite.
+  `a_durable_op_reads_back_an_unfenced_not_landed_before_it_ends` failed
+  before the fix with one undo and no readback. It also checks that the
+  delivery comes before the wait, and it replays the history strictly.
+  `a_failed_op_still_reads_back` covers a failed op. The other tests cover a
+  fenced token, `Shadow`, an op that arrives during the wait, two ops in one
+  run, a readback that does not settle and two readbacks under one timer.
+- **Fix** (implemented): Swarm: a re-claim after a conflict checks out the current main — see issue #2917. A swarm member that got a `conflict` verdict followed the hint, claimed the item again, and got its old base back. Main still changed the same path, so each new submit conflicted again. The member looped until its budget ended.
+
+  A claim by the holder now keeps its epoch, renews the lease, checks out the
+  current main, and records it as the new base. So after each claim, the
+  files under the root equal the base. The conflict hint and the
+  `swarm_claim` description say so.
+
+  Each claim also writes its base to the marker
+  `.harvest-swarm/<swarm>/<item>.base` in the workspace, outside the root.
+  Each attempt of a submit compares the marker with the base of the item. A
+  mismatch, or no marker, logs `fenced` with the detail `stale_base`, and the
+  hint says to claim again. So a workspace that lost the checkout of a claim
+  never merges old files against a newer base. That covers an undo of a
+  claim, a failed workspace save, a crash, and a keep during a submit. A
+  claim made before this change has no marker, so its first submit needs one
+  more claim.
+
+  The change adds no migration, no new verdict and no new `WorkflowEvent`.
+  The plan, with its brainstorm, reverse brainstorm and six hats, is in
+  `docs/design/DESIGN-2917.md`.
+
+  Tests:
+
+  - `gate_reclaim_after_a_conflict_takes_main`, `gate_a_lapsed_keep_takes_main`
+    and `gate_a_stale_workspace_never_merges` run on each store.
+  - `the_conflict_hint_leads_to_a_merge` follows the hints through the tools.
+    `a_keep_during_a_submit_never_drops_a_change_of_main` lands a keep
+    between two attempts of one submit.
+  - Verus: `theorem_a_claim_records_main_as_base`.
+- **Fix** (implemented): Tape rough edges — see issue #2862. The Snag report in issue #2862 lists five rough edges in the replay tapes. This change closes all five. The tapes stay pure and in-memory. The change adds no event, no migration and no query.
+
+  - The shed tape and the breaker tape no longer panic on a far offset. The
+    new `autumn_harvest_cli::tape_clock` module holds `TAPE_HORIZON`, the last
+    instant that the engine timestamps hold. Each tape clamps its offsets to
+    it before the replay, so all three tapes saturate at the same point. A
+    platform clock that cannot hold the horizon gets a shorter one. Far events
+    keep the order of their raw offsets. An outage end does not saturate, so an
+    outage that ends past the horizon covers the far calls.
+  - The shed tape states its tie rule. Samples at the same offset keep their
+    tape order, so the last one decides the gate.
+  - The debounce tape models poll lag. `replay_with_lag` and `sweep_with_lag`
+    take a claim lag. A trigger that arrives after the deadline but before the
+    claim joins the row, as the production upsert does. A lag of zero gives
+    the old result. `TapeReport::claim_lag` records the lag.
+  - The debounce tape rejects a key longer than `DEBOUNCE_KEY_MAX_BYTES`, as
+    admission does. `TapeReport::rejected` and `SweepRow::rejected` count
+    those triggers. They start no run, and `collapsed` does not count them.
+  - A far debounce run no longer reports a start before its trigger.
+    `capped` now compares the engine deadline with the engine trailing edge.
+    So a run at the horizon is not capped.
+
+  Unit tests in each tape cover each edge. The new property suite
+  `tests/integration/tape_properties.rs` encodes the oracles of the report:
+  the shed episode invariants, the breaker conservation and order laws, and
+  the debounce run accounting. Each generator mixes in offsets up to
+  `Duration::MAX`. The design record is `docs/design/DESIGN-2862.md`.
+- **Feature** (implemented): Activity dispatch options — see issue #2937. `SqliteRuntime::register_activity` no longer panics on a dispatch option. `unsupported_activity_feature` now refuses only `schedule_to_close` on a local activity, as Postgres does. Each option runs with the Postgres semantics:
+
+  - **`heartbeat_timeout`.** An attempt with no heartbeat in the window fails
+    with `timeout: Heartbeat for <name>`. It retries per the policy and keeps
+    its checkpoint. The last attempt records `ActivityTimedOut { Heartbeat }`.
+    An async body is dropped when its watchdog fires. The check uses the send
+    time of each heartbeat, so a body that blocks cannot hide a silent span.
+  - **`schedule_to_start`.** A task that does not start in time records
+    `ActivityTimedOut { ScheduleToStart }`. A retry and a circuit defer move
+    the start. A rate-limit wait does not.
+  - **`circuit_breaker`.** The core `CircuitBreakerRegistry` admits each
+    attempt. `Defer` requeues the task with no attempt spent. `FailFast`
+    records `ActivityFailure::circuit_open`. A rate-limited task takes its
+    token only after the breaker allows the call.
+  - **`rate_limit_*`.** A token bucket per key in the new
+    `harvest_rate_limit_buckets` table. A dynamic key uses the core
+    `dynamic_rate_bucket_key`, now public in `autumn_harvest::rate_bucket_key`.
+  - **`max_concurrent`.** The claim skips a task while its key has a full
+    count of `RUNNING` tasks. A `concurrency_key` with no `max_concurrent` is
+    refused, as on Postgres.
+  - **`requires`.** A task that the worker labels do not meet is parked.
+    `SqliteRuntime::set_worker_labels` sets the labels and clears each park.
+    `HarvestPlugin` passes `WorkerConfig::labels`.
+  - **Raised caps.** The larger of the declared and the global
+    `max_input_bytes` / `max_result_bytes` applies.
+
+  The claim is now a scan over the ready tasks of a run, so a gated task does
+  not block the tasks behind it. The registration panics on an invalid
+  option, with the rules of the Postgres builder.
+
+  Schema: `migrate` adds seven columns to `harvest_tasks`, the partial index
+  `idx_harvest_tasks_running_key`, the partial index
+  `idx_harvest_tasks_parked` and the bucket table. No `WorkflowEvent`
+  variant is new. No event is rewritten.
+
+  Both backends: the builder now refuses a rate limit burst below one token.
+  A claim takes one whole token, so such a bucket never admits a task.
+
+  Postgres: a declared `max_input_bytes` now raises the input cap of the
+  workflow context. Before, the worker applied only the global cap.
+
+  Tests: one `dispatch_*` integration file per option, each mirroring its
+  Postgres test. Each terminal history replays with `ReplaySucceeded` on
+  `WorkflowReplayer`.
+  - **SQLite resident workflows.** `SqliteRuntime` now keeps a parked
+    workflow future beside its cached history. The next decision cycle of
+    the run resumes the future and feeds it only the new events. The body
+    does not replay. The feature is on by default.
+    `SqliteRuntime::set_resident_workflows(false)` turns it off. A resident
+    counts against the history cache budget: 8 KiB plus half of its history
+    bytes. A cancel, an update, a write of another connection, a failed
+    commit, a registry change or a cap change drops the resident. The next
+    cycle then replays cold. A run that ends outside its cycle, such as by a
+    terminate, a timeout or a cascade, loses its resident at once. A `TEMP`
+    trigger of the runtime connection records each run that leaves `RUNNING`. Each cycle records `harvest.workflow.resident` with the outcome
+    (`hit`, `cold`, `declined`, or the reason that the run did not park), as on Postgres. The
+    drive clock of a resumed cycle is the clock of that cycle.
+  - **One cold history read on Postgres.** A worker with no cache entry
+    used to read the full history twice before the first decision. It now
+    reads the next event id, then reads the history once.
+  - **Byte budget for `WorkflowCache`.** The cache now has a byte limit
+    beside its entry limit. Each entry charges an estimate:
+    `256 + 3 × history JSON bytes`, plus `8 KiB + half the JSON bytes`
+    when it holds a parked future. `WorkerConfig::with_workflow_cache_bytes`
+    sets the limit. The new field `WorkerRuntimeConfig::workflow_cache_bytes`
+    carries it to `Worker::new`, so an embedder that builds a
+    `WorkerRuntimeConfig` by hand must set it. `DEFAULT_WORKFLOW_CACHE_BYTES` is 256 MiB. The heartbeat
+    cohort key holds the budget, so the outlier detector compares only
+    workers with the same budget. The gauge
+    `harvest.workflow.cache_bytes` reports the charged total. Workers that
+    share a recorder report the sum of their caches. The starter
+    dashboard has a panel for it.
+    `docs/rnd/2026-12-13-workflow-cache-entry-bytes.md` records the
+    measurement behind the estimate.
+
+  No new `WorkflowEvent` variant and no migration. Evidence:
+
+  - `crates/autumn-harvest-sqlite/src/runtime/resident_tests.rs`: body runs,
+    cold parity, outcomes, clock, cancel, foreign write, budget, update,
+    shared state, failed commit, terminate, cascade seal and rollback.
+  - `tests/integration/cold_history_read_tests.rs` (one full read on a cold
+    start).
+  - `cache.rs` unit tests, `tests/workflow_cache_entry_bytes.rs`, and the
+    builder, effective config and sampler tests for the byte budget.
 - **Phase 4** (next): production hardening -- sharding, observability, metrics, dashboard (Vantage UI — Workers tab shipped in issue #142; DLQ, schedules, and DAG visualization pages remain); Step 5 of issue #256 (remove classic DAG executor, drop `harvest_dag_runs`). Note: the cancellation primitive and `Saga` both ship; their interaction semantics, idempotency contract, and replay-determinism contract are documented in `docs/saga.md` and locked in by three integration tests in `tests/saga_tests.rs` (issue #238).
 
 ---

@@ -220,6 +220,46 @@ pub fn prefers_post_quantum(provider: &CryptoProvider) -> bool {
         .is_some_and(|group| POST_QUANTUM_GROUPS.contains(&group.name()))
 }
 
+/// Whether `provider` holds the gated groups of the process policy.
+///
+/// Each gate is a leaked object of this process, so a pointer compare finds
+/// it. A provider with the same group names, such as the one that autumn-web
+/// 0.12 installs, does not match. The process policy does not reach it.
+#[must_use]
+pub fn is_harvest_provider(provider: &CryptoProvider) -> bool {
+    let ours = &PROCESS_PARTS.kx_groups;
+    provider.kx_groups.len() == ours.len()
+        && provider
+            .kx_groups
+            .iter()
+            .zip(ours)
+            .all(|(theirs, ours)| std::ptr::addr_eq(*theirs, *ours))
+}
+
+/// What [`install_default`] reports about the process default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultVerdict {
+    /// The default prefers a post-quantum group, and the policy reaches it.
+    Covered,
+    /// The policy is `require-pq`, and the default is not the Harvest
+    /// provider. A provider that prefers a post-quantum group still accepts a
+    /// classical one, so the policy does not hold there.
+    PolicyNotReached,
+    /// The default does not prefer a post-quantum group.
+    Classical,
+}
+
+/// Judge the process default from its two properties and the policy.
+fn judge_default(prefers: bool, is_harvest: bool, policy: KxPolicy) -> DefaultVerdict {
+    if policy == KxPolicy::RequirePq && !is_harvest {
+        DefaultVerdict::PolicyNotReached
+    } else if prefers {
+        DefaultVerdict::Covered
+    } else {
+        DefaultVerdict::Classical
+    }
+}
+
 /// Install [`crypto_provider`] as the process default when none is set.
 ///
 /// A provider that the application installed first stays in place, for
@@ -231,18 +271,20 @@ pub fn prefers_post_quantum(provider: &CryptoProvider) -> bool {
 pub fn install_default() -> bool {
     // An `Err` means that a provider is already installed.
     let _ = crypto_provider().install_default();
-    let prefers = CryptoProvider::get_default().is_some_and(|p| prefers_post_quantum(p));
-    if !prefers && policy() == KxPolicy::RequirePq {
-        tracing::error!(
+    let installed = CryptoProvider::get_default();
+    let prefers = installed.is_some_and(|p| prefers_post_quantum(p));
+    let is_harvest = installed.is_some_and(|p| is_harvest_provider(p));
+    match judge_default(prefers, is_harvest, policy()) {
+        DefaultVerdict::Covered => {}
+        DefaultVerdict::PolicyNotReached => tracing::error!(
             "the TLS key exchange policy is require-pq, but the process TLS crypto \
              provider is not the Harvest one, so the policy does not reach it (issue #2866)"
-        );
-    } else if !prefers {
-        tracing::warn!(
+        ),
+        DefaultVerdict::Classical => tracing::warn!(
             "the process TLS crypto provider does not prefer a post-quantum key \
              exchange group, so recorded TLS traffic is open to later decryption \
              (issue #2865)"
-        );
+        ),
     }
     prefers
 }
@@ -328,8 +370,8 @@ mod tests {
 
     use super::policy::PolicyCell;
     use super::{
-        GatedParts, KX_GROUPS, KxPolicy, KxStats, crypto_provider, parse_policy_env,
-        prefers_post_quantum,
+        GatedParts, KX_GROUPS, KxPolicy, KxStats, crypto_provider, gated_provider,
+        is_harvest_provider, parse_policy_env, prefers_post_quantum,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -505,6 +547,50 @@ mod tests {
             ..aws_lc_rs::default_provider()
         };
         assert!(!prefers_post_quantum(&classical));
+    }
+
+    #[test]
+    fn only_the_process_provider_is_the_harvest_provider() {
+        assert!(is_harvest_provider(&crypto_provider()));
+        // The same group names without the gates, as autumn-web 0.12 builds
+        // its own provider.
+        let look_alike = CryptoProvider {
+            kx_groups: KX_GROUPS.to_vec(),
+            ..aws_lc_rs::default_provider()
+        };
+        assert!(prefers_post_quantum(&look_alike));
+        assert!(!is_harvest_provider(&look_alike));
+        // The gates of another cell are not the gates of the process.
+        assert!(!is_harvest_provider(&gated_provider(cell(
+            KxPolicy::PreferHybrid
+        ))));
+        assert!(!is_harvest_provider(&aws_lc_rs::default_provider()));
+    }
+
+    #[test]
+    fn require_pq_reports_a_post_quantum_default_that_is_not_ours() {
+        use super::{DefaultVerdict, judge_default};
+        // Before issue #2868, a default that prefers ML-KEM passed this check.
+        assert_eq!(
+            judge_default(true, false, KxPolicy::RequirePq),
+            DefaultVerdict::PolicyNotReached
+        );
+        assert_eq!(
+            judge_default(false, false, KxPolicy::RequirePq),
+            DefaultVerdict::PolicyNotReached
+        );
+        assert_eq!(
+            judge_default(true, true, KxPolicy::RequirePq),
+            DefaultVerdict::Covered
+        );
+        assert_eq!(
+            judge_default(true, false, KxPolicy::PreferHybrid),
+            DefaultVerdict::Covered
+        );
+        assert_eq!(
+            judge_default(false, false, KxPolicy::PreferHybrid),
+            DefaultVerdict::Classical
+        );
     }
 
     /// Each Rust source under `crates/` and `examples/`, except this file.

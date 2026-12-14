@@ -60,8 +60,8 @@ child workflows, idempotency, and operating the service — read
 [`docs/getting-started/`](docs/getting-started/).
 
 Upgrading an existing deployment? See the
-[0.10.0 → 0.11.0 upgrade guide](docs/upgrading/0.11.0.md) — the previous
-[0.9.0 → 0.10.0 upgrade guide](docs/upgrading/0.10.0.md) covers the hop before that.
+[0.11.0 → 0.12.0 upgrade guide](docs/upgrading/0.12.0.md) — the previous
+[0.10.0 → 0.11.0 upgrade guide](docs/upgrading/0.11.0.md) covers the hop before that.
 
 Which releases get fixes, and for how long, is in the
 [support window](docs/upgrading/README.md#support-window).
@@ -1140,7 +1140,7 @@ The embedded Vantage UI (`harvest_ui_router`, typically mounted at `/api/harvest
 
 ## Status
 
-Version 0.11.0 builds on the Phase 4 surface (see
+Version 0.12.0 builds on the Phase 4 surface (see
 [`CHANGELOG.md`](CHANGELOG.md) for this release's full entry list). The core
 surface is broad: DAG scheduling, `#[dag]`, trigger rules, signal delivery,
 `ctx.wait_for_signal`, query registration/dispatch, the management API,
@@ -1274,7 +1274,7 @@ replay-safe against recorded production histories using `WorkflowReplayer`
 
 ```toml
 # Cargo.toml — in your app's dev-dependencies
-autumn-harvest = { version = "0.11", features = ["testing"] }
+autumn-harvest = { version = "0.12", features = ["testing"] }
 ```
 
 ```rust

@@ -2338,7 +2338,7 @@ jobs:
       # #2471). Each step uses the same features, so the lane builds the
       # crate once.
       - name: Clippy autumn-harvest-plugin (sqlite feature)
-        run: cargo clippy -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib --test sqlite_plugin --test sqlite_plugin_fleet --test sqlite_plugin_fleet_replica --test sqlite_plugin_fleet_wake --test sqlite_plugin_split --test sqlite_plugin_agent -- -D warnings
+        run: cargo clippy -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib --test sqlite_plugin --test sqlite_plugin_fleet --test sqlite_plugin_fleet_replica --test sqlite_plugin_fleet_wake --test sqlite_plugin_split --test sqlite_plugin_agent --test inbound_pq_tls -- -D warnings
       # The same targets with no `oidc` and no trigger features, for the
       # code that those features turn off.
       - name: Clippy autumn-harvest-plugin (sqlite feature only)
@@ -2360,6 +2360,10 @@ jobs:
       # The durable agent under the plugin, with no runtime of its own.
       - name: SQLite plugin agent suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin_agent
+      # The management API negotiates X25519MLKEM768 over `[server.tls]`
+      # (issue #2868). No Docker.
+      - name: Inbound post-quantum TLS suite
+        run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test inbound_pq_tls
 
   sqlite-plugin-split:
     name: SQLite HarvestPlugin, split mode (issue #2472)
