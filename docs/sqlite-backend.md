@@ -1771,7 +1771,6 @@ implementation does not ship. The silent gaps follow the list.
 
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
-- The activity pause and queue pause routes, which answer `501`: #2938.
 - Reset, fork and batch operations: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule
   routes that answer `501`: #2940. A schedule `queue_name` is #2948, and

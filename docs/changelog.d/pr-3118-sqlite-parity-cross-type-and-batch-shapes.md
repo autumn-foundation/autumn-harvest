@@ -45,6 +45,16 @@ SQLite, so a queue hold holds activity tasks only. Two new tables and two
 partial indexes of the `PENDING` task rows reach an older file on its next
 open. `SqliteError` gains `InvalidPause`.
 
+**Pause routes on the SQLite plugin (issue #2938).** The SQLite
+`HarvestPlugin` serves the workflow pause and resume routes, their by-id
+forms, the activity and queue pause and resume routes, and
+`GET /admin/queues/paused`. Each keeps the Postgres body, status codes,
+admin gate and audit row. A call on a failed run with a live retry acts on
+the retry. `HarvestSqlite` gains `pause_activity`, `resume_activity`,
+`pause_queue`, `resume_queue` and `list_paused_queues`. The shared wire
+contract gains a check for each pause answer, and the Postgres tests run
+it too.
+
 **Engine fixes.** The conformance suite found three Postgres defects:
 
 - The external matcher stopped at a side effect, a marker or a timer event,

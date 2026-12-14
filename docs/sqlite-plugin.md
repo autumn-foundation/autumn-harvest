@@ -644,6 +644,10 @@ stores, so it can be a subset of the Postgres body.
 | `POST /admin/schedules/{id}/pause`, `/resume` | |
 | `POST /admin/schedules/{id}/trigger` | admin only. `?force=true` triggers a paused schedule |
 | `GET /admin/retention`, `POST /admin/retention/run-now` | admin only. [Retention](#schedules-and-retention) |
+| `POST /workflows/{id}/pause`, `/resume` | admin only. Optional `reason` on a pause. Also by-id. See [Pause routes](#pause-routes) |
+| `POST /activities/{activity_name}/pause`, `/resume` | admin only. Optional `reason` and `actor` on a pause |
+| `POST /admin/queues/{queue_name}/pause`, `/resume` | admin only. A pause needs a `reason`. `shard_id` takes only `0` |
+| `GET /admin/queues/paused` | |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
 
@@ -680,6 +684,32 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Pause routes
+
+Each pause route answers the Postgres body and writes the Postgres audit
+row. The answers come from the provenance and audit helpers of the
+Postgres routes, so the field set cannot drift. One file is one shard, so
+each hold answer reads `status: "complete"` and names shard `0`.
+
+- A workflow pause returns `200` with the run state and its provenance. A
+  repeat pause returns the first provenance with `newly_paused: false`. A
+  reason over 500 characters is a `400`. A terminal run is a `409`.
+- A resume of a run that is not paused returns `200` with
+  `newly_resumed: false` and `pause_duration_secs: 0.0`.
+- A pause or resume of a `FAILED` run with a live retry acts on the retry.
+- A by-id call names the resolved run in `X-Harvest-Execution-Id`. A
+  failed resolution writes one failed audit row on the `name/id` target.
+- An activity pause without a reason stores the Postgres default reason.
+  A body `actor` labels the hold, and the audit row keeps the caller. A
+  registered local activity takes no task, so its pause is a `400`.
+- A queue pause with `shard_id: 0` holds the whole file, so
+  `scope_shard_id` reads `null`. Any other shard is the Postgres `400`.
+- A queue hold holds activity tasks only. A run has no task queue on this
+  backend, so its decision cycles keep going.
+
+The rules of each hold are in
+[the backend guide](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
 
 ### Admission views
 
