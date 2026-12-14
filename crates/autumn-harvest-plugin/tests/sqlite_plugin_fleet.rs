@@ -444,6 +444,48 @@ async fn tenant_read_routes_and_vantage_read_only_the_tenant_file() {
     fx.fleet.close_all().await;
 }
 
+/// The circuit and rate-limit routes serve each tenant from its own file. A
+/// baseline set on one tenant is absent from the list of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rate_limit_routes_serve_each_tenant_file() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    fx.client
+        .post("/harvest/tenants/acme/admin/rate-limits/noisy")
+        .json(&json!({ "refill_rate": 2.0, "burst": 3.0 }))
+        .send()
+        .await
+        .assert_ok();
+    let acme: Value = fx
+        .client
+        .get("/harvest/tenants/acme/admin/rate-limits")
+        .send()
+        .await
+        .json();
+    let keys: Vec<&str> = acme
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    assert_eq!(keys, ["noisy"], "{acme}");
+    let bee: Value = fx
+        .client
+        .get("/harvest/tenants/bee/admin/rate-limits")
+        .send()
+        .await
+        .json();
+    assert_eq!(bee, json!([]), "the baseline stays in the acme file");
+    let circuits: Value = fx
+        .client
+        .get("/harvest/tenants/bee/admin/circuits")
+        .send()
+        .await
+        .json();
+    assert_eq!(circuits, json!([]), "no activity declares a breaker");
+    fx.fleet.close_all().await;
+}
+
 /// The management API never creates a tenant, even when the fleet creates
 /// on demand. An unknown tenant is a `404` and leaves no file behind.
 #[tokio::test(flavor = "multi_thread")]
