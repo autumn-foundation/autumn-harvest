@@ -650,6 +650,11 @@ stores, so it can be a subset of the Postgres body.
 | `GET /admin/queues/paused` | |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
+| `POST /workflows/{id}/reset` | `?dry_run=true` answers the plan. See [Reset and batch routes](#reset-and-batch-routes) |
+| `POST /workflows/batch_reset`, `/workflows/batch_start` | admin only |
+| `GET /batch-operations`, `GET /batch-operations/{id}` | `status`, `action`, `limit` |
+| `POST /batch-operations` | admin only. `dry_run` answers the preview. `idempotency_key` names one job |
+| `POST /dags/{dag_name}/runs/{run_exec_id}/retry` | `from_nodes`, `reason`, `operator_id`, `dry_run` |
 
 `GET /workflows/{id}/result` follows the Postgres polling contract. A run
 that is not terminal answers `204` with `Retry-After: 1`. A terminal run
@@ -684,6 +689,32 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Reset and batch routes
+
+Each route answers the Postgres body, status codes and texts, and writes
+the Postgres audit row. The bodies and the error maps are the Postgres
+types and helpers, so the field set cannot drift.
+
+- A reset answers `201` with the new run. A dry run answers `200` with the
+  plan and writes no audit row. An invalid reset point answers `400` with
+  the unresolved side effects and the nearest valid points.
+- A batch reset and a batch operation preview read `status: "complete"`.
+  One file is one shard, so a preview names shard `0`.
+- A batch start answers `200` with each item result. An atomic batch with a
+  bad item answers `409` and starts nothing. An atomic start that fails
+  later also starts nothing, unlike Postgres. See
+  [Batch operations](sqlite-backend.md#batch-operations).
+- A batch operation answers `202` with its job id. A drive pass then runs
+  one chunk of each open job.
+- A DAG retry forks a `FAILED`, `CANCELLED` or `TIMED_OUT` run of the DAG
+  at its failed node. It answers `201` with the new run. Its audit row
+  names shard `0`, as each hold row of this backend does.
+
+The audit store is a second connection to the Harvest file. So an audit row
+commits after the write that it records, and a failed audit write never
+fails the route. The Postgres reset route answers `503` when it cannot
+write its success row.
 
 ### Pause routes
 

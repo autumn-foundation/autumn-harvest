@@ -64,6 +64,16 @@ it too.
 - An external activity park dropped the deadline of an awaited timer, so
   the timer never woke the run. The park now keeps it.
 
+**Reset and batch routes (issue #2939).** The SQLite plugin now serves
+`POST /workflows/{id}/reset`, `POST /workflows/batch_reset`,
+`POST /workflows/batch_start`, `GET` and `POST /batch-operations`,
+`GET /batch-operations/{id}` and
+`POST /dags/{dag_name}/runs/{run_exec_id}/retry`. Each one answers the
+Postgres body, status codes and texts, and writes the Postgres audit row.
+The handlers reuse the Postgres request types, response types and error
+maps. A DAG retry plans with the Postgres `resolve_retry_plan` and forks
+through the SQLite reset. `/fork` and `/rerun` still answer `501`.
+
 No new `WorkflowEvent` variant and no migration. The conformance rule N7
 masks the `lock_seq` of a `MutexGranted`, because Postgres takes it from one
 sequence for the whole database.
@@ -78,4 +88,7 @@ engine fixes. The conformance scenarios `cross_type_continue_as_new`,
 `the_run_chain_follows_a_cross_type_successor` covers the chain read.
 `crates/autumn-harvest-sqlite/tests/integration/workflow_pause.rs` covers
 the pause rules, and each history there replays on the core replayer.
-`activity_pause.rs` and `queue_pause.rs` there cover the hold rules.
+`activity_pause.rs` and `queue_pause.rs` there cover the hold rules. The
+plugin test `crates/autumn-harvest-plugin/tests/sqlite_plugin/reset_parity.rs`
+covers the reset and batch routes, and each new run there replays on the
+core replayer.

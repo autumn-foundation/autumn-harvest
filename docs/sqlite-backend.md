@@ -837,8 +837,10 @@ nothing. Postgres commits the items before the failure, and reports them.
 An item that sets `priority`, `fairness_key` or `context_headers` is
 rejected, as the start route refuses the same fields.
 
-The management routes of the three operations are not served yet. Each
-new history replays on the core `WorkflowReplayer`.
+The plugin serves the management routes of the three operations, with the
+Postgres bodies and audit rows. See the route table in
+[`sqlite-plugin.md`](sqlite-plugin.md#the-management-api). Each new history
+replays on the core `WorkflowReplayer`.
 
 ### Long-lived runs: `continue_as_new` and the history caps (issue #2023)
 
@@ -1642,9 +1644,10 @@ rt.run_until_blocked(exec).await?;
 The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
 `#[dag]` in an app on this backend always lowers.
 
-Two DAG operations are still missing: the DAG schedule override
-(`PATCH /dags/{dag_name}`, #2940) and a retry from a node, which needs reset
-(#2939).
+The plugin serves a retry from a node,
+`POST /dags/{dag_name}/runs/{run_exec_id}/retry`. It forks the failed run
+through the reset above, with the Postgres plan and texts. The DAG schedule
+override (`PATCH /dags/{dag_name}`) is still missing (#2940).
 
 ---
 
@@ -1902,7 +1905,7 @@ implementation does not ship. The silent gaps follow the list.
 
 - The circuit breaker and rate limit admin routes, which answer `501`:
   #2937.
-- Reset, fork and batch operations: #2939.
+- The fork and rerun routes, which answer `501`: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule
   routes that answer `501`: #2940. A schedule `queue_name` is #2948, and
   `all_writable_shards` is #2949.
