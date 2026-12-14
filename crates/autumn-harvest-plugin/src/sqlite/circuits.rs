@@ -18,6 +18,7 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::middleware;
 use axum::routing::{get, post};
+use serde::Deserialize;
 
 use super::api::{ApiState, map_error};
 use super::ops::{Audit, audit};
@@ -40,6 +41,13 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
             "/admin/circuits/{activity_name}/force-close",
             post(force_close).route_layer(admin),
         )
+}
+
+/// The path of a circuit route. A tenant route adds the tenant, so a bare
+/// `Path<String>` would refuse it.
+#[derive(Deserialize)]
+struct ActivityParams {
+    activity_name: String,
 }
 
 /// The Postgres `404` of an activity with no breaker.
@@ -68,7 +76,7 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Vec<CircuitSnapshot>
 /// `GET /admin/circuits/{activity_name}`.
 async fn one(
     State(state): State<ApiState>,
-    Path(activity_name): Path<String>,
+    Path(ActivityParams { activity_name }): Path<ActivityParams>,
 ) -> Result<Json<CircuitSnapshot>, AutumnError> {
     let breakers = breakers(&state).await?;
     breakers
@@ -81,7 +89,7 @@ async fn one(
 async fn force_open(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path(activity_name): Path<String>,
+    Path(ActivityParams { activity_name }): Path<ActivityParams>,
 ) -> Result<Json<CircuitSnapshot>, AutumnError> {
     force(&state, &headers, activity_name, true).await
 }
@@ -90,7 +98,7 @@ async fn force_open(
 async fn force_close(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path(activity_name): Path<String>,
+    Path(ActivityParams { activity_name }): Path<ActivityParams>,
 ) -> Result<Json<CircuitSnapshot>, AutumnError> {
     force(&state, &headers, activity_name, false).await
 }

@@ -29,6 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::api::{ApiState, map_error};
@@ -47,6 +48,19 @@ const SET_ROUTE: &str = "POST /admin/rate-limits/{activity_name}/override";
 
 /// The route of the override clear, for its audit row.
 const CLEAR_ROUTE: &str = "DELETE /admin/rate-limits/{activity_name}/override";
+
+/// The path of an override route. A tenant route adds the tenant, so a
+/// bare `Path<String>` would refuse it.
+#[derive(Deserialize)]
+struct ActivityParams {
+    activity_name: String,
+}
+
+/// The path of the permanent route.
+#[derive(Deserialize)]
+struct KeyParams {
+    key: String,
+}
 
 /// The rate-limit admin routes.
 pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
@@ -102,7 +116,7 @@ async fn list(
 async fn set_baseline(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path(key): Path<String>,
+    Path(KeyParams { key }): Path<KeyParams>,
     Json(request): Json<SetRateLimitRequest>,
 ) -> Result<Json<Value>, AutumnError> {
     if request.refill_rate <= 0.0 {
@@ -236,7 +250,7 @@ async fn write_failed(
 async fn set_override(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path(activity_name): Path<String>,
+    Path(ActivityParams { activity_name }): Path<ActivityParams>,
     body: Result<Json<RateLimitPacingOverrideRequest>, JsonRejection>,
 ) -> Response {
     let checked = match check_override(&state, &activity_name, body) {
@@ -291,7 +305,7 @@ async fn set_override(
 async fn clear_override(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path(activity_name): Path<String>,
+    Path(ActivityParams { activity_name }): Path<ActivityParams>,
 ) -> Response {
     let declared = match static_limit(&state, &activity_name) {
         Ok(declared) => declared,

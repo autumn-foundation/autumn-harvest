@@ -483,6 +483,16 @@ async fn the_rate_limit_routes_serve_each_tenant_file() {
         .await
         .json();
     assert_eq!(circuits, json!([]), "no activity declares a breaker");
+    fx.client
+        .get("/harvest/tenants/bee/admin/circuits/whoami")
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .delete("/harvest/tenants/bee/admin/rate-limits/whoami/override")
+        .send()
+        .await
+        .assert_status(404);
     fx.fleet.close_all().await;
 }
 
