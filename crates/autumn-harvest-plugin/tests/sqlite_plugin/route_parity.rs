@@ -30,7 +30,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ),
     ("DELETE /admin/rate-limits/{activity_name}/override", 2937),
     ("DELETE /admin/tls/key-exchange-policy", 2941),
-    ("DELETE /calendars/{name}", 2940),
     ("GET /activities", 2941),
     ("GET /activities/{activity_name}", 2941),
     ("GET /admin/activity-types/{activity_name}/defaults", 2941),
@@ -80,8 +79,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /agents/{kind}/profile/policy/changes", 2947),
     ("GET /agents/{kind}/profile/versions", 2947),
     ("GET /agents/{kind}/profile/versions/{version}", 2947),
-    ("GET /calendars", 2940),
-    ("GET /calendars/{name}", 2940),
     ("GET /dead-letters", 2949),
     ("GET /dead-letters/aggregate", 2949),
     ("GET /executions/{exec_id}/events/stream", 2941),
@@ -138,7 +135,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("POST /agents/{kind}/profile/activate", 2947),
     ("POST /agents/{kind}/profile/policy/reset", 2947),
     ("POST /agents/{kind}/profile/rollback", 2947),
-    ("POST /calendars", 2940),
     ("POST /dead-letters/discard", 2949),
     ("POST /dead-letters/replay", 2949),
     ("POST /dead-letters/{id}/replay", 2949),
@@ -174,7 +170,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("PUT /admin/agents/{kind}/sampling-policy", 2947),
     ("PUT /admin/tls/key-exchange-policy", 2941),
     ("PUT /agents/{kind}/profile/policy", 2947),
-    ("PUT /calendars/{name}", 2940),
 ];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of

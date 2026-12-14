@@ -34,6 +34,7 @@ pub mod agent;
 mod answers;
 mod api;
 mod batch;
+mod calendars;
 pub(crate) mod dags;
 mod driver;
 mod fleet;
