@@ -49,8 +49,8 @@ fn slots(minutes: &[i64]) -> Vec<(Timestamp, Timestamp)> {
 /// A backfill request of `minutes` by the `ops` actor.
 fn request(minutes: &[i64]) -> BackfillRequest {
     let planned = slots(minutes);
-    let from = planned.first().map_or(at(T0), |slot| slot.0);
-    let to = planned.last().map_or(at(T0), |slot| slot.0);
+    let from = planned.first().map_or_else(|| at(T0), |slot| slot.0);
+    let to = planned.last().map_or_else(|| at(T0), |slot| slot.0);
     BackfillRequest::new(from, to, planned).by("ops", "api")
 }
 
@@ -81,13 +81,25 @@ fn reasons(pairs: &[(&str, usize)]) -> BTreeMap<String, usize> {
     pairs.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect()
 }
 
-/// Assert that the history of each run replays.
-async fn assert_replays(rt: &SqliteRuntime, runs: &[autumn_harvest_sqlite::ScheduleRun]) {
-    for run in runs {
+/// The history of each run in `runs`.
+fn histories(
+    rt: &SqliteRuntime,
+    runs: &[autumn_harvest_sqlite::ScheduleRun],
+) -> Vec<Vec<autumn_harvest_sqlite::WorkflowEvent>> {
+    runs.iter()
+        .map(|run| rt.load_history(run.execution_id).unwrap())
+        .collect()
+}
+
+/// Assert that each history of the workflow `info` replays.
+async fn assert_replays(
+    histories: Vec<Vec<autumn_harvest_sqlite::WorkflowEvent>>,
+    info: &autumn_harvest::WorkflowInfo,
+) {
+    for history in histories {
         let report = WorkflowReplayer::new()
-            .register_fn("tick", tick_info().handler)
-            .register_fn("paced", paced_info().handler)
-            .replay_from_events(rt.load_history(run.execution_id).unwrap())
+            .register_fn(info.name, info.handler)
+            .replay_from_events(history)
             .await;
         assert!(
             matches!(report.status, ReplayStatus::ReplaySucceeded),
@@ -142,7 +154,7 @@ async fn each_missing_slot_starts_once_as_a_backfill() {
         backfilled.iter().all(|r| r.state == "COMPLETED"),
         "{backfilled:?}"
     );
-    assert_replays(&rt, &backfilled).await;
+    assert_replays(histories(&rt, &backfilled), &tick_info()).await;
 
     let again = rt
         .backfill_schedule("tick", &request(&[-2, -1, 1]))
@@ -226,6 +238,15 @@ async fn a_backfill_keeps_the_run_limit_and_the_budget() {
     assert_eq!(row.exhausted_reason.as_deref(), Some("max_runs_exhausted"));
     assert_eq!(row.exhausted_at, Some(at(T0)));
     assert_eq!(row.next_run_at, next, "a backfill keeps the next slot");
+
+    rt.run_until_idle().await.unwrap();
+    for (workflow, info) in [("tick", tick_info()), ("paced", paced_info())] {
+        let runs = rt
+            .schedule_runs(workflow, &ScheduleRunFilter::new(10))
+            .unwrap();
+        assert!(runs.iter().all(|r| r.origin.as_deref() == Some("backfill")));
+        assert_replays(histories(&rt, &runs), &info).await;
+    }
 }
 
 /// The start throttle holds the slots past its burst. A held slot counts

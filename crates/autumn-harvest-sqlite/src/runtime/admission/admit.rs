@@ -768,6 +768,26 @@ pub(in crate::runtime) fn gate_slot(
     Ok(SlotGate::Held)
 }
 
+/// Whether the start throttle holds the slot run `workflow_id` at `now`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(in crate::runtime) fn slot_is_held(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: &str,
+    now: i64,
+) -> SqliteResult<bool> {
+    Ok(throttle::held_row(conn, workflow_name, workflow_id, now)?.is_some())
+}
+
+/// Whether a start of `workflow_name` with `input` passes the start
+/// throttle of `policy`.
+pub(in crate::runtime) fn is_throttled(policy: Option<&AdmissionPolicy>, input: &Value) -> bool {
+    policy.is_some_and(|p| p.resolves_throttle(input))
+}
+
 /// Give back the token of a slot that created no run.
 ///
 /// # Errors

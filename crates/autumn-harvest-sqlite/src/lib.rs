@@ -919,6 +919,7 @@ mod reset;
 mod retention;
 mod runtime;
 mod schedule;
+mod schedule_backfill;
 mod schedule_runs;
 mod schedule_tick;
 mod schema;
@@ -980,6 +981,7 @@ pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
     schedule_id,
 };
+pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;

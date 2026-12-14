@@ -529,6 +529,17 @@ impl SqliteReader {
         crate::schedule_runs::list(&self.conn, schedule, filter)
     }
 
+    /// The newest backfill log row of each schedule. See
+    /// [`SqliteRuntime::last_backfills`](crate::SqliteRuntime::last_backfills).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn last_backfills(&self) -> SqliteResult<Vec<crate::BackfillLog>> {
+        crate::schedule_backfill::last_backfills(&self.conn)
+    }
+
     /// The scheduled runs of `schedule` by state. See
     /// [`SqliteRuntime::schedule_run_summary`](crate::SqliteRuntime::schedule_run_summary).
     ///

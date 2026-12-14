@@ -30,6 +30,7 @@ mod register;
 mod reset;
 mod run_rows;
 mod schedule_activity;
+mod schedule_backfill;
 mod schedule_fire;
 mod schedules;
 mod sealed_runs;

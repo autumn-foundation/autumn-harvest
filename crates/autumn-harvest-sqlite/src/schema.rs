@@ -510,6 +510,28 @@ CREATE TABLE IF NOT EXISTS harvest_schedule_decisions (
 CREATE INDEX IF NOT EXISTS idx_harvest_schedule_decisions_name
     ON harvest_schedule_decisions (schedule_name, id);
 
+-- The backfill log, as on Postgres. Each backfill of a schedule adds one
+-- row. The schedule routes show the newest row as `last_backfill`.
+CREATE TABLE IF NOT EXISTS harvest_backfill_log (
+    id            TEXT PRIMARY KEY,        -- a UUID v4
+    schedule_name TEXT NOT NULL,
+    actor         TEXT NOT NULL,
+    source        TEXT NOT NULL,
+    from_ts       INTEGER NOT NULL,        -- epoch microseconds
+    to_ts         INTEGER NOT NULL,        -- epoch microseconds
+    dry_run       INTEGER NOT NULL,
+    total         INTEGER NOT NULL,
+    dispatched    INTEGER NOT NULL,
+    skipped       INTEGER NOT NULL,
+    failed        INTEGER NOT NULL,
+    status        TEXT NOT NULL,           -- dry_run | complete | partial
+    error_summary TEXT,
+    started_at    INTEGER NOT NULL,        -- epoch microseconds
+    completed_at  INTEGER                  -- epoch microseconds
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_backfill_log_schedule
+    ON harvest_backfill_log (schedule_name, started_at);
+
 -- Named sets of excluded dates for calendar-aware schedules, as on
 -- Postgres. A built-in calendar cannot be deleted.
 CREATE TABLE IF NOT EXISTS harvest_calendars (

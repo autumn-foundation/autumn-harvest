@@ -30,7 +30,9 @@ use crate::error::{SqliteError, SqliteResult};
 
 use super::outcome::StartOutcome;
 
-pub(in crate::runtime) use admit::{SlotGate, SlotRun, gate_slot, give_back_slot};
+pub(in crate::runtime) use admit::{
+    SlotGate, SlotRun, gate_slot, give_back_slot, is_throttled, slot_is_held,
+};
 pub use quota::llm_budget;
 pub use status::{
     ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
