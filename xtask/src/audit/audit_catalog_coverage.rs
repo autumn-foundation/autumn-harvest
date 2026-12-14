@@ -361,7 +361,7 @@ mod tests {
         let commands = tree(&["audit a", "audit b", "ci smoke scaffold"], &["ci smoke"]);
         let found = xtask_coverage(&commands, page);
         assert_eq!(found.missing, ["audit b"]);
-        assert!(found.stale.is_empty());
+        assert_eq!(found.stale, Vec::<(usize, String)>::new());
     }
 
     #[test]

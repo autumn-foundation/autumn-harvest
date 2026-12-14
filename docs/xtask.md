@@ -23,6 +23,9 @@ a published measurement.
 To add a command, add a module under `xtask/src/<group>/`, then add its
 variant to the `Command` enum in `xtask/src/<group>/mod.rs`. Add a row here.
 An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
+`cargo xtask audit audit-catalog-coverage` fails on a command with no row in
+either page. A row for a parent, such as `ci release`, covers each command
+below it.
 
 ## Audits (CI gates)
 
@@ -30,6 +33,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 |---|---|---|
 | `cargo xtask audit action-sha-pin` | `xtask/src/audit/action_sha_pin.rs` | `docs/audits/action-sha-pin.py` |
 | `cargo xtask audit audit-catalog-coverage` | `xtask/src/audit/audit_catalog_coverage.rs` | `docs/audits/audit-catalog-coverage.py` |
+| `cargo xtask audit byte-size-parse-sync` | `xtask/src/audit/byte_size_parse_sync.rs` | none (new command) |
 | `cargo xtask audit cli-flag-coverage` | `xtask/src/audit/cli_flag_coverage.rs` | `docs/audits/cli-flag-coverage.py` |
 | `cargo xtask audit code-path-drift` | `xtask/src/audit/code_path_drift.rs` | none (new command) |
 | `cargo xtask audit comment-hygiene` | `xtask/src/audit/comment_hygiene/mod.rs` | `docs/audits/comment-hygiene.py` |
