@@ -16,6 +16,7 @@
 //! point, so both backends accept the same points.
 
 use autumn_harvest::event::ForkEffects;
+use autumn_harvest::fork_plan::WorkflowForkError;
 use autumn_harvest::reset_plan::{
     ResetPlan, ResetPoint, ResetResult, ResetSignalReapplyPolicy, ResetSkipReason,
     WorkflowResetError, WorkflowResetRequest, batch_skip_reason, resolve_reset_point,
@@ -29,10 +30,8 @@ use crate::reset::{self as stored, ResetSource};
 use crate::{composition, history_cap, queue, store};
 
 use super::SqliteRuntime;
+use super::fork::{is_fork, lineage_refusal};
 use super::run_rows::successor_config;
-
-/// The most fork ancestors that a reset reads, as on Postgres.
-const MAX_FORK_LINEAGE: usize = 64;
 
 /// The states that a reset seals without the terminal opt-in.
 const LIVE_STATES: &[&str] = &["RUNNING", "PAUSED"];
@@ -81,70 +80,27 @@ fn gate_source(
     Ok(())
 }
 
-/// Whether a row with `start_source` is a fork. A reset of a fork keeps the
-/// `fork` provenance, so it stays a fork.
-fn is_fork(start_source: Option<&str>) -> bool {
-    start_source == Some(StartSource::Fork.as_str())
-}
-
-/// Refuse a fork whose lineage reaches an erased run, or cannot be walked.
+/// Refuse a reset whose fork lineage reaches an erased run, or cannot be
+/// walked.
 ///
-/// The walk follows `start_source_ref` while the row is a fork. A missing or
-/// malformed link, or a lineage past [`MAX_FORK_LINEAGE`] links, cannot
-/// prove the lineage clean. So the walk fails closed, as on Postgres. The
-/// texts of the refusals are the Postgres texts.
+/// [`lineage_refusal`] walks the lineage, as a fork does. The texts of the
+/// refusals are the Postgres texts.
 fn check_fork_lineage(
     conn: &rusqlite::Connection,
     exec: ExecutionId,
     source: &ResetSource,
 ) -> SqliteResult<()> {
-    let lineage = |reason: String| {
-        SqliteError::Reset(WorkflowResetError::ForkLineage {
-            exec_id: exec,
-            reason,
-        })
-    };
-    let malformed = |child: ExecutionId| {
-        lineage(format!(
-            "the fork lineage of workflow execution {child} has a malformed source reference, \
-             so its erasure cannot be ruled out"
-        ))
-    };
-    let mut current = (
-        is_fork(source.start_source.as_deref()),
-        source.start_source_ref.clone(),
-    );
-    let mut child = exec;
-    for _ in 0..MAX_FORK_LINEAGE {
-        let (true, reference) = current else {
-            return Ok(());
-        };
-        let Some(parent) = reference.and_then(|r| r.parse::<ExecutionId>().ok()) else {
-            return Err(malformed(child));
-        };
-        let Some((input, start_source, start_source_ref)) =
-            stored::lineage_link(conn, &parent.to_string())?
-        else {
-            return Err(lineage(format!(
-                "fork lineage ancestor {parent} no longer exists on this shard, so its erasure \
-                 cannot be ruled out"
-            )));
-        };
-        if autumn_harvest::erase::execution_input_is_erased(&input) {
-            return Err(SqliteError::Reset(WorkflowResetError::ErasedSource {
-                exec_id: parent,
-            }));
+    match lineage_refusal(conn, exec, source)? {
+        None => Ok(()),
+        Some(WorkflowForkError::ErasedSource { exec_id }) => {
+            Err(SqliteError::Reset(WorkflowResetError::ErasedSource {
+                exec_id,
+            }))
         }
-        child = parent;
-        current = (is_fork(start_source.as_deref()), start_source_ref);
-    }
-    match current {
-        (true, Some(_)) => Err(lineage(format!(
-            "the fork lineage is deeper than {MAX_FORK_LINEAGE} links, so no erased ancestor \
-             can be ruled out"
-        ))),
-        (true, None) => Err(malformed(child)),
-        (false, _) => Ok(()),
+        Some(refusal) => Err(SqliteError::Reset(WorkflowResetError::ForkLineage {
+            exec_id: exec,
+            reason: refusal.to_string(),
+        })),
     }
 }
 

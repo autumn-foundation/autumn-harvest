@@ -64,6 +64,34 @@ pub(super) fn enforce(
     })
 }
 
+/// Refuse the new run `exec` of `key` when the history of the other runs
+/// of the key and its own `bytes` pass `limit`.
+///
+/// A fork starts with a copied history, so its own bytes count, as in the
+/// Postgres `check_stored_history`. The reported usage is the usage of the
+/// other runs.
+pub(in crate::runtime) fn enforce_history_bytes(
+    conn: &Connection,
+    exec: ExecutionId,
+    workflow_name: &str,
+    key: &str,
+    limit: u64,
+    bytes: u64,
+) -> SqliteResult<()> {
+    let usage = usage(conn, exec, workflow_name, key)?;
+    let current = u64::try_from(usage.history_bytes).unwrap_or(0);
+    if current.saturating_add(bytes) <= limit {
+        return Ok(());
+    }
+    Err(SqliteError::QuotaExceeded {
+        workflow_name: workflow_name.to_string(),
+        key: key.to_string(),
+        resource: autumn_harvest::quota::QuotaResource::HistoryBytes,
+        limit,
+        current,
+    })
+}
+
 /// The LLM spend of a run and of its quota key.
 ///
 /// The key spend sums the calls of every run of the same type and key that

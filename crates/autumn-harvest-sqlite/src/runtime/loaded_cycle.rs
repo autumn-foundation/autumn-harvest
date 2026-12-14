@@ -1,5 +1,7 @@
 //! The body of one decision cycle.
 
+use std::collections::BTreeMap;
+
 use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES};
 use autumn_harvest::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES;
 use autumn_harvest::executor::{LentCycle, run_workflow_lending_history_keep};
@@ -27,6 +29,7 @@ use super::cancel_seal::{
     TERMINATED_STATE, TIMED_OUT_STATE,
 };
 use super::commands::{Applied, is_dispatch};
+use super::fork::recorded_fork_refusal;
 use super::outcome::RunState;
 use super::run_rows::retry_plan;
 use super::start_tx::SEALED_STATE;
@@ -442,6 +445,23 @@ impl SqliteRuntime {
             return self.contain_workflow_panic(exec, &ingest, error, &caps, clock);
         }
         self.workflow_panic_strikes.remove(&exec);
+
+        // Issue #2000: a recorded fork never runs an effect that it cannot
+        // serve from the record. The run fails with the Postgres text, and no
+        // command of the cycle persists. Under a pending cancel the failed
+        // cycle cancels the run, as on Postgres.
+        let (outcome, pending) = recorded_fork_refusal(history, &outcome, &pending).map_or(
+            (outcome, pending),
+            |error| {
+                let failed = WorkflowOutcome::Failed {
+                    error,
+                    non_deterministic_details: None,
+                    handler_panic: false,
+                    unhandled_signals: BTreeMap::new(),
+                };
+                (failed, Vec::new())
+            },
+        );
 
         // Issue #2224: a result nested past the cap cannot be read back. The
         // body has already returned, so it cannot handle the error. The run

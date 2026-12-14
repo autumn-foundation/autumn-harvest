@@ -1045,8 +1045,16 @@ fn add_start_source_columns(conn: &Connection) -> SqliteResult<()> {
             &format!("ALTER TABLE harvest_executions ADD COLUMN {column} TEXT"),
         )?;
     }
+    conn.execute_batch(FORK_SOURCE_INDEX)?;
     Ok(())
 }
+
+/// The index of the forks of a run. Retention walks it down a fork lineage
+/// to keep each run that an open recorded fork reads. It is partial, so a
+/// run that is not a fork costs nothing in it.
+const FORK_SOURCE_INDEX: &str = "\
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_fork_source \
+        ON harvest_executions (start_source_ref) WHERE start_source = 'fork';";
 
 /// Add the schedule origin and slot of a run to an older file. An old row
 /// reads NULL in each, as a Postgres row from before the origin column does.

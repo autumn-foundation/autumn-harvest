@@ -63,9 +63,39 @@ const CANDIDATES: &str = "\
     ORDER BY closed_at, exec_id \
     LIMIT ?4";
 
-/// Whether an open recorded fork has the run `?1` in its fork lineage.
-#[allow(dead_code)]
-const PINNED_BY_RECORDED_FORK: &str = "SELECT 0";
+/// Whether an open recorded fork has the run `?1` in its fork lineage, as
+/// on Postgres.
+///
+/// A recorded fork reads its record source while it runs. A reset or a new
+/// fork of it walks its whole lineage and refuses a gap. So retention keeps
+/// each run in the lineage until each such fork is closed.
+///
+/// The walk goes down from `?1` through fork rows in any state, because a
+/// closed fork can have open forks below it. Each step probes the partial
+/// index `idx_harvest_executions_fork_source`. The bound is one link past
+/// the lineage walk, as on Postgres.
+///
+/// The last `WorkflowForked` marker of a fork sets its mode. A fork with no
+/// marker, or a marker with no `effects` key, fails safe as recorded. A live
+/// fork reads no source, so it keeps nothing.
+const PINNED_BY_RECORDED_FORK: &str = "\
+    WITH RECURSIVE descendant(id, depth) AS ( \
+        SELECT f.exec_id, 1 FROM harvest_executions f \
+         WHERE f.start_source = 'fork' AND f.start_source_ref = ?1 \
+        UNION \
+        SELECT f.exec_id, d.depth + 1 FROM descendant d \
+          JOIN harvest_executions f \
+            ON f.start_source = 'fork' AND f.start_source_ref = d.id \
+         WHERE d.depth < 65 \
+    ) \
+    SELECT EXISTS ( \
+        SELECT 1 FROM descendant d JOIN harvest_executions f ON f.exec_id = d.id \
+         WHERE f.state IN ('RUNNING', 'PAUSED') \
+           AND (SELECT json_extract(m.event_json, '$.data.effects') FROM harvest_events m \
+                 WHERE m.exec_id = f.exec_id \
+                   AND json_extract(m.event_json, '$.type') = 'WorkflowForked' \
+                 ORDER BY m.seq DESC LIMIT 1) IS NOT 'live' \
+    )";
 
 /// The ages of one retention pass (issue #2471).
 ///
@@ -254,7 +284,7 @@ fn purge_scope(
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
             return Ok(removed);
         };
-        let batch: Vec<(&str, &str)> = rows
+        let mut batch: Vec<(&str, &str)> = rows
             .iter()
             .filter_map(|(_, id, name)| match (id, name) {
                 (Value::Text(id), Value::Text(name)) => Some((id.as_str(), name.as_str())),
@@ -262,6 +292,9 @@ fn purge_scope(
                 _ => None,
             })
             .collect();
+        // A run that an open recorded fork reads stays. The cursor still
+        // moves past it, so the pass makes progress.
+        batch = unpinned(&tx, batch)?;
         let count = if scope.dry_run {
             batch.len()
         } else {
@@ -282,6 +315,21 @@ fn purge_scope(
         }
         cursor = last;
     }
+}
+
+/// The runs of `batch` that no open recorded fork reads.
+fn unpinned<'a>(
+    tx: &Connection,
+    batch: Vec<(&'a str, &'a str)>,
+) -> SqliteResult<Vec<(&'a str, &'a str)>> {
+    let mut pinned = tx.prepare_cached(PINNED_BY_RECORDED_FORK)?;
+    let mut kept = Vec::with_capacity(batch.len());
+    for run in batch {
+        if !pinned.query_row([run.0], |row| row.get::<_, bool>(0))? {
+            kept.push(run);
+        }
+    }
+    Ok(kept)
 }
 
 /// Delete every row of each run in `batch`. Returns the runs removed.

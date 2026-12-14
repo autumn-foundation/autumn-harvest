@@ -407,6 +407,13 @@
 //! that budget. Neither call writes to the history. A run has no queue on
 //! this backend, so a queue hold holds activity tasks only.
 //!
+//! ## Fork a run
+//!
+//! [`SqliteRuntime::fork`] copies a history prefix of a run to a new run with
+//! a new workflow id, and never writes the source. It takes the Postgres
+//! request type, with the Postgres texts and caps. A recorded fork serves
+//! each activity from its source record, and never runs an effect again.
+//!
 //! ## Batch operations
 //!
 //! [`SqliteRuntime::batch_reset`] resets each run that a filter names.
@@ -903,6 +910,7 @@ mod entity_state;
 mod error;
 mod external_task;
 pub mod fleet_epoch;
+mod fork;
 mod history_cache;
 mod history_cap;
 mod history_page;

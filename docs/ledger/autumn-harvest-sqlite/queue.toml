@@ -256,6 +256,14 @@ kind = ["write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 
+["settle_fork_task"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
+
 ["unpark_all"]
 driver = "setup"
 backend = ["sqlite"]

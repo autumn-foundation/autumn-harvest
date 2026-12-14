@@ -44,6 +44,13 @@ kind = ["ddl"]
 tables = ["harvest_executions", "harvest_signals"]
 measured = "unmeasured"
 
+["add_start_source_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["back_fill_promise_keys"]
 driver = "setup"
 backend = ["sqlite"]

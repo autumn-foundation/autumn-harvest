@@ -860,22 +860,61 @@ pub fn record_heartbeat(conn: &Connection, task_id: &str, details: &Value) -> Sq
 /// terminal event. A `CANCELLED` row is terminal for this queue:
 /// [`next_ready_task`] only selects `state = 'PENDING'`, so a cancelled
 /// loser never runs again.
+///
+/// A race loser that a recorded fork holds is `CANCELLED` with the mark
+/// [`FORK_HOLD_ERROR`](autumn_harvest::fork_plan::FORK_HOLD_ERROR). The
+/// cancel matches it too, so the fork gets the loser terminal of its race.
+/// The row then stores `reason` as its error, as on Postgres. That clears the
+/// mark, so a second cancel of the same loser matches nothing.
 pub fn cancel_activity_task(
     conn: &Connection,
     exec_id: ExecutionId,
     activity_id: ActivityExecId,
+    reason: &str,
 ) -> SqliteResult<bool> {
     let n = conn
         .prepare_cached(CANCEL_ACTIVITY_TASK_SQL)?
-        .execute(params![exec_id.to_string(), activity_id.to_string()])?;
+        .execute(params![
+            exec_id.to_string(),
+            activity_id.to_string(),
+            autumn_harvest::fork_plan::FORK_HOLD_ERROR,
+            reason
+        ])?;
     Ok(n > 0)
 }
 
 /// The run's own id lets `idx_harvest_tasks_exec_state_seq` find the task (issue
 /// #2429).
 /// The task table keeps finished rows, so an `activity_id` match alone scans it.
-const CANCEL_ACTIVITY_TASK_SQL: &str = "UPDATE harvest_tasks SET state = 'CANCELLED' \
-     WHERE exec_id = ?1 AND activity_id = ?2 AND state IN ('PENDING', 'RUNNING')";
+const CANCEL_ACTIVITY_TASK_SQL: &str = "UPDATE harvest_tasks SET state = 'CANCELLED', \
+       last_error = ?4 \
+     WHERE exec_id = ?1 AND activity_id = ?2 \
+       AND (state IN ('PENDING', 'RUNNING') OR (state = 'CANCELLED' AND last_error = ?3))";
+
+/// Cancel the open task of an activity that the fork record settles, and
+/// store `mark` as its error. Returns `true` iff a row was cancelled.
+///
+/// A served activity gets its outcome from the record, so no worker runs
+/// it. A held race loser keeps the mark, so its race still finds it. This
+/// mirrors the cancel in the Postgres `serve_recorded_activities`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn settle_fork_task(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+    mark: &str,
+) -> SqliteResult<bool> {
+    let n = conn
+        .prepare_cached(
+            "UPDATE harvest_tasks SET state = 'CANCELLED', last_error = ?3 \
+             WHERE exec_id = ?1 AND activity_id = ?2 AND state IN ('PENDING', 'RUNNING')",
+        )?
+        .execute(params![exec_id.to_string(), activity_id.to_string(), mark])?;
+    Ok(n > 0)
+}
 
 // ── Durable timers ───────────────────────────────────────────────────────────
 
@@ -1161,12 +1200,17 @@ mod tests {
         let conn = open();
         let exec = ExecutionId::new();
         let activity = autumn_harvest::ActivityExecId::new();
-        cancel_activity_task(&conn, exec, activity).unwrap();
+        cancel_activity_task(&conn, exec, activity, "lost").unwrap();
 
         let plan: String = conn
             .query_row(
                 &format!("EXPLAIN QUERY PLAN {CANCEL_ACTIVITY_TASK_SQL}"),
-                params![exec.to_string(), activity.to_string()],
+                params![
+                    exec.to_string(),
+                    activity.to_string(),
+                    autumn_harvest::fork_plan::FORK_HOLD_ERROR,
+                    "lost"
+                ],
                 |row| row.get::<_, String>(3),
             )
             .unwrap();
@@ -1468,7 +1512,7 @@ mod tests {
             .unwrap();
         }
 
-        assert!(cancel_activity_task(&conn, exec, activity).unwrap());
+        assert!(cancel_activity_task(&conn, exec, activity, "lost").unwrap());
         assert_eq!(
             super::task_state(&conn, "open").unwrap().as_deref(),
             Some("CANCELLED")
@@ -1481,7 +1525,7 @@ mod tests {
             super::task_state(&conn, "other").unwrap().as_deref(),
             Some("PENDING")
         );
-        assert!(!cancel_activity_task(&conn, exec, activity).unwrap());
+        assert!(!cancel_activity_task(&conn, exec, activity, "lost").unwrap());
     }
 
     // Issue #2028: a seal deletes the unkeyed undelivered rows. A keyed row

@@ -776,6 +776,75 @@ refused, and the source is not sealed.
 
 The new history replays on the core `WorkflowReplayer`.
 
+### Fork a run
+
+`fork` copies a history prefix of a run to a new run with a new workflow
+id. It never writes a source row, so it accepts a source in any state. The
+request, the result and each refusal are the Postgres types from
+`autumn_harvest::fork_plan`, so both backends take the same decisions.
+
+```rust
+use autumn_harvest::event::ForkEffects;
+use autumn_harvest::fork_plan::WorkflowForkRequest;
+
+let result = rt.fork(
+    exec,
+    WorkflowForkRequest {
+        effects: ForkEffects::Recorded,
+        ..WorkflowForkRequest::default()
+    },
+)?;
+rt.run_until_blocked(result.new_exec_id).await?;
+```
+
+**The new run.** It copies the source events up to the fork point with the
+same `seq` values and the same bytes. It then appends `WorkflowForked` and
+one `ForkActivityResultOverridden` for each activity override. A fork at
+point 0 can take a new input. The run keeps the timeout, the memo and the
+search attributes of its source. It starts at attempt 1, with no retry
+policy and no schedule. Its admission keys resolve from its input under the
+current policy of its type. `start_source` is `fork`, and
+`start_source_ref` names the source. The workflow id is the caller's, or an
+id derived from the source.
+
+**Recorded effects.** The default mode never runs an effect again. When the
+fork schedules an activity, the runtime resolves it in the same
+transaction:
+
+- An override answers first, then the source record with the same name,
+  occurrence and input.
+- An activity that the record cannot serve fails with the non-retryable
+  `ForkEffectUnavailable` error.
+- A race loser that the source cancelled stays held, so the same branch
+  wins again.
+- A source that retention removed or that an erasure reached serves no
+  record, so each activity fails closed.
+
+A cycle that asks for an effect that the record cannot serve fails the run
+with the Postgres text. A local activity, a child, an external activity, a
+signal to another run and a continue-as-new are such effects. Under a pending cancel, the run is
+cancelled instead. `live` and `live_quiet` run each activity that has no
+override.
+
+**Retention.** A run stays while an open recorded fork has it in its fork
+lineage. A live fork keeps nothing.
+
+**Refusals.** Each refusal is `SqliteError::Fork` and writes nothing:
+
+- An erased source, or a fork lineage that reaches an erased run or cannot
+  be walked.
+- A workflow type that this runtime does not register.
+- An input that fails the input schema or the input cap, and an override
+  output over the activity result cap.
+- A history with a continue-as-new, and a fork point that is invalid, that
+  holds a mutex grant or that recorded mode cannot serve.
+- An invalid activity override.
+- A workflow id that equals the source id, or that another live run holds.
+- A new history at a history cap. A new history over the history quota of
+  its key is `SqliteError::QuotaExceeded`.
+
+The new history replays on the core `WorkflowReplayer`.
+
 ### Batch operations
 
 The runtime serves the three Postgres batch operations. Each one takes the
