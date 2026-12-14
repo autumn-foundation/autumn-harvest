@@ -53,6 +53,8 @@ fail-now routes. Each answers the Postgres body, status codes and audit
 row. `SqliteRuntime` gains `retry_activity_now` and `fail_activity_now`.
 A drain finalizes a result only while its claim is current, so a forced
 task gets no second terminal event. The plugin driver runs one body at a
-time, so a fail-now waits for a body in flight. Tests:
+time, so a fail-now waits for a body in flight. A drive hands a `RUNNING`
+row with no body back to the claim, so a fail-now finds one in practice
+only in a paused run. Tests:
 `activity_ops_parity` in the SQLite plugin suite and `activity_ops` in the
 SQLite suite.

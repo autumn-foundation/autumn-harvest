@@ -6,8 +6,9 @@
 //! `external_handoffs_integration.rs` and the retry-now route.
 //!
 //! A fail-now needs a `RUNNING` task. A body holds the driver while it
-//! runs. So a test holds the activity type. Then it marks its task
-//! `RUNNING` in the Harvest file, as the Postgres tests seed one.
+//! runs. So a test holds the activity type and pauses the run. Then it
+//! marks its task `RUNNING` in the Harvest file, as the Postgres tests
+//! seed one.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -186,6 +187,10 @@ fn task_state(dir: &Path, task: &str) -> String {
 
 /// A held `ops_hung_wf` run whose task is `RUNNING`. Returns the run and
 /// the task.
+///
+/// A drive of a run hands an orphan `RUNNING` row back to the claim. A
+/// paused run gets no drive. So the run is paused before the mark, and a
+/// test resumes it with [`resume`] after its fail-now.
 async fn running_task(client: &TestClient, dir: &Path) -> (String, String) {
     let held = post(
         client,
@@ -196,6 +201,8 @@ async fn running_task(client: &TestClient, dir: &Path) -> (String, String) {
     assert_eq!(held.status, 200, "{held:?}");
     let exec = start(client, "ops_hung_wf", 7).await;
     let task = task_of(dir, &exec, "state = 'PENDING'").await;
+    let paused = post(client, &format!("/workflows/{exec}/pause"), &json!({})).await;
+    assert_eq!(paused.status, 200, "{paused:?}");
     raw(dir)
         .execute(
             "UPDATE harvest_tasks SET state = 'RUNNING' WHERE task_id = ?1",
@@ -203,6 +210,12 @@ async fn running_task(client: &TestClient, dir: &Path) -> (String, String) {
         )
         .unwrap();
     (exec, task)
+}
+
+/// Resume the paused run `exec`, so it takes the result of a fail-now.
+async fn resume(client: &TestClient, exec: &str) {
+    let resumed = post(client, &format!("/workflows/{exec}/resume"), &json!({})).await;
+    assert_eq!(resumed.status, 200, "{resumed:?}");
 }
 
 /// Poll the run until `done` accepts its execution.
@@ -271,6 +284,7 @@ async fn force_fail_over_http_returns_202_and_writes_audit_row() {
     let rows = audit_rows(&client, "activity.fail_now", &task).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["status"], "succeeded");
+    resume(&client, &exec).await;
     assert_eq!(
         rows[0]["route_or_command"],
         "POST /workflows/{id}/activities/{activity_exec_id}/fail-now"
@@ -302,6 +316,7 @@ async fn second_call_is_idempotent_over_http() {
     let first = post(&client, &uri, &json!({})).await;
     assert_eq!(first.status, 202, "{first:?}");
     assert_eq!(first.body["forced"], true);
+    resume(&client, &exec).await;
     wait_run(&client, &exec, |e| e["state"] == "COMPLETED").await;
 
     let second = post(&client, &uri, &json!({})).await;

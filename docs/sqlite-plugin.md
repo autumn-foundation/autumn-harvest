@@ -719,7 +719,9 @@ the handoff bodies, so a field cannot drift.
 
 The driver runs one activity body or one command at a time. A fail-now
 thus waits until a body in flight returns, and cannot stop a hung body.
-On Postgres a fail-now from another process stops the wait at once.
+On Postgres a fail-now from another process stops the wait at once. A
+drive of a run also hands a `RUNNING` row with no body back to the claim.
+So a fail-now finds a `RUNNING` task in practice only in a paused run.
 
 ### Reset, fork, rerun and batch routes
 
@@ -1057,7 +1059,8 @@ stay off until #2949. The pages hold no form that writes.
   run alone, with `head_unknown: true`. Postgres reads the whole chain.
 - A fail-now waits for an activity body in flight. The driver runs one
   body or one command at a time, so a fail-now cannot stop a hung body.
-  It fails a task that another process marked `RUNNING`. See
+  A drive hands a `RUNNING` row with no body back to the claim, so a
+  fail-now finds a `RUNNING` task in practice only in a paused run. See
   [Activity routes](#activity-routes).
 - A stack lists no external handoff and has no worker id. A task stores no
   attempt start and no heartbeat time, so `start_to_close_deadline`,

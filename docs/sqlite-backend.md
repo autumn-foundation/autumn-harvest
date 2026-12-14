@@ -775,8 +775,9 @@ result.
 
 **The difference from Postgres.** One runtime runs one body at a time, and
 the plugin driver runs one command or one body at a time. So a fail-now
-through the plugin waits until a body in flight returns. It fails a task
-that another process marked `RUNNING`.
+through the plugin waits until a body in flight returns. A drive of a run
+hands a `RUNNING` row with no body back to the claim. So a fail-now finds
+a `RUNNING` task in practice only in a paused run.
 
 ### Reset a run
 
