@@ -490,6 +490,23 @@ today.
 - `docs/mcp-tools.md` documents the hints under "Export hints (issue
   #3065)" in its Tasks section.
 
+**As built (#3066).**
+
+- #3053 chose option C, so the workflow-tool route emits no export hint.
+  The plugin code of that route is unchanged.
+- `a_workflow_tool_with_no_class_is_destructive` in
+  `mcp_tools_http_tests.rs` lists five hinted workflows beside one with no
+  declaration. They cover a class only, `additive_only`, `idempotent`, all
+  three together and explicit `= false` flags.
+- Each `start_{wf}` must carry `readOnlyHint: false`. It must carry no
+  `destructiveHint`, no `idempotentHint` and no class key. No tool on the
+  route may carry the `_meta` class key.
+- The check is per key, so a hint that a dependency bump adds turns it red.
+  A mutation that sends a start tool as a `DELETE` doc turned it red on
+  `destructiveHint`.
+- At option A, this absence check goes, and the Tasks route assertions
+  cover both routes ([question 27](#11-open-questions)).
+
 ## 6. Replay and upgrade
 
 Phase 4 adds no new `WorkflowEvent` variant, no writer of `harvest_events`

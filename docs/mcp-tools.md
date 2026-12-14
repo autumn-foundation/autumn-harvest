@@ -457,7 +457,10 @@ async fn add_member(ctx: &WorkflowContext, request: AddMember) -> Result<(), Str
 - A DAG is not on this route, and it declares no hints.
 - The workflow-tool route on `/mcp` does not emit these hints. autumn-web
   builds its annotations, so each `start_{wf}` there carries `title` and
-  `readOnlyHint: false` only. See
+  `readOnlyHint: false` only. MCP reads that as destructive and not
+  idempotent, so the gap fails safe. The test
+  `a_workflow_tool_with_no_class_is_destructive` (issue #3066) asserts that
+  each hint and the class key are absent there. See
   [question 27](design/DESIGN-2972-4-mcp.md#11-open-questions).
 
 ## Calling a remote MCP task (issue #2006)
