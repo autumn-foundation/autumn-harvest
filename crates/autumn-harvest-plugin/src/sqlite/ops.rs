@@ -44,15 +44,9 @@ use super::api::{ApiState, map_error, not_ported};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
 
-/// The namespace of the schedule ids. A fixed value keeps each id stable
-/// across restarts and copies of the file.
-const SCHEDULE_ID_NAMESPACE: uuid::Uuid =
-    uuid::Uuid::from_u128(0x7c1d_4a52_9b0e_4f3a_8d61_2471_5c4e_a9b3);
-
-/// The id of the schedule of `workflow_name`.
-pub fn schedule_id(workflow_name: &str) -> uuid::Uuid {
-    uuid::Uuid::new_v5(&SCHEDULE_ID_NAMESPACE, workflow_name.as_bytes())
-}
+/// The id of the schedule of `workflow_name`. The runtime seeds the jitter
+/// of each fire with it, so the routes and the fires agree.
+pub use autumn_harvest_sqlite::schedule_id;
 
 /// The schedule and retention routes. The #1802 gate of the caller covers
 /// the writes. Trigger and retention need harvest admin, as on Postgres.

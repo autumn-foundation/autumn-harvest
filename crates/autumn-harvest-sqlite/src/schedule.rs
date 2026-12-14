@@ -16,7 +16,9 @@
 //! fires with it, so the parity guard lists it as a gap. Retry jitter is
 //! ignored too.
 
-use autumn_harvest::policy::{CatchupPolicy, OverlapPolicy, Schedule, WorkflowSchedule};
+use autumn_harvest::policy::{
+    CatchupPolicy, OverlapPolicy, RetryPolicy, Schedule, SkipPolicy, WorkflowSchedule,
+};
 use autumn_harvest::schedule_patch::{
     WorkflowSchedulePatch, merge_workflow_fields, validate_effective_workflow,
     workflow_fields_are_empty,
@@ -56,6 +58,85 @@ pub struct ScheduleSummary {
     pub next_run_at: Option<Timestamp>,
     /// The slot of the last started run.
     pub last_run_at: Option<Timestamp>,
+    /// The DAG that gates the fires, if any. A fire of an unregistered DAG
+    /// parks the schedule, as on Postgres.
+    pub dag_name: Option<String>,
+    /// The resolved catch-up policy.
+    pub catchup_policy: CatchupPolicy,
+    /// The jitter window of each fire.
+    pub jitter: std::time::Duration,
+    /// The buffer cap of `BufferAll`.
+    pub buffer_all_max: u32,
+    /// The buffered fire times, oldest first.
+    pub buffered_runs: Vec<Timestamp>,
+    /// The calendar that filters the fire dates, if any.
+    pub calendar: Option<String>,
+    /// What a fire on an excluded date does.
+    pub skip_policy: SkipPolicy,
+    /// The hard end of the schedule, if any.
+    pub end_at: Option<Timestamp>,
+    /// The most runs that the schedule starts, if bounded.
+    pub max_runs: Option<u32>,
+    /// The runs that the schedule has started.
+    pub runs_started: u32,
+    /// When a bound ended the schedule.
+    pub exhausted_at: Option<Timestamp>,
+    /// The bound that ended the schedule: `end_at_reached` or
+    /// `max_runs_exhausted`.
+    pub exhausted_reason: Option<String>,
+    /// The failures in a row that pause the schedule, if set.
+    pub consecutive_failure_limit: Option<u32>,
+    /// The failures in a row of the scheduled runs.
+    pub consecutive_failure_count: u32,
+    /// When the failure limit paused the schedule.
+    pub auto_paused_at: Option<Timestamp>,
+    /// The retry policy of each run. It wins over the type policy.
+    pub retry_policy: Option<RetryPolicy>,
+    /// The missed slots that the last catch-up dropped.
+    pub last_catchup_dropped: u64,
+    /// When a catch-up last dropped a slot.
+    pub last_catchup_at: Option<Timestamp>,
+}
+
+/// One decision of the schedule tick, as
+/// [`SqliteRuntime::schedule_decisions`](crate::SqliteRuntime::schedule_decisions)
+/// returns it.
+///
+/// The fields and the reason codes are those of the Postgres decision log.
+/// It is `non_exhaustive`, so a later field is not a breaking change.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ScheduleDecision {
+    /// The row id. A later decision has a higher id.
+    pub id: i64,
+    /// The schedule, or the DAG for a `dag` target.
+    pub schedule_name: String,
+    /// `workflow` or `dag`.
+    pub target_kind: String,
+    /// `fired` or `skipped`.
+    pub decision: String,
+    /// The reason code, such as `fired_ok` or `max_active_runs_reached`.
+    pub reason_code: String,
+    /// The context of the decision.
+    pub detail: Option<Value>,
+    /// When the tick decided.
+    pub occurred_at: Timestamp,
+    /// The next fire time after the decision.
+    pub next_fire_at: Timestamp,
+}
+
+/// The namespace of the schedule ids. A fixed value keeps each id stable
+/// across restarts and copies of the file.
+const SCHEDULE_ID_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x7c1d_4a52_9b0e_4f3a_8d61_2471_5c4e_a9b3);
+
+/// The id of the schedule of `workflow_name`.
+///
+/// It seeds the jitter of each fire, as the row id does on Postgres. So the
+/// offsets are stable across restarts, but differ from the Postgres ones.
+#[must_use]
+pub fn schedule_id(workflow_name: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&SCHEDULE_ID_NAMESPACE, workflow_name.as_bytes())
 }
 
 /// A due schedule, read inside its fire transaction.
@@ -495,6 +576,72 @@ pub fn list(conn: &Connection) -> SqliteResult<Vec<ScheduleSummary>> {
             pause_reason: reason.filter(|_| paused),
             next_run_at: next.map(autumn_harvest::time::from_millisecond_clamped),
             last_run_at: last.map(autumn_harvest::time::from_millisecond_clamped),
+            dag_name: None,
+            catchup_policy: CatchupPolicy::SkipAll,
+            jitter: std::time::Duration::ZERO,
+            buffer_all_max: 0,
+            buffered_runs: Vec::new(),
+            calendar: None,
+            skip_policy: SkipPolicy::Skip,
+            end_at: None,
+            max_runs: None,
+            runs_started: 0,
+            exhausted_at: None,
+            exhausted_reason: None,
+            consecutive_failure_limit: None,
+            consecutive_failure_count: 0,
+            auto_paused_at: None,
+            retry_policy: None,
+            last_catchup_dropped: 0,
+            last_catchup_at: None,
+        });
+    }
+    Ok(out)
+}
+
+/// The decisions of `schedule_name`, or of every schedule, newest first.
+pub fn decisions(
+    conn: &Connection,
+    schedule_name: Option<&str>,
+) -> SqliteResult<Vec<ScheduleDecision>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, schedule_name, target_kind, decision, reason_code, detail_json, \
+           occurred_at, next_fire_at \
+         FROM harvest_schedule_decisions \
+         WHERE ?1 IS NULL OR schedule_name = ?1 ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map([schedule_name], |row| {
+        Ok((
+            (
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ),
+            (
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ),
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let ((id, schedule_name, target_kind, decision), (reason_code, detail, at, next)) = row?;
+        let detail = detail
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|_| SqliteError::corrupt("harvest_schedule_decisions.detail_json"))?;
+        out.push(ScheduleDecision {
+            id,
+            schedule_name,
+            target_kind,
+            decision,
+            reason_code,
+            detail,
+            occurred_at: to_time(at),
+            next_fire_at: to_time(next),
         });
     }
     Ok(out)

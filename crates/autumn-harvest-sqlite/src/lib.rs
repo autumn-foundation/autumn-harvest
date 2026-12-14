@@ -968,7 +968,9 @@ pub use crate::runtime::{
     SignalWithStartOutcome, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
     ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
-pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+pub use crate::schedule::{
+    ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger, schedule_id,
+};
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;

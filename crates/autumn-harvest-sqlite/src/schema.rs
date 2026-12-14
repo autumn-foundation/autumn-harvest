@@ -474,8 +474,50 @@ CREATE TABLE IF NOT EXISTS harvest_schedules (
                                            -- (issue #2390). The row holds the
                                            -- effective value; an override
                                            -- merges over this one.
-    pause_reason    TEXT                   -- the reason of the pause, while
+    pause_reason    TEXT,                  -- the reason of the pause, while
                                            -- paused (issue #2471)
+    effective_json  TEXT,                  -- the effective `WorkflowSchedule`
+                                           -- as JSON. NULL on an old row.
+    buffered_runs_json TEXT NOT NULL DEFAULT '[]', -- the buffered slots
+    runs_started    INTEGER NOT NULL DEFAULT 0,
+    exhausted_at    INTEGER,               -- when a bound ended the schedule
+    exhausted_reason TEXT,                 -- end_at_reached | max_runs_exhausted
+    consecutive_failure_count INTEGER NOT NULL DEFAULT 0,
+    auto_paused_at  INTEGER,               -- when the failure limit paused it
+    due_at          INTEGER,               -- the jittered fire time of the
+                                           -- next slot, for the wake time
+    last_catchup_dropped INTEGER NOT NULL DEFAULT 0,
+    last_catchup_at INTEGER
+);
+
+-- The decision log of the schedule tick, as on Postgres. Each fire and each
+-- skip adds one row. The id orders the rows.
+CREATE TABLE IF NOT EXISTS harvest_schedule_decisions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    schedule_name TEXT NOT NULL,           -- the schedule, or the DAG
+    target_kind   TEXT NOT NULL,           -- workflow | dag
+    decision      TEXT NOT NULL,           -- fired | skipped
+    reason_code   TEXT NOT NULL,
+    detail_json   TEXT,
+    occurred_at   INTEGER NOT NULL,        -- epoch milliseconds
+    next_fire_at  INTEGER NOT NULL         -- epoch milliseconds
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_schedule_decisions_name
+    ON harvest_schedule_decisions (schedule_name, id);
+
+-- Named sets of excluded dates for calendar-aware schedules, as on
+-- Postgres. A built-in calendar cannot be deleted.
+CREATE TABLE IF NOT EXISTS harvest_calendars (
+    name        TEXT PRIMARY KEY,
+    description TEXT,
+    built_in    INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,          -- epoch milliseconds
+    updated_at  INTEGER NOT NULL           -- epoch milliseconds
+);
+CREATE TABLE IF NOT EXISTS harvest_calendar_exclusions (
+    calendar_name TEXT NOT NULL REFERENCES harvest_calendars(name) ON DELETE CASCADE,
+    excluded_date TEXT NOT NULL,           -- YYYY-MM-DD
+    PRIMARY KEY (calendar_name, excluded_date)
 );
 
 CREATE TABLE IF NOT EXISTS harvest_schedule_overrides (
@@ -824,6 +866,10 @@ use crate::error::SqliteResult;
 /// - **workflow reset** — `harvest_executions.start_source` and
 ///   `start_source_ref`. Each is nullable, so an old row is an ordinary
 ///   start.
+/// - **schedule fields** — the tick state columns of `harvest_schedules`.
+///   Each is nullable or has a default, so an old row is a plain schedule.
+///   The decision and calendar tables are new, so the base [`SCHEMA`] adds
+///   them. The built-in calendars are seeded once.
 ///
 /// # Errors
 ///
@@ -933,6 +979,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_admission_keys(conn)?;
     add_recorded_at(conn)?;
     add_schedule_code(conn)?;
+    seed_calendars(conn)?;
     add_signal_key(conn)?;
     add_pause_columns(conn)?;
     add_start_source_columns(conn)?;
@@ -1052,6 +1099,66 @@ fn add_recorded_at(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
+/// The tick state columns of `harvest_schedules`, with their types. Each is
+/// nullable or has a default, so an old row is a plain schedule.
+const SCHEDULE_STATE_COLUMNS: &[(&str, &str)] = &[
+    ("effective_json", "TEXT"),
+    ("buffered_runs_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("runs_started", "INTEGER NOT NULL DEFAULT 0"),
+    ("exhausted_at", "INTEGER"),
+    ("exhausted_reason", "TEXT"),
+    ("consecutive_failure_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("auto_paused_at", "INTEGER"),
+    ("due_at", "INTEGER"),
+    ("last_catchup_dropped", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_catchup_at", "INTEGER"),
+];
+
+/// Seed the built-in calendars and their dates, as the Postgres migration
+/// does. `INSERT OR IGNORE` keeps the rows and dates that exist, so an
+/// operator edit of a built-in calendar survives each open.
+fn seed_calendars(conn: &Connection) -> SqliteResult<()> {
+    use autumn_harvest::calendar::{NYSE_HOLIDAYS_2025_2026, US_FEDERAL_HOLIDAYS_2025_2026};
+    let now = jiff::Timestamp::now().as_millisecond();
+    let calendars: [(&str, &str, &[&str]); 3] = [
+        ("weekends-off", "Excludes Saturdays and Sundays", &[]),
+        (
+            "us-federal-holidays",
+            "US federal public holidays (observed dates, 2025-2026)",
+            US_FEDERAL_HOLIDAYS_2025_2026,
+        ),
+        (
+            "nyse",
+            "NYSE market holidays (2025-2026)",
+            NYSE_HOLIDAYS_2025_2026,
+        ),
+    ];
+    let tx = conn.unchecked_transaction()?;
+    for (name, description, dates) in calendars {
+        let added = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO harvest_calendars \
+                   (name, description, built_in, created_at, updated_at) \
+                 VALUES (?1, ?2, 1, ?3, ?3)",
+            )?
+            .execute(rusqlite::params![name, description, now])?;
+        // Only a new calendar takes the seed dates. An operator may have
+        // removed a seed date from an existing one.
+        if added == 0 {
+            continue;
+        }
+        for date in dates {
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO harvest_calendar_exclusions \
+                   (calendar_name, excluded_date) VALUES (?1, ?2)",
+            )?
+            .execute([name, date])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Issue #2390: the code value of a schedule, which an override merges over.
 ///
 /// A file opened by `SqliteRuntime::open` always has the table, because the
@@ -1077,6 +1184,15 @@ fn add_schedule_code(conn: &Connection) -> SqliteResult<()> {
             "pause_reason",
             "ALTER TABLE harvest_schedules ADD COLUMN pause_reason TEXT",
         )?;
+        // The schedule fields: the effective value and the tick state.
+        for (column, ddl) in SCHEDULE_STATE_COLUMNS {
+            add_column_if_absent(
+                conn,
+                "harvest_schedules",
+                column,
+                &format!("ALTER TABLE harvest_schedules ADD COLUMN {column} {ddl}"),
+            )?;
+        }
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+use crate::schedule::{ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 use crate::{schedule, store};
 
 use super::SqliteRuntime;
@@ -169,6 +169,21 @@ impl SqliteRuntime {
     /// and [`SqliteError::Sqlite`] if the query fails.
     pub fn list_schedules(&self) -> SqliteResult<Vec<ScheduleSummary>> {
         schedule::list(&self.conn)
+    }
+
+    /// The decisions of the schedule tick, newest first, as the Postgres
+    /// decision log holds them. `schedule_name` keeps one schedule, or one
+    /// DAG for a `dag` decision. `None` keeps every decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_decisions(
+        &self,
+        schedule_name: Option<&str>,
+    ) -> SqliteResult<Vec<ScheduleDecision>> {
+        schedule::decisions(&self.conn, schedule_name)
     }
 
     /// Start one run of the schedule of `workflow_name` now (issue #2471).

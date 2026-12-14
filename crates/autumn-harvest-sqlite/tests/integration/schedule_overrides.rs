@@ -276,10 +276,11 @@ fn an_override_returns_the_stored_pause() {
     assert!(summary.paused, "the stored pause is unchanged");
 }
 
-/// This backend ignores jitter. So the default cron jitter never blocks a
-/// short interval override, at set time or at the next upsert.
+/// The default cron jitter limits an interval override, as on Postgres. A
+/// 5-second interval is not longer than the 10-second jitter, so it is
+/// refused.
 #[test]
-fn ignored_cron_jitter_does_not_block_a_short_interval() {
+fn the_cron_jitter_limits_a_short_interval() {
     let mut rt = SqliteRuntime::open_in_memory().expect("open");
     rt.register_workflow(&override_parity_flow_info());
     let cron = autumn_harvest::policy::WorkflowSchedule::new(
@@ -292,16 +293,15 @@ fn ignored_cron_jitter_does_not_block_a_short_interval() {
     );
     rt.upsert_schedule(&cron).expect("upsert");
 
-    let fields = WorkflowSchedulePatch {
+    let short = WorkflowSchedulePatch {
         schedule: Some(Schedule::Interval(Duration::from_secs(5))),
         ..WorkflowSchedulePatch::default()
     };
-    rt.set_schedule_override(SCHEDULED_WORKFLOW, &fields, "ops", None)
-        .expect("a 5s interval is a supported cadence");
-    rt.upsert_schedule(&cron)
-        .expect("a restart keeps the override");
-    let Expect::Effective { interval_secs, .. } = observed(&rt) else {
-        unreachable!("observed is always effective");
-    };
-    assert_eq!(interval_secs, 5);
+    let err = rt
+        .set_schedule_override(SCHEDULED_WORKFLOW, &short, "ops", None)
+        .expect_err("the jitter is not less than the period");
+    assert!(
+        matches!(&err, SqliteError::InvalidSchedule(m) if m.contains("jitter")),
+        "{err}"
+    );
 }
