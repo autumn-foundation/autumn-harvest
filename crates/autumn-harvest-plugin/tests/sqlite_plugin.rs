@@ -79,6 +79,9 @@ mod pause_parity;
 #[path = "sqlite_plugin/reset_parity.rs"]
 mod reset_parity;
 
+#[path = "sqlite_plugin/schedule_routes_parity.rs"]
+mod schedule_routes_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
