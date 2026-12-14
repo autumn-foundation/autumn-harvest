@@ -68,6 +68,7 @@ fn noop_workflow<'a>(
 
 fn workflow_info(name: &'static str) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         declared_activities: None,
         declared_children: None,
         mcp: false,

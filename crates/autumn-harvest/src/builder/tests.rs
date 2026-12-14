@@ -221,6 +221,7 @@ fn with_shard_assignments_keeps_one_entry_when_every_entry_is_the_same() {
 
 fn fake_workflow_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -1648,6 +1649,7 @@ fn builder_rejects_zero_workflow_concurrency_limit() {
     use crate::concurrency::ConcurrencyPolicy;
     let result = HarvestBuilder::new()
         .workflows(vec![WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -1690,6 +1692,7 @@ fn builder_rejects_zero_workflow_concurrency_limit() {
 /// for the `validate_workflow_throttle_policies` tests below.
 fn throttled_wf_info(throttle: crate::throttle::ThrottlePolicy) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -1808,6 +1811,7 @@ fn wf_info_with_durations(
     sla: Option<Duration>,
 ) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -1992,6 +1996,7 @@ fn builder_accepts_workflow_with_nonzero_concurrency_limit() {
     use crate::concurrency::ConcurrencyPolicy;
     let result = HarvestBuilder::new()
         .workflows(vec![WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

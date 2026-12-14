@@ -90,6 +90,7 @@ fn noop_handler<'a>(
 
 fn info(name: &'static str, sla: Option<Duration>) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

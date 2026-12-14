@@ -451,6 +451,26 @@ today.
 - [Open question 27](#11-open-questions) holds the answer and the later
   step (#3053).
 
+**As built (#3064).**
+
+- `#[workflow(mcp)]` takes `reversibility = "clean" | "residue" |
+  "irreversible"`, `additive_only` and `idempotent`. Each flag is bare or a
+  boolean literal.
+- The macro refuses each argument without `mcp`, in any order of the
+  arguments. It also refuses a second copy, a class outside the three and
+  a flag that is not a boolean literal. `unknown` is the agent wire value
+  of an unreadable class, so a workflow cannot declare it.
+- The core types are `McpHints` and `McpReversibility` (module
+  `mcp_hints`). `WorkflowInfo::mcp_hints` holds them, with
+  `McpHints::DEFAULT`, the const `with_*` builders and
+  `WorkflowInfo::with_mcp_hints`. `McpHints` is `#[non_exhaustive]`.
+- The core crate never reads the field. `RegisteredWorkflowRecord` does
+  not carry it, so `GET /workflows/registered` is unchanged.
+- The `#[dag]` shadow `WorkflowInfo` and `DagInfo::as_workflow_info` set
+  the default. A DAG start always shows only the default hints.
+- `McpWorkflowDescriptor` does not carry the hints yet. #3065 adds them to
+  the descriptor and to the Tasks route.
+
 ## 6. Replay and upgrade
 
 Phase 4 adds no new `WorkflowEvent` variant, no writer of `harvest_events`

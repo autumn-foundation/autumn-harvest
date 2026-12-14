@@ -1254,6 +1254,7 @@ async fn randomized_cancel_by_id_continue_as_new_race_zero_misdeliveries() {
 
 fn wf_info(name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

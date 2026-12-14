@@ -119,6 +119,7 @@ fn slow_activity<'a>(
 fn build_registry(telemetry: Arc<TelemetryConfig>) -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::with_state_and_telemetry(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

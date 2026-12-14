@@ -1265,6 +1265,7 @@ fn child_round_trip_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -1292,6 +1293,7 @@ fn child_round_trip_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -1327,6 +1329,7 @@ fn child_continue_as_new_rejection_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -1354,6 +1357,7 @@ fn child_continue_as_new_rejection_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -1648,6 +1652,7 @@ fn child_then_continue_as_new_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -1673,6 +1678,7 @@ fn child_then_continue_as_new_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -1788,6 +1794,7 @@ fn typed_child_failure_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -1813,6 +1820,7 @@ fn typed_child_failure_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -2114,6 +2122,7 @@ async fn worker_threads_execution_timeout_into_ctx_deadline() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -2364,6 +2373,7 @@ async fn worker_surfaces_nominal_deadline_not_shifted_deadline_at() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -2538,6 +2548,7 @@ async fn worker_completes_workflow_task_and_persists_result() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -2686,6 +2697,7 @@ async fn worker_marks_workflow_failed_when_handler_errors() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -2847,6 +2859,7 @@ async fn worker_completes_workflow_with_activity_round_trip() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -3029,6 +3042,7 @@ async fn activity_retry_resumes_from_persisted_heartbeat_details() {
     let stats = Arc::new(HeartbeatResumeStats::default());
     let registry = Arc::new(HandlerRegistry::with_state(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -3467,6 +3481,7 @@ async fn worker_fails_workflow_when_activity_start_to_close_timeout_elapses() {
             },
             Arc::new(HandlerRegistry::new(
                 vec![WorkflowInfo {
+                    mcp_hints: autumn_harvest::McpHints::DEFAULT,
                     quota: None,
                     declared_activities: None,
                     declared_children: None,
@@ -3671,6 +3686,7 @@ async fn worker_completes_workflow_with_timer_round_trip() {
             },
             Arc::new(HandlerRegistry::new(
                 vec![WorkflowInfo {
+                    mcp_hints: autumn_harvest::McpHints::DEFAULT,
                     quota: None,
                     declared_activities: None,
                     declared_children: None,
@@ -4236,6 +4252,7 @@ fn parallel_children_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4263,6 +4280,7 @@ fn parallel_children_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4290,6 +4308,7 @@ fn parallel_children_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4433,6 +4452,7 @@ fn child_fan_out_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4460,6 +4480,7 @@ fn child_fan_out_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4516,6 +4537,7 @@ fn abandoned_child_dispatch_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4543,6 +4565,7 @@ fn abandoned_child_dispatch_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4808,6 +4831,7 @@ fn ten_slow_children_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -4835,6 +4859,7 @@ fn ten_slow_children_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -5142,6 +5167,7 @@ async fn worker_builder_state_is_visible_to_workflow_and_activity() {
 
     let built = HarvestBuilder::new()
         .workflows(vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -5667,6 +5693,7 @@ async fn worker_completes_workflow_after_signal_delivery() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -5801,6 +5828,7 @@ async fn worker_handles_early_ingested_signal_before_activity() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -6367,6 +6395,7 @@ async fn worker_continues_as_new_with_fresh_history_and_same_workflow_id() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -6500,6 +6529,7 @@ async fn worker_continue_as_new_records_own_start_source_referencing_predecessor
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -6624,6 +6654,7 @@ async fn continue_as_new_down_migration_rewrites_historical_runs_for_rollback() 
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -8142,6 +8173,7 @@ async fn workflow_schedule_baseline_dispatches_multiple_runs() {
     let wf_name = "scheduled_instant_workflow";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -8287,6 +8319,7 @@ async fn workflow_schedule_max_active_runs_enforced() {
     let wf_name = "scheduled_slow_workflow";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -8381,6 +8414,7 @@ async fn workflow_schedule_pause_and_resume() {
     let wf_name = "scheduled_pause_resume_workflow";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -8710,6 +8744,7 @@ async fn search_attrs_upsert_visible_after_update_and_filterable() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -8897,6 +8932,7 @@ async fn search_attrs_survive_worker_crash_and_resume() {
     let make_registry = || {
         Arc::new(HandlerRegistry::new(
             vec![WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -9006,6 +9042,7 @@ fn workflow_schedule_builder_rejects_unregistered_workflow() {
 
     let result = HarvestBuilder::new()
         .workflows(vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -9384,6 +9421,7 @@ async fn non_retryable_activity_fails_fast_on_attempt_one() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -9547,6 +9585,7 @@ async fn circuit_breaker_short_circuits_after_tripping() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -9696,6 +9735,7 @@ async fn legacy_string_failure_in_non_retryable_errors_fails_fast() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -9857,6 +9897,7 @@ async fn overlap_policy_skip_explicitly_drops_new_firings() {
     let wf_name = "overlap_skip_wf";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -9938,6 +9979,7 @@ async fn overlap_policy_buffer_one_queues_single_slot() {
     let wf_name = "overlap_buffer_one_wf";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10028,6 +10070,7 @@ async fn overlap_policy_buffer_all_queues_multiple_slots() {
     let wf_name = "overlap_buffer_all_wf";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10122,6 +10165,7 @@ async fn overlap_policy_cancel_other_cancels_inflight_run() {
     let wf_name = "overlap_cancel_other_wf";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10211,6 +10255,7 @@ async fn overlap_policy_terminate_other_terminates_inflight_run() {
     let wf_name = "overlap_terminate_other_wf";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10449,6 +10494,7 @@ async fn overlap_policy_skip_counts_a_cross_type_successor_toward_max_active_run
     let successor_type = "overlap_1160_skip_wf_successor";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10557,6 +10603,7 @@ async fn overlap_policy_skip_still_counts_a_manual_trigger_run_of_the_same_type(
     let wf_name = "overlap_1160_manual_wf";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10658,6 +10705,7 @@ async fn overlap_policy_cancel_other_reaches_a_cross_type_successor() {
     let predecessor_type = "overlap_1160_cancel_wf_predecessor";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10769,6 +10817,7 @@ async fn overlap_policy_terminate_other_reaches_a_cross_type_successor() {
     let predecessor_type = "overlap_1160_terminate_wf_predecessor";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -10874,6 +10923,7 @@ async fn overlap_policy_buffer_one_survives_scheduler_restart() {
     let wf_name = "overlap_restart_wf";
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -11507,6 +11557,7 @@ async fn activity_context_exposes_attempt_and_previous_failure_on_retry() {
 
     let registry = Arc::new(HandlerRegistry::with_state(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -11876,6 +11927,7 @@ async fn worker_saga_unwind_emits_compensated_counter_exactly_once_across_decisi
     );
     let registry = Arc::new(HandlerRegistry::with_state_and_telemetry(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -12051,6 +12103,7 @@ fn slow_double_activity<'a>(
 fn windowed_fanout_e2e_registry() -> Arc<HandlerRegistry> {
     let make_wf =
         |name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn| WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

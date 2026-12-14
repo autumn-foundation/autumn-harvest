@@ -2233,6 +2233,7 @@ fn checkpoint_budget_decisions_core() {
 fn dag_registration_marker_is_separate_from_workflow_registry() {
     let registry = Arc::new(HandlerRegistry::new(
         vec![autumn_harvest::WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -6150,6 +6151,7 @@ fn make_schema_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             autumn_harvest::WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -6176,6 +6178,7 @@ fn make_schema_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             autumn_harvest::WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -8952,6 +8955,7 @@ fn deadline_info_fixture(
     sla: Option<std::time::Duration>,
 ) -> autumn_harvest::WorkflowInfo {
     autumn_harvest::WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

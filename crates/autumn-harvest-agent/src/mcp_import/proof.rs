@@ -171,7 +171,8 @@ pub fn recorded_args(
 /// How the readback `result` answers for the `$.result` targets of `args`.
 ///
 /// Each result target must have a value in the structured result of the
-/// readback, at the pointer of its source, equal to the value in `args`.
+/// readback. That value sits at the pointer of its source, and it must equal
+/// the value in `args`.
 /// One other value is a [`Confirmation::Mismatch`]. Otherwise one missing
 /// value is a [`Confirmation::Missing`].
 #[must_use]

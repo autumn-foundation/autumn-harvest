@@ -1508,6 +1508,7 @@ mod resolve_dispatch_deadline_tests {
         sla: Option<std::time::Duration>,
     ) -> WorkflowInfo {
         WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

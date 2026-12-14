@@ -250,6 +250,99 @@ fn workflow_mcp_composes_with_other_attributes() {
     assert_eq!(info.description, Some("an MCP-exposed workflow"));
 }
 
+// ── MCP export hints (issue #3064) ───────────────────────────────────────────
+
+#[workflow(mcp, reversibility = "residue")]
+async fn mcp_residue_workflow(_ctx: &WorkflowContext) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(reversibility = "clean", additive_only, idempotent = true, mcp)]
+async fn mcp_all_hints_workflow(_ctx: &WorkflowContext) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(
+    mcp,
+    reversibility = "irreversible",
+    additive_only = false,
+    idempotent = false
+)]
+async fn mcp_explicit_false_hints_workflow(_ctx: &WorkflowContext) -> Result<(), String> {
+    Ok(())
+}
+
+#[test]
+fn workflow_mcp_hints_default_to_nothing() {
+    for info in [
+        __autumn_workflow_info_test_workflow(),
+        __autumn_workflow_info_mcp_bare_workflow(),
+        __autumn_workflow_info_mcp_eq_false_workflow(),
+    ] {
+        assert_eq!(
+            info.mcp_hints,
+            autumn_harvest::McpHints::DEFAULT,
+            "{}",
+            info.name
+        );
+        assert!(info.mcp_hints.is_default());
+    }
+}
+
+#[test]
+fn workflow_mcp_reversibility_sets_only_the_class() {
+    let info = __autumn_workflow_info_mcp_residue_workflow();
+    assert!(info.mcp);
+    assert_eq!(
+        info.mcp_hints.reversibility,
+        Some(autumn_harvest::McpReversibility::Residue)
+    );
+    assert!(
+        !info.mcp_hints.additive_only,
+        "a class proves no additive-only start"
+    );
+    assert!(
+        !info.mcp_hints.idempotent,
+        "a class proves no idempotent start"
+    );
+}
+
+#[test]
+fn workflow_mcp_hints_compose_in_any_order() {
+    let info = __autumn_workflow_info_mcp_all_hints_workflow();
+    assert!(info.mcp);
+    assert_eq!(
+        info.mcp_hints,
+        autumn_harvest::McpHints::DEFAULT
+            .with_reversibility(autumn_harvest::McpReversibility::Clean)
+            .with_additive_only(true)
+            .with_idempotent(true)
+    );
+
+    let explicit = __autumn_workflow_info_mcp_explicit_false_hints_workflow();
+    assert_eq!(
+        explicit.mcp_hints.reversibility,
+        Some(autumn_harvest::McpReversibility::Irreversible)
+    );
+    assert!(!explicit.mcp_hints.additive_only);
+    assert!(!explicit.mcp_hints.idempotent);
+}
+
+#[test]
+fn workflow_mcp_hints_builder_and_debug() {
+    let hints = autumn_harvest::McpHints::DEFAULT.with_idempotent(true);
+    let info = __autumn_workflow_info_test_workflow()
+        .with_mcp()
+        .with_mcp_hints(hints);
+    assert_eq!(info.mcp_hints, hints);
+    let debug = format!("{info:?}");
+    assert!(
+        debug.contains("mcp_hints"),
+        "Debug must print the hints: {debug}"
+    );
+    assert!(debug.contains("idempotent: true"), "{debug}");
+}
+
 // ── typed workflow failures (issue #767) ──────────────────────────────────────
 
 #[cfg(feature = "testing")]

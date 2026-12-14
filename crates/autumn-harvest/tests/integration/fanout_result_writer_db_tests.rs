@@ -213,6 +213,7 @@ fn fan_out_workflow<'a>(
 
 fn registry(store: Arc<MemStore>, threshold: u64) -> Arc<HandlerRegistry> {
     let workflow = WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

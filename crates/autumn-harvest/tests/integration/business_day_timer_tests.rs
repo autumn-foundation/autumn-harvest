@@ -119,6 +119,7 @@ fn registry_with_calendars(calendars: BusinessCalendars) -> Arc<HandlerRegistry>
 
 fn sla_flow_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

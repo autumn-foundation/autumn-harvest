@@ -194,6 +194,7 @@ fn rate_limited_activity_info(name: &'static str, rps: f64, burst: f64) -> Activ
 /// per workflow type, resolved via `throttle::bucket_key(name, "")`.
 fn static_throttled_info(name: &'static str, rate: &str, burst: f64) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         declared_activities: None,
         declared_children: None,
         mcp: false,

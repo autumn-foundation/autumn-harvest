@@ -260,6 +260,7 @@ fn activity(name: &'static str, handler: ActivityHandlerFn, is_local: bool) -> A
 
 fn workflow() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

@@ -359,6 +359,7 @@ fn canary_activity_handler(
 pub fn canary_workflow_info(workflow_name: String, per_probe_timeout: Duration) -> WorkflowInfo {
     let name: &'static str = Box::leak(workflow_name.into_boxed_str());
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         declared_activities: None,
         declared_children: None,
         name,

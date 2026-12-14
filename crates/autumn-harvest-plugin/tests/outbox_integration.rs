@@ -90,6 +90,7 @@ async fn framework_outbox_start_takes_the_run_default_override() {
     let (state, mut app_conn, _app_url, harvest_url, _container) =
         setup_split_test_databases(true).await;
     let info = autumn_harvest::info::WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

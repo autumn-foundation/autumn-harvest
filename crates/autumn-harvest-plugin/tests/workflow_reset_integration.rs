@@ -463,6 +463,7 @@ async fn reset_fork_completes_with_current_code_and_observes_buffered_signal() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

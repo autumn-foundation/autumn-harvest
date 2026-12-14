@@ -259,6 +259,7 @@ fn build_pool(url: &str) -> DbPool {
 
 fn canary_wf_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -287,6 +288,7 @@ fn canary_wf_info() -> WorkflowInfo {
 
 fn normal_wf_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
