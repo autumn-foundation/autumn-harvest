@@ -107,7 +107,8 @@ pub fn set_resumed(conn: &Connection, exec: ExecutionId, span_ms: i64) -> Sqlite
 ///   and `run_at` move by `now - MAX(run_at, held_from)`. A task that is not
 ///   due does not move. The credit starts from the moved `run_at` of an
 ///   overlapping activity or queue hold. So the start deadline never passes
-///   the resume plus the budget.
+///   the resume plus the budget. A task with no start deadline yet keeps the
+///   credit in `start_credit_ms`, and its first claim adds it.
 /// - Each `PENDING` external task gets a later `deadline_at`, and so does its
 ///   unfired deadline timer.
 ///
@@ -135,7 +136,11 @@ pub fn shift_open_work(
                  ?3 - CASE WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END)) \
                  + MAX(0, ?3 - CASE WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
              run_at = run_at + MAX(0, \
+                 ?3 - CASE WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
+             start_credit_ms = start_credit_ms + CASE \
+                 WHEN defaults_frozen = 0 AND schedule_to_start_at IS NULL THEN MAX(0, \
                  ?3 - CASE WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
+                 ELSE 0 END \
          WHERE exec_id = ?1 AND state = 'PENDING' AND run_at <= ?3",
     )?
     .execute(params![id, now_ms.saturating_sub(span_ms), now_ms])?;

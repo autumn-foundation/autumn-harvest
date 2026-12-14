@@ -1175,16 +1175,19 @@ fn freeze_defaults_at_claim(
         task.schedule_to_close_at,
     )?;
     // The dispatch options freeze with the defaults. A start budget counts
-    // from `scheduled_at`, as the total deadline does. A command override of
-    // the budget already set the deadline, and it wins.
+    // from `scheduled_at`, as the total deadline does, plus the credit of
+    // each hold. A command override of the budget already set the deadline,
+    // and it wins.
     let dispatch = crate::dispatch::TaskDispatch::resolve(&spec.dispatch, || {
         store::execution_input(conn, exec_id)
     })?;
     if task.schedule_to_start_at.is_none() {
         task.dispatch.schedule_to_start_ms = dispatch.schedule_to_start_ms;
-        task.schedule_to_start_at = dispatch
-            .schedule_to_start_ms
-            .map(|ms| task.scheduled_at.saturating_add(ms));
+        task.schedule_to_start_at = dispatch.schedule_to_start_ms.map(|ms| {
+            task.scheduled_at
+                .saturating_add(task.start_credit_ms)
+                .saturating_add(ms)
+        });
     }
     task.dispatch = crate::dispatch::TaskDispatch {
         schedule_to_start_ms: task.dispatch.schedule_to_start_ms,
@@ -2542,6 +2545,7 @@ mod tests {
             session_worker_id: None,
             schedule_to_start_at: None,
             reclaims: 0,
+            start_credit_ms: 0,
             dispatch: crate::dispatch::TaskDispatch::default(),
             held: false,
         }

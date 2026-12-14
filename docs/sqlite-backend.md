@@ -625,6 +625,7 @@ deadline, the `schedule_to_close` deadline of an open task, and the
 deadline of a pending external activity. The shift has the Postgres bound
 of 100 years. The pause held each pending task, so the start budget gets
 the credit of an activity or queue hold, and `run_at` moves with it. A
+task with no start deadline yet keeps the credit for its first claim. A
 task that is not due yet does not move. A resume of a run that is not
 paused changes nothing and returns `newly_resumed = false`.
 
@@ -695,7 +696,9 @@ due yet does not move. The credit also moves the due time `run_at`, as
 Postgres moves `scheduled_at`. So when an activity hold and a queue hold
 overlap, each resume credits the overlap, as on Postgres. But the second
 credit starts from the first, so a start deadline never passes the resume
-plus the budget. The resume returns the count of the credited tasks
+plus the budget. A task whose body was not registered yet has no start
+deadline. It keeps the credit, and its first claim adds it to the
+deadline. The resume returns the count of the credited tasks
 and the reason and actor of the hold that it ended.
 
 **The read.** `list_paused_activities` and `list_paused_queues` list each

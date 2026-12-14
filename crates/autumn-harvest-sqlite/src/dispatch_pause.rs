@@ -157,6 +157,11 @@ const fn list_sql(hold: Hold) -> &'static str {
 /// because a hold does not extend it. Every due `PENDING` task counts as
 /// released, as on Postgres.
 ///
+/// A task that is not frozen yet may have no start deadline. Its budget
+/// comes from the body at the first claim. So `start_credit_ms` keeps the
+/// credit, and the first claim adds it to the deadline. On Postgres that
+/// deadline counts from the moved `scheduled_at`.
+///
 /// `run_at` moves by the same amount, as the Postgres `scheduled_at` does.
 /// It stays at or before the resume, so the task stays claimable. An
 /// activity hold and a queue hold can overlap. Each resume then credits the
@@ -174,7 +179,10 @@ const fn credit_sql(hold: Hold) -> &'static str {
              SET schedule_to_start_at = schedule_to_start_at + MAX(0, ?3 - CASE \
                      WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
                  run_at = run_at + MAX(0, ?3 - CASE \
-                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
+                 start_credit_ms = start_credit_ms + CASE \
+                     WHEN defaults_frozen = 0 AND schedule_to_start_at IS NULL THEN MAX(0, ?3 - CASE \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) ELSE 0 END \
              WHERE name = ?1 AND state = 'PENDING' AND run_at <= ?3"
         }
         Hold::Queue => {
@@ -182,7 +190,10 @@ const fn credit_sql(hold: Hold) -> &'static str {
              SET schedule_to_start_at = schedule_to_start_at + MAX(0, ?3 - CASE \
                      WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
                  run_at = run_at + MAX(0, ?3 - CASE \
-                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
+                 start_credit_ms = start_credit_ms + CASE \
+                     WHEN defaults_frozen = 0 AND schedule_to_start_at IS NULL THEN MAX(0, ?3 - CASE \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) ELSE 0 END \
              WHERE queue = ?1 AND state = 'PENDING' AND run_at <= ?3"
         }
     }
