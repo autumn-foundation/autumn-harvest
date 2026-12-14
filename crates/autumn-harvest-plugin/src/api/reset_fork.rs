@@ -16,9 +16,9 @@ use autumn_harvest::fork::{
 };
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::reset::{
-    ResetInvalidPoint, WorkflowResetError, WorkflowResetRequest, preview_workflow_reset,
-    reset_workflow_execution,
+    ResetInvalidPoint, WorkflowResetError, preview_workflow_reset, reset_workflow_execution,
 };
+use autumn_harvest::reset_plan::WorkflowResetRequest;
 use autumn_harvest::schema::{harvest_workflow_executions, harvest_workflow_executions_ext};
 use autumn_harvest::types::ExecutionId;
 use autumn_web::error::AutumnError;
