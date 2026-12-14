@@ -56,7 +56,6 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route("/admin/schedules", get(list))
         .route("/admin/schedules/workflow", post(create))
         // Static paths win over `{id}`. These have no SQLite port.
-        .route("/admin/schedules/decisions", any(not_ported))
         .route("/admin/schedules/preview", any(not_ported))
         .route("/admin/schedules/herd", any(not_ported))
         .route(

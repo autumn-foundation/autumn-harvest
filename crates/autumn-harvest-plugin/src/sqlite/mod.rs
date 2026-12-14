@@ -49,6 +49,7 @@ mod pause;
 mod reads;
 mod replica;
 mod reset;
+mod schedule_history;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
 mod ui;
