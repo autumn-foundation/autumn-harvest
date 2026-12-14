@@ -550,9 +550,8 @@ pub fn load_due(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResul
 /// A run counts when its type or its schedule is `workflow_name`, as in the
 /// Postgres `schedule_running_basis` (issue #2951). So a run that
 /// `start_workflow` started counts. One `COUNT(*)` reads each row once, so
-/// a scheduled run that matches both terms counts once. This backend refuses
-/// a cross-type successor until issue #2943. That successor keeps the
-/// schedule name, so it counts. Postgres also counts `PAUSED`. This backend
+/// a scheduled run that matches both terms counts once. A cross-type
+/// successor keeps the schedule name, so it counts. Postgres also counts `PAUSED`. This backend
 /// has no `PAUSED` state. Issue #2938 adds it.
 ///
 /// A run past its deadline or with a pending cancel does not count. Its next
@@ -799,9 +798,8 @@ mod tests {
     }
 
     // Issue #2951: a cross-type successor of the schedule counts. Its type
-    // differs, but it keeps the schedule name. Issue #2943 adds this
-    // successor, so the test writes its row directly. A run of another type
-    // with no schedule name does not count.
+    // differs, but it keeps the schedule name. The test writes its row
+    // directly. A run of another type with no schedule name does not count.
     #[test]
     fn a_cross_type_successor_of_the_schedule_counts() {
         let conn = conn();
