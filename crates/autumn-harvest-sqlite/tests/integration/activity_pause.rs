@@ -303,6 +303,63 @@ async fn resume_credits_the_held_time_only() {
     .await;
 }
 
+/// An activity hold and a queue hold that overlap credit the overlap twice,
+/// as on Postgres. Each credit starts from where the last one left the task.
+/// So the task never gets a start deadline past the resume plus its budget.
+#[tokio::test]
+async fn overlapping_holds_over_credit_but_stay_inside_the_budget() {
+    for queue_first in [true, false] {
+        let mut f = Fixture::new();
+        let exec = f.rt.start_workflow("gpu_wf", json!(1)).unwrap();
+        assert_waiting(&f.rt.run_until_blocked(exec).await.unwrap(), "parked");
+        let queue = task_column(&f.path, exec, "queue")[0].clone().unwrap();
+        f.clock.advance(1_000);
+        f.rt.pause_queue(&queue, "hold", "oncall").unwrap();
+        f.rt.pause_activity("gpu_job", "hold", "oncall").unwrap();
+
+        f.clock.advance(20_000);
+        if queue_first {
+            f.rt.resume_queue(&queue, "oncall").unwrap();
+        } else {
+            f.rt.resume_activity("gpu_job").unwrap();
+        }
+        let after_first = start_deadline(&f.path, exec);
+        assert_eq!(after_first, T0 + 23_000, "the first resume credits 20 s");
+
+        f.clock.advance(10_000);
+        if queue_first {
+            f.rt.resume_activity("gpu_job").unwrap();
+        } else {
+            f.rt.resume_queue(&queue, "oncall").unwrap();
+        }
+        let after_both = start_deadline(&f.path, exec);
+        // Postgres ends with `scheduled_at = 31 s`, so the deadline is 34 s.
+        assert_eq!(after_both, T0 + 34_000, "queue first: {queue_first}");
+        assert!(after_both <= f.clock.now() + 3_000);
+        // The task stays claimable: its due time is not past the resume.
+        let run_at: i64 = task_column(&f.path, exec, "run_at")[0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(run_at, f.clock.now());
+
+        // A hold never extends the total deadline of 20 s.
+        f.rt.set_worker_labels([("gpu", "true")]).unwrap();
+        assert_completed(
+            &f.rt.run_until_blocked(exec).await.unwrap(),
+            &json!("timed out ScheduleToClose"),
+            "the start budget does not end a doubly credited task",
+        );
+        assert_replays(
+            "gpu_wf",
+            gpu_wf_info().handler,
+            f.rt.load_history(exec).unwrap(),
+        )
+        .await;
+    }
+}
+
 // ── Idempotency, provenance and the read ─────────────────────────────────────
 
 /// A repeat pause succeeds and keeps the first provenance. A repeat resume

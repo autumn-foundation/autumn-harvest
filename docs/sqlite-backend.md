@@ -621,10 +621,12 @@ run with a pending cancel returns `PauseRefused`. An unknown id returns
 
 **Resume.** A resume appends `WorkflowExecutionResumed` and moves the run
 back to `RUNNING`. It shifts the open deadlines by the pause span: the run
-deadline, the `schedule_to_close` and `schedule_to_start` deadlines of an
-open task, and the deadline of a pending external activity. The shift has
-the Postgres bound of 100 years. A resume of a run that is not paused
-changes nothing and returns `newly_resumed = false`.
+deadline, the `schedule_to_close` deadline of an open task, and the
+deadline of a pending external activity. The shift has the Postgres bound
+of 100 years. The pause held each pending task, so the start budget gets
+the credit of an activity or queue hold, and `run_at` moves with it. A
+task that is not due yet does not move. A resume of a run that is not
+paused changes nothing and returns `newly_resumed = false`.
 
 **A paused run:**
 
@@ -689,7 +691,11 @@ succeeds with `newly_resumed = false` and changes nothing.
 start budget of each due task, as Postgres credits `scheduled_at`. A task
 scheduled before the hold keeps the wait it had before the hold. A task
 scheduled in the hold starts its budget at the resume. A task that is not
-due yet does not move. The resume returns the count of the credited tasks
+due yet does not move. The credit also moves the due time `run_at`, as
+Postgres moves `scheduled_at`. So when an activity hold and a queue hold
+overlap, each resume credits the overlap, as on Postgres. But the second
+credit starts from the first, so a start deadline never passes the resume
+plus the budget. The resume returns the count of the credited tasks
 and the reason and actor of the hold that it ended.
 
 **The read.** `list_paused_activities` and `list_paused_queues` list each

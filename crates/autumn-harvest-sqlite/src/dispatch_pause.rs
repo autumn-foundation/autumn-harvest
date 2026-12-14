@@ -157,6 +157,14 @@ const fn list_sql(hold: Hold) -> &'static str {
 /// because a hold does not extend it. Every due `PENDING` task counts as
 /// released, as on Postgres.
 ///
+/// `run_at` moves by the same amount, as the Postgres `scheduled_at` does.
+/// It stays at or before the resume, so the task stays claimable. An
+/// activity hold and a queue hold can overlap. Each resume then credits the
+/// overlap, as on Postgres. The second credit starts from the moved
+/// `run_at`, so the start deadline never passes the resume plus the budget.
+/// Postgres explains why it accepts this over-credit: each exact fix
+/// under-credits in one resume order.
+///
 /// Binds: `?1` the name, `?2` the hold time in epoch milliseconds, `?3` the
 /// resume time in epoch milliseconds.
 const fn credit_sql(hold: Hold) -> &'static str {
@@ -164,13 +172,17 @@ const fn credit_sql(hold: Hold) -> &'static str {
         Hold::Activity => {
             "UPDATE harvest_tasks \
              SET schedule_to_start_at = schedule_to_start_at + MAX(0, ?3 - CASE \
-                 WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
+                 run_at = run_at + MAX(0, ?3 - CASE \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
              WHERE name = ?1 AND state = 'PENDING' AND run_at <= ?3"
         }
         Hold::Queue => {
             "UPDATE harvest_tasks \
              SET schedule_to_start_at = schedule_to_start_at + MAX(0, ?3 - CASE \
-                 WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
+                 run_at = run_at + MAX(0, ?3 - CASE \
+                     WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
              WHERE queue = ?1 AND state = 'PENDING' AND run_at <= ?3"
         }
     }
