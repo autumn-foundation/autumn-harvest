@@ -596,6 +596,44 @@ async fn a_run_that_holds_a_mutex_is_refused() {
     assert_eq!(execution_count(&path), 1);
 }
 
+// A preview of a run that holds a durable mutex is refused, as on Postgres.
+#[tokio::test]
+async fn a_preview_of_a_run_that_holds_a_mutex_is_refused() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _steps) = runtime(&path);
+    let exec = start_blocked(&mut rt, "holds_the_lock").await;
+
+    let error = reset_error(rt.preview_reset(exec, request(0)).unwrap_err());
+
+    assert!(
+        matches!(&error, WorkflowResetError::HolderHoldsMutex { exec_id, key }
+            if *exec_id == exec && key == "k"),
+        "{error:?}"
+    );
+}
+
+// The order of the two refusals follows Postgres. A preview checks the mutex
+// before the point. A reset checks the point before the mutex.
+#[tokio::test]
+async fn a_held_mutex_and_a_bad_point_refuse_in_the_postgres_order() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _steps) = runtime(&path);
+    let exec = start_blocked(&mut rt, "holds_the_lock").await;
+
+    let preview = reset_error(rt.preview_reset(exec, request(999)).unwrap_err());
+    let reset = reset_error(rt.reset(exec, request(999)).unwrap_err());
+
+    assert!(
+        matches!(preview, WorkflowResetError::HolderHoldsMutex { .. }),
+        "{preview:?}"
+    );
+    assert!(
+        matches!(reset, WorkflowResetError::InvalidPoint(_)),
+        "{reset:?}"
+    );
+    assert_eq!(column(&path, exec, "state").as_deref(), Some("RUNNING"));
+}
+
 // Mirrors `reset_refuses_an_erased_source_with_no_opt_in`.
 #[tokio::test]
 async fn an_erased_source_is_refused() {
