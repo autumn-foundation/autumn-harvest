@@ -973,3 +973,26 @@ async fn a_backfill_refuses_as_postgres_does() {
     exhausted.assert_status(409);
     exhausted.assert_body_contains("is exhausted (end_at or max_runs reached)");
 }
+
+/// A manual trigger spends the run budget of the schedule. At the limit the
+/// trigger is a `409`, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_at_the_run_budget_is_a_409() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = base().workflow_schedule(
+        WorkflowSchedule::new("tock", Schedule::Interval(Duration::from_secs(3600)))
+            .with_input(json!(1))
+            .with_overlap_policy(autumn_harvest::policy::OverlapPolicy::AllowAll)
+            .with_max_runs(1),
+    );
+    let client = boot(dir.path(), "dev", plugin);
+    let id = schedule_id(&client).await;
+    let path = format!("/harvest/admin/schedules/{id}/trigger");
+    let fired: Value = client.post(&path).send().await.json();
+    assert_eq!(fired["outcome"], "fired", "{fired}");
+
+    let refused = client.post(&path).send().await;
+    assert_eq!(refused.status.as_u16(), 409);
+    let body = String::from_utf8_lossy(&refused.body);
+    assert!(body.contains("is exhausted"), "{body}");
+}

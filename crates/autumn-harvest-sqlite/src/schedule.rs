@@ -1546,6 +1546,9 @@ pub enum ScheduleTrigger {
     },
     /// The schedule is paused and the call did not force it. No run started.
     Paused,
+    /// The schedule reached its `end_at` or its `max_runs`. No run started,
+    /// as on Postgres.
+    Exhausted,
     /// The start throttle holds the run, as on Postgres. A fire starts it
     /// with this id when a token is free.
     Deferred {

@@ -60,6 +60,12 @@ async fn boom(_ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
     Err("boom".to_string())
 }
 
+/// Fails every time. Its start throttle allows one start an hour.
+#[workflow(throttle(rate = "1/h", burst = 1))]
+async fn paced_boom(_ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    Err("boom".to_string())
+}
+
 /// Waits for `go` with a 30-second execution timeout.
 #[workflow(execution_timeout = "30s")]
 async fn short_lived(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
@@ -82,6 +88,7 @@ fn runtime_at(path: &std::path::Path, clock: &Arc<AtomicI64>) -> SqliteRuntime {
     rt.register_workflow(&flaky_info());
     rt.register_workflow(&boom_info());
     rt.register_workflow(&short_lived_info());
+    rt.register_workflow(&paced_boom_info());
     rt
 }
 
@@ -689,4 +696,119 @@ async fn a_schedule_execution_timeout_is_inert() {
     clock.store(T0 + MINUTE + 31_000, Ordering::SeqCst);
     rt.run_until_idle().await.unwrap();
     assert_eq!(state(&runs(&rt, "short_lived")[0]), "TIMED_OUT");
+}
+
+/// A retry policy of two attempts with a ten-minute backoff.
+const fn two_attempts() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 2,
+        initial_interval: Duration::from_secs(600),
+        backoff_coefficient: 1.0,
+        max_interval: Duration::from_secs(600),
+        non_retryable_errors: Vec::new(),
+        jitter: JitterPolicy::None,
+    }
+}
+
+// A manual trigger takes the retry policy of the schedule, as a slot does.
+// The type has no retry, so only the schedule policy gives the retry.
+#[tokio::test]
+async fn a_manual_trigger_takes_the_schedule_retry_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("trigger_retry.db"), &clock);
+    rt.upsert_schedule(&every_minute("boom").with_retry_policy(two_attempts()))
+        .unwrap();
+    let fired = rt.trigger_schedule("boom", false, None).unwrap();
+    assert!(matches!(fired, ScheduleTrigger::Fired { .. }), "{fired:?}");
+    rt.run_until_idle().await.unwrap();
+    let states: Vec<String> = runs(&rt, "boom").iter().map(state).collect();
+    assert_eq!(
+        states,
+        vec!["FAILED", "RUNNING"],
+        "the retry waits its backoff"
+    );
+}
+
+// A trigger that the start throttle holds keeps the retry policy of the
+// schedule. It also spends a slot of the run budget, as on Postgres.
+#[tokio::test]
+async fn a_held_trigger_keeps_the_retry_policy_and_spends_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("held_retry.db"), &clock);
+    rt.upsert_schedule(
+        &every_minute("paced_boom")
+            .with_overlap_policy(OverlapPolicy::AllowAll)
+            .with_retry_policy(two_attempts())
+            .with_max_runs(2),
+    )
+    .unwrap();
+    let first = rt.trigger_schedule("paced_boom", false, None).unwrap();
+    assert!(matches!(first, ScheduleTrigger::Fired { .. }), "{first:?}");
+    let ScheduleTrigger::Deferred { workflow_id: held } =
+        rt.trigger_schedule("paced_boom", false, None).unwrap()
+    else {
+        panic!("an empty bucket holds the trigger");
+    };
+    assert_eq!(summary(&rt, "paced_boom").runs_started, 2);
+    let third = rt.trigger_schedule("paced_boom", false, None).unwrap();
+    assert!(matches!(third, ScheduleTrigger::Exhausted), "{third:?}");
+
+    clock.store(T0 + 60 * MINUTE, Ordering::SeqCst);
+    rt.run_until_idle().await.unwrap();
+    let rows = runs(&rt, "paced_boom");
+    assert!(
+        rows.iter().any(|row| workflow_id(row) == held),
+        "the held run starts"
+    );
+    let mut states: Vec<String> = rows.iter().map(state).collect();
+    states.sort();
+    // A retry is a new run with a new id. So each failed run of the two
+    // triggers has one retry that waits its backoff.
+    assert_eq!(states, vec!["FAILED", "FAILED", "RUNNING", "RUNNING"]);
+}
+
+// A manual trigger spends a slot of `max_runs`. At the limit the trigger
+// starts no run, as on Postgres.
+#[tokio::test]
+async fn a_manual_trigger_spends_the_run_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("trigger_budget.db"), &clock);
+    rt.upsert_schedule(
+        &every_minute("tick")
+            .with_overlap_policy(OverlapPolicy::AllowAll)
+            .with_max_runs(1),
+    )
+    .unwrap();
+    let fired = rt.trigger_schedule("tick", false, None).unwrap();
+    assert!(matches!(fired, ScheduleTrigger::Fired { .. }), "{fired:?}");
+    assert_eq!(summary(&rt, "tick").runs_started, 1);
+    let again = rt.trigger_schedule("tick", true, None).unwrap();
+    assert!(matches!(again, ScheduleTrigger::Exhausted), "{again:?}");
+    assert_eq!(runs(&rt, "tick").len(), 1, "the limit starts no run");
+    assert_eq!(summary(&rt, "tick").runs_started, 1);
+
+    poll_at(&mut rt, &clock, T0 + MINUTE).await;
+    assert_eq!(runs(&rt, "tick").len(), 1, "a slot starts no run either");
+    rt.run_until_idle().await.unwrap();
+    assert_replays(history(&rt, &runs(&rt, "tick")[0]), "tick").await;
+}
+
+// A manual trigger at or past `end_at` starts no run, even before a tick
+// marks the schedule exhausted.
+#[tokio::test]
+async fn a_manual_trigger_past_end_at_starts_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("trigger_end.db"), &clock);
+    let end_at = Timestamp::from_millisecond(T0 + MINUTE).unwrap();
+    rt.upsert_schedule(&every_minute("tick").with_end_at(end_at))
+        .unwrap();
+    clock.store(T0 + MINUTE, Ordering::SeqCst);
+    let refused = rt.trigger_schedule("tick", false, None).unwrap();
+    assert!(matches!(refused, ScheduleTrigger::Exhausted), "{refused:?}");
+    assert!(runs(&rt, "tick").is_empty(), "the trigger starts no run");
+    assert_eq!(summary(&rt, "tick").runs_started, 0);
 }
