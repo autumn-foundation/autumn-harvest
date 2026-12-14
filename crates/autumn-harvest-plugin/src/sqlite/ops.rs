@@ -964,7 +964,8 @@ async fn delete(
 }
 
 /// `POST /admin/schedules/{id}/trigger`. `?force=true` triggers a paused
-/// schedule. A paused schedule without it is a `409`, as on Postgres.
+/// schedule. A paused schedule without it is a `409`, as on Postgres. So is
+/// a schedule past its `end_at` or at its `max_runs`.
 async fn trigger(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -1028,6 +1029,10 @@ async fn trigger_inner(
         }))),
         ScheduleTrigger::Paused => Err(AutumnError::bad_request_msg(format!(
             "schedule {id} is paused; pass ?force=true to trigger a paused schedule"
+        ))
+        .with_status(StatusCode::CONFLICT)),
+        ScheduleTrigger::Exhausted => Err(AutumnError::bad_request_msg(format!(
+            "schedule {id} is exhausted (end_at or max_runs reached)"
         ))
         .with_status(StatusCode::CONFLICT)),
         _ => Err(AutumnError::internal_server_error_msg(

@@ -249,6 +249,10 @@ impl SqliteRuntime {
     /// - `overlap` overrides the stored policy for this call. Only under
     ///   `skip` does a schedule at its run limit start no run, as on
     ///   Postgres. A trigger cancels no other run.
+    /// - A schedule past its `end_at` or at its `max_runs` starts no run.
+    ///   The call returns [`ScheduleTrigger::Exhausted`]. Each other trigger
+    ///   spends a slot of `max_runs`, held or not.
+    /// - The run takes the retry policy of the schedule, if it has one.
     /// - The start throttle takes a token. With none free, it holds the run
     ///   and the call returns [`ScheduleTrigger::Deferred`].
     ///
@@ -265,7 +269,7 @@ impl SqliteRuntime {
         overlap: Option<OverlapPolicy>,
     ) -> SqliteResult<ScheduleTrigger> {
         let now = (self.now_fn)().as_millisecond();
-        let config = self.start_config(workflow_name, now)?;
+        let mut config = self.start_config(workflow_name, now)?;
         let cap = self.input_cap(workflow_name);
         let tx = self.conn.transaction()?;
         let Some(manual) = schedule::load_manual(&tx, workflow_name)? else {
@@ -273,6 +277,9 @@ impl SqliteRuntime {
         };
         if manual.paused && !force {
             return Ok(ScheduleTrigger::Paused);
+        }
+        if manual.is_exhausted(now) {
+            return Ok(ScheduleTrigger::Exhausted);
         }
         let workflow_id = schedule::manual_workflow_id(workflow_name, now);
         let policy = overlap.unwrap_or(manual.overlap_policy);
@@ -286,6 +293,15 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
         check_input_cap(&manual.input, cap)?;
+        // The retry policy of the schedule wins over the type policy, as on
+        // a slot.
+        if let Some(retry) = &manual.retry_policy {
+            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+        }
+        // A trigger spends a slot of the run budget before its start. A held
+        // trigger keeps the slot, as on Postgres. Otherwise repeated holds
+        // pass the budget.
+        schedule::reserve_manual_run(&tx, workflow_name)?;
         let admission = self
             .workflow_policies
             .get(workflow_name)
@@ -300,7 +316,7 @@ impl SqliteRuntime {
             &workflow_id,
             &manual.input,
             admission::SlotRun {
-                retry: None,
+                retry: manual.retry_policy.as_ref(),
                 origin: schedule::ORIGIN_MANUAL_TRIGGER,
                 scheduled_for: None,
             },

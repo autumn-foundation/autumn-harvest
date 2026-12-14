@@ -144,6 +144,14 @@ tables = ["harvest_schedule_decisions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
+["reserve_manual_run"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
 ["set_auto_paused"]
 driver = "per_tick"
 backend = ["sqlite"]

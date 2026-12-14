@@ -90,7 +90,10 @@ spec. The plugin also serves `/admin/schedules/{id}/runs` and
 slot in two new columns of `harvest_executions`, which an old file gains on
 open. `SqliteRuntime` gains `schedule_runs`, `schedule_run_summary`,
 `backfill_schedule` and `last_backfills`, over the new
-`harvest_backfill_log` table.
+`harvest_backfill_log` table. A manual trigger takes the schedule
+retry policy and spends a slot of `max_runs`. Past `end_at` or `max_runs`
+it returns the new `ScheduleTrigger::Exhausted`, and the route answers
+`409`, as on Postgres.
 
 No new `WorkflowEvent` variant and no Postgres migration. The conformance rule N7
 masks the `lock_seq` of a `MutexGranted`, because Postgres takes it from one

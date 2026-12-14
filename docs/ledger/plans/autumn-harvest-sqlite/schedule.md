@@ -122,7 +122,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT input_json, overlap_policy, max_active_runs, paused FROM harvest_schedules WHERE workflow_...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `SELECT input_json, overlap_policy, max_active_runs, paused, schedule_json, effective_json, runs_...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `load_override`
 
@@ -167,6 +167,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `INSERT INTO harvest_schedule_decisions (schedule_name, target_kind, decision, reason_code, detai...` | no table |
+
+## `reserve_manual_run`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_schedules SET runs_started = runs_started + 1 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `set_auto_paused`
 

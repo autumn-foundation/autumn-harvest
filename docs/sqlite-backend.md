@@ -1029,12 +1029,14 @@ loop {
   on an excluded date does. Each open adds the missing built-in calendars
   `weekends-off`, `us-federal-holidays` and `nyse`.
 - `end_at` and `max_runs` end the schedule. An upsert with wider bounds
-  opens it again.
+  opens it again. A manual trigger spends a slot of `max_runs`, held or
+  not. Past either bound, `trigger_schedule` returns `Exhausted` and starts
+  no run, as on Postgres.
 - `consecutive_failure_limit` pauses the schedule after that many failed
   runs in a row. A completed run resets the count. `resume_schedule`
   clears the pause.
 - The schedule `retry_policy` wins over the type policy for each of its
-  runs.
+  runs. A manual trigger run takes it too.
 - A schedule whose `dag_name` is not registered parks. It records a
   `dag_not_registered` decision and fires no more, as on Postgres.
 - `schedule_decisions` reads the decision log, newest first. The reason

@@ -1567,34 +1567,90 @@ pub struct Manual {
     pub max_active_runs: i64,
     /// `true` while the schedule is paused.
     pub paused: bool,
+    /// The retry policy of the schedule. It wins over the type policy.
+    pub retry_policy: Option<RetryPolicy>,
+    /// The end of the schedule window, if any.
+    pub end_at: Option<Timestamp>,
+    /// The run budget of the schedule, if any.
+    pub max_runs: Option<u32>,
+    /// The runs that the schedule has started, manual runs included.
+    pub runs_started: u32,
+    /// `true` once a tick has marked the schedule exhausted.
+    pub exhausted: bool,
+}
+
+impl Manual {
+    /// `true` when the schedule can start no run at `now`, in epoch
+    /// milliseconds.
+    ///
+    /// The check reads the live bounds as well as the mark. A tick can be
+    /// late, so the mark can be absent while a bound is already met. This
+    /// is the Postgres rule.
+    pub fn is_exhausted(&self, now: i64) -> bool {
+        let past_end = self.end_at.is_some_and(|end| now >= end.as_millisecond());
+        let budget_spent = self
+            .max_runs
+            .is_some_and(|max| max > 0 && self.runs_started >= max);
+        self.exhausted || past_end || budget_spent
+    }
 }
 
 /// The schedule `workflow_name` for a trigger, whatever its slot.
 pub fn load_manual(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<Manual>> {
     let row = conn
         .prepare_cached(
-            "SELECT input_json, overlap_policy, max_active_runs, paused \
+            "SELECT input_json, overlap_policy, max_active_runs, paused, schedule_json, \
+               effective_json, runs_started, exhausted_at \
              FROM harvest_schedules WHERE workflow_name = ?1",
         )?
         .query_row([workflow_name], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, bool>(3)?,
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
+                ),
+                (
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                ),
             ))
         })
         .optional()?;
-    let Some((input, overlap, max_active_runs, paused)) = row else {
+    let Some(((input, overlap, max_active_runs, paused), (spec, effective, runs, exhausted))) = row
+    else {
         return Ok(None);
     };
+    let cfg = effective_of(workflow_name, effective.as_deref(), &parse_spec(&spec)?)?;
     Ok(Some(Manual {
         input: serde_json::from_str(&input)
             .map_err(|_| SqliteError::corrupt("harvest_schedules.input_json"))?,
         overlap_policy: OverlapPolicy::from_db(&overlap),
         max_active_runs,
         paused,
+        retry_policy: cfg.retry_policy,
+        end_at: cfg.end_at,
+        max_runs: cfg.max_runs,
+        runs_started: count_of(runs, "harvest_schedules.runs_started")?,
+        exhausted: exhausted.is_some(),
     }))
+}
+
+/// Count one more run of the schedule `workflow_name`, for a manual
+/// trigger.
+///
+/// The caller checks the bounds in the same transaction. `SQLite` has one
+/// writer, so no other trigger or tick spends the slot between the check
+/// and this write.
+pub fn reserve_manual_run(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_schedules SET runs_started = runs_started + 1 WHERE workflow_name = ?1",
+    )?
+    .execute([workflow_name])?;
+    Ok(())
 }
 
 /// The `workflow_id` of a triggered run. It mirrors the Postgres form
