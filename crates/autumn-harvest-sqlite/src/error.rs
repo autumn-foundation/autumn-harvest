@@ -146,6 +146,16 @@ pub enum SqliteError {
         limit: usize,
     },
 
+    /// An activity hold or a queue hold has a name or a reason that Postgres
+    /// refuses.
+    ///
+    /// A name is blank, has surrounding whitespace or is over 255 bytes. A
+    /// queue reason is blank. The text is the text of the Postgres
+    /// `HarvestError::Config`, and the management API answers `400`. The
+    /// call stores nothing.
+    #[error("invalid configuration: {0}")]
+    InvalidPause(String),
+
     /// The workflow has no update handler with this name (issue #2025).
     ///
     /// The call writes no event.

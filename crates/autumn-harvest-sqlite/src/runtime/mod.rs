@@ -10,6 +10,7 @@ mod checks;
 mod commands;
 mod cycle;
 mod dags;
+mod dispatch_pause;
 mod drive;
 mod external;
 mod features;

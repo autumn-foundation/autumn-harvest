@@ -24,5 +24,5 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_schedules`
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `WITH running AS MATERIALIZED ( SELECT exec_id, deadline_at, start_at, local_retry_at FROM harvest...` | `harvest_executions`: Search on `idx_harvest_executions_state`<br>`harvest_schedules`: no usable index<br>`harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq`<br>`harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
+| 1 | `WITH running AS MATERIALIZED ( SELECT exec_id, deadline_at, start_at, local_retry_at FROM harvest...` | `harvest_activity_pauses`: Search on `sqlite_autoindex_harvest_activity_pauses_1`<br>`harvest_executions`: Search on `idx_harvest_executions_state`<br>`harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1`<br>`harvest_schedules`: no usable index<br>`harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq`<br>`harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
 

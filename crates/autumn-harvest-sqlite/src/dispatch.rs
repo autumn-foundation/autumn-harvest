@@ -581,6 +581,7 @@ mod tests {
             schedule_to_start_at: start_by,
             reclaims: 0,
             dispatch,
+            held: false,
         }
     }
 

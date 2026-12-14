@@ -10,6 +10,7 @@
 //! - the retry backoff or rate limit wait of a pending activity task of a
 //!   running run;
 //! - the start or close deadline of a parked activity task;
+//! - the close deadline of an activity task that an operator hold covers;
 //! - the deadline of a running run;
 //! - the end of the pause ceiling of a paused run;
 //! - the backoff of a running run (`start_at` and `local_retry_at`);
@@ -48,7 +49,13 @@ use crate::error::SqliteResult;
 /// only its start or close deadline counts. A parked task with neither is
 /// no deadline. `MIN` with a `NULL` argument is `NULL`, so each argument
 /// falls back to the other one.
-const NEXT_WAKE_AT_SQL: &str = "\
+///
+/// A held task waits for a resume, not for a time. Its start budget does not
+/// apply while it is held. So only its close deadline counts, and a held
+/// task with none is no deadline. Its due time is in the past, so a read
+/// that counted it would wake a host again at once, with no work to do.
+const NEXT_WAKE_AT_SQL: &str = concat!(
+    "\
 WITH running AS MATERIALIZED (
     SELECT exec_id, deadline_at, start_at, local_retry_at FROM harvest_executions
      WHERE cast(state as blob) = cast('RUNNING' as blob)
@@ -58,7 +65,10 @@ SELECT MIN(at) FROM (
       FROM running r CROSS JOIN harvest_timers t ON t.exec_id = r.exec_id
      WHERE t.fired = 0
     UNION ALL
-    SELECT CASE WHEN k.parked = 0 THEN k.run_at
+    SELECT CASE WHEN ",
+    crate::dispatch_pause::held_task_sql!("k"),
+    " THEN k.schedule_to_close_at
+                WHEN k.parked = 0 THEN k.run_at
                 ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
                          COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
@@ -94,7 +104,8 @@ SELECT MIN(at) FROM (
     SELECT b.override_expires_at FROM harvest_start_throttle_buckets b
      WHERE b.override_expires_at > ?4
        AND EXISTS (SELECT 1 FROM harvest_start_throttle s WHERE s.bucket_key = b.bucket_key)
-) WHERE at > ?3";
+) WHERE at > ?3"
+);
 
 /// The inputs of one [`next_wake_after`] read.
 #[derive(Debug, Clone, Copy)]

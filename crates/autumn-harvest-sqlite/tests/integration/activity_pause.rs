@@ -93,6 +93,10 @@ impl Fixture {
 
     /// Close the runtime and open the file again, with the same clock.
     fn reopen(&mut self) {
+        drop(std::mem::replace(
+            &mut self.rt,
+            SqliteRuntime::open_in_memory().unwrap(),
+        ));
         let mut rt = SqliteRuntime::open(&self.path).unwrap();
         let now = self.clock.now();
         self.clock = TestClock::install(&mut rt, now);
@@ -372,7 +376,7 @@ fn a_padded_or_blank_name_is_rejected() {
             "{name:?}: {err:?}"
         );
     }
-    assert!(f.rt.list_paused_activities().unwrap().is_empty());
+    assert_eq!(f.rt.list_paused_activities().unwrap().len(), 0);
 }
 
 /// A pause is durable. A reopened file still holds the task.

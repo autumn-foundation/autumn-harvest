@@ -287,5 +287,5 @@ fn a_padded_name_or_a_blank_reason_is_rejected() {
             "{reason:?}: {err:?}"
         );
     }
-    assert!(f.rt.list_paused_queues().unwrap().is_empty());
+    assert_eq!(f.rt.list_paused_queues().unwrap().len(), 0);
 }

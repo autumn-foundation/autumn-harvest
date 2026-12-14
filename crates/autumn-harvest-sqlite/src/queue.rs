@@ -140,6 +140,9 @@ pub struct ClaimedTask {
     pub reclaims: u32,
     /// The dispatch options of the task. See [`dispatch`](crate::dispatch).
     pub dispatch: TaskDispatch,
+    /// Whether an operator hold covers the task. The claim takes a held task
+    /// only at its close deadline. See [`dispatch_pause`](crate::dispatch_pause).
+    pub held: bool,
 }
 
 fn next_task_seq(conn: &Connection) -> SqliteResult<i64> {
@@ -453,19 +456,30 @@ pub fn freeze_task_defaults(
 ///
 /// `idx_harvest_tasks_exec_state_seq` holds the `PENDING` tasks of a run in
 /// `seq` order. So the statement seeks past `?3` and sorts nothing. It reads
-/// past a task only when that task waits for a backoff or is parked.
+/// past a task only when that task waits for a backoff, is parked or is
+/// held.
 ///
 /// A parked task is ready again at its start or close deadline. The claim
 /// then takes it, and the drain times it out.
-const CLAIM_NEXT_READY_TASK_SQL: &str = "SELECT task_id, activity_id, name, input_json, attempt, \
+///
+/// A task that an operator hold covers is ready only at its close deadline.
+/// Its start budget does not apply while it is held, as on Postgres. The
+/// last column reports the hold, so the drain times such a task out on its
+/// close deadline. See [`dispatch_pause`](crate::dispatch_pause).
+const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
+    "SELECT task_id, activity_id, name, input_json, attempt, \
      max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, schedule_to_close_at, \
      defaults_frozen, queue, heartbeat_details, last_error, session_id, session_worker_id, \
      schedule_to_start_at, reclaims, seq, heartbeat_timeout_ms, schedule_to_start_ms, \
-     concurrency_key, concurrency_cap, rate_limit_key, required_capabilities \
-     FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
+     concurrency_key, concurrency_cap, rate_limit_key, required_capabilities, ",
+    crate::dispatch_pause::held_task_sql!("harvest_tasks"),
+    " FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
      AND run_at <= ?2 \
      AND (parked = 0 OR schedule_to_start_at <= ?2 OR schedule_to_close_at <= ?2) \
-     ORDER BY seq LIMIT 1";
+     AND (schedule_to_close_at <= ?2 OR NOT ",
+    crate::dispatch_pause::held_task_sql!("harvest_tasks"),
+    ") ORDER BY seq LIMIT 1"
+);
 
 /// Open the `BEGIN IMMEDIATE` transaction of one claim.
 ///
@@ -516,6 +530,7 @@ pub fn next_ready_task(
                     row.get::<_, Option<i64>>(16)?,
                 ),
                 dispatch_columns(row)?,
+                row.get::<_, bool>(25)?,
             ))
         })
         .optional()?;
@@ -537,6 +552,7 @@ pub fn next_ready_task(
         (queue, heartbeat_json, last_error, reclaims, seq),
         (session_s, session_worker_id, schedule_to_start_at),
         dispatch,
+        held,
     )) = row
     else {
         return Ok(None);
@@ -582,6 +598,7 @@ pub fn next_ready_task(
         schedule_to_start_at,
         reclaims: u32::try_from(reclaims).map_err(|_| SqliteError::corrupt("reclaims"))?,
         dispatch: task_dispatch(dispatch)?,
+        held,
     };
     Ok(Some((seq, task)))
 }

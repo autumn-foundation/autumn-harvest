@@ -384,6 +384,10 @@ fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
 /// worker. Else the gate fails it with `SessionBroken`. A task with no
 /// session reads no clock here, so the clock reads of a body stay as they
 /// were.
+///
+/// A held task comes first. The claim takes it only at its close deadline,
+/// so it times out with `ScheduleToClose` here. Its start budget does not
+/// apply while it is held, as on Postgres, so no session step may read it.
 fn session_gate(
     conn: &mut Connection,
     exec_id: ExecutionId,
@@ -392,6 +396,10 @@ fn session_gate(
     owner: &RunOwner<'_>,
     failure_now: &(dyn Fn() -> i64 + Send + Sync),
 ) -> SqliteResult<session::Gate> {
+    if task.held {
+        finalize_activity_timeout(conn, exec_id, task, TimeoutType::ScheduleToClose)?;
+        return Ok(session::Gate::Settled(true));
+    }
     match spec {
         None => session::run_reserved(conn, exec_id, task, owner.sessions, failure_now())
             .map(session::Gate::Settled),
@@ -2535,6 +2543,7 @@ mod tests {
             schedule_to_start_at: None,
             reclaims: 0,
             dispatch: crate::dispatch::TaskDispatch::default(),
+            held: false,
         }
     }
 

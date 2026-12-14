@@ -79,6 +79,7 @@ One page for each source file. See [the Ledger profiles](../README.md).
 - [`autumn-harvest-plugin/ui`](autumn-harvest-plugin/ui.md)
 - [`autumn-harvest-sqlite/append_only`](autumn-harvest-sqlite/append_only.md)
 - [`autumn-harvest-sqlite/auth`](autumn-harvest-sqlite/auth.md)
+- [`autumn-harvest-sqlite/dispatch_pause`](autumn-harvest-sqlite/dispatch_pause.md)
 - [`autumn-harvest-sqlite/external_task`](autumn-harvest-sqlite/external_task.md)
 - [`autumn-harvest-sqlite/fleet_epoch`](autumn-harvest-sqlite/fleet_epoch.md)
 - [`autumn-harvest-sqlite/history_cache`](autumn-harvest-sqlite/history_cache.md)

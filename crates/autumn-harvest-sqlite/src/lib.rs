@@ -874,6 +874,7 @@ pub mod append_only;
 mod auth;
 mod composition;
 mod dispatch;
+mod dispatch_pause;
 mod entity_state;
 mod error;
 mod external_task;

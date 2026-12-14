@@ -65,6 +65,9 @@
 //!   admission options. See [`admission`](crate::runtime::admission).
 //! - `harvest_rate_limit_buckets` — the token buckets of the activity rate
 //!   limits. See [`dispatch`](crate::dispatch).
+//! - `harvest_activity_pauses` and `harvest_queue_pauses` — the operator holds
+//!   on an activity type and on a queue. One row per held name, as on
+//!   Postgres. See [`dispatch_pause`](crate::dispatch_pause).
 //!
 //! Two triggers keep `harvest_events` append-only (issue #2031). They refuse
 //! every `UPDATE`, and an `INSERT` over a stored `(exec_id, seq)`. See
@@ -633,6 +636,33 @@ CREATE TABLE IF NOT EXISTS harvest_rate_limit_buckets (
     burst            REAL    NOT NULL,
     last_refilled_at INTEGER NOT NULL           -- epoch milliseconds
 );
+
+-- The operator holds on an activity type and on a queue, as on Postgres.
+-- A row holds the `PENDING` tasks of its name until a resume deletes it.
+-- `paused_at` holds epoch microseconds. Postgres also stores the shard scope
+-- of a hold. This backend has one shard, so every hold is fleet-wide. The
+-- tables are new, so `CREATE TABLE IF NOT EXISTS` adds them to an older file.
+CREATE TABLE IF NOT EXISTS harvest_activity_pauses (
+    activity_name TEXT    PRIMARY KEY,
+    reason        TEXT    NOT NULL,
+    paused_by     TEXT    NOT NULL,
+    paused_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS harvest_queue_pauses (
+    queue_name TEXT    PRIMARY KEY,
+    reason     TEXT    NOT NULL,
+    paused_by  TEXT    NOT NULL,
+    paused_at  INTEGER NOT NULL
+);
+
+-- A pause counts the held tasks of its name, and a resume credits them. The
+-- task table keeps its `DONE` rows until retention, so these partial indexes
+-- hold only the `PENDING` rows. A hold then reads its backlog, not the whole
+-- history of the file.
+CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_name
+    ON harvest_tasks (name) WHERE state = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_queue
+    ON harvest_tasks (queue) WHERE state = 'PENDING';
 "
 );
 
@@ -1815,7 +1845,8 @@ mod tests {
 
     /// An older file has the task index on `exec_id` alone. An open replaces
     /// it with the claim index and keeps each stored task. The migration also
-    /// adds the index of the `RUNNING` rows of a concurrency key.
+    /// adds the index of the `RUNNING` rows of a concurrency key. The schema
+    /// adds the indexes of the `PENDING` rows of a name and of a queue.
     #[test]
     fn the_schema_replaces_the_task_index_of_an_older_file() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1841,6 +1872,8 @@ mod tests {
             [
                 "idx_harvest_tasks_exec_state_seq",
                 "idx_harvest_tasks_parked",
+                "idx_harvest_tasks_pending_name",
+                "idx_harvest_tasks_pending_queue",
                 "idx_harvest_tasks_running_key",
                 "idx_harvest_tasks_seq"
             ],

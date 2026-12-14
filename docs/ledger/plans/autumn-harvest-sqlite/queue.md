@@ -40,7 +40,7 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT task_id, activity_id, name, input_json, attempt, max_attempts, retry_policy_json, start_to...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+| 1 | `SELECT task_id, activity_id, name, input_json, attempt, max_attempts, retry_policy_json, start_to...` | `harvest_activity_pauses`: Search on `sqlite_autoindex_harvest_activity_pauses_1`<br>`harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1`<br>`harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
 | 2 | `UPDATE harvest_tasks SET state = 'RUNNING' WHERE task_id = ?1` | `harvest_tasks`: Search on `sqlite_autoindex_harvest_tasks_1` |
 
 ## `delete_pending_tasks_for_execution`
