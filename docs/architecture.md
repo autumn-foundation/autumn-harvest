@@ -1410,7 +1410,7 @@ async fn trial_subscription(ctx: &WorkflowContext, sub: Subscription) -> Result<
 | Unconsumed signals, `last_completion_result` (#488), schedule lineage (#534), `context_headers`, `origin`, `memo`, search attributes, `assigned_build_id` (#171), completion callbacks (#605), run-chain back-links (#701) | **Carried** — that carryover code never consults the workflow type |
 | `throttle` (#607), `debounce` (#499), `batch` (#518) | **Not consulted, by design (#1161).** These *defer or collapse* a start, and continue-as-new is in-flight continuation, not a start — a target declaring one of these gets no pacing when entered via continue-as-new. Gate at the caller instead if a phase must be paced on entry |
 | `name`, `module`, `handler` | **Identify the target**, rather than governing successor behavior — `name` becomes `workflow_name`; `handler` is what actually runs the successor |
-| `description`, `input_schema`, `output_schema`, `error_schema`, `mcp`, `declared_activities`, `declared_children` | **Not applicable.** Declarative discovery/preflight metadata this path never reads, on any transition |
+| `description`, `input_schema`, `output_schema`, `error_schema`, `mcp`, `mcp_hints`, `declared_activities`, `declared_children` | **Not applicable.** Declarative discovery/preflight metadata this path never reads, on any transition |
 
 This partition is exhaustive over every `WorkflowInfo` field (issue #1161): a
 newly added field must be placed in one of the tiers above, in both this

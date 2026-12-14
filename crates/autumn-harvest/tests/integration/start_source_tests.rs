@@ -670,6 +670,7 @@ fn noop_schedule_handler<'a>(
 fn schedule_registry(wf_name: &'static str, handler: WorkflowHandlerFn) -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

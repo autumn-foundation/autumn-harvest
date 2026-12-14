@@ -108,7 +108,7 @@ impl WorkflowContext {
     ///
     /// - Declarative metadata this path never reads: `description`,
     ///   `input_schema`, `output_schema`, `error_schema`, `mcp`,
-    ///   `declared_activities`, `declared_children`.
+    ///   `mcp_hints`, `declared_activities`, `declared_children`.
     /// - Identifies the target itself rather than governing successor
     ///   behavior: `name`, `module`, `handler`.
     ///

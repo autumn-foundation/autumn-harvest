@@ -31,6 +31,9 @@ Some changes have their own guide:
 - [Compensation of agent writes](agent-compensation.md): the changes of
   phase 3 of issue #2972, such as the undo source and the lift of the class
   clamp. It ships in 0.12.0.
+- [Imported MCP tools and export hints](agent-mcp-import.md): the changes
+  of phase 4 of issue #2972, such as the manifest of imported tools and the
+  new fields of `WorkflowInfo`. It lands after 0.12.0.
 
 Read [Lock-safe online migrations](online-migrations.md) before you write a
 migration.

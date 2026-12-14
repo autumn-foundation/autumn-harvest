@@ -80,6 +80,7 @@ fn request(name: &str, read_only: bool, probe: Option<&[ToolEffect]>) -> ToolCal
         approval: None,
         precondition: None,
         undo_intent: None,
+        entry_digest: None,
     }
 }
 

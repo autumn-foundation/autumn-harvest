@@ -154,6 +154,15 @@ pub struct ToolContext {
     /// [`Tool::compensates`], in a run whose mode is not `Off`, with a
     /// non-zero undo window. Any other call reads `None`.
     pub undo_deadline: Option<autumn_harvest::jiff::Timestamp>,
+    /// The digest of the manifest entry that the decision applied to an
+    /// imported MCP tool (issue #3061).
+    ///
+    /// Only the `agent_tool_effect` activity sets it, from the recorded
+    /// [`ToolCallRequest::entry_digest`](crate::ToolCallRequest::entry_digest).
+    /// A reconcile of the call keeps it, because it can run the call again.
+    /// The adapter of an imported tool refuses the send when its live entry
+    /// has another digest. Any other call reads `None`.
+    pub entry_digest: Option<String>,
 }
 
 impl ToolContext {
@@ -178,6 +187,7 @@ impl ToolContext {
             approval: None,
             precondition: None,
             undo_deadline: None,
+            entry_digest: None,
         }
     }
 

@@ -67,6 +67,7 @@ fn build_pool(url: &str) -> DbPool {
 /// type that the node does not register is refused (issue #2000).
 fn fork_registry() -> HandlerRegistry {
     let info = autumn_harvest::info::WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

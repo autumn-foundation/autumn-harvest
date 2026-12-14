@@ -569,6 +569,7 @@ fn strict_schema() -> serde_json::Value {
 
 fn wf_info_with_schema(name: &'static str) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

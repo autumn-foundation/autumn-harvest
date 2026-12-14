@@ -1,0 +1,5 @@
+error: duplicate `reversibility` attribute; declare it at most once
+ --> tests/compile_fail/workflow_mcp_duplicate_hint.rs:5:44
+  |
+5 | #[workflow(mcp, reversibility = "residue", reversibility = "clean")]
+  |                                            ^^^^^^^^^^^^^

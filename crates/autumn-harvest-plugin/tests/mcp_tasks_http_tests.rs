@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use autumn_harvest::prelude::*;
 use autumn_harvest_plugin::HarvestApiState;
 use autumn_harvest_plugin::mcp_tasks::{
-    CLIENT_CAPABILITIES_META, MISSING_CLIENT_CAPABILITY, START_KEY_META, TASKS_EXTENSION,
-    build_mcp_task_route,
+    CLIENT_CAPABILITIES_META, MISSING_CLIENT_CAPABILITY, REVERSIBILITY_META, START_KEY_META,
+    TASKS_EXTENSION, build_mcp_task_route,
 };
 use autumn_harvest_plugin::mcp_tools::collect_descriptors;
 use autumn_web::AppState;
@@ -43,6 +43,37 @@ async fn invoice_status(_ctx: &WorkflowContext, _id: String) -> Result<(), Strin
 
 #[workflow(mcp)]
 async fn start_invoice(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+/// Declares a class only. The class sets neither hint (issue #3065).
+#[workflow(mcp, reversibility = "residue")]
+async fn classed_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(mcp, additive_only)]
+async fn additive_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(mcp, idempotent)]
+async fn idempotent_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(mcp, idempotent, reversibility = "clean", additive_only)]
+async fn declared_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(
+    mcp,
+    reversibility = "irreversible",
+    additive_only = false,
+    idempotent = false
+)]
+async fn explicit_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
     Ok(())
 }
 
@@ -234,6 +265,125 @@ async fn tools_list_serves_one_start_tool_per_mcp_workflow() {
             .as_str()
             .unwrap()
             .contains("Reviews a document")
+    );
+}
+
+/// The `start_{wf}` tools of the hint workflows, by name.
+async fn hinted_tools() -> HashMap<String, Value> {
+    let workflows = vec![
+        __autumn_workflow_info_review_flow(),
+        __autumn_workflow_info_classed_flow(),
+        __autumn_workflow_info_additive_flow(),
+        __autumn_workflow_info_idempotent_flow(),
+        __autumn_workflow_info_declared_flow(),
+        __autumn_workflow_info_explicit_flow(),
+    ];
+    let descriptors = collect_descriptors(&workflows, &[], &[]);
+    let route = build_mcp_task_route(TASKS, &descriptors, &open_state(), None, false);
+    let app = Router::<AppState>::new()
+        .route(route.path, route.handler)
+        .with_state(AppState::for_test());
+    let out = rpc(&app, call("tools/list", &json!({}))).await;
+    let mut tools = HashMap::new();
+    for tool in out["result"]["tools"].as_array().expect("tools array") {
+        let name = tool["name"].as_str().expect("tool name").to_string();
+        tools.insert(name, tool.clone());
+    }
+    assert_eq!(tools.len(), 6, "{out}");
+    tools
+}
+
+/// The class key of a tool, or `None` when the tool sends none.
+fn class_key(tool: &Value) -> Option<&Value> {
+    tool.get("_meta")
+        .and_then(|meta| meta.get(REVERSIBILITY_META))
+}
+
+/// A start tool with no declaration carries the conservative hints as
+/// literals. MCP reads a missing hint the same way, but a literal hint does
+/// not depend on the client reading the defaults (issue #3065).
+#[tokio::test]
+async fn a_start_tool_with_no_class_is_destructive() {
+    let tools = hinted_tools().await;
+    let tool = &tools["start_review_flow"];
+    assert_eq!(
+        tool["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false}),
+        "{tool}"
+    );
+    assert!(class_key(tool).is_none(), "{tool}");
+    assert!(tool.get("_meta").is_none(), "{tool}");
+}
+
+/// A declared class goes to the vendor `_meta` key only. A class is a claim
+/// of the author, so it lowers no hint.
+#[tokio::test]
+async fn a_declared_class_sets_only_the_meta_key() {
+    let tools = hinted_tools().await;
+    for (name, class) in [
+        ("start_classed_flow", "residue"),
+        ("start_explicit_flow", "irreversible"),
+    ] {
+        let tool = &tools[name];
+        assert_eq!(
+            tool["annotations"],
+            json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false}),
+            "{tool}"
+        );
+        assert_eq!(tool["_meta"], json!({REVERSIBILITY_META: class}), "{tool}");
+    }
+}
+
+/// Only `additive_only` sets `destructiveHint: false`.
+#[tokio::test]
+async fn only_additive_only_clears_the_destructive_hint() {
+    let tools = hinted_tools().await;
+    let tool = &tools["start_additive_flow"];
+    assert_eq!(
+        tool["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false}),
+        "{tool}"
+    );
+    assert!(class_key(tool).is_none(), "{tool}");
+    for (name, other) in &tools {
+        if name != "start_additive_flow" && name != "start_declared_flow" {
+            assert_eq!(other["annotations"]["destructiveHint"], true, "{other}");
+        }
+    }
+}
+
+/// Only `idempotent` sets `idempotentHint: true`.
+#[tokio::test]
+async fn only_idempotent_sets_the_idempotent_hint() {
+    let tools = hinted_tools().await;
+    let tool = &tools["start_idempotent_flow"];
+    assert_eq!(
+        tool["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true}),
+        "{tool}"
+    );
+    assert!(class_key(tool).is_none(), "{tool}");
+    for (name, other) in &tools {
+        if name != "start_idempotent_flow" && name != "start_declared_flow" {
+            assert_eq!(other["annotations"]["idempotentHint"], false, "{other}");
+        }
+    }
+}
+
+/// The three declarations compose. Even then the start stays a write.
+#[tokio::test]
+async fn all_three_declarations_compose() {
+    let tools = hinted_tools().await;
+    let tool = &tools["start_declared_flow"];
+    assert_eq!(
+        tool["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}),
+        "{tool}"
+    );
+    assert_eq!(
+        tool["_meta"],
+        json!({REVERSIBILITY_META: "clean"}),
+        "{tool}"
     );
 }
 

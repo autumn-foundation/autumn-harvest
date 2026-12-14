@@ -5,7 +5,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{ItemFn, LitStr, parse::Parser as _};
+use syn::{ItemFn, LitStr, parse::Parser as _, spanned::Spanned as _};
 
 use crate::parse_byte_size_macro;
 
@@ -143,6 +143,10 @@ struct WorkflowAttrs {
     /// or `#[workflow(mcp = true)]`. Only sets `WorkflowInfo::mcp` — the
     /// macro never emits `::autumn_web::` paths.
     mcp: bool,
+    /// MCP export hints of the `start_{wf}` tool (issue #3064). Parsed from
+    /// `reversibility = "..."`, `additive_only` and `idempotent`. Each one
+    /// needs `mcp`. Only sets `WorkflowInfo::mcp_hints`.
+    mcp_hints: McpHintArgs,
     /// Opt-in declared activity dependencies (issue #802). Parsed from
     /// `#[workflow(activities = [send_email, charge_card])]` and stored as
     /// `WorkflowInfo::declared_activities`, which deploy-time preflight
@@ -156,6 +160,75 @@ struct WorkflowAttrs {
     /// `#[workflow(children = [generate_report])]`; same three-state semantics
     /// as `declared_activities`, resolved against the workflow catalog.
     declared_children: Option<Vec<String>>,
+}
+
+/// The MCP export hint arguments of `#[workflow(mcp)]` (issue #3064).
+///
+/// Each field keeps the span of its argument, so an error points at the
+/// argument that caused it. `None` means that the argument was absent.
+#[derive(Default)]
+struct McpHintArgs {
+    /// The class name from `reversibility = "..."`, already checked.
+    reversibility: Option<(String, proc_macro2::Span)>,
+    /// The value of `additive_only`.
+    additive_only: Option<(bool, proc_macro2::Span)>,
+    /// The value of `idempotent`.
+    idempotent: Option<(bool, proc_macro2::Span)>,
+}
+
+/// The class names that `reversibility = "..."` accepts. They match the
+/// variants of `autumn_harvest::McpReversibility`. The agent wire value
+/// `unknown` is not declarable.
+const MCP_REVERSIBILITY_CLASSES: [&str; 3] = ["clean", "residue", "irreversible"];
+
+impl McpHintArgs {
+    /// The first argument that is present, for the error of a workflow that
+    /// is not exposed over MCP.
+    fn first_present(&self) -> Option<(&'static str, proc_macro2::Span)> {
+        if let Some((_, span)) = &self.reversibility {
+            return Some(("reversibility", *span));
+        }
+        if let Some((_, span)) = &self.additive_only {
+            return Some(("additive_only", *span));
+        }
+        self.idempotent.map(|(_, span)| ("idempotent", span))
+    }
+
+    /// The `::autumn_harvest::McpHints` expression of the arguments.
+    fn to_tokens(&self) -> TokenStream {
+        let mut expr = quote! { ::autumn_harvest::McpHints::DEFAULT };
+        if let Some((class, _)) = &self.reversibility {
+            let variant = match class.as_str() {
+                "clean" => quote! { Clean },
+                "residue" => quote! { Residue },
+                _ => quote! { Irreversible },
+            };
+            expr =
+                quote! { #expr.with_reversibility(::autumn_harvest::McpReversibility::#variant) };
+        }
+        if let Some((value, _)) = self.additive_only {
+            expr = quote! { #expr.with_additive_only(#value) };
+        }
+        if let Some((value, _)) = self.idempotent {
+            expr = quote! { #expr.with_idempotent(#value) };
+        }
+        expr
+    }
+}
+
+/// Refuse a second copy of an MCP hint argument. A second copy would
+/// silently replace the first.
+fn reject_duplicate_hint<T>(
+    meta: &syn::meta::ParseNestedMeta<'_>,
+    existing: Option<&T>,
+    attr_name: &str,
+) -> syn::Result<()> {
+    if existing.is_some() {
+        return Err(meta.error(format!(
+            "duplicate `{attr_name}` attribute; declare it at most once"
+        )));
+    }
+    Ok(())
 }
 
 /// Parse a bracketed dependency list — `[send_email, billing::charge_card, "raw_name"]`.
@@ -342,6 +415,7 @@ fn parse_attrs(attr: TokenStream) -> syn::Result<WorkflowAttrs> {
         allow_nondeterministic_apis: false,
         retry: None,
         mcp: false,
+        mcp_hints: McpHintArgs::default(),
         declared_activities: None,
         declared_children: None,
     };
@@ -727,6 +801,31 @@ fn parse_attrs(attr: TokenStream) -> syn::Result<WorkflowAttrs> {
         } else if meta.path.is_ident("mcp") {
             result.mcp = crate::attr_util::parse_bool_flag(&meta)?;
             Ok(())
+        } else if meta.path.is_ident("reversibility") {
+            reject_duplicate_hint(&meta, result.mcp_hints.reversibility.as_ref(), "reversibility")?;
+            let span = meta.path.span();
+            let value: LitStr = meta.value()?.parse()?;
+            let class = value.value();
+            if !MCP_REVERSIBILITY_CLASSES.contains(&class.as_str()) {
+                return Err(syn::Error::new_spanned(
+                    &value,
+                    format!(
+                        "invalid reversibility class: '{class}'; expected 'clean', 'residue', or 'irreversible'"
+                    ),
+                ));
+            }
+            result.mcp_hints.reversibility = Some((class, span));
+            Ok(())
+        } else if meta.path.is_ident("additive_only") {
+            reject_duplicate_hint(&meta, result.mcp_hints.additive_only.as_ref(), "additive_only")?;
+            let span = meta.path.span();
+            result.mcp_hints.additive_only = Some((crate::attr_util::parse_bool_flag(&meta)?, span));
+            Ok(())
+        } else if meta.path.is_ident("idempotent") {
+            reject_duplicate_hint(&meta, result.mcp_hints.idempotent.as_ref(), "idempotent")?;
+            let span = meta.path.span();
+            result.mcp_hints.idempotent = Some((crate::attr_util::parse_bool_flag(&meta)?, span));
+            Ok(())
         } else if meta.path.is_ident("activities") {
             reject_duplicate_dependency_attr(&meta, result.declared_activities.as_ref(), "activities")?;
             result.declared_activities = Some(parse_dependency_list(&meta, "activities")?);
@@ -737,11 +836,26 @@ fn parse_attrs(attr: TokenStream) -> syn::Result<WorkflowAttrs> {
             Ok(())
         } else {
             Err(meta.error(
-                "unsupported attribute: expected `execution_timeout`, `chain_execution_timeout`, `sla`, `concurrency`, `debounce`, `batch`, `throttle`, `quota`, `max_input_bytes`, `owner`, `runbook`, `severity`, `description`, `retry`, `mcp`, `activities`, `children`, or `allow_nondeterministic_apis`",
+                "unsupported attribute: expected `execution_timeout`, `chain_execution_timeout`, `sla`, `concurrency`, `debounce`, `batch`, `throttle`, `quota`, `max_input_bytes`, `owner`, `runbook`, `severity`, `description`, `retry`, `mcp`, `reversibility`, `additive_only`, `idempotent`, `activities`, `children`, or `allow_nondeterministic_apis`",
             ))
         }
     })
     .parse2(attr)?;
+
+    // Issue #3064: a hint describes the `start_{wf}` tool. A workflow that is
+    // not exposed over MCP has no such tool. So an unused hint would read as a
+    // class that nothing publishes. The check runs after the parse, so the
+    // order of the arguments does not matter.
+    if !result.mcp
+        && let Some((name, span)) = result.mcp_hints.first_present()
+    {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`{name}` requires `mcp`: it describes the MCP start tool, so add `mcp` to `#[workflow(...)]`"
+            ),
+        ));
+    }
 
     Ok(result)
 }
@@ -1125,6 +1239,7 @@ pub fn workflow_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let mcp = attrs.mcp;
     let mcp_expr = quote! { #mcp };
+    let mcp_hints_expr = attrs.mcp_hints.to_tokens();
 
     // Issue #802: lower each declaration to a promoted `&'static [&'static str]`.
     // The array of string literals is a constant expression, so rvalue static
@@ -1192,6 +1307,7 @@ pub fn workflow_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
                 error_schema: ::std::option::Option::None,
                 retry_policy: #retry_policy_expr,
                 mcp: #mcp_expr,
+                mcp_hints: #mcp_hints_expr,
                 declared_activities: #declared_activities_expr,
                 declared_children: #declared_children_expr,
             }

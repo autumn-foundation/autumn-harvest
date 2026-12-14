@@ -1898,6 +1898,7 @@ fn noop_scheduler_handler<'a>(
 fn make_throttled_registry(workflow_name: &'static str) -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

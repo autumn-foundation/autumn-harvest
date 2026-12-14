@@ -493,12 +493,14 @@ variant.
 | `ModelTurn` | `waived: Vec<u32>`, the indexes of `decisions` whose cell a live waiver lowered | export, counters | 1 |
 | `ToolCallRequest` | `rev: Option<RevCall { bound: Reversibility, scope, retriable, speculative, mode, vocab }>` | tool-call activity | 1 |
 | `ToolCallRequest` | `approval: Option<String>` | tool-call activity | 2 |
-| `ToolCallRequest` | `precondition: Option<Precondition>`, `undo_intent`, `entry_digest` | `agent_tool_effect` only | 3, 4 |
+| `ToolCallRequest` | `precondition: Option<Precondition>`, `undo_intent` | `agent_tool_effect` only | 3 |
+| `ToolCallRequest` | `entry_digest` (#3061) | `agent_tool_effect`, `agent_tool_reconcile` and `agent_tool_compensate` | 4 |
 | `ToolOutcome` | `kind: Option<OutcomeKind>`, `unknown: Option<UnknownOutcome>` | workflow | 2 |
 | `ToolOutcome` | `class: Option<CallClass>`, `residue: Vec<Residue>`, `irreversible: Vec<IrreversibleEffect>` | workflow | 1 |
 | `ToolOutcome` | `undo: Option<Box<UndoToken>>`; `Reconciled::Landed.undo` has the same type | workflow | 3 |
 | `ToolOutcome` | `violations: Vec<Violation>`, set only by `agent_tool_effect` (#3037) | workflow | 3 |
 | `ModelTurn` | `captures: Vec<u32>` (#3036), `compensates: Vec<u32>` (#3037) | workflow | 3 |
+| `ModelTurn` | `entry_digests: BTreeMap<u32, String>`, keyed by the index of an imported call (#3061) | workflow | 4 |
 | `ReconcileRequest` | `call`, `unknown` (phase 2); `capture: Option<Classified>` (phase 3) | `agent_tool_reconcile` | 2, 3 |
 | `AgentTask` | `attended: bool`, `reversibility: Option<RevMode>`, `waivers: Box<[Waiver]>` | workflow | 1 |
 | `AgentProfile` | `reversibility: Option<RevMode>`, `waivers: Vec<Waiver>` | profile read | 1 |
@@ -667,6 +669,13 @@ reads one as bottom, because that blames the tool falsely.
 - A `demoted` key is the tool key of a waiver. A native tool carries its
   `native:` origin. An imported tool is keyed `(server, tool, entry_digest)`.
   So a new digest of an imported tool is a new key.
+- As built in phase 4, the run demotion of the workflow keys an imported
+  tool by its model name, with the `native:` origin. The request records the
+  entry digest, but not the server or the tool on the server. So a new pin
+  does not lift a run demotion, and only a clear with `--tool` matches it.
+  The [phase 4 known limits](DESIGN-2972-4-mcp.md#10-gate-and-what-it-ships)
+  hold this gap, and issue #3119 tracks the fix. The `mcp:` key above applies to waivers and to the
+  demotions of the import client.
 - The key text of a native tool is `native:` and the tool name. The key
   text of an imported tool is `mcp:` and the JSON array
   `[server, tool, entry_digest]`. A server name can hold `:`, so a plain
@@ -1695,7 +1704,7 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 | 1 | [Shadow first][p1] | Classes, the table layer, the mode, units, waivers, `attended`, the fan-out bound and the speculative rule | V7 to V10 and the `Shadow` test rows of phase 1 | `ModelTurn.classes`, the activity re-check, the patch and vocab, unit state, the shadow counters and a guide section; `Shadow` only | landed |
 | 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | landed |
 | 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | landed |
-| 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | not started |
+| 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | landed |
 | 5 | [Write ledger export][p5] | The opt-in export, Postgres only | The phase 5 test row | The export, its own Postgres migration and its Ledger profiles | not started |
 
 `Enforce` stays opt-in per task or profile. An operator turns it on only from
@@ -1722,7 +1731,7 @@ their numbers and live in the phase records:
   #2982 closed 21 in [section 1.3](#13-wire-shapes). #2994 narrowed 18;
 - 19 and 22: the [phase 0 record][p0]. #2980 closed 22;
 - 26: the [phase 5 record][p5];
-- 27: the [phase 4 record][p4].
+- 27: the [phase 4 record][p4]. #3053 closed 27.
 
 This record keeps questions 8, 16, 25, 28, 29 and 30.
 
@@ -1773,8 +1782,9 @@ name. Until this closes, it takes the role of its class (#2980).
   4). Does the one tracking
   issue copy the hub list plus each phase list, or does each phase get its
   own issue?
-- The phase 0 guard `reversibility_docs.rs` (not yet written) checks the
-  hub and each phase record.
+- The phase 0 guard `reversibility_docs.rs` checks the hub and each phase
+  record. From phase 4 on, it also checks that the gate walk of the phase 4
+  record names a test for each case of its section 9.
 
 [p0]: DESIGN-2972-0-types.md
 [p1]: DESIGN-2972-1-shadow.md

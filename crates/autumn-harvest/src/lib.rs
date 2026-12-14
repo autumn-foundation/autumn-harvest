@@ -440,6 +440,8 @@ pub mod llm_ledger;
 /// Contained to the modules that opt into loom model checking; see
 /// `docs/testing/loom.md`. Internal — not part of the public API.
 mod loom_sync;
+/// The MCP export hints of a `#[workflow(mcp)]` workflow (issue #3064).
+pub mod mcp_hints;
 /// `metrics` crate adapter for [`telemetry::MetricsRecorder`].
 ///
 /// Bridges every `record_*` call to the global [`metrics`] registry. An
@@ -845,6 +847,7 @@ pub use info::{
 pub use interceptor::{
     ActivityInterceptor, ActivityInterceptorFuture, ActivityInterceptorNext, ActivityInvocation,
 };
+pub use mcp_hints::{McpHints, McpReversibility};
 pub use mutex::{
     DEFAULT_MUTEX_LEASE_TTL, MutexGrantOutcome, MutexWakeTarget, effective_mutex_lease_ttl,
     set_mutex_lease_ttl,

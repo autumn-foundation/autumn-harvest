@@ -113,6 +113,7 @@ fn workflow_census() -> Vec<(&'static str, Field)> {
         error_schema => Inert,
         retry_policy => Honored,
         mcp => Inert,
+        mcp_hints => Inert,
         declared_activities => Inert,
         declared_children => Inert,
     })

@@ -165,6 +165,7 @@ async fn setup_n_shard_databases(container: &ContainerAsync<Postgres>, n: usize)
 fn echo_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -6068,6 +6069,7 @@ async fn detail_page_shows_custom_continue_as_new_threshold() {
     let registry = Arc::new(
         HandlerRegistry::new(
             vec![WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -6214,6 +6216,7 @@ async fn ui_trigger_preserves_dag_metadata() {
 
     let registry = Arc::new(HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -6330,6 +6333,7 @@ async fn ui_trigger_now_threads_dag_execution_timeout_sla_and_fleet_ceiling() {
     let registry = Arc::new(
         HandlerRegistry::new(
             vec![WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -6641,6 +6645,7 @@ struct TaskConcurrency {
 /// A bare `WorkflowInfo` that declares no durations.
 fn bare_workflow_info(name: &'static str) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

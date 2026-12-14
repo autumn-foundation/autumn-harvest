@@ -858,6 +858,7 @@ async fn child_fan_out_shares_seq_counter_with_activity_fan_out() {
 
 fn make_workflow_info(name: &'static str) -> autumn_harvest::info::WorkflowInfo {
     autumn_harvest::info::WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

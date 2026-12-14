@@ -395,6 +395,7 @@ fn turn(text: &str, call: bool) -> ModelTurn {
         waived: Vec::new(),
         captures: Vec::new(),
         compensates: Vec::new(),
+        entry_digests: std::collections::BTreeMap::new(),
     }
 }
 
