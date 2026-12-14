@@ -1,0 +1,97 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/reset.rs`. See `docs/ledger/README.md`.
+
+["append_raw_events"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["buffer_signals"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_signals"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["cancel_open_tasks"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["consume_signals"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_signals"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["copy_prefix"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["event_rows"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["held_mutex"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_mutex_locks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["lineage_link"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["open_work"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_external_tasks", "harvest_signals", "harvest_tasks", "harvest_timers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["seal_source"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["source_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"
+
+["stamp_fork_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/reset.md"

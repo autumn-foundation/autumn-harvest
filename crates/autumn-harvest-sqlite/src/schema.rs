@@ -195,8 +195,12 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     paused_at INTEGER,                     -- the pause time in epoch microseconds.
                                            -- NULL while the run is not PAUSED.
     pause_reason TEXT,                     -- the operator reason of the pause, if any.
-    pause_actor TEXT                       -- who paused the run. NULL while the run
+    pause_actor TEXT,                      -- who paused the run. NULL while the run
                                            -- is not PAUSED.
+    start_source TEXT,                     -- how the run started: `reset` or `fork`.
+                                           -- NULL for an ordinary start.
+    start_source_ref TEXT                  -- the run that this run started from. NULL
+                                           -- for an ordinary start.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -778,6 +782,9 @@ use crate::error::SqliteResult;
 ///   come over unchanged.
 /// - **workflow pause** — `harvest_executions.paused_at`, `pause_reason` and
 ///   `pause_actor`. Each is nullable, so an old row is not paused.
+/// - **workflow reset** — `harvest_executions.start_source` and
+///   `start_source_ref`. Each is nullable, so an old row is an ordinary
+///   start.
 ///
 /// # Errors
 ///
@@ -889,6 +896,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_schedule_code(conn)?;
     add_signal_key(conn)?;
     add_pause_columns(conn)?;
+    add_start_source_columns(conn)?;
     widen_ledger_model_check(conn)
 }
 
@@ -905,6 +913,20 @@ fn add_pause_columns(conn: &Connection) -> SqliteResult<()> {
             "harvest_executions",
             column,
             &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Add the start provenance of a run to an older file. An old row reads
+/// NULL in each column, so it is an ordinary start.
+fn add_start_source_columns(conn: &Connection) -> SqliteResult<()> {
+    for column in ["start_source", "start_source_ref"] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} TEXT"),
         )?;
     }
     Ok(())
@@ -1530,6 +1552,37 @@ mod tests {
         let fresh = Connection::open_in_memory().unwrap();
         fresh.execute_batch(SCHEMA).unwrap();
         for column in ["paused_at", "pause_reason", "pause_actor"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // An old `harvest_executions` gets the two start provenance columns. The
+    // old row reads NULL in both, so it is an ordinary start.
+    #[test]
+    fn migrate_adds_the_start_source_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT start_source, start_source_ref FROM harvest_executions \
+                 WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["start_source", "start_source_ref"] {
             assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
         }
     }

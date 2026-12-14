@@ -709,6 +709,62 @@ hold is fleet-wide and `scope_shard_id` is `None`. A run has no task queue
 on this backend, so a queue hold holds activity tasks only. The decision
 cycles of a run on that queue keep going.
 
+### Reset a run
+
+`reset` forks a run at an event and seals the source. `preview_reset` runs
+the same checks and writes nothing. The request, the plan, the result and
+each refusal are the Postgres types from `autumn_harvest::reset_plan`, so
+both backends accept the same reset points.
+
+```rust
+use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
+
+let result = rt.reset(
+    exec,
+    WorkflowResetRequest {
+        reset_to_event_id: Some(4),
+        reset_point: None,
+        reason: "bad deploy".into(),
+        operator_id: "oncall".into(),
+        signal_reapply: ResetSignalReapplyPolicy::Buffer,
+        allow_terminal_source: false,
+    },
+)?;
+rt.run_until_blocked(result.new_exec_id).await?;
+```
+
+**The new run.** It has a new exec id and the same workflow id, input, memo,
+search attributes and admission keys. It copies the source events up to the
+reset point with the same `seq` values and the same bytes, then appends
+`WorkflowResetFork`. It starts at attempt 1, with no retry policy and no
+schedule. Its deadline counts from the reset. `start_source` is `reset`, and
+`start_source_ref` names the source.
+
+**The source.** It gets `WorkflowResetTerminated` as one more event and ends
+`TERMINATED` with the error `workflow reset to {new}: {reason}`. Its open
+tasks are cancelled and its unfired timers are removed. Its undelivered
+signals are marked delivered. With `Buffer`, each one is first copied to the
+new run with its arrival time and its key. The parent-close policy of each
+detached child applies, as on every terminal path. No stored event changes.
+
+**A reset of a fork.** A source with `start_source = fork` stays a fork. The
+new run also gets `WorkflowForked` with the effects mode of that fork, then
+the overrides of that fork, byte for byte. A new history at a history cap is
+refused, and the source is not sealed.
+
+**Refusals.** Each refusal is `SqliteError::Reset` and writes nothing:
+
+- A source that is not `RUNNING` or `PAUSED` is `TerminalSource`. The
+  `allow_terminal_source` opt-in also admits `FAILED`, `CANCELLED` and
+  `TIMED_OUT`. It is not on the wire. Batch reset and DAG retry set it.
+- A child run, an erased input and a run that holds a mutex each have their
+  own refusal. So does a fork whose lineage reaches an erased run or cannot
+  be walked.
+- A point with an open side effect is `InvalidPoint`, with the unresolved
+  side effects and the nearest valid points before and after it.
+
+The new history replays on the core `WorkflowReplayer`.
+
 ### Long-lived runs: `continue_as_new` and the history caps (issue #2023)
 
 Each decision reloads and replays the whole history. A loop workflow, such as

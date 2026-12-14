@@ -113,6 +113,14 @@ pub enum SqliteError {
         state: String,
     },
 
+    /// A reset refused its source or its reset point.
+    ///
+    /// The inner error is the Postgres `WorkflowResetError`, so the text and
+    /// the management API status match the Postgres reset. The refusal writes
+    /// nothing.
+    #[error(transparent)]
+    Reset(#[from] autumn_harvest::reset_plan::WorkflowResetError),
+
     /// An update reached a `PAUSED` run.
     ///
     /// An update can change the state of a workflow, so a pause refuses it

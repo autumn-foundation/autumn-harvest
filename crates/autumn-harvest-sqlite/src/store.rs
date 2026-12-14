@@ -651,7 +651,7 @@ pub fn set_failed(conn: &Connection, exec_id: ExecutionId, error: &str) -> Sqlit
 ///
 /// The break time is the wall clock, as the terminal timestamps of this
 /// module are. It is audit data only. No gate and no slot count reads it.
-fn release_run(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
+pub fn release_run(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
     crate::pause::clear(conn, exec_id)?;
     crate::mutex::release_all(conn, exec_id)?;
     crate::external_task::cancel_pending(conn, exec_id)?;

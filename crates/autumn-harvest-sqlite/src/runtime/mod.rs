@@ -23,6 +23,7 @@ mod purge;
 mod queries;
 mod read;
 mod register;
+mod reset;
 mod run_rows;
 mod schedule_activity;
 mod schedules;

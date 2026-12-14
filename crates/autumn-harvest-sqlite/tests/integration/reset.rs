@@ -243,7 +243,9 @@ async fn a_reset_forks_the_run_and_seals_the_source() {
         Some(format!("workflow reset to {fork}: bad deploy"))
     );
     assert_eq!(column(&path, exec, "output_json"), None);
-    assert!(column(&path, exec, "closed_at").is_some());
+    let closed =
+        "SELECT COUNT(*) FROM harvest_executions WHERE exec_id = ?1 AND closed_at IS NOT NULL";
+    assert_eq!(count(&path, closed, exec), 1);
     assert!(matches!(
         rt.outcome(exec).unwrap(),
         ExecutionOutcome::Terminated(_)
@@ -295,12 +297,6 @@ async fn a_reset_forks_the_run_and_seals_the_source() {
 
     assert_replays(
         rt.load_history(fork).unwrap(),
-        "three_steps_then_waits",
-        three_steps_then_waits_info().handler,
-    )
-    .await;
-    assert_replays(
-        sealed,
         "three_steps_then_waits",
         three_steps_then_waits_info().handler,
     )
@@ -359,6 +355,12 @@ async fn a_reset_removes_the_source_timer() {
     let state = rt.run_until_blocked(result.new_exec_id).await.unwrap();
     assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
     assert_eq!(count(&path, timers, result.new_exec_id), 1);
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2);
+    let state = rt
+        .run_until_blocked_as_of(result.new_exec_id, later)
+        .await
+        .unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     assert_replays(
         rt.load_history(result.new_exec_id).unwrap(),
         "steps_then_naps",
@@ -537,6 +539,16 @@ async fn a_failed_source_needs_the_terminal_opt_in() {
     assert!(
         matches!(&state, RunState::WaitingSignal(name) if name == "go"),
         "{state:?}"
+    );
+    // The sealed history still replays to its recorded failure. The reset
+    // marker after it is a terminal lifecycle event, so replay skips it.
+    let report = WorkflowReplayer::new()
+        .register_fn("waits_then_fails", waits_then_fails_info().handler)
+        .replay_from_events(rt.load_history(exec).unwrap())
+        .await;
+    assert!(
+        matches!(&report.status, ReplayStatus::WorkflowFailed { error, .. } if error == "boom"),
+        "{report}"
     );
 }
 
