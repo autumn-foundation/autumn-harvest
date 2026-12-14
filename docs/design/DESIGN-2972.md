@@ -493,7 +493,8 @@ variant.
 | `ModelTurn` | `waived: Vec<u32>`, the indexes of `decisions` whose cell a live waiver lowered | export, counters | 1 |
 | `ToolCallRequest` | `rev: Option<RevCall { bound: Reversibility, scope, retriable, speculative, mode, vocab }>` | tool-call activity | 1 |
 | `ToolCallRequest` | `approval: Option<String>` | tool-call activity | 2 |
-| `ToolCallRequest` | `precondition: Option<Precondition>`, `undo_intent`, `entry_digest` | `agent_tool_effect` only | 3, 4 |
+| `ToolCallRequest` | `precondition: Option<Precondition>`, `undo_intent` | `agent_tool_effect` only | 3 |
+| `ToolCallRequest` | `entry_digest` (#3061) | `agent_tool_effect`, `agent_tool_reconcile` and `agent_tool_compensate` | 4 |
 | `ToolOutcome` | `kind: Option<OutcomeKind>`, `unknown: Option<UnknownOutcome>` | workflow | 2 |
 | `ToolOutcome` | `class: Option<CallClass>`, `residue: Vec<Residue>`, `irreversible: Vec<IrreversibleEffect>` | workflow | 1 |
 | `ToolOutcome` | `undo: Option<Box<UndoToken>>`; `Reconciled::Landed.undo` has the same type | workflow | 3 |
@@ -668,6 +669,13 @@ reads one as bottom, because that blames the tool falsely.
 - A `demoted` key is the tool key of a waiver. A native tool carries its
   `native:` origin. An imported tool is keyed `(server, tool, entry_digest)`.
   So a new digest of an imported tool is a new key.
+- As built in phase 4, the run demotion of the workflow keys an imported
+  tool by its model name, with the `native:` origin. The request records the
+  entry digest, but not the server or the tool on the server. So a new pin
+  does not lift a run demotion, and only a clear with `--tool` matches it.
+  The [phase 4 known limits](DESIGN-2972-4-mcp.md#10-gate-and-what-it-ships)
+  hold this gap. The `mcp:` key above applies to waivers and to the
+  demotions of the import client.
 - The key text of a native tool is `native:` and the tool name. The key
   text of an imported tool is `mcp:` and the JSON array
   `[server, tool, entry_digest]`. A server name can hold `:`, so a plain

@@ -63,6 +63,7 @@ Declared with `#[workflow(...)]` and registered with `WorkerBuilder`.
 | `WorkflowInfo.error_schema` | no | Schema, generated from code. | deploy-only |
 | `WorkflowInfo.retry_policy` | yes, `max_attempts`, `initial_interval` and `max_interval` only, run-defaults route (#2409). | Read when a run fails, to start the next attempt. A change applies to the next failure of any run. A schedule's own policy wins. The backoff coefficient, the jitter and `non_retryable_errors` stay deploy-only. | override (#2409), three fields only |
 | `WorkflowInfo.mcp` | no | Exposure of the type as a tool. A security boundary, so it changes with code review. | deploy-only |
+| `WorkflowInfo.mcp_hints` | no | MCP export hints of the start tool (#3064). Only the plugin's MCP export routes read them. They describe the exposure, so they change with code review. | deploy-only |
 | `WorkflowInfo.declared_activities` | no | Static reachability metadata. | deploy-only |
 | `WorkflowInfo.declared_children` | no | Static reachability metadata. | deploy-only |
 

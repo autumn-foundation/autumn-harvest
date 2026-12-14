@@ -16,8 +16,9 @@ list and after each `notifications/tools/list_changed`.
 - After a notification the definitions are unknown, so the pair reads as
   `(External, Irreversible)` with no flag until the recheck.
   `McpTool::refresh` lists again and checks the pins. `McpTool::recheck`
-  checks them against a listing. A call of a stale pair refreshes before
-  the send.
+  checks them against a listing. The tool-call activity checks a stale
+  pair again before it reads the class of an opted-in call, and the send
+  checks it again. So a notification for another tool raises no class.
 
 **The demotion.** A diff demotes the pair until a new pin.
 

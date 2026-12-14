@@ -5538,9 +5538,10 @@ forward gates as `Irreversible` and its undo is `Unsupported`.
   names a read tool, its digest, its params and the `present` pointer into
   the structured result of the read. The adapter runs it in
   `agent_tool_effect`, before the send. An answer of `true` means that the
-  target already holds the effect: the forward runs and mints no token. A
-  read that fails, an answer of another shape and a re-run refuse the
-  forward before the send.
+  target already holds the effect: the forward runs and mints a token that
+  discards nothing. Its undo is `AlreadyRestored`. A read that fails, an
+  answer of another shape and a re-run refuse the forward before the send.
+  A `classify` read on an entry with a `readback` decides the token too.
 - An inverse with a `$.result` target needs a `readback` by the forward
   key, at compensation. A target binds only when the structured result of
   the read holds the same value at the same pointer. A miss or a failed
@@ -5563,19 +5564,25 @@ precondition for it, and the precondition fill does not act yet.
 **Failures.** The adapter maps each server error and each `isError` result
 to `ErrorKind::Tool`, so the outcome is unknown. Only an entry with
 `trusts_refusal` reads the JSON-RPC codes `-32700`, `-32600`, `-32601` and
-`-32602` as `Refused`. A refusal before the send reached no server, so it
-records `NoEffect`. A timeout of the client records the cause `tool_error`,
+`-32602` as `Refused`. A refusal before the send reached no server, so a
+first start records `NoEffect`. After an earlier start, that start may have
+sent the call, so the refusal is a refused re-run and its outcome is
+unknown. A timeout of the client records the cause `tool_error`,
 and it is unknown too. An answer of the server that asks for an
 authorization came after the send, so it is unknown as well.
 
 **Drift.** After a `tools/list_changed` the pair reads as top until a
-recheck: `McpTool::refresh`, or the next call of the pair. Call
+recheck: `McpTool::refresh`, or the next call of the pair. The tool-call
+activity checks a stale pair before it reads the class of an opted-in call,
+so a notification for another tool raises no class. Call
 `McpTool::refresh` once the transport sees the notification. A recheck
 that finds a changed or missing definition demotes the pair to
 `(External, Irreversible)` until a new pin. No listing lifts a demotion. A
 new pin has a new `entry_digest`, so it applies. The demoted pairs live in
 the client, so a restart forgets them, and its first list checks each pin
-again. `McpImportClient::with_demotions` shares one set between two clients
+again. Each worker holds its own set. Each worker that lists a changed
+definition demotes the pair. An undo demotion stays on the worker that ran
+the undo. `McpImportClient::with_demotions` shares one set between two clients
 of one server.
 
 **The recorded digest.** In a run where phase 3 acts, the model-turn
@@ -5589,7 +5596,7 @@ the digest of its token and the live digest.
   undo escalates, and it demotes the pair.
 - A stale pair whose listing fails gives `entry_unchecked`. The token stays
   open, because nothing proves a change.
-- A failed inverse demotes the pair too.
+- A failed inverse demotes the pair too, on the worker that ran it only.
 
 **Waivers.** An `mcp` waiver names the server, the tool on the server and
 the `entry_digest`. A `native` waiver never matches an imported tool. A

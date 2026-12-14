@@ -1005,7 +1005,7 @@ fn the_table_scans_read_rows_spans_and_sentences() {
 }
 
 /// Issue #3067. Each case of the phase 4 test rows has a row in the gate
-/// walk, and each test that a row names exists in its file. So the gate
+/// walk. Each test that a row names exists in its file. So the gate
 /// cannot close over a case that no test covers.
 #[test]
 fn the_phase_4_gate_walk_names_a_test_for_each_case() {

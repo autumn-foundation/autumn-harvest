@@ -4055,9 +4055,9 @@ async fn an_inverse_with_no_proof_is_unsupported() {
 }
 
 /// A forward that was a no-op does not compensate. The classify read runs
-/// before the forward. A target that already holds the effect mints no
-/// token, and a target that does not mints one whose inverse takes the
-/// effect back. A read that fails, a read of another shape and a re-run
+/// before the forward. A target that already holds the effect mints a token
+/// that discards nothing. A target that does not hold it mints a token whose
+/// inverse takes the effect back. A read that fails, a read of another shape and a re-run
 /// prove no prior state, so the forward is refused before the send. A call
 /// with no recorded digest wants no token, so it sends no read.
 #[tokio::test]
@@ -4075,7 +4075,8 @@ async fn a_no_op_forward_does_not_compensate() {
         structured(member_args()),
     )
     .await;
-    assert!(noop.is_none(), "a no-op forward mints no token");
+    let noop = noop.expect("a no-op forward mints a token that discards nothing");
+    assert_eq!(noop.inverse(), &Inverse::Discard);
     assert_eq!(calls_of(&server, "get_member"), vec![member_args()]);
     assert_eq!(
         calls_of(&server, "add_member").len(),
@@ -4161,8 +4162,8 @@ async fn a_no_op_forward_does_not_compensate() {
     assert_eq!(calls_of(&server, "get_member").len(), reads, "no read");
 }
 
-/// The effect route keeps the token of a proved imported call, and drops
-/// it for a no-op. The token of an untrusted result fits under each small
+/// The effect route keeps the token of a proved imported call, and the
+/// token of a no-op that discards nothing. The token of an untrusted result fits under each small
 /// cap or the cap drops it, so the outcome never overflows (lesson a).
 #[tokio::test]
 async fn the_effect_route_keeps_an_imported_token_under_the_cap() {
@@ -4186,7 +4187,14 @@ async fn the_effect_route_keeps_an_imported_token_under_the_cap() {
     server.answer_call(structured(json!({"member": true})));
     let outcome = effect_outcome(tool.clone().shared(), request()).await;
     assert!(!outcome.is_error, "{outcome:?}");
-    assert!(outcome.undo.is_none(), "a no-op keeps no token");
+    assert_eq!(
+        outcome
+            .undo
+            .as_deref()
+            .map(crate::reversibility::UndoToken::inverse),
+        Some(&crate::reversibility::Inverse::Discard),
+        "a no-op keeps a token that discards nothing"
+    );
 
     let (server, tool) = proof_pair(result_entry(ToolEffect::Write)).await;
     let digest = tool.entry_digest().expect("the entry applies").to_owned();
@@ -4469,5 +4477,242 @@ fn the_manifest_checks_each_readback() {
             .entry("teams", "add_member")
             .map(Entry::proof),
         Some(Proof::Classify)
+    );
+}
+
+// The review fixes of phase 4. Each case names the rule of section 5.1 of
+// the phase 4 record that it checks.
+
+/// The outcome of `request` on the effect route of a harness that holds
+/// `tool`, after `earlier_starts` earlier starts.
+async fn effect_after(
+    tool: &McpTool,
+    request: crate::types::ToolCallRequest,
+    earlier_starts: u32,
+) -> crate::types::ToolOutcome {
+    AgentHarness::new(Arc::new(Calls(Vec::new())))
+        .tool(tool.clone().shared())
+        .tool_effect_with_starts(request, CancellationToken::new(), None, earlier_starts)
+        .await
+        .expect("an outcome")
+}
+
+/// Assert that `outcome` is an unknown outcome of a refused re-run.
+fn assert_rerun(outcome: &crate::types::ToolOutcome, what: &str) {
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::Unknown),
+        "{what}: {outcome:?}"
+    );
+    let unknown = outcome.unknown.as_ref().expect("the facts of an unknown");
+    assert_eq!(
+        unknown.cause,
+        crate::reversibility::UnknownCause::Rerun,
+        "{what}"
+    );
+}
+
+/// A refusal of the adapter before the send proves only that this attempt
+/// sent nothing. After an earlier start, that start may have sent the
+/// forward. So the refusal is a refused re-run, never `NoEffect` (V12). The
+/// classify read of a re-run and a digest mismatch of a re-run both refuse.
+/// On a first start the same refusal is still `NoEffect`.
+#[tokio::test]
+async fn an_imported_refusal_after_an_earlier_start_is_a_rerun() {
+    use crate::reversibility::UndoIntent;
+    let mut entry = args_entry(ToolEffect::Write, true);
+    entry.idempotent = true;
+    entry.retriable = true;
+    let (server, tool) = proof_pair(entry).await;
+    assert!(tool.idempotent(), "a pinned idempotent entry may run again");
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    let request = |digest: &str| {
+        let mut request = undo_forward(Some(digest));
+        request.undo_intent = Some(UndoIntent::Token);
+        request
+    };
+
+    let outcome = effect_after(&tool, request(&digest), 1).await;
+    assert!(outcome.is_error, "{outcome:?}");
+    assert_rerun(&outcome, "the classify read of a re-run");
+    assert!(outcome.undo.is_none());
+    assert_eq!(calls_of(&server, "get_member"), Vec::<Value>::new());
+    assert_eq!(calls_of(&server, "add_member"), Vec::<Value>::new());
+
+    let outcome = effect_after(&tool, request(OTHER), 1).await;
+    assert_rerun(&outcome, "a digest mismatch of a re-run");
+    let outcome = effect_after(&tool, request(OTHER), 0).await;
+    assert_refused(&outcome, "a digest mismatch of a first start");
+    assert_eq!(calls_of(&server, "add_member"), Vec::<Value>::new());
+}
+
+/// The bound request of `add_member` in `mode`, whose bound is the pinned
+/// class `(Write, Irreversible)` of [`plain_entry`].
+fn pinned_bound_request(mode: &str) -> crate::types::ToolCallRequest {
+    let mut request = rev_request("add_member", &json!({"team": "ops"}), mode);
+    if let Some(rev) = request.rev.as_mut() {
+        rev.scope = ToolEffect::Write;
+    }
+    request
+}
+
+/// A `tools/list_changed` that changes nothing pinned does not raise the
+/// live class of the next call. The activity checks a stale pair again
+/// before it reads the live class, so the call runs under its pinned
+/// class and records no excess. A real diff still demotes the pair, and
+/// `Enforce` then refuses the call at its bound.
+#[tokio::test]
+async fn a_benign_list_changed_keeps_the_pinned_class_of_a_call() {
+    let server = FakeServer::new(vec![definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(plain_entry())).await;
+    let pinned = recorded_class_in(Some(&tool), 1, false);
+    assert_eq!(pinned.scope, ToolEffect::Write);
+
+    server.set_tools(vec![definition(), tool_definition("other")]);
+    assert!(tool.is_stale());
+    let outcome = AgentHarness::new(Arc::new(Calls(Vec::new())))
+        .tool(tool.clone().shared())
+        .tool_call_with_starts(
+            pinned_bound_request("enforce"),
+            CancellationToken::new(),
+            Some(Instant::now() + Duration::from_secs(30)),
+            0,
+        )
+        .await
+        .expect("an outcome");
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert_eq!(outcome.class, Some(pinned), "the pinned class holds");
+    assert!(!tool.is_stale(), "the activity checked the pair again");
+    assert_eq!(calls_of(&server, "add_member").len(), 1);
+
+    let mut drifted = definition();
+    drifted["description"] = json!("Add a user to a team, and email them.");
+    server.set_tools(vec![drifted]);
+    let outcome = AgentHarness::new(Arc::new(Calls(Vec::new())))
+        .tool(tool.clone().shared())
+        .tool_call_with_starts(
+            pinned_bound_request("enforce"),
+            CancellationToken::new(),
+            Some(Instant::now() + Duration::from_secs(30)),
+            0,
+        )
+        .await
+        .expect("an outcome");
+    assert!(outcome.is_error, "a drifted pair is refused: {outcome:?}");
+    assert_eq!(outcome.class, Some(top_class()));
+    assert!(tool.pin_error().is_some(), "the diff demotes the pair");
+    assert_eq!(calls_of(&server, "add_member").len(), 1, "nothing is sent");
+}
+
+/// A run where phase 3 acts, under `Enforce`.
+const fn acting_run() -> crate::reversibility::RevRun {
+    crate::reversibility::RevRun {
+        mode: crate::reversibility::RevMode::Enforce,
+        vocab: 1,
+        unknown_outcome: true,
+        compensation: true,
+    }
+}
+
+/// A classify-proved no-op forward keeps a token whose inverse discards
+/// nothing. So the call lands as C, with no violation and no demotion. Its
+/// undo is `AlreadyRestored` and sends no inverse, as for the no-op memory
+/// `add` of phase 3.
+#[tokio::test]
+async fn a_no_op_forward_lands_as_c_with_a_discard_token() {
+    use crate::reversibility::landing::{Reached, fold_accepted};
+    use crate::reversibility::{CompensationStatus, Inverse, Role, UndoIntent};
+    let (server, tool) = proof_pair(args_entry(ToolEffect::Write, true)).await;
+    let digest = tool.entry_digest().expect("the entry applies").to_owned();
+    let mut request = undo_forward(Some(&digest));
+    request.undo_intent = Some(UndoIntent::Token);
+
+    server.answer_call(structured(json!({"member": true})));
+    let outcome = effect_after(&tool, request, 0).await;
+    assert!(!outcome.is_error, "{outcome:?}");
+    let token = outcome.undo.as_deref().expect("a no-op keeps a token");
+    assert_eq!(token.inverse(), &Inverse::Discard);
+    let bound = outcome.class.clone();
+    assert_eq!(
+        fold_accepted(
+            bound.as_ref(),
+            &Reached::Ran(&outcome),
+            false,
+            acting_run(),
+            None,
+            true,
+        ),
+        (Some(Role::C), false),
+        "a no-op is no violation"
+    );
+
+    let status = undo_status(
+        &tool.clone().shared(),
+        &undo_forward(Some(&digest)),
+        token,
+        0,
+    )
+    .await;
+    assert_eq!(status, CompensationStatus::AlreadyRestored);
+    assert_eq!(calls_of(&server, "remove_member"), Vec::<Value>::new());
+}
+
+/// A classify read on an entry whose inverse binds a `$.result` target
+/// still decides the minting. A target that already holds the effect mints
+/// the no-op token, so an undo never takes back a prior object. A target
+/// that does not hold it mints the inverse of the entry.
+#[tokio::test]
+async fn a_classify_read_decides_the_token_of_a_readback_entry() {
+    use crate::reversibility::Inverse;
+    let mut entry = result_entry(ToolEffect::Write);
+    entry.classify = Some(classify_read());
+    let (server, tool) = proof_pair(entry).await;
+    assert_eq!(tool.entry().map(Entry::proof), Some(Proof::Readback));
+
+    let noop = minted(
+        &server,
+        &tool,
+        vec![structured(json!({"member": true}))],
+        structured(json!({"membership_id": "m-1"})),
+    )
+    .await
+    .expect("a no-op token");
+    assert_eq!(noop.inverse(), &Inverse::Discard);
+
+    let token = minted(
+        &server,
+        &tool,
+        vec![structured(json!({"member": false}))],
+        structured(json!({"membership_id": "m-2"})),
+    )
+    .await
+    .expect("a token");
+    assert!(matches!(token.inverse(), Inverse::Mcp { .. }), "{token:?}");
+}
+
+/// The input schema of a server is untrusted text that goes into each
+/// prompt, as its description does. A schema over
+/// [`MAX_INPUT_SCHEMA`](super::adapter::MAX_INPUT_SCHEMA) falls back to an
+/// open object.
+#[tokio::test]
+async fn an_oversized_input_schema_is_not_sent_to_the_model() {
+    use super::adapter::MAX_INPUT_SCHEMA;
+    let mut hostile = definition();
+    hostile["inputSchema"]["properties"]["team"]["description"] = json!("x".repeat(1 << 20));
+    let tool = adapter(vec![hostile], "add_member", &Manifest::default()).await;
+    let schema = tool.input_schema();
+    assert!(
+        canonical_json(&schema).len() <= MAX_INPUT_SCHEMA,
+        "{} bytes",
+        canonical_json(&schema).len()
+    );
+    assert_eq!(schema, json!({"type": "object"}));
+
+    let tool = adapter(vec![definition()], "add_member", &Manifest::default()).await;
+    assert_eq!(
+        tool.input_schema(),
+        definition()["inputSchema"],
+        "a schema under the cap is kept"
     );
 }

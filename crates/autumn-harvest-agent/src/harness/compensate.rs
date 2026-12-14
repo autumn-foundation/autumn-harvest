@@ -15,7 +15,6 @@ use crate::delivery::ParkedAuthorization;
 use crate::error::ErrorKind;
 use crate::flow::call_labels;
 use crate::mcp_import::undo::{UndoRefusal, check_undo, failed_status, undo_failed};
-use crate::mcp_import::{Bounds, imported};
 use crate::message::RunId;
 use crate::reversibility::kernel::{
     self, AfterFailure, KeyPurpose, TokenState, after_failure, may_compensate,
@@ -360,28 +359,11 @@ impl AgentHarness {
             return;
         }
         let name = &forward.call.name;
-        let Some(adapter) = self
-            .visible(builtins)
-            .find(|tool| tool.name() == name)
-            .and_then(imported)
-        else {
+        let Some(tool) = self.visible(builtins).find(|tool| tool.name() == name) else {
             return;
         };
-        if !adapter.is_stale() {
-            return;
-        }
-        let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
-        let bounds = Bounds::new(
-            Some(tokio::time::Instant::now() + budget),
-            cancel.child_token(),
-        );
-        if let Err(err) = adapter.refresh(&bounds).await {
-            tracing::warn!(
-                tool = %name,
-                error = %err,
-                "the pins of an imported MCP tool could not be checked again before an undo",
-            );
-        }
+        self.refresh_imported(tool, deadline, cancel, RECONCILE_RESERVE)
+            .await;
     }
 
     /// The result of an inverse that asked for `asked` (issue #3050).

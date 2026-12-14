@@ -2006,6 +2006,14 @@ impl AgentHarness {
             let refusal = self.error_outcome(&format!("unknown tool {name:?}"));
             return Ok(self.unresolved(refusal, opted_in, name, earlier_starts));
         };
+        // A stale imported pair reads as top. A `tools/list_changed` for
+        // another tool must not raise the class of this call, so the pins
+        // are checked again before the live class is read. Only a real diff
+        // then demotes the pair.
+        if opted_in {
+            self.refresh_imported(tool, started.deadline, &started.cancel, SAVE_RESERVE)
+                .await;
+        }
         // An opted-in call records the live class on each outcome once the
         // tool resolves, a refusal and an error included (issue #3000). It
         // uses the clamps of the model-turn activity. Only a run where
@@ -2107,6 +2115,41 @@ impl AgentHarness {
         }
         fit_recorded(&mut refusal, self.max_result_bytes);
         refusal
+    }
+
+    /// Check the pins of `tool` again when it is an imported pair that is
+    /// stale.
+    ///
+    /// A stale pair reads as top until a listing checks it. The listing
+    /// ends inside the stage budget of `deadline`, with `reserve` kept, and
+    /// under a child of `cancel`. A failed listing leaves the pair stale, so
+    /// it still reads as top and fails closed. A tool that is not an
+    /// adapter, and a pair that is not stale, send nothing.
+    pub(crate) async fn refresh_imported(
+        &self,
+        tool: &dyn Tool,
+        deadline: Option<tokio::time::Instant>,
+        cancel: &CancellationToken,
+        reserve: Duration,
+    ) {
+        let Some(adapter) = crate::mcp_import::imported(tool) else {
+            return;
+        };
+        if adapter.pinned_digest().is_none() || !adapter.is_stale() {
+            return;
+        }
+        let budget = self.stage_budget(deadline, reserve);
+        let bounds = crate::mcp_import::Bounds::new(
+            Some(tokio::time::Instant::now() + budget),
+            cancel.child_token(),
+        );
+        if let Err(err) = adapter.refresh(&bounds).await {
+            tracing::warn!(
+                tool = %tool.name(),
+                error = %err,
+                "the pins of an imported MCP tool could not be checked again",
+            );
+        }
     }
 
     /// The earlier starts that the re-run guard reads: 0 when
@@ -2234,8 +2277,9 @@ impl AgentHarness {
             }
             Ok(Err(err)) => {
                 tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
-                refusal_trusted = outcome::refusal_trusted(tool, &err);
-                (self.error_outcome(err.message()), error_path(&err))
+                let failed = self.tool_failure(tool, live, &err, earlier_starts);
+                (refusal_trusted, fault) = (failed.refusal_trusted, failed.fault);
+                (failed.outcome, failed.path)
             }
             // A call whose kind is `Unknown` reads the text of an unknown
             // outcome instead (issue #3018).
@@ -2286,6 +2330,44 @@ impl AgentHarness {
             return Some(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
         }
         Some(refused)
+    }
+
+    /// The end of a call whose `tool` returned `err`, which asks for no
+    /// authorization.
+    ///
+    /// A refusal of an imported tool, or one marked not sent, proves only
+    /// that this attempt sent nothing. An earlier start may have sent the
+    /// forward and then lost its worker. So the refusal reads as a harness
+    /// refusal after an earlier start does: the fault path P3, unless the
+    /// class proves the repeat safe (V12). A compiled-in tool keeps basis 4.
+    fn tool_failure(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        err: &AgentError,
+        earlier_starts: u32,
+    ) -> Failure {
+        let imported = err.was_not_sent() || crate::mcp_import::imported(tool).is_some();
+        if err.kind() == ErrorKind::Refused && imported {
+            let class = live
+                .cloned()
+                .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+            let doubted = self.doubted(earlier_starts);
+            if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
+                return Failure {
+                    outcome: self.error_outcome(RERUN_REFUSAL),
+                    path: CallPath::Rerun,
+                    refusal_trusted: true,
+                    fault: true,
+                };
+            }
+        }
+        Failure {
+            outcome: self.error_outcome(err.message()),
+            path: error_path(err),
+            refusal_trusted: outcome::refusal_trusted(tool, err),
+            fault: false,
+        }
     }
 
     /// The second checks of the decision, in the tool-call activity. Each
@@ -3725,6 +3807,19 @@ impl Ended {
             minted: None,
         }
     }
+}
+
+/// How a call whose tool returned an error ended (issue #3060).
+struct Failure {
+    /// The outcome that the model reads.
+    outcome: ToolOutcome,
+    /// `ToolError`, `ToolRefused`, or `Rerun` for an imported refusal after
+    /// an earlier start.
+    path: CallPath,
+    /// Whether the harness trusts that a refusal changed nothing: basis 4.
+    refusal_trusted: bool,
+    /// The call ended on the fault path P3, the refused re-run.
+    fault: bool,
 }
 
 /// The path of a call whose tool returned `err`, which asks for no

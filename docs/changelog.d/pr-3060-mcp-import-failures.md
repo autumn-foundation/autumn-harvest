@@ -15,7 +15,10 @@ kind `Unknown`.
   Any other code and an `isError` result stay `Tool` under every entry.
 - A stale or demoted pair applies no entry, so it trusts no refusal.
 - A refusal that the adapter makes before the send stays `Refused`. It
-  carries a sealed mark, so the harness records `NoEffect` for it.
+  carries a sealed mark, so the harness records `NoEffect` for it on a
+  first start. After an earlier start, that start may have sent the call,
+  so each refusal of an imported tool is a refused re-run (`Unknown`,
+  cause `rerun`).
 
 **The imported-origin marker.** The classifier reads the concrete adapter
 type as the sealed marker of an imported tool. A `Refused` of an imported

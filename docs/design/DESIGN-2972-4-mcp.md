@@ -117,7 +117,8 @@ defines the undo token, the `Inverse::Mcp { entry_digest, tool, args }`
 inverse and the `Precondition` shapes. The
 [phase 3 tool API](DESIGN-2972-3-compensation.md#51-tool-api-phase-3-methods)
 defines `classify` and `compensate`. The `entry_digest` field rides on
-`ToolCallRequest`, and only `agent_tool_effect` reads it. The
+`ToolCallRequest`. Three activities read it: `agent_tool_effect`,
+`agent_tool_reconcile` and `agent_tool_compensate`. The
 [hub wire table](DESIGN-2972.md#13-wire-shapes) gives that row.
 Phase 3 adds the precondition of the same row, and the import adapter of
 this phase adds `entry_digest`.
@@ -156,6 +157,9 @@ Three other records read the manifest:
 - The adapter type is the sealed pinned value. `declared_class` reads an
   adapter whose entry applies as the second trusted basis for R. A wrapper
   that forwards an adapter is another type, so it gains nothing.
+- The input schema of the server is untrusted text in each prompt, as the
+  description is. A canonical schema over `MAX_INPUT_SCHEMA`, 16 KiB, falls
+  back to an open object. The description is cut at `MAX_DESCRIPTION`.
 - A pinned read is not a trusted read yet. The speculative rule (V10) and
   the Local role need a `HarnessVerified` basis, and V10 also needs
   `Clean`. An imported tool is `Declared` and never `Clean` (O25). So a
@@ -172,8 +176,14 @@ Three other records read the manifest:
   again too.
 - Between a notification and its recheck the definitions are unknown. So
   the pair reads as `(External, Irreversible)`, with no flag and no R
-  basis, until `McpTool::refresh` lists again. A call of a stale pair
-  refreshes before the send. Its class already read the pair as top.
+  basis, until `McpTool::refresh` lists again.
+- The tool-call activity checks a stale pinned pair again before it reads
+  the live class of an opted-in call (`AgentHarness::refresh_imported`).
+  The listing ends inside the stage budget of the call. So a
+  `tools/list_changed` for another tool does not raise the class of the
+  call, and only a real diff demotes the pair. The send checks the pair
+  again too. A failed listing leaves the pair stale, so the call reads as
+  top and fails closed.
 - A diff of either digest demotes the pair. So does a forward or an
   inverse that the server no longer lists. `Demotions::demote` is the one
   call that demotes a pair, keyed `(server, tool, entry_digest)`. A later
@@ -189,9 +199,17 @@ Three other records read the manifest:
   durable record of the demotion would be the `mcp` key of
   `AgentState.demoted`. Phase 4 does not build it, as the known limits of
   [section 10](#10-gate-and-what-it-ships) say.
-- A notification between the gate and the class read of the effect route
-  records a class above its bound. The violation rule of phase 1 then
-  demotes the tool in the run tree, under the mode rule.
+- Each worker holds its own demoted set. A drift demotion repeats on each
+  worker, because each one lists and finds the same diff. An undo demotion
+  does not repeat. A failed, mismatched or unconfirmed undo demotes the
+  pair only on the worker that ran `agent_tool_compensate`. Another worker
+  still applies the entry until its own check finds a fault. So "a
+  demotion holds until a new pin" is true per worker only.
+- A real diff, or a failed listing, after the gate records a class above
+  the bound of the call. The violation rule of phase 1 then demotes the
+  tool in the run tree. That rule runs in every mode where the mode is on,
+  `Shadow` included, as for a native tool. It is not a decision of phase
+  3, so `RevRun::acts` does not gate it.
 
 **As built (#3058).**
 
@@ -261,7 +279,14 @@ Three other records read the manifest:
   or the entry that applies trusts a refusal.
 - A refusal before the send carries a mark that only crate code sets. It
   covers a model value for a filled param and a request that the client did
-  not send. Nothing reached the server, so it records `NoEffect`.
+  not send. Nothing reached the server, so a first start records
+  `NoEffect`.
+- The mark proves only that this attempt sent nothing. After an earlier
+  start, that start may have sent the forward. So each refusal of an
+  imported tool after an earlier start is a refused re-run, `Unknown` with
+  the cause `rerun` (V12), as a harness refusal is. That holds for the
+  classify read of a re-run, a digest mismatch, a cancel, an expiry and a
+  server refusal that the entry trusts.
 - A wrapper that forwards an adapter is compiled-in code of the operator,
   so its refusal stays basis 4.
 - An imported `ReadOnly` entry has basis `Declared`, so it is not a trusted
@@ -293,11 +318,13 @@ Three other records read the manifest:
   The plain route refuses a digest.
 - The adapter compares the digest with its live entry after its recheck of
   a stale pair. When they differ, it refuses the send before anything
-  reaches the server, so the call is `NoEffect`. A benign
-  `tools/list_changed` passes, because the recheck applies the entry again.
+  reaches the server, so the call is `NoEffect` on a first start. A benign
+  `tools/list_changed` passes, because the activity checks the pair again
+  before the bound re-check, and the send checks it again.
 - A reconcile can run the forward again, so `agent_tool_reconcile` passes
   the digest of the forward to the tool too. A changed entry then refuses
-  the re-run, and the outcome stays `Unknown`. No other activity reads it.
+  the re-run, and the outcome stays `Unknown`. The undo of #3062 reads the
+  digest in `agent_tool_compensate`. No other activity reads it.
 - Within one adapter, the live entry is the pinned entry or none. So a
   differing digest comes from another manifest, on another worker or after
   a restart.
@@ -371,13 +398,19 @@ Three other records read the manifest:
   check and before the send. The capture activity is not used, because its
   before-image does not reach the effect route.
 - A read that answers `true` at `present` means that the target already
-  holds the effect. The forward still runs, and it mints no token. So the
-  no-op takes the role P, which only fails closed. A read that answers
-  `false` mints a token.
+  holds the effect. The forward still runs. It mints a token whose inverse
+  is `Inverse::Discard`, as the no-op memory `add` of phase 3 does. Its
+  undo is `AlreadyRestored` and sends nothing. A token-less success of a
+  call whose bound role is C would land as P, a violation that strikes the
+  unit and demotes the tool. A read that answers `false` mints the inverse.
+- A classify read on an entry with a readback proof decides the token too.
+  A target that already held the effect mints the no-op token, so an undo
+  never takes back an object that existed before the run.
 - A read that fails, a read of another shape, and a re-run refuse the
-  forward before the send, as `NoEffect`. A re-run cannot read the prior
-  state, because an earlier attempt may have acted. The decision lowered the
-  class on the proof, so the forward never runs without it.
+  forward before the send. A first start records `NoEffect`. A re-run
+  cannot read the prior state, because an earlier attempt may have acted,
+  so it records a refused re-run (#3060). The decision lowered the class on
+  the proof, so the forward never runs without it.
 - The key readback (`InverseConfig::readback`) names a read tool, its
   digest and its params. One param at least maps from `$.key`. An `$.args`
   param must also be the source of a target param, because the
@@ -567,12 +600,12 @@ each case has a row and that each named test exists in its file.
 | Case | Tests | File |
 |---|---|---|
 | A missing entry fails closed. | `a_missing_entry_fails_closed` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
-| A changed definition demotes its pair. | `a_changed_definition_demotes_its_pair`, `an_inverse_drift_demotes_its_pair`, `a_read_drift_demotes_its_pair` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| A changed definition demotes its pair. | `a_changed_definition_demotes_its_pair`, `an_inverse_drift_demotes_its_pair`, `a_read_drift_demotes_its_pair`, `a_benign_list_changed_keeps_the_pinned_class_of_a_call` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
 | The adapter refuses a constant, model text or an unconfirmed `$.result` target. | `the_manifest_refuses_a_constant_or_model_text_target`, `the_manifest_refuses_an_unconfirmed_result_target`, `an_unconfirmed_result_target_is_refused` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
 | A digest mismatch refuses an undo. | `a_digest_mismatch_refuses_an_undo`, `an_undo_rechecks_a_stale_pair`, `a_native_tool_refuses_an_imported_undo` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
 | `readOnlyHint = true` with no entry gates as top. | `a_read_only_hint_with_no_entry_gates_as_top` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
 | `idempotentHint = true` sets neither `idempotent()` nor `reconciles()`. | `an_idempotent_hint_sets_neither_flag` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
-| A forward that was a no-op does not compensate. | `a_no_op_forward_does_not_compensate` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
+| A forward that was a no-op does not compensate. | `a_no_op_forward_does_not_compensate`, `a_no_op_forward_lands_as_c_with_a_discard_token`, `a_classify_read_decides_the_token_of_a_readback_entry` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
 | After drift, a waived tool asks again. | `after_drift_a_waived_tool_asks_again` | `crates/autumn-harvest-agent/src/mcp_import/tests.rs` |
 | On the Tasks route, each `start_{wf}` tool emits `readOnlyHint: false`, `destructiveHint: true` and `idempotentHint: false` with no declared class, and no `_meta` class key. | `a_start_tool_with_no_class_is_destructive` | `crates/autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs` |
 | A declared class leaves both hints at those values and sets `_meta` `io.autumn-harvest/reversibility`. | `a_declared_class_sets_only_the_meta_key` | `crates/autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs` |
@@ -600,14 +633,22 @@ is such a call. The pivot rule lets it run in a committed unit. Its cell
 digest lowers it. The pin and the waiver are both acts of a person, so the
 retired risk of this section holds.
 
-**Known limits.** Each one fails closed. None is a case of section 9.
+**Known limits.** None is a case of section 9. Each one fails closed,
+except the per-worker scope of a demotion of the client, which this
+list states as a limit.
 
 - The violation rule of phase 1 keys a run demotion of an imported tool by
   its model name, as for a native tool. The
-  [hub wire rule](DESIGN-2972.md#13-wire-shapes) keys it by the `mcp` key.
-  The writer and the reader agree, so the demotion holds. A new pin does
-  not lift it, and a clear with `--mcp` matches no entry. The workflow
-  records the digest, but not the server or the tool on the server.
+  [hub wire rule](DESIGN-2972.md#13-wire-shapes) states this as built. The
+  writer and the reader agree, so the demotion holds. A new pin does not
+  lift it, and a clear with `--mcp` matches no entry. An operator clears it
+  with `--tool <name>`. The workflow records the digest, but not the server
+  or the tool on the server.
+- A demotion of the client is per worker. An undo demotion stays on the
+  worker that ran the undo ([As built (#3057)](#51-mcp-manifest)). Another
+  worker can still run the forward under its entry, and the waiver keyed by
+  that entry still matches. An undo that fails there demotes the pair on
+  that worker too.
 - Phase 4 ships no network `ImportTransport`. The operator writes one, as
   the guide says.
 - A draw or a probe under `Enforce` refuses each imported tool, a pinned

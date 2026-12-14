@@ -54,6 +54,14 @@ use crate::tool::{Tool, ToolContext, ToolEffect};
 /// So the adapter cuts it, on a char boundary.
 pub const MAX_DESCRIPTION: usize = 4096;
 
+/// The most bytes of the canonical input schema of a server that the model
+/// sees.
+///
+/// A schema holds free text too: descriptions, titles, enum strings and
+/// definitions. It goes into each prompt of the run, as the description
+/// does. So a longer schema falls back to an open object.
+pub const MAX_INPUT_SCHEMA: usize = 16 * 1024;
+
 /// The most bytes of the error text of an `isError` result.
 const MAX_ERROR_TEXT: usize = super::client::MAX_ERROR_TEXT;
 
@@ -220,6 +228,7 @@ impl McpTool {
         let schema = definition
             .get("inputSchema")
             .filter(|schema| schema.is_object())
+            .filter(|schema| canonical_json(schema).len() <= MAX_INPUT_SCHEMA)
             .cloned()
             .unwrap_or_else(|| json!({"type": "object"}));
         let schema = model_schema(schema, pinned_entry.as_deref());
@@ -436,11 +445,11 @@ impl McpTool {
     /// [`failure`](Self::failure) maps any other (R8).
     ///
     /// A pinned pair that is stale is checked again before the send (issue
-    /// #3057). The activity read the class of this call before the call, so
-    /// the check does not change that class. A diff demotes the pair for
-    /// the next turn. An unchanged pair applies its entry again at the next
-    /// turn. A failed listing leaves the pair stale, and the call still
-    /// goes.
+    /// #3057). The tool-call activity already checks a stale pair before it
+    /// reads the class of an opted-in call. A notification after that read
+    /// leaves the class as read. A diff demotes the pair for the next turn.
+    /// An unchanged pair applies its entry again at the next turn. A failed
+    /// listing leaves the pair stale, and the call still goes.
     ///
     /// A call on the effect route carries the entry digest that its turn
     /// recorded (issue #3061). The adapter compares it with its live entry
@@ -583,8 +592,13 @@ impl McpTool {
     /// The entry is the pinned entry, whose digest the send checked against
     /// the recorded digest before the call. A change after the send does
     /// not move the token. The token names that digest, the inverse tool and
-    /// the bound arguments. A no-op, a missing value and arguments over
+    /// the bound arguments. A missing value and arguments over
     /// [`MAX_INVERSE_ARGS`](proof::MAX_INVERSE_ARGS) mint none.
+    ///
+    /// A no-op that a classify read proved mints an `Inverse::Discard`
+    /// token, whose undo is `AlreadyRestored` ([`proof::no_op`]). A token
+    /// with no inverse would land the call above its bound, so each benign
+    /// no-op would count as a violation and demote the tool.
     fn mint(&self, sent: &Sent, ctx: &ToolContext) -> Option<UndoToken> {
         if !sent.minting {
             return None;
@@ -592,22 +606,24 @@ impl McpTool {
         let entry = self.pinned_entry.as_deref()?;
         let recorded = ctx.entry_digest.as_deref()?;
         let inverse = entry.inverse()?;
-        if entry.entry_digest() != recorded || !proof::mints(entry.proof(), sent.prior) {
+        let no_op = proof::no_op(entry.proof(), sent.prior);
+        if entry.entry_digest() != recorded || !(no_op || proof::mints(entry.proof(), sent.prior)) {
             return None;
         }
         let key = ctx.effect_key();
         let args = proof::bind(inverse, &sent.arguments, &key, &sent.output)?;
         let args = Value::Object(args);
         let target = TargetRef::new(digest_of(canonical_json(&args).as_bytes())).ok()?;
-        let token = UndoToken::new(
-            key,
-            target,
+        let undo = if no_op {
+            Inverse::Discard
+        } else {
             Inverse::Mcp {
                 entry_digest: recorded.to_owned(),
                 tool: inverse.tool().to_owned(),
                 args,
-            },
-        );
+            }
+        };
+        let token = UndoToken::new(key, target, undo);
         Some(match ctx.undo_deadline {
             Some(until) => token.with_valid_until(until),
             None => token,
@@ -623,6 +639,8 @@ impl McpTool {
     /// 1. The entry applies and has a proof, and the token names its digest
     ///    and its inverse tool. The token names exactly the target params,
     ///    and a `$.key` param holds the forward key. Else `Unsupported`.
+    ///    The `Inverse::Discard` token of a no-op of an entry with a classify
+    ///    read gives `AlreadyRestored` here and sends nothing.
     /// 2. The transport may ask for an authorization, before any send.
     /// 3. A readback proof reads the effect of the forward key. Each
     ///    `$.result` target binds only when the read gives the same value.
@@ -643,13 +661,20 @@ impl McpTool {
         let (Some(inverse), true) = (entry.inverse(), proof != Proof::None) else {
             return Ok(CompensationStatus::Unsupported);
         };
-        let Inverse::Mcp {
-            entry_digest,
-            tool,
-            args,
-        } = token.inverse()
-        else {
-            return Ok(CompensationStatus::Unsupported);
+        let (entry_digest, tool, args) = match token.inverse() {
+            Inverse::Mcp {
+                entry_digest,
+                tool,
+                args,
+            } => (entry_digest, tool, args),
+            // A no-op forward changed nothing, so its undo has nothing to
+            // take back. Only an entry with a classify read mints one.
+            Inverse::Discard if entry.classify().is_some() => {
+                return Ok(CompensationStatus::AlreadyRestored);
+            }
+            Inverse::Restore | Inverse::Discard | Inverse::Native { .. } | Inverse::Unknown => {
+                return Ok(CompensationStatus::Unsupported);
+            }
         };
         if entry_digest != entry.entry_digest() || tool != inverse.tool() {
             return Ok(CompensationStatus::Unsupported);

@@ -31,8 +31,10 @@ of each imported call. The workflow copies it into
 release drops the unknown field, so it runs the call with no digest check.
 
 A `Shadow` run and a run with no opt-in record no digest. Their imported
-calls take the plain route, and an imported tool still gates at the top
-cell there.
+calls take the plain route. A run with no opt-in has no reversibility gate.
+A `Shadow` run records the class of a pinned entry that applies, and the
+top cell for a tool with no entry that applies. `Shadow` only counts, and
+changes no decision.
 
 ## Imported tools need a transport and a manifest
 
@@ -48,7 +50,12 @@ connect a server and pin an entry.
   `Enforce` the table asks for each call. Pin an entry to lower it.
 - Compute each pin with `mcp_import::canonical::definition_digest`.
 - A demoted pair lives in the memory of the client. A restart forgets it,
-  and the first list after the restart checks each pin again.
+  and the first list after the restart checks each pin again. Each worker
+  holds its own set. A changed definition demotes the pair on each worker
+  that lists it. A failed, mismatched or unconfirmed undo demotes the pair
+  only on the worker that ran the undo.
+- A schema of the server over 16 KiB reaches the model as an open object,
+  as the description is cut at 4096 bytes.
 
 ## Export hints of a workflow
 

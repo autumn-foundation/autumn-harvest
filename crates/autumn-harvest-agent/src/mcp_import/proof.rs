@@ -6,8 +6,9 @@
 //!
 //! - A classify read runs before the forward. Its answer at the `present`
 //!   pointer tells whether the target already holds the effect
-//!   ([`prior`]). A forward of such a target is a no-op, so it mints no
-//!   token.
+//!   ([`prior`]). A forward of such a target is a no-op ([`no_op`]). It
+//!   mints a token whose inverse discards nothing, never one that runs the
+//!   inverse.
 //! - A readback by the forward key runs at compensation, before the
 //!   inverse. Each `$.result` target binds only when the readback gives the
 //!   same value at the same pointer of its structured result ([`confirm`]).
@@ -214,16 +215,32 @@ pub fn prior(present: &Pointer, result: &Value) -> Option<Prior> {
 }
 
 /// Whether a forward with the proof `proof` and the prior state `prior`
-/// may mint a token.
+/// may mint a token that runs its inverse.
 ///
 /// A readback proof mints at once, because the compensation confirms the
 /// target. A classify proof mints only for a target that did not hold the
 /// effect. No proof mints nothing.
+///
+/// A classify read that ran decides for each proof. A target that already
+/// held the effect mints no inverse, even under a readback proof. Else an
+/// undo could take back an object that existed before the run.
 #[must_use]
 pub const fn mints(proof: Proof, prior: Option<Prior>) -> bool {
-    match proof {
-        Proof::Readback => true,
-        Proof::Classify => matches!(prior, Some(Prior::Absent)),
-        Proof::None => false,
+    match (proof, prior) {
+        (Proof::None, _) | (_, Some(Prior::Present)) => false,
+        (Proof::Readback, _) => true,
+        (Proof::Classify, prior) => matches!(prior, Some(Prior::Absent)),
     }
+}
+
+/// Whether a forward with the proof `proof` and the prior state `prior` was
+/// a no-op.
+///
+/// A classify read found that the target already held the effect. The
+/// forward then mints a token whose inverse discards nothing, as the no-op
+/// memory `add` of phase 3 does. Its undo is `AlreadyRestored`. So the call
+/// lands under its bound, and no benign no-op counts as a violation.
+#[must_use]
+pub const fn no_op(proof: Proof, prior: Option<Prior>) -> bool {
+    !matches!(proof, Proof::None) && matches!(prior, Some(Prior::Present))
 }

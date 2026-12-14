@@ -45,6 +45,10 @@ pub fn trusted_read(class: &CallClass) -> bool {
 ///
 /// A wrapper that forwards an adapter is compiled-in code of the operator,
 /// so its refusal stays trusted.
+///
+/// Each case proves only that this attempt sent nothing. An earlier start
+/// may have acted. So the tool-call activity first reads a refusal of an
+/// imported tool after an earlier start as a refused re-run.
 #[must_use]
 pub fn refusal_trusted(tool: &dyn Tool, err: &AgentError) -> bool {
     if err.was_not_sent() {

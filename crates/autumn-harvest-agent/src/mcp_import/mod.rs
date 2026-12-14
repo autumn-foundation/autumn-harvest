@@ -54,7 +54,7 @@
 //!   inverse demotes the recorded pair ([`UndoFault`]).
 //! - The adapter admits an inverse only with a proof ([`Proof`], issue
 //!   #3063). A classify read captures the prior state before the forward,
-//!   so a no-op mints no token. A readback by the forward key confirms each
+//!   so a no-op mints a token that discards nothing ([`proof::no_op`]). A readback by the forward key confirms each
 //!   `$.result` target before the inverse. Without a proof, the forward
 //!   gates as `Irreversible` and its undo is `Unsupported`.
 

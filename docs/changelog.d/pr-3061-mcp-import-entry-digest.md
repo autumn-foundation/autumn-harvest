@@ -29,7 +29,8 @@ effect route. The harness passes the digest to the tool in the new field
 - The plain route refuses a digest.
 - The adapter compares the digest with its live entry after its recheck of
   a stale pair. It refuses the send when they differ, with the mark of a
-  refusal before the send, so the activity records `NoEffect`.
+  refusal before the send, so the activity records `NoEffect` on a first
+  start, and a refused re-run after an earlier start.
 - A reconcile can run the forward again, so `agent_tool_reconcile` passes
   the digest of the forward to the tool too. A changed entry refuses the
   re-run, and the outcome stays `Unknown`.
