@@ -19,7 +19,7 @@ categories = ["wasm", "virtualization"]
 # unification, and the engine could then not refuse its proposal.
 # `gc` needs one collector to build an engine, so `gc-null` comes with it.
 # `cache` stays off: it is the only path to the vulnerable `zstd` 0.13.
-wasmtime = { version = "50.0.4", default-features = false, features = [
+wasmtime = { version = "51.0.1", default-features = false, features = [
     "backtrace",
     "component-model",
     "cranelift",
