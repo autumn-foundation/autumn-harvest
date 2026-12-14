@@ -271,7 +271,7 @@ second copy whose `Plugin` trait `HarvestPlugin` does not implement.
 listener offers post-quantum key exchange; `[server.tls] key_exchange =
 "post_quantum_only"` refuses a classical client (0.12.0).
 
-Harvest 0.11 runs its worker, scheduler, retention janitor and batch executor
+From 0.11, Harvest runs its worker, scheduler, retention janitor and batch executor
 as Autumn background tasks, placed by the process role (0.11.0). A
 `[roles.<name>]` preset places them through the capabilities
 `harvest.worker`, `harvest.scheduler` and `harvest.maintenance`. Dates and
