@@ -135,9 +135,9 @@ async fn set_baseline(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// The declared static rate limit of `activity_name`, or the Postgres error:
-/// `404` for an unknown activity or one with no rate limit, `409` for a
-/// dynamic per-key limit.
+/// The declared static rate limit of `activity_name`, or the Postgres error.
+/// An unknown activity or one with no rate limit is a `404`. A dynamic
+/// per-key limit is a `409`.
 fn static_limit(state: &ApiState, activity_name: &str) -> Result<DeclaredRateLimit, AutumnError> {
     let handle = state.handle()?;
     let catalog = handle.catalog();
@@ -167,7 +167,7 @@ fn static_limit(state: &ApiState, activity_name: &str) -> Result<DeclaredRateLim
     })
 }
 
-/// A checked override: its declared bucket, its pacing and its end.
+/// A checked override: its declared bucket and its pacing.
 struct CheckedOverride {
     declared: DeclaredRateLimit,
     pacing: RatePacing,
