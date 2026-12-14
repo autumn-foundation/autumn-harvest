@@ -3,7 +3,9 @@
 //! Each route keeps its Postgres path, status codes and field names.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
+use autumn_harvest::policy::{Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_web::test::{TestApp, TestClient};
@@ -26,6 +28,123 @@ fn boot(dir: &Path, profile: &str, plugin: HarvestPlugin) -> TestClient {
         .profile(profile)
         .plugin(plugin)
         .build()
+}
+
+/// Poll `path` until `done` accepts the status and the body, or fail.
+async fn eventually(client: &TestClient, path: &str, done: impl Fn(u16, &Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let response = client.get(path).send().await;
+        let status = response.status.as_u16();
+        let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        if done(status, &body) {
+            return body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out on {path}: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A code schedule of `tick` that fires each second.
+fn every_second() -> HarvestPlugin {
+    base().workflow_schedule(
+        WorkflowSchedule::new("tick", Schedule::Interval(Duration::from_secs(1)))
+            .with_input(json!(1)),
+    )
+}
+
+/// The id of the only schedule.
+async fn schedule_id(client: &TestClient) -> String {
+    let listed = eventually(client, "/harvest/admin/schedules", |status, body| {
+        status == 200 && body.as_array().is_some_and(|rows| rows.len() == 1)
+    })
+    .await;
+    listed[0]["id"].as_str().unwrap().to_owned()
+}
+
+/// The decision routes list the tick decisions in the Postgres
+/// `ScheduleDecision` shape. Each filter of the query narrows them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_decision_routes_list_the_tick_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", every_second());
+    let id = schedule_id(&client).await;
+
+    let fleet = eventually(
+        &client,
+        "/harvest/admin/schedules/decisions?schedule_name=tick",
+        |status, body| status == 200 && body.as_array().is_some_and(|rows| rows.len() >= 2),
+    )
+    .await;
+    let first = &fleet[0];
+    uuid::Uuid::parse_str(first["id"].as_str().unwrap()).expect("the id is a UUID");
+    assert_eq!(first["schedule_id"], id.as_str(), "{first}");
+    assert_eq!(first["schedule_name"], "tick");
+    assert_eq!(first["target_kind"], "workflow");
+    assert_eq!(first["decision"], "fired");
+    assert_eq!(first["reason_code"], "fired_ok");
+    assert_eq!(first["shard_id"], 0);
+    for field in ["detail", "occurred_at", "next_fire_at"] {
+        assert!(first.get(field).is_some(), "{field}: {first}");
+    }
+    let times: Vec<&str> = fleet
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["occurred_at"].as_str().unwrap())
+        .collect();
+    let mut sorted = times.clone();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(times, sorted, "newest first");
+
+    let limited: Value = client
+        .get("/harvest/admin/schedules/decisions?limit=1")
+        .send()
+        .await
+        .json();
+    assert_eq!(limited.as_array().unwrap().len(), 1, "{limited}");
+    let skipped: Value = client
+        .get("/harvest/admin/schedules/decisions?decision=skipped&reason=fired_ok")
+        .send()
+        .await
+        .json();
+    assert_eq!(skipped, json!([]));
+    let other: Value = client
+        .get("/harvest/admin/schedules/decisions?schedule_name=nope")
+        .send()
+        .await
+        .json();
+    assert_eq!(other, json!([]));
+    client
+        .get("/harvest/admin/schedules/decisions?since=yesterday")
+        .send()
+        .await
+        .assert_status(400);
+
+    let one: Value = client
+        .get(&format!("/harvest/admin/schedules/{id}/decisions?limit=1"))
+        .send()
+        .await
+        .json();
+    assert_eq!(one.as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one[0]["schedule_id"], id.as_str());
+    let unknown: Value = client
+        .get(&format!(
+            "/harvest/admin/schedules/{}/decisions",
+            uuid::Uuid::new_v4()
+        ))
+        .send()
+        .await
+        .json();
+    assert_eq!(unknown, json!([]), "an unknown id has no decisions");
+    client
+        .get("/harvest/admin/schedules/not-a-uuid/decisions")
+        .send()
+        .await
+        .assert_status(400);
 }
 
 /// The calendar routes round-trip, with the Postgres status codes: `201`
