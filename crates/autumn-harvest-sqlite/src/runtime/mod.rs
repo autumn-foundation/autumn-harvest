@@ -3,6 +3,7 @@
 
 mod admission;
 mod apply;
+mod batch_jobs;
 mod batch_reset;
 mod block;
 mod cancel;

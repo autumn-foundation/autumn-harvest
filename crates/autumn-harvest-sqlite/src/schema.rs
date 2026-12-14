@@ -68,6 +68,8 @@
 //! - `harvest_activity_pauses` and `harvest_queue_pauses` — the operator holds
 //!   on an activity type and on a queue. One row per held name, as on
 //!   Postgres. See [`dispatch_pause`](crate::dispatch_pause).
+//! - `harvest_batch_jobs` — the batch operations. One row per job, with its
+//!   progress, as on Postgres. See [`batch`](crate::batch).
 //!
 //! Two triggers keep `harvest_events` append-only (issue #2031). They refuse
 //! every `UPDATE`, and an `INSERT` over a stored `(exec_id, seq)`. See
@@ -667,6 +669,37 @@ CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_name
     ON harvest_tasks (name) WHERE state = 'PENDING';
 CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_queue
     ON harvest_tasks (queue) WHERE state = 'PENDING';
+
+-- A batch operation, as on Postgres. The row is the durable job state, so a
+-- job goes on after a reopen. Each drive pass dispatches one chunk of each
+-- open job. The times hold epoch microseconds. The table is new, so
+-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_batch_jobs (
+    id                 TEXT    PRIMARY KEY,
+    action             TEXT    NOT NULL,           -- `Cancel`, `Terminate` or `Signal`.
+    filter_json        TEXT    NOT NULL,           -- the `BatchFilter` as JSON.
+    signal_name        TEXT,                       -- set for a `Signal` job only.
+    signal_payload_json TEXT,
+    status             TEXT    NOT NULL DEFAULT 'Pending',
+    total              INTEGER NOT NULL DEFAULT 0, -- the targets at the first claim.
+    completed          INTEGER NOT NULL DEFAULT 0,
+    failed             INTEGER NOT NULL DEFAULT 0,
+    errors_json        TEXT    NOT NULL DEFAULT '[]',
+    processed_ids_json TEXT    NOT NULL DEFAULT '[]', -- each dispatched run, so a
+                                                      -- later pass skips it.
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    started_at         INTEGER,
+    completed_at       INTEGER,
+    idempotency_key    TEXT,
+    created_by         TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_harvest_batch_jobs_idempotency_key
+    ON harvest_batch_jobs (idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_status
+    ON harvest_batch_jobs (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_created_at
+    ON harvest_batch_jobs (created_at);
 "
 );
 

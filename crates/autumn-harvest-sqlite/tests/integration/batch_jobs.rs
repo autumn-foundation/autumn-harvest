@@ -125,7 +125,7 @@ async fn a_batch_cancel_drains_the_filtered_runs() {
     let others = seed(&mut rt, "billing", 2).await;
 
     let id = rt
-        .submit_batch_job(submission(BatchAction::Cancel, by_name("onboarding")))
+        .submit_batch_job(&submission(BatchAction::Cancel, by_name("onboarding")))
         .unwrap();
     let pending = job(&rt, id);
     assert_eq!(pending.status, "Pending");
@@ -139,7 +139,7 @@ async fn a_batch_cancel_drains_the_filtered_runs() {
     assert_eq!(done.total, 3);
     assert_eq!(done.completed, 3);
     assert_eq!(done.failed, 0);
-    assert!(done.errors.is_empty());
+    assert!(done.errors.is_empty(), "{:?}", done.errors);
     assert!(done.started_at.is_some());
     assert!(done.completed_at.is_some());
     for exec in targets {
@@ -193,7 +193,7 @@ async fn a_batch_signal_reaches_each_run() {
     let mut request = submission(BatchAction::Signal, by_name("onboarding"));
     request.signal_name = Some("go".to_string());
     request.signal_payload = Some(json!({ "ok": true }));
-    let id = rt.submit_batch_job(request).unwrap();
+    let id = rt.submit_batch_job(&request).unwrap();
     rt.run_until_idle().await.unwrap();
 
     let done = job(&rt, id);
@@ -231,7 +231,7 @@ async fn a_failure_of_one_run_does_not_stop_the_batch() {
         "COMPLETED".to_string(),
     ];
     let id = rt
-        .submit_batch_job(submission(BatchAction::Cancel, filter))
+        .submit_batch_job(&submission(BatchAction::Cancel, filter))
         .unwrap();
     rt.run_until_idle().await.unwrap();
 
@@ -257,7 +257,7 @@ async fn a_batch_terminate_finalizes_the_runs_that_cancel_refuses() {
     set_state(&path, ids[4], "CANCELLED");
 
     let id = rt
-        .submit_batch_job(submission(BatchAction::Terminate, by_name("onboarding")))
+        .submit_batch_job(&submission(BatchAction::Terminate, by_name("onboarding")))
         .unwrap();
     rt.run_until_idle().await.unwrap();
 
@@ -289,7 +289,7 @@ async fn a_batch_resumes_from_its_processed_ids() {
     let ids = seed(&mut rt, "onboarding", 4).await;
     let mut request = submission(BatchAction::Signal, by_name("onboarding"));
     request.signal_name = Some("go".to_string());
-    let id = rt.submit_batch_job(request).unwrap();
+    let id = rt.submit_batch_job(&request).unwrap();
     let processed = serde_json::to_string(&[ids[0].to_string()]).unwrap();
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute(
@@ -325,7 +325,7 @@ async fn one_pass_dispatches_one_chunk() {
     let size = usize::try_from(DEFAULT_BATCH_CONCURRENCY).unwrap() + 3;
     seed(&mut rt, "onboarding", size).await;
     let id = rt
-        .submit_batch_job(submission(BatchAction::Terminate, by_name("onboarding")))
+        .submit_batch_job(&submission(BatchAction::Terminate, by_name("onboarding")))
         .unwrap();
 
     assert!(rt.poll_once().await.unwrap());
@@ -348,7 +348,7 @@ async fn a_job_finishes_after_a_reopen() {
     let mut rt = runtime(&path);
     let ids = seed(&mut rt, "onboarding", 2).await;
     let id = rt
-        .submit_batch_job(submission(BatchAction::Terminate, by_name("onboarding")))
+        .submit_batch_job(&submission(BatchAction::Terminate, by_name("onboarding")))
         .unwrap();
     drop(rt);
 
@@ -371,8 +371,8 @@ async fn a_submission_is_idempotent_by_its_key() {
     let mut request = submission(BatchAction::Cancel, by_name("onboarding"));
     request.idempotency_key = Some("retry-1".to_string());
 
-    let first = rt.submit_batch_job(request.clone()).unwrap();
-    let second = rt.submit_batch_job(request).unwrap();
+    let first = rt.submit_batch_job(&request).unwrap();
+    let second = rt.submit_batch_job(&request).unwrap();
 
     assert_eq!(first, second);
     assert_eq!(job_rows(&path), 1);
@@ -385,7 +385,7 @@ async fn a_signal_batch_needs_a_signal_name() {
     let mut rt = runtime(&path);
 
     let error = rt
-        .submit_batch_job(submission(BatchAction::Signal, by_name("onboarding")))
+        .submit_batch_job(&submission(BatchAction::Signal, by_name("onboarding")))
         .unwrap_err();
 
     assert_eq!(
@@ -402,7 +402,7 @@ async fn a_batch_filter_needs_a_criterion() {
     let mut rt = runtime(&path);
 
     let error = rt
-        .submit_batch_job(submission(BatchAction::Cancel, BatchFilter::default()))
+        .submit_batch_job(&submission(BatchAction::Cancel, BatchFilter::default()))
         .unwrap_err();
 
     assert_eq!(invalid_batch(error), BATCH_EMPTY_FILTER_ERR);
@@ -419,7 +419,7 @@ async fn an_oversized_signal_payload_is_refused_at_submission() {
     request.signal_name = Some("go".to_string());
     request.signal_payload = Some(json!("x".repeat(300 * 1024)));
 
-    let error = rt.submit_batch_job(request).unwrap_err();
+    let error = rt.submit_batch_job(&request).unwrap_err();
 
     assert!(
         matches!(
@@ -443,20 +443,26 @@ async fn the_list_filters_by_status_and_action() {
     let mut rt = runtime(&path);
     seed(&mut rt, "onboarding", 1).await;
     let cancel = rt
-        .submit_batch_job(submission(BatchAction::Cancel, by_name("onboarding")))
+        .submit_batch_job(&submission(BatchAction::Cancel, by_name("onboarding")))
         .unwrap();
     rt.run_until_idle().await.unwrap();
     let terminate = rt
-        .submit_batch_job(submission(BatchAction::Terminate, by_name("billing")))
+        .submit_batch_job(&submission(BatchAction::Terminate, by_name("billing")))
         .unwrap();
 
-    let all = rt.list_batch_jobs(&ListFilters::default()).unwrap();
+    let all = rt
+        .list_batch_jobs(&ListFilters {
+            limit: 50,
+            ..ListFilters::default()
+        })
+        .unwrap();
     assert_eq!(all.len(), 2);
     assert_eq!(all[0].id, terminate.to_string(), "the newest job is first");
 
     let completed = rt
         .list_batch_jobs(&ListFilters {
             status: Some(BatchJobStatus::Completed),
+            limit: 50,
             ..ListFilters::default()
         })
         .unwrap();
@@ -473,9 +479,10 @@ async fn the_list_filters_by_status_and_action() {
     assert_eq!(terminates.len(), 1);
     assert_eq!(terminates[0].id, terminate.to_string());
 
+    // A zero limit clamps to one, as on Postgres.
     let one = rt
         .list_batch_jobs(&ListFilters {
-            limit: 1,
+            limit: 0,
             ..ListFilters::default()
         })
         .unwrap();
@@ -554,7 +561,7 @@ async fn an_open_job_wakes_the_file() {
     assert_eq!(rt.next_wake_at().unwrap(), None);
     let before = jiff::Timestamp::now().as_millisecond();
 
-    rt.submit_batch_job(submission(BatchAction::Cancel, by_name("onboarding")))
+    rt.submit_batch_job(&submission(BatchAction::Cancel, by_name("onboarding")))
         .unwrap();
 
     let wake = rt

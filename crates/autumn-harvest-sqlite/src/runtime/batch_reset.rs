@@ -24,7 +24,7 @@ use autumn_harvest::reset_plan::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::batch;
+use crate::batch::{self, States};
 use crate::error::{SqliteError, SqliteResult};
 
 use super::SqliteRuntime;
@@ -114,7 +114,7 @@ impl SqliteRuntime {
         };
         let cohort = batch::targets(
             &self.conn,
-            states,
+            States::Only(states),
             filter.workflow_name.as_deref(),
             &filter.search_attrs,
             Some(BATCH_RESET_MAX_COHORT + 1),

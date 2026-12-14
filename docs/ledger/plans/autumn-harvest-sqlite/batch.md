@@ -18,10 +18,82 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `claim`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_batch_jobs SET status = 'Running', total = CASE WHEN status = 'Pending' THEN ?2 EL...` | `harvest_batch_jobs`: Search on `sqlite_autoindex_harvest_batch_jobs_1` |
+
+## `insert_job`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO harvest_batch_jobs (id, action, filter_json, signal_name, signal_payload_json, status...` | no table |
+
+## `job`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, action, filter_json, signal_name, signal_payload_json, status, total, completed, faile...` | `harvest_batch_jobs`: Search on `sqlite_autoindex_harvest_batch_jobs_1` |
+
+## `job_by_key`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id FROM harvest_batch_jobs WHERE idempotency_key = ?1` | `harvest_batch_jobs`: Search on `idx_harvest_batch_jobs_idempotency_key` |
+
+## `list_jobs`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, action, filter_json, signal_name, signal_payload_json, status, total, completed, faile...` | `harvest_batch_jobs`: full scan of index `idx_harvest_batch_jobs_created_at` |
+
+## `mark_completed`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_batch_jobs SET status = 'Completed', completed_at = ?2, updated_at = ?2 WHERE id = ?1` | `harvest_batch_jobs`: Search on `sqlite_autoindex_harvest_batch_jobs_1` |
+
+## `mark_failed`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_batch_jobs SET status = 'Failed', completed_at = ?2, updated_at = ?2, errors_json ...` | `harvest_batch_jobs`: Search on `sqlite_autoindex_harvest_batch_jobs_1` |
+
+## `open_jobs`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, action, filter_json, signal_name, signal_payload_json, status, total, completed, faile...` | `harvest_batch_jobs`: Search on `idx_harvest_batch_jobs_status` |
+
+## `record_progress`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_batch_jobs SET completed = completed + ?2, failed = failed + ?3, errors_json = ?4,...` | `harvest_batch_jobs`: Search on `sqlite_autoindex_harvest_batch_jobs_1` |
+
 ## `targets`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT exec_id, workflow_name, state, search_attrs FROM harvest_executions WHERE state IN (SELECT v...` | `harvest_executions`: full scan of index `sqlite_autoindex_harvest_executions_1` |
+| 1 | `SELECT exec_id, workflow_name, state, search_attrs FROM harvest_executions WHERE (?1 IS NULL OR s...` | `harvest_executions`: full scan of index `sqlite_autoindex_harvest_executions_1` |

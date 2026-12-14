@@ -16,7 +16,10 @@
 //! - the backoff of a running run (`start_at` and `local_retry_at`);
 //! - the fire of a held debounce or batch start;
 //! - the first token of a start throttle bucket with a held start, and the
-//!   expiry of a held start.
+//!   expiry of a held start;
+//! - an open batch job. Each drive dispatches a chunk of it, so the job is
+//!   due again at once. Its wake is its last write, and never before the
+//!   bound of the read.
 //!
 //! A backoff gates a drive only until it ends. A drive does not clear it.
 //! So a backoff that ended before the last drive started is no deadline.
@@ -104,6 +107,9 @@ SELECT MIN(at) FROM (
     SELECT b.override_expires_at FROM harvest_start_throttle_buckets b
      WHERE b.override_expires_at > ?4
        AND EXISTS (SELECT 1 FROM harvest_start_throttle s WHERE s.bucket_key = b.bucket_key)
+    UNION ALL
+    SELECT MAX(MAX(updated_at) / 1000, ?3 + 1) FROM harvest_batch_jobs
+     WHERE status IN ('Pending', 'Running')
 ) WHERE at > ?3"
 );
 

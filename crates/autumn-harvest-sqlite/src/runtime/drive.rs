@@ -286,6 +286,8 @@ impl SqliteRuntime {
         // loop still ends.
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
         progress |= self.auto_resume_expired(now)?;
+        // Each open batch job dispatches one bounded chunk per pass.
+        progress |= self.drive_batch_jobs()?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
@@ -336,6 +338,7 @@ impl SqliteRuntime {
         let mut first_error = None;
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
         progress |= self.auto_resume_expired(now)?;
+        progress |= self.drive_batch_jobs()?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
             match self.drive_one_cycle(exec, now, &failure_now).await {
