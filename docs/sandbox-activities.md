@@ -217,7 +217,7 @@ let backend = ProcessBackend::new(ExecOptions {
 |---|---|---|
 | `Shared` | The file system of the worker | Never for code that you do not trust |
 | `Mask(paths)` | The file system of the worker, minus `paths` | You know each path that holds secrets |
-| `Pivot { read_only }` | A new root: `read_only`, the work directory, a private `/tmp`, and some device nodes | You want a closed default |
+| `Pivot { read_only, read_write }` | A new root: `read_only`, `read_write`, the work directory, a private `/tmp`, and some device nodes | You want a closed default |
 
 - **`Pivot`** fails closed. A path that nobody names stays hidden, and so
   do the other runs in the scratch root. `FsIsolation::pivot()` lists
@@ -230,6 +230,29 @@ let backend = ProcessBackend::new(ExecOptions {
   bound directory such as `/usr/local/bin`. A link into `/proc` stays a
   link, and the pivot binds nothing in `/proc`. The setup needs `/proc` in
   the worker.
+- **`read_write`** (issue #2952) lists host directories that the code can
+  read and write, at the same path. `FsIsolation::pivot()` lists none. A
+  change stays on the host after the run, so a project checkout or a tool
+  cache outlives it. Each entry must be a directory with no link on its
+  path. It must not overlap `/tmp`, the work directory, `/proc`, a device
+  node, a `read_only` entry or another `read_write` entry. The executor
+  opens each directory before the fork and binds that open directory, so a
+  rename after the check binds nothing else. The siblings of a
+  `read_write` directory stay hidden.
+
+  ```rust,ignore
+  use std::path::PathBuf;
+  use autumn_harvest::sandbox::fs_isolation::{FsIsolation, PIVOT_READ_ONLY};
+
+  let fs = FsIsolation::Pivot {
+      read_only: PIVOT_READ_ONLY.iter().map(PathBuf::from).collect(),
+      read_write: vec![PathBuf::from("/srv/checkouts/app")],
+  };
+  ```
+
+  Give each run its own directory when runs must not see each other. Two
+  runs that share a `read_write` directory can read and change each
+  other's files.
 - **`Mask`** fails open. A directory lists as empty, and the code cannot
   write it. A file, or a socket, reads as `/dev/null`. A mask hides a
   path, not an inode, so a hard link or a second path still reaches the
