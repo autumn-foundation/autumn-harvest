@@ -307,7 +307,7 @@ impl SqliteRuntime {
                 ));
             }
             let options = item_options(item, workflow_id)?;
-            return match self.admit_start(name, input.clone(), options)? {
+            return match self.admit_batch_start(name, input.clone(), options)? {
                 Admission::Started(outcome) => {
                     if outcome.created {
                         batch::stamp_batch_source(&self.conn, outcome.exec_id)?;

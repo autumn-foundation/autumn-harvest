@@ -27,6 +27,10 @@ pub(super) struct StoredOptions {
     /// The schedule of a held slot start. The fire marks its run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) schedule: Option<String>,
+    /// True for an item of a batch start. The fire marks its run with the
+    /// `batch` source, as the Postgres plugin does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) batch: bool,
 }
 
 /// The timestamp of `ms` epoch milliseconds, clamped to the `jiff` range.
