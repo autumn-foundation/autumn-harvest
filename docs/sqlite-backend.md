@@ -601,7 +601,7 @@ follow the Postgres `pause_workflow_execution` and
 `resume_workflow_execution`.
 
 ```rust
-let paused = rt.pause_workflow(exec, "deploy freeze", "ops")?;
+let paused = rt.pause_workflow(exec, Some("deploy freeze"), "ops")?;
 assert!(paused.newly_paused);
 // A paused run runs no cycle. A signal waits in the buffer.
 rt.send_signal(exec, "go", json!(1))?;
