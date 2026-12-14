@@ -77,14 +77,14 @@ impl From<CalendarDetail> for CalendarDetailResponse {
 
 /// The body of `POST /calendars`.
 #[derive(Debug, Deserialize)]
-struct CreateCalendarRequest {
+struct SqliteCreateCalendarRequest {
     name: String,
     description: Option<String>,
 }
 
 /// The body of `PUT /calendars/{name}`: the whole new set of dates.
 #[derive(Debug, Deserialize)]
-struct UpdateCalendarRequest {
+struct SqliteUpdateCalendarRequest {
     #[serde(deserialize_with = "autumn_harvest::time::parse::de::dates")]
     exclusion_dates: Vec<jiff::civil::Date>,
 }
@@ -122,7 +122,7 @@ async fn get_one(
 /// `POST /calendars`: create a custom calendar. A taken name is a `409`.
 async fn create(
     State(state): State<ApiState>,
-    Json(body): Json<CreateCalendarRequest>,
+    Json(body): Json<SqliteCreateCalendarRequest>,
 ) -> Result<(StatusCode, Json<CalendarResponse>), AutumnError> {
     if body.name.is_empty() {
         return Err(AutumnError::bad_request_msg(
@@ -142,7 +142,7 @@ async fn create(
 async fn replace(
     State(state): State<ApiState>,
     Path(name): Path<String>,
-    Json(body): Json<UpdateCalendarRequest>,
+    Json(body): Json<SqliteUpdateCalendarRequest>,
 ) -> Result<StatusCode, AutumnError> {
     state
         .handle()?
