@@ -26,6 +26,7 @@ mod outcome;
 mod pause;
 mod purge;
 mod queries;
+mod rate_limits;
 mod read;
 mod register;
 mod rerun;

@@ -645,6 +645,16 @@ impl SqliteReader {
         crate::runtime::admission_status::throttle_bucket(&self.conn, &bucket)
     }
 
+    /// Each token bucket, activity and start throttle, sorted by key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    #[allow(clippy::missing_const_for_fn, reason = "a stub until the port lands")]
+    pub fn rate_limit_buckets(&self) -> SqliteResult<Vec<crate::RateLimitBucketRow>> {
+        Ok(Vec::new())
+    }
+
     /// The open runs of each concurrency key, as a supersede counts them.
     ///
     /// # Errors

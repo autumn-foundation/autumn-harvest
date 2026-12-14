@@ -930,6 +930,7 @@ mod overlay_log;
 mod pause;
 mod query;
 mod queue;
+mod rate_limit_admin;
 mod refusal;
 mod rerun;
 mod reset;
@@ -983,6 +984,7 @@ pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
 pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
+pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,

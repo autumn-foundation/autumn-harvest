@@ -367,3 +367,60 @@ async fn a_registration_with_the_same_policy_keeps_an_open_breaker() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the body did not run");
 }
+
+/// An operator force holds dispatch at the next claim, and a force close
+/// lets the next claim run. Mirrors the Postgres test
+/// `force_open_and_close_through_shared_registry`.
+#[tokio::test]
+async fn a_forced_open_breaker_holds_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&charge_wf_info());
+    let failing = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_body(&charge_info(), switchable(&failing, &calls));
+    assert!(rt.circuit_breakers().has_policy("charge"));
+    assert!(!rt.circuit_breakers().has_policy("untracked"));
+    assert!(
+        rt.force_circuit("untracked", true).is_none(),
+        "an activity with no breaker has nothing to force"
+    );
+
+    let opened = rt
+        .force_circuit("charge", true)
+        .expect("a declared breaker");
+    assert!(opened.forced_open);
+    assert_eq!(opened.state, "open");
+    let exec = rt.start_workflow("charge_wf", json!(3)).unwrap();
+    assert_waiting(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        "a forced breaker defers the task",
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the body did not run");
+    assert_eq!(task_states(&path, exec), ["PENDING"]);
+
+    let closed = rt
+        .force_circuit("charge", false)
+        .expect("a declared breaker");
+    assert!(!closed.forced_open);
+    assert_eq!(closed.state, "closed");
+    let snapshot = rt
+        .circuit_breakers()
+        .snapshot("charge", std::time::Instant::now())
+        .unwrap();
+    assert_eq!(snapshot.state, "closed", "the registry holds the force");
+    // The deferral of a forced breaker has no probe time, so it waits 5 s.
+    clock.advance(5_000);
+    assert_completed(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        &json!("completed 3"),
+        "a force close lets the task run",
+    );
+    assert_replays(
+        "charge_wf",
+        charge_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+}

@@ -85,6 +85,9 @@ mod fork_rerun_parity;
 #[path = "sqlite_plugin/schedule_routes_parity.rs"]
 mod schedule_routes_parity;
 
+#[path = "sqlite_plugin/circuit_rate_parity.rs"]
+mod circuit_rate_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
