@@ -2755,6 +2755,25 @@ async fn retention_does_not_keep_the_source_of_a_live_mode_fork() {
     assert!(exists(&mut conn, forked).await);
 }
 
+/// A quiet live fork runs each activity for real too. It reads no source, so
+/// it keeps nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_does_not_keep_the_source_of_a_quiet_live_fork() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let pool = build_test_pool(&url);
+    let (source, tenant) = aged_source(&url, &pool, "quiet").await;
+    let forked = fork(&url, source, request(ForkEffects::LiveQuiet)).await;
+
+    retention_tick(&pool, &tenant, None).await;
+
+    let mut conn = connect(&url).await;
+    assert!(
+        !exists(&mut conn, source).await,
+        "a quiet live fork pins nothing"
+    );
+    assert!(exists(&mut conn, forked).await);
+}
+
 /// A dead-lettered recorded fork is `FAILED`, but a redrive can reopen it.
 /// So it keeps its source until the dead letter goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

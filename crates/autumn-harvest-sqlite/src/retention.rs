@@ -77,7 +77,7 @@ const CANDIDATES: &str = "\
 ///
 /// The last `WorkflowForked` marker of a fork sets its mode. A fork with no
 /// marker, or a marker with no `effects` key, fails safe as recorded. A live
-/// fork reads no source, so it keeps nothing.
+/// fork and a quiet live fork read no source, so they keep nothing.
 const PINNED_BY_RECORDED_FORK: &str = "\
     WITH RECURSIVE descendant(id, depth) AS ( \
         SELECT f.exec_id, 1 FROM harvest_executions f \
@@ -91,10 +91,11 @@ const PINNED_BY_RECORDED_FORK: &str = "\
     SELECT EXISTS ( \
         SELECT 1 FROM descendant d JOIN harvest_executions f ON f.exec_id = d.id \
          WHERE f.state IN ('RUNNING', 'PAUSED') \
-           AND (SELECT json_extract(m.event_json, '$.data.effects') FROM harvest_events m \
+           AND COALESCE((SELECT json_extract(m.event_json, '$.data.effects') \
+                 FROM harvest_events m \
                  WHERE m.exec_id = f.exec_id \
                    AND json_extract(m.event_json, '$.type') = 'WorkflowForked' \
-                 ORDER BY m.seq DESC LIMIT 1) IS NOT 'live' \
+                 ORDER BY m.seq DESC LIMIT 1), 'recorded') NOT IN ('live', 'live_quiet') \
     )";
 
 /// The ages of one retention pass (issue #2471).
@@ -352,6 +353,8 @@ fn delete_runs(tx: &Connection, batch: &[(&str, &str)]) -> SqliteResult<usize> {
 mod tests {
     use rusqlite::Connection;
 
+    use autumn_harvest::event::ForkEffects;
+
     use super::{CANDIDATES, PINNED_BY_RECORDED_FORK, RUN_TABLES};
     use crate::schema;
 
@@ -414,5 +417,40 @@ mod tests {
         let pin = plan(&conn, &PINNED_BY_RECORDED_FORK.replace("?1", "'e1'"));
         assert!(pin.contains("idx_harvest_executions_fork_source"), "{pin}");
         assert!(!pin.contains("SCAN harvest_executions"), "{pin}");
+    }
+
+    /// The labels in the `NOT IN` list of a pin query.
+    fn skipped_labels(sql: &str) -> Vec<&str> {
+        let list = sql
+            .split("NOT IN (")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next());
+        list.unwrap_or_default()
+            .split(',')
+            .map(|label| label.trim().trim_matches('\''))
+            .collect()
+    }
+
+    // Each live mode reads no source, so the pin skips it. The match fails to
+    // compile when a new mode comes, so the list cannot drift.
+    #[test]
+    fn the_fork_pin_skips_each_live_mode() {
+        let modes = |effects: ForkEffects| match effects {
+            ForkEffects::Recorded | ForkEffects::Live | ForkEffects::LiveQuiet => effects,
+        };
+        let skipped = skipped_labels(PINNED_BY_RECORDED_FORK);
+        for effects in [
+            ForkEffects::Recorded,
+            ForkEffects::Live,
+            ForkEffects::LiveQuiet,
+        ]
+        .map(modes)
+        {
+            assert_eq!(
+                skipped.contains(&effects.as_str()),
+                effects.is_live(),
+                "{effects:?}"
+            );
+        }
     }
 }
