@@ -2816,6 +2816,12 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-sqlite-driver-idle.md`](performance-sqlite-driver-idle.md)
   — an idle SQLite driver waits for its next deadline, not a tick. Idle CPU
   falls 95% with 1,000 parked runs, and a timer fires within 5 ms.
+* [`docs/performance-sqlite-sealed-drain.md`](performance-sqlite-sealed-drain.md)
+  — the drain of the runs that a connection sealed. Each call opened a write
+  transaction on the `TEMP` database, even with nothing to drain. The drain
+  was 5.40% of all `Ir` and 47.59% of all heap bytes in the throughput
+  harness. It now reads first and deletes only a row it read: -41.83% heap
+  bytes and -3.59% `Ir`.
 * [`docs/performance-cold-decision-lent-history.md`](performance-cold-decision-lent-history.md)
   — the Postgres worker lends its history to each replay, and a parked run
   shares that one history with its resident workflow.
