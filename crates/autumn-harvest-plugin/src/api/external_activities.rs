@@ -282,7 +282,7 @@ pub(super) async fn heartbeat_external_activity(
     )))
 }
 
-pub(super) fn parse_external_token(raw: &str) -> Result<ExternalActivityToken, AutumnError> {
+pub fn parse_external_token(raw: &str) -> Result<ExternalActivityToken, AutumnError> {
     raw.parse::<ExternalActivityToken>()
         .map_err(|_| AutumnError::bad_request_msg(format!("invalid external task token '{raw}'")))
 }

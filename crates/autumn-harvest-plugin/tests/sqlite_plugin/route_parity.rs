@@ -29,8 +29,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         2948,
     ),
     ("DELETE /admin/tls/key-exchange-policy", 2941),
-    ("GET /activities", 2941),
-    ("GET /activities/{activity_name}", 2941),
     ("GET /admin/activity-types/{activity_name}/defaults", 2941),
     ("GET /admin/agents/{kind}/sampling-policy", 2947),
     ("GET /admin/audit-export", 2947),
@@ -40,8 +38,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/codec/rotation", 2945),
     ("GET /admin/completion-triggers", 2941),
     ("GET /admin/config", 2941),
-    ("GET /admin/external-handoffs", 2941),
-    ("GET /admin/external-handoffs/{token}", 2941),
     ("GET /admin/gates", 2941),
     ("GET /admin/history/export-sample", 2941),
     ("GET /admin/history/exports", 2941),
@@ -100,9 +96,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("PATCH /dags/{dag_name}", 2941),
     ("PATCH /tasks/{id}", 2948),
     ("PATCH /workflows/{id}/triage", 2941),
-    ("POST /activities/external/{token}/complete", 2941),
-    ("POST /activities/external/{token}/fail", 2941),
-    ("POST /activities/external/{token}/heartbeat", 2941),
     ("POST /admin/audit-export/decommission", 2947),
     ("POST /admin/audit-export/reactivate", 2947),
     ("POST /admin/audit-export/redrive", 2947),
@@ -131,14 +124,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ),
     (
         "POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}",
-        2941,
-    ),
-    (
-        "POST /workflows/{id}/activities/{activity_exec_id}/fail-now",
-        2941,
-    ),
-    (
-        "POST /workflows/{id}/activities/{activity_exec_id}/retry-now",
         2941,
     ),
     (

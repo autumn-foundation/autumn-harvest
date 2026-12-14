@@ -232,6 +232,52 @@ impl SqliteRuntime {
         Ok(())
     }
 
+    /// The stored state of the handoff of `token`, or `None` for an unknown
+    /// token.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for a row
+    /// that does not decode.
+    pub fn external_task_state(
+        &self,
+        token: ExternalActivityToken,
+    ) -> SqliteResult<Option<ExternalTaskState>> {
+        Ok(external_task::find(&self.conn, token)?.map(|task| task.state))
+    }
+
+    /// The schedule-to-close window that the handoff of `token` recorded.
+    ///
+    /// The window is in the `ActivityAwaitingExternal` event of the run. A
+    /// heartbeat with no window extends the deadline by it, as on Postgres.
+    /// Each such heartbeat then moves the deadline by the same amount.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExternalTaskNotFound`] for an unknown token,
+    /// and [`SqliteError::Corrupt`] when the history has no handoff event
+    /// for the token.
+    pub fn external_schedule_to_close(
+        &self,
+        token: ExternalActivityToken,
+    ) -> SqliteResult<std::time::Duration> {
+        let task = external_task::find(&self.conn, token)?
+            .ok_or(SqliteError::ExternalTaskNotFound(token))?;
+        store::load_history(&self.conn, task.exec)?
+            .into_iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ActivityAwaitingExternal {
+                    token: recorded,
+                    schedule_to_close_secs,
+                    ..
+                } if recorded == token => {
+                    Some(std::time::Duration::from_secs(schedule_to_close_secs))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| SqliteError::corrupt("ActivityAwaitingExternal"))
+    }
+
     /// The external activity handoffs that `filter` selects.
     ///
     /// A dispatcher polls [`ExternalHandoffFilter::pending`], narrowed to its

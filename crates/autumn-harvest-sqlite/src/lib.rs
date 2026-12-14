@@ -291,6 +291,14 @@
 //! [`SqliteRuntime::extend_external_deadline`] moves it. When a run ends,
 //! its `PENDING` tokens become `CANCELLED`.
 //!
+//! # Retry or fail one activity task now
+//!
+//! [`SqliteRuntime::retry_activity_now`] makes a backing-off task claimable
+//! now, and keeps its attempt. [`SqliteRuntime::fail_activity_now`] fails a
+//! `RUNNING` task with a non-retryable `OperatorForceFailed` error. Both
+//! follow the Postgres operator rules. A drain finalizes a result only
+//! while its claim is current, so a forced task gets no second result.
+//!
 //! # DAGs
 //!
 //! [`SqliteRuntime::register_dag`] registers a `#[dag]`, and

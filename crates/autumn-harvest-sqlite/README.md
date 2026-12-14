@@ -205,6 +205,9 @@ Since issue #2607, the backend runs external (task-token) activities. A
 dispatcher reads `list_external_handoffs`, then settles each token with
 `complete_external` or `fail_external`. See
 [§9a of the docs guide](../../docs/sqlite-backend.md#9a-external-activities).
+`HarvestPlugin` serves the external token routes and the handoff reads on
+this backend too. `retry_activity_now` and `fail_activity_now` retry or
+fail one activity task, as the Postgres operator routes do.
 
 Since issue #2026, the backend supports child workflows and signal, cancel and
 await between runs. See

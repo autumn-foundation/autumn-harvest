@@ -648,6 +648,10 @@ stores, so it can be a subset of the Postgres body.
 | `POST /activities/{activity_name}/pause`, `/resume` | admin only. Optional `reason` and `actor` on a pause |
 | `POST /admin/queues/{queue_name}/pause`, `/resume` | admin only. A pause needs a `reason`. `shard_id` takes only `0` |
 | `GET /admin/queues/paused` | |
+| `GET /activities`, `GET /activities/{activity_name}` | admin only. See [Activity routes](#activity-routes) |
+| `POST /workflows/{id}/activities/{activity_exec_id}/retry-now`, `/fail-now` | admin only. Each call adds one audit row |
+| `POST /activities/external/{token}/complete`, `/fail`, `/heartbeat` | a complete or a fail adds one audit row |
+| `GET /admin/external-handoffs`, `GET /admin/external-handoffs/{token}` | `state`, `workflow_name`, `execution_id`, `activity_name`, `token`, `shard_id`, `due_before`, `updated_before`, `limit` |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
 | `GET /admin/circuits`, `GET /admin/circuits/{activity_name}` | admin only. See [Circuit and rate-limit routes](#circuit-and-rate-limit-routes) |
@@ -694,6 +698,28 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Activity routes
+
+Each route answers the Postgres body, status codes and texts, and writes
+the Postgres audit row. The Postgres helpers build the activity list and
+the handoff bodies, so a field cannot drift.
+
+- `GET /activities` merges the registered activities with the activity
+  holds. A held name that is not registered still shows.
+- `retry-now` makes a backing-off task claimable now, with its attempt
+  kept. A claimable task is a no-op `202`. Any other state is a `409`.
+- `fail-now` fails a `RUNNING` task once, with a non-retryable
+  `OperatorForceFailed` error. A repeat is a no-op `202`. The drain then
+  finds the task gone and writes no second result.
+- A heartbeat with no `extend_by_secs` extends the deadline by the window
+  that the handoff recorded, as on Postgres.
+- A handoff read names shard `0`. A `shard_id` filter on another shard
+  answers `status: "unavailable"`.
+
+The driver runs one activity body or one command at a time. A fail-now
+thus waits until a body in flight returns, and cannot stop a hung body.
+On Postgres a fail-now from another process stops the wait at once.
 
 ### Reset, fork, rerun and batch routes
 
@@ -1029,9 +1055,10 @@ stay off until #2949. The pages hold no form that writes.
 - A run chain gives each run its execution id as `run_id`. This backend
   has no separate run id. A key with more than 256 runs answers the queried
   run alone, with `head_unknown: true`. Postgres reads the whole chain.
-- The plugin does not serve the external activity routes, such as
-  `/activities/external/{token}/complete`. Call the `SqliteRuntime`
-  methods instead (issue #2607).
+- A fail-now waits for an activity body in flight. The driver runs one
+  body or one command at a time, so a fail-now cannot stop a hung body.
+  It fails a task that another process marked `RUNNING`. See
+  [Activity routes](#activity-routes).
 - A stack lists no external handoff and has no worker id. A task stores no
   attempt start and no heartbeat time, so `start_to_close_deadline`,
   `heartbeat_deadline` and `last_heartbeat_at` are `null`. `scheduled_at`

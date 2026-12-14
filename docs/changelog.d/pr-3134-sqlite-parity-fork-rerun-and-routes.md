@@ -45,3 +45,14 @@ on open. The queue, worker and priority routes now name #2948 in the gap
 list, and `/admin/status` names #2949. Tests: `circuit_rate_parity` in the
 SQLite plugin suite, and the operator pacing tests in `dispatch_rate_limit`
 and `dispatch_circuit_breaker`.
+
+**Activity routes on SQLite (issue #2941).** The SQLite plugin serves the
+activity list and get routes, the external token complete, fail and
+heartbeat routes, the handoff list and get routes, and the retry-now and
+fail-now routes. Each answers the Postgres body, status codes and audit
+row. `SqliteRuntime` gains `retry_activity_now` and `fail_activity_now`.
+A drain finalizes a result only while its claim is current, so a forced
+task gets no second terminal event. The plugin driver runs one body at a
+time, so a fail-now waits for a body in flight. Tests:
+`activity_ops_parity` in the SQLite plugin suite and `activity_ops` in the
+SQLite suite.

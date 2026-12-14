@@ -268,6 +268,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
         .merge(super::pause::routes(flags))
+        .merge(super::activities::routes(flags))
         .merge(super::reset::routes())
         .merge(super::fork_rerun::routes(flags))
         .merge(super::batch::routes(flags))
@@ -413,7 +414,13 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::UpdateHandlerNotFound { .. }
         | SqliteError::ScheduleNotFound(_)
         | SqliteError::CalendarNotFound(_)
+        | SqliteError::ActivityTaskNotFound { .. }
         | SqliteError::UnknownDag(_) => AutumnError::not_found_msg(message),
+        // The Postgres activity routes answer a state conflict as a `400`
+        // body with status `409`.
+        SqliteError::ActivityTaskConflict(_) => {
+            AutumnError::bad_request_msg(message).with_status(StatusCode::CONFLICT)
+        }
         // A paused DAG schedule or a full run limit is a `409` on Postgres.
         SqliteError::AlreadyExists { .. }
         | SqliteError::WorkflowNotRunning { .. }

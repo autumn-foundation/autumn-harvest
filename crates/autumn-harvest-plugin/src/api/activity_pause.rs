@@ -1227,7 +1227,7 @@ fn insert_activity_pause_fields(
 /// So the read fails **closed** with `503` while any shard is unaccounted for, and names those
 /// shards. The `(workflow_name, workflow_id)` resolver applies the same rule for the same reason:
 /// "fail closed with 503 rather than risk a false 404".
-pub(super) fn activity_missing_error(
+pub fn activity_missing_error(
     activity_name: &str,
     status: shard_fanout::FanoutStatus,
     unavailable: &[shard_fanout::UnavailableShard],
@@ -1294,7 +1294,7 @@ pub(super) fn expected_shard_ids(api_state: &HarvestApiState) -> Vec<i32> {
 /// part of the fleet keeps dispatching the very activity the operator believes they stopped. An
 /// activity that is not held reports `null`: there is no hold, so there is no coverage, mirroring
 /// the other null provenance fields.
-pub(super) fn merge_activity_catalog_rows(
+pub fn merge_activity_catalog_rows(
     catalog: &std::collections::BTreeMap<String, ActivityCatalogEntry>,
     rows: Vec<(i32, ::autumn_harvest::activity_pause::PausedActivity)>,
     expected_shards: &[i32],

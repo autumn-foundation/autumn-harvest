@@ -1274,3 +1274,75 @@ async fn an_extension_in_a_pause_is_accepted_as_on_postgres() {
     );
     assert_replays(rt.load_history(exec).unwrap()).await;
 }
+
+#[tokio::test]
+async fn handoffs_filter_by_states_workflow_and_time_bounds() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (_, late) = parked(&mut rt, 300).await;
+    clock.set(T0 + 10);
+    let (_, soon) = parked(&mut rt, 30).await;
+    let other = rt.start_workflow("other_bridge", json!(0)).unwrap();
+    rt.run_until_blocked(other).await.unwrap();
+    clock.set(T0 + 20);
+    assert!(rt.complete_external(soon, json!(1)).unwrap());
+
+    let tokens = |rows: Vec<autumn_harvest_sqlite::ExternalHandoff>| -> Vec<ExternalActivityToken> {
+        rows.into_iter().map(|r| r.token).collect()
+    };
+    let both = rt
+        .list_external_handoffs(
+            &ExternalHandoffFilter::new()
+                .state(ExternalTaskState::Completed)
+                .state(ExternalTaskState::Pending)
+                .workflow_name("bridge"),
+        )
+        .unwrap();
+    assert_eq!(tokens(both), vec![soon, late]);
+
+    let other_rows = rt
+        .list_external_handoffs(&ExternalHandoffFilter::new().workflow_name("other_bridge"))
+        .unwrap();
+    assert_eq!(other_rows.len(), 1);
+    assert_eq!(other_rows[0].activity_name, "other");
+
+    let due = rt
+        .list_external_handoffs(&ExternalHandoffFilter::new().due_before(at(T0 + 60)))
+        .unwrap();
+    assert_eq!(tokens(due), vec![soon]);
+
+    let stale = rt
+        .list_external_handoffs(&ExternalHandoffFilter::new().updated_before(at(T0 + 10)))
+        .unwrap();
+    assert_eq!(stale.len(), 2, "the settle moved the update of one row");
+    assert!(!tokens(stale).contains(&soon));
+}
+
+#[tokio::test]
+async fn a_token_reads_its_state_and_its_recorded_window() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (_, token) = parked(&mut rt, 90).await;
+
+    assert_eq!(
+        rt.external_task_state(token).unwrap(),
+        Some(ExternalTaskState::Pending)
+    );
+    assert_eq!(
+        rt.external_schedule_to_close(token).unwrap(),
+        Duration::from_secs(90)
+    );
+
+    assert!(rt.fail_external(token, "no", false).unwrap());
+    assert_eq!(
+        rt.external_task_state(token).unwrap(),
+        Some(ExternalTaskState::Failed)
+    );
+
+    let unknown = ExternalActivityToken::new();
+    assert_eq!(rt.external_task_state(unknown).unwrap(), None);
+    assert!(matches!(
+        rt.external_schedule_to_close(unknown),
+        Err(SqliteError::ExternalTaskNotFound(t)) if t == unknown
+    ));
+}

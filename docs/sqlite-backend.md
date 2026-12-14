@@ -747,6 +747,37 @@ hold is fleet-wide and `scope_shard_id` is `None`. A run has no task queue
 on this backend, so a queue hold holds activity tasks only. The decision
 cycles of a run on that queue keep going.
 
+### Retry or fail one activity task now
+
+`retry_activity_now` and `fail_activity_now` act on one activity task of a
+run, as the Postgres `force_retry_activity_now` and `force_fail_activity`
+do. The task id is the `task_id` of the `harvest_tasks` row.
+
+```rust
+let retried = rt.retry_activity_now(exec, task_id)?;
+assert!(retried.advanced || retried.already_eligible);
+let failed = rt.fail_activity_now(exec, task_id, Some("downstream is dead"))?;
+assert!(failed.forced || failed.already_forced);
+```
+
+**Retry now.** A `PENDING` task in backoff becomes claimable now. It keeps
+its attempt. A claimable task is a no-op. Any other state returns
+`ActivityTaskConflict`. A task of another run returns
+`ActivityTaskNotFound`.
+
+**Fail now.** A `RUNNING` task gets a non-retryable `ActivityFailed` with
+the `OperatorForceFailed` error type, and its row becomes `FAILED`. The
+next drive gives the failure to the body. A repeat is a no-op. A `PENDING`
+task, a task of an ended run and a task with a result in history return
+`ActivityTaskConflict`. The drain finalizes a result only while its claim
+is current. So a body that returns after a fail-now writes no second
+result.
+
+**The difference from Postgres.** One runtime runs one body at a time, and
+the plugin driver runs one command or one body at a time. So a fail-now
+through the plugin waits until a body in flight returns. It fails a task
+that another process marked `RUNNING`.
+
 ### Reset a run
 
 `reset` forks a run at an event and seals the source. `preview_reset` runs
@@ -1781,8 +1812,12 @@ When a run ends, its `PENDING` tokens become `CANCELLED`. A dispatcher then
 never reads a handoff that no run waits on. This differs from Postgres,
 which leaves such a token `PENDING`.
 
-`HarvestPlugin` on SQLite does not serve the external activity routes.
-Call the runtime methods.
+`HarvestPlugin` on SQLite serves the external activity routes and the
+handoff reads, with the Postgres bodies. `external_task_state` reads the
+state of a token. `external_schedule_to_close` reads the window that a
+heartbeat with no `extend_by_secs` uses. The filter also takes
+several states, a `workflow_name`, `due_before` and `updated_before`, as
+the Postgres operator read does.
 
 ---
 

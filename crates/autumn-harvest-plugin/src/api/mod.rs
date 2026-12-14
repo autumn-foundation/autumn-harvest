@@ -93,10 +93,10 @@ mod workflow_read;
 
 #[cfg(feature = "sqlite")]
 pub(crate) use activity_pause::{
-    ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest,
-    activity_pause_audit_context, local_activity_pause_refusal, resolve_activity_pause_reason,
-    resolve_pause_operator_label, summarise_activity_pause_provenance,
-    summarise_activity_resume_provenance,
+    ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest, activity_missing_error,
+    activity_pause_audit_context, local_activity_pause_refusal, merge_activity_catalog_rows,
+    resolve_activity_pause_reason, resolve_pause_operator_label,
+    summarise_activity_pause_provenance, summarise_activity_resume_provenance,
 };
 pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
 pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
@@ -172,6 +172,12 @@ pub use eligibility::{
 pub(crate) use errors::map_error;
 #[cfg(feature = "sqlite")]
 pub(crate) use errors::quota_exceeded_body;
+#[cfg(feature = "sqlite")]
+pub(crate) use external_activities::parse_external_token;
+#[cfg(feature = "sqlite")]
+pub(crate) use external_handoffs::{
+    one_shard_handoff_detail, one_shard_handoff_list, parse_external_handoff_query,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;
 #[cfg(feature = "sqlite")]
