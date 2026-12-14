@@ -745,6 +745,10 @@ pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
     // from its code value (issue #2390).
     tx.prepare_cached("DELETE FROM harvest_schedule_overrides WHERE workflow_name = ?1")?
         .execute([workflow_name])?;
+    // A new schedule of the name has the same id. On Postgres a new
+    // schedule has a new id, so it shows no backfill.
+    tx.prepare_cached("DELETE FROM harvest_backfill_log WHERE schedule_name = ?1")?
+        .execute([workflow_name])?;
     tx.commit()?;
     if removed == 0 {
         return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));

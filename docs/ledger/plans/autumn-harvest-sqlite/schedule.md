@@ -60,12 +60,13 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_schedule_d
 
 ## `delete`
 
-Statements: 2. Backend: SQLite. Tables with no usable index: none.
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `DELETE FROM harvest_schedule_overrides WHERE workflow_name = ?1` | `harvest_schedule_overrides`: Search on `sqlite_autoindex_harvest_schedule_overrides_1` |
-| 2 | `DELETE FROM harvest_schedules WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `DELETE FROM harvest_backfill_log WHERE schedule_name = ?1` | `harvest_backfill_log`: Search on `idx_harvest_backfill_log_schedule` |
+| 2 | `DELETE FROM harvest_schedule_overrides WHERE workflow_name = ?1` | `harvest_schedule_overrides`: Search on `sqlite_autoindex_harvest_schedule_overrides_1` |
+| 3 | `DELETE FROM harvest_schedules WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `due_names`
 

@@ -44,7 +44,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["write"]
-tables = ["harvest_schedule_overrides", "harvest_schedules"]
+tables = ["harvest_backfill_log", "harvest_schedule_overrides", "harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
