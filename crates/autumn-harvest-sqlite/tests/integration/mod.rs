@@ -7,6 +7,7 @@
 
 mod activity_context;
 mod activity_info_features;
+mod activity_pause;
 mod activity_start_to_close;
 mod admission;
 mod append_only_guard;
@@ -46,6 +47,7 @@ mod payload_caps;
 mod payload_depth;
 mod portable_activity;
 mod portable_fixture;
+mod queue_pause;
 mod race_activities;
 mod race_buffered_signal;
 mod race_fairness;
