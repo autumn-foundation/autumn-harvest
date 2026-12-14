@@ -60,10 +60,11 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 ## `shift_open_work`
 
-Statements: 3. Backend: SQLite. Tables with no usable index: none.
+Statements: 4. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
 | 1 | `UPDATE harvest_tasks SET schedule_to_close_at = MIN(schedule_to_close_at, 9223372036854775807 - ?2) ...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
-| 2 | `UPDATE harvest_external_tasks SET deadline_at = MIN(deadline_at, 9223372036854775807 - ?2) + ?2, upd...` | `harvest_external_tasks`: Search on `idx_harvest_external_tasks_exec` |
-| 3 | `UPDATE harvest_timers SET fire_at = MIN(fire_at, 9223372036854775807 - ?2) + ?2 WHERE exec_id = ?1 A...` | `harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
+| 2 | `UPDATE harvest_tasks SET schedule_to_start_at = MIN(schedule_to_start_at, 9223372036854775807 - MAX(...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+| 3 | `UPDATE harvest_external_tasks SET deadline_at = MIN(deadline_at, 9223372036854775807 - ?2) + ?2, upd...` | `harvest_external_tasks`: Search on `idx_harvest_external_tasks_exec` |
+| 4 | `UPDATE harvest_timers SET fire_at = MIN(fire_at, 9223372036854775807 - ?2) + ?2 WHERE exec_id = ?1 A...` | `harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |

@@ -101,9 +101,13 @@ pub fn set_resumed(conn: &Connection, exec: ExecutionId, span_ms: i64) -> Sqlite
 ///
 /// - Each `PENDING` or `RUNNING` activity task gets a later
 ///   `schedule_to_close_at`, as on Postgres.
-/// - Each `PENDING` task also gets a later `schedule_to_start_at`. Postgres
-///   shifts the start budget of a task that the pause held. On this backend
-///   the pause holds every pending task, because the cycle claims them.
+/// - Each due `PENDING` task gets the start credit of a dispatch hold. On
+///   this backend the pause holds every pending task, because the cycle
+///   claims them. So the credit follows the hold rules: `schedule_to_start_at`
+///   and `run_at` move by `now - MAX(run_at, held_from)`. A task that is not
+///   due does not move. The credit starts from the moved `run_at` of an
+///   overlapping activity or queue hold. So the start deadline never passes
+///   the resume plus the budget.
 /// - Each `PENDING` external task gets a later `deadline_at`, and so does its
 ///   unfired deadline timer.
 ///
@@ -119,13 +123,22 @@ pub fn shift_open_work(
     let id = exec.to_string();
     conn.prepare_cached(
         "UPDATE harvest_tasks \
-         SET schedule_to_close_at = MIN(schedule_to_close_at, 9223372036854775807 - ?2) + ?2, \
-             schedule_to_start_at = CASE WHEN state = 'PENDING' \
-                 THEN MIN(schedule_to_start_at, 9223372036854775807 - ?2) + ?2 \
-                 ELSE schedule_to_start_at END \
+         SET schedule_to_close_at = MIN(schedule_to_close_at, 9223372036854775807 - ?2) + ?2 \
          WHERE exec_id = ?1 AND state IN ('PENDING', 'RUNNING')",
     )?
     .execute(params![id, span_ms])?;
+    // The same credit as a dispatch hold, from the start of the pause. The
+    // `scheduled_at` test reads the first schedule time, as there.
+    conn.prepare_cached(
+        "UPDATE harvest_tasks \
+         SET schedule_to_start_at = MIN(schedule_to_start_at, 9223372036854775807 - MAX(0, \
+                 ?3 - CASE WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END)) \
+                 + MAX(0, ?3 - CASE WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END), \
+             run_at = run_at + MAX(0, \
+                 ?3 - CASE WHEN scheduled_at < ?2 THEN MAX(run_at, ?2) ELSE run_at END) \
+         WHERE exec_id = ?1 AND state = 'PENDING' AND run_at <= ?3",
+    )?
+    .execute(params![id, now_ms.saturating_sub(span_ms), now_ms])?;
     conn.prepare_cached(
         "UPDATE harvest_external_tasks \
          SET deadline_at = MIN(deadline_at, 9223372036854775807 - ?2) + ?2, updated_at = ?3 \

@@ -621,10 +621,12 @@ run with a pending cancel returns `PauseRefused`. An unknown id returns
 
 **Resume.** A resume appends `WorkflowExecutionResumed` and moves the run
 back to `RUNNING`. It shifts the open deadlines by the pause span: the run
-deadline, the `schedule_to_close` and `schedule_to_start` deadlines of an
-open task, and the deadline of a pending external activity. The shift has
-the Postgres bound of 100 years. A resume of a run that is not paused
-changes nothing and returns `newly_resumed = false`.
+deadline, the `schedule_to_close` deadline of an open task, and the
+deadline of a pending external activity. The shift has the Postgres bound
+of 100 years. The pause held each pending task, so the start budget gets
+the credit of an activity or queue hold, and `run_at` moves with it. A
+task that is not due yet does not move. A resume of a run that is not
+paused changes nothing and returns `newly_resumed = false`.
 
 **A paused run:**
 
