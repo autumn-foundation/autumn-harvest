@@ -16,14 +16,6 @@ tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
-["calendar"]
-driver = "per_tick"
-backend = ["sqlite"]
-kind = ["read"]
-tables = ["harvest_calendar_exclusions"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
-
 ["cleanup_targets"]
 driver = "per_tick"
 backend = ["sqlite"]

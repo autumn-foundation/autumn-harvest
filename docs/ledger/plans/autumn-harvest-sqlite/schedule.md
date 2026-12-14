@@ -34,14 +34,6 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND auto_paused_at IS NULL AND exha...` | `harvest_schedules`: full scan of index `sqlite_autoindex_harvest_schedules_1` |
 
-## `calendar`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT excluded_date FROM harvest_calendar_exclusions WHERE calendar_name = ?1 ORDER BY excluded...` | `harvest_calendar_exclusions`: Search on `sqlite_autoindex_harvest_calendar_exclusions_1` |
-
 ## `cleanup_targets`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

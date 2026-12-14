@@ -1326,21 +1326,9 @@ pub fn record_catchup_drops(
 /// The exclusions of the calendar `name`. An unknown calendar excludes
 /// nothing, as on Postgres.
 pub fn calendar(conn: &Connection, name: &str) -> SqliteResult<crate::schedule_tick::Calendar> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT excluded_date FROM harvest_calendar_exclusions WHERE calendar_name = ?1 \
-         ORDER BY excluded_date",
-    )?;
-    let mut excluded = Vec::new();
-    for date in stmt.query_map([name], |row| row.get::<_, String>(0))? {
-        excluded.push(
-            date?
-                .parse::<jiff::civil::Date>()
-                .map_err(|_| SqliteError::corrupt("harvest_calendar_exclusions.excluded_date"))?,
-        );
-    }
     Ok(crate::schedule_tick::Calendar {
         name: name.to_string(),
-        excluded,
+        excluded: crate::calendar::load_exclusions_for_calendar(conn, name)?,
         weekends: autumn_harvest::calendar::calendar_excludes_weekends(name),
     })
 }
