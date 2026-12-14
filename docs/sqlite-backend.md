@@ -626,7 +626,9 @@ deadline of a pending external activity. The shift has the Postgres bound
 of 100 years. The pause held each pending task, so the start budget gets
 the credit of an activity or queue hold, and `run_at` moves with it. A
 task with no start deadline yet keeps the credit for its first claim. A
-task that is not due yet does not move. A resume of a run that is not
+task with no total deadline yet keeps the pause span the same way, because
+Postgres sets that deadline at the schedule and shifts it. A task that is
+not due yet does not move. A resume of a run that is not
 paused changes nothing and returns `newly_resumed = false`.
 
 **A paused run:**
