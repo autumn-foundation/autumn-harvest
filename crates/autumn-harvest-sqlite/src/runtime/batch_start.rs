@@ -70,13 +70,14 @@ enum ItemOutcome {
     Deferred,
 }
 
-/// A prepared item of an atomic batch.
+/// An item that passed its checks, ready for its start transaction.
 struct Prepared {
-    index: usize,
-    workflow_id: String,
     input: Value,
     options: StartOptions,
     config: RunConfig,
+    /// The start time of the run, in epoch milliseconds. The config counts
+    /// its deadlines from it.
+    now: i64,
 }
 
 /// A rejected item.
@@ -122,36 +123,32 @@ fn item_options(item: &BatchStartItem, workflow_id: &str) -> SqliteResult<StartO
     Ok(options)
 }
 
-/// Start one item inside `tx` under `AllowDuplicate`. A fresh run of a
-/// debounced type is refused with the Postgres text, and the caller drops
-/// `tx`.
-#[allow(clippy::too_many_arguments)]
+/// Start one prepared item inside `tx` under `AllowDuplicate`. A fresh run
+/// of a debounced type is refused with the Postgres text, and the caller
+/// drops `tx`.
 fn start_item_in_tx(
     tx: &Connection,
     policy: Option<&WorkflowPolicy>,
     workflow_name: &str,
     workflow_id: &str,
-    input: Value,
-    options: &StartOptions,
-    config: &RunConfig,
-    now: i64,
+    item: Prepared,
 ) -> SqliteResult<StartOutcome> {
-    let debounced = policy.is_some_and(|p| p.admission.resolves_debounce(&input));
-    let fields = RunFields {
-        memo: None,
-        search_attrs: (!options.search_attributes.is_empty()).then_some(&options.search_attributes),
-    };
+    let debounced = policy.is_some_and(|p| p.admission.resolves_debounce(&item.input));
+    let attrs = &item.options.search_attributes;
     let outcome = start_in_tx(
         tx,
         workflow_name,
         Some(workflow_id),
-        input,
+        item.input,
         WorkflowIdReusePolicy::AllowDuplicate,
         StartMatrix::Plain,
         FreshRun {
-            config,
-            started_at: now,
-            fields,
+            config: &item.config,
+            started_at: item.now,
+            fields: RunFields {
+                memo: None,
+                search_attrs: (!attrs.is_empty()).then_some(attrs),
+            },
             input_check: None,
             admission: policy.map(|p| &p.admission),
         },
@@ -301,16 +298,16 @@ impl SqliteRuntime {
         workflow_id: &str,
     ) -> SqliteResult<ItemOutcome> {
         let name = item.workflow_name.as_str();
-        let input = item.input.clone().unwrap_or(Value::Null);
-        let options = item_options(item, workflow_id)?;
+        let input = item.input.as_ref().unwrap_or(&Value::Null);
         let admission = self.workflow_policies.get(name).map(|p| &p.admission);
-        if admission.is_some_and(|p| p.resolves_throttle(&input)) {
-            if admission.is_some_and(|p| p.resolves_debounce(&input)) {
+        if admission.is_some_and(|p| p.resolves_throttle(input)) {
+            if admission.is_some_and(|p| p.resolves_debounce(input)) {
                 return Err(SqliteError::InvalidBatch(
                     "start throttle is mutually exclusive with debounce".to_string(),
                 ));
             }
-            return match self.admit_start(name, input, options)? {
+            let options = item_options(item, workflow_id)?;
+            return match self.admit_start(name, input.clone(), options)? {
                 Admission::Started(outcome) => {
                     if outcome.created {
                         batch::stamp_batch_source(&self.conn, outcome.exec_id)?;
@@ -322,18 +319,14 @@ impl SqliteRuntime {
                 }
             };
         }
-        let prepared = self.prepare_batch_item(0, workflow_id, input, options, name)?;
-        let now = (self.now_fn)().as_millisecond();
+        let prepared = self.prepare_batch_item(item, workflow_id)?;
         let tx = self.conn.transaction()?;
         let outcome = start_item_in_tx(
             &tx,
             self.workflow_policies.get(name),
             name,
             workflow_id,
-            prepared.input,
-            &prepared.options,
-            &prepared.config,
-            now,
+            prepared,
         )?;
         tx.commit()?;
         // A start can seal an overdue prior, and its cascade can seal
@@ -343,27 +336,26 @@ impl SqliteRuntime {
     }
 
     /// The checks of one item before its transaction: the options, the
-    /// input cap and the seal of an overdue prior. Returns the run config.
+    /// input cap and the seal of an overdue prior.
     fn prepare_batch_item(
         &mut self,
-        index: usize,
+        item: &BatchStartItem,
         workflow_id: &str,
-        input: Value,
-        options: StartOptions,
-        workflow_name: &str,
     ) -> SqliteResult<Prepared> {
-        self.check_start(workflow_name, &input)?;
+        let name = item.workflow_name.as_str();
+        let input = item.input.clone().unwrap_or(Value::Null);
+        let options = item_options(item, workflow_id)?;
+        self.check_start(name, &input)?;
         if !workflow_id.trim().is_empty() {
-            self.seal_key_if_overdue(workflow_name, workflow_id)?;
+            self.seal_key_if_overdue(name, workflow_id)?;
         }
         let now = (self.now_fn)().as_millisecond();
-        let config = self.start_config(workflow_name, now)?;
+        let config = self.start_config(name, now)?;
         Ok(Prepared {
-            index,
-            workflow_id: workflow_id.to_string(),
             input,
             options,
             config,
+            now,
         })
     }
 
@@ -385,37 +377,28 @@ impl SqliteRuntime {
             };
         let mut prepared = Vec::with_capacity(planned.len());
         for (index, workflow_id) in planned {
-            let item = &items[index];
-            let input = item.input.clone().unwrap_or(Value::Null);
-            let item_prepared = item_options(item, &workflow_id).and_then(|options| {
-                self.prepare_batch_item(index, &workflow_id, input, options, &item.workflow_name)
-            });
-            match item_prepared {
-                Ok(item_prepared) => prepared.push(item_prepared),
+            match self.prepare_batch_item(&items[index], &workflow_id) {
+                Ok(item) => prepared.push((index, workflow_id, item)),
                 Err(error) => return Ok(aborted(index, &workflow_id, &error)),
             }
         }
-        let now = (self.now_fn)().as_millisecond();
         let mut results = Vec::with_capacity(prepared.len());
         let tx = self.conn.transaction()?;
-        for item in prepared {
-            let name = items[item.index].workflow_name.as_str();
+        for (index, workflow_id, item) in prepared {
+            let name = items[index].workflow_name.as_str();
             let started = start_item_in_tx(
                 &tx,
                 self.workflow_policies.get(name),
                 name,
-                &item.workflow_id,
-                item.input,
-                &item.options,
-                &item.config,
-                now,
+                &workflow_id,
+                item,
             );
             // Each return before the commit drops `tx`, so it rolls back
             // each earlier item.
             match started {
                 Ok(outcome) if outcome.created => results.push(BatchStartItemResult {
-                    index: item.index,
-                    workflow_id: Some(item.workflow_id),
+                    index,
+                    workflow_id: Some(workflow_id),
                     status: BatchStartItemStatus::Started,
                     execution_id: Some(outcome.exec_id.to_string()),
                     error: None,
@@ -425,12 +408,12 @@ impl SqliteRuntime {
                         message: format!(
                             "atomic batch aborted: item {} has an existing execution for \
                              workflow_id '{}'",
-                            item.index, item.workflow_id
+                            index, workflow_id
                         ),
-                        rejected: vec![duplicate(item.index, &item.workflow_id, outcome.exec_id)],
+                        rejected: vec![duplicate(index, &workflow_id, outcome.exec_id)],
                     });
                 }
-                Err(error) => return Ok(aborted(item.index, &item.workflow_id, &error)),
+                Err(error) => return Ok(aborted(index, &workflow_id, &error)),
             }
         }
         tx.commit()?;
