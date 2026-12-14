@@ -45,6 +45,7 @@ impl From<StartOptions> for StoredOptions {
             memo: options.memo,
             search_attributes: options.search_attributes,
             schedule: None,
+            batch: false,
         }
     }
 }
@@ -94,6 +95,9 @@ fn start_held(
         && let Some(schedule) = &options.schedule
     {
         store::set_schedule_name(tx, outcome.exec_id, schedule)?;
+    }
+    if outcome.created && options.batch {
+        crate::batch::stamp_batch_source(tx, outcome.exec_id)?;
     }
     Ok(outcome)
 }
@@ -159,6 +163,29 @@ impl SqliteRuntime {
         input: Value,
         options: StartOptions,
     ) -> SqliteResult<Admission> {
+        self.admit(workflow_name, input, options, false)
+    }
+
+    /// Admit a start of a batch item. A start that a throttle holds keeps
+    /// the batch source for its fire.
+    pub(crate) fn admit_batch_start(
+        &mut self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+    ) -> SqliteResult<Admission> {
+        self.admit(workflow_name, input, options, true)
+    }
+
+    /// The admission of [`admit_start`](Self::admit_start). `batch` marks
+    /// a batch item.
+    fn admit(
+        &mut self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+        batch: bool,
+    ) -> SqliteResult<Admission> {
         self.check_registered(workflow_name)?;
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
@@ -189,7 +216,7 @@ impl SqliteRuntime {
             return self.admit_batched(workflow_name, input, options, key, batch, now);
         }
         if let (Some(throttle), Some(key)) = (policy.throttle, throttle_key) {
-            return self.admit_throttled(workflow_name, input, options, &key, throttle, now);
+            return self.admit_throttled(workflow_name, input, options, &key, throttle, now, batch);
         }
         self.start_now(workflow_name, input, options)
             .map(Admission::Started)
@@ -368,6 +395,7 @@ impl SqliteRuntime {
     /// The first is `AllowDuplicate` or `RejectDuplicate` with an open run of
     /// its id. The second is `AllowDuplicateFailedOnly` with an open run that
     /// did not fail. A `TerminateIfRunning` start always takes a token.
+    #[allow(clippy::too_many_arguments)]
     fn admit_throttled(
         &mut self,
         workflow_name: &str,
@@ -376,6 +404,7 @@ impl SqliteRuntime {
         key: &str,
         policy: ThrottlePolicy,
         now: i64,
+        batch: bool,
     ) -> SqliteResult<Admission> {
         if let Some(id) = options
             .workflow_id
@@ -407,7 +436,10 @@ impl SqliteRuntime {
         }
         let expires_at =
             autumn_harvest::throttle::compute_expiry(millis(now), policy.schedule_to_start);
-        let stored = StoredOptions::from(options);
+        let stored = StoredOptions {
+            batch,
+            ..StoredOptions::from(options)
+        };
         let held = throttle::hold(
             &tx,
             &HeldStart {
