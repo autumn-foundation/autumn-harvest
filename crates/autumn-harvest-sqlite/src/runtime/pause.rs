@@ -317,6 +317,23 @@ impl SqliteRuntime {
         }
     }
 
+    /// The deadline shift that a resume of `exec` at `now` epoch
+    /// milliseconds gives, in milliseconds. It is zero unless the run is
+    /// paused.
+    ///
+    /// A deadline check in a pause adds this shift. So a check before the
+    /// resume and a check after it give the same answer.
+    pub(super) fn pending_pause_shift_ms(&self, exec: ExecutionId, now: i64) -> SqliteResult<i64> {
+        let row = stored::pause_row(&self.conn, exec)?;
+        if row.state != PAUSED_STATE {
+            return Ok(0);
+        }
+        Ok(shift_millis(pause_span_micros(
+            row.paused_at,
+            now.saturating_mul(1000),
+        )))
+    }
+
     /// Resume `exec` if its pause has passed the ceiling at `now` epoch
     /// milliseconds. Returns `true` when it resumed the run.
     pub(super) fn resume_if_expired(&mut self, exec: ExecutionId, now: i64) -> SqliteResult<bool> {

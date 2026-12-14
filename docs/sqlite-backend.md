@@ -634,6 +634,10 @@ changes nothing and returns `newly_resumed = false`.
 - accepts `cancel` and `terminate`. A cancel seals the run `CANCELLED` at
   once, because the body cannot run its cleanup. Both clear the pause.
 - does not time out. Its deadline moves on at the resume.
+- takes `complete_external`, `fail_external` and
+  `extend_external_deadline`, as on Postgres. The deadline check of each
+  one adds the shift that a resume then gives. So paused time never times
+  out a token.
 - keeps its `workflow_id`, and counts toward its quota, its
   `max_active_runs` and its schedule limit.
 - keeps a parent waiting, and takes a parent-close cascade.
