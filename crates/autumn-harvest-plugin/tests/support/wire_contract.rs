@@ -528,3 +528,185 @@ pub fn history_export_shape(body: &Value, events: usize) {
         "{body}"
     );
 }
+
+// ── Pause routes ─────────────────────────────────────────────────────────────
+
+/// The keys of `body` are exactly `fields`, in any order.
+fn has_exactly(body: &Value, fields: &[&str]) {
+    let mut got = keys(body);
+    got.sort_unstable();
+    let mut want = fields.to_vec();
+    want.sort_unstable();
+    assert_eq!(got, want, "{body}");
+}
+
+/// `POST /workflows/{id}/pause`: the run state and the pause provenance.
+pub fn pause_workflow_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "execution_id",
+            "state",
+            "reason",
+            "actor",
+            "newly_paused",
+            "paused_at",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["state"], "PAUSED", "{body}");
+    assert!(body["newly_paused"].is_boolean(), "{body}");
+    assert!(body["actor"].is_string(), "{body}");
+    assert!(body["paused_at"].is_string(), "an RFC 3339 time: {body}");
+}
+
+/// `POST /workflows/{id}/resume`: the run state and the paused seconds.
+pub fn resume_workflow_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "execution_id",
+            "state",
+            "actor",
+            "pause_duration_secs",
+            "newly_resumed",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(body["pause_duration_secs"].is_f64(), "{body}");
+    assert!(body["newly_resumed"].is_boolean(), "{body}");
+}
+
+/// The fields of one shard of a pause answer.
+const PAUSE_SHARD_FIELDS: &[&str] = &[
+    "shard_id",
+    "newly_paused",
+    "reason",
+    "paused_by",
+    "paused_at",
+    "scope_shard_id",
+    "held_task_count",
+];
+
+/// The fields of one shard of a resume answer.
+const RESUME_SHARD_FIELDS: &[&str] = &[
+    "shard_id",
+    "newly_resumed",
+    "released_task_count",
+    "paused_duration_secs",
+    "released_reason",
+    "released_paused_by",
+];
+
+/// A complete pause answer of a queue or an activity type. `name` is the
+/// key that names the target.
+fn hold_pause_shape(body: &Value, name: &str) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "status",
+            name,
+            "newly_paused",
+            "reason",
+            "paused_by",
+            "paused_at",
+            "scope_shard_id",
+            "held_task_count",
+            "provenance_uniform",
+            "shards",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["status"], "complete", "{body}");
+    assert!(body["held_task_count"].is_i64(), "{body}");
+    assert!(body["paused_at"].is_string(), "{body}");
+    let shards = body["shards"].as_array().expect("shards");
+    assert!(!shards.is_empty(), "{body}");
+    for shard in shards {
+        has_exactly(shard, PAUSE_SHARD_FIELDS);
+    }
+}
+
+/// A complete resume answer of a queue or an activity type.
+fn hold_resume_shape(body: &Value, name: &str) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "status",
+            name,
+            "newly_resumed",
+            "released_task_count",
+            "paused_duration_secs",
+            "released_reason",
+            "released_paused_by",
+            "provenance_uniform",
+            "shards",
+        ],
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["status"], "complete", "{body}");
+    assert!(body["released_task_count"].is_i64(), "{body}");
+    assert!(body["paused_duration_secs"].is_i64(), "{body}");
+    for shard in body["shards"].as_array().expect("shards") {
+        has_exactly(shard, RESUME_SHARD_FIELDS);
+    }
+}
+
+/// `POST /admin/queues/{queue_name}/pause`.
+pub fn queue_pause_shape(body: &Value) {
+    hold_pause_shape(body, "queue_name");
+}
+
+/// `POST /admin/queues/{queue_name}/resume`.
+pub fn queue_resume_shape(body: &Value) {
+    hold_resume_shape(body, "queue_name");
+}
+
+/// `POST /activities/{activity_name}/pause`.
+pub fn activity_pause_shape(body: &Value) {
+    hold_pause_shape(body, "activity_name");
+}
+
+/// `POST /activities/{activity_name}/resume`.
+pub fn activity_resume_shape(body: &Value) {
+    hold_resume_shape(body, "activity_name");
+}
+
+/// `GET /admin/queues/paused`: one merged entry per held queue.
+pub fn paused_queues_shape(body: &Value) {
+    has_exactly(body, &["paused_queues", "status", "unavailable_shards"]);
+    is_complete(body);
+    for entry in body["paused_queues"].as_array().expect("paused_queues") {
+        has_exactly(
+            entry,
+            &[
+                "queue_name",
+                "reason",
+                "paused_by",
+                "paused_at",
+                "scope_shard_id",
+                "effective_scope",
+                "held_task_count",
+                "provenance_uniform",
+                "shards",
+            ],
+        );
+        for shard in entry["shards"].as_array().expect("shards") {
+            has_exactly(
+                shard,
+                &[
+                    "shard_id",
+                    "reason",
+                    "paused_by",
+                    "paused_at",
+                    "scope_shard_id",
+                    "held_task_count",
+                ],
+            );
+        }
+    }
+}

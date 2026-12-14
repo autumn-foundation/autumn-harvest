@@ -73,6 +73,9 @@ mod route_parity;
 #[path = "sqlite_plugin/builtin_undo.rs"]
 mod builtin_undo;
 
+#[path = "sqlite_plugin/pause_parity.rs"]
+mod pause_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
