@@ -100,7 +100,9 @@ pub fn set_resumed(conn: &Connection, exec: ExecutionId, span_ms: i64) -> Sqlite
 /// transaction.
 ///
 /// - Each `PENDING` or `RUNNING` activity task gets a later
-///   `schedule_to_close_at`, as on Postgres.
+///   `schedule_to_close_at`, as on Postgres. A task with no total deadline
+///   yet keeps the span in `close_credit_ms`, and its first claim adds it.
+///   Postgres sets that deadline at the schedule, so its shift covers it.
 /// - Each due `PENDING` task gets the start credit of a dispatch hold. On
 ///   this backend the pause holds every pending task, because the cycle
 ///   claims them. So the credit follows the hold rules: `schedule_to_start_at`
@@ -124,7 +126,10 @@ pub fn shift_open_work(
     let id = exec.to_string();
     conn.prepare_cached(
         "UPDATE harvest_tasks \
-         SET schedule_to_close_at = MIN(schedule_to_close_at, 9223372036854775807 - ?2) + ?2 \
+         SET schedule_to_close_at = MIN(schedule_to_close_at, 9223372036854775807 - ?2) + ?2, \
+             close_credit_ms = CASE WHEN defaults_frozen = 0 AND schedule_to_close_at IS NULL \
+                 THEN MIN(close_credit_ms, 9223372036854775807 - ?2) + ?2 \
+                 ELSE close_credit_ms END \
          WHERE exec_id = ?1 AND state IN ('PENDING', 'RUNNING')",
     )?
     .execute(params![id, span_ms])?;

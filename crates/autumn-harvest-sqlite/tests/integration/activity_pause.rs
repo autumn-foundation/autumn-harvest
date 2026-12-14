@@ -492,7 +492,7 @@ async fn late_close_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> 
 }
 
 /// A workflow pause does not charge a total deadline that is not set yet.
-/// The task is scheduled at `T0` with no body, the run is paused from 1 s to
+/// The task is scheduled at `T0` with no body. The run is paused from 1 s to
 /// 101 s, and the body is registered after the resume. The first claim sets
 /// the deadline from the schedule time plus the pause span, so 9 s remain.
 #[tokio::test]

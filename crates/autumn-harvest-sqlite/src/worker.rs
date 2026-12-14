@@ -1153,8 +1153,11 @@ fn freeze_defaults_at_claim(
             .start_to_close
             .map(crate::runtime::duration_to_millis_saturating);
     }
+    // A workflow pause before this claim credited its span, as the shift on
+    // Postgres moves a deadline set at the schedule.
     task.schedule_to_close_at = spec.schedule_to_close.map(|d| {
         task.scheduled_at
+            .saturating_add(task.close_credit_ms)
             .saturating_add(crate::runtime::duration_to_millis_saturating(d))
     });
     // The command override's cap (stored as `task.max_attempts`) wins over
@@ -2546,6 +2549,7 @@ mod tests {
             schedule_to_start_at: None,
             reclaims: 0,
             start_credit_ms: 0,
+            close_credit_ms: 0,
             dispatch: crate::dispatch::TaskDispatch::default(),
             held: false,
         }

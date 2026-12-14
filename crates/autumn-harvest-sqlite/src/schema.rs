@@ -349,9 +349,12 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
                                            -- `required_capabilities`. A claim then skips
                                            -- the row until its start or close deadline.
                                            -- A change of labels clears it.
-    start_credit_ms INTEGER NOT NULL DEFAULT 0 -- The hold time that a resume credits to a
+    start_credit_ms INTEGER NOT NULL DEFAULT 0, -- The hold time that a resume credits to a
                                            -- start budget that is not set yet. The first
                                            -- claim adds it to the start deadline.
+    close_credit_ms INTEGER NOT NULL DEFAULT 0 -- The pause span that a workflow resume
+                                           -- credits to a total deadline that is not set
+                                           -- yet. The first claim adds it to that deadline.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -1190,6 +1193,7 @@ fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
         ("required_capabilities", "TEXT"),
         ("parked", "INTEGER NOT NULL DEFAULT 0"),
         ("start_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("close_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         add_column_if_absent(
             conn,
@@ -1504,16 +1508,18 @@ mod tests {
         assert!(column_exists(&conn, "harvest_executions", "cancel_from_seq").unwrap());
     }
 
-    // An old `harvest_tasks` gets `start_credit_ms`, and an old row reads 0.
+    // An old `harvest_tasks` gets the two credit columns.
     #[test]
-    fn migrate_adds_the_start_credit_column() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.execute_batch("ALTER TABLE harvest_tasks DROP COLUMN start_credit_ms")
-            .unwrap();
-        assert!(!column_exists(&conn, "harvest_tasks", "start_credit_ms").unwrap());
-        migrate(&conn).unwrap();
-        assert!(column_exists(&conn, "harvest_tasks", "start_credit_ms").unwrap());
+    fn migrate_adds_the_credit_columns() {
+        for column in ["start_credit_ms", "close_credit_ms"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(&format!("ALTER TABLE harvest_tasks DROP COLUMN {column}"))
+                .unwrap();
+            assert!(!column_exists(&conn, "harvest_tasks", column).unwrap());
+            migrate(&conn).unwrap();
+            assert!(column_exists(&conn, "harvest_tasks", column).unwrap());
+        }
     }
 
     // Issue #2390: an old `harvest_schedules` gets `code_json`. The old row
