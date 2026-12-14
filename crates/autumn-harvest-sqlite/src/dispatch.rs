@@ -461,7 +461,7 @@ pub fn take_token(
 
 /// The timestamp of the epoch millisecond `ms`. An out-of-range value
 /// saturates.
-fn millis(ms: i64) -> Timestamp {
+pub fn millis(ms: i64) -> Timestamp {
     Timestamp::from_millisecond(ms).unwrap_or(if ms < 0 {
         Timestamp::MIN
     } else {

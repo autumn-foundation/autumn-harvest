@@ -3,6 +3,7 @@
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
 
+use crate::dispatch::millis;
 use crate::error::SqliteResult;
 
 /// One token bucket, as `GET /admin/rate-limits` lists it.
@@ -195,14 +196,4 @@ pub fn wake_waiting(conn: &Connection, key: &str, now: i64) -> SqliteResult<usiz
              WHERE state = 'PENDING' AND rate_limit_key = ?1 AND run_at > ?2 AND attempt = 0",
         )?
         .execute(params![key, now])?)
-}
-
-/// The timestamp of the epoch millisecond `ms`. An out-of-range value
-/// saturates.
-fn millis(ms: i64) -> Timestamp {
-    Timestamp::from_millisecond(ms).unwrap_or(if ms < 0 {
-        Timestamp::MIN
-    } else {
-        Timestamp::MAX
-    })
 }
