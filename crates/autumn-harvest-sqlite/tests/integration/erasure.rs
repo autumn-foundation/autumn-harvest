@@ -1,0 +1,529 @@
+//! PII erasure of a terminal run on the `SQLite` backend.
+//!
+//! Each test mirrors a Postgres test of `erase_payloads_integration.rs`,
+//! `legal_hold_tests.rs`, `workflow_logs_tests.rs`, `llm_ledger_tests.rs` or
+//! `entity_state_db_tests.rs`. An erasure tombstones each payload field of the
+//! stored events. It keeps the event type, the order and the count. It also
+//! scrubs the run row and the signals, and deletes the log lines and the
+//! ledger rows. Each history replays on the core `WorkflowReplayer` before
+//! its erasure.
+
+// A `#[workflow]` must be `async`, even when its body has no `.await`.
+#![allow(clippy::unused_async)]
+// The `#[workflow]` macro reads the unused `_n` input through its expansion.
+#![allow(clippy::used_underscore_binding)]
+
+use autumn_harvest::ParentClosePolicy;
+use autumn_harvest::context::WorkflowLogPolicy;
+use autumn_harvest::llm_ledger::LlmCall;
+use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest_sqlite::{RunState, SqliteError, SqliteRuntime};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+
+/// The personal data of each run in this file.
+const PII: &str = "alice@example.com";
+
+/// Copies its input, and records one LLM call.
+#[activity]
+async fn copy_pii(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    ctx.record_llm_call(LlmCall::new("erase-model", 3, 4))?;
+    Ok(json!({ "copied": input }))
+}
+
+/// Logs the input, copies it in an activity, waits for `go` and returns
+/// both payloads.
+#[workflow]
+async fn pii_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.log_info(&format!("charged {}", input["email"]));
+    let copied: Value = ctx
+        .execute_activity(&copy_pii_info(), input.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let pin = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(json!({ "copied": copied, "pin": pin }))
+}
+
+/// Completes at once with its input.
+#[workflow]
+async fn child_wf(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Waits for `go`, so it stays `RUNNING`.
+#[workflow]
+async fn waiting_child(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// Awaits one `child_wf` with its input.
+#[workflow]
+async fn parent_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let child = ctx
+        .spawn_child_workflow_raw("child_wf", input.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "child": child }))
+}
+
+/// Starts one detached `waiting_child` and completes.
+#[workflow]
+async fn detached_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_detached_raw("waiting_child", input, ParentClosePolicy::Abandon)
+        .map_err(|e| e.to_string())?;
+    Ok(json!("spawned"))
+}
+
+fn runtime(path: &std::path::Path) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    rt.register_workflow(&pii_wf_info());
+    rt.register_workflow(&child_wf_info());
+    rt.register_workflow(&waiting_child_info());
+    rt.register_workflow(&parent_wf_info());
+    rt.register_workflow(&detached_parent_info());
+    rt.register_activity(&copy_pii_info());
+    rt.set_workflow_log_policy(Some(WorkflowLogPolicy::new()));
+    rt
+}
+
+fn input() -> Value {
+    json!({ "email": PII })
+}
+
+/// Start a `pii_wf` run and drive it to its end. The history replays.
+async fn completed_pii_run(rt: &mut SqliteRuntime) -> ExecutionId {
+    let exec = rt.start_workflow("pii_wf", input()).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    rt.send_signal(exec, "go", json!({ "pin": PII })).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let report = WorkflowReplayer::new()
+        .register_fn("pii_wf", pii_wf_info().handler)
+        .replay_from_events(rt.load_history(exec).unwrap())
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+    exec
+}
+
+/// Start `workflow` and drive it, and each child it awaits, to the end.
+async fn completed(rt: &mut SqliteRuntime, workflow: &str) -> ExecutionId {
+    let exec = rt.start_workflow(workflow, input()).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    exec
+}
+
+/// The single child of `parent`.
+fn only_child(rt: &SqliteRuntime, parent: ExecutionId) -> ExecutionId {
+    let children: Vec<ExecutionId> = rt
+        .load_history(parent)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            WorkflowEvent::ChildWorkflowStarted { child_id, .. }
+            | WorkflowEvent::ChildWorkflowSpawnedDetached { child_id, .. } => Some(*child_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(children.len(), 1, "{children:?}");
+    children[0]
+}
+
+/// The count of rows of `sql` with `exec` bound to `?1`.
+fn count(path: &std::path::Path, sql: &str, exec: ExecutionId) -> i64 {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(sql, [exec.to_string()], |r| r.get(0))
+        .unwrap()
+}
+
+/// Whether [`PII`] is in any stored row of `exec` in `table`.
+fn pii_in(path: &std::path::Path, table: &str, exec: ExecutionId) -> bool {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = raw
+        .prepare(&format!("SELECT * FROM {table} WHERE exec_id = ?1"))
+        .unwrap();
+    let width = stmt.column_count();
+    let mut rows = stmt.query([exec.to_string()]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        for i in 0..width {
+            let cell: rusqlite::types::Value = row.get(i).unwrap();
+            if let rusqlite::types::Value::Text(text) = cell
+                && text.contains(PII)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The count of events of `exec` whose input is the erasure tombstone.
+fn tombstoned_inputs(path: &std::path::Path, exec: ExecutionId) -> i64 {
+    count(
+        path,
+        "SELECT count(*) FROM harvest_events WHERE exec_id = ?1 \
+         AND json_extract(event_json, '$.data.input._harvest_erased') = 1",
+        exec,
+    )
+}
+
+fn hold_refusal(exec: ExecutionId, reason: &str) -> String {
+    format!(
+        "invalid configuration: workflow execution {exec} is under legal hold \
+         (reason: {reason}); payload erasure rejected until the hold is released"
+    )
+}
+
+// ── The scope of one erasure ─────────────────────────────────────────────────
+
+/// Mirrors `erase_tombstones_pii_in_events_row_and_signals`. No PII stays in
+/// the events, the run row or the signals. The events and the run row stay.
+#[tokio::test]
+async fn erase_tombstones_pii_in_events_row_and_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("erase.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let events_before = rt.load_history(exec).unwrap().len();
+    for table in ["harvest_events", "harvest_executions", "harvest_signals"] {
+        assert!(
+            pii_in(&path, table, exec),
+            "the fixture stores PII in {table}"
+        );
+    }
+
+    let outcome = rt
+        .erase_workflow_payloads(exec, "GDPR Art. 17 DSR-001")
+        .unwrap();
+
+    assert!(outcome.fields_tombstoned > 0, "{outcome:?}");
+    assert!(outcome.events_scrubbed > 0, "{outcome:?}");
+    assert!(outcome.execution_row_scrubbed, "{outcome:?}");
+    assert_eq!(outcome.signals_scrubbed, 1, "{outcome:?}");
+    assert_eq!(outcome.execution_id, exec.to_string());
+    for table in [
+        "harvest_events",
+        "harvest_executions",
+        "harvest_signals",
+        "harvest_tasks",
+        "harvest_activity_attempts",
+        "harvest_workflow_logs",
+    ] {
+        assert!(
+            !pii_in(&path, table, exec),
+            "PII must not survive in {table}"
+        );
+    }
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(history.len(), events_before, "each event row stays");
+    assert!(
+        serde_json::to_string(&history)
+            .unwrap()
+            .contains("_harvest_erased"),
+        "the history reads the tombstone"
+    );
+}
+
+/// Mirrors `erase_workflow_payloads_deletes_logs_and_reports_the_count`.
+#[tokio::test]
+async fn erase_deletes_logs_and_reports_the_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logs.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let sql = "SELECT count(*) FROM harvest_workflow_logs WHERE exec_id = ?1";
+    let lines = count(&path, sql, exec);
+    assert!(lines > 0, "the run logs a line");
+
+    let outcome = rt.erase_workflow_payloads(exec, "gdpr-req-1").unwrap();
+
+    assert_eq!(
+        i64::try_from(outcome.logs_deleted).unwrap(),
+        lines,
+        "{outcome:?}"
+    );
+    assert_eq!(count(&path, sql, exec), 0, "the log lines go");
+}
+
+/// Mirrors `an_erase_deletes_the_ledger_rows_of_the_run`.
+#[tokio::test]
+async fn an_erase_deletes_the_ledger_rows_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir.path().join("ledger.db"));
+    let exec = completed_pii_run(&mut rt).await;
+    assert_eq!(rt.llm_ledger(exec).unwrap().len(), 1);
+
+    let outcome = rt.erase_workflow_payloads(exec, "gdpr-ledger").unwrap();
+
+    assert_eq!(outcome.ledger_rows_deleted, 1, "{outcome:?}");
+    assert_eq!(rt.llm_ledger(exec).unwrap().len(), 0);
+}
+
+/// Mirrors `erasure_tombstones_the_projection_of_the_erased_run`. An erase
+/// tombstones the snapshot of the run that wrote the row last.
+#[tokio::test]
+async fn erasure_tombstones_the_projection_of_the_erased_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entity.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "INSERT INTO harvest_entity_state (workflow_name, workflow_id, exec_id, seq, \
+           event_rowid, deleted, snapshot, updated_at) \
+         VALUES ('pii_wf', 'entity-1', ?1, 0, 0, 0, ?2, 0)",
+        rusqlite::params![exec.to_string(), json!({ "email": PII }).to_string()],
+    )
+    .unwrap();
+
+    let outcome = rt.erase_workflow_payloads(exec, "test").unwrap();
+    assert_eq!(outcome.entity_states_scrubbed, 1, "{outcome:?}");
+    let snapshot: String = raw
+        .query_row(
+            "SELECT snapshot FROM harvest_entity_state WHERE workflow_id = 'entity-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&snapshot).unwrap(),
+        json!({ "_harvest_erased": true })
+    );
+
+    let again = rt.erase_workflow_payloads(exec, "test").unwrap();
+    assert_eq!(
+        again.entity_states_scrubbed, 0,
+        "a tombstone is not scrubbed twice"
+    );
+}
+
+/// Mirrors `erase_returns_409_on_non_terminal_execution`. The refusal
+/// writes nothing.
+#[tokio::test]
+async fn erase_refuses_a_non_terminal_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("running.db");
+    let mut rt = runtime(&path);
+    let exec = rt.start_workflow("pii_wf", input()).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+
+    let err = rt.erase_workflow_payloads(exec, "gdpr").unwrap_err();
+
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "invalid configuration: workflow execution {exec} is not in a terminal state \
+             (current state: RUNNING); payload erasure is only permitted for terminal executions"
+        )
+    );
+    assert_eq!(tombstoned_inputs(&path, exec), 0);
+    assert!(pii_in(&path, "harvest_executions", exec));
+}
+
+/// Mirrors `erase_is_idempotent`.
+#[tokio::test]
+async fn erase_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir.path().join("again.db"));
+    let exec = completed_pii_run(&mut rt).await;
+
+    let first = rt.erase_workflow_payloads(exec, "").unwrap();
+    assert!(first.fields_tombstoned > 0, "{first:?}");
+    let second = rt.erase_workflow_payloads(exec, "").unwrap();
+    assert_eq!(second.fields_tombstoned, 0, "{second:?}");
+    assert_eq!(second.events_scrubbed, 0, "{second:?}");
+    assert!(second.execution_row_scrubbed);
+}
+
+/// Mirrors `erase_does_not_affect_adjacent_running_workflow`.
+#[tokio::test]
+async fn erase_does_not_affect_an_adjacent_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("adjacent.db");
+    let mut rt = runtime(&path);
+    let target = completed_pii_run(&mut rt).await;
+    let adjacent = rt.start_workflow("pii_wf", input()).unwrap();
+    rt.run_until_blocked(adjacent).await.unwrap();
+
+    rt.erase_workflow_payloads(target, "").unwrap();
+
+    assert!(!pii_in(&path, "harvest_events", target));
+    assert!(pii_in(&path, "harvest_events", adjacent));
+    assert!(pii_in(&path, "harvest_executions", adjacent));
+}
+
+/// Mirrors `erase_returns_404_for_unknown_execution`.
+#[tokio::test]
+async fn erase_of_an_unknown_execution_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir.path().join("unknown.db"));
+    let missing = ExecutionId::new();
+    let err = rt.erase_workflow_payloads(missing, "").unwrap_err();
+    assert!(
+        matches!(err, SqliteError::ExecutionNotFound(id) if id == missing),
+        "{err:?}"
+    );
+}
+
+// ── The cascade to children ──────────────────────────────────────────────────
+
+/// An erase of a parent reaches its terminal child, and reports it.
+#[tokio::test]
+async fn erase_cascades_into_a_terminal_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child.db");
+    let mut rt = runtime(&path);
+    let parent = completed(&mut rt, "parent_wf").await;
+    let child = only_child(&rt, parent);
+    assert!(pii_in(&path, "harvest_events", child));
+
+    let outcome = rt.erase_workflow_payloads(parent, "gdpr").unwrap();
+
+    assert_eq!(outcome.children.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.children[0].execution_id, child.to_string());
+    assert!(outcome.children[0].execution_row_scrubbed);
+    assert!(outcome.skipped_children.is_empty(), "{outcome:?}");
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    for exec in [parent, child] {
+        assert!(!pii_in(&path, "harvest_events", exec));
+        assert!(!pii_in(&path, "harvest_executions", exec));
+    }
+}
+
+/// A child that is not terminal is a skip with no reason. Its PII stays.
+#[tokio::test]
+async fn a_non_terminal_child_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live-child.db");
+    let mut rt = runtime(&path);
+    let parent = completed(&mut rt, "detached_parent").await;
+    let child = only_child(&rt, parent);
+    rt.run_until_blocked(child).await.unwrap();
+
+    let outcome = rt.erase_workflow_payloads(parent, "gdpr").unwrap();
+
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.skipped_children.len(), 1, "{outcome:?}");
+    let skipped = &outcome.skipped_children[0];
+    assert_eq!(skipped.execution_id, child.to_string());
+    assert_eq!(skipped.state, "RUNNING");
+    assert_eq!(skipped.reason, None);
+    assert!(pii_in(&path, "harvest_events", child));
+}
+
+// ── The legal hold ───────────────────────────────────────────────────────────
+
+/// Mirrors `erase_rejected_while_held`. The refusal names the hold and
+/// tombstones nothing. After a release, the erase tombstones the input.
+#[tokio::test]
+async fn erasure_of_a_run_under_legal_hold_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    rt.set_legal_hold(exec, "subpoena-42", None, "legal")
+        .unwrap();
+
+    let err = rt.erase_workflow_payloads(exec, "gdpr").unwrap_err();
+
+    assert_eq!(err.to_string(), hold_refusal(exec, "subpoena-42"));
+    assert_eq!(tombstoned_inputs(&path, exec), 0, "nothing is tombstoned");
+    assert!(pii_in(&path, "harvest_executions", exec));
+
+    rt.release_legal_hold(exec).unwrap();
+    rt.erase_workflow_payloads(exec, "gdpr").unwrap();
+    assert!(
+        tombstoned_inputs(&path, exec) > 0,
+        "the input is tombstoned"
+    );
+}
+
+/// A hold with no reason names `no reason recorded`, as on Postgres.
+#[tokio::test]
+async fn a_hold_without_a_reason_is_named_in_the_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir.path().join("no-reason.db"));
+    let exec = completed_pii_run(&mut rt).await;
+    rt.set_legal_hold(exec, "", None, "legal").unwrap();
+
+    let err = rt.erase_workflow_payloads(exec, "gdpr").unwrap_err();
+
+    assert_eq!(err.to_string(), hold_refusal(exec, "no reason recorded"));
+}
+
+/// Mirrors `held_child_is_skipped_not_failed_during_cascade`. The held child
+/// is a skip that names the hold. The parent erases, and the child keeps its
+/// events.
+#[tokio::test]
+async fn a_held_child_is_skipped_and_the_parent_erases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held-child.db");
+    let mut rt = runtime(&path);
+    let parent = completed(&mut rt, "parent_wf").await;
+    let child = only_child(&rt, parent);
+    rt.set_legal_hold(child, "child subpoena", None, "legal")
+        .unwrap();
+
+    let outcome = rt.erase_workflow_payloads(parent, "gdpr").unwrap();
+
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert!(outcome.children.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.skipped_children.len(), 1, "{outcome:?}");
+    let skipped = &outcome.skipped_children[0];
+    assert_eq!(skipped.execution_id, child.to_string());
+    assert_eq!(skipped.state, "COMPLETED");
+    assert_eq!(
+        skipped.reason.as_deref(),
+        Some("legal hold (child subpoena)")
+    );
+    assert!(tombstoned_inputs(&path, parent) > 0, "the parent erases");
+    assert_eq!(
+        tombstoned_inputs(&path, child),
+        0,
+        "the child keeps its events"
+    );
+    assert!(pii_in(&path, "harvest_events", child));
+}
+
+/// A hold past its expiry does not block an erasure.
+#[tokio::test]
+async fn an_expired_legal_hold_does_not_block_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expired.db");
+    let mut rt = runtime(&path);
+    let exec = completed_pii_run(&mut rt).await;
+    let past = Timestamp::now() - SignedDuration::from_hours(1);
+    let outcome = rt
+        .set_legal_hold(exec, "lapsed", Some(past), "legal")
+        .unwrap();
+    assert!(!outcome.held, "{outcome:?}");
+
+    let erased = rt.erase_workflow_payloads(exec, "gdpr").unwrap();
+
+    assert!(erased.fields_tombstoned > 0, "{erased:?}");
+    assert!(!pii_in(&path, "harvest_events", exec));
+}
+
+/// An expired hold on a child does not skip it.
+#[tokio::test]
+async fn an_expired_hold_on_a_child_does_not_skip_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expired-child.db");
+    let mut rt = runtime(&path);
+    let parent = completed(&mut rt, "parent_wf").await;
+    let child = only_child(&rt, parent);
+    let past = Timestamp::now() - SignedDuration::from_hours(1);
+    rt.set_legal_hold(child, "lapsed", Some(past), "legal")
+        .unwrap();
+
+    let outcome = rt.erase_workflow_payloads(parent, "gdpr").unwrap();
+
+    assert_eq!(outcome.children.len(), 1, "{outcome:?}");
+    assert!(outcome.skipped_children.is_empty(), "{outcome:?}");
+    assert!(!pii_in(&path, "harvest_events", child));
+}

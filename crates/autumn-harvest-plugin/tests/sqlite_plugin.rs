@@ -109,6 +109,9 @@ mod version_read_parity;
 #[path = "sqlite_plugin/payload_codec_parity.rs"]
 mod payload_codec_parity;
 
+#[path = "sqlite_plugin/erase_parity.rs"]
+mod erase_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

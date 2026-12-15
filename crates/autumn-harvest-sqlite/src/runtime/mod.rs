@@ -17,6 +17,7 @@ mod cycle;
 mod dags;
 mod dispatch_pause;
 mod drive;
+mod erase;
 mod external;
 mod features;
 mod fork;
