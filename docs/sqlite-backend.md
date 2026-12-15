@@ -386,6 +386,30 @@ a warning, and the last good checkpoint stays.
 Postgres applies the same cap to activity results, external completions and
 heartbeats (issue #2225).
 
+### The run tenant (issue #1977)
+
+A run can carry a verified tenant, as on Postgres. Set it with
+`StartOptions::tenant`, or with the `tenant` field of `SignalWithStart` and
+`UpdateWithStart`. Set it only from a verified source, such as a
+tenant-bound credential. Never set it from caller input.
+
+- `validate_tenant` must accept the key. Otherwise the start returns
+  `SqliteError::InvalidTenant` with the Postgres text.
+- A start with a tenant refuses a live or terminal run of its key that has
+  another tenant. It returns `SqliteError::TenantConflict` and writes
+  nothing. A run with no tenant counts as another tenant.
+- A start with no tenant is trusted code. It attaches to a run of any
+  tenant.
+- A tenant start that a debounce, a batch or a throttle would hold returns
+  `SqliteError::InvalidAdmission`. A held start keeps no tenant.
+- Children, continue-as-new successors, retries, resets, forks and reruns
+  copy the tenant.
+- `ActivityContext::run_tenant` reads the tenant of the run.
+  `SqliteRuntime::run_tenant` reads it too.
+
+History never holds the tenant, so replay does not depend on it. An old
+file gains the column on open, and its rows have no tenant.
+
 ### Workflow admission options
 
 The runtime honors each admission option of `#[workflow(...)]`, as Postgres
@@ -2451,7 +2475,9 @@ implementation does not ship. The silent gaps follow the list.
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
 - The synthetic canary and its routes: #2946.
-- Tenants, workflow audit rows and the agent options: #2947.
+- The tenant binding of the management API, the tenant retention
+  overrides, workflow audit rows and the agent options: #2947. The
+  runtime keeps the run tenant.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.

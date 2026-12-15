@@ -366,3 +366,16 @@ Postgres filters, order and keyset cursor. An erasure of a summarized run
 tombstones its summary, and the cascade reaches a summarized child. An old
 Harvest file gains the table on open. Tests: `retention_summary` in the
 SQLite suite, and `summary_parity` in the SQLite plugin suite.
+
+**The run tenant on the SQLite runtime (issue #2947).** A SQLite run keeps
+a verified tenant in the new `harvest_executions.tenant` column, as a
+Postgres run does. `StartOptions::tenant`, `SignalWithStart::tenant` and
+`UpdateWithStart::tenant` set it, and `validate_tenant` checks it. A start
+with a tenant refuses a run of its key that has another tenant, with
+`SqliteError::TenantConflict`, before any write. A start with no tenant
+attaches as trusted code. A tenant start that a debounce, a batch or a
+throttle would hold is refused. Children, continue-as-new successors,
+retries, resets, forks and reruns copy the tenant. `ActivityContext::run_tenant`
+reads it on SQLite, and history never holds it. An old Harvest file gains
+the column on open. The plugin still refuses a tenant credential until the
+binding layer reads this column. Tests: `run_tenant` in the SQLite suite.

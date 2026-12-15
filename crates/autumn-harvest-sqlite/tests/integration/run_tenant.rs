@@ -1,9 +1,10 @@
 //! The run tenant on the `SQLite` backend (issue #1977).
 //!
 //! A run stamped with a tenant passes the tenant to every run derived from
-//! it: awaited and detached children, continue-as-new successors, retries,
-//! resets, forks and re-runs. A run with no tenant passes none. A start with
-//! a tenant never attaches to, replaces or seals a run of another tenant.
+//! it. That is awaited and detached children, continue-as-new successors,
+//! retries, resets, forks and re-runs. A run with no tenant passes none. A
+//! start with a tenant never attaches to, replaces or seals a run of another
+//! tenant.
 //! Each test mirrors `tenant_propagation_tests.rs` of the core crate. Each
 //! history replays on the core `WorkflowReplayer`.
 

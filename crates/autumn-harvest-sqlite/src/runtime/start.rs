@@ -331,8 +331,9 @@ impl SqliteRuntime {
     }
 }
 
-/// The checks of the options of a start: primitive search attributes, a
-/// memo within the global input cap and the depth cap, and a valid tenant.
+/// The checks of the options of a start. Each search attribute is a
+/// primitive. A memo is within the global input cap and the depth cap. A
+/// tenant is valid.
 pub(super) fn check_options(options: &StartOptions) -> SqliteResult<()> {
     check_tenant(options.tenant.as_deref())?;
     for (key, value) in &options.search_attributes {
