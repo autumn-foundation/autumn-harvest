@@ -64,6 +64,7 @@ impl ActivityContext {
             heartbeat_timeout: None,
             last_heartbeat_payload: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            write_ledger: crate::write_ledger::WriteLedgerSlot::default(),
             llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
@@ -127,6 +128,7 @@ impl ActivityContext {
             heartbeat_timeout: None,
             last_heartbeat_payload,
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            write_ledger: crate::write_ledger::WriteLedgerSlot::default(),
             llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
@@ -172,6 +174,7 @@ impl ActivityContext {
             heartbeat_timeout: None,
             last_heartbeat_payload: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            write_ledger: crate::write_ledger::WriteLedgerSlot::default(),
             llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
@@ -483,6 +486,23 @@ impl ActivityContext {
     #[must_use]
     pub const fn with_llm_budget(mut self, snapshot: crate::llm_budget::LlmBudgetSnapshot) -> Self {
         self.llm_budget = Some(snapshot);
+        self
+    }
+
+    /// Turn the write ledger on for this attempt (issue #3073).
+    ///
+    /// The worker calls it with the config of the run. `None` keeps the
+    /// ledger off, so the attempt stages nothing. An embedded backend calls
+    /// it too.
+    ///
+    /// Not for activity authors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_write_ledger(
+        mut self,
+        config: Option<std::sync::Arc<crate::write_ledger::WriteLedgerConfig>>,
+    ) -> Self {
+        self.write_ledger = crate::write_ledger::WriteLedgerSlot::new(config);
         self
     }
 

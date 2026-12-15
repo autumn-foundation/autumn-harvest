@@ -726,6 +726,8 @@ impl SqliteRuntime {
                 let offloader = self.payload_offloader.clone();
                 let codecs = self.payload_codecs.clone();
                 let metrics = std::sync::Arc::clone(&self.metrics);
+                // A clone of the `Arc`, so the drive can borrow `self` mutably.
+                let write_ledger = self.write_ledger.clone();
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -746,6 +748,7 @@ impl SqliteRuntime {
                         codecs: &codecs,
                     }),
                     metrics: metrics.as_ref(),
+                    write_ledger: write_ledger.as_ref(),
                 };
                 let mut kept = None;
                 let parking = Parking {

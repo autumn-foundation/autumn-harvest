@@ -55,7 +55,7 @@ type BoxFut<'a> = Pin<Box<dyn std::future::Future<Output = Result<Value, String>
 
 // ── harness ──────────────────────────────────────────────────────────────────
 
-fn build_pool(url: &str) -> DbPool {
+pub fn build_pool(url: &str) -> DbPool {
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
     deadpool::managed::Pool::builder(manager)
         .max_size(8)
@@ -79,7 +79,10 @@ fn aead_codecs() -> PayloadCodecs {
     codecs
 }
 
-fn wf_info(name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn) -> WorkflowInfo {
+pub fn wf_info(
+    name: &'static str,
+    handler: autumn_harvest::info::WorkflowHandlerFn,
+) -> WorkflowInfo {
     WorkflowInfo {
         mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
@@ -108,7 +111,7 @@ fn wf_info(name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn)
     }
 }
 
-fn activity_info(
+pub fn activity_info(
     name: &'static str,
     queue: &'static str,
     is_local: bool,
@@ -157,7 +160,7 @@ fn registry(
     )
 }
 
-fn worker(queue: &str, registry: Arc<HandlerRegistry>) -> Arc<Worker> {
+pub fn worker(queue: &str, registry: Arc<HandlerRegistry>) -> Arc<Worker> {
     Arc::new(
         Worker::new(
             WorkerRuntimeConfig {
@@ -208,11 +211,11 @@ fn worker(queue: &str, registry: Arc<HandlerRegistry>) -> Arc<Worker> {
     )
 }
 
-fn unique_queue(prefix: &str) -> &'static str {
+pub fn unique_queue(prefix: &str) -> &'static str {
     Box::leak(format!("{prefix}-{}", Uuid::new_v4().simple()).into_boxed_str())
 }
 
-async fn start(
+pub async fn start(
     conn: &mut AsyncPgConnection,
     codecs: &PayloadCodecs,
     workflow_name: &'static str,
@@ -234,7 +237,7 @@ async fn start(
     .exec_id
 }
 
-async fn wait_for_completed(conn: &mut AsyncPgConnection, exec_id: ExecutionId) {
+pub async fn wait_for_completed(conn: &mut AsyncPgConnection, exec_id: ExecutionId) {
     #[derive(diesel::QueryableByName)]
     struct StateRow {
         #[diesel(sql_type = Text)]

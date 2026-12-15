@@ -67,7 +67,9 @@ const GRANDFATHER_CEILING: &str = "20261003201739";
 /// `harvest_decision_owner` row. A claim with fairness keys on
 /// reads both fairness tables and writes `harvest_fairness_state`. `harvest_workflow_outbox` lives
 /// in the application database, and the application writes it in its own
-/// transactions.
+/// transactions. With the write ledger on, the completion of an agent write
+/// writes `harvest_write_ledger` and `harvest_write_ledger_keys` (issue
+/// #3072).
 const HOT_TABLES: &[&str] = &[
     "harvest_activity_pauses",
     "harvest_audit_log",
@@ -85,6 +87,8 @@ const HOT_TABLES: &[&str] = &[
     "harvest_workers",
     "harvest_workflow_executions",
     "harvest_workflow_outbox",
+    "harvest_write_ledger",
+    "harvest_write_ledger_keys",
 ];
 
 /// Hot tables that the opt-in partitioned layout turns into partitioned parents.

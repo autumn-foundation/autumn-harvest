@@ -237,6 +237,8 @@ impl SqliteRuntime {
             worker_id: uuid::Uuid::new_v4().to_string(),
             max_sessions: u32::MAX,
             worker_labels: std::sync::Arc::default(),
+            write_ledger: None,
+            write_ledger_stream: autumn_harvest::write_ledger::LEDGER_STREAM,
             breaker_policies: HashMap::new(),
             breakers: std::sync::Arc::default(),
             activity_input_caps: HashMap::new(),

@@ -522,7 +522,8 @@ impl Shared {
         if let Some(replicas) = &self.replicas {
             replicas.prepare(&key, &path, db.path(), epoch)?;
         }
-        let runtime = Driver::open_with(&path, &registry, self.replicas.is_some())?;
+        let mut runtime = Driver::open_with(&path, &registry, self.replicas.is_some())?;
+        let export = tenant_export(&mut runtime, &registry, &key);
         if self.replicas.is_some()
             && let Some(epoch) = epoch
         {
@@ -575,10 +576,16 @@ impl Shared {
             }
             return Err(format!("{key} closed while its Harvest started"));
         }
-        Ok(
-            HarvestSqlite::new(sender, reader, path, Arc::clone(&self.catalog), retention)
-                .for_tenant(key),
-        )
+        let handle = HarvestSqlite::new(sender, reader, path, Arc::clone(&self.catalog), retention)
+            .for_tenant(key);
+        // The pump claims and applies through the driver. Its own token
+        // lets the fleet stop it before the database closes (issue #3074).
+        if let Some(export) = export {
+            let pump_stop = stop.child_token();
+            let pump = super::ledger::spawn(handle.clone(), export, self.tick, pump_stop.clone());
+            db.register_worker(pump_stop, pump);
+        }
+        Ok(handle)
     }
 
     /// Remove the slot of `key` when it still has `generation`.
@@ -626,6 +633,30 @@ impl Shared {
             }
         }
     }
+}
+
+/// The export of a tenant file, after its runtime gets its own stream id
+/// (issue #3074).
+///
+/// Returns `None` with no export. It also returns `None` when the key name
+/// does not fit a stream id. That file then records its ledger, but no
+/// pump streams it.
+fn tenant_export(
+    runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
+    registry: &Registry,
+    key: &FleetDbKey,
+) -> Option<autumn_harvest::write_ledger::WriteLedgerExport> {
+    let export = registry.write_ledger.as_deref()?.export()?.clone();
+    let name = key.name();
+    let Some(stream) = super::ledger::tenant_stream(&name) else {
+        tracing::error!(
+            tenant = %key,
+            "the tenant id is too long for a write ledger stream id; this file is not exported"
+        );
+        return None;
+    };
+    runtime.set_write_ledger_stream(stream);
+    Some(export)
 }
 
 /// Clears a `Starting` slot when its start does not finish.

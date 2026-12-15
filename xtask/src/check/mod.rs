@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use smop::prelude::*;
 
+pub mod activities_examples;
 pub mod agent_adapter_deps;
 pub mod agentd_runtime_artifacts_ignored;
 pub mod broker_connector_cutover_example;
@@ -27,6 +28,7 @@ pub mod preflight_declared_deps_example;
 pub mod readme_front_door_snippets;
 pub mod readme_testing_dep_version;
 pub mod readme_upgrade_guide_current;
+pub mod reliability_knobs_examples;
 pub mod search_attr_query_syntax;
 pub mod signals_clean_approval_example_determinism;
 pub mod sqlite_outcome_match_example;
@@ -40,6 +42,8 @@ pub mod worker_routing_examples;
 /// Each subcommand of `cargo xtask check`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Compiles the snippets of `docs/getting-started/activities.md`.
+    ActivitiesExamples(activities_examples::Args),
     /// Port of `scripts/check-agent-adapter-deps.sh`.
     AgentAdapterDeps(agent_adapter_deps::Args),
     /// Port of `scripts/check-agentd-runtime-artifacts-ignored.sh`.
@@ -86,6 +90,8 @@ pub enum Command {
     ReadmeTestingDepVersion(readme_testing_dep_version::Args),
     /// Port of `scripts/check-readme-upgrade-guide-current.sh`.
     ReadmeUpgradeGuideCurrent(readme_upgrade_guide_current::Args),
+    /// Compiles the snippets of chapter 7 (reliability knobs).
+    ReliabilityKnobsExamples(reliability_knobs_examples::Args),
     /// Port of `scripts/check-search-attr-query-syntax.sh`.
     SearchAttrQuerySyntax(search_attr_query_syntax::Args),
     /// Port of `scripts/check-signals-clean-approval-example-determinism.sh`.
@@ -105,6 +111,7 @@ pub enum Command {
 /// Runs one subcommand of `cargo xtask check`.
 pub fn run(command: Command) -> Result<ExitCode> {
     match command {
+        Command::ActivitiesExamples(args) => activities_examples::run(args),
         Command::AgentAdapterDeps(args) => agent_adapter_deps::run(args),
         Command::AgentdRuntimeArtifactsIgnored(args) => agentd_runtime_artifacts_ignored::run(args),
         Command::BrokerConnectorCutoverExample(args) => broker_connector_cutover_example::run(args),
@@ -136,6 +143,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::ReadmeFrontDoorSnippets(args) => readme_front_door_snippets::run(args),
         Command::ReadmeTestingDepVersion(args) => readme_testing_dep_version::run(args),
         Command::ReadmeUpgradeGuideCurrent(args) => readme_upgrade_guide_current::run(args),
+        Command::ReliabilityKnobsExamples(args) => reliability_knobs_examples::run(args),
         Command::SearchAttrQuerySyntax(args) => search_attr_query_syntax::run(args),
         Command::SignalsCleanApprovalExampleDeterminism(args) => {
             signals_clean_approval_example_determinism::run(args)

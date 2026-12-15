@@ -20,9 +20,10 @@ documents what has shipped for an app author.
 Postgres migration in phases 0 to 4.** The change adds new activities, one
 new workflow (`agent_compensation`) and optional fields on recorded payloads.
 The SQLite backend gets one additive column, `harvest_tasks.reclaims`. Phase
-5 needs its own Postgres migration (the storage section of the
-[phase 5 record][p5]). A run that does not opt in and meets no fault records
-the same bytes as before.
+5 needs its own Postgres migration and new SQLite tables, on both backends
+(the storage section of the [phase 5 record][p5]). The user decided that
+phase 5 ships with full SQLite parity. A run that does not opt in and meets
+no fault records the same bytes as before.
 
 ---
 
@@ -257,6 +258,7 @@ not depend on this design, so it gets its own fix. That fix has landed.
 | K9 | Pivot state lives in `Progress`. | `Progress` is per child run. | Unit state lives in `Tree`. |
 | K10 | The speculative rule enforces from phase 1 in every mode. | Operators may have set `draw_effects` to write. | Enforced under `Enforce`, recorded under `Shadow`. |
 | K11 | Reconcile runs across later turns with a timer. | An activity with `schedule_to_close` gives the same bound. | One inline reconcile activity per unknown call. |
+| K12 | `proven` is `proven_at` with `canary_id`. | No phase produces either field, and no event records them. The engine canaries check the pipeline and replay, not a tool class. | Dropped (#3069). The export carries the kind of the recorded basis. `Probed { evidence }` is the proof slot. |
 
 The report still states K5 and K6 as written. The ADR cites the report for
 prior art only, and this table overrides those rows.
@@ -270,6 +272,7 @@ link.
 - K9: [section 1.5](#15-units-and-the-pivot-rule) of this record and the
   [phase 1 record][p1].
 - K10: the speculative runs of the [phase 1 record][p1].
+- K12: the [phase 5 record][p5].
 
 ### 0.4 Conflicts resolved against the code
 
@@ -284,7 +287,7 @@ Each row names two positions that the planning weighed against each other.
 | M5 | One position reads the mode from the harness alone. The other needs a task opt-in, because a marker in every run changes every history. | Effective mode = the smaller of the task opt-in and the harness ceiling. Each phase that adds workflow commands has its own patch id. | A run with no opt-in records no marker. A run that started under an older phase never schedules the commands of a later phase on replay. |
 | M6 | One position accepts the drain precondition for a dropped `ToolCallRequest.rev`. The other calls the drain precondition insufficient and adds the activity name `agent_tool_effect`. | Both, each where it fits. A dropped `rev` fails safe enough under drain. A request with a precondition or an undo intent goes to `agent_tool_effect`. | Without `rev` the workflow gate still decided, and strict clamps still bind draws (`sampling/draws.rs:279-295`). Without a precondition, a write runs unguarded. A capability miss fails such a run past its redelivery budget (`worker/config.rs:181-186`). So drain is still the liveness precondition. |
 | M7 | One position uses `OutcomeKind::Other`. The other makes workflow-read enums strict. | Every workflow-read enum has a catch-all value. Workflow code meets it through the contained-panic path. | A strict decode error fails the run (`workflow.rs:2480-2481`). A contained panic re-dispatches the task, bounded by `workflow_panic_max_attempts` (`worker/strikes.rs:169-199`). The vocab clamp and the drain precondition keep this off the normal path. `OutcomeKind` names its catch-all `Other`, because `Unknown` is a real outcome kind. `UnitSeed.phase` maps its catch-all to `Breached`, because `AgentState` crosses runs and a panic would stop a durable agent at each follow-up op. The vocab keeps the map the same in every binary (#2983). |
-| M8 | One position says no migration and no Ledger profile change. The other adds a SQLite column. | No Postgres migration in phases 0 to 4. One additive SQLite column. The SQLite Ledger profiles of the claim and the two reclaims change. | The first position covered the unit state only. Phase 5 needs its own Postgres migration (the storage section of the [phase 5 record][p5]). |
+| M8 | One position says no migration and no Ledger profile change. The other adds a SQLite column. | No Postgres migration in phases 0 to 4. One additive SQLite column. The SQLite Ledger profiles of the claim and the two reclaims change. | The first position covered the unit state only. Phase 5 needs its own Postgres migration and new SQLite tables (the storage section of the [phase 5 record][p5]). |
 | M9 | Always-on activity changes and byte-identical histories for runs with no opt-in. | The activity sets `kind` only when the request carries `rev`, and on the outcomes that the fault paths P1 to P3 make. The workflow sets `ToolCallRequest.approval`, `AgentTask.attended` and `AgentTask.waivers` only when the effective mode is not `Off`. | A run with no opt-in and no fault then records the same bytes. A strict replay compares activity inputs (`crates/autumn-harvest/src/context/workflow/new.rs:210-226`). The matcher compares the input of a child workflow (`replay/tests.rs:1506-1524`). A fault path changes the content anyway. |
 
 ### 0.5 Options and decisions
@@ -1622,14 +1625,14 @@ codec rotation, stay the only ones. No exception joins the list in
 | Invariant | Effect of this design |
 |---|---|
 | New `WorkflowEvent` variant | None. Reconcile, capture and compensation are activities. Unit state folds from recorded outcomes, signals and side effects. |
-| Postgres migration | None in phases 0 to 4. Phase 5 needs one, under the naming and lock rules of the storage section of the [phase 5 record][p5]. |
-| SQLite schema | One additive column, `harvest_tasks.reclaims`, through `schema::migrate`. The [phase 2 record][p2] adds it. |
-| Diesel table width | No `table!` changes. |
-| Ledger profiles | `docs/ledger/autumn-harvest-sqlite/queue.toml` changes for the claim `SELECT` and the two reclaim statements. No Postgres query text changes before phase 5. Phase 5 adds a profile for each new insert. The [phase 2 record][p2] changes the SQLite profiles. The [phase 5 record][p5] adds the Postgres profiles. |
+| Postgres migration | None in phases 0 to 4. Phase 5 adds one (#3068). It creates the three ledger tables and alters no hot table. It follows the naming and lock rules of the storage section of the [phase 5 record][p5]. |
+| SQLite schema | One additive column, `harvest_tasks.reclaims`, through `schema::migrate`. The [phase 2 record][p2] adds it. Phase 5 adds three tables and their guards through `schema.rs` (#3068). |
+| Diesel table width | Phases 0 to 4: no `table!` changes. Phase 5 adds three `table!` declarations: `harvest_write_ledger`, `harvest_write_ledger_keys` and `harvest_write_ledger_cursor` (#3068). Each has 32 columns or fewer. No existing table gets wider. |
+| Ledger profiles | `docs/ledger/autumn-harvest-sqlite/queue.toml` changes for the claim `SELECT` and the two reclaim statements. No Postgres query text changes before phase 5. The [phase 2 record][p2] changes the SQLite profiles. The [phase 5 record][p5] adds the profiles of both backends. |
 | `harvest_events` append-only | No new writer ([section 2.4](#24-no-new-event-rewriter)). |
 | Decision owner fence | No new lock. The new activities take no owner row. |
 | Agent overlays and refine policy | The keys `waivers`, `attended` and `reversibility` form `GATE_KEYS` beside `POLICY_KEYS`. `policy_key` refuses both lists. No overlay or policy row changes. |
-| Erasure | Tokens and inline before-images sit in erased payload fields. The compensation run holds refs and codes only. A remote before-image expires, and a fixed hook discards it. The export holds keyed digests whose key erasure destroys. |
+| Erasure | Tokens and inline before-images sit in erased payload fields. The compensation run holds refs and codes only. A remote before-image expires, and a fixed hook discards it. The export holds keyed digests. Postgres erasure and the SQLite key-destroy API delete the key. Retention deletes it with the run. No ledger row changes (#3068). |
 | Search attributes | `agent_unknown_outcome` and `agent_compensation_of`. |
 | Management API routes | The fix of [section 1.6](#16-reserved-signal-namespaces) adds a pair of answer routes per kind to `CLASSIFIED_ROUTES` and `ADMIN_SCOPE_ROUTES`, and one audit operation. Phase 1 adds the demotion kind. Phases 2 and 3 add their kinds, and phase 3 adds the post-terminal route. Each generic signal ingress refuses a reserved name. Each generic start ingress refuses a reserved workflow type. |
 | Recorded bytes | A run with no opt-in and no fault records the same bytes. |
@@ -1705,10 +1708,17 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 | 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | landed |
 | 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | landed |
 | 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | landed |
-| 5 | [Write ledger export][p5] | The opt-in export, Postgres only | The phase 5 test row | The export, its own Postgres migration and its Ledger profiles | not started |
+| 5 | [Write ledger export][p5] | The opt-in export, on both backends | The phase 5 test rows | The export, its Postgres migration, its SQLite tables and its Ledger profiles | built, gate open |
 
 `Enforce` stays opt-in per task or profile. An operator turns it on only from
 shadow data.
+
+**Phase 5 status (#3076).** The code of phase 5 is built on both backends,
+and its end-to-end case passes on each. The gate stays open. The
+[gate walk][p5gate] of the phase 5 record lists the open rows: the
+codes-only row of a terminal timeout or cancel, the conformance scenario,
+and the `SQLite` audit-row check (issues #3142 and #3143). The status
+becomes landed when no row is open.
 
 **The reserved-namespace fix.** It is not a phase of this design. It closes
 a gap in code that ships today, so it gets its own issue and should land
@@ -1730,7 +1740,7 @@ their numbers and live in the phase records:
 - 17, 18, 20 and 21: the [phase 1 record][p1]. #2981 closed 20, and
   #2982 closed 21 in [section 1.3](#13-wire-shapes). #2994 narrowed 18;
 - 19 and 22: the [phase 0 record][p0]. #2980 closed 22;
-- 26: the [phase 5 record][p5];
+- 26: the [phase 5 record][p5]. #3068 closed 26;
 - 27: the [phase 4 record][p4]. #3053 closed 27.
 
 This record keeps questions 8, 16, 25, 28, 29 and 30.
@@ -1777,6 +1787,7 @@ name. Until this closes, it takes the role of its class (#2980).
 
 - This record owns every K and M row, also where one phase uses a row. K1,
   K2 and K11 bind phase 2. K5, K6 and K7 bind phase 3. K10 binds phase 1.
+  K12 binds phase 5.
   Should a phase-specific K row move to its phase record?
 - The acceptance criteria now span five records (the hub and phases 1 to
   4). Does the one tracking
@@ -1792,3 +1803,4 @@ name. Until this closes, it takes the role of its class (#2980).
 [p3]: DESIGN-2972-3-compensation.md
 [p4]: DESIGN-2972-4-mcp.md
 [p5]: DESIGN-2972-5-ledger-export.md
+[p5gate]: DESIGN-2972-5-ledger-export.md#10-gate-and-what-it-ships

@@ -1,0 +1,50 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/write_ledger.rs`. See `docs/ledger/README.md`.
+
+["destroy_key"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"
+
+["destroy_key_rows"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"
+
+["entries_of"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_write_ledger"]
+measured = "unmeasured"
+
+["in_savepoint"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = []
+measured = "unmeasured"
+
+["insert_entries"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger"]
+measured = "unmeasured"
+
+["insert_key"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"
+
+["load_key"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"

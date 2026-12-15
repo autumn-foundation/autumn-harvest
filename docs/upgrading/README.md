@@ -34,6 +34,9 @@ Some changes have their own guide:
 - [Imported MCP tools and export hints](agent-mcp-import.md): the changes
   of phase 4 of issue #2972, such as the manifest of imported tools and the
   new fields of `WorkflowInfo`. It lands after 0.12.0.
+- [The write ledger of agent writes](agent-write-ledger.md): the changes
+  of phase 5 of issue #2972, such as the migration of the ledger tables
+  and the marker row that erasure writes. It lands after 0.12.0.
 
 Read [Lock-safe online migrations](online-migrations.md) before you write a
 migration.

@@ -552,10 +552,54 @@ pub fn spawn_audit_export_checker_for_shard(
     sharded_pool: Option<&crate::shard::ShardedDbPool>,
     index_build_dsn: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_audit_export_checker_for_shard_with_ledger(
+        pool,
+        cancel,
+        interval,
+        telemetry,
+        shard,
+        sharded_pool,
+        index_build_dsn,
+        None,
+    )
+}
+
+/// [`spawn_audit_export_checker_for_shard`], and also stream the write
+/// ledger of `write_ledger` on the same shard (issue #3074).
+///
+/// The ledger stream runs in the same resident, after the audit pass and
+/// under the same fence. It has its own cursor, its own seq and its own
+/// chain, so it never touches an audit row. With no export in
+/// `write_ledger`, the task sends no ledger SQL.
+#[must_use]
+#[cfg(feature = "db")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the audit checker arguments, plus the ledger config"
+)]
+#[allow(clippy::too_many_lines)] // the audit loop, plus one ledger pass
+pub fn spawn_audit_export_checker_for_shard_with_ledger(
+    pool: crate::worker::DbPool,
+    cancel: tokio_util::sync::CancellationToken,
+    interval: std::time::Duration,
+    telemetry: std::sync::Arc<crate::telemetry::TelemetryConfig>,
+    shard: Option<crate::types::ShardId>,
+    sharded_pool: Option<&crate::shard::ShardedDbPool>,
+    index_build_dsn: Option<String>,
+    write_ledger: Option<std::sync::Arc<crate::write_ledger::WriteLedgerConfig>>,
+) -> tokio::task::JoinHandle<()> {
+    // The ledger pass adds its own lease to the worst tick.
+    let ledger_lease = write_ledger
+        .as_deref()
+        .and_then(crate::write_ledger::WriteLedgerConfig::export)
+        .map_or(std::time::Duration::ZERO, |export| {
+            export.lease().saturating_add(SHARD_ACQUIRE_BOUND)
+        });
     // See this function's doc comment: the registered threshold must cover
     // the worst legitimate tick, not just the poll cadence.
     let mut registered_interval =
-        audit_export_liveness_interval(interval, read_global_audit_export_config().as_deref());
+        audit_export_liveness_interval(interval, read_global_audit_export_config().as_deref())
+            .saturating_add(ledger_lease);
     // Issue #797: declare the loop before its first iteration so the
     // `scanner_liveness` check expects it and grants it boot grace.
     let mut owner = crate::scanner_health::register_scanner_for_shard(
@@ -597,7 +641,8 @@ pub fn spawn_audit_export_checker_for_shard(
             // lease as `Stale` or `Wedged`. The check is cheap. It re-registers
             // only on an actual change.
             let desired_interval =
-                audit_export_liveness_interval(interval, config_snapshot.as_deref());
+                audit_export_liveness_interval(interval, config_snapshot.as_deref())
+                    .saturating_add(ledger_lease);
             if desired_interval != registered_interval {
                 crate::scanner_health::deregister_scanner(owner);
                 owner = crate::scanner_health::register_scanner_for_shard(
@@ -628,15 +673,36 @@ pub fn spawn_audit_export_checker_for_shard(
             };
             let exported = crate::replication::run_fenced_pass(
                 &fence,
-                Box::pin(export_once_via_pool(
-                    &pool,
-                    shard_id,
-                    fence_key,
-                    &*telemetry.metrics,
-                    &cancel,
-                    config_snapshot,
-                    index_build_dsn.as_deref(),
-                )),
+                Box::pin(async {
+                    let audit = export_once_via_pool(
+                        &pool,
+                        shard_id,
+                        fence_key,
+                        &*telemetry.metrics,
+                        &cancel,
+                        config_snapshot,
+                        index_build_dsn.as_deref(),
+                    )
+                    .await;
+                    // The ledger pass runs whatever the audit pass did, so
+                    // one stream never stalls the other.
+                    let ledger = write_ledger
+                        .as_deref()
+                        .and_then(crate::write_ledger::WriteLedgerConfig::export);
+                    if let Some(export) = ledger
+                        && let Err(error) = crate::write_ledger::export_once_via_pool(
+                            &pool, export, shard_id, &cancel,
+                        )
+                        .await
+                    {
+                        tracing::error!(
+                            shard = shard_id,
+                            error = %error,
+                            "[write_ledger] scheduled export tick failed"
+                        );
+                    }
+                    audit
+                }),
             )
             .await
             .and_then(|done| done);

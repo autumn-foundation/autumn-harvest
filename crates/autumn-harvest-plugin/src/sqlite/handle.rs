@@ -620,6 +620,30 @@ impl HarvestSqlite {
             .await??)
     }
 
+    /// Destroy the write ledger digest key of `exec` (issue #3075).
+    ///
+    /// This backend has no erase yet (#2945), so an app calls this for each
+    /// run that it erases. It runs
+    /// `SqliteRuntime::destroy_write_ledger_key` on the driver task. No
+    /// ledger row changes, so the keyed chain still verifies. The delete
+    /// zeroes the freed page, so the live file and the root cannot
+    /// recompute an old digest of the run. A fleet replica or a restore from
+    /// before the call keeps the sealed key until that copy expires.
+    ///
+    /// Returns `true` when a live key was deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error, or [`HarvestSqliteError::Stopped`].
+    pub async fn destroy_write_ledger_key(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<bool, HarvestSqliteError> {
+        Ok(self
+            .run(move |runtime| runtime.destroy_write_ledger_key(exec))
+            .await??)
+    }
+
     /// Pause a run, as `SqliteRuntime::pause_workflow` does.
     ///
     /// A paused run runs no cycle until a resume. A repeat call answers with

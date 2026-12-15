@@ -1017,6 +1017,8 @@ mod visibility;
 mod wake;
 mod worker;
 mod workflow_log;
+pub mod write_ledger;
+mod write_ledger_export;
 
 pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
@@ -1067,7 +1069,7 @@ pub use crate::runtime::{
     RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest,
     SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
     ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
-    admission_producer_contract,
+    admission_producer_contract, deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

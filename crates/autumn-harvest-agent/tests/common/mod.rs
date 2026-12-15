@@ -8,6 +8,8 @@
     clippy::unnecessary_wraps
 )]
 
+pub mod ledger;
+
 use std::collections::VecDeque;
 use std::future::Future;
 #[cfg(feature = "sqlite")]

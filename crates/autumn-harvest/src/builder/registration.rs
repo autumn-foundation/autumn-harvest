@@ -104,6 +104,17 @@ impl HarvestBuilder {
         &self.retention
     }
 
+    /// The write ledger switch, or `None` when it is off (issue #3073).
+    ///
+    /// Pre-build counterpart of [`BuiltHarvest::write_ledger`]. The `SQLite`
+    /// plugin reads it, so both backends run the same switch.
+    #[must_use]
+    pub fn write_ledger_config(
+        &self,
+    ) -> Option<std::sync::Arc<crate::write_ledger::WriteLedgerConfig>> {
+        self.write_ledger.clone()
+    }
+
     /// Registered DAG metadata, in registration order.
     ///
     /// Pre-build counterpart of [`BuiltHarvest::dags`]. The plugin's MCP tool

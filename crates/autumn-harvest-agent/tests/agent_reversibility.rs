@@ -3276,6 +3276,316 @@ mod tool_timeout_run {
     }
 }
 
+/// The opt-in write ledger of an agent run on `SQLite` (issue #3073).
+///
+/// The core suites hold the Postgres twin of each store path. These cases
+/// drive the real agent loop, so they prove the write-path activities stage
+/// one entry per resolved call.
+#[cfg(feature = "sqlite")]
+mod write_ledger_run {
+    use std::sync::Arc;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::ledger_digest::{DigestRole, LedgerRoot};
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::write_ledger::{
+        LedgerCode, LedgerId, LedgerStep, ROLE_TOOL_ARGS, ROLE_TOOL_RESULT, StoredLedgerKey,
+    };
+    use autumn_harvest_agent::model::{BoxFuture, ChatRequest};
+    use autumn_harvest_agent::reversibility::ledger::write_ledger_config;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ContentPart, RevMode, Rule, Tool, ToolContext,
+        ToolEffect, ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use autumn_harvest_sqlite::write_ledger::{entries_of, load_key};
+    use serde_json::{Value, json};
+
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the write tool.
+    const SEND: &str = "send_y";
+
+    /// The root of these cases. A deployment holds its root outside the
+    /// database.
+    const ROOT: [u8; 32] = [0x3c; 32];
+
+    /// A `Write` tool that returns at once.
+    #[derive(Debug)]
+    struct Send;
+
+    impl Tool for Send {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"sent": input["to"]}))))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// The count of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls the tool twice in one turn, then answers.
+    /// Its ceiling allows a `Shadow` opt-in.
+    fn harness() -> AgentHarness {
+        harness_sending("a", "b")
+    }
+
+    /// The harness of [`harness`], with `first` and `second` as the
+    /// argument of each call.
+    fn harness_sending(first: &'static str, second: &'static str) -> AgentHarness {
+        let model = TryFnModel::new(move |request| match results(request) {
+            0 => calls(
+                &[
+                    ("c1", SEND, json!({"to": first})),
+                    ("c2", SEND, json!({"to": second})),
+                ],
+                1,
+            ),
+            _ => answer("both are sent", 1),
+        });
+        AgentHarness::new(model)
+            .tool(Arc::new(Send))
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// Run the agent on a new file. Returns the file, the run and the tool
+    /// results that the model read.
+    /// `mode` is the reversibility opt-in of the task.
+    async fn run(
+        dir: &tempfile::TempDir,
+        opt_in: bool,
+        mode: Option<RevMode>,
+    ) -> (std::path::PathBuf, ExecutionId, Vec<String>) {
+        let db = dir
+            .path()
+            .join(format!("agent-{opt_in}-{}.db", mode.is_some()));
+        let mut rt = runtime(&db, harness());
+        if opt_in {
+            let root = LedgerRoot::from_bytes(&ROOT).unwrap();
+            let config = write_ledger_config(LedgerCode::new("root-1").unwrap(), root).unwrap();
+            rt.set_write_ledger(Some(Arc::new(config)));
+        }
+        let mut task = AgentTask::new("send both");
+        task.reversibility = mode;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let results = tool_results(&report(state));
+        (db, exec, results)
+    }
+
+    fn rows(db: &std::path::Path) -> i64 {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row("SELECT count(*) FROM harvest_write_ledger", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_opt_in_writes_no_ledger_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (off_db, off, off_results) = run(&dir, false, None).await;
+        assert_eq!(rows(&off_db), 0);
+        let conn = rusqlite::Connection::open(&off_db).unwrap();
+        assert_eq!(load_key(&conn, off).unwrap(), None);
+        let keys: i64 = conn
+            .query_row("SELECT count(*) FROM harvest_write_ledger_keys", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(keys, 0);
+
+        // The switch on changes no result that the model reads.
+        let (_, _, on_results) = run(&dir, true, None).await;
+        assert_eq!(off_results, on_results);
+    }
+
+    /// With reversibility off, history holds no outcome kind and no class.
+    /// So each row records the call, the tool and the digests only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_resolved_call_records_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, exec, results) = run(&dir, true, None).await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows = entries_of(&conn, exec).unwrap();
+        assert_eq!(rows.len(), 2, "one row per call: {rows:?}");
+        for row in &rows {
+            assert_eq!(row.entry.tool.as_ref().map(LedgerId::as_str), Some(SEND));
+            assert!(row.entry.outcome.is_none(), "{:?}", row.entry);
+            assert!(row.entry.class.is_none(), "{:?}", row.entry);
+            assert!(row.entry.input_digest.is_some());
+            assert!(row.entry.output_digest.is_some());
+        }
+        assert_eq!(results.len(), 2, "{results:?}");
+    }
+
+    /// Under `Shadow`, each row also records the outcome kind and the class
+    /// that history holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_run_records_the_outcome_and_the_class_of_each_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, exec, results) = run(&dir, true, Some(RevMode::Shadow)).await;
+        assert_eq!(results.len(), 2, "{results:?}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows = entries_of(&conn, exec).unwrap();
+        assert_eq!(rows.len(), 2, "one row per call: {rows:?}");
+        let Some(StoredLedgerKey::Live { sealed, .. }) = load_key(&conn, exec).unwrap() else {
+            panic!("a run that digests a value has a live key");
+        };
+        let key = sealed.unseal(&LedgerRoot::from_bytes(&ROOT).unwrap(), exec);
+        let args = DigestRole::new(ROLE_TOOL_ARGS).unwrap();
+        let result = DigestRole::new(ROLE_TOOL_RESULT).unwrap();
+        let mut ids = Vec::new();
+        for row in &rows {
+            let entry = &row.entry;
+            assert_eq!(entry.step, LedgerStep::Call);
+            assert_eq!(entry.tool.as_ref().map(LedgerId::as_str), Some(SEND));
+            assert!(entry.outcome.is_some(), "{entry:?}");
+            assert!(
+                entry.class.is_some(),
+                "the outcome records its class: {entry:?}"
+            );
+            let call = entry.call.as_ref().expect("a call ref");
+            assert_eq!(call.execution_id, exec);
+            ids.push(call.call_id.as_str().to_owned());
+            let to = if call.call_id.as_str() == "c1" {
+                "a"
+            } else {
+                "b"
+            };
+            let input = serde_json::to_vec(&json!({"to": to})).unwrap();
+            let digest = entry.input_digest.as_ref().expect("an input digest");
+            assert!(key.matches(args, &input, digest));
+            let output = entry.output_digest.as_ref().expect("an output digest");
+            let mut matched = 0;
+            for text in &results {
+                if key.matches(result, text.as_bytes(), output) {
+                    matched += 1;
+                }
+            }
+            assert_eq!(matched, 1, "the result digest matches one tool result");
+        }
+        ids.sort();
+        assert_eq!(ids, ["c1", "c2"]);
+    }
+
+    /// Issue #3076: the end-to-end case of phase 5 on this backend.
+    ///
+    /// An opted-in agent calls a write tool twice. The runtime exports both
+    /// rows under the keyed chain. The key-destroy operation stands in for
+    /// erasure until #2945. The export then still verifies, and nobody can
+    /// recompute an old digest. The Postgres twin is in
+    /// `agent_reversibility_postgres.rs`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_tool_call_exports_and_survives_erasure_end_to_end() {
+        use crate::common::ledger::{
+            Keep, SECRET_A, SECRET_B, chain_key, check_after_erasure, check_export, config, unseal,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent-e2e.db");
+        let mut rt = runtime(&db, harness_sending(SECRET_A, SECRET_B));
+        let sink = Arc::new(Keep::default());
+        let switch = Arc::new(config(&sink));
+        rt.set_write_ledger(Some(Arc::clone(&switch)));
+
+        // Opt in and call.
+        let mut task = AgentTask::new("send both");
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let results = tool_results(&report(state));
+        assert_eq!(results.len(), 2, "{results:?}");
+
+        // Export. A second pass finds nothing due.
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 2);
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 0);
+        let records = sink.records_of(exec);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let stored = entries_of(&conn, exec).unwrap();
+        let key = unseal(load_key(&conn, exec).unwrap(), exec);
+        check_export(exec, &records, &stored, &key, SEND, &results);
+        drop(key);
+
+        // Erase: destroy the key of the run.
+        assert!(
+            rt.destroy_write_ledger_key(exec).unwrap(),
+            "a live key goes"
+        );
+        assert_eq!(
+            entries_of(&conn, exec).unwrap(),
+            stored,
+            "the destroy changes no ledger row"
+        );
+
+        // Verify: the stored chain, the delivered records and the digests.
+        let chain = rt
+            .verify_write_ledger_chain(&[chain_key().secret().clone()], None)
+            .unwrap();
+        assert!(chain.is_intact(), "{chain:?}");
+        assert_eq!(chain.checked, 2);
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 0);
+        assert_eq!(sink.records_of(exec), records, "no record goes again");
+        let stored_key = load_key(&conn, exec).unwrap();
+        check_after_erasure(exec, &records, stored_key, &switch, &results);
+        assert_eq!(
+            records[0].stamp().chain_prev,
+            autumn_harvest::audit_chain::GENESIS,
+            "the first record of a new file links to the genesis"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_with_the_switch_on_replays_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, exec, _) = run(&dir, true, Some(RevMode::Shadow)).await;
+        let rt = runtime(&db, harness());
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness())
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+    }
+}
+
 /// The `attended` modifier and the operator waivers of the policy table
 /// (issue #3001).
 ///

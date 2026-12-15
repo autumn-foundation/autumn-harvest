@@ -56,6 +56,12 @@
 //!   `harvest_task_queue` row of the execution and of each erased child. A
 //!   NULL checkpoint or output stays NULL. The terminal-task sweep deletes
 //!   these rows later, and never when that sweep is off.
+//! - The write ledger digest key of the execution (issue #3075). It is
+//!   destroyed, not tombstoned, and a marker row with no key material stays.
+//!   Each `harvest_write_ledger` row stays as it is, so the keyed chain still
+//!   verifies. The live store and the root cannot recompute an old digest
+//!   after that. A backup, a WAL archive or a dead tuple from before the
+//!   erasure keeps the sealed key until it expires (docs/audit-export.md).
 //!
 //! Non-terminal child executions are skipped and reported in
 //! [`EraseOutcome::skipped_children`]; they must be erased separately once
@@ -961,10 +967,17 @@ mod db {
             // redrivable PII survives.
             let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
                 scrub_callback_pii(conn, exec_id).await?;
+            // Issue #3075: a live key is data to erase, even with no row
+            // left. Retention deletes the key with the run, so a key here
+            // is rare. The run row is gone, so no later attempt can add a
+            // key. So this path leaves no marker: no retention pass would
+            // ever delete one.
+            let key_destroyed = drop_write_ledger_keys(conn, exec_id).await?;
             let (children, skipped_children, mut failures) =
                 cascade_children(conn, exec_id, now, visited, pool).await?;
             failures.splice(0..0, hooked);
             if !summary_scrubbed
+                && !key_destroyed
                 && completion_deliveries_scrubbed == 0
                 && dead_letters_scrubbed == 0
                 && children.is_empty()
@@ -1603,6 +1616,36 @@ mod db {
         .map_err(database_error)
     }
 
+    /// Destroy the write ledger digest key of the node `exec_id` (issue
+    /// #3075). Returns `true` when a live key was deleted.
+    ///
+    /// Each ledger digest is an HMAC under this key (R29). With the key
+    /// gone, nobody can test a guess against an old digest. A marker with no
+    /// key material stays, so a later attempt adds no fresh key.
+    ///
+    /// No ledger row changes. A delivered record cannot be recalled, and the
+    /// keyed chain shows a changed row as a break. So the chain still
+    /// verifies after the erasure. A run with no key gets the marker too.
+    /// Erasure has no ledger config, so it cannot tell whether the run
+    /// opted in.
+    async fn destroy_write_ledger_key(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        Ok(crate::write_ledger::pg::destroy_key(conn, exec_id).await?)
+    }
+
+    /// Delete every write ledger key row of `exec_id`, whose run row is
+    /// gone, and leave no marker (issue #3075).
+    ///
+    /// Returns `true` when a live key was deleted.
+    async fn drop_write_ledger_keys(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        Ok(crate::write_ledger::pg::delete_keys_of_run(conn, exec_id).await?)
+    }
+
     /// The failures of each erasure hook on the node `exec_id`, as erase
     /// failures of that node (issue #3047).
     async fn hook_failures(
@@ -1671,6 +1714,8 @@ mod db {
         // The cost ledger (issue #1996) names the run and its models
         // (issue #2267).
         let ledger_rows_deleted = crate::store::delete_llm_ledger(conn, exec_id).await?;
+        // Issue #3075: destroy the write ledger digest key of the run.
+        destroy_write_ledger_key(conn, exec_id).await?;
         // The entity state projection (issue #2259) copies the snapshot
         // payloads of this run.
         let entity_states_scrubbed =

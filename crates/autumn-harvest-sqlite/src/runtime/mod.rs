@@ -23,6 +23,8 @@ mod erase;
 mod external;
 mod features;
 mod fork;
+mod ledger_export;
+mod ledger_key;
 mod loaded_cycle;
 mod local_activity;
 mod open;
@@ -74,6 +76,7 @@ pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use engine_metrics::QUEUE as METRICS_QUEUE;
+pub use ledger_export::deliver_write_ledger_claim;
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
@@ -199,6 +202,12 @@ pub struct SqliteRuntime {
     /// The capability labels of this worker. A task runs here only when
     /// they meet its `requires`.
     worker_labels: std::sync::Arc<HashMap<String, String>>,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off, so no attempt stages an entry.
+    write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The stream id of the ledger export of this file (issue #3074). It is
+    /// `LEDGER_STREAM` unless a fleet gives each tenant file its own.
+    write_ledger_stream: autumn_harvest::write_ledger::LedgerCode,
     /// The breaker policy of each registered activity that is not local.
     breaker_policies: HashMap<String, autumn_harvest::policy::CircuitBreakerPolicy>,
     /// The in-process circuit breakers, as on a Postgres worker. Each

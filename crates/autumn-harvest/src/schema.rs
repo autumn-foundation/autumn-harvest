@@ -1410,6 +1410,92 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
 
+    /// The opt-in write ledger of agent writes (issue #3072).
+    ///
+    /// One row per resolved tool step, keyed by its activity attempt and its
+    /// position in that attempt. It holds codes, ids, times and keyed
+    /// digests only. `write_ledger::LedgerRow` maps an entry to these
+    /// columns. A trigger lets the claim set the three stamp columns once.
+    harvest_write_ledger (workflow_exec_id, activity_id, attempt, entry_index) {
+        workflow_exec_id -> Uuid,
+        activity_id      -> Uuid,
+        attempt          -> Int8,
+        entry_index      -> Int4,
+        step             -> Text,
+        activity_type    -> Text,
+        occurred_at      -> Timestamptz,
+        call_exec_id     -> Nullable<Uuid>,
+        call_step        -> Nullable<Int8>,
+        call_id          -> Nullable<Text>,
+        tool             -> Nullable<Text>,
+        outcome          -> Nullable<Text>,
+        unknown_cause    -> Nullable<Text>,
+        unknown_attempt  -> Nullable<Int8>,
+        class_scope      -> Nullable<Text>,
+        class_code       -> Nullable<Text>,
+        class_declared   -> Nullable<Text>,
+        class_basis      -> Nullable<Text>,
+        flags            -> Int2,
+        residue          -> Text,
+        irreversible     -> Text,
+        violations       -> Text,
+        waiver           -> Nullable<Text>,
+        compensation     -> Nullable<Text>,
+        input_digest     -> Nullable<Bytea>,
+        output_digest    -> Nullable<Bytea>,
+        export_seq       -> Nullable<Int8>,
+        chain_prev       -> Nullable<Bytea>,
+        chain_hash       -> Nullable<Bytea>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+
+    /// The sealed write ledger digest key of each run (issue #3072).
+    ///
+    /// A row with no root and no key marks a destroyed key. A trigger
+    /// refuses every `UPDATE`.
+    harvest_write_ledger_keys (workflow_exec_id) {
+        workflow_exec_id -> Uuid,
+        root_id          -> Nullable<Text>,
+        sealed_key       -> Nullable<Bytea>,
+        created_at       -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+
+    /// The delivery cursor of the write ledger export, one row per stream
+    /// and shard (issue #3072). Its shape follows
+    /// `harvest_audit_export_cursor`. Its assigned seq and its epoch never
+    /// move back, and a row is never deleted.
+    harvest_write_ledger_cursor (stream_id, shard_id) {
+        stream_id            -> Text,
+        shard_id             -> Int4,
+        last_assigned_seq    -> Int8,
+        last_acked_seq       -> Int8,
+        claim_epoch          -> Int8,
+        lease_until          -> Nullable<Timestamptz>,
+        next_attempt_at      -> Timestamptz,
+        consecutive_failures -> Int4,
+        last_status          -> Nullable<Int4>,
+        last_error           -> Nullable<Text>,
+        last_delivered_at    -> Nullable<Timestamptz>,
+        updated_at           -> Timestamptz,
+        retired_at           -> Nullable<Timestamptz>,
+        chain_head           -> Nullable<Bytea>,
+        chain_start_seq      -> Nullable<Int8>,
+        chain_head_seq       -> Nullable<Int8>,
+        chain_newest_at      -> Nullable<Timestamptz>,
+        chain_mac            -> Nullable<Bytea>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+
     /// Durable workflow output-stream chunks (issue #1974).
     ///
     /// Written in the worker persist transaction by
