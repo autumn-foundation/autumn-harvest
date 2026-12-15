@@ -255,6 +255,17 @@ pub(super) fn start_in_tx(
         // (issue #698).
         return matrix.insert_fresh(conn, workflow_name, None, input, fresh);
     };
+    // Issue #1977: a start with a tenant must not attach to, cancel, replace
+    // or seal a run of another tenant. The check runs before any write. A
+    // start with no tenant is trusted code, so it passes.
+    if let Some(tenant) = fresh.config.tenant.as_deref()
+        && store::other_tenant_holds_key(conn, workflow_name, id, tenant)?
+    {
+        return Err(SqliteError::TenantConflict {
+            workflow_name: workflow_name.to_string(),
+            workflow_id: id.to_string(),
+        });
+    }
     let Some((prior_exec, prior_state)) =
         store::find_active_execution_by_key(conn, workflow_name, id)?
     else {

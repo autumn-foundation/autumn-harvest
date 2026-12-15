@@ -211,6 +211,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT MAX(seq) FROM harvest_events WHERE exec_id = ?1` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
 
+## `other_tenant_holds_key`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT 1 FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 AND state NOT IN ...` | `harvest_executions`: Search on `idx_harvest_executions_key` |
+
 ## `parent_link`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -250,6 +258,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, retry_of...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `run_tenant`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT tenant FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `running_detached_children`
 

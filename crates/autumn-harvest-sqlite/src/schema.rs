@@ -227,8 +227,11 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     sla_breached INTEGER NOT NULL DEFAULT 0, -- 1 once a drive pass saw the run
                                            -- pass its SLA deadline. Each run
                                            -- breaches at most once.
-    sla_breached_at INTEGER                -- the time of the breach scan in epoch
+    sla_breached_at INTEGER,               -- the time of the breach scan in epoch
                                            -- microseconds. NULL = no breach.
+    tenant TEXT                            -- the verified tenant of the run (issue
+                                           -- #1977). NULL = no tenant. A derived
+                                           -- run copies it. History never holds it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1080,6 +1083,9 @@ use crate::error::SqliteResult;
 ///   `sla_breached` and `sla_breached_at`. Each is nullable or defaults to
 ///   0, so an old row has no SLA and no breach. The partial index of the
 ///   breach scan is built here, after the columns.
+/// - **issue #1977** — `harvest_executions.tenant`, the verified tenant of a
+///   run. It is nullable, so an old row has no tenant. A tenant start then
+///   counts the row as a run of another tenant, as on Postgres.
 ///
 /// # Errors
 ///
@@ -1181,6 +1187,13 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_schedule_origin_columns(conn)?;
     add_triage_hold_columns(conn)?;
     add_sla_columns(conn)?;
+    // issue #1977: the verified tenant of a run.
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "tenant",
+        "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
+    )?;
     widen_ledger_model_check(conn)
 }
 

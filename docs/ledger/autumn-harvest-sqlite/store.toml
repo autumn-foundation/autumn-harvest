@@ -184,6 +184,14 @@ tables = ["harvest_events"]
 measured = "docs/performance-sqlite-runtime-drive.md"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["other_tenant_holds_key"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["parent_link"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -217,6 +225,14 @@ measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["run_config"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["run_tenant"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]

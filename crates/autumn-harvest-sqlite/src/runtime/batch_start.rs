@@ -149,6 +149,7 @@ fn start_item_in_tx(
             fields: RunFields {
                 memo: None,
                 search_attrs: (!attrs.is_empty()).then_some(attrs),
+                tenant: None,
             },
             input_check: None,
             admission: policy.map(|p| &p.admission),

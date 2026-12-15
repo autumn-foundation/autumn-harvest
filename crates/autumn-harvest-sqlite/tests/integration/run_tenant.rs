@@ -183,6 +183,18 @@ fn runs(rt: &SqliteRuntime, names: &[&str]) -> Vec<(ExecutionId, String, String)
     all
 }
 
+/// Completes each `tp_waits` run that still waits, so that its history
+/// ends and replays.
+async fn finish_live_runs(rt: &mut SqliteRuntime) {
+    for (exec, _, state) in runs(rt, &["tp_waits"]) {
+        if state == "RUNNING" {
+            rt.send_signal(exec, "go", json!(1)).unwrap();
+            let state = rt.run_until_blocked(exec).await.unwrap();
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        }
+    }
+}
+
 /// The stored history of each run, with its type.
 fn histories(
     rt: &SqliteRuntime,
@@ -344,7 +356,15 @@ async fn reset_and_rerun_copy_the_tenant() {
                 "every derived run shares tenant {tenant:?}: {exec}"
             );
         }
-        assert_all_replay(histories(&rt, &all)).await;
+        finish_live_runs(&mut rt).await;
+        // A reset seals its source with `WorkflowResetTerminated`, outside
+        // the body. So only the runs that no reset sealed replay here.
+        let unsealed: Vec<_> = runs(&rt, &["tp_waits"])
+            .into_iter()
+            .filter(|(exec, _, _)| [forked, reset, rerun].contains(exec))
+            .collect();
+        assert_eq!(unsealed.len(), 3, "{unsealed:?}");
+        assert_all_replay(histories(&rt, &unsealed)).await;
     }
 }
 
@@ -431,7 +451,8 @@ async fn a_tenant_start_refuses_a_reconciled_seal_of_another_tenant() {
                     history,
                     "the prior keeps its history"
                 );
-                assert_all_replay(histories(&rt, &all)).await;
+                finish_live_runs(&mut rt).await;
+                assert_all_replay(histories(&rt, &runs(&rt, &["tp_waits"]))).await;
             }
         }
     }

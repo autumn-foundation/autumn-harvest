@@ -36,7 +36,7 @@ impl SqliteRuntime {
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns a
     /// persistence error if the row cannot be read.
     pub fn run_tenant(&self, exec: ExecutionId) -> SqliteResult<Option<String>> {
-        Err(SqliteError::Unsupported(format!("the tenant of {exec}")))
+        store::run_tenant(&self.conn, exec)
     }
 
     /// The full ordered event history — the canonical, replayable log.

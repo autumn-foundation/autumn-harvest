@@ -11,6 +11,7 @@ use super::SqliteRuntime;
 use super::checks::{capped, capped_pair, key_in_chain, signal_key, stage_keyed};
 use super::outcome::{SignalDelivery, SignalWithStart, SignalWithStartOutcome};
 use super::run_rows::RunFields;
+use super::start::check_tenant;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 impl SqliteRuntime {
@@ -228,7 +229,7 @@ impl SqliteRuntime {
             signal_name,
             signal_payload,
             idempotency_key,
-            tenant: _,
+            tenant,
         } = request;
         // The depth cap binds an attach too. Each check below recurses over a
         // payload, or drops it by recursion on a refusal.
@@ -239,6 +240,7 @@ impl SqliteRuntime {
         if workflow_id.trim().is_empty() {
             return Err(SqliteError::BlankWorkflowId);
         }
+        check_tenant(tenant)?;
         // The input cap applies only when the call creates a run. An attach
         // ignores the input, as on Postgres (issue #918).
         self.check_registered(workflow_name)?;
@@ -246,7 +248,8 @@ impl SqliteRuntime {
         // An overdue prior ends first, so the call replaces it.
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let now = (self.now_fn)().as_millisecond();
-        let config = self.start_config(workflow_name, now)?;
+        let mut config = self.start_config(workflow_name, now)?;
+        config.tenant = tenant.map(str::to_owned);
         // Checked only where they apply: the input when a run is created, the
         // signal after the key probe (issue #2467).
         let input_check = self.workflow_infos.get(workflow_name).cloned();

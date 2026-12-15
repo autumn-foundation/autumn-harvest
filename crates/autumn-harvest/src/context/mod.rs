@@ -608,9 +608,13 @@ pub struct ActivityContext {
     /// #783). Set by the constructor, not by the caller's identity, so it can
     /// never disagree with the dispatch path that actually built the context.
     is_local: bool,
-    /// `false` on a backend that stores no run tenant, such as
-    /// `autumn-harvest-sqlite`. The embedded constructors clear it.
+    /// `false` on a backend that stores no run tenant. The embedded
+    /// constructors clear it. An embedded backend that seeds the tenant sets
+    /// it again.
     keeps_run_tenant: bool,
+    /// The run tenant that an embedded backend read at claim (issue #1977).
+    /// [`Self::run_tenant`] returns it when the context has no pool.
+    embedded_run_tenant: Option<String>,
     /// The dispatch task queue (issue #783); the owning workflow task's queue
     /// for a local activity.
     queue_name: String,

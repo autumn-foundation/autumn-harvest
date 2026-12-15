@@ -410,7 +410,11 @@ impl SqliteRuntime {
         queue::delete_pending_tasks_for_execution(&tx, exec)?;
         queue::delete_unfired_timers_for_execution(&tx, exec)?;
         let config = match type_config {
-            Some(config) => config,
+            // A cross-type successor keeps the tenant of its run (issue #1977).
+            Some(config) => store::RunConfig {
+                tenant: store::run_tenant(&tx, exec)?,
+                ..config
+            },
             None => successor_config(store::run_config(&tx, exec)?, now, None, 1, None),
         };
         store::seal_execution(&tx, exec, SEALED_STATE)?;

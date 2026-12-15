@@ -88,6 +88,7 @@ fn start_held(
     let fields = RunFields {
         memo: options.memo.as_ref(),
         search_attrs: (!options.search_attributes.is_empty()).then_some(&options.search_attributes),
+        tenant: None,
     };
     let outcome = start_in_tx(
         tx,
@@ -237,6 +238,15 @@ impl SqliteRuntime {
                 "start throttle is mutually exclusive with debounce and batching".to_string(),
             ));
         }
+        // A held start keeps no tenant, so a tenant start is refused before
+        // it is held, as the Postgres start route does (issue #1977).
+        if options.tenant.is_some()
+            && (debounce_key.is_some() || batch_key.is_some() || throttle_key.is_some())
+        {
+            return Err(SqliteError::InvalidAdmission(
+                "a tenant-bound start cannot be throttled, debounced or batched".to_string(),
+            ));
+        }
         let now = (self.now_fn)().as_millisecond();
         // A debounce and a batch fire later with no gate, so the gate binds
         // here, as at the Postgres start route.
@@ -304,11 +314,12 @@ impl SqliteRuntime {
             reuse_policy,
             memo,
             search_attributes,
-            tenant: _,
+            tenant,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
+            tenant: tenant.as_deref(),
         };
         self.start_checked(
             workflow_name,

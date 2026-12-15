@@ -201,6 +201,7 @@ pub fn fresh_run_config(
         local_retry_at: None,
         sla_ms,
         sla_deadline_at: sla_ms.map(|ms| now.saturating_add(ms)),
+        tenant: None,
     })
 }
 

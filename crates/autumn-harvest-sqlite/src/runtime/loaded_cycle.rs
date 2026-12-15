@@ -725,6 +725,7 @@ impl SqliteRuntime {
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
+                    tenant: config.tenant.as_deref(),
                     state: &shared_state,
                     sessions: crate::session::SessionHost {
                         worker_id: &worker_id,
