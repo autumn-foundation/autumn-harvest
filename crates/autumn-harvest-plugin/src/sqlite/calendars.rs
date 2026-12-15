@@ -89,6 +89,13 @@ struct SqliteUpdateCalendarRequest {
     exclusion_dates: Vec<jiff::civil::Date>,
 }
 
+/// The `{name}` segment. A tenant route adds the tenant to the path, so a
+/// bare `Path<String>` would refuse it.
+#[derive(Deserialize)]
+struct SqliteCalendarParams {
+    name: String,
+}
+
 /// The `404` of a missing calendar, as on Postgres.
 fn not_found(name: &str) -> AutumnError {
     AutumnError::not_found_msg(format!("calendar '{name}' not found"))
@@ -107,7 +114,7 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Vec<CalendarResponse
 /// `GET /calendars/{name}`: one calendar and its dates.
 async fn get_one(
     State(state): State<ApiState>,
-    Path(name): Path<String>,
+    Path(SqliteCalendarParams { name }): Path<SqliteCalendarParams>,
 ) -> Result<Json<CalendarDetailResponse>, AutumnError> {
     let key = name.clone();
     let detail = state
@@ -141,7 +148,7 @@ async fn create(
 /// `PUT /calendars/{name}`: replace the dates of a calendar.
 async fn replace(
     State(state): State<ApiState>,
-    Path(name): Path<String>,
+    Path(SqliteCalendarParams { name }): Path<SqliteCalendarParams>,
     Json(body): Json<SqliteUpdateCalendarRequest>,
 ) -> Result<StatusCode, AutumnError> {
     state
@@ -157,7 +164,7 @@ async fn replace(
 /// a `400`, as on Postgres.
 async fn delete(
     State(state): State<ApiState>,
-    Path(name): Path<String>,
+    Path(SqliteCalendarParams { name }): Path<SqliteCalendarParams>,
 ) -> Result<StatusCode, AutumnError> {
     state
         .handle()?
