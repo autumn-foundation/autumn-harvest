@@ -504,7 +504,6 @@ mod feature_gate_tests {
     fn pure_metadata_and_observability_register() {
         // These fields change no execution here.
         let mut info = base_wf_info();
-        info.sla = Some(Duration::from_secs(3600));
         info.owner = Some("payments-team");
         info.runbook_url = Some("https://runbook.example/x");
         info.severity = Some("high");

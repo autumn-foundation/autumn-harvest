@@ -2014,6 +2014,42 @@ mod tests {
         }
     }
 
+    // An old `harvest_executions` gets the four SLA columns. The old row has
+    // no SLA and no breach.
+    #[test]
+    fn migrate_adds_the_sla_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<i64>, Option<i64>, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT sla_ms, sla_deadline_at, sla_breached, sla_breached_at \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, 0, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in [
+            "sla_ms",
+            "sla_deadline_at",
+            "sla_breached",
+            "sla_breached_at",
+        ] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
     // An old `harvest_executions` gets the two start provenance columns. The
     // old row reads NULL in both, so it is an ordinary start.
     #[test]
