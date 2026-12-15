@@ -30,7 +30,7 @@ use autumn_harvest_agent::{
     ModelTurn, Report, ScoreContext, ScoreInput, Scorer, StopReason, TokenUsage, Verdict,
     agent_loop_info, sqlite,
 };
-use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteRuntime};
+use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteRuntime, StartOptions};
 use common::{Reply, ScriptedModel, answer, report, runtime};
 use futures::FutureExt as _;
 use serde_json::{Value, json};
@@ -131,6 +131,20 @@ async fn drive(rt: &mut SqliteRuntime, task: &AgentTask) -> (ExecutionId, RunSta
     let exec = sqlite::start(rt, task).expect("the run starts");
     let state = rt.run_until_blocked(exec).await.expect("the run drives");
     (exec, state)
+}
+
+/// Start `task` as a run of `tenant`, drive it until it blocks, and return
+/// its state.
+async fn drive_as(rt: &mut SqliteRuntime, task: &AgentTask, tenant: &str) -> RunState {
+    let options = StartOptions {
+        tenant: Some(tenant.to_owned()),
+        ..StartOptions::default()
+    };
+    let exec = rt
+        .start_workflow_with_options("agent_loop", serde_json::to_value(task).unwrap(), options)
+        .expect("the run starts")
+        .exec_id;
+    rt.run_until_blocked(exec).await.expect("the run drives")
 }
 
 /// The text of the last user message of `request`.
@@ -651,12 +665,15 @@ async fn a_kind_of_another_tenant_fails_before_any_model_call() {
         .scorer(Arc::clone(&scorer) as Arc<dyn Scorer>)
         .sampling_policies(store_with(2));
     let mut rt = runtime(&db, harness);
-    let (_exec, state) = drive(&mut rt, &task(1).tenant("globex")).await;
+    let state = drive_as(&mut rt, &task(1).tenant("globex"), "globex").await;
     refused(&state, "other_tenant");
     let (_exec, state) = drive(&mut rt, &task(1)).await;
     refused(&state, "other_tenant");
-    assert_eq!(model.calls(), 0);
+    // The check reads the run tenant, so a task tenant alone admits nothing.
     let (_exec, state) = drive(&mut rt, &task(1).tenant("acme")).await;
+    refused(&state, "other_tenant");
+    assert_eq!(model.calls(), 0);
+    let state = drive_as(&mut rt, &task(1).tenant("acme"), "acme").await;
     assert_eq!(report(state).stop, AgentStop::Completed);
 }
 

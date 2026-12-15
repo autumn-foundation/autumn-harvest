@@ -338,12 +338,19 @@ fn register_sampling(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
             std::future::ready(run_vote_key(&h, &request))
         })
     });
-    // SQLite keeps no run tenant, so the task tenant applies (issue #2442).
+    // The check reads the run tenant, as the `#[activity]` body does. A
+    // failed read fails closed, and a retry reads it again.
     let h = Arc::clone(harness);
-    rt.register_activity_with_body(&agent_answer_check_info(), move |input| {
-        call(input, |request: CheckRequest| {
-            let h = Arc::clone(&h);
-            async move { admission(&h, &request, request.tenant.as_deref()).await }
+    rt.register_activity_with_context(&agent_answer_check_info(), move |ctx, input| {
+        let h = Arc::clone(&h);
+        Box::pin(async move {
+            let request: CheckRequest = decode(input)?;
+            let tenant = if ctx.keeps_run_tenant() {
+                ctx.run_tenant().await.map_err(|err| err.to_string())?
+            } else {
+                request.tenant.clone()
+            };
+            encode(admission(&h, &request, tenant.as_deref()).await?)
         })
     });
 }
