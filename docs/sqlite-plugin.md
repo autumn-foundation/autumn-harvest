@@ -853,7 +853,9 @@ The engine records differ from Postgres in two ways:
 
 A run records its start once, on its first drive, on every start path. A
 restart does not count it again. A fork or a reset whose carried history
-holds scheduled work records its start once on both backends.
+holds scheduled work records its start once on both backends. A Postgres
+dead-letter redrive of a run with no scheduled work since its start or its
+last marker records the start again. SQLite has no dead-letter queue.
 
 `GET /admin/metrics` serves the four queue gauges in the Postgres text,
 built by the Postgres formatter. It needs no admin, as on Postgres. Two

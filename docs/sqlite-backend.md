@@ -1261,6 +1261,9 @@ ends, and Postgres records one sample for each executor cycle. A fork or a
 reset whose carried history holds scheduled work records its start once on
 both backends. The Postgres worker reads only the events after the fork or
 reset marker, so the carried work of the source does not hide the start.
+A Postgres dead-letter redrive of a run with no scheduled work since its
+start or its last marker records the start again. This backend has no
+dead-letter queue.
 The upgrade of a file from before the marker sets it on each open run whose
 history holds one event. So a run that the old runtime never drove counts
 its start once.

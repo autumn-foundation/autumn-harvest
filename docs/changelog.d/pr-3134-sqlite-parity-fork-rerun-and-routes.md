@@ -425,12 +425,17 @@ start path guards in the SQLite `engine_metrics` suite, and
 records `harvest.workflow.started` once for a fork or a reset whose carried
 history holds scheduled work. Before, it recorded no start for that run, but
 it recorded its terminal. The scheduling check now reads only the events
-after the last `WorkflowForked` or `WorkflowResetFork` marker. Both backends
-now count a fork or a reset once.
+after the last `WorkflowForked` or `WorkflowResetFork` marker. So a fork or
+a reset records its start once, as a fresh start does. One difference
+stays. A Postgres dead-letter redrive of a run with no scheduled work since
+its start or its last marker records the start again. That was already true
+of a plain run. The SQLite runtime has no dead-letter queue.
 Tests: `a_fork_records_its_start_once`, `a_reset_records_its_start_once`,
 `a_reset_of_a_fork_records_its_start_once` and
 `a_plain_start_records_its_start_once` in the Postgres
-`fork_start_metric_tests` suite, and the `telemetry::start_rule` unit tests.
+`fork_start_metric_tests` suite, the `telemetry::start_rule` unit tests,
+and `a_reset_of_a_fork_records_its_start_once` in the SQLite
+`engine_metrics` suite.
 
 **Postgres erasure of task queue rows.** A Postgres erasure now tombstones
 `harvest_task_queue.input`, `heartbeat_details` and `output` of the run and
