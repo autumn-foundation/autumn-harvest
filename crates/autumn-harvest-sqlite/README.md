@@ -194,6 +194,11 @@ A complete, runnable version is in
   `sweep_codec_reencryption_once` moves each stored codec envelope onto the
   active key, as the Postgres rotation sweep does. Only the ciphertext
   changes, and a compare-and-swap makes it lose to an erasure.
+- **Dead letters.** A run that reaches a history cap writes one dead letter,
+  as on Postgres. Each Harvest file holds the dead letters of its own runs.
+  `list_dead_letters`, `aggregate_dead_letters`, `replay_dead_letter`, the
+  discard methods and `redrive_dead_letter` act on them. A redrive reopens
+  the `FAILED` run. The quota check counts the dead letters of a key.
 
 ## Gaps
 
@@ -204,7 +209,7 @@ ships, a gap is rejected by name:
 - Distributed / multi-writer workers; multi-server crash recovery (#2948).
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - The full management API (`HarvestPlugin` serves the core routes, issue
-  #2467; the rest is #2941), sharding (#2949).
+  #2467; the rest is #2941), sharding and the dead-letter routes (#2949).
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

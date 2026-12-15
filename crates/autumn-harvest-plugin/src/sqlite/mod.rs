@@ -70,6 +70,7 @@ pub(crate) mod triggers;
 mod ui;
 mod version_reads;
 mod wake;
+mod write_audit;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};

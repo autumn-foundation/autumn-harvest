@@ -177,3 +177,54 @@ async fn the_quota_view_counts_the_open_runs_and_their_history() {
     assert_eq!(view, [("t1", 2), ("t2", 1)]);
     assert!(rows.iter().all(|r| r.history_bytes > 0), "{rows:?}");
 }
+
+/// Store a dead letter of `exec` under the quota key `key`.
+fn dead_letter(dir: &std::path::Path, exec: autumn_harvest::ExecutionId, key: &str) {
+    rusqlite::Connection::open(dir.join("harvest.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+                input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+                quota_key) \
+             VALUES (?1, ?2, 'default', 'workflow', ?3, NULL, '{}', 'capped', 1, 0, NULL, \
+                     NULL, 'tenant_job', ?4)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                exec.to_string(),
+                key,
+            ],
+        )
+        .unwrap();
+}
+
+/// The view counts the dead letters of each key, as the Postgres list does.
+/// A key with dead letters and no open run still has a row.
+#[tokio::test]
+async fn the_quota_view_counts_the_dead_letters_of_each_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock, reader) = file_runtime(dir.path(), &[tenant_job_info()]);
+    let t1 = rt
+        .start_workflow("tenant_job", json!({ "tenant": "t1" }))
+        .unwrap();
+    rt.start_workflow("tenant_job", json!({ "tenant": "t2" }))
+        .unwrap();
+    rt.run_until_idle().await.unwrap();
+    dead_letter(dir.path(), t1, "t1");
+    dead_letter(dir.path(), t1, "t1");
+    dead_letter(dir.path(), t1, "t3");
+
+    let rows = reader.quota_usage().unwrap();
+
+    let view: Vec<_> = rows
+        .iter()
+        .map(|r| (r.quota_key.as_str(), r.active_executions, r.dead_letters))
+        .collect();
+    assert_eq!(view, [("t1", 1, 2), ("t2", 1, 0), ("t3", 0, 1)]);
+    let t3 = rows.iter().find(|r| r.quota_key == "t3").unwrap();
+    assert_eq!(
+        (t3.workflow_name.as_str(), t3.history_bytes),
+        ("tenant_job", 0)
+    );
+}

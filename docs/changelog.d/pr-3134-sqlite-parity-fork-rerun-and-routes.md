@@ -473,6 +473,16 @@ failed row for a malformed id or an unknown run. Tests: `cost_hold` in the
 SQLite suite, and `audit_parity` and the cost hold tests in the SQLite plugin
 suite.
 
+**Start and signal audit rows on SQLite (issue #2947).** A start, a signal,
+a by-id signal, a signal-with-start and an update-with-start on the SQLite
+plugin wrote no audit row. Now each writes the Postgres row, with the same
+action, status, target, route, summary, shard and key. A succeeded start
+names its run, or the business id of a held start. A by-id signal writes the
+row of the execution route, and a key with no run a failed row on the by-id
+route. A DAG on a workflow start route now answers the Postgres `400` and
+writes its failed row. Tests: `audit_parity` and
+`a_workflow_route_refuses_a_dag_and_audits_it` in the SQLite plugin suite.
+
 **Agent profile and sampling policy routes on SQLite (issue #2947).** The
 SQLite plugin used to refuse `agent_overlay_store` and answer `501` on the
 agent profile, refine policy and sampling policy routes. Now its control
@@ -507,6 +517,20 @@ keys of a tenant run go to the namespace of its tenant. A control run keeps
 its keys. A store call off every driver is refused. Tests:
 `two_tenants_with_one_agent_id_keep_their_own_memory` in `sqlite_plugin_fleet`,
 and the `store_scope` unit tests of the agent crate.
+
+**Dead letters on SQLite (issue #2949).** A SQLite run that reached a history
+cap used to fail with no dead letter, and the quota dead letter stock was
+always zero. Now the seal writes one row to `harvest_dead_letters`, in the
+Postgres shape. Each Harvest file holds the dead letters of its own runs.
+`SqliteRuntime` lists, counts and aggregates them, and replays, discards and
+redrives them, as the Postgres routes do. A redrive appends
+`WorkflowRedriven` and reopens the `FAILED` run. The quota check and
+`GET /admin/quotas` count the dead letters of each key, and a purge deletes
+the dead letters of a run. The pure dead letter model moves to
+`autumn_harvest::dlq_model`, so it builds without the `db` feature. The
+plugin dead letter routes still answer `501`. Tests: `dead_letters` and
+`admission::quota` in the SQLite suite, and `admission_parity` in the SQLite
+plugin suite.
 
 **An activity deadline that passes during the result upload times out on
 SQLite.** The SQLite worker checked the start-to-close and schedule-to-close

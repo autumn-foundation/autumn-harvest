@@ -707,18 +707,18 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
 | `GET /workflows/{id}/result` | `wait` |
-| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429` |
-| `POST /workflows/{workflow_name}/signal-with-start` | |
-| `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query |
+| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
+| `POST /workflows/{workflow_name}/signal-with-start` | A DAG answers `400`. Each call adds the Postgres audit row |
+| `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
 | `GET`/`POST /workflows/{id}/query/{query_name}` | |
 | `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
 | `GET /workflows/{id}/update/{update_id}/result` | searches the retry chain, deepest first. `200`, `409`, `202` or `404`, as on Postgres |
-| `POST /workflows/{workflow_name}/update-with-start` | starts or attaches, and runs the update in the request. See [Update-with-start](#update-with-start) |
+| `POST /workflows/{workflow_name}/update-with-start` | starts or attaches, and runs the update in the request. Each call adds the Postgres audit row. See [Update-with-start](#update-with-start) |
 | `GET /workflows/{id}/queries` | the sorted names of the query handlers of the run |
 | `GET /workflows/types/{workflow_name}/handlers` | the declared query and update handlers. An unknown type lists none |
 | `GET /workflows/by-id/{workflow_name}/{workflow_id}` | also `/result` |
-| `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | |
+| `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | adds the audit row of the execution route. A key with no run adds one failed row on this route |
 | `GET`/`POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` | wraps the answer as `execution_id` and `result` |
 | `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` | admin only. Optional `reason`. The row of the cancel names the execution route, as on Postgres |
 | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
@@ -1078,10 +1078,10 @@ body. Each row carries `shard_id: 0`, and a held start names the queue
 
 - `GET /admin/concurrency` counts the open runs of each key, as a
   supersede counts them. A `defer` holds no task here, so `pending` is 0.
-- `GET /admin/quotas` counts the runs and the history bytes that a quota
-  check counts. This backend stores no quota override. So `override` is
-  `null` and `override_source` is `none`. It has no dead letter queue, so
-  `dead_letters` is 0.
+- `GET /admin/quotas` counts the runs, the history bytes and the dead
+  letters that a quota check counts. A key with dead letters and no open
+  run has a row, as on Postgres. This backend stores no quota override. So
+  `override` is `null` and `override_source` is `none`.
 - `GET /admin/debounce`, `GET /batches/pending` and `GET
   /admin/start-throttle` list the held starts. The `id` of a debounce or a
   batch is a UUID v5 of its type and key.
@@ -1456,12 +1456,13 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **A start and a signal write no audit row when they succeed.** On
-  Postgres each writes one. On SQLite, `GET /admin/audit` lists the token
-  and deny rows. It also lists each refusal of a reserved name or type, and
-  each agent answer (issue #2972). See [Agent answers](#agent-answers). A
-  cancel, a terminate, a pause and the operator routes write the Postgres
-  rows.
+- **An audit row is best effort.** A start, a signal, a signal-with-start,
+  an update-with-start, a cancel, a terminate, a pause and the operator
+  routes write the Postgres rows. A failed write logs a warning, and the
+  call keeps its answer. On Postgres a start or a signal that cannot write
+  its succeeded row answers an error, although the write took effect.
+- **A webhook or connector start writes no audit row.** On Postgres the
+  trigger calls the start route, which writes one (#2947).
 - The token and audit routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 

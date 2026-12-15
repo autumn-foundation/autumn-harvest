@@ -535,6 +535,14 @@
 //! [`SqliteRuntime::set_history_event_hard_cap`] and
 //! [`SqliteRuntime::set_history_byte_hard_cap`].
 //!
+//! A run that reaches a cap also writes one [`DeadLetter`], in the
+//! transaction that seals it. Each Harvest file holds the dead letters of
+//! its own runs. [`SqliteRuntime::list_dead_letters`] reads them.
+//! [`SqliteRuntime::replay_dead_letter`], the discard methods and
+//! [`SqliteRuntime::redrive_dead_letter`] act on them, as the Postgres
+//! routes do. A redrive appends `WorkflowRedriven` and reopens the
+//! `FAILED` run.
+//!
 //! ## Timers, mutex, local activities, timeout and retry (issue #2029)
 //!
 //! Each primitive records the Postgres events, so its history replays on the
@@ -580,8 +588,8 @@
 //!   The count leaves out each run that the start supersedes. A batch run
 //!   takes its key from its first payload. A
 //!   child over its quota makes its parent wait 500 ms to 3 s, then try
-//!   again. A continue-as-new and a retry keep the key and are exempt. This
-//!   backend has no dead letter queue, so that stock is zero. The LLM caps
+//!   again. A continue-as-new and a retry keep the key and are exempt. The
+//!   dead letter stock counts the stored dead letters of the key. The LLM caps
 //!   bound each activity attempt, from the ledger spend at claim.
 //! - **`max_input_bytes`.** The declared cap raises the global input cap of
 //!   the type. It never lowers it. Each start path, the workflow context and
@@ -975,6 +983,7 @@ mod calendar;
 mod codec;
 pub mod codec_rotation;
 mod composition;
+mod dead_letter;
 mod dispatch;
 mod dispatch_pause;
 mod entity_state;
@@ -1038,6 +1047,7 @@ pub use crate::auth::{
     StoredToken,
 };
 pub use crate::calendar::{CalendarDetail, CalendarRow};
+pub use crate::dead_letter::DeadLetter;
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{

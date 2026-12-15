@@ -45,6 +45,7 @@ use super::api::{
 };
 use super::driver::{MAX_RETRY_HOPS, UpdateWithStartParams};
 use super::pause::resolve_audited;
+use super::write_audit::{PlainVerb, WriteAudit, plain_workflow_refusal, update_with_start_row};
 use crate::api::HarvestApiState;
 
 const CANCEL_BY_ID_ROUTE: &str = "POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel";
@@ -351,6 +352,9 @@ struct SqliteUpdateWithStartBody {
 /// A field that this backend cannot honour is refused by name. An update
 /// completes in the request, so `wait_for_stage` takes `completed` only,
 /// and `timeout_secs` has nothing to wait for.
+///
+/// Each outcome after the reserved check writes the Postgres
+/// `workflow.update_with_start` row.
 async fn update_with_start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -369,6 +373,11 @@ async fn update_with_start(
     {
         return Ok(response);
     }
+    let audit = WriteAudit {
+        operation: OP_WORKFLOW_UPDATE_WITH_START,
+        route: UPDATE_WITH_START_ROUTE,
+        key: body.idempotency_key.as_deref(),
+    };
     if body.id_reuse_policy.as_deref() == Some("terminate_if_running")
         && !crate::api::has_harvest_admin_access(
             &state.flags,
@@ -376,6 +385,10 @@ async fn update_with_start(
         )
         .await
     {
+        let summary = "unauthorized: terminate_if_running requires admin access";
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
         return Err(AutumnError::unauthorized_msg("authentication required"));
     }
     refuse_unsupported(&[
@@ -395,22 +408,24 @@ async fn update_with_start(
         ("timeout_secs", body.timeout_secs.is_some()),
     ])?;
     let handle = state.handle()?;
-    let is_dag = handle
-        .catalog()
-        .dags
-        .iter()
-        .any(|dag| dag.name == workflow_name);
-    if !handle.workflow_names().contains(&workflow_name) {
-        return Err(AutumnError::not_found_msg(format!(
-            "workflow '{workflow_name}'"
-        )));
+    if let Some((summary, error)) =
+        plain_workflow_refusal(&handle, &workflow_name, PlainVerb::UpdateWithStart)
+    {
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
+        return Err(error);
     }
-    if is_dag {
-        return Err(AutumnError::bad_request_msg(format!(
-            "workflow '{workflow_name}' is a registered DAG; update-with-start applies to plain workflows"
-        )));
-    }
-    let reuse_policy = crate::api::parse_reuse_policy(body.id_reuse_policy.as_deref())?;
+    let reuse_policy = match crate::api::parse_reuse_policy(body.id_reuse_policy.as_deref()) {
+        Ok(policy) => policy,
+        Err(error) => {
+            let summary = "invalid id_reuse_policy";
+            audit
+                .refuse(&state, &headers, &workflow_name, summary)
+                .await;
+            return Err(error);
+        }
+    };
     // The id of a keyed call derives from its key, so a retry finds its
     // first admission. The Postgres route derives it the same way.
     let update_id = body
@@ -430,14 +445,21 @@ async fn update_with_start(
         update_name: body.update_name,
         update_input: body.update_args.unwrap_or(Value::Null),
         update_id,
-        idempotency_key: body.idempotency_key,
+        idempotency_key: body.idempotency_key.clone(),
     };
     // This backend never stores a run with a blank id, so no keyed retry
     // can need one.
     if let Err(response) = crate::api::reject_empty_workflow_id(Some(&request.workflow_id)) {
+        let summary = "empty workflow_id";
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
         return Ok(response);
     }
-    Ok(match handle.update_with_start(request).await {
+    let result = handle.update_with_start(request).await;
+    let row = update_with_start_row(&workflow_name, &result);
+    audit.write(&state, &headers, &row).await;
+    Ok(match result {
         Ok(outcome) => update_with_start_reply(&workflow_name, &body.workflow_id, &outcome),
         Err(error) => update_with_start_error(&workflow_name, update_id, error),
     })

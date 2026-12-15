@@ -69,7 +69,7 @@ async fn restock(_ctx: &WorkflowContext, qty: i64) -> Result<i64, String> {
     Ok(qty)
 }
 
-fn app(dir: &Path, profile: &str) -> TestClient {
+pub fn app(dir: &Path, profile: &str) -> TestClient {
     TestApp::new()
         .config(super::config(dir))
         .profile(profile)
@@ -154,7 +154,7 @@ async fn wait_open(client: &TestClient, exec: &str) {
 }
 
 /// The history of `exec` replays on the core.
-async fn assert_replays(client: &TestClient, exec: &str, info: WorkflowInfo) {
+pub async fn assert_replays(client: &TestClient, exec: &str, info: WorkflowInfo) {
     let handle = client
         .state()
         .extension::<HarvestSqlite>()

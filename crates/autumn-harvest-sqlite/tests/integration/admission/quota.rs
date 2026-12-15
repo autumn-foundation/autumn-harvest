@@ -37,10 +37,14 @@ async fn no_caps(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     Ok(input)
 }
 
+/// Runs `step` forever, so a history cap ends it with a dead letter.
 #[workflow(quota(key = "input.tenant", max_dead_letters = 1))]
-async fn dead_letter_capped(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
-    let _ = ctx;
-    Ok(input)
+async fn dead_letter_capped(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    loop {
+        ctx.execute_activity_raw("step", json!(null), "default")
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 }
 
 /// Fails its first attempt, then completes.
@@ -206,17 +210,32 @@ async fn the_history_bytes_cap_rejects_once_exceeded() {
     start(&mut rt, "history_capped", "globex").unwrap();
 }
 
+/// Mirrors `dead_letters_cap_rejects_once_reached`. The history cap writes
+/// the dead letter of the run, with its quota key.
 #[tokio::test]
-async fn the_dead_letter_stock_is_zero_on_this_backend() {
+async fn dead_letters_cap_rejects_once_reached() {
     let (mut rt, _clock) = runtime(&[dead_letter_capped_info()]);
-    // The backend has no dead letter queue, so the cap of 1 never refuses.
-    for _ in 0..3 {
-        let exec = start(&mut rt, "dead_letter_capped", "acme").unwrap();
-        let state = rt.run_until_blocked(exec).await.unwrap();
-        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
-        assert_replays(&rt, exec, &[dead_letter_capped_info()]).await;
-    }
-    assert_eq!(run_count(&rt), 3);
+    rt.register_activity_raw("step", ActivitySpec::new(1, |_: Value| Ok(json!(null))));
+    rt.set_history_event_hard_cap(Some(10));
+    let exec = start(&mut rt, "dead_letter_capped", "acme").unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    let rows = rt.list_dead_letters(10, None).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].quota_key.as_deref(), Some("acme"));
+    assert_replays(&rt, exec, &[dead_letter_capped_info()]).await;
+
+    let err = start(&mut rt, "dead_letter_capped", "acme").unwrap_err();
+    assert_quota_exceeded(
+        &err,
+        "dead_letter_capped",
+        "acme",
+        QuotaResource::DeadLetters,
+        1,
+    );
+    // Another key has no dead letter, so it starts.
+    start(&mut rt, "dead_letter_capped", "globex").unwrap();
+    assert_eq!(run_count(&rt), 2);
 }
 
 #[tokio::test]

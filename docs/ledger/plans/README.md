@@ -83,6 +83,7 @@ One page for each source file. See [the Ledger profiles](../README.md).
 - [`autumn-harvest-sqlite/batch`](autumn-harvest-sqlite/batch.md)
 - [`autumn-harvest-sqlite/calendar`](autumn-harvest-sqlite/calendar.md)
 - [`autumn-harvest-sqlite/codec_rotation`](autumn-harvest-sqlite/codec_rotation.md)
+- [`autumn-harvest-sqlite/dead_letter`](autumn-harvest-sqlite/dead_letter.md)
 - [`autumn-harvest-sqlite/dispatch_pause`](autumn-harvest-sqlite/dispatch_pause.md)
 - [`autumn-harvest-sqlite/erase`](autumn-harvest-sqlite/erase.md)
 - [`autumn-harvest-sqlite/external_task`](autumn-harvest-sqlite/external_task.md)

@@ -1230,6 +1230,37 @@ CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_key
 -- The cascade of an erasure finds the summarized children of a run.
 CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_parent
     ON harvest_execution_summaries (parent_exec_id) WHERE parent_exec_id IS NOT NULL;
+
+-- The dead letters of the runs of this file, as on Postgres. A history cap
+-- writes one row in the transaction of the seal. `failed_at` holds epoch
+-- microseconds. `workflow_name` and `quota_key` copy the run, so the quota
+-- stock never reads the run row. The table is new, so `CREATE TABLE IF NOT
+-- EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_dead_letters (
+    id               TEXT    PRIMARY KEY,
+    original_task_id TEXT    NOT NULL,
+    queue_name       TEXT    NOT NULL,
+    task_type        TEXT    NOT NULL,   -- `workflow` or `activity`.
+    exec_id          TEXT    NOT NULL,   -- the run of the task.
+    activity_name    TEXT,
+    input_json       TEXT    NOT NULL,   -- the stored input of the task.
+    error            TEXT    NOT NULL,
+    attempts         INTEGER NOT NULL,
+    failed_at        INTEGER NOT NULL,
+    owner            TEXT,
+    severity         TEXT,
+    workflow_name    TEXT,
+    quota_key        TEXT
+);
+-- The list reads the newest rows first, and the bulk filters the oldest.
+CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_failed_at
+    ON harvest_dead_letters (failed_at, id);
+-- The quota stock counts the rows of one type and key.
+CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_quota
+    ON harvest_dead_letters (workflow_name, quota_key) WHERE quota_key IS NOT NULL;
+-- The purge and the redrive filter read the rows of one run.
+CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_exec
+    ON harvest_dead_letters (exec_id);
 "
 );
 

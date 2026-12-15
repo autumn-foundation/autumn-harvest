@@ -361,6 +361,67 @@ async fn the_concurrency_and_quota_views_count_the_open_runs() {
     assert_eq!(types[0]["workflow_name"], "adm_capped");
 }
 
+/// Store a dead letter of `adm_capped` under the quota key `key`.
+fn dead_letter(dir: &Path, key: &str) {
+    rusqlite::Connection::open(dir.join("app.harvest.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+                input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+                quota_key) \
+             VALUES (?1, ?2, 'default', 'workflow', 'gone', NULL, '{}', 'capped', 1, 0, \
+                     NULL, NULL, 'adm_capped', ?3)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                key,
+            ],
+        )
+        .unwrap();
+}
+
+/// The quota view counts the dead letters of each key, as the Postgres list
+/// does. A key with dead letters and no open run still has a row.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_quota_view_counts_the_dead_letters_of_each_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    assert_eq!(
+        start(&client, "adm_capped", json!({ "tenant": "t1" }))
+            .await
+            .0,
+        201
+    );
+    dead_letter(dir.path(), "t1");
+    dead_letter(dir.path(), "t1");
+    dead_letter(dir.path(), "t9");
+
+    let (status, quotas) = get(&client, "/admin/quotas").await;
+
+    assert_eq!(status, 200, "{quotas}");
+    let rows = quotas["quotas"].as_array().unwrap();
+    let view: Vec<(Value, Value, Value, Value)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["quota_key"].clone(),
+                row["usage"]["active_executions"].clone(),
+                row["usage"]["dead_letters"].clone(),
+                row["shards"][0]["dead_letters"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        view,
+        [
+            (json!("t1"), json!(1), json!(2), json!(2)),
+            (json!("t9"), json!(0), json!(1), json!(1)),
+        ],
+        "{quotas}"
+    );
+}
+
 /// A manual trigger takes a token, as on Postgres. With none free, the route
 /// answers the `deferred` body and holds the run.
 #[tokio::test(flavor = "multi_thread")]

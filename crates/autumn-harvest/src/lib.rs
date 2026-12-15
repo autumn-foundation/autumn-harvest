@@ -661,6 +661,8 @@ pub mod webhook_trigger;
 #[cfg(feature = "db")]
 #[doc(hidden)]
 pub mod dlq;
+/// The pure dead-letter model that both backends share.
+pub mod dlq_model;
 /// Automatic load shedding driven by backlog age (issue #1794).
 pub mod load_shed;
 #[cfg(feature = "db")]
@@ -1031,8 +1033,7 @@ pub use diesel;
 #[cfg(feature = "db")]
 pub use diesel_async;
 
-#[cfg(feature = "db")]
-pub use dlq::parse_instant;
+pub use dlq_model::parse_instant;
 
 #[cfg(feature = "db")]
 pub use queue::{ConcurrencyKeyStats, QueueScalingSignal, QueueTaskCounts, queue_task_counts};

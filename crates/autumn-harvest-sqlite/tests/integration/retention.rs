@@ -42,6 +42,16 @@ async fn echo(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Runs `work` forever, so a history cap ends it with a dead letter.
+#[workflow]
+async fn endless(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
+    loop {
+        ctx.execute_activity_raw("work", json!(n), "default")
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+}
+
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// The tables that hold rows of a run.
@@ -58,6 +68,7 @@ fn runtime(path: &std::path::Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     rt.register_workflow(&busy_info());
     rt.register_workflow(&echo_info());
+    rt.register_workflow(&endless_info());
     rt.register_workflow(&holds_a_session_info());
     rt.register_activity_raw("work", ActivitySpec::new(1, Ok));
     rt
@@ -279,4 +290,33 @@ async fn purge_removes_the_sessions_of_a_run() {
 
     assert_eq!(purge_two_hours_on(&mut rt), 1);
     assert_eq!(sessions(&path), 0, "the purge removes the session row");
+}
+
+/// Mirrors the Postgres purge, which deletes the dead letters of a run with
+/// the run.
+#[tokio::test]
+async fn a_purge_removes_the_dead_letters_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge.sqlite3");
+    let mut rt = runtime(&path);
+    rt.set_history_event_hard_cap(Some(10));
+    let exec = rt.start_workflow("endless", json!(1)).unwrap();
+    assert!(matches!(
+        rt.run_until_blocked(exec).await.unwrap(),
+        RunState::Failed(_)
+    ));
+    assert_eq!(rt.dead_letter_count().unwrap(), 1);
+
+    assert_eq!(purge_two_hours_on(&mut rt), 1);
+
+    assert_eq!(rt.dead_letter_count().unwrap(), 0);
+    let left: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_dead_letters WHERE exec_id = ?1",
+            [exec.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
 }

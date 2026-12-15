@@ -423,7 +423,7 @@ does.
 | Option | Effect on this backend |
 | --- | --- |
 | `concurrency` | A start stores the key on the run. Under `cancel_running`, a new run asks the oldest open runs of its type and key to cancel, until the limit holds. The quota does not count a run that the start supersedes. An attach, a child and a successor never supersede. A `defer` limit always holds, because one workflow task runs at a time. |
-| `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock is zero: this backend has no dead letter queue. The LLM caps bound each activity attempt. A held start that a quota refuses at its fire waits 5 s. A schedule slot that a quota refuses stays due. |
+| `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock counts the stored dead letters of the key. The LLM caps bound each activity attempt. A held start that a quota refuses at its fire waits 5 s. A schedule slot that a quota refuses stays due. |
 | `max_input_bytes` | Raises the input cap of the type. It never lowers the global cap. Each start path, the workflow context and replay use it. |
 | `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. See [Debounced workflow starts](debounce.md). |
 | `batch` | `admit_start` adds the payload to the open batch of its key. The run gets a JSON array of the payloads, and its keys come from the first payload. A full batch starts its run at once. `max_size` must be 1 to 1000, and `max_wait` at most 24 hours. |
@@ -1156,6 +1156,40 @@ Postgres measures `pg_column_size(event_data)` instead. That size is the
 stored datum of the one column, with its header. It includes no tuple or row
 overhead. Postgres stores the payload as binary jsonb, and TOAST can compress
 a large value. So the two byte counts can differ.
+
+### Dead letters
+
+A run that reaches a history cap also writes one row to
+`harvest_dead_letters`, in the transaction that seals it `FAILED`. Each
+Harvest file holds the dead letters of its own runs. The row has the shape
+of a Postgres dead letter: `task_type` is `workflow`, the queue is
+`default`, and `error` holds the cap reason JSON. Parse it as
+`DeadLetterReason`. The row copies the input, the triage tags, the
+workflow type and the quota key of the run.
+
+| Method | What it does |
+| --- | --- |
+| `list_dead_letters(limit, owner)` | The newest rows first. `owner` filters by the triage owner. |
+| `dead_letter_count()` | The number of stored rows. |
+| `aggregate_dead_letters(params)` | The rows grouped by a dimension, with the shared grouping of the Postgres route. |
+| `replay_dead_letter(id)` | Consumes the row of a `RUNNING` run. A run in any other state returns `WorkflowNotRunning`, as on Postgres. |
+| `bulk_replay_dead_letters(filter)` | Replays each matching row, and reports each refused row in `failures`. |
+| `discard_dead_letters_batch(ids)` and `bulk_discard_dead_letters(filter)` | Delete rows. A missing id is skipped. A dry run of a bulk filter deletes nothing. |
+| `redrive_dead_letter(id, reason)` | Reopens a `FAILED` run, as the Postgres redrive does. |
+| `redrive_dead_letters(filter, reason)` | Redrives each matching row, with the shared row cap and spread. |
+
+A redrive appends `WorkflowRedriven` and moves the run back to `RUNNING`.
+It clears the failure, the output, the close time and the pause record. The
+deadline and the SLA start again from the redrive, and the breach flag
+clears. A row of a `RUNNING` or `PAUSED` run is a skip, and the row goes. A
+run in another state is refused, and so is a run with an erased input. A
+spread redrive holds each run until its slot, through the start time of the
+run. The redriven history replays on the core `WorkflowReplayer`.
+
+The quota check counts the stored dead letters of a key against
+`max_dead_letters`. `purge_terminal` deletes the dead letters of each run
+that it removes. The erasure does not scrub a dead letter input, as the
+Postgres erasure scrubs only callback rows.
 
 ### Timers, mutex, local activities, timeout and retry (issue #2029)
 
@@ -2565,14 +2599,15 @@ implementation does not ship. The silent gaps follow the list.
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
 - The synthetic canary and its routes: #2946.
-- The audit rows of a start and a signal, and the audit export routes:
-  #2947. The runtime keeps the run tenant, the management API binds it, and
-  retention honours the tenant ages. The cost hold runs, and a cancel and a
-  terminate write their audit rows. Each agent option runs, also with a
-  Harvest per tenant.
+- The audit export routes, and the audit row of a webhook or connector
+  start: #2947. The runtime keeps the run tenant, the management API binds
+  it, and retention honours the tenant ages. The cost hold runs, and each
+  workflow write route writes its Postgres audit rows. Each agent option
+  runs, also with a Harvest per tenant.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
-- Sharding, the Vantage write pages and dead letters: #2949.
+- Sharding, the Vantage write pages and the dead-letter routes of the
+  plugin: #2949. The runtime stores, replays and redrives dead letters.
 
 The silent gaps have issues too. An activity's `default_queue` routing
 (#2948) is accepted and ignored. So are the `audit_export_*` options of the
