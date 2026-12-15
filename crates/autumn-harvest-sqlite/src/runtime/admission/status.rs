@@ -199,14 +199,32 @@ pub fn quota_usage(conn: &Connection) -> SqliteResult<Vec<QuotaUsage>> {
              SELECT exec_id, workflow_name, quota_key FROM harvest_executions \
               WHERE quota_key IS NOT NULL AND state IN ('RUNNING', 'PAUSED') \
                 AND cancel_reason IS NULL \
-         ) \
-         SELECT a.workflow_name, a.quota_key, COUNT(DISTINCT a.exec_id), \
-                COALESCE(SUM(",
+         ), \
+         used AS ( \
+             SELECT a.workflow_name, a.quota_key, COUNT(DISTINCT a.exec_id) AS runs, \
+                    COALESCE(SUM(",
         crate::store::stored_bytes_sql!("e"),
-        "), 0) \
-           FROM active a LEFT JOIN harvest_events e ON e.exec_id = a.exec_id \
-          GROUP BY a.workflow_name, a.quota_key \
-          ORDER BY a.workflow_name, a.quota_key",
+        "), 0) AS bytes \
+               FROM active a LEFT JOIN harvest_events e ON e.exec_id = a.exec_id \
+              GROUP BY a.workflow_name, a.quota_key \
+         ), \
+         dl AS ( \
+             SELECT workflow_name, quota_key, COUNT(*) AS rows_held \
+               FROM harvest_dead_letters \
+              WHERE quota_key IS NOT NULL AND workflow_name IS NOT NULL \
+              GROUP BY workflow_name, quota_key \
+         ), \
+         keys AS ( \
+             SELECT workflow_name, quota_key FROM used \
+             UNION SELECT workflow_name, quota_key FROM dl \
+         ) \
+         SELECT k.workflow_name, k.quota_key, COALESCE(u.runs, 0), \
+                COALESCE(u.bytes, 0), COALESCE(d.rows_held, 0) \
+           FROM keys k \
+           LEFT JOIN used u ON u.workflow_name = k.workflow_name \
+                           AND u.quota_key = k.quota_key \
+           LEFT JOIN dl d ON d.workflow_name = k.workflow_name AND d.quota_key = k.quota_key \
+          ORDER BY k.workflow_name, k.quota_key",
     ))?
     .query_map([], |row| {
         Ok(QuotaUsage {
@@ -214,7 +232,7 @@ pub fn quota_usage(conn: &Connection) -> SqliteResult<Vec<QuotaUsage>> {
             quota_key: row.get(1)?,
             active_executions: row.get(2)?,
             history_bytes: row.get(3)?,
-            dead_letters: 0,
+            dead_letters: row.get(4)?,
         })
     })?
     .collect::<Result<_, _>>()

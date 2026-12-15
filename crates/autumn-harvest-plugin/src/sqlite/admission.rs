@@ -215,8 +215,8 @@ async fn concurrency(State(state): State<ApiState>) -> Result<Json<Value>, Autum
 /// `GET /admin/quotas`, in the Postgres body.
 ///
 /// This backend stores no quota override, so `override` is `null` and
-/// `override_source` is `none`. It has no dead letter queue, so each
-/// `dead_letters` is 0.
+/// `override_source` is `none`. Each `dead_letters` counts the stored dead
+/// letters of the key.
 async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
     let rows = read(&state, SqliteReader::quota_usage).await?;
@@ -232,7 +232,7 @@ async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnErro
                 json!({
                     "active_executions": row.active_executions,
                     "history_bytes": row.history_bytes,
-                    "dead_letters": 0,
+                    "dead_letters": row.dead_letters,
                 }),
             );
             entry.extend(crate::api::quota_limit_fields(
@@ -245,7 +245,7 @@ async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnErro
                     "shard_id": SHARD,
                     "active_executions": row.active_executions,
                     "history_bytes": row.history_bytes,
-                    "dead_letters": 0,
+                    "dead_letters": row.dead_letters,
                 }]),
             );
             Value::Object(entry)
