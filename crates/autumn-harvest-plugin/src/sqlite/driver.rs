@@ -371,8 +371,8 @@ impl Retention {
     /// tick does.
     ///
     /// Each step starts where the step before stopped. Runs that an open
-    /// recorded fork reads can fill a whole step, so a step that started
-    /// at the oldest run each time could read them forever.
+    /// recorded fork reads can fill a whole step. A step that started at
+    /// the oldest run each time could then read them forever.
     ///
     /// Each step deletes the blobs that its purge released, as the Postgres
     /// pass does after each delete. The last step of a pass then runs the

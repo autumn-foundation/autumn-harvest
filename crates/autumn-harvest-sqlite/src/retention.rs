@@ -370,8 +370,8 @@ fn start_of(resume: Option<&PurgeCursor>, only: Option<&str>) -> Option<Position
 /// `budget` counts down one per full batch. At zero the pass stops and
 /// returns its position, because more may remain. It returns `None` when
 /// the pass reaches the end of its scope. A run that the pass keeps still
-/// moves the position, so the next call starts past it, as the Postgres
-/// tick does with its scan cursor.
+/// moves the position, so the next call starts past it. The Postgres tick
+/// moves its scan cursor the same way.
 fn purge_scope(
     conn: &mut Connection,
     cutoff_micros: i64,
