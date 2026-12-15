@@ -278,7 +278,7 @@ pub async fn drain_ready(
             owner.result_store,
             &task,
             max_attempts,
-            (now, finalize_now),
+            (now, finalize_now, elapsed, failure_now),
             result,
             &llm_calls,
             staged_writes,
@@ -1723,8 +1723,15 @@ pub fn finalize_activity_result(
     Ok(produced)
 }
 
-/// Finalize the body result of `task`, through the result writer when the
-/// task has one. `clock` holds the cycle `now` and the finalize time.
+/// The clocks of one finalize: the cycle `now`, the finalize time, the real
+/// runtime of the body and the clock seam.
+type BodyClock<'a> = (
+    i64,
+    i64,
+    std::time::Duration,
+    &'a (dyn Fn() -> i64 + Send + Sync),
+);
+
 /// Returns the timeout that an attempt overran, if any.
 ///
 /// Start-to-close comes first, so an overrun of both records `StartToClose`.
@@ -1742,6 +1749,16 @@ fn post_body_timeout(
     }
 }
 
+/// Finalize the body result of `task`, through the result writer when the
+/// task has one. See [`BodyClock`] for `clock`.
+///
+/// The upload of a writer result runs after the post-body deadline checks.
+/// The upload can take any time. So the checks run again after the upload,
+/// with a fresh clock, and the upload time counts toward start-to-close. The
+/// Postgres timeout scanner times out a `RUNNING` row past its deadline,
+/// whatever its result. This backend has no scanner, so it seals the timeout
+/// inline. A timeout writes no reference row. The orphan sweep reclaims the
+/// blob, as it does for a lost claim.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_body_result(
     conn: &mut Connection,
@@ -1749,12 +1766,23 @@ async fn finalize_body_result(
     store: Option<ResultStore<'_>>,
     task: &ClaimedTask,
     max_attempts: u32,
-    (now, finalize_now): (i64, i64),
+    clock: BodyClock<'_>,
     result: Result<Value, String>,
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
+    let (now, mut finalize_now, elapsed, failure_now) = clock;
+    let uploads = store.is_some() && task.result_writer && result.is_ok();
+    let upload_started = std::time::Instant::now();
     let (result, stored) = store_writer_result(store, task, result).await;
+    if uploads {
+        finalize_now = failure_now();
+        let attempt = elapsed.saturating_add(upload_started.elapsed());
+        if let Some(timeout) = post_body_timeout(attempt, task, finalize_now) {
+            finalize_activity_timeout(conn, exec_id, task, timeout)?;
+            return Ok(true);
+        }
+    }
     match stored {
         Some(stored) => finalize_stored_result(
             conn,

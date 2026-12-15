@@ -467,6 +467,22 @@ store, so the row lands in the Harvest file on SQLite and in the default
 shard on Postgres. No `/tenants/{key}/..` route serves them. Tests:
 `agent_routes_parity` in the SQLite plugin suite.
 
+**A keyed with-start retry of another tenant is refused (issue #1977).** A
+keyed signal-with-start or update-with-start retry replayed its first
+outcome before any tenant check. A caller with a tenant could so get the
+run, and the recorded update result, of another tenant that used the same
+key. Both backends now check the replayed run before they return it. A run
+of another tenant, or a run with no tenant, gives `TenantConflict`. A
+caller with no tenant is trusted code and still replays. The new
+`autumn_harvest::tenant::crosses_tenant` holds the rule for both backends,
+and the Postgres start conflict check calls it too.
+`UpdateDedupeRow` gains the `tenant` of the run. Tests:
+`a_keyed_retry_of_another_tenant_is_a_tenant_conflict_on_both_routes` in
+the Postgres `with_start_shared_tests`, the two
+`a_keyed_*retry_of_another_tenant_is_a_tenant_conflict` tests in the SQLite
+`update_with_start` and `signal_with_start` suites, and the
+`crosses_tenant` unit tests.
+
 **The agent with a Harvest per tenant on SQLite (issue #2947).** The SQLite
 plugin used to refuse `agent` with `sqlite_per_tenant()`, because each tenant
 driver shares one harness. Now `AgentHarness::scope_stores` takes a
@@ -490,3 +506,16 @@ the dead letters of a run. The pure dead letter model moves to
 plugin dead letter routes still answer `501`. Tests: `dead_letters` and
 `admission::quota` in the SQLite suite, and `admission_parity` in the SQLite
 plugin suite.
+
+**An activity deadline that passes during the result upload times out on
+SQLite.** The SQLite worker checked the start-to-close and schedule-to-close
+deadlines after the body. The upload of a result-writer output came after
+those checks. So a slow upload that ended past a deadline still recorded
+`ActivityCompleted`. Now the worker reads the clock again after the upload
+and runs the same checks. The upload time counts toward start-to-close. A
+deadline that passed ends the activity `ActivityTimedOut`, as the Postgres
+timeout scanner does for a `RUNNING` row. A lost claim still writes nothing.
+The blob is left for the orphan sweep. Tests:
+`a_schedule_to_close_deadline_that_passes_during_the_upload_times_out` and
+`a_start_to_close_budget_that_the_upload_overruns_times_out` in the SQLite
+`payload_store` suite.

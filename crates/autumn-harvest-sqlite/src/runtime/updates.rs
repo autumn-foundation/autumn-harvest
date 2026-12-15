@@ -17,7 +17,7 @@ use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{capped, capped_pair, refuse_unless_running};
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
-use super::start::check_tenant;
+use super::start::{check_tenant, refuse_crossed_replay};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::terminal::settle_update_context;
 
@@ -277,6 +277,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::WorkflowInputInvalid`] for an input that fails the
     ///   `input_schema` of the type.
     /// - [`SqliteError::AlreadyExists`] for a `RejectDuplicate` collision.
+    /// - [`SqliteError::TenantConflict`] when a call with a tenant meets a run
+    ///   of another tenant. A keyed retry checks the run that it replays too.
     /// - [`SqliteError::DeferrableStart`] for a fresh start that an admission
     ///   option of the type can hold.
     /// - [`SqliteError::WorkflowPaused`] for a `PAUSED` prior.
@@ -317,6 +319,8 @@ impl SqliteRuntime {
             && let Some(prior) =
                 store::find_admitted_update(&self.conn, workflow_name, workflow_id, update_id)?
         {
+            // A keyed replay must not hand a tenant the run of another tenant.
+            refuse_crossed_replay(&self.conn, tenant, prior.0, workflow_name, workflow_id)?;
             return self.replay_admission(prior, update_id);
         }
         // The Postgres route checks the gate before its attach decision. So

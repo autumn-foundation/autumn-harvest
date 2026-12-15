@@ -370,3 +370,28 @@ pub(super) fn check_tenant(tenant: Option<&str>) -> SqliteResult<()> {
         _ => Ok(()),
     }
 }
+
+/// Refuse a keyed replay that would hand a caller with tenant `tenant` the
+/// run `exec` of another tenant (issue #1977).
+///
+/// [`crosses_tenant`](autumn_harvest::tenant::crosses_tenant) holds the rule,
+/// as on Postgres. A caller with no tenant reads no row.
+pub(super) fn refuse_crossed_replay(
+    conn: &rusqlite::Connection,
+    tenant: Option<&str>,
+    exec: ExecutionId,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> SqliteResult<()> {
+    if tenant.is_none() {
+        return Ok(());
+    }
+    let run = store::run_tenant(conn, exec)?;
+    if autumn_harvest::tenant::crosses_tenant(tenant, run.as_deref()) {
+        return Err(SqliteError::TenantConflict {
+            workflow_name: workflow_name.to_string(),
+            workflow_id: workflow_id.to_string(),
+        });
+    }
+    Ok(())
+}

@@ -399,6 +399,10 @@ tenant-bound credential. Never set it from caller input.
 - A start with a tenant refuses a live or terminal run of its key that has
   another tenant. It returns `SqliteError::TenantConflict` and writes
   nothing. A run with no tenant counts as another tenant.
+- A keyed `signal_with_start` or `update_with_start` retry with a tenant
+  checks the run that it replays. A run of another tenant returns
+  `SqliteError::TenantConflict`, so the retry never gets that run or its
+  recorded update result.
 - A start with no tenant is trusted code. It attaches to a run of any
   tenant.
 - A tenant start that a debounce, a batch or a throttle would hold returns
@@ -2055,6 +2059,11 @@ skips the result cap.
   with `ReservedResultKey`, as on Postgres.
 - A failed upload is a retryable failure of the attempt. Postgres leaves
   that claim to its lease. This backend has no lease scanner.
+- The worker checks the start-to-close and schedule-to-close deadlines
+  again after the upload, and the upload time counts toward start-to-close.
+  A deadline that passes during the upload ends the activity
+  `ActivityTimedOut`, as the Postgres timeout scanner ends a `RUNNING` row.
+  The blob then has no reference row, so it is left for the orphan sweep.
 - A purge removes the reference rows of its runs. `PurgeReport::released_blobs`
   names each blob that no run references after it, and
   `SqliteRuntime::release_blobs` deletes them. `purge_terminal` keeps them
