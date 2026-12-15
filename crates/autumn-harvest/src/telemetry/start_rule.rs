@@ -4,24 +4,30 @@
 
 use crate::event::WorkflowEvent;
 
-/// Whether a run already scheduled work in its own history.
+/// Whether an earlier dispatch of a run already ran, by its own history.
 ///
 /// The worker records `harvest.workflow.started` on the first dispatch of a
 /// run. A scheduling event shows that an earlier dispatch already ran its
 /// decision, so the worker does not count the run again.
 ///
+/// A `WorkflowRedriven` event shows it too. A dead letter of a workflow task
+/// fails its run, and only a redrive reopens it. The redrive enqueues a new
+/// workflow task, and its claim is a first attempt. The run started before
+/// its dead letter, so its start is not counted again.
+///
 /// A fork and a reset copy a prefix of the history of their source. Each one
-/// appends its marker just after that prefix. The scheduling events of the
-/// prefix are work of the source, so the rule reads only the events after
-/// the last marker. A reset of a fork carries the marker of the fork, and the
-/// marker of the reset comes after it.
+/// appends its marker just after that prefix. The events of the prefix are
+/// work of the source, so the rule reads only the events after the last
+/// marker. A reset of a fork carries the marker of the fork, and the marker
+/// of the reset comes after it.
 #[must_use]
-pub fn scheduled_work_since_run_start(events: &[WorkflowEvent]) -> bool {
+pub fn dispatched_since_run_start(events: &[WorkflowEvent]) -> bool {
     let own = events
         .iter()
         .rposition(is_carried_prefix_marker)
         .map_or(events, |marker| &events[marker + 1..]);
-    own.iter().any(is_scheduling_event)
+    own.iter()
+        .any(|event| is_scheduling_event(event) || is_redrive(event))
 }
 
 /// Whether `event` ends the history prefix that a fork or a reset carries.
@@ -30,6 +36,11 @@ const fn is_carried_prefix_marker(event: &WorkflowEvent) -> bool {
         event,
         WorkflowEvent::WorkflowForked { .. } | WorkflowEvent::WorkflowResetFork { .. }
     )
+}
+
+/// Whether `event` reopens a run that a dead letter failed.
+const fn is_redrive(event: &WorkflowEvent) -> bool {
+    matches!(event, WorkflowEvent::WorkflowRedriven { .. })
 }
 
 /// Whether `event` records work that a decision of the run scheduled.
@@ -47,10 +58,11 @@ const fn is_scheduling_event(event: &WorkflowEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::scheduled_work_since_run_start;
+    use super::dispatched_since_run_start;
     use crate::event::{ForkEffects, WorkflowEvent};
     use crate::types::{ActivityExecId, ExecutionId, ShardId, TimerId};
     use serde_json::json;
+    use uuid::Uuid;
 
     fn started() -> WorkflowEvent {
         WorkflowEvent::workflow_started(json!({}), jiff::Timestamp::now())
@@ -102,6 +114,18 @@ mod tests {
         }
     }
 
+    fn failed() -> WorkflowEvent {
+        WorkflowEvent::workflow_failed("workflow task timed out".to_owned())
+    }
+
+    fn redriven() -> WorkflowEvent {
+        WorkflowEvent::WorkflowRedriven {
+            redriven_at: jiff::Timestamp::now(),
+            dead_letter_id: Uuid::new_v4(),
+            reason: None,
+        }
+    }
+
     /// A history with one completed activity, as a source run records it.
     fn carried() -> Vec<WorkflowEvent> {
         let id = ActivityExecId::new();
@@ -110,17 +134,17 @@ mod tests {
 
     #[test]
     fn a_fresh_start_has_scheduled_nothing() {
-        assert!(!scheduled_work_since_run_start(&[started()]));
+        assert!(!dispatched_since_run_start(&[started()]));
     }
 
     #[test]
     fn a_plain_run_with_a_scheduled_activity_has_scheduled_work() {
-        assert!(scheduled_work_since_run_start(&carried()));
+        assert!(dispatched_since_run_start(&carried()));
     }
 
     #[test]
     fn a_plain_run_with_a_started_timer_has_scheduled_work() {
-        assert!(scheduled_work_since_run_start(&[started(), timer()]));
+        assert!(dispatched_since_run_start(&[started(), timer()]));
     }
 
     #[test]
@@ -128,11 +152,11 @@ mod tests {
         let mut events = carried();
         events.push(forked());
         assert!(
-            !scheduled_work_since_run_start(&events),
+            !dispatched_since_run_start(&events),
             "the carried activity is work of the source, not of the fork"
         );
         events.push(timer());
-        assert!(scheduled_work_since_run_start(&events));
+        assert!(dispatched_since_run_start(&events));
     }
 
     #[test]
@@ -140,11 +164,11 @@ mod tests {
         let mut events = carried();
         events.push(reset());
         assert!(
-            !scheduled_work_since_run_start(&events),
+            !dispatched_since_run_start(&events),
             "the carried activity is work of the source, not of the reset run"
         );
         events.push(scheduled(ActivityExecId::new()));
-        assert!(scheduled_work_since_run_start(&events));
+        assert!(dispatched_since_run_start(&events));
     }
 
     /// A reset of a fork carries the fork marker and the work after it. Only
@@ -156,9 +180,9 @@ mod tests {
         events.push(timer());
         events.push(reset());
         events.push(forked());
-        assert!(!scheduled_work_since_run_start(&events));
+        assert!(!dispatched_since_run_start(&events));
         events.push(timer());
-        assert!(scheduled_work_since_run_start(&events));
+        assert!(dispatched_since_run_start(&events));
     }
 
     /// A signal after the marker is not work that a decision scheduled.
@@ -170,6 +194,27 @@ mod tests {
             signal_name: "go".to_owned(),
             payload: json!(null),
         });
-        assert!(!scheduled_work_since_run_start(&events));
+        assert!(!dispatched_since_run_start(&events));
+    }
+
+    /// A dead letter of the first workflow task fails the run before it
+    /// schedules any work. The redrive shows that the first dispatch ran.
+    #[test]
+    fn a_redriven_run_has_dispatched_before() {
+        let mut events = vec![started(), failed()];
+        assert!(!dispatched_since_run_start(&events));
+        events.push(redriven());
+        assert!(dispatched_since_run_start(&events));
+    }
+
+    /// A fork of a redriven run carries the redrive of its source. The fork
+    /// reads only the events after its marker.
+    #[test]
+    fn a_fork_of_a_redriven_run_reads_only_the_events_after_its_marker() {
+        let mut events = vec![started(), failed(), redriven()];
+        events.push(forked());
+        assert!(!dispatched_since_run_start(&events));
+        events.push(redriven());
+        assert!(dispatched_since_run_start(&events));
     }
 }

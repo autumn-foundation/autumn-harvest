@@ -303,20 +303,22 @@ pub(super) async fn process_workflow_task(
     //    before. The attempt starts at 0 and becomes 1 on first claim.
     //    Signal-resume paths increment it again on re-claim.
     //
-    // 2. No scheduling events in history: guards against counting replayed
+    // 2. No earlier dispatch in history: guards against counting replayed
     //    first-dispatch tasks that already committed scheduling work.
     //    load_workflow_replay_state prepends SignalReceived/TimerFired for
     //    pending signals and fired timers, so checking raw length alone is
     //    unreliable for brand-new workflows. A fork or a reset carries the
     //    history of its source. So the check reads only the events after its
-    //    marker, and the new run counts once, as on SQLite.
-    let has_scheduling_events =
-        crate::telemetry::scheduled_work_since_run_start(&prepared.history_events);
+    //    marker, and the new run counts once, as on SQLite. A dead-letter
+    //    redrive enqueues a new task at its first attempt. Its
+    //    `WorkflowRedriven` event shows the earlier dispatch, as the start
+    //    marker of the run row does on SQLite.
+    let dispatched_before = crate::telemetry::dispatched_since_run_start(&prepared.history_events);
     // Synthetic liveness canary (issue #796, AC8): a probe emits ONLY
     // `harvest.canary.*` and no `harvest.workflow.*` business counter, so it is
     // excluded from `harvest.workflow.started` too.
     if task.attempt == 1
-        && !has_scheduling_events
+        && !dispatched_before
         && !crate::canary::is_canary_workflow(&prepared.execution.workflow_name)
     {
         telemetry

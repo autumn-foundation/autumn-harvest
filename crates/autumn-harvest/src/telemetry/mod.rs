@@ -294,7 +294,7 @@ pub use semconv::SEMCONV_MESSAGING_SYSTEM;
 pub use semconv::SEMCONV_METRIC_MAPPINGS;
 pub use semconv::SemconvInstrument;
 pub use semconv::SemconvMapping;
-pub use start_rule::scheduled_work_since_run_start;
+pub use start_rule::dispatched_since_run_start;
 pub use trace_context::NoOpPropagator;
 pub use trace_context::TraceContextCarrier;
 pub use trace_context::TraceContextPropagator;
