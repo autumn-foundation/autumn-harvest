@@ -39,6 +39,14 @@ use super::terminal::{
     persist_terminal_pending_commands,
 };
 
+/// The offload threshold that a cycle passes when the runtime has a store.
+///
+/// The core context refuses a fan-out with a result writer and no threshold.
+/// This backend stores writer results only. It does not offload an
+/// over-threshold payload inline, so no payload may exceed this threshold.
+/// The input caps then still apply, as with no store.
+const WRITER_ONLY_OFFLOAD_THRESHOLD: u64 = u64::MAX;
+
 impl SqliteRuntime {
     /// Run exactly one decision cycle at logical time `now` (epoch milliseconds):
     /// replay/execute the workflow once, persist the resulting side effects, and
@@ -363,7 +371,11 @@ impl SqliteRuntime {
                     // tracing only.
                     self.log_policy,
                     std::collections::HashMap::new(), // context headers (none)
-                    None,                             // payload offload threshold (none)
+                    // With a store, the writer check of a fan-out passes. No
+                    // payload exceeds the threshold, so nothing offloads inline.
+                    self.payload_offloader
+                        .as_ref()
+                        .map(|_| WRITER_ONLY_OFFLOAD_THRESHOLD),
                     // Issue #3009: workflow metrics go to the recorder of the runtime.
                     std::sync::Arc::clone(&self.metrics),
                     // Issue #620: builder-level default activity retry/timeout floor. This
@@ -684,6 +696,9 @@ impl SqliteRuntime {
                 // Clones of the `Arc`s, so the drive can borrow `self` mutably.
                 let labels = std::sync::Arc::clone(&self.worker_labels);
                 let breakers = std::sync::Arc::clone(&self.breakers);
+                // Clones of the store and the codecs, for the same reason.
+                let offloader = self.payload_offloader.clone();
+                let codecs = self.payload_codecs.clone();
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -698,6 +713,10 @@ impl SqliteRuntime {
                         .and_then(|p| p.admission.quota),
                     labels: &labels,
                     breakers: &breakers,
+                    result_store: offloader.as_deref().map(|offloader| worker::ResultStore {
+                        offloader,
+                        codecs: &codecs,
+                    }),
                 };
                 let mut kept = None;
                 let parking = Parking {

@@ -232,6 +232,11 @@ impl SqliteRuntime {
         )?;
         let recorded_at = jiff::Timestamp::now().as_microsecond();
         stored::copy_prefix(&tx, exec, new_exec, reset_to, recorded_at)?;
+        // The new run takes its own reference to each stored result that it
+        // copies, as the Postgres reset does. Retention of the sealed source
+        // then keeps those blobs.
+        let carried = events.get(..plan.events_carried_over).unwrap_or(&events);
+        crate::payload_refs::share_named_refs(&tx, exec, new_exec, carried, now.as_millisecond())?;
         store::append_event(
             &tx,
             new_exec,

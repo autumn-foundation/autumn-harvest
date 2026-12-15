@@ -234,9 +234,15 @@ impl StoredResult {
     ///
     /// The worker calls this for a task row that carries
     /// [`RESULT_WRITER_HEADER`]. The returned reference is what history
-    /// records. The caller records the blob for retention.
-    #[cfg(feature = "db")]
-    pub(crate) async fn write(
+    /// records. The caller records the blob for retention. Each backend
+    /// calls this one function, so each writes the same blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns a codec or serialization error when the value does not
+    /// encode. Returns [`HarvestError::PayloadOffload`] when the store
+    /// refuses the write.
+    pub async fn write(
         store: &dyn crate::payload_store::PayloadStore,
         codecs: &crate::payload_codec::PayloadCodecs,
         activity_id: crate::types::ActivityExecId,

@@ -30,6 +30,7 @@
 //!   refresh `created_at`, which closes the race for earlier uploads.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -37,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{HarvestError, HarvestResult};
 use crate::payload_store::{PayloadStore, PayloadStoreError, PayloadStoreFuture, StoredBlob};
+#[cfg(feature = "db")]
 use crate::shard::ShardedDbPool;
 
 /// Settings for one [`sweep_orphaned_blobs`] call.
@@ -84,12 +86,33 @@ pub enum OrphanSweep {
 /// Reads at most [`OrphanSweepOptions::page_budget`] pages. Resume from
 /// [`OrphanSweepReport::next_cursor`] until it is `None`. A cancelled
 /// `shutdown` stops the call between pages.
+#[cfg(feature = "db")]
 pub async fn sweep_orphaned_blobs(
     store: &dyn PayloadStore,
     pools: &ShardedDbPool,
     options: &OrphanSweepOptions,
     shutdown: &CancellationToken,
 ) -> OrphanSweep {
+    let referenced = |keys: Vec<String>| async move { referenced_on_any_shard(pools, &keys).await };
+    sweep_orphaned_blobs_with(store, referenced, options, shutdown).await
+}
+
+/// Delete the blobs in `store` that `referenced` does not name.
+///
+/// This is the backend-neutral body of [`sweep_orphaned_blobs`]. Each
+/// backend gives its own reference check. The check gets the keys of one
+/// page that are past the grace period. It returns the keys that a
+/// reference row names. A failed check stops the sweep before any delete.
+pub async fn sweep_orphaned_blobs_with<F, Fut>(
+    store: &dyn PayloadStore,
+    mut referenced: F,
+    options: &OrphanSweepOptions,
+    shutdown: &CancellationToken,
+) -> OrphanSweep
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: Future<Output = HarvestResult<HashSet<String>>>,
+{
     let mut report = OrphanSweepReport {
         next_cursor: options.cursor.clone(),
         ..OrphanSweepReport::default()
@@ -122,7 +145,7 @@ pub async fn sweep_orphaned_blobs(
         };
         if let Err(error) = sweep_page(
             store,
-            pools,
+            &mut referenced,
             cutoff,
             &page.blobs,
             (options, shutdown),
@@ -147,20 +170,29 @@ pub async fn sweep_orphaned_blobs(
 
 /// Sweep one page. A reference check that fails returns an error before any
 /// delete, so a page is deleted whole or not at all.
-async fn sweep_page(
+async fn sweep_page<F, Fut>(
     store: &dyn PayloadStore,
-    pools: &ShardedDbPool,
+    referenced: &mut F,
     cutoff: Timestamp,
     blobs: &[StoredBlob],
     (options, shutdown): (&OrphanSweepOptions, &CancellationToken),
     report: &mut OrphanSweepReport,
-) -> HarvestResult<()> {
+) -> HarvestResult<()>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: Future<Output = HarvestResult<HashSet<String>>>,
+{
     let old: Vec<String> = blobs
         .iter()
         .filter(|blob| blob.created_at < cutoff)
         .map(|blob| blob.key.clone())
         .collect();
-    let referenced = referenced_on_any_shard(pools, &old).await?;
+    // An empty page asks no backend.
+    let referenced = if old.is_empty() {
+        HashSet::new()
+    } else {
+        referenced(old.clone()).await?
+    };
     for key in old.iter().filter(|key| !referenced.contains(*key)) {
         report.found += 1;
         if options.dry_run {
@@ -195,7 +227,8 @@ async fn sweep_page(
 /// The subset of `keys` that a `harvest_payload_refs` row names on any
 /// physical database. Aliased shards share a database, so one check covers
 /// them.
-async fn referenced_on_any_shard(
+#[cfg(feature = "db")]
+pub(crate) async fn referenced_on_any_shard(
     pools: &ShardedDbPool,
     keys: &[String],
 ) -> HarvestResult<HashSet<String>> {
@@ -208,6 +241,115 @@ async fn referenced_on_any_shard(
         referenced.extend(crate::store::batch_blob_keys_still_referenced(&mut conn, keys).await?);
     }
     Ok(referenced)
+}
+
+/// The most store pages one pass of the sweep reads (issue #2123). The
+/// cursor carries a larger listing across passes.
+pub const PAGES_PER_PASS: usize = 100;
+
+/// State that a retention loop keeps for the orphaned-blob sweep (issue
+/// #2123).
+#[derive(Debug, Default)]
+pub struct OrphanSweepState {
+    /// Where the previous pass stopped.
+    cursor: Option<String>,
+    /// The sweep cannot run. The loop logged why once and skips it now.
+    pub(crate) disabled: bool,
+}
+
+impl OrphanSweepState {
+    /// Whether the sweep is off for good. The pass logged the reason once.
+    #[must_use]
+    pub const fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+/// One pass of the orphaned-blob sweep of a retention loop (issue #2123).
+///
+/// The pass reads at most [`PAGES_PER_PASS`] pages. A store that cannot
+/// list, a missing store and a grace period out of range each disable the
+/// pass. The pass logs the reason once. `referenced` is the reference check
+/// of the backend, as [`sweep_orphaned_blobs_with`] takes it.
+pub async fn run_orphan_sweep_pass<F, Fut>(
+    referenced: F,
+    config: &crate::retention::RetentionConfig,
+    offloader: Option<&crate::payload_store::PayloadOffloader>,
+    state: &mut OrphanSweepState,
+    metrics: &dyn crate::telemetry::MetricsRecorder,
+    shutdown: &CancellationToken,
+) where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: Future<Output = HarvestResult<HashSet<String>>>,
+{
+    use crate::retention::{MAX_MAX_AGE, MIN_PAYLOAD_ORPHAN_GRACE};
+
+    let Some(grace) = config.payload_orphan_grace() else {
+        return;
+    };
+    if state.disabled {
+        return;
+    }
+    let Some(offloader) = offloader else {
+        tracing::warn!("harvest orphan blob sweep is off: no payload store is configured");
+        state.disabled = true;
+        return;
+    };
+    if !(MIN_PAYLOAD_ORPHAN_GRACE..=MAX_MAX_AGE).contains(&grace) {
+        tracing::warn!(
+            grace_secs = grace.as_secs(),
+            min_secs = MIN_PAYLOAD_ORPHAN_GRACE.as_secs(),
+            max_secs = MAX_MAX_AGE.as_secs(),
+            "harvest orphan blob sweep is off: the grace period is out of range"
+        );
+        state.disabled = true;
+        return;
+    }
+    let options = OrphanSweepOptions {
+        grace,
+        page_budget: PAGES_PER_PASS,
+        dry_run: config.dry_run,
+        cursor: state.cursor.take(),
+        call_timeout: config.archival_timeout(),
+    };
+    match sweep_orphaned_blobs_with(offloader.store().as_ref(), referenced, &options, shutdown)
+        .await
+    {
+        OrphanSweep::Unsupported => {
+            tracing::warn!(
+                store_id = offloader.store_id(),
+                "harvest orphan blob sweep is off: the payload store cannot list"
+            );
+            state.disabled = true;
+        }
+        OrphanSweep::Swept(report) => {
+            // A failed pass restarts from the top. The cursor may be stale.
+            state.cursor = report.next_cursor.filter(|_| report.error.is_none());
+            if !config.dry_run {
+                for (outcome, count) in [
+                    ("found", report.found),
+                    ("deleted", report.deleted),
+                    ("failed", report.failed),
+                ] {
+                    if count > 0 {
+                        metrics.record_payload_orphans(offloader.store_id(), outcome, count);
+                    }
+                }
+            }
+            if let Some(error) = &report.error {
+                tracing::warn!(error = %error, "harvest orphan blob sweep stopped early");
+            }
+            if report.found > 0 {
+                tracing::info!(
+                    found = report.found,
+                    deleted = report.deleted,
+                    failed = report.failed,
+                    dry_run = config.dry_run,
+                    "harvest orphan blob sweep pass"
+                );
+            }
+        }
+    }
 }
 
 /// Why a bounded store call ended without an answer.

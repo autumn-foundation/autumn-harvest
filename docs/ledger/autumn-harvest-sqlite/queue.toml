@@ -257,6 +257,13 @@ kind = ["write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 
+["set_result_writer"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["set_session_fields"]
 driver = "per_task"
 backend = ["sqlite"]

@@ -1108,8 +1108,8 @@ pub async fn fans_out_to_store(ctx: &WorkflowContext, n: i64) -> Result<usize, S
 /// A fan-out that writes each result through a `PayloadStore`.
 ///
 /// Neither runtime has a store here. The context fails the run with the same
-/// configuration error on both, before `SQLite` sees the `result_writer`
-/// field.
+/// configuration error on both, before either worker sees the
+/// `result_writer` field.
 pub fn fan_out_result_writer_needs_a_store() -> Scenario {
     Scenario::new(
         "fan_out_result_writer_needs_a_store",

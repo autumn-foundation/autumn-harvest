@@ -239,6 +239,8 @@ impl SqliteRuntime {
             breakers: std::sync::Arc::default(),
             activity_input_caps: HashMap::new(),
             max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            payload_offloader: None,
+            payload_codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
         })
     }
 
@@ -367,7 +369,9 @@ impl SqliteRuntime {
         &mut self,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
     ) -> SqliteResult<()> {
-        crate::codec::install(&self.conn, codecs)
+        crate::codec::install(&self.conn, codecs.clone())?;
+        self.payload_codecs = codecs;
+        Ok(())
     }
 
     /// Set the metrics recorder of workflow code (issue #3009).

@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::context::SharedState;
 use autumn_harvest::info::{ActivityInfo, WorkflowInfo};
+use autumn_harvest::payload_orphans::OrphanSweepState;
 use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
@@ -193,6 +194,9 @@ pub struct Registry {
     /// The payload codecs of the builder. Each runtime encodes with them on
     /// append, and each reader decodes with them on replay, as on Postgres.
     pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// The payload store of the builder, behind its offloader. The fan-out
+    /// result writer stores each result in it, as on Postgres.
+    pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
 }
 
 impl Registry {
@@ -218,6 +222,7 @@ impl Registry {
             retention: RetentionConfig::default(),
             effective_config: None,
             codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
+            payload_offloader: None,
         }
     }
 }
@@ -246,6 +251,8 @@ pub struct Retention {
     pass: Mutex<Option<(Instant, RetentionTickResult)>>,
     /// Set by run-now. The driver takes it on its next turn.
     requested: AtomicBool,
+    /// Where the orphan sweep stopped, and whether it is off.
+    orphans: Mutex<OrphanSweepState>,
 }
 
 impl Retention {
@@ -261,6 +268,7 @@ impl Retention {
             }),
             pass: Mutex::new(None),
             requested: AtomicBool::new(false),
+            orphans: Mutex::new(OrphanSweepState::default()),
         }
     }
 
@@ -291,8 +299,11 @@ impl Retention {
     }
 
     /// Whether the driver runs a pass on its own.
+    ///
+    /// An orphan grace alone makes it periodic. The Postgres loop sweeps the
+    /// orphaned blobs on each tick, with or without a history age.
     const fn periodic(&self) -> bool {
-        self.policy.is_some()
+        self.policy.is_some() || self.config.payload_orphan_sweep_active()
     }
 
     /// Run one step of the pass. Returns `true` while more remains.
@@ -300,7 +311,11 @@ impl Retention {
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
     /// step only, so its count is a lower bound on a large backlog.
-    fn step(&self, runtime: &mut SqliteRuntime) -> bool {
+    ///
+    /// Each step deletes the blobs that its purge released, as the Postgres
+    /// pass does after each delete. The last step of a pass then runs the
+    /// orphan sweep. `stop` ends the sweep between pages.
+    async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> bool {
         let (started, mut tick) = self
             .pass
             .lock()
@@ -319,6 +334,7 @@ impl Retention {
             None => false,
             Some(policy) => match runtime.purge_with(policy) {
                 Ok(report) => {
+                    release(runtime, &report.released_blobs).await;
                     let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
                     tick.candidate_count = tick.candidate_count.saturating_add(removed);
                     tick.deleted_count = tick.deleted_count.saturating_add(removed);
@@ -334,6 +350,9 @@ impl Retention {
                 }
             },
         };
+        if !more {
+            self.sweep_orphans(runtime, stop).await;
+        }
         tick.duration_ms = started.elapsed().as_millis();
         if more {
             *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
@@ -344,6 +363,34 @@ impl Retention {
             };
         }
         more
+    }
+}
+
+impl Retention {
+    /// Run one pass of the orphan sweep with the grace of the config.
+    ///
+    /// The state leaves its lock for the pass, so no guard lives across an
+    /// await. Only the driver task runs a step, so no other pass reads it.
+    async fn sweep_orphans(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) {
+        let mut state =
+            std::mem::take(&mut *self.orphans.lock().unwrap_or_else(PoisonError::into_inner));
+        runtime
+            .run_orphan_sweep_pass(&self.config, &mut state, stop)
+            .await;
+        *self.orphans.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+}
+
+/// Delete the blobs that a purge step released from the store.
+///
+/// A failed read only leaks storage, as a failed delete does. The orphan
+/// sweep deletes those blobs later.
+async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
+    if blobs.is_empty() {
+        return;
+    }
+    if let Err(error) = runtime.release_blobs(blobs).await {
+        tracing::warn!(%error, "harvest-sqlite retention left its released blobs in the store");
     }
 }
 
@@ -655,6 +702,7 @@ impl Driver {
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
+        runtime.set_payload_offloader(registry.payload_offloader.clone());
         Ok(runtime)
     }
 
@@ -833,7 +881,7 @@ async fn drive_loop(
     loop {
         if purging || next_purge.is_some_and(|at| Instant::now() >= at) || retention.take_request()
         {
-            purging = retention.step(runtime);
+            purging = retention.step(runtime, stop).await;
             if !purging {
                 next_purge = retention
                     .periodic()
@@ -1520,6 +1568,134 @@ mod tests {
             autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             "the default is the Postgres default"
         );
+    }
+
+    /// A store that lists, with blobs of a fixed age.
+    #[derive(Default)]
+    struct AgedStore {
+        blobs: std::sync::Mutex<std::collections::BTreeMap<String, jiff::Timestamp>>,
+    }
+
+    impl AgedStore {
+        fn add(&self, key: &str, age: Duration) {
+            let at = jiff::Timestamp::now() - jiff::SignedDuration::try_from(age).expect("age");
+            self.blobs.lock().expect("blobs").insert(key.to_owned(), at);
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.blobs.lock().expect("blobs").keys().cloned().collect()
+        }
+    }
+
+    impl autumn_harvest::payload_store::PayloadStore for AgedStore {
+        fn put(
+            &self,
+            bytes: &[u8],
+        ) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, String> {
+            let key = format!("blob-{}", bytes.len());
+            self.blobs
+                .lock()
+                .expect("blobs")
+                .insert(key.clone(), jiff::Timestamp::now());
+            Box::pin(async move { Ok(key) })
+        }
+
+        fn get(&self, key: &str) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, Vec<u8>> {
+            let key = key.to_owned();
+            Box::pin(async move {
+                Err(autumn_harvest::payload_store::PayloadStoreError(format!(
+                    "no bytes for {key}"
+                )))
+            })
+        }
+
+        fn delete(&self, key: &str) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, ()> {
+            self.blobs.lock().expect("blobs").remove(key);
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn list(
+            &self,
+            prefix: &str,
+            created_before: jiff::Timestamp,
+            _cursor: Option<&str>,
+        ) -> Option<
+            autumn_harvest::payload_store::PayloadStoreFuture<
+                '_,
+                autumn_harvest::payload_store::BlobPage,
+            >,
+        > {
+            let blobs = self
+                .blobs
+                .lock()
+                .expect("blobs")
+                .iter()
+                .filter(|(key, at)| key.starts_with(prefix) && **at < created_before)
+                .map(|(key, at)| autumn_harvest::payload_store::StoredBlob {
+                    key: key.clone(),
+                    created_at: *at,
+                })
+                .collect();
+            Some(Box::pin(async move {
+                Ok(autumn_harvest::payload_store::BlobPage { blobs, next: None })
+            }))
+        }
+    }
+
+    /// A registry whose builder has `store`.
+    fn with_store(store: &Arc<AgedStore>, retention: RetentionConfig) -> Registry {
+        let store: Arc<dyn autumn_harvest::payload_store::PayloadStore> = store.clone();
+        Registry {
+            retention,
+            payload_offloader: Some(Arc::new(
+                autumn_harvest::payload_store::PayloadOffloader::new(
+                    store,
+                    1024,
+                    Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                ),
+            )),
+            ..Registry::empty()
+        }
+    }
+
+    /// The open passes the payload store of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_payload_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        let registry = with_store(&store, RetentionConfig::default());
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert!(runtime.payload_offloader().is_some());
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert!(runtime.payload_offloader().is_none(), "the default is none");
+    }
+
+    /// A retention pass sweeps the orphaned blobs of the store, as the
+    /// Postgres retention loop does. The grace alone makes it periodic.
+    #[tokio::test]
+    async fn a_retention_pass_sweeps_orphaned_blobs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        store.add("old", Duration::from_secs(7200));
+        store.add("young", Duration::ZERO);
+        let config = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..RetentionConfig::default()
+        };
+        let registry = with_store(&store, config);
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::new(&registry.retention);
+        assert!(retention.periodic(), "the sweep runs on the interval");
+        assert!(
+            !retention
+                .step(&mut runtime, &CancellationToken::new())
+                .await,
+            "one step ends the pass"
+        );
+        assert_eq!(store.keys(), ["young"]);
     }
 
     /// Each open of one registry hosts its sessions under one worker id.

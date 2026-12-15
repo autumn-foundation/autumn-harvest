@@ -28,7 +28,6 @@ use super::config::RetentionConfig;
 use super::monitor::RateLimitBucketGcOutcome;
 use super::monitor::RetentionMonitor;
 use super::monitor::RetentionTickResult;
-use super::passes::OrphanSweepState;
 use super::passes::PartitionSweepCursor;
 use super::passes::run_orphan_blob_pass;
 use super::passes::run_partition_maintenance_pass;
@@ -37,6 +36,7 @@ use super::scan::RetentionScanCursor;
 use super::summaries::purge_expired_summaries;
 use super::summaries::purge_expired_trigger_fires;
 use super::tick::run_shard_tick;
+use crate::payload_orphans::OrphanSweepState;
 
 /// Represents the running background task that processes retention policies.
 ///

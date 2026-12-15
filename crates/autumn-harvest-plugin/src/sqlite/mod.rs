@@ -207,6 +207,8 @@ struct StartParts {
     payload_caps: autumn_harvest::effective_config::PayloadCapsView,
     /// The payload codecs of the builder.
     codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// The payload store of the builder, behind its offloader.
+    payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
 }
 
 impl StartParts {
@@ -230,6 +232,7 @@ impl StartParts {
             worker_config: builder.worker_config().clone(),
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
+            payload_offloader: builder.payload_offloader(),
         }
     }
 
@@ -614,7 +617,9 @@ const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfi
 ///
 /// - `tenant_overrides`: no SQLite run has a tenant.
 /// - `summary`: no summary table, so a purge would lose the run.
-/// - `payload_orphan_grace_secs`: no payload store.
+///
+/// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
+/// of the builder after each pass, as the Postgres retention loop does.
 ///
 /// The other fields tune Postgres machinery, such as partitions and the
 /// task-queue janitor. They change nothing here.
@@ -626,11 +631,6 @@ fn retention_checks(config: &autumn_harvest::retention::RetentionConfig) -> Vec<
             !config.tenant_overrides.is_empty(),
         ),
         OptionCheck::new("RetentionConfig::summary", 2946, config.summary.is_some()),
-        OptionCheck::new(
-            "RetentionConfig::payload_orphan_grace_secs",
-            2945,
-            config.payload_orphan_grace_secs.is_some(),
-        ),
     ]
 }
 
@@ -849,6 +849,7 @@ async fn start(
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
         codecs: parts.codecs,
+        payload_offloader: parts.payload_offloader,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let (runtime, auth_store) = open_control(
@@ -1606,10 +1607,17 @@ mod tests {
         let builder = HarvestBuilder::default().retention(config.clone());
         assert_eq!(builder_refusals(&builder), []);
 
+        // The orphan sweep runs on the payload store of the builder.
+        let swept = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..config.clone()
+        };
+        let builder = HarvestBuilder::default().retention(swept);
+        assert_eq!(builder_refusals(&builder), []);
+
         let storeless = RetentionConfig {
             tenant_overrides: [("acme".to_owned(), 30)].into(),
             summary: Some(SummaryPolicy::for_days(7)),
-            payload_orphan_grace_secs: Some(3600),
             ..config
         };
         let builder = HarvestBuilder::default().retention(storeless);
@@ -1618,7 +1626,6 @@ mod tests {
             [
                 ("RetentionConfig::tenant_overrides", 2947),
                 ("RetentionConfig::summary", 2946),
-                ("RetentionConfig::payload_orphan_grace_secs", 2945),
             ]
         );
     }

@@ -6,7 +6,7 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 use rusqlite::Connection;
 
 use crate::dispatch::{self, TaskDispatch};
-use crate::error::{SqliteError, SqliteResult};
+use crate::error::SqliteResult;
 use crate::{queue, store};
 
 use super::commands::persist_scheduled_activity;
@@ -59,6 +59,9 @@ use super::support::duration_to_millis_saturating;
 ///   `schedule_to_start`. The schedule stores the budget and the absolute
 ///   start deadline on the row. A claim past it records `ActivityTimedOut
 ///   { ScheduleToStart }`.
+/// - `result_writer`: honored. The schedule sets the flag on the row. The
+///   worker then stores the result in the `PayloadStore`, and history records
+///   a reference.
 /// - The declared dispatch options of a registered activity: resolved onto
 ///   the row here. A dynamic rate limit key reads the workflow input. The
 ///   first schedule of a bucket key adds the bucket. See
@@ -93,13 +96,6 @@ pub(super) fn apply_schedule_activity(
         // Only ever called with a `ScheduleActivity` (matched at the call site).
         return Ok(false);
     };
-    if *result_writer {
-        return Err(SqliteError::Unsupported(
-            "ScheduleActivity.result_writer — the fan-out result writer (issue #1986) \
-             needs a PayloadStore, which is outside the sqlite subset"
-                .to_string(),
-        ));
-    }
     if store::history_has_activity_scheduled(history, *activity_id) {
         return Ok(false);
     }
@@ -186,6 +182,11 @@ pub(super) fn apply_schedule_activity(
     )?;
     if session_id.is_some() || session_worker_id.is_some() {
         queue::set_session_fields(conn, &task_id, *session_id, session_worker_id.as_deref())?;
+    }
+    // The writer flag rides on the row, as the Postgres header does. The
+    // worker reads it at the claim and stores the result in the store.
+    if *result_writer {
+        queue::set_result_writer(conn, &task_id)?;
     }
     stamp_dispatch(
         conn,
