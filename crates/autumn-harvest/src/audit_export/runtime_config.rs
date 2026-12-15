@@ -2,10 +2,10 @@
 
 use super::builder_config::AuditExportBuilderConfig;
 #[cfg(feature = "db")]
-use super::claim::ClaimedBatch;
-#[cfg(feature = "db")]
 use super::claim::claim_shard_chained;
 use super::decisions::ExportBackoff;
+#[cfg(feature = "db")]
+use super::deliver::ClaimedBatch;
 use super::sink::AuditSink;
 use crate::completion_callback::CallbackSecret;
 #[cfg(feature = "db")]

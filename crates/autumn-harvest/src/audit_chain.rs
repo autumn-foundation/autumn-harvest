@@ -753,18 +753,70 @@ impl<'k> ChainVerifier<'k> {
     }
 }
 
-/// What [`stamp_chain`] wrote.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Stamped {
-    /// The first `export_seq` it chained.
-    pub(crate) first_seq: i64,
-    /// The newest `export_seq` it chained.
-    pub(crate) head_seq: i64,
-    /// The link of the newest row.
-    pub(crate) head: ChainHash,
-    /// The newest `occurred_at` of the chain, through the newest row.
-    pub(crate) newest_at: Timestamp,
+/// The links of one record, as the exporter stores them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditLink {
+    /// The link before the record: the anchor head, or [`GENESIS`].
+    pub prev: ChainHash,
+    /// The newest `occurred_at` of every record linked before this one.
+    pub newest_before: Option<Timestamp>,
+    /// The link of the record.
+    pub hash: ChainHash,
+}
+
+/// The stamp fold of the audit chain.
+///
+/// It links each record after `anchor`, in seq order. The exporter calls it
+/// under the cursor lock, so no other exporter links the same rows. Each
+/// backend stores the links that it returns, then the checkpoint.
+pub struct AuditChainFold {
+    keyed: Hmac<Sha256>,
+    prev: ChainHash,
+    newest: Option<Timestamp>,
+    start_seq: Option<i64>,
+    checkpoint: Option<ChainCheckpoint>,
+}
+
+impl AuditChainFold {
+    /// A fold that continues `anchor`, signed with `key`.
+    #[must_use]
+    pub fn new(key: &CallbackSecret, anchor: &ChainAnchor) -> Self {
+        Self {
+            keyed: keyed_mac(key),
+            prev: anchor.head.unwrap_or(GENESIS),
+            newest: anchor.newest_at,
+            start_seq: anchor.start_seq,
+            checkpoint: None,
+        }
+    }
+
+    /// Link `record`, the next record in seq order.
+    pub fn push(&mut self, record: &AuditExportRecord) -> AuditLink {
+        let hash = link_with(&self.keyed, &self.prev, self.newest, record);
+        let link = AuditLink {
+            prev: self.prev,
+            newest_before: self.newest,
+            hash,
+        };
+        let newest_at = newest_through(self.newest, record.occurred_at);
+        let start_seq = *self.start_seq.get_or_insert(record.seq);
+        self.prev = hash;
+        self.newest = Some(newest_at);
+        self.checkpoint = Some(ChainCheckpoint {
+            start_seq,
+            head_seq: record.seq,
+            head: hash,
+            newest_at,
+        });
+        link
+    }
+
+    /// The checkpoint through the last linked record, or `None` when the
+    /// fold linked no record.
+    #[must_use]
+    pub const fn checkpoint(&self) -> Option<ChainCheckpoint> {
+        self.checkpoint
+    }
 }
 
 /// Rows the verifier reads per query.
@@ -806,26 +858,53 @@ async fn any_chained_row(
 }
 
 /// The point the exporter extends the chain from.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ChainAnchor {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChainAnchor {
     /// The link to extend, or `None` for a new chain.
-    pub(crate) head: Option<ChainHash>,
+    pub head: Option<ChainHash>,
     /// The first chained `export_seq`, or `None` for a new chain.
-    pub(crate) start_seq: Option<i64>,
+    pub start_seq: Option<i64>,
     /// The newest time of the chain so far, or `None` for a new chain.
-    pub(crate) newest_at: Option<Timestamp>,
+    pub newest_at: Option<Timestamp>,
 }
 
-/// The anchor for the next stamp on `cursor`, or `None` to refuse the stamp.
+/// The anchor that a stored checkpoint gives, or the refusal.
 ///
 /// The exporter signs a new checkpoint over each stamp. So it must not trust
 /// a head that a database writer can set. It extends a checkpoint only when
 /// `key` accepts its MAC and the head is `last_assigned_seq`. A head behind
 /// it means rows were sequenced without a link. Extending would skip them.
-/// It starts a new chain only when the cursor has no
-/// checkpoint and no row is chained. Any other state needs
-/// [`reanchor_shard_chain`].
+///
+/// Each backend reads the checkpoint, then calls this rule.
+///
+/// # Errors
+/// Returns [`ChainRefusal::Checkpoint`] when the checkpoint does not verify
+/// or lags.
+pub fn anchor_from_checkpoint(
+    key: &AuditChainKey,
+    shard: i32,
+    last_assigned_seq: i64,
+    checkpoint: &ChainCheckpoint,
+    mac: &ChainHash,
+) -> Result<ChainAnchor, ChainRefusal> {
+    let valid = key.accepts(checkpoint, shard, mac) && checkpoint.head_seq == last_assigned_seq;
+    // An empty re-anchored chain starts like a new one: genesis, and no
+    // newest time before the first link.
+    let empty = checkpoint.head_seq < checkpoint.start_seq;
+    valid
+        .then_some(ChainAnchor {
+            head: (!empty).then_some(checkpoint.head),
+            start_seq: Some(checkpoint.start_seq),
+            newest_at: (!empty).then_some(checkpoint.newest_at),
+        })
+        .ok_or(ChainRefusal::Checkpoint)
+}
+
+/// The anchor for the next stamp on `cursor`, or `None` to refuse the stamp.
+///
+/// It extends a checkpoint by [`anchor_from_checkpoint`]. It starts a new
+/// chain only when the cursor has no checkpoint and no row is chained. Any
+/// other state needs [`reanchor_shard_chain`].
 ///
 /// # Errors
 /// Returns `HarvestError` on a database failure.
@@ -839,18 +918,13 @@ pub(crate) async fn chain_anchor(
         return Ok(Err(ChainRefusal::SharedDatabase));
     }
     if let Some((checkpoint, mac)) = stored_checkpoint(cursor) {
-        let valid = key.accepts(&checkpoint, cursor.shard_id, &mac)
-            && checkpoint.head_seq == cursor.last_assigned_seq;
-        // An empty re-anchored chain starts like a new one: genesis, and no
-        // newest time before the first link.
-        let empty = checkpoint.head_seq < checkpoint.start_seq;
-        return Ok(valid
-            .then_some(ChainAnchor {
-                head: (!empty).then_some(checkpoint.head),
-                start_seq: Some(checkpoint.start_seq),
-                newest_at: (!empty).then_some(checkpoint.newest_at),
-            })
-            .ok_or(ChainRefusal::Checkpoint));
+        return Ok(anchor_from_checkpoint(
+            key,
+            cursor.shard_id,
+            cursor.last_assigned_seq,
+            &checkpoint,
+            &mac,
+        ));
     }
     if has_checkpoint_column(cursor) || any_chained_row(conn, cursor.last_assigned_seq).await? {
         return Ok(Err(ChainRefusal::Checkpoint));
@@ -859,9 +933,8 @@ pub(crate) async fn chain_anchor(
 }
 
 /// Why the exporter does not stamp the chain on this tick.
-#[cfg(feature = "db")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChainRefusal {
+pub enum ChainRefusal {
     /// The checkpoint is missing, does not verify or lags.
     Checkpoint,
     /// Another shard's live cursor shares this database.
@@ -990,9 +1063,9 @@ pub async fn reanchor_shard_chain(
 
 /// Stamp the chain over the rows with `after_seq < export_seq <= through_seq`.
 ///
-/// It continues from `anchor`. Returns `None` when no row is in the range.
-/// The caller holds the cursor row lock, so no other exporter stamps the same
-/// rows.
+/// It continues from `anchor`. Returns the new checkpoint, or `None` when no
+/// row is in the range. The caller holds the cursor row lock, so no other
+/// exporter stamps the same rows.
 ///
 /// # Errors
 /// Returns `HarvestError` on a database failure.
@@ -1004,7 +1077,7 @@ pub(crate) async fn stamp_chain(
     after_seq: i64,
     through_seq: i64,
     anchor: &ChainAnchor,
-) -> crate::error::HarvestResult<Option<Stamped>> {
+) -> crate::error::HarvestResult<Option<ChainCheckpoint>> {
     use diesel::prelude::*;
     use diesel::sql_types::{Array, Bytea, Nullable, Timestamptz};
     use diesel_async::RunQueryDsl;
@@ -1020,32 +1093,21 @@ pub(crate) async fn stamp_chain(
         .await
         .map_err(crate::error::database_error)?;
 
-    let mut prev = anchor.head.unwrap_or(GENESIS);
-    let mut newest = anchor.newest_at;
+    let mut fold = AuditChainFold::new(key, anchor);
     let mut ids = Vec::with_capacity(rows.len());
     let mut prevs = Vec::with_capacity(rows.len());
     let mut newests = Vec::with_capacity(rows.len());
     let mut hashes = Vec::with_capacity(rows.len());
-    let mut stamped: Option<Stamped> = None;
     for row in rows {
         let id = row.id;
         let Some(record) = AuditExportRecord::from_row(shard_id, row) else {
             continue;
         };
-        let hash = link(key, &prev, newest, &record);
+        let link = fold.push(&record);
         ids.push(id);
-        prevs.push(prev.to_vec());
-        newests.push(newest.map(crate::time::sql::SqlTimestamp::from));
-        hashes.push(hash.to_vec());
-        prev = hash;
-        let newest_at = newest_through(newest, record.occurred_at);
-        newest = Some(newest_at);
-        stamped = Some(Stamped {
-            first_seq: stamped.map_or(record.seq, |s| s.first_seq),
-            head_seq: record.seq,
-            head: hash,
-            newest_at,
-        });
+        prevs.push(link.prev.to_vec());
+        newests.push(link.newest_before.map(crate::time::sql::SqlTimestamp::from));
+        hashes.push(link.hash.to_vec());
     }
     if ids.is_empty() {
         return Ok(None);
@@ -1066,7 +1128,7 @@ pub(crate) async fn stamp_chain(
     .execute(conn)
     .await
     .map_err(crate::error::database_error)?;
-    Ok(stamped)
+    Ok(fold.checkpoint())
 }
 
 /// How to verify a chain.
