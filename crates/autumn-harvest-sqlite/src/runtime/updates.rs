@@ -14,7 +14,7 @@ use crate::{store, update};
 
 use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
-use super::checks::{check_depth, refuse_unless_running};
+use super::checks::{capped, capped_pair, refuse_unless_running};
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
@@ -106,6 +106,7 @@ impl SqliteRuntime {
         name: &str,
         input: Value,
     ) -> SqliteResult<AdmittedUpdate> {
+        let input = capped("update_input", input)?;
         self.admit_update(exec, name, input, UpdateId::new()).await
     }
 
@@ -136,6 +137,10 @@ impl SqliteRuntime {
 
     /// Run the checks, the validator and the handler of one update. It
     /// writes no event, so the caller chooses the transaction.
+    ///
+    /// The caller checks the depth of `input` first, with
+    /// [`capped`](super::checks::capped). A refusal below then drops a
+    /// shallow value.
     async fn prepare_update(
         &mut self,
         exec: ExecutionId,
@@ -150,7 +155,6 @@ impl SqliteRuntime {
         if store::execution_state(&self.conn, exec)? == crate::pause::PAUSED_STATE {
             return Err(SqliteError::WorkflowPaused { execution_id: exec });
         }
-        check_depth("update_input", &input)?;
         let workflow_name = store::workflow_name_of(&self.conn, exec)?;
         let handler = *self
             .workflows
@@ -268,6 +272,9 @@ impl SqliteRuntime {
     ///
     /// # Errors
     ///
+    /// - [`SqliteError::PayloadTooDeep`] if `input` or `update_input` nests
+    ///   past [`MAX_PAYLOAD_DEPTH`](crate::MAX_PAYLOAD_DEPTH). It binds an
+    ///   attach and a keyed retry too, and comes before each other check.
     /// - [`SqliteError::BlankWorkflowId`] for a blank id.
     /// - [`SqliteError::UnknownWorkflow`] for an unregistered workflow.
     /// - [`SqliteError::WorkflowInputInvalid`] for an input that fails the
@@ -296,6 +303,10 @@ impl SqliteRuntime {
             update_id,
             idempotency_key,
         } = request;
+        // The depth cap binds an attach and a keyed retry too. Each check below
+        // recurses over a payload, or drops it by recursion on a refusal.
+        let (input, update_input) =
+            capped_pair(("workflow_input", input), ("update_input", update_input))?;
         if workflow_id.trim().is_empty() {
             return Err(SqliteError::BlankWorkflowId);
         }

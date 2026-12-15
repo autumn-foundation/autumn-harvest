@@ -8,7 +8,7 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::store;
 
 use super::SqliteRuntime;
-use super::checks::{check_depth, check_input_cap};
+use super::checks::{capped, capped_start, check_depth, check_input_cap};
 use super::outcome::{StartOptions, StartOutcome};
 use super::run_rows::RunFields;
 use super::spec::fresh_run_config;
@@ -144,7 +144,9 @@ impl SqliteRuntime {
         input: Value,
         options: StartOptions,
     ) -> SqliteResult<StartOutcome> {
-        // An unknown workflow is the first error, as on every other start path.
+        let (input, options) = capped_start(input, options)?;
+        // An unknown workflow is the first other error, as on every other
+        // start path.
         self.check_registered(workflow_name)?;
         check_options(&options)?;
         let StartOptions {
@@ -250,6 +252,7 @@ impl SqliteRuntime {
         policy: WorkflowIdReusePolicy,
         fields: RunFields<'_>,
     ) -> SqliteResult<StartOutcome> {
+        let input = capped("workflow_input", input)?;
         self.check_start(workflow_name, &input)?;
         self.refuse_deferrable(workflow_name, &input)?;
         self.start_checked(workflow_name, workflow_id, input, policy, fields, true)

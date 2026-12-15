@@ -16,6 +16,7 @@ use crate::store;
 
 use super::super::SqliteRuntime;
 use super::super::cancel_seal::CANCELLED_STATE;
+use super::super::checks::capped_start;
 use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
 use super::super::spec::{WorkflowPolicy, fresh_run_config};
@@ -213,6 +214,7 @@ impl SqliteRuntime {
         options: StartOptions,
         batch: bool,
     ) -> SqliteResult<Admission> {
+        let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
@@ -281,6 +283,7 @@ impl SqliteRuntime {
         input: Value,
         options: StartOptions,
     ) -> SqliteResult<StartOutcome> {
+        let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;

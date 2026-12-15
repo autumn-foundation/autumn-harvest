@@ -90,8 +90,14 @@ impl SqliteRuntime {
     ///   texts.
     /// - [`SqliteError::PayloadTooLarge`] or [`SqliteError::PayloadTooDeep`]
     ///   for a signal payload over the signal caps.
+    /// - [`SqliteError::PayloadTooDeep`] for a filter search attribute
+    ///   nested past the depth cap. This check comes first.
     /// - A persistence error.
     pub fn submit_batch_job(&mut self, submission: &BatchSubmission) -> SqliteResult<Uuid> {
+        // The filter is stored as JSON, and the serializer recurses.
+        for pattern in &submission.filter.search_attrs {
+            check_depth("search_attribute", pattern)?;
+        }
         if submission.action == BatchAction::Signal && submission.signal_name.is_none() {
             return Err(SqliteError::InvalidBatch(
                 "Signal batch action requires signal_name".to_string(),

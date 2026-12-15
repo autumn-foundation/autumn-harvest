@@ -1,6 +1,6 @@
 //! External activity hand-offs.
 
-use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, nests_past_cap};
+use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, within_cap};
 use autumn_harvest::{
     ActivityExecId, ExecutionId, ExternalActivityToken, WorkflowEvent, WorkflowHistoryPolicy,
 };
@@ -41,11 +41,12 @@ impl SqliteRuntime {
         token: ExternalActivityToken,
         output: Value,
     ) -> SqliteResult<bool> {
-        if nests_past_cap(&output) {
+        // The refused output drops without recursion.
+        let Some(output) = within_cap(output) else {
             let message =
                 format!("external activity result nests more than {MAX_PAYLOAD_DEPTH} levels");
             return self.fail_external(token, message, false);
-        }
+        };
         self.settle_external(token, ExternalTaskState::Completed, |activity_id| {
             WorkflowEvent::ActivityCompletedExternally {
                 activity_id,

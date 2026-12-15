@@ -2124,7 +2124,9 @@ mod tests {
         assert!(!plain.paginated);
         assert_eq!(plain.workflow_id.as_deref(), Some("123"));
         assert_eq!(plain.workflow_name, None, "a blank name is no filter");
-        assert!(ListQuery::parse(Some("owner=x")).is_err());
+        let triage = ListQuery::parse(Some("owner=ops&severity=high&legal_hold=true")).unwrap();
+        assert_eq!(triage.owner.as_deref(), Some("ops"));
+        assert!(ListQuery::parse(Some("bogus=x")).is_err());
         assert!(ListQuery::parse(Some("limit=x")).is_err());
         // The state check is case sensitive, as on Postgres.
         assert!(ListQuery::parse(Some("state=running")).is_err());

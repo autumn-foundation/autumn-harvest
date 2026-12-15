@@ -175,7 +175,8 @@ fn load_task(conn: &Connection, exec: ExecutionId, task_id: uuid::Uuid) -> Sqlit
 /// Move the `PENDING` task `task_id` to `now`.
 fn advance_task(conn: &Connection, task_id: uuid::Uuid, now: i64) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_tasks SET run_at = ?2 WHERE task_id = ?1 AND state = 'PENDING'",
+        "UPDATE harvest_tasks SET run_at = ?2, rate_deferred = 0 \
+         WHERE task_id = ?1 AND state = 'PENDING'",
     )?
     .execute(params![task_id.to_string(), now])?;
     Ok(())

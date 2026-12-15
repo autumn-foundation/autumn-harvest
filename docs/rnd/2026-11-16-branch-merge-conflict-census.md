@@ -5,6 +5,10 @@ here is a two-way door for the implementing team.
 **Date:** 2026-11-16. **Window:** PR-branch merges dated 2026-08-27 to 2026-11-16.
 **Pinned at:** `trunk-dev` `9f2a07563`, PR head refs fetched 2026-11-16.
 
+> **Update (2026-12-14).** [`2026-12-14-merge-conflict-census-recheck.md`](2026-12-14-merge-conflict-census-recheck.md)
+> re-ran this census over 2026-11-17 to 12-14. The compact `openapi.json` had 0
+> conflicts with no fix. The migration table in `docs/upgrading/0.5.0.md` led with 9 of 58.
+
 ## Question
 
 The 2026-09-02 memo (`2026-09-02-management-api-route-coupling.md`) ranked

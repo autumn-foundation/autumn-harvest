@@ -8,7 +8,7 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::store;
 
 use super::SqliteRuntime;
-use super::checks::{key_in_chain, signal_key, stage_keyed};
+use super::checks::{capped, capped_pair, key_in_chain, signal_key, stage_keyed};
 use super::outcome::{SignalDelivery, SignalWithStart, SignalWithStartOutcome};
 use super::run_rows::RunFields;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
@@ -25,19 +25,18 @@ impl SqliteRuntime {
     /// [`SqliteError::WorkflowNotRunning`] for a terminal execution. Returns
     /// [`SqliteError::PayloadTooLarge`] for an oversized payload and
     /// [`SqliteError::PayloadTooDeep`] for one nested past [`MAX_PAYLOAD_DEPTH`](crate::MAX_PAYLOAD_DEPTH).
-    /// Returns a persistence error if the signal row cannot be written.
-    // Owned-value ingress API: callers hand over a `serde_json::Value` payload
-    // that is serialized into durable storage. `store::stage_signal` only
-    // borrows it at the leaf. Taking it by value keeps the call site ergonomic
-    // (`rt.send_signal(exec, "go", json!({..}))`), so the caller need not keep
-    // the value alive.
-    #[allow(clippy::needless_pass_by_value)]
+    /// The depth check comes before each other check, so it drops a deep
+    /// payload without recursion. Returns a persistence error if the signal
+    /// row cannot be written.
+    // Owned-value ingress API. The call owns the payload, so it can drop a
+    // payload past the depth cap without recursion.
     pub fn send_signal(
         &mut self,
         exec: ExecutionId,
         name: &str,
         payload: Value,
     ) -> SqliteResult<()> {
+        let payload = capped("signal_payload", payload)?;
         let now = (self.now_fn)().as_millisecond();
         self.signal_execution(exec, name, &payload, None, Timestamp::now(), now)
             .map(|_staged| ())
@@ -62,7 +61,6 @@ impl SqliteRuntime {
     ///
     /// See [`send_signal`](Self::send_signal).
     #[doc(hidden)]
-    #[allow(clippy::needless_pass_by_value)]
     pub fn send_signal_as_of(
         &mut self,
         exec: ExecutionId,
@@ -70,6 +68,7 @@ impl SqliteRuntime {
         payload: Value,
         received_at: Timestamp,
     ) -> SqliteResult<()> {
+        let payload = capped("signal_payload", payload)?;
         let at = received_at.as_millisecond();
         self.signal_execution(exec, name, &payload, None, received_at, at)
             .map(|_staged| ())
@@ -98,7 +97,6 @@ impl SqliteRuntime {
     /// [`SqliteError::InvalidSignal`] when a normal signal uses a
     /// `harvest.promise:` key, or a promise signal has a bad payload or a
     /// different key.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn send_signal_idempotent(
         &mut self,
         exec: ExecutionId,
@@ -106,6 +104,7 @@ impl SqliteRuntime {
         payload: Value,
         idempotency_key: Option<&str>,
     ) -> SqliteResult<bool> {
+        let payload = capped("signal_payload", payload)?;
         let now = (self.now_fn)().as_millisecond();
         self.signal_execution(exec, name, &payload, idempotency_key, Timestamp::now(), now)
     }
@@ -129,7 +128,6 @@ impl SqliteRuntime {
     /// [`SqliteError::WorkflowIdNotFound`] when the key has no run, and
     /// [`SqliteError::WorkflowNotRunning`] when its newest run is terminal.
     /// Otherwise as [`send_signal_idempotent`](Self::send_signal_idempotent).
-    #[allow(clippy::needless_pass_by_value)]
     pub fn send_signal_by_workflow_id(
         &mut self,
         workflow_name: &str,
@@ -138,6 +136,7 @@ impl SqliteRuntime {
         payload: Value,
         idempotency_key: Option<&str>,
     ) -> SqliteResult<SignalDelivery> {
+        let payload = capped("signal_payload", payload)?;
         if workflow_id.trim().is_empty() {
             return Err(SqliteError::BlankWorkflowId);
         }
@@ -198,9 +197,10 @@ impl SqliteRuntime {
     ///
     /// A `RUNNING` prior with a pending cooperative cancel counts as
     /// `CANCELLED`, because the next drive ends it. A replace seals every
-    /// active run of the key. The input cap applies only when the call starts
-    /// a run, because an attach ignores the input. A cancelled `RUNNING` prior gets the Postgres
-    /// reason `"terminated by signal-with-start"`.
+    /// active run of the key. The input size cap applies only when the call
+    /// starts a run, because an attach ignores the input. The depth cap binds
+    /// an attach too. A cancelled `RUNNING` prior gets the Postgres reason
+    /// `"terminated by signal-with-start"`.
     ///
     /// # Errors
     ///
@@ -208,7 +208,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::UnknownWorkflow`] for an unregistered workflow.
     /// - [`SqliteError::AlreadyExists`] for a `RejectDuplicate` collision.
     /// - [`SqliteError::PayloadTooLarge`] for an oversized input or payload.
-    /// - [`SqliteError::PayloadTooDeep`] for an input or payload nested too deep.
+    /// - [`SqliteError::PayloadTooDeep`] for an input or payload nested too
+    ///   deep. It comes before each other check.
     /// - [`SqliteError::InvalidSignal`] for a broken key rule.
     /// - [`SqliteError::DeferrableStart`] when the call would create a run
     ///   that a debounce holds.
@@ -228,6 +229,12 @@ impl SqliteRuntime {
             signal_payload,
             idempotency_key,
         } = request;
+        // The depth cap binds an attach too. Each check below recurses over a
+        // payload, or drops it by recursion on a refusal.
+        let (input, signal_payload) = capped_pair(
+            ("workflow_input", input),
+            ("signal_payload", signal_payload),
+        )?;
         if workflow_id.trim().is_empty() {
             return Err(SqliteError::BlankWorkflowId);
         }

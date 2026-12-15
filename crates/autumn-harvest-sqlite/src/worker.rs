@@ -921,7 +921,7 @@ fn breaker_admit<'a>(
                     // Dropping the ticket tells the breaker that the call did
                     // not start.
                     drop(ticket);
-                    queue::defer_task(
+                    queue::postpone_task(
                         conn,
                         &task.task_id,
                         dispatch::capped_by_deadlines(task, at),
@@ -1762,6 +1762,9 @@ async fn run_body(
     };
     let elapsed = started.elapsed();
     let llm_calls = crate::llm_ledger::fill_unset_latency(llm_calls, elapsed);
+    // Refuse a deep result at once, as the Postgres worker does. A timeout
+    // branch below drops the result, and a deep tree drops by recursion.
+    let result = autumn_harvest::payload_depth::refuse_deep_result(&task.name, result);
 
     // A closure body sends no heartbeat. So it is silent for its whole
     // run, and the timeout is checked when it returns.
@@ -2150,6 +2153,9 @@ pub async fn run_local_attempt(
             result
         }
     };
+    // Refuse a deep result at once, as the Postgres worker does. The budget
+    // branch below drops the result, and a deep tree drops by recursion.
+    let result = autumn_harvest::payload_depth::refuse_deep_result(&run.name, result);
     let elapsed = started.elapsed();
     if elapsed > budget {
         return (Err(local_timeout_error(run, budget)), Vec::new());
