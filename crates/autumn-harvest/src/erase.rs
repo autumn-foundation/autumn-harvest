@@ -52,10 +52,10 @@
 //!   expand to every dead-lettered activity/task for the execution.
 //! - The `harvest_entity_state.snapshot` row that the execution wrote last
 //!   (issue #2259). It copies the payload of an entity snapshot event.
-//! - The `input` and `heartbeat_details` of each `harvest_task_queue` row of
-//!   the execution and of each erased child. A NULL checkpoint stays NULL.
-//!   The terminal-task sweep deletes these rows later, and never when that
-//!   sweep is off.
+//! - The `input`, `heartbeat_details` and `output` of each
+//!   `harvest_task_queue` row of the execution and of each erased child. A
+//!   NULL checkpoint or output stays NULL. The terminal-task sweep deletes
+//!   these rows later, and never when that sweep is off.
 //!
 //! Non-terminal child executions are skipped and reported in
 //! [`EraseOutcome::skipped_children`]; they must be erased separately once
@@ -1565,14 +1565,19 @@ mod db {
         Ok((completion_deliveries_scrubbed, dead_letters_scrubbed))
     }
 
-    /// Tombstone the activity input and the heartbeat checkpoint of each task
-    /// row of `exec_id`. Returns the number of rows that changed.
+    /// Tombstone the input, the heartbeat checkpoint and the output of each
+    /// task row of `exec_id`. Returns the number of rows that changed.
     ///
-    /// A task row keeps both columns after the run ends. The terminal-task
-    /// sweep deletes the row later, and never when that sweep is off. So the
-    /// erasure tombstones both columns in its own transaction. A NULL
-    /// checkpoint stays NULL. The error text of the task stays, as it does on
-    /// the execution row.
+    /// A task row keeps the three columns after the run ends. An activity
+    /// task holds the activity result in `output`. The workflow task holds a
+    /// copy of the run output there. The terminal-task sweep deletes the row
+    /// later, and never when that sweep is off. So the erasure tombstones the
+    /// three columns in its own transaction. A NULL checkpoint or output stays
+    /// NULL. The error text of the task stays, as it does on the execution
+    /// row.
+    ///
+    /// A stored-result reference in `output` takes the tombstone too, as the
+    /// execution output does. The run is terminal, so no reader follows it.
     ///
     /// The last filter skips a row that holds the tombstone already. So a
     /// second erasure writes no row. The keyed index of `workflow_exec_id`
@@ -1584,10 +1589,12 @@ mod db {
         diesel::sql_query(
             "UPDATE harvest_task_queue \
              SET input = $2, \
-                 heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE $2 END \
+                 heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE $2 END, \
+                 output = CASE WHEN output IS NULL THEN NULL ELSE $2 END \
              WHERE workflow_exec_id = $1 \
                AND (input IS DISTINCT FROM $2 \
-                    OR (heartbeat_details IS NOT NULL AND heartbeat_details IS DISTINCT FROM $2))",
+                    OR (heartbeat_details IS NOT NULL AND heartbeat_details IS DISTINCT FROM $2) \
+                    OR (output IS NOT NULL AND output IS DISTINCT FROM $2))",
         )
         .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
         .bind::<diesel::sql_types::Jsonb, _>(erasure_tombstone())

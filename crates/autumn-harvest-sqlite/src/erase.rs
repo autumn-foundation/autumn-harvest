@@ -112,16 +112,22 @@ pub fn scrub_signals(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize
 /// that never sent a heartbeat keeps its `NULL`. An attempt row keeps the
 /// output of a success. A failure keeps its error text, as Postgres keeps
 /// operational error text.
+///
+/// Each filter skips a row that holds the tombstone already. So a second
+/// erasure writes no row, as on Postgres.
 pub fn scrub_activity_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
     let (id, tombstone) = (exec.to_string(), tombstone_text());
     conn.prepare_cached(
         "UPDATE harvest_tasks SET input_json = ?2, \
            heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE ?2 END \
-         WHERE exec_id = ?1",
+         WHERE exec_id = ?1 \
+           AND (input_json IS NOT ?2 \
+                OR (heartbeat_details IS NOT NULL AND heartbeat_details IS NOT ?2))",
     )?
     .execute(params![id, tombstone])?;
     conn.prepare_cached(
-        "UPDATE harvest_activity_attempts SET detail = ?2 WHERE exec_id = ?1 AND ok = 1",
+        "UPDATE harvest_activity_attempts SET detail = ?2 \
+         WHERE exec_id = ?1 AND ok = 1 AND detail IS NOT ?2",
     )?
     .execute(params![id, tombstone])?;
     Ok(())

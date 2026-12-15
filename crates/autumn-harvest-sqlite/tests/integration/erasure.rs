@@ -103,6 +103,14 @@ async fn beat_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Awaits one `beat_wf` child with its input.
+#[workflow]
+async fn beat_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw("beat_wf", input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn runtime(path: &std::path::Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     rt.register_workflow(&pii_wf_info());
@@ -112,6 +120,7 @@ fn runtime(path: &std::path::Path) -> SqliteRuntime {
     rt.register_workflow(&detached_parent_info());
     rt.register_workflow(&external_pii_wf_info());
     rt.register_workflow(&beat_wf_info());
+    rt.register_workflow(&beat_parent_info());
     rt.register_activity(&copy_pii_info());
     rt.register_activity(&beat_pii_info());
     rt.set_workflow_log_policy(Some(WorkflowLogPolicy::new()));
@@ -440,6 +449,46 @@ async fn an_erasure_keeps_the_task_rows_of_another_run() {
         "the other checkpoint stays"
     );
     assert_eq!(count(&path, tombstoned, kept), 0);
+}
+
+/// Mirrors `an_erasure_tombstones_the_task_queue_rows_of_the_run`. An
+/// erasure of a parent tombstones the task rows of its erased child. A
+/// second erasure finds each row tombstoned, so it writes no task row.
+#[tokio::test]
+async fn an_erasure_tombstones_the_task_rows_of_an_erased_child_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child_tasks.db");
+    let mut rt = runtime(&path);
+    let parent = completed(&mut rt, "beat_parent").await;
+    let child = only_child(&rt, parent);
+    let input_pii = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                     AND input_json LIKE '%alice@example.com%'";
+    let checkpoint_pii = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                          AND heartbeat_details LIKE '%alice@example.com%'";
+    let tombstoned = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                      AND json_extract(input_json, '$._harvest_erased') = 1 \
+                      AND json_extract(heartbeat_details, '$._harvest_erased') = 1";
+    assert_eq!(count(&path, input_pii, child), 1, "the child ran its task");
+
+    let outcome = rt.erase_workflow_payloads(parent, "gdpr-child").unwrap();
+    assert_eq!(outcome.children.len(), 1, "{outcome:?}");
+    assert_eq!(count(&path, tombstoned, child), 1, "the child task row");
+    assert_eq!(count(&path, input_pii, child), 0);
+    assert_eq!(count(&path, checkpoint_pii, child), 0);
+
+    // A trigger in the file counts each task row that an update writes.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE task_writes (exec_id TEXT NOT NULL); \
+         CREATE TRIGGER task_writes_trg AFTER UPDATE ON harvest_tasks \
+         BEGIN INSERT INTO task_writes VALUES (NEW.exec_id); END;",
+    )
+    .unwrap();
+    rt.erase_workflow_payloads(parent, "gdpr-child").unwrap();
+    let writes: i64 = raw
+        .query_row("SELECT count(*) FROM task_writes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(writes, 0, "a second erasure writes no task row");
 }
 
 /// Mirrors `erase_workflow_payloads_deletes_logs_and_reports_the_count`.
