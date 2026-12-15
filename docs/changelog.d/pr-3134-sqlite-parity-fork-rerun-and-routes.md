@@ -75,3 +75,21 @@ a debounced one is. The update result answer and the handler list move to
 pure functions that both plugins call. `SqliteRuntime::query_names` lists
 the query handlers of a run. Tests: `handler_parity` in the SQLite plugin
 suite and `update_with_start` in the SQLite suite.
+
+**An empty update-with-start key dedups on SQLite.** The route derives the
+update id from every key it gets, the empty key too. The SQLite runtime
+skipped the replay lookup for an empty key. So a retry admitted the same
+update id again, and a `reject_duplicate` retry answered `409`. Each
+provided key now finds its first admission, as on Postgres. Tests:
+`an_empty_idempotency_key_replays_the_first_admission` in the SQLite suite,
+`an_empty_key_update_with_start_retry_answers_the_first_admission` in the
+SQLite plugin suite and its Postgres twin
+`uws_empty_idempotency_key_replays_the_first_admission`.
+
+**A dropped update-with-start rolls back on SQLite.** A fresh start holds a
+savepoint while the update handler runs. A caller that dropped the call at
+that await left the savepoint open, and each later transaction failed. A
+scope now holds the savepoint. If the scope drops while it is open, it
+rolls the start back and closes the savepoint. Test:
+`a_cancelled_fresh_start_rolls_back_and_frees_the_connection` in the SQLite
+suite.

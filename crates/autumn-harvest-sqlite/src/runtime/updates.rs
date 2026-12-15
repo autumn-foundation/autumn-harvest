@@ -298,8 +298,9 @@ impl SqliteRuntime {
         }
         self.check_registered(workflow_name)?;
         // A retry replays its first admission before any check that only a
-        // fresh start meets, as on Postgres.
-        if idempotency_key.is_some_and(|key| !key.is_empty())
+        // fresh start meets, as on Postgres. An empty key is a key, because
+        // the HTTP route derives the update id from it too.
+        if idempotency_key.is_some()
             && let Some(prior) =
                 store::find_admitted_update(&self.conn, workflow_name, workflow_id, update_id)?
         {
@@ -319,9 +320,9 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         let config = self.start_config(workflow_name, now)?;
         let deferrable = self.refuse_deferrable(workflow_name, &input);
-        begin_with_start(&self.conn)?;
+        let mut scope = StartScope::begin(self)?;
         let started = start_in_tx(
-            &self.conn,
+            &scope.conn,
             workflow_name,
             Some(workflow_id),
             input,
@@ -332,7 +333,7 @@ impl SqliteRuntime {
                 started_at: now,
                 fields: RunFields::default(),
                 input_check: None,
-                admission: self
+                admission: scope
                     .workflow_policies
                     .get(workflow_name)
                     .map(|p| &p.admission),
@@ -350,14 +351,14 @@ impl SqliteRuntime {
         let started = match started {
             Ok(started) => started,
             Err(error) => {
-                end_with_start(&self.conn, false)?;
+                scope.end(false)?;
                 return Err(error);
             }
         };
         let exec = started.exec_id;
         if !started.created {
             // An attach writes nothing here. The plain update path admits.
-            end_with_start(&self.conn, true)?;
+            scope.end(true)?;
             let admitted = self
                 .admit_update(exec, update_name, update_input, update_id)
                 .await?;
@@ -370,10 +371,12 @@ impl SqliteRuntime {
                 result: Some(admitted.result),
             });
         }
-        let result = self
+        // A caller can drop this future while the handler runs. The scope
+        // then rolls the start back when it drops.
+        let result = scope
             .admit_to_fresh_run(exec, update_name, update_input, update_id)
             .await;
-        end_with_start(&self.conn, result.is_ok())?;
+        scope.end(result.is_ok())?;
         Ok(UpdateWithStartOutcome {
             exec_id: exec,
             state: "RUNNING".to_string(),
@@ -385,8 +388,8 @@ impl SqliteRuntime {
     }
 
     /// Run one update on the fresh run `exec`, and append its events. The
-    /// savepoint of [`begin_with_start`] is open, so the caller rolls the
-    /// start back on an error.
+    /// savepoint of [`StartScope`] is open, so the caller rolls the start
+    /// back on an error.
     async fn admit_to_fresh_run(
         &mut self,
         exec: ExecutionId,
@@ -518,22 +521,83 @@ impl PreparedUpdate {
     }
 }
 
-/// Open the savepoint that holds a fresh start and its update.
+/// The savepoint that holds a fresh start and its update.
 ///
 /// The update runs its handler while the savepoint is open. A refused update
 /// then rolls the start back. The driver is the only writer, so no other
 /// write waits on the savepoint.
-fn begin_with_start(conn: &Connection) -> SqliteResult<()> {
-    conn.execute_batch("SAVEPOINT harvest_update_with_start")?;
-    Ok(())
+///
+/// [`end`](Self::end) closes the savepoint. If the scope drops while it is
+/// open, the drop rolls the start back and closes it. So a caller that drops
+/// the future at the handler await leaves no open transaction.
+struct StartScope<'a> {
+    runtime: &'a mut SqliteRuntime,
+    open: bool,
 }
 
-/// Close the savepoint of [`begin_with_start`]. `keep` releases it, and
-/// otherwise it rolls back first.
-fn end_with_start(conn: &Connection, keep: bool) -> SqliteResult<()> {
-    if !keep {
-        conn.execute_batch("ROLLBACK TO harvest_update_with_start")?;
+impl<'a> StartScope<'a> {
+    /// Open the savepoint on the connection of `runtime`.
+    fn begin(runtime: &'a mut SqliteRuntime) -> SqliteResult<Self> {
+        runtime
+            .conn
+            .execute_batch("SAVEPOINT harvest_update_with_start")?;
+        Ok(Self {
+            runtime,
+            open: true,
+        })
     }
-    conn.execute_batch("RELEASE harvest_update_with_start")?;
-    Ok(())
+
+    /// Close the savepoint. `keep` releases it, and otherwise it rolls back
+    /// first.
+    fn end(mut self, keep: bool) -> SqliteResult<()> {
+        self.open = false;
+        if !keep {
+            self.runtime
+                .conn
+                .execute_batch("ROLLBACK TO harvest_update_with_start")?;
+        }
+        self.runtime
+            .conn
+            .execute_batch("RELEASE harvest_update_with_start")?;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for StartScope<'_> {
+    type Target = SqliteRuntime;
+
+    fn deref(&self) -> &SqliteRuntime {
+        self.runtime
+    }
+}
+
+impl std::ops::DerefMut for StartScope<'_> {
+    fn deref_mut(&mut self) -> &mut SqliteRuntime {
+        self.runtime
+    }
+}
+
+impl Drop for StartScope<'_> {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        // A release after a failed rollback commits the start. So release only
+        // after the rollback succeeds.
+        let closed = self
+            .runtime
+            .conn
+            .execute_batch("ROLLBACK TO harvest_update_with_start")
+            .and_then(|()| {
+                self.runtime
+                    .conn
+                    .execute_batch("RELEASE harvest_update_with_start")
+            });
+        if let Err(error) = closed {
+            tracing::warn!(
+                %error,
+                "harvest-sqlite: a dropped update-with-start did not roll back"
+            );
+        }
+    }
 }
