@@ -276,6 +276,9 @@ impl SqliteRuntime {
     /// - [`SqliteError::DeferrableStart`] for a fresh start that an admission
     ///   option of the type can hold.
     /// - [`SqliteError::WorkflowPaused`] for a `PAUSED` prior.
+    /// - [`SqliteError::AdmissionBlocked`] when an admission gate matches
+    ///   the type, as on Postgres. A retry that replays its admission skips
+    ///   the gate.
     /// - [`SqliteError::UpdateHistoryCapReached`] when a fresh run cannot hold
     ///   the update events. Nothing commits.
     /// - The other errors of [`update_admitted`](Self::update_admitted).
@@ -305,6 +308,9 @@ impl SqliteRuntime {
         {
             return self.replay_admission(prior, update_id);
         }
+        // The Postgres route checks the gate before its attach decision. So
+        // a matching gate refuses an attach to a live run too.
+        super::admission::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
         // The Postgres route checks the input before the attach decision.
         if let Some(info) = self.workflow_infos.get(workflow_name)
             && let Err(violations) = info.validate_input(&input)
@@ -336,6 +342,7 @@ impl SqliteRuntime {
                     .workflow_policies
                     .get(workflow_name)
                     .map(|p| &p.admission),
+                gated: false,
             },
         )
         .and_then(|started| {

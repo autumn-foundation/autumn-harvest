@@ -127,6 +127,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::Fork`] for a refusal, with the Postgres error.
     /// - [`SqliteError::QuotaExceeded`] when the tenant quota refuses the
     ///   new run.
+    /// - [`SqliteError::AdmissionBlocked`] when an admission gate matches
+    ///   the type.
     /// - A persistence error if a step fails.
     pub fn fork(
         &mut self,
@@ -192,6 +194,8 @@ impl SqliteRuntime {
             retry_policy_json: None,
             ..config
         };
+        // A fork admits a new run, so the gate binds, as on Postgres.
+        super::admission::gate::check(&tx, &source.workflow_name, admission.owner)?;
         store::insert_execution_with_config(
             &tx,
             new_exec,

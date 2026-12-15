@@ -306,6 +306,16 @@
 //! rules (issue #2934). A unified DAG lowers onto a workflow, so the walker
 //! and the replay are those of Postgres.
 //!
+//! # Admission gates
+//!
+//! [`SqliteRuntime::create_admission_gate`] adds an operator gate, and
+//! [`SqliteRuntime::lift_admission_gate`] ends it, as on Postgres (issue
+//! #377). Each start producer reads the active gates in its start
+//! transaction. A matching gate refuses a new run with
+//! [`SqliteError::AdmissionBlocked`]. An attach to a live run passes. A run
+//! here has the queue `default` and the shard 0.
+//! [`admission_producer_contract`] lists the producers of this backend.
+//!
 //! # Gaps (epic #2019)
 //!
 //! This backend has no non-goals. Some features do not run here yet, and

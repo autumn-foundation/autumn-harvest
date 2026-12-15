@@ -132,6 +132,10 @@ fn fork_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Respon
         HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_)) => {
             WorkflowForkError::Harvest(not_found(exec))
         }
+        // A fork is a fresh admission, so a gate answers as on Postgres.
+        HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason }) => {
+            WorkflowForkError::Harvest(HarvestError::AdmissionBlocked { gate_id, reason })
+        }
         other => return (other.to_string(), map_error(other).into_response()),
     };
     (refusal.to_string(), fork_error_response(refusal))
@@ -253,6 +257,11 @@ fn rerun_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Respo
         }
         HarvestSqliteError::Sqlite(SqliteError::AlreadyExists { .. }) => (
             "target workflow_id already exists".to_owned(),
+            write_error(error),
+        ),
+        // The Postgres audit row names the gate only.
+        HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, .. }) => (
+            format!("admission blocked by gate {gate_id}"),
             write_error(error),
         ),
         other => (other.to_string(), write_error(other)),

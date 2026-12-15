@@ -212,6 +212,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::InvalidSignal`] for a broken key rule.
     /// - [`SqliteError::DeferrableStart`] when the call would create a run
     ///   that a debounce holds.
+    /// - [`SqliteError::AdmissionBlocked`] when an admission gate matches
+    ///   the type, as on Postgres. The gate refuses an attach too.
     /// - A persistence error.
     pub fn signal_with_start(
         &mut self,
@@ -244,7 +246,11 @@ impl SqliteRuntime {
         // A created run must not skip a debounce. An attach creates no run,
         // so it passes. A batch and a throttle do not apply, as on Postgres.
         let deferrable = self.refuse_debounced(workflow_name, &input);
+        let owner = self.gate_owner(workflow_name);
         let tx = self.conn.transaction()?;
+        // The Postgres route checks the gate before its attach decision. So
+        // a matching gate refuses an attach to a live run too.
+        super::admission::gate::check(&tx, workflow_name, owner)?;
         if let Some(holder) = key_in_chain(&tx, workflow_name, workflow_id, signal_name, key)? {
             return Ok(SignalWithStartOutcome {
                 exec_id: holder,
@@ -268,6 +274,7 @@ impl SqliteRuntime {
                     .workflow_policies
                     .get(workflow_name)
                     .map(|p| &p.admission),
+                gated: false,
             },
         )?;
         if started.created {

@@ -424,10 +424,12 @@ fn update_with_start(workflow_id: &str) -> UpdateWithStart<'_> {
 async fn gate_blocks_fresh_signal_with_start_create() {
     let (mut rt, _clock) = runtime(&infos());
     let live = rt
-        .signal_with_start(SignalWithStart {
-            signal_name: "noop",
-            ..signal_with_start("s-live")
-        })
+        .start_workflow_with_reuse_policy(
+            "gated_waiting",
+            "s-live",
+            json!(1),
+            WorkflowIdReusePolicy::AllowDuplicate,
+        )
         .unwrap()
         .exec_id;
     rt.run_until_idle().await.unwrap();

@@ -114,6 +114,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::DagTriggerRejected`]: the schedule is paused, or at
     ///   its run limit.
     /// - [`SqliteError::PayloadTooLarge`]: `conf` is over the input cap.
+    /// - [`SqliteError::AdmissionBlocked`]: an admission gate matches the
+    ///   DAG.
     /// - [`SqliteError::Sqlite`]: the write fails.
     pub fn trigger_dag(
         &mut self,
@@ -128,7 +130,11 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         self.ensure_dag_schedule(dag_name, now)?;
         let config = self.start_config(dag_name, now)?;
+        let owner = self.gate_owner(dag_name);
         let tx = self.conn.transaction()?;
+        // The gate binds before the pause and the run limit, as on Postgres.
+        // The owner is the owner of the DAG.
+        super::admission::gate::check(&tx, dag_name, owner)?;
         let scheduled = schedule::load_manual(&tx, dag_name)?;
         if let Some(manual) = &scheduled {
             if manual.paused {
@@ -157,6 +163,7 @@ impl SqliteRuntime {
             fields: RunFields::default(),
             input_check: None,
             admission: self.workflow_policies.get(dag_name).map(|p| &p.admission),
+            gated: false,
         };
         let outcome = start_in_tx(
             &tx,

@@ -39,6 +39,10 @@ const BATCH_MAX_WAIT: std::time::Duration = std::time::Duration::from_hours(24);
 /// again, in milliseconds.
 const QUOTA_REFIRE_BACKOFF_MS: i64 = 5_000;
 
+/// How long a fire waits before it tries a start that an admission gate
+/// refused again, in milliseconds. Postgres waits the same time.
+const GATE_REDEFER_BACKOFF_MS: i64 = 5_000;
+
 impl From<StartOptions> for StoredOptions {
     fn from(options: StartOptions) -> Self {
         Self {
@@ -97,6 +101,7 @@ fn start_held(
             fields,
             input_check: None,
             admission: policy.map(|p| &p.admission),
+            gated: false,
         },
     )?;
     if outcome.created
@@ -231,6 +236,11 @@ impl SqliteRuntime {
             ));
         }
         let now = (self.now_fn)().as_millisecond();
+        // A debounce and a batch fire later with no gate, so the gate binds
+        // here, as at the Postgres start route.
+        if debounce_key.is_some() || batch_key.is_some() {
+            super::gate::check(&self.conn, workflow_name, policy.owner)?;
+        }
         if let (Some(debounce), Some(key)) = (policy.debounce, debounce_key) {
             return self.admit_debounced(workflow_name, &input, options, &key, debounce, now);
         }
@@ -240,7 +250,7 @@ impl SqliteRuntime {
         if let (Some(throttle), Some(key)) = (policy.throttle, throttle_key) {
             return self.admit_throttled(workflow_name, input, options, &key, throttle, now, batch);
         }
-        self.start_now(workflow_name, input, options)
+        self.start_now(workflow_name, input, options, true)
             .map(Admission::Started)
     }
 
@@ -256,7 +266,9 @@ impl SqliteRuntime {
     /// Start a run now. A debounce, a batch or a throttle never holds it.
     ///
     /// The plugin outbox relay uses it, as the Postgres relay does. The
-    /// concurrency, quota and input cap options still apply.
+    /// concurrency, quota and input cap options still apply. An admission
+    /// gate does not: the relay starts a run that was accepted before the
+    /// gate, as on Postgres.
     ///
     /// # Errors
     ///
@@ -272,15 +284,17 @@ impl SqliteRuntime {
         self.check_registered(workflow_name)?;
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
-        self.start_now(workflow_name, input, options)
+        self.start_now(workflow_name, input, options, false)
     }
 
-    /// Start a checked start now, with `options`.
+    /// Start a checked start now, with `options`. With `gated`, an
+    /// admission gate can refuse a new run.
     fn start_now(
         &mut self,
         workflow_name: &str,
         input: Value,
         options: StartOptions,
+        gated: bool,
     ) -> SqliteResult<StartOutcome> {
         let StartOptions {
             workflow_id,
@@ -298,6 +312,7 @@ impl SqliteRuntime {
             input,
             reuse_policy,
             fields,
+            gated,
         )
     }
 
@@ -435,13 +450,21 @@ impl SqliteRuntime {
             && self.bypasses_throttle(workflow_name, id, options.reuse_policy)?
         {
             return self
-                .start_now(workflow_name, input, options)
+                .start_now(workflow_name, input, options, true)
                 .map(Admission::Started);
         }
         let workflow_id = held_workflow_id(&options);
         if let Some(held) = throttle::held_row(&self.conn, workflow_name, &workflow_id, now)? {
             return Ok(Admission::Throttled(held));
         }
+        // A fresh admission meets the gate before it takes a token or holds
+        // a row. A retry of a held start finds its row above. The fire
+        // checks the gate again.
+        let owner = self
+            .workflow_policies
+            .get(workflow_name)
+            .and_then(|p| p.admission.owner);
+        super::gate::check(&self.conn, workflow_name, owner)?;
         if key.len() > THROTTLE_KEY_MAX_BYTES {
             return Err(key_too_long("throttle", key, THROTTLE_KEY_MAX_BYTES));
         }
@@ -450,7 +473,7 @@ impl SqliteRuntime {
         throttle::ensure_bucket(&tx, &bucket, &policy, now)?;
         if !throttle::has_held_rows(&tx, &bucket, now)? && throttle::try_take(&tx, &bucket, now)? {
             tx.commit()?;
-            let started = self.start_now(workflow_name, input, options);
+            let started = self.start_now(workflow_name, input, options, true);
             if !matches!(started, Ok(StartOutcome { created: true, .. })) {
                 throttle::give_back(&self.conn, &bucket, now)?;
             }
@@ -633,6 +656,21 @@ impl SqliteRuntime {
     fn fire_throttled(&mut self, row: &throttle::DueRow, now: i64) -> SqliteResult<Option<bool>> {
         self.seal_key_if_overdue(&row.workflow_name, &row.workflow_id)?;
         let tx = self.conn.transaction()?;
+        // The fire meets the gate, as the Postgres throttle scanner does. A
+        // matching gate holds the row for a later fire and drops nothing.
+        let owner = self
+            .workflow_policies
+            .get(&row.workflow_name)
+            .and_then(|p| p.admission.owner);
+        match super::gate::check(&tx, &row.workflow_name, owner) {
+            Err(SqliteError::AdmissionBlocked { .. }) => {
+                let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
+                throttle::hold_until(&tx, row.id, at)?;
+                tx.commit()?;
+                return Ok(Some(false));
+            }
+            checked => checked?,
+        }
         if !throttle::try_take(&tx, &row.bucket, now)? {
             return Ok(None);
         }

@@ -252,10 +252,11 @@ impl SqliteRuntime {
     ) -> SqliteResult<StartOutcome> {
         self.check_start(workflow_name, &input)?;
         self.refuse_deferrable(workflow_name, &input)?;
-        self.start_checked(workflow_name, workflow_id, input, policy, fields)
+        self.start_checked(workflow_name, workflow_id, input, policy, fields, true)
     }
 
-    /// The start transaction of a start that passed its checks.
+    /// The start transaction of a start that passed its checks. With
+    /// `gated`, an admission gate can refuse a new run.
     pub(super) fn start_checked(
         &mut self,
         workflow_name: &str,
@@ -263,6 +264,7 @@ impl SqliteRuntime {
         input: Value,
         policy: WorkflowIdReusePolicy,
         fields: RunFields<'_>,
+        gated: bool,
     ) -> SqliteResult<StartOutcome> {
         // An overdue prior ends first, so the reuse policy sees it terminal.
         if let Some(id) = workflow_id.filter(|id| !id.trim().is_empty()) {
@@ -287,6 +289,7 @@ impl SqliteRuntime {
                     .workflow_policies
                     .get(workflow_name)
                     .map(|p| &p.admission),
+                gated,
             },
         )?;
         tx.commit()?;

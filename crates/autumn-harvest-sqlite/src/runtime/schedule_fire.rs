@@ -285,6 +285,20 @@ impl SqliteRuntime {
         let Some(due) = schedule::load_due(&tx, name, now)? else {
             return Ok(Outcome::default());
         };
+        // A matching gate skips the slot before the tick, as on Postgres.
+        // The skip records its decision and moves the schedule to its next
+        // slot after `now`.
+        match admission::gate::check(&tx, name, admission.and_then(|p| p.owner)) {
+            Err(SqliteError::AdmissionBlocked { gate_id, reason }) => {
+                let detail = json!({ "gate_id": gate_id.to_string(), "reason": reason });
+                decide(&tx, &due, "skipped", "admission_blocked", detail, now, now);
+                let next = next_fire_after(&due.cfg.schedule, at(now));
+                schedule::set_next(&tx, name, &due.cfg, millis(next))?;
+                tx.commit()?;
+                return Ok(Outcome::default());
+            }
+            checked => checked?,
+        }
         let calendar = due
             .cfg
             .calendar
@@ -407,6 +421,12 @@ impl SqliteRuntime {
         let Some(due) = schedule::load_buffered(&tx, name)? else {
             return Ok(Outcome::default());
         };
+        // A matching gate keeps the buffer for a later pass, as the Postgres
+        // drain does.
+        match admission::gate::check(&tx, name, admission.and_then(|p| p.owner)) {
+            Err(SqliteError::AdmissionBlocked { .. }) => return Ok(Outcome::default()),
+            checked => checked?,
+        }
         let room = if due.cfg.overlap_policy == OverlapPolicy::AllowAll {
             i64::from(ALLOW_ALL_MAX_STARTS_PER_TICK)
         } else {

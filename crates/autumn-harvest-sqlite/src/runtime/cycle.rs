@@ -425,6 +425,7 @@ impl SqliteRuntime {
                 fields: RunFields::default(),
                 input_check: None,
                 admission: None,
+                gated: false,
             },
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.
