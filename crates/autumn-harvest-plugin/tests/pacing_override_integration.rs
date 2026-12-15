@@ -652,7 +652,7 @@ async fn gated_retry(conn: &mut AsyncPgConnection, queue: &str, name: &str) -> u
 }
 
 /// The SQLite twin is `an_override_wakes_a_retry_the_rate_limit_holds`. A
-/// claim checks the bucket at each poll and never moves the due time, so a
+/// claim checks the bucket at each poll and never moves the due time. So a
 /// raised rate reaches a retry as it reaches a first attempt.
 #[tokio::test]
 async fn rate_limit_override_wakes_a_retry_the_rate_limit_holds() {
