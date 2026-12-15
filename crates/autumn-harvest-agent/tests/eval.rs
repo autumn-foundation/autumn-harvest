@@ -611,14 +611,26 @@ async fn a_recorded_tool_failure_fails_the_candidate_at_the_same_call() {
         details: None,
     };
     // Drop the recorded answer turn: the source never reached it.
-    let answer_turn = source
+    let (answer_turn, answer_id) = source
         .iter()
-        .rposition(|event| {
-            matches!(event, WorkflowEvent::ActivityScheduled { name, .. }
-                if name == "agent_model_turn")
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } if name == "agent_model_turn" => Some((at, *activity_id)),
+            _ => None,
         })
         .unwrap();
-    source.drain(answer_turn..answer_turn + 2);
+    // A start event can sit between the schedule and the result.
+    let answer_end = source
+        .iter()
+        .position(|event| {
+            matches!(event, WorkflowEvent::ActivityCompleted { activity_id, .. }
+                if *activity_id == answer_id)
+        })
+        .unwrap();
+    source.drain(answer_turn..=answer_end);
     let model = ScriptedModel::new(vec![
         calls(&[("c1", "lookup", json!({"q": "x"}))], 5),
         answer("done", 5),
