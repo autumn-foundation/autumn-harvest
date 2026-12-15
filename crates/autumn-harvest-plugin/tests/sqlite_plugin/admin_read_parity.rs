@@ -1,0 +1,395 @@
+//! The admin read models and the replay diagnosis on the SQLite plugin.
+//!
+//! Each test mirrors a Postgres test of `openapi_spec.rs`,
+//! `effective_config_http_tests.rs`, `run_defaults_integration.rs`,
+//! `preflight_integration.rs` or `usage_integration.rs`. So the two backends
+//! answer the same status codes and bodies.
+
+// The `#[workflow]` macro reads the unused `_n` input through its expansion.
+#![allow(clippy::used_underscore_binding)]
+
+use std::path::Path;
+
+use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest_plugin::HarvestPlugin;
+use autumn_harvest_plugin::sqlite::HarvestSqlite;
+use autumn_web::test::{TestApp, TestClient, TestResponse};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+
+/// Doubles its input.
+#[activity]
+async fn double(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n * 2)
+}
+
+/// Runs one activity, then completes.
+#[workflow]
+async fn billed(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&double_info(), n)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Completes at once. A code schedule starts it.
+#[workflow]
+async fn nightly(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// The plugin of each test: two workflows, one activity and a code schedule
+/// that fires once a day.
+fn plugin() -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![billed, nightly])
+        .activities(activities![double])
+        .workflow_schedule(
+            WorkflowSchedule::new("nightly", Schedule::Cron("0 9 * * *".to_owned()))
+                .with_input(json!(1)),
+        )
+        .api("/harvest")
+}
+
+fn app(dir: &Path, profile: &str) -> TestClient {
+    TestApp::new()
+        .config(super::config(dir))
+        .profile(profile)
+        .plugin(plugin())
+        .build()
+}
+
+/// One answer: the status and the JSON body.
+#[derive(Debug)]
+struct Answer {
+    status: u16,
+    body: Value,
+}
+
+fn answer(response: &TestResponse) -> Answer {
+    Answer {
+        status: response.status.as_u16(),
+        body: serde_json::from_slice(&response.body).unwrap_or(Value::Null),
+    }
+}
+
+async fn get(client: &TestClient, path: &str) -> Answer {
+    answer(&client.get(&format!("/harvest{path}")).send().await)
+}
+
+/// Start `billed` with `input` and the search attributes `attrs`. Return the
+/// execution id.
+async fn start_billed(client: &TestClient, workflow_id: &str, attrs: &Value) -> String {
+    let response = client
+        .post("/harvest/workflows/billed/start")
+        .json(&json!({ "workflow_id": workflow_id, "input": 2, "search_attrs": attrs }))
+        .send()
+        .await;
+    let started = answer(&response);
+    assert_eq!(started.status, 201, "{started:?}");
+    started.body["execution_id"].as_str().unwrap().to_owned()
+}
+
+/// The history of `exec` replays on the core.
+async fn assert_replays(client: &TestClient, exec: &str, info: WorkflowInfo) {
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let events = handle
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    let report = WorkflowReplayer::new()
+        .register(vec![info])
+        .replay_from_events(events)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+/// An RFC 3339 instant with whole seconds, as the Postgres tests send it.
+fn instant(at: Timestamp) -> String {
+    autumn_harvest::time::rfc3339_opts(at, autumn_harvest::time::SecondsFormat::Secs, true)
+}
+
+/// The usage path of the window from one hour ago to one minute ahead.
+fn usage_path(group_by: Option<&str>) -> String {
+    let now = Timestamp::now();
+    let from = instant(now - SignedDuration::from_hours(1));
+    let to = instant(now + SignedDuration::from_mins(1));
+    group_by.map_or_else(
+        || format!("/admin/usage?from={from}&to={to}"),
+        |group_by| format!("/admin/usage?from={from}&to={to}&group_by={group_by}"),
+    )
+}
+
+// ── OpenAPI document (openapi_spec.rs) ──────────────────────────────────────
+
+/// The served document is the Postgres document, byte for byte, with its
+/// content type. The route needs no credential, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_openapi_document_is_the_postgres_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "test");
+
+    let response = client.get("/harvest/openapi.json").send().await;
+
+    assert_eq!(response.status.as_u16(), 200);
+    let content_type = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    assert_eq!(content_type, "application/json");
+    assert_eq!(
+        response.body.as_slice(),
+        autumn_harvest_plugin::openapi::openapi_json().as_bytes()
+    );
+}
+
+// ── Effective config (effective_config_http_tests.rs) ───────────────────────
+
+/// The plugin captures the config at boot, so the route answers with each
+/// section and no set call. It reports one shard of one pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn effective_config_served_from_installed_runtime_without_a_set_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let config = get(&client, "/admin/config").await;
+
+    assert_eq!(config.status, 200, "{config:?}");
+    for section in [
+        "worker",
+        "payload_caps",
+        "shard_topology",
+        "features",
+        "pool",
+        "overrides",
+        "tls",
+    ] {
+        assert!(
+            config.body.get(section).is_some(),
+            "{section} missing: {config:?}"
+        );
+    }
+    assert_eq!(config.body["shard_topology"]["readable_shards"], json!([0]));
+    assert_eq!(config.body["shard_topology"]["default_shard"], json!(0));
+    assert_eq!(config.body["pool"]["shard_pool_count"], json!(1));
+    assert!(
+        config.body["worker"]["poll_interval_ms"].is_u64(),
+        "{config:?}"
+    );
+    assert_eq!(
+        config.body["payload_caps"]["usage_window_ceiling_ms"],
+        json!(90_u64 * 24 * 3600 * 1000)
+    );
+    assert_eq!(config.body["tls"]["stored"], Value::Null);
+    assert_eq!(
+        config.body["overrides"],
+        json!({
+            "schedule_overrides": 0,
+            "run_default_overrides": 0,
+            "activity_default_overrides": 0,
+            "unavailable_shards": 0
+        })
+    );
+}
+
+// ── Override list (run_defaults_integration.rs) ─────────────────────────────
+
+/// Mirrors `the_override_list_names_actor_reason_and_time`: the list names
+/// each schedule override with its fields, actor, reason and time, and
+/// `GET /admin/config` counts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_override_list_names_each_schedule_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let empty = get(&client, "/admin/overrides").await;
+    assert_eq!(empty.status, 200, "{empty:?}");
+    assert_eq!(empty.body["schedule_overrides"], json!([]));
+    assert_eq!(empty.body["run_default_overrides"], json!([]));
+    assert_eq!(empty.body["activity_default_overrides"], json!([]));
+    assert_eq!(empty.body["unavailable_shards"], json!([]));
+
+    let schedules = super::wait_for(&client, "/harvest/admin/schedules", |body| {
+        body.as_array().is_some_and(|rows| rows.len() == 1)
+    })
+    .await;
+    let id = schedules[0]["id"].as_str().unwrap().to_owned();
+    let patched = answer(
+        &client
+            .patch(&format!("/harvest/admin/schedules/{id}"))
+            .json(&json!({ "max_active_runs": 4, "reason": "backfill week" }))
+            .send()
+            .await,
+    );
+    assert_eq!(patched.status, 200, "{patched:?}");
+
+    let listed = get(&client, "/admin/overrides").await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    let entry = &listed.body["schedule_overrides"][0];
+    assert_eq!(entry["kind"], json!("workflow"));
+    assert_eq!(entry["name"], json!("nightly"));
+    assert_eq!(entry["fields"], json!({ "max_active_runs": 4 }));
+    assert_eq!(entry["reason"], json!("backfill week"));
+    assert!(entry["updated_by"].is_string(), "{entry}");
+    assert!(entry["created_at"].is_string(), "{entry}");
+    assert!(entry["updated_at"].is_string(), "{entry}");
+    assert_eq!(entry["shard_ids"], json!([0]));
+    assert_eq!(listed.body["unavailable_shards"], json!([]));
+
+    let config = get(&client, "/admin/config").await;
+    assert_eq!(config.status, 200, "{config:?}");
+    assert_eq!(config.body["overrides"]["schedule_overrides"], json!(1));
+}
+
+// ── Preflight (preflight_integration.rs) ────────────────────────────────────
+
+/// A healthy file passes every check. The report names one shard, the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_endpoint_returns_all_green_single_shard_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let report = get(&client, "/admin/preflight").await;
+
+    assert_eq!(report.status, 200, "{report:?}");
+    assert_eq!(report.body["overall_status"], "pass", "{report:?}");
+    assert!(report.body["observed_at"].is_string());
+    assert_eq!(report.body["version"]["package"], "autumn-harvest-plugin");
+    let checks = report.body["checks"].as_array().expect("checks");
+    let names: Vec<&str> = checks
+        .iter()
+        .filter_map(|check| check["name"].as_str())
+        .collect();
+    for name in [
+        "api_reachability",
+        "migrations",
+        "shard_availability",
+        "writer_lock",
+        "worker_coverage",
+        "admin_auth_boundary",
+        "scanner_liveness",
+    ] {
+        assert!(names.contains(&name), "{name} missing: {names:?}");
+    }
+    for check in checks {
+        assert_eq!(check["status"], "pass", "{check}");
+        assert_eq!(check["affected_shards"], json!([]), "{check}");
+    }
+    let shards = checks
+        .iter()
+        .find(|check| check["name"] == "shard_availability")
+        .expect("shard_availability");
+    assert_eq!(shards["details"]["shards"][0]["shard_id"], json!(0));
+}
+
+// ── Usage (usage_integration.rs) ────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_fleet_returns_complete_zero_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let usage = get(&client, &usage_path(None)).await;
+
+    assert_eq!(usage.status, 200, "{usage:?}");
+    assert_eq!(usage.body["status"], "complete");
+    assert_eq!(usage.body["group_by"], "workflow_name");
+    assert_eq!(usage.body["groups"], json!([]));
+    assert_eq!(usage.body["unavailable_shards"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_from_is_bad_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let usage = get(&client, "/admin/usage?to=2026-01-01T00:00:00Z").await;
+
+    assert_eq!(usage.status, 400, "{usage:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn window_wider_than_ceiling_is_bad_request_naming_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let usage = get(
+        &client,
+        "/admin/usage?from=2026-01-01T00:00:00Z&to=2026-06-01T00:00:00Z",
+    )
+    .await;
+
+    assert_eq!(usage.status, 400, "{usage:?}");
+    let detail = usage.body["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("90"),
+        "error should name the ceiling: {detail}"
+    );
+}
+
+/// A completed run counts one start and one completion in its group. A
+/// `search_attr` group puts a run without the key in `(unattributed)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_run_counts_in_its_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let acme = start_billed(&client, "bill-1", &json!({ "tenant_id": "acme" })).await;
+    let other = start_billed(&client, "bill-2", &json!({})).await;
+    super::wait_completed(&client, &acme).await;
+    super::wait_completed(&client, &other).await;
+    assert_replays(&client, &acme, billed_info()).await;
+
+    let by_name = get(&client, &usage_path(None)).await;
+    assert_eq!(by_name.status, 200, "{by_name:?}");
+    assert_eq!(by_name.body["status"], "complete");
+    let group = &by_name.body["groups"][0];
+    assert_eq!(group["group"], "billed", "{by_name:?}");
+    assert_eq!(group["workflow_starts"], json!(2));
+    assert_eq!(group["completed"], json!(2));
+    assert_eq!(group["failed"], json!(0));
+    assert_eq!(group["llm_calls"], json!(0));
+    assert_eq!(by_name.body["groups"].as_array().map(Vec::len), Some(1));
+
+    let by_tenant = get(&client, &usage_path(Some("search_attr:tenant_id"))).await;
+    assert_eq!(by_tenant.status, 200, "{by_tenant:?}");
+    assert_eq!(by_tenant.body["group_by"], "search_attr:tenant_id");
+    let groups: Vec<(&str, u64)> = by_tenant.body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|group| {
+            (
+                group["group"].as_str().unwrap_or_default(),
+                group["workflow_starts"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(groups, [("(unattributed)", 1), ("acme", 1)]);
+}
+
+// ── Admin gate ──────────────────────────────────────────────────────────────
+
+/// Each admin read sits behind the admin guard, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_reads_require_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "test");
+    let usage = usage_path(None);
+    for path in [
+        "/admin/config",
+        "/admin/overrides",
+        "/admin/preflight",
+        usage.as_str(),
+    ] {
+        let refused = get(&client, path).await;
+        assert_eq!(refused.status, 401, "{path}: {refused:?}");
+    }
+}
