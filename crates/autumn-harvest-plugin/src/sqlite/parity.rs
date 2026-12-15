@@ -21,7 +21,6 @@ const OPTION_GAPS: &[(&str, u32)] = &[
     ("#[webhook(queue = ..)]", 2948),
     ("SourceBinding::queue", 2948),
     ("a Starts connector binding in BrokerCoordinates mode", 2948),
-    ("HarvestPlugin::with_metrics_scrape", 2946),
     ("HarvestPlugin::synthetic_canary", 2946),
     ("HarvestPlugin::agent_overlay_store", 2947),
     ("HarvestPlugin::cost_deferrable_activities", 2947),

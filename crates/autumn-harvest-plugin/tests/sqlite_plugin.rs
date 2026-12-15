@@ -115,6 +115,9 @@ mod erase_parity;
 #[path = "sqlite_plugin/codec_rotation_parity.rs"]
 mod codec_rotation_parity;
 
+#[path = "sqlite_plugin/observability_parity.rs"]
+mod observability_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

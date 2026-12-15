@@ -65,6 +65,7 @@ async fn scrape_endpoint_renders_all_catalogue_metrics_after_recording() {
     // and emitted via record_retention_deleted (record_retention_tick no longer
     // emits it, to avoid double-count).
     recorder.record_retention_deleted("onboarding", 42);
+    recorder.record_workflow_sla_breach("onboarding", "default");
     // These four back the engine's own is_enabled()-gated background
     // samplers (queue depth/DLQ depth samplers' oldest-age query, the
     // stranded-work scanner, the worker-slot sampler). They exist so that
@@ -109,6 +110,8 @@ async fn scrape_endpoint_renders_all_catalogue_metrics_after_recording() {
         "harvest_schedule_skipped_total{kind=\"cron\",name=\"nightly_report\",reason=\"overlap\"} 1",
         "# TYPE harvest_retention_deleted_total counter",
         "harvest_retention_deleted_total{workflow=\"onboarding\"} 42",
+        "# TYPE harvest_workflow_sla_breached_total counter",
+        "harvest_workflow_sla_breached_total{queue=\"default\",workflow=\"onboarding\"} 1",
         "# TYPE harvest_queue_oldest_pending_age gauge",
         "harvest_queue_oldest_pending_age{queue=\"default\"} 12.5",
         "# TYPE harvest_worker_slots_in_use gauge",
