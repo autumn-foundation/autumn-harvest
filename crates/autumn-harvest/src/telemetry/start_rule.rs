@@ -9,9 +9,27 @@ use crate::event::WorkflowEvent;
 /// The worker records `harvest.workflow.started` on the first dispatch of a
 /// run. A scheduling event shows that an earlier dispatch already ran its
 /// decision, so the worker does not count the run again.
+///
+/// A fork and a reset copy a prefix of the history of their source. Each one
+/// appends its marker just after that prefix. The scheduling events of the
+/// prefix are work of the source, so the rule reads only the events after
+/// the last marker. A reset of a fork carries the marker of the fork, and the
+/// marker of the reset comes after it.
 #[must_use]
 pub fn scheduled_work_since_run_start(events: &[WorkflowEvent]) -> bool {
-    events.iter().any(is_scheduling_event)
+    let own = events
+        .iter()
+        .rposition(is_carried_prefix_marker)
+        .map_or(events, |marker| &events[marker + 1..]);
+    own.iter().any(is_scheduling_event)
+}
+
+/// Whether `event` ends the history prefix that a fork or a reset carries.
+const fn is_carried_prefix_marker(event: &WorkflowEvent) -> bool {
+    matches!(
+        event,
+        WorkflowEvent::WorkflowForked { .. } | WorkflowEvent::WorkflowResetFork { .. }
+    )
 }
 
 /// Whether `event` records work that a decision of the run scheduled.

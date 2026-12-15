@@ -307,7 +307,9 @@ pub(super) async fn process_workflow_task(
     //    first-dispatch tasks that already committed scheduling work.
     //    load_workflow_replay_state prepends SignalReceived/TimerFired for
     //    pending signals and fired timers, so checking raw length alone is
-    //    unreliable for brand-new workflows.
+    //    unreliable for brand-new workflows. A fork or a reset carries the
+    //    history of its source. So the check reads only the events after its
+    //    marker, and the new run counts once, as on SQLite.
     let has_scheduling_events =
         crate::telemetry::scheduled_work_since_run_start(&prepared.history_events);
     // Synthetic liveness canary (issue #796, AC8): a probe emits ONLY
