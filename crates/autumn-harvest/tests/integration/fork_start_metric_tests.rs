@@ -1,18 +1,25 @@
 #![cfg(feature = "db")]
 // Activity handlers must be `async`, even with no await.
 #![allow(clippy::unused_async)]
-//! The start metric `harvest.workflow.started` of a fork and a reset.
+//! The start metric `harvest.workflow.started` of a fork, a reset and a
+//! dead-letter redrive.
 //!
 //! A fork and a reset copy a prefix of the history of their source. That
 //! prefix can hold scheduling events of the source. The new run still records
 //! its own start once, as the SQLite twins in `engine_metrics.rs` prove.
 //!
+//! A redrive enqueues a new workflow task, and its claim is a first attempt.
+//! The run started before its dead letter, so the redrive records no second
+//! start. The SQLite twin is in `engine_metrics.rs` too.
+//!
 //! Set `HARVEST_TEST_DATABASE_URL` to use a migrated Postgres. Otherwise the
 //! suite starts a testcontainers Postgres 16.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use autumn_harvest::dlq::{RedriveOutcome, redrive_dead_letter};
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::fork::{ForkEffects, WorkflowForkRequest, fork_workflow_execution};
 use autumn_harvest::models::NewWorkflowExecution;
@@ -21,7 +28,9 @@ use autumn_harvest::queue::{self, EnqueueParams, TaskType};
 use autumn_harvest::reset::{
     ResetPoint, ResetSignalReapplyPolicy, WorkflowResetRequest, reset_workflow_execution,
 };
-use autumn_harvest::schema::{harvest_task_queue, harvest_workflow_executions};
+use autumn_harvest::schema::{
+    harvest_dead_letters, harvest_task_queue, harvest_workflow_executions,
+};
 use autumn_harvest::store;
 use autumn_harvest::telemetry::{MetricsRecorder, TelemetryConfig, WorkflowStatus};
 use autumn_harvest::worker::{DbPool, HandlerRegistry, Worker};
@@ -59,6 +68,31 @@ async fn sm_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(json!({ "first": first, "second": second }))
+}
+
+/// Set once the first dispatch of `sm_stall` has begun its stall.
+static SM_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// Stalls past the workflow task budget on its first dispatch, then completes.
+///
+/// The stall schedules nothing, so its history holds only `WorkflowStarted`
+/// when the worker quarantines the task. A later dispatch completes at once.
+#[workflow]
+async fn sm_stall(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    if !SM_STALLED.swap(true, Ordering::SeqCst) {
+        stall_past_the_task_budget().await;
+    }
+    Ok(input)
+}
+
+/// A foreign wait that outlives the one-second workflow task budget.
+///
+/// The stall must record no durable timer, so it is not `ctx.timer`. The
+/// budget ends the dispatch before the two-second deadlock timeout of the
+/// executor does.
+async fn stall_past_the_task_budget() {
+    tokio::time::sleep(Duration::from_secs(60)).await;
 }
 
 #[activity(start_to_close = "60s")]
@@ -125,7 +159,7 @@ impl Fixture {
                 .build(),
         );
         let registry = Arc::new(HandlerRegistry::with_state_and_telemetry(
-            vec![sm_flow_info()],
+            vec![sm_flow_info(), sm_stall_info()],
             activities![sm_step],
             autumn_harvest::context::empty_shared_state(),
             telemetry,
@@ -157,13 +191,18 @@ impl Fixture {
 
     /// Start a `sm_flow` run on the queue of the test.
     async fn seed_run(&self) -> ExecutionId {
+        self.seed_run_of("sm_flow").await
+    }
+
+    /// Start a run of `workflow_name` on the queue of the test.
+    async fn seed_run_of(&self, workflow_name: &str) -> ExecutionId {
         let mut conn = self.connect().await;
         let exec_id = ExecutionId::new_for_shard(ShardId::new(0));
         let input = json!({ "n": 1 });
         let row = NewWorkflowExecution {
             quota_key: None,
             id: exec_id.as_uuid(),
-            workflow_name: "sm_flow",
+            workflow_name,
             workflow_id: &format!("wf-{}", exec_id.as_uuid()),
             run_id: Uuid::new_v4(),
             shard_id: 0,
@@ -283,11 +322,43 @@ impl Fixture {
     }
 
     fn sm_flow_starts(&self) -> usize {
+        self.starts_of("sm_flow")
+    }
+
+    fn starts_of(&self, workflow_name: &str) -> usize {
         self.metrics
             .started()
             .iter()
-            .filter(|name| *name == "sm_flow")
+            .filter(|name| *name == workflow_name)
             .count()
+    }
+
+    /// A worker whose first workflow task timeout quarantines the task.
+    ///
+    /// The local activity cap raises the task budget, so it is cut to the
+    /// same one second.
+    fn start_quarantining_worker(&self) -> Running {
+        let mut config = runtime_config(&format!("w-{}", self.queue), 2, 2, Duration::from_secs(1));
+        config.queues = vec![self.queue.clone()];
+        config.max_local_activity_start_to_close = Duration::from_secs(1);
+        config.poison_pill_threshold = 1;
+        let worker =
+            Arc::new(Worker::new(config, Arc::clone(&self.registry)).expect("worker builds"));
+        let handle = spawn_test_worker(Arc::clone(&worker), self.pool.clone());
+        Running { worker, handle }
+    }
+
+    /// The id of the one dead letter of `exec`.
+    async fn dead_letter_of(&self, exec: ExecutionId) -> Uuid {
+        let mut conn = self.connect().await;
+        let ids: Vec<Uuid> = harvest_dead_letters::table
+            .filter(harvest_dead_letters::workflow_exec_id.eq(exec.as_uuid()))
+            .select(harvest_dead_letters::id)
+            .load(&mut conn)
+            .await
+            .expect("read the dead letters");
+        assert_eq!(ids.len(), 1, "one dead letter of {exec}, got {ids:?}");
+        ids[0]
     }
 }
 
@@ -451,6 +522,48 @@ async fn a_reset_of_a_fork_records_its_start_once() {
         f.sm_flow_starts(),
         3,
         "the source, the fork and the reset run each record one start, got {:?}",
+        f.metrics.started()
+    );
+}
+
+/// A redrive of a run whose first workflow task was dead-lettered records no
+/// second start.
+///
+/// The first dispatch records the start, then stalls past its budget. The
+/// worker quarantines the task and fails the run before it schedules any
+/// work. The redrive enqueues a new task, and its claim is a first attempt.
+/// The run still records one start across both dispatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redrive_of_a_dead_lettered_first_task_records_no_second_start() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let f = Fixture::new(url, "redrive");
+    SM_STALLED.store(false, Ordering::SeqCst);
+    let running = f.start_quarantining_worker();
+    let exec = f.seed_run_of("sm_stall").await;
+    wait_for_execution_state(&f.url, exec, "FAILED").await;
+    assert_eq!(
+        f.starts_of("sm_stall"),
+        1,
+        "the first dispatch records the start, got {:?}",
+        f.metrics.started()
+    );
+
+    let dead_letter = f.dead_letter_of(exec).await;
+    let mut conn = f.connect().await;
+    let outcome = redrive_dead_letter(&mut conn, dead_letter, Some(&f.registry), Some("fixed"))
+        .await
+        .expect("redrive succeeds");
+    assert!(
+        matches!(outcome, RedriveOutcome::Redriven(_)),
+        "{outcome:?}"
+    );
+    wait_for_execution_state(&f.url, exec, "COMPLETED").await;
+    running.stop().await;
+
+    assert_eq!(
+        f.starts_of("sm_stall"),
+        1,
+        "the redriven run records no second start, got {:?}",
         f.metrics.started()
     );
 }
