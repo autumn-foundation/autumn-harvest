@@ -1,7 +1,7 @@
 //! The `SplitMix64` mixers are bijections on `u64`.
 //!
 //! Three copies of the finalizer are in the engine: `policy::mix64`,
-//! `dlq::mix64` and `chaos::splitmix64`. Each one maps every `u64` to a
+//! `dlq_model::mix64` and `chaos::splitmix64`. Each one maps every `u64` to a
 //! distinct `u64`. This module proves that with an explicit inverse.
 //!
 //! The Kani jitter proofs stub `mix64` with any `u64`. A bijection makes the
@@ -188,7 +188,7 @@ pub fn mix64(mut x: u64) -> (r: u64)
     x ^ (x >> 31)
 }
 
-// mirror: crates/autumn-harvest/src/dlq.rs mix64
+// mirror: crates/autumn-harvest/src/dlq_model.rs mix64
 pub fn dlq_mix64(seed: u64) -> (r: u64)
     ensures
         r == spec_mix64(seed),
