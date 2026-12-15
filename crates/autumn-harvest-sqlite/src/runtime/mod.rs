@@ -25,6 +25,7 @@ mod local_activity;
 mod open;
 mod outcome;
 mod pause;
+mod payloads;
 mod purge;
 mod queries;
 mod rate_limits;
@@ -205,6 +206,9 @@ pub struct SqliteRuntime {
     /// The longest pause. A drive resumes a run paused for longer, as the
     /// Postgres auto-resume scanner does.
     max_workflow_pause_duration: std::time::Duration,
+    /// The payload store of the fan-out result writer (issue #2945).
+    /// `None` has no store, as a Postgres worker without one.
+    payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
 }
 
 impl Drop for SqliteRuntime {

@@ -174,6 +174,10 @@ pub struct PurgeReport {
     pub dry_run: bool,
     /// `false` when the batch limit stopped the call before its end.
     pub complete: bool,
+    /// The payload blobs that no run references after the purge (issue
+    /// #2945). [`SqliteRuntime::release_blobs`](crate::SqliteRuntime::release_blobs)
+    /// deletes them from the store. A dry run names none.
+    pub released_blobs: Vec<String>,
 }
 
 /// The runs of one scoped pass.
