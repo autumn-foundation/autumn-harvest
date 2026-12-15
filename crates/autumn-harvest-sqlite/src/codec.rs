@@ -1,4 +1,4 @@
-//! The payload codec envelope of the event log (issue #2945).
+//! The payload codec envelope of the event log.
 //!
 //! The Postgres store encodes each payload field of an event before the
 //! insert. It decodes each field after a replay load. This backend does the

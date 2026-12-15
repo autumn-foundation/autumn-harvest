@@ -837,7 +837,7 @@ pub fn append_event_seq(
     event: &WorkflowEvent,
 ) -> SqliteResult<i64> {
     let seq = next_seq(conn, exec_id)?;
-    // The codec function encodes each payload field (issue #2945).
+    // The codec function encodes each payload field.
     conn.prepare_cached(
         "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
          VALUES (?1, ?2, harvest_encode_event(?3), ?4)",
@@ -862,7 +862,7 @@ pub fn load_history(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Vec
 /// The size is the sum of the stored event JSON lengths. The byte cap reads
 /// it, so the load costs no second scan.
 ///
-/// The codec function decodes each payload field (issue #2945). The size
+/// The codec function decodes each payload field. The size
 /// stays the size of the stored text.
 pub fn load_history_sized(
     conn: &Connection,

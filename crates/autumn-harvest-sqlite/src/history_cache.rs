@@ -98,7 +98,7 @@ impl Residence {
 /// The rows of one run from `seq` on, in order. A cold load passes the lowest
 /// `seq`.
 ///
-/// The codec function decodes each payload field (issue #2945). The third
+/// The codec function decodes each payload field. The third
 /// column is the size of the stored text, which the byte cap reads.
 const ROWS_FROM_SQL: &str = "SELECT seq, harvest_decode_event(event_json), \
      length(CAST(event_json AS BLOB)) FROM harvest_events \

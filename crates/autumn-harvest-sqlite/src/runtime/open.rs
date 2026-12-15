@@ -354,7 +354,7 @@ impl SqliteRuntime {
         self.shared_state = state;
     }
 
-    /// Set the payload codecs of this runtime (issue #2945).
+    /// Set the payload codecs of this runtime.
     ///
     /// Each append then encodes the payload fields of its event, and each
     /// replay load decodes them, as the Postgres store does with
