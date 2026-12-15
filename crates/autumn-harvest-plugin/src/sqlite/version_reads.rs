@@ -1,0 +1,543 @@
+//! The version gate reads, the reachability report and the replay
+//! diagnosis on SQLite.
+//!
+//! Each route keeps its Postgres path, status codes and body:
+//!
+//! - `GET /admin/version-gates/usage` counts the runs of each recorded
+//!   version gate.
+//! - `GET /admin/version-gates/retirement-check` names the runs that still
+//!   take an old branch of one gate.
+//! - `GET /admin/workflow-types/reachability` names the open runs of each
+//!   workflow type, so an operator can remove a handler safely.
+//! - `POST /workflows/{id}/replay-diagnosis` replays one run on the
+//!   handler of this app. It writes nothing.
+//!
+//! The file is one shard. A `shard_id` filter that names another shard
+//! gives an unavailable shard, as a shard with no pool does on Postgres.
+//! The pure steps of the Postgres routes build each body, so the two
+//! backends cannot drift on a field.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use autumn_harvest::execution::{REACHABILITY_SAMPLE_CAP, WorkflowTypeNonTerminalCount};
+use autumn_harvest::version_gate_retirement::{RetirementCheckShardRow, SAMPLE_BLOCKER_LIMIT};
+use autumn_harvest::version_usage::{VersionExecutionStateGroup, VersionUsageShardRow};
+use autumn_harvest::{ExecutionId, HarvestError};
+use autumn_harvest_sqlite::{MarkerVersion, SqliteError, VersionMarkerRow};
+use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use axum::Json;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::middleware;
+use axum::routing::{get, post};
+use jiff::Timestamp;
+use serde::Deserialize;
+
+use super::HarvestSqlite;
+use super::api::{ApiState, map_error, parse_exec};
+use crate::api::HarvestApiState;
+use crate::replay_diagnosis::ReplayDiagnosisResponse;
+use crate::shard_fanout::ShardObservation;
+use crate::version_gate_retirement::{
+    RetirementCheckQuery, RetirementCheckReport, RetirementCheckReportFilters,
+};
+use crate::version_usage::{VersionUsageQuery, VersionUsageReport, VersionUsageReportFilters};
+use crate::workflow_reachability::{WorkflowReachabilityQuery, WorkflowReachabilityReport};
+
+/// The one shard of a Harvest file.
+const SHARD: i32 = 0;
+
+/// The version gate, reachability and diagnosis routes. Each needs harvest
+/// admin, as on Postgres.
+pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
+    Router::new()
+        .route(
+            "/admin/version-gates/usage",
+            get(version_usage).route_layer(admin.clone()),
+        )
+        .route(
+            "/admin/version-gates/retirement-check",
+            get(retirement_check).route_layer(admin.clone()),
+        )
+        .route(
+            "/admin/workflow-types/reachability",
+            get(reachability).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/replay-diagnosis",
+            post(replay_diagnosis).route_layer(admin),
+        )
+}
+
+/// The state group of a query. An unknown value is `400`, as on Postgres.
+fn state_group(raw: Option<&str>) -> Result<VersionExecutionStateGroup, AutumnError> {
+    raw.unwrap_or("all")
+        .parse::<VersionExecutionStateGroup>()
+        .map_err(crate::api::map_error)
+}
+
+/// Whether a run in `terminal` state falls in `group`.
+const fn in_group(group: VersionExecutionStateGroup, terminal: bool) -> bool {
+    match group {
+        VersionExecutionStateGroup::All => true,
+        VersionExecutionStateGroup::Active => !terminal,
+        VersionExecutionStateGroup::Terminal => terminal,
+    }
+}
+
+/// Run `read` on the file, unless the `shard_id` filter names another
+/// shard. The answer is the observation of the one shard the filter names.
+async fn observe<R: Send + 'static>(
+    handle: &HarvestSqlite,
+    shard_filter: Option<i32>,
+    read: impl FnOnce(&autumn_harvest_sqlite::SqliteReader) -> Result<Vec<R>, SqliteError>
+    + Send
+    + 'static,
+) -> ShardObservation<R> {
+    let shard_id = shard_filter.unwrap_or(SHARD);
+    if shard_id != SHARD {
+        return ShardObservation {
+            shard_id,
+            rows: Vec::new(),
+            error: Some(format!("shard {shard_id} has no configured storage pool")),
+        };
+    }
+    match handle.read(read).await {
+        Ok(rows) => ShardObservation {
+            shard_id,
+            rows,
+            error: None,
+        },
+        Err(error) => ShardObservation {
+            shard_id,
+            rows: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+// ── Version usage ───────────────────────────────────────────────────────────
+
+/// `GET /admin/version-gates/usage`, as on Postgres.
+async fn version_usage(
+    State(state): State<ApiState>,
+    Query(query): Query<VersionUsageQuery>,
+) -> Result<Json<VersionUsageReport>, AutumnError> {
+    let observed_at = Timestamp::now();
+    let group = state_group(query.state_group.as_deref())?;
+    let handle = state.handle()?;
+    let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
+    let recorded_version = query.recorded_version;
+    let observation = observe(&handle, query.shard_id, move |reader| {
+        let markers = reader.version_markers(workflow_name.as_deref(), change_id.as_deref())?;
+        Ok(usage_rows(&markers, recorded_version, group))
+    })
+    .await;
+    Ok(Json(crate::version_usage::build_report_from_observations(
+        observed_at,
+        VersionUsageReportFilters {
+            workflow_name: query.workflow_name,
+            change_id: query.change_id,
+            recorded_version: query.recorded_version,
+            state_group: group,
+            shard_id: query.shard_id,
+        },
+        vec![observation],
+    )))
+}
+
+/// The counts of one gate group, with the span of its run starts.
+struct GroupCounts {
+    active: i64,
+    terminal: i64,
+    oldest: Timestamp,
+    newest: Timestamp,
+    /// The open runs, by start, for a sample.
+    open: Vec<(Timestamp, uuid::Uuid)>,
+}
+
+impl GroupCounts {
+    const fn new(started_at: Timestamp) -> Self {
+        Self {
+            active: 0,
+            terminal: 0,
+            oldest: started_at,
+            newest: started_at,
+            open: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, exec_id: &str, terminal: bool, started_at: Timestamp) {
+        if terminal {
+            self.terminal += 1;
+        } else {
+            self.active += 1;
+            if let Ok(id) = exec_id.parse() {
+                self.open.push((started_at, id));
+            }
+        }
+        self.oldest = self.oldest.min(started_at);
+        self.newest = self.newest.max(started_at);
+    }
+}
+
+/// The key of one gate group: workflow name, change id and version.
+type GroupKey = (String, String, u32);
+
+/// Add each run once to the group of its key.
+///
+/// Postgres counts a run once per group, through a `DISTINCT` on the run
+/// and its version. A run that records one gate twice counts once here too.
+fn group_runs<'a>(
+    runs: impl Iterator<Item = (GroupKey, &'a str, bool, Timestamp)>,
+) -> BTreeMap<GroupKey, GroupCounts> {
+    let mut seen = BTreeSet::new();
+    let mut groups = BTreeMap::<GroupKey, GroupCounts>::new();
+    for (key, exec_id, terminal, started_at) in runs {
+        if !seen.insert((key.clone(), exec_id.to_owned())) {
+            continue;
+        }
+        groups
+            .entry(key)
+            .or_insert_with(|| GroupCounts::new(started_at))
+            .add(exec_id, terminal, started_at);
+    }
+    groups
+}
+
+/// The Postgres usage rows of the markers in the file.
+fn usage_rows(
+    markers: &[VersionMarkerRow],
+    recorded_version: Option<u32>,
+    group: VersionExecutionStateGroup,
+) -> Vec<VersionUsageShardRow> {
+    let runs = markers.iter().filter_map(|marker| {
+        let MarkerVersion::Plain(version) = marker.version else {
+            return None;
+        };
+        let wanted = recorded_version.is_none_or(|wanted| wanted == version)
+            && in_group(group, marker.terminal);
+        wanted.then(|| {
+            let key = (
+                marker.workflow_name.clone(),
+                marker.change_id.clone(),
+                version,
+            );
+            (
+                key,
+                marker.exec_id.as_str(),
+                marker.terminal,
+                marker.started_at,
+            )
+        })
+    });
+    group_runs(runs)
+        .into_iter()
+        .map(
+            |((workflow_name, change_id, recorded_version), counts)| VersionUsageShardRow {
+                workflow_name,
+                change_id,
+                recorded_version,
+                active_executions: counts.active,
+                terminal_executions: counts.terminal,
+                oldest_matching_started_at: counts.oldest,
+                newest_matching_started_at: counts.newest,
+                shard_id: SHARD,
+            },
+        )
+        .collect()
+}
+
+// ── Retirement check ────────────────────────────────────────────────────────
+
+/// `GET /admin/version-gates/retirement-check`, as on Postgres.
+async fn retirement_check(
+    State(state): State<ApiState>,
+    Query(query): Query<RetirementCheckQuery>,
+) -> Result<Json<RetirementCheckReport>, AutumnError> {
+    let observed_at = Timestamp::now();
+    let group = state_group(query.state_group.as_deref())?;
+    let handle = state.handle()?;
+    let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
+    let min_safe_version = query.min_safe_version;
+    let observation = observe(&handle, query.shard_id, move |reader| {
+        let markers = reader.version_markers(workflow_name.as_deref(), Some(&change_id))?;
+        let pre_gate = match workflow_name.as_deref() {
+            Some(name) => reader.runs_without_marker(name, &change_id)?,
+            None => Vec::new(),
+        };
+        let pre_gate = pre_gate
+            .into_iter()
+            .map(|run| VersionMarkerRow {
+                exec_id: run.exec_id,
+                workflow_name: workflow_name.clone().unwrap_or_default(),
+                terminal: run.terminal,
+                started_at: run.started_at,
+                change_id: change_id.clone(),
+                version: MarkerVersion::Plain(0),
+            })
+            .collect::<Vec<_>>();
+        Ok(retirement_rows(
+            &markers,
+            &pre_gate,
+            min_safe_version,
+            group,
+        ))
+    })
+    .await;
+    Ok(Json(
+        crate::version_gate_retirement::build_report_from_observations(
+            observed_at,
+            RetirementCheckReportFilters {
+                change_id: query.change_id,
+                min_safe_version: query.min_safe_version,
+                workflow_name: query.workflow_name,
+                state_group: group,
+                shard_id: query.shard_id,
+            },
+            vec![observation],
+        ),
+    ))
+}
+
+/// The Postgres blocker rows of the markers and the pre-gate runs.
+///
+/// A marker below `min_safe_version` blocks. An encoded marker counts as
+/// version `0`, so it is never left out. A pre-gate run is version `0`.
+fn retirement_rows(
+    markers: &[VersionMarkerRow],
+    pre_gate: &[VersionMarkerRow],
+    min_safe_version: u32,
+    group: VersionExecutionStateGroup,
+) -> Vec<RetirementCheckShardRow> {
+    let sample = usize::try_from(SAMPLE_BLOCKER_LIMIT).unwrap_or(usize::MAX);
+    let markers = markers.iter().filter_map(|marker| {
+        let version = match marker.version {
+            MarkerVersion::Plain(version) if version < min_safe_version => version,
+            MarkerVersion::Encoded => 0,
+            MarkerVersion::Plain(_) | MarkerVersion::Unreadable => return None,
+        };
+        Some((marker, version))
+    });
+    let pre_gate = pre_gate.iter().map(|run| (run, 0));
+    let runs = markers
+        .chain(pre_gate)
+        .filter(|(marker, _)| in_group(group, marker.terminal))
+        .map(|(marker, version)| {
+            let key = (
+                marker.workflow_name.clone(),
+                marker.change_id.clone(),
+                version,
+            );
+            (
+                key,
+                marker.exec_id.as_str(),
+                marker.terminal,
+                marker.started_at,
+            )
+        });
+    group_runs(runs)
+        .into_iter()
+        .map(
+            |((workflow_name, change_id, recorded_version), mut counts)| {
+                counts.open.sort_unstable();
+                RetirementCheckShardRow {
+                    workflow_name,
+                    change_id,
+                    recorded_version,
+                    active_executions: counts.active,
+                    terminal_executions: counts.terminal,
+                    oldest_blocker_started_at: counts.oldest,
+                    newest_blocker_started_at: counts.newest,
+                    sample_active_execution_ids: counts
+                        .open
+                        .into_iter()
+                        .take(sample)
+                        .map(|(_, id)| id)
+                        .collect(),
+                    shard_id: SHARD,
+                }
+            },
+        )
+        .collect()
+}
+
+// ── Reachability ────────────────────────────────────────────────────────────
+
+/// `GET /admin/workflow-types/reachability`, as on Postgres.
+///
+/// The registered types are the workflows and the DAGs of this app.
+async fn reachability(
+    State(state): State<ApiState>,
+    Query(query): Query<WorkflowReachabilityQuery>,
+) -> Result<Json<WorkflowReachabilityReport>, AutumnError> {
+    let observed_at = Timestamp::now();
+    let handle = state.handle()?;
+    let catalog = handle.catalog();
+    let registered: BTreeSet<String> = catalog
+        .workflows
+        .iter()
+        .map(|info| info.name.to_owned())
+        .chain(catalog.dags.iter().map(|dag| dag.name.to_owned()))
+        .collect();
+    let filter = query.workflow_type.clone();
+    let observation = observe(&handle, None, move |reader| {
+        reader.open_runs_by_workflow(filter.as_deref(), REACHABILITY_SAMPLE_CAP)
+    })
+    .await;
+    Ok(Json(
+        crate::workflow_reachability::build_report_from_observations(
+            observed_at,
+            query.workflow_type,
+            &registered,
+            vec![non_terminal_counts(observation)],
+        ),
+    ))
+}
+
+/// The Postgres rows of the open runs of each type.
+///
+/// A stored id that is not a UUID makes the shard unavailable. The report
+/// then fails closed, and never reads as safe.
+fn non_terminal_counts(
+    observation: ShardObservation<autumn_harvest_sqlite::OpenRunCount>,
+) -> ShardObservation<WorkflowTypeNonTerminalCount> {
+    let rows = observation
+        .rows
+        .into_iter()
+        .map(|row| {
+            let sample_execution_ids = row
+                .sample_exec_ids
+                .iter()
+                .map(|id| id.parse())
+                .collect::<Result<_, _>>()?;
+            Ok(WorkflowTypeNonTerminalCount {
+                workflow_name: row.workflow_name,
+                non_terminal_count: row.count,
+                oldest_started_at: row.oldest_started_at,
+                sample_execution_ids,
+            })
+        })
+        .collect::<Result<Vec<_>, uuid::Error>>();
+    match (rows, observation.error) {
+        (Ok(rows), error) => ShardObservation {
+            shard_id: observation.shard_id,
+            rows,
+            error,
+        },
+        (Err(error), _) => ShardObservation {
+            shard_id: observation.shard_id,
+            rows: Vec::new(),
+            error: Some(format!("a stored execution id is not a UUID: {error}")),
+        },
+    }
+}
+
+// ── Replay diagnosis ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct IdParams {
+    id: String,
+}
+
+/// `POST /workflows/{id}/replay-diagnosis`, as on Postgres.
+///
+/// The verdicts and status codes are those of Postgres:
+///
+/// - `400` for a malformed id, `404` for an unknown run.
+/// - `200` with `not_registered` or `not_replayable_dag` when this app has
+///   no handler to replay.
+/// - `410` for a terminal run whose history ends before its seal. A replay
+///   of that prefix would read as clean.
+/// - `408` when the replay runs past the query time limit of the runtime.
+///
+/// The replay uses the history policy and the app state of the drive. This
+/// backend stores no context headers and no start source, so the snapshot
+/// carries none, as the drive does. The drive sets no build id, so the
+/// replay sets none. This backend has no payload codec and no erasure, so
+/// the history needs no decode.
+async fn replay_diagnosis(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+) -> Result<Json<ReplayDiagnosisResponse>, AutumnError> {
+    let exec = parse_exec(&id)?;
+    let handle = state.handle()?;
+    let (described, replay) = handle
+        .read(move |reader| Ok((reader.describe(exec)?, reader.replay_input(exec)?)))
+        .await
+        .map_err(map_error)?;
+    let text =
+        |field: &autumn_harvest_sqlite::Stored<String>| field.value().cloned().unwrap_or_default();
+    let workflow_name = replay.workflow_name().to_owned();
+    let run_state = text(&described.summary.state);
+    let workflow_id = text(&described.summary.workflow_id);
+
+    let catalog = handle.catalog();
+    let Some(workflow) = catalog
+        .workflows
+        .iter()
+        .find(|info| info.name == workflow_name)
+    else {
+        let classic_dag = catalog.dags.iter().any(|dag| dag.name == workflow_name);
+        return Ok(Json(if classic_dag {
+            crate::replay_diagnosis::not_replayable_dag_response(exec, workflow_name, run_state)
+        } else {
+            crate::replay_diagnosis::not_registered_response(exec, workflow_name, run_state)
+        }));
+    };
+
+    let reached_seal = autumn_harvest::executor::history_reached_terminal_seal(replay.history());
+    let terminal = crate::api::is_terminal_state(&run_state);
+    if terminal && !reached_seal {
+        return Err(crate::api::map_error(HarvestError::HistoryUnavailable {
+            exec_id: exec,
+            reason: "terminal execution history is incomplete (no terminal seal)".to_string(),
+        }));
+    }
+
+    let (history_policy, query_timeout) = handle
+        .run(|runtime| (runtime.history_policy(), runtime.query_timeout()))
+        .await
+        .map_err(map_error)?;
+    let snapshot = snapshot(exec, workflow_id, replay);
+    let replayer = autumn_harvest::testing::WorkflowReplayer::new()
+        .with_shared_state(catalog.state())
+        .with_history_policy(history_policy)
+        .register_fn(workflow_name.clone(), workflow.handler);
+    let Ok(report) =
+        tokio::time::timeout(query_timeout, replayer.replay_canary_snapshot(snapshot)).await
+    else {
+        return Err(crate::api::map_error(HarvestError::QueryTimedOut {
+            query_name: "replay-diagnosis".to_string(),
+            timeout_ms: u64::try_from(query_timeout.as_millis()).unwrap_or(u64::MAX),
+        }));
+    };
+    Ok(Json(crate::replay_diagnosis::reclassify_sealed_mid_await(
+        crate::replay_diagnosis::report_to_response(exec, workflow_name, run_state, report),
+        terminal,
+        reached_seal,
+    )))
+}
+
+/// The replay snapshot of the run `exec`.
+fn snapshot(
+    exec: ExecutionId,
+    workflow_id: String,
+    replay: autumn_harvest_sqlite::ReplayInput,
+) -> autumn_harvest::testing::HistorySnapshot {
+    let (execution_timeout, deadline_at) = replay.deadline();
+    autumn_harvest::testing::HistorySnapshot {
+        workflow_name: replay.workflow_name().to_owned(),
+        execution_id: exec,
+        parent_execution_id: replay.parent(),
+        execution_timeout,
+        deadline_at,
+        events: replay.into_history(),
+        context_headers: None,
+        start_provenance: None,
+        workflow_id: Some(workflow_id),
+        queue_name: None,
+    }
+}

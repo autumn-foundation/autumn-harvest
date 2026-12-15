@@ -421,7 +421,7 @@ async fn observe_shard(
     )
 }
 
-fn build_report_from_observations(
+pub(crate) fn build_report_from_observations(
     observed_at: Timestamp,
     filter: Option<String>,
     registered: &BTreeSet<String>,

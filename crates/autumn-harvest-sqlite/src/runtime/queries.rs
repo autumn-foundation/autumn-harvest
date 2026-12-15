@@ -109,5 +109,18 @@ impl SqliteRuntime {
         self.query_timeout = timeout;
     }
 
+    /// The time limit of a query replay.
+    #[must_use]
+    pub const fn query_timeout(&self) -> std::time::Duration {
+        self.query_timeout
+    }
+
+    /// The history policy of each drive. A replay outside a drive uses it,
+    /// so `ctx.should_continue_as_new()` answers as on the drive.
+    #[must_use]
+    pub const fn history_policy(&self) -> autumn_harvest::WorkflowHistoryPolicy {
+        self.history_policy
+    }
+
     // ── Drivers ──────────────────────────────────────────────────────────────
 }

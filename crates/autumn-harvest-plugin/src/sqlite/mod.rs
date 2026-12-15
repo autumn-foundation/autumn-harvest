@@ -63,6 +63,7 @@ mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
 mod ui;
+mod version_reads;
 mod wake;
 
 use std::path::{Path, PathBuf};
