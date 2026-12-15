@@ -57,7 +57,7 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_tasks SET input_json = ?2 WHERE exec_id = ?1` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+| 1 | `UPDATE harvest_tasks SET input_json = ?2, heartbeat_details = CASE WHEN heartbeat_details IS NULL TH...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
 | 2 | `UPDATE harvest_activity_attempts SET detail = ?2 WHERE exec_id = ?1 AND ok = 1` | `harvest_activity_attempts`: Search on `idx_harvest_activity_attempts_exec` |
 
 ## `scrub_entity_state`
@@ -84,6 +84,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `UPDATE harvest_executions SET input_json = ?2, output_json = ?2, memo = ?2, search_attrs = ?2 WHERE ...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `scrub_external_inputs`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_external_tasks SET input_json = ?2 WHERE exec_id = ?1 AND input_json IS NOT ?2` | `harvest_external_tasks`: Search on `idx_harvest_external_tasks_exec` |
 
 ## `scrub_signals`
 

@@ -138,13 +138,20 @@ pub fn scrub_signals(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize
 /// Tombstone the activity payloads that this backend keeps outside the
 /// events.
 ///
-/// A task row keeps the input of its activity after the run ends. An
-/// attempt row keeps the output of a success. A failure keeps its error
-/// text, as Postgres keeps operational error text.
+/// A task row keeps the input of its activity after the run ends. It also
+/// keeps the last heartbeat checkpoint, because completion does not clear
+/// it. A checkpoint is author data, so it takes the tombstone too. A task
+/// that never sent a heartbeat keeps its `NULL`. An attempt row keeps the
+/// output of a success. A failure keeps its error text, as Postgres keeps
+/// operational error text.
 pub fn scrub_activity_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
     let (id, tombstone) = (exec.to_string(), tombstone_text());
-    conn.prepare_cached("UPDATE harvest_tasks SET input_json = ?2 WHERE exec_id = ?1")?
-        .execute(params![id, tombstone])?;
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET input_json = ?2, \
+           heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE ?2 END \
+         WHERE exec_id = ?1",
+    )?
+    .execute(params![id, tombstone])?;
     conn.prepare_cached(
         "UPDATE harvest_activity_attempts SET detail = ?2 WHERE exec_id = ?1 AND ok = 1",
     )?
@@ -173,6 +180,23 @@ pub fn scrub_entity_state(conn: &Connection, exec: ExecutionId) -> SqliteResult<
         .prepare_cached(
             "UPDATE harvest_entity_state SET snapshot = ?2 \
              WHERE exec_id = ?1 AND snapshot IS NOT ?2",
+        )?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
+/// Tombstone the input of each external activity handoff of `exec`. Returns
+/// the row count. A row that holds the tombstone already does not count.
+///
+/// The handoff row copies the input of its awaiting event, and it keeps that
+/// copy after a settle, a time-out and a cancel. The Postgres handoff row
+/// holds no input, so the event scrub alone clears it there. The state, the
+/// deadline and the update time stay, as Postgres leaves delivery scheduling
+/// alone.
+pub fn scrub_external_inputs(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE harvest_external_tasks SET input_json = ?2 \
+             WHERE exec_id = ?1 AND input_json IS NOT ?2",
         )?
         .execute(params![exec.to_string(), tombstone_text()])?)
 }

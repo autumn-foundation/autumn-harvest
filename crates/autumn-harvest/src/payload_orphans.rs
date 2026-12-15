@@ -224,6 +224,51 @@ where
     Ok(())
 }
 
+/// Delete each of `keys` that `referenced` does not name, and return the
+/// count of deleted blobs.
+///
+/// A purge of a run releases its blobs through this one rule, on each
+/// backend. The check runs first, over every reference scope that can share
+/// the store. A failed check returns its error and deletes nothing, because
+/// a guess can delete a blob that another run still reads. The orphan sweep
+/// collects a skipped blob later.
+///
+/// The row of the purged run is already gone. So a failed delete only leaks
+/// storage. It logs a warning, and the release goes on with the next key.
+/// The count does not include it.
+///
+/// # Errors
+///
+/// Returns the error of `referenced`. The call then deletes no blob.
+pub async fn release_unreferenced_blobs<F, Fut, E>(
+    store: &dyn PayloadStore,
+    keys: &[String],
+    referenced: F,
+) -> Result<u64, E>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<HashSet<String>, E>>,
+{
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let still_referenced = referenced(keys.to_vec()).await?;
+    let mut deleted = 0u64;
+    let mut seen = HashSet::new();
+    for key in keys {
+        if still_referenced.contains(key) || !seen.insert(key.as_str()) {
+            continue;
+        }
+        match store.delete(key).await {
+            Ok(()) => deleted += 1,
+            Err(error) => {
+                tracing::warn!(blob_key = %key, error = %error, "harvest blob release failed; a later sweep collects it");
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 /// The subset of `keys` that a `harvest_payload_refs` row names on any
 /// physical database. Aliased shards share a database, so one check covers
 /// them.
@@ -377,4 +422,89 @@ fn timeout_message(options: &OrphanSweepOptions) -> String {
         "a store call timed out after {}s",
         options.call_timeout.as_secs_f32()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::release_unreferenced_blobs;
+    use crate::payload_store::{PayloadStore, PayloadStoreError, PayloadStoreFuture};
+
+    /// An in-memory store. A delete of `broken` fails and keeps the blob.
+    struct KeyStore {
+        keys: Mutex<BTreeSet<String>>,
+        deletes: AtomicUsize,
+        broken: Option<String>,
+    }
+
+    impl KeyStore {
+        fn new(keys: &[&str], broken: Option<&str>) -> Self {
+            Self {
+                keys: Mutex::new(keys.iter().map(|k| (*k).to_owned()).collect()),
+                deletes: AtomicUsize::new(0),
+                broken: broken.map(str::to_owned),
+            }
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.keys.lock().unwrap().iter().cloned().collect()
+        }
+    }
+
+    impl PayloadStore for KeyStore {
+        fn put(&self, bytes: &[u8]) -> PayloadStoreFuture<'_, String> {
+            let key = String::from_utf8_lossy(bytes).into_owned();
+            self.keys.lock().unwrap().insert(key.clone());
+            Box::pin(async move { Ok(key) })
+        }
+
+        fn get(&self, key: &str) -> PayloadStoreFuture<'_, Vec<u8>> {
+            let bytes = key.as_bytes().to_vec();
+            Box::pin(async move { Ok(bytes) })
+        }
+
+        fn delete(&self, key: &str) -> PayloadStoreFuture<'_, ()> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            if self.broken.as_deref() == Some(key) {
+                return Box::pin(async { Err(PayloadStoreError("broken".to_owned())) });
+            }
+            self.keys.lock().unwrap().remove(key);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn owned(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|k| (*k).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn release_after_a_failed_check_deletes_nothing() {
+        let store = KeyStore::new(&["a", "b"], None);
+
+        let result = release_unreferenced_blobs(&store, &owned(&["a", "b"]), |_| async {
+            Err::<HashSet<String>, _>("shard 1 is down")
+        })
+        .await;
+
+        assert_eq!(result, Err("shard 1 is down"));
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+        assert_eq!(store.keys(), owned(&["a", "b"]));
+    }
+
+    #[tokio::test]
+    async fn release_deletes_only_unreferenced_keys() {
+        let store = KeyStore::new(&["a", "b", "c", "d"], Some("c"));
+
+        let result = release_unreferenced_blobs(&store, &owned(&["a", "b", "c", "d"]), |_| async {
+            Ok::<_, String>(HashSet::from(["b".to_owned()]))
+        })
+        .await;
+
+        assert_eq!(result, Ok(2), "a failed delete is not counted");
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 3);
+        assert_eq!(store.keys(), owned(&["b", "c"]));
+    }
 }

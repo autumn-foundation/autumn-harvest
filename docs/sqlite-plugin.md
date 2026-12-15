@@ -838,8 +838,14 @@ deployment. Its references are invisible here.
 `POST /workflows/{id}/erase-payloads` keeps the Postgres body, status codes
 and audit row. It needs harvest admin. It tombstones the payloads of a
 terminal run and of its terminal children, and answers the Postgres
-`EraseOutcome`. A run that is not terminal, or that is under an active legal
-hold, answers `409` with the Postgres text. A held child is a skip in the
+`EraseOutcome`. The erasure also tombstones the copies that this backend
+keeps outside the events: the task input, its heartbeat checkpoint, the
+output of a successful attempt and the input of an external activity
+handoff. `GET /admin/external-handoffs` then serves the tombstone as the
+input. See the PII erasure paragraph of
+[the SQLite backend guide](sqlite-backend.md). A run that is not terminal,
+or that is under an active legal hold, answers `409` with the Postgres
+text. A held child is a skip in the
 answer. A file has one residence, so the answer lists no prior residence.
 
 ### Codec key rotation

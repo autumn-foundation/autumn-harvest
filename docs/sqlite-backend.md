@@ -1407,8 +1407,14 @@ run, as the Postgres `erase_workflow_payloads` does. It tombstones each
 payload field of the stored events, and keeps the event type, the order and
 the count. It tombstones the payload columns of the run row, the signals and
 the entity state snapshot that the run wrote last. It deletes the log lines
-and the cost ledger rows. It also tombstones the activity inputs of the task
-rows and the outputs of the attempt rows, which Postgres does not keep. A run
+and the cost ledger rows. It also tombstones the activity input and the last
+heartbeat checkpoint of each task row, and the output of each successful
+attempt row. A task that sent no heartbeat keeps its empty checkpoint. This
+backend keeps a finished task row until the run is purged. The Postgres
+erasure leaves its task queue row, and the terminal-task sweep deletes that
+row later. The erasure also tombstones the input of each external activity
+handoff, in every state. `list_external_handoffs` then serves the tombstone.
+The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with
 the Postgres text. The cascade erases each terminal child. A child that is not
 terminal, or under an active hold, is a skip, not a failure. A run that only

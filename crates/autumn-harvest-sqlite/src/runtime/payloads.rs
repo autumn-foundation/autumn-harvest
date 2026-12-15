@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use autumn_harvest::error::{HarvestError, HarvestResult};
 use autumn_harvest::payload_orphans::{
-    OrphanSweep, OrphanSweepOptions, OrphanSweepReport, OrphanSweepState, sweep_orphaned_blobs_with,
+    OrphanSweep, OrphanSweepOptions, OrphanSweepReport, OrphanSweepState,
+    release_unreferenced_blobs, sweep_orphaned_blobs_with,
 };
 use autumn_harvest::payload_store::{OffloadedRef, PayloadOffloader};
 use autumn_harvest::retention::RetentionConfig;
@@ -154,27 +155,17 @@ impl SqliteRuntime {
         let Some(offloader) = self.payload_offloader.clone() else {
             return Ok(0);
         };
+        // The release rule is the one that the Postgres purge uses. Only the
+        // reference check is local.
         let check = referenced_in_scope(&self.conn, self.payload_ref_scope.clone(), keys.to_vec());
-        let still_referenced = match check.await {
-            Ok(referenced) => referenced,
+        let released = release_unreferenced_blobs(offloader.store().as_ref(), keys, |_| check);
+        match released.await {
             Err(SqliteError::PayloadScope(PayloadScopeError::Incomplete(reason))) => {
                 self.log_incomplete_scope(&reason);
-                return Ok(0);
+                Ok(0)
             }
-            Err(error) => return Err(error),
-        };
-        let mut deleted = 0;
-        for key in keys.iter().filter(|key| !still_referenced.contains(*key)) {
-            match offloader.store().delete(key).await {
-                Ok(()) => deleted += 1,
-                Err(error) => tracing::warn!(
-                    blob_key = %key,
-                    error = %error.0,
-                    "failed to delete a released payload blob; leaving it for the orphan sweep"
-                ),
-            }
+            other => other,
         }
-        Ok(deleted)
     }
 
     /// The reason that the scope cannot name every sharing file, if any.

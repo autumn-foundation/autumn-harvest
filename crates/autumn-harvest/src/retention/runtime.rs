@@ -406,6 +406,9 @@ impl RetentionRuntime {
                         // A single pool names its shard through the default pin,
                         // as `begin_fenced_tick` does (issue #1823).
                         let single_pool = pools.len() == 1;
+                        // Each shard tick checks a released blob against
+                        // every shard, so it borrows the whole pool set.
+                        let all_pools = &pools;
                         let tick_futures = pools.iter_shards().map(|(shard, pool)| {
                             let pool = pool.clone();
                             let config = config.clone();
@@ -430,6 +433,7 @@ impl RetentionRuntime {
                                     cursor,
                                     Arc::clone(&metrics),
                                     offloader,
+                                    all_pools,
                                 )
                                 .await;
                                 (shard, started, tick)

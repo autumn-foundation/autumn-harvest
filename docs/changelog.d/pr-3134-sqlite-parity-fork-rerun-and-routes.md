@@ -304,6 +304,29 @@ Harvest file gains the SLA columns and the index of the scan on open.
 Tests: `sla_breach` in the SQLite suite, and
 `an_unbreached_sla_is_a_deadline` in `next_wake_at`.
 
+**SQLite erasure of external inputs and heartbeat checkpoints.** A SQLite
+erasure now tombstones the input of each external activity handoff of the
+run, in every state, in the erase transaction. `list_external_handoffs` and
+`GET /admin/external-handoffs` then serve the tombstone. The erasure also
+tombstones the last heartbeat checkpoint of each task row. A task that sent
+no heartbeat keeps its empty checkpoint. Tests:
+`an_erasure_tombstones_the_input_of_a_settled_external_activity`,
+`an_erasure_tombstones_the_input_of_a_terminated_external_activity`,
+`an_erasure_keeps_the_external_input_of_another_run` and
+`an_erasure_tombstones_the_heartbeat_checkpoint_of_a_task` in the SQLite
+`erasure` suite.
+
+**Postgres purge release checks every shard.** The retention purge of a run
+now deletes a blob of that run only when no database of the pool set
+references it, as the orphan sweep does. A failed check deletes no blob.
+Before, the purge checked only its own shard, so it could delete a key of
+a shared content-addressed store that another shard still read. The
+Postgres purge and the SQLite release share one release rule,
+`payload_orphans::release_unreferenced_blobs`. Tests:
+`a_purge_release_keeps_a_key_that_another_shard_references` and
+`a_failed_shard_check_releases_no_blob_of_a_purge` in
+`payload_orphan_sweep_tests`, and the two `payload_orphans` unit tests.
+
 **Engine metrics, the metrics scrape and `GET /admin/metrics` on SQLite
 (issue #2946).** The SQLite runtime records the engine catalogue on its
 metrics recorder, as Postgres does. A run records its start once, its
