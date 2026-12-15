@@ -549,8 +549,11 @@ impl<'a> StartScope<'a> {
 
     /// Close the savepoint. `keep` releases it, and otherwise it rolls back
     /// first.
+    ///
+    /// A failed statement keeps the scope open. The drop then rolls the start
+    /// back and closes the savepoint, so a failed release cannot leave the
+    /// transaction open.
     fn end(mut self, keep: bool) -> SqliteResult<()> {
-        self.open = false;
         if !keep {
             self.runtime
                 .conn
@@ -559,6 +562,7 @@ impl<'a> StartScope<'a> {
         self.runtime
             .conn
             .execute_batch("RELEASE harvest_update_with_start")?;
+        self.open = false;
         Ok(())
     }
 }

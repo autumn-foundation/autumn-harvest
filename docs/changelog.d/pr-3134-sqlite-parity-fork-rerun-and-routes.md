@@ -90,6 +90,7 @@ SQLite plugin suite and its Postgres twin
 savepoint while the update handler runs. A caller that dropped the call at
 that await left the savepoint open, and each later transaction failed. A
 scope now holds the savepoint. If the scope drops while it is open, it
-rolls the start back and closes the savepoint. Test:
+rolls the start back and closes the savepoint. A failed release keeps the
+scope open, so its drop closes the savepoint too. Tests:
 `a_cancelled_fresh_start_rolls_back_and_frees_the_connection` in the SQLite
-suite.
+suite and `a_failed_end_still_closes_the_savepoint` in its unit tests.
