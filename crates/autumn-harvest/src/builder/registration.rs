@@ -137,6 +137,27 @@ impl HarvestBuilder {
         &self.payload_codecs
     }
 
+    /// The payload offloader that `build` makes, or `None` without a store.
+    ///
+    /// Pre-build counterpart of [`BuiltHarvest::payload_offloader`] (issue
+    /// #2945). A backend that never calls `build` reads the store and the
+    /// offload threshold here. The offloader records to the metrics of the
+    /// telemetry config, as the built one does.
+    #[must_use]
+    pub fn payload_offloader(
+        &self,
+    ) -> Option<std::sync::Arc<crate::payload_store::PayloadOffloader>> {
+        let store = self.payload_store.clone()?;
+        let metrics = self.telemetry.clone().unwrap_or_default().metrics;
+        Some(std::sync::Arc::new(
+            crate::payload_store::PayloadOffloader::new(
+                store,
+                self.payload_offload_threshold,
+                metrics,
+            ),
+        ))
+    }
+
     /// Registered declarative query handlers, in registration order.
     ///
     /// Pre-build counterpart of [`BuiltHarvest::query_handlers`] (issue #597).

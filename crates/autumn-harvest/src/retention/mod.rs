@@ -37,6 +37,7 @@ pub use archiver::HistoryArchiver;
 pub use candidate::candidate_scan_sql;
 pub use config::DEFAULT_RATE_LIMIT_BUCKET_RETENTION_SECS;
 pub use config::DEFAULT_TERMINAL_TASK_RETENTION_SECS;
+pub(crate) use config::MAX_MAX_AGE;
 pub use config::MIN_PAYLOAD_ORPHAN_GRACE;
 pub use config::MIN_RATE_LIMIT_BUCKET_RETENTION;
 pub use config::MIN_TERMINAL_TASK_RETENTION;

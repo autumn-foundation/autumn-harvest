@@ -472,7 +472,6 @@ pub mod payload_codec;
 /// #2224, #2225).
 pub mod payload_depth;
 /// Sweep of payload blobs that no execution references (issue #2123).
-#[cfg(feature = "db")]
 pub mod payload_orphans;
 pub mod payload_store;
 /// The connection transport a DSN's `sslmode` selects, with TLS through
