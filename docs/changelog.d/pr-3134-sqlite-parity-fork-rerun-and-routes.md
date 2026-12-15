@@ -379,3 +379,11 @@ retries, resets, forks and reruns copy the tenant. `ActivityContext::run_tenant`
 reads it on SQLite, and history never holds it. An old Harvest file gains
 the column on open. The plugin still refuses a tenant credential until the
 binding layer reads this column. Tests: `run_tenant` in the SQLite suite.
+
+**Tenant retention on the SQLite plugin (issue #2947).** The SQLite plugin
+used to refuse `RetentionConfig::tenant_overrides`. Now each tenant age runs
+its own purge pass, and it wins over a type age and over the global age, as
+on Postgres. The type and global passes leave the runs of such a tenant
+alone. A tenant age alone turns retention on. `PurgePolicy::tenant_age` sets
+one on the runtime. Tests: `retention_policy` in the SQLite suite, and
+`ops_parity` in the SQLite plugin suite.

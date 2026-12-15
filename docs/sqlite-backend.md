@@ -1387,6 +1387,10 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
   tick starts at its scan cursor. A kept run moves the cursor too, so runs
   that open recorded forks read cannot fill each call. A complete call
   clears the cursor, and the next pass starts at the oldest run.
+- `PurgePolicy::tenant_age` sets the age of each run of one tenant, as
+  `RetentionConfig::tenant_overrides` does on Postgres. A tenant age wins
+  over `override_age` and `max_age`. Each tenant age runs its own pass
+  first. A run with no tenant takes the type and global ages.
 
 **The summary tier.** `PurgePolicy::summary` takes the core
 `SummaryPolicy`. A purge with it demotes each removed run into a row of
@@ -2475,9 +2479,9 @@ implementation does not ship. The silent gaps follow the list.
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
 - The synthetic canary and its routes: #2946.
-- The tenant binding of the management API, the tenant retention
-  overrides, workflow audit rows and the agent options: #2947. The
-  runtime keeps the run tenant.
+- The tenant binding of the management API, workflow audit rows and the
+  agent options: #2947. The runtime keeps the run tenant, and retention
+  honours the tenant ages.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.

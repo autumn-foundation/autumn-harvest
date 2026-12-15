@@ -600,15 +600,24 @@ impl OptionCheck {
 }
 
 /// The checks of the options that live on the builder.
+///
+/// No retention field is refused (issues #2471 and #1977). The driver
+/// honours `max_age_secs`, `overrides`, `tenant_overrides`, `dry_run`,
+/// `summary` and `tick_interval_secs`. The audit store honours
+/// `audit_retention_days`.
+///
+/// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
+/// of the builder after each pass, as the Postgres retention loop does.
+///
+/// The other retention fields tune Postgres machinery, such as partitions
+/// and the task-queue janitor. They change nothing here.
 pub(crate) fn builder_checks(builder: &HarvestBuilder) -> Vec<OptionCheck> {
-    let mut checks = retention_checks(builder.retention_config());
     // The SQLite worker reads no cost hold, so a held type would run.
-    checks.push(OptionCheck::new(
+    vec![OptionCheck::new(
         "WorkerConfig::with_cost_hold",
         2947,
         builder.worker_config().cost_hold.is_some(),
-    ));
-    checks
+    )]
 }
 
 /// The options set on the builder that have no SQLite port.
@@ -657,28 +666,6 @@ const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfi
     } else {
         config.audit_retention_days
     }
-}
-
-/// The retention fields that this backend cannot honour (issue #2471).
-///
-/// The driver honours `max_age_secs`, `overrides`, `dry_run`, `summary`
-/// and `tick_interval_secs`. The audit store honours
-/// `audit_retention_days`. This field needs a store that SQLite does not
-/// have:
-///
-/// - `tenant_overrides`: no SQLite run has a tenant.
-///
-/// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
-/// of the builder after each pass, as the Postgres retention loop does.
-///
-/// The other fields tune Postgres machinery, such as partitions and the
-/// task-queue janitor. They change nothing here.
-fn retention_checks(config: &autumn_harvest::retention::RetentionConfig) -> Vec<OptionCheck> {
-    vec![OptionCheck::new(
-        "RetentionConfig::tenant_overrides",
-        2947,
-        !config.tenant_overrides.is_empty(),
-    )]
 }
 
 /// The panic message for a refused option, or `None` when there is none.

@@ -12,6 +12,12 @@
 //!
 //! A [`PurgePolicy`] gives each workflow type its own age, as the Postgres
 //! `RetentionConfig::overrides` does. One scoped pass runs per age.
+//!
+//! A tenant age wins over a type age and over the global age, as the
+//! Postgres `RetentionConfig::tenant_overrides` does (issue #1977). Each
+//! tenant age runs its own pass first. The type and global passes leave the
+//! runs of each such tenant alone. A run with no tenant takes the type and
+//! global ages.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -59,6 +65,10 @@ const RUN_TABLES: [&str; 12] = [
 /// `?5` names the one type of the pass, or is `NULL` for every type. `?6`
 /// is a JSON array of the types that the pass leaves to their own pass.
 /// `?7` is the purge time. A run with a hold that is active at `?7` stays.
+///
+/// `?8` names the one tenant of the pass, or is `NULL` for every tenant.
+/// `?9` is a JSON array of the tenants that the pass leaves to their own
+/// pass. A run with no tenant is never in that list.
 const CANDIDATES: &str = "\
     SELECT closed_at, exec_id, workflow_name FROM harvest_executions \
     INDEXED BY idx_harvest_executions_closed \
@@ -68,6 +78,8 @@ const CANDIDATES: &str = "\
                     'TIMED_OUT', 'CONTINUED_AS_NEW') \
       AND (?5 IS NULL OR workflow_name = ?5) \
       AND workflow_name NOT IN (SELECT value FROM json_each(?6)) \
+      AND (?8 IS NULL OR tenant = ?8) \
+      AND (tenant IS NULL OR tenant NOT IN (SELECT value FROM json_each(?9))) \
       AND NOT (legal_hold_set_at IS NOT NULL \
                AND (legal_hold_until IS NULL OR legal_hold_until > ?7)) \
     ORDER BY closed_at, exec_id \
@@ -110,8 +122,9 @@ const PINNED_BY_RECORDED_FORK: &str = "\
 
 /// The ages of one retention pass (issue #2471).
 ///
-/// It mirrors the history part of the Postgres `RetentionConfig`. A type
-/// override wins over `max_age`. A type with neither stays.
+/// It mirrors the history part of the Postgres `RetentionConfig`. A tenant
+/// override wins over a type override, which wins over `max_age`. A run with
+/// none of them stays.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PurgePolicy {
@@ -211,8 +224,8 @@ impl PurgePolicy {
 /// it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PurgeCursor {
-    /// The type of an override pass, or `None` for the global pass.
-    scope: Option<String>,
+    /// The scope of the pass that stopped.
+    scope: ScopeKey,
     /// The close time of the last run read, in epoch microseconds.
     closed_at: i64,
     /// The id of the last run read.
@@ -245,6 +258,20 @@ pub struct PurgeReport {
     pub next_cursor: Option<PurgeCursor>,
 }
 
+/// The scope of one pass, in the order of [`purge_with`].
+///
+/// The derived order is that order: each tenant pass by name, then each type
+/// pass by name, then the global pass.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ScopeKey {
+    /// The runs of one tenant, of every type.
+    Tenant(String),
+    /// The runs of one type, apart from the runs of a tenant pass.
+    Type(String),
+    /// Every other run.
+    Global,
+}
+
 /// The runs of one scoped pass.
 struct Scope<'a> {
     /// The purge time in epoch microseconds. A hold active at it keeps a run.
@@ -253,6 +280,10 @@ struct Scope<'a> {
     only: Option<&'a str>,
     /// The types that the pass leaves alone, as a JSON array.
     except: String,
+    /// The one tenant of the pass, or `None` for every tenant.
+    tenant: Option<&'a str>,
+    /// The tenants that the pass leaves alone, as a JSON array.
+    except_tenants: String,
     dry_run: bool,
     /// The summary tier. `None` removes a run with no trace.
     summary: Option<SummaryPolicy>,
@@ -282,6 +313,8 @@ pub fn purge_terminal(
         now_micros,
         only: None,
         except: "[]".to_owned(),
+        tenant: None,
+        except_tenants: "[]".to_owned(),
         dry_run: false,
         summary: None,
     };
@@ -300,8 +333,9 @@ pub fn purge_terminal(
 
 /// Apply `policy` with each window counted back from `now_micros`.
 ///
-/// Each override runs its own pass on its own type, in name order. The
-/// global pass then runs on every other type. A call starts at
+/// Each tenant override runs its own pass on its own tenant, in name order.
+/// Each type override then runs its own pass on its own type, in name order.
+/// The global pass then runs on every other run. A call starts at
 /// [`PurgePolicy::resume_from`], and skips each scope before it.
 pub fn purge_with(
     conn: &mut Connection,
@@ -319,23 +353,37 @@ pub fn purge_with(
     };
     let mut budget = policy.max_batches;
     let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
+    let names = serde_json::to_string(&names)?;
+    let tenants: Vec<&str> = policy.tenant_overrides.keys().map(String::as_str).collect();
+    let tenants = serde_json::to_string(&tenants)?;
     let scopes = policy
-        .overrides
+        .tenant_overrides
         .iter()
-        .map(|(name, age)| (Some(name.as_str()), *age))
-        .chain(policy.max_age.map(|age| (None, age)));
-    for (only, age) in scopes {
-        let Some(from) = start_of(policy.resume_from.as_ref(), only) else {
+        .map(|(tenant, age)| (ScopeKey::Tenant(tenant.clone()), *age))
+        .chain(
+            policy
+                .overrides
+                .iter()
+                .map(|(name, age)| (ScopeKey::Type(name.clone()), *age)),
+        )
+        .chain(policy.max_age.map(|age| (ScopeKey::Global, age)));
+    for (key, age) in scopes {
+        let Some(from) = start_of(policy.resume_from.as_ref(), &key) else {
             continue;
+        };
+        // A tenant pass takes each type. The other passes leave the runs of
+        // each tenant pass alone, so a tenant age wins.
+        let (only, except, tenant, except_tenants) = match &key {
+            ScopeKey::Tenant(tenant) => (None, "[]".to_owned(), Some(tenant.as_str()), "[]"),
+            ScopeKey::Type(name) => (Some(name.as_str()), "[]".to_owned(), None, &*tenants),
+            ScopeKey::Global => (None, names.clone(), None, &*tenants),
         };
         let scope = Scope {
             now_micros,
             only,
-            except: if only.is_some() {
-                "[]".to_owned()
-            } else {
-                serde_json::to_string(&names)?
-            },
+            except,
+            tenant,
+            except_tenants: except_tenants.to_owned(),
             dry_run: policy.dry_run,
             summary: policy.summary,
         };
@@ -343,7 +391,7 @@ pub fn purge_with(
         if let Some((closed_at, exec_id)) = stop {
             report.complete = false;
             report.next_cursor = Some(PurgeCursor {
-                scope: only.map(str::to_owned),
+                scope: key,
                 closed_at,
                 exec_id,
             });
@@ -353,17 +401,16 @@ pub fn purge_with(
     Ok(report)
 }
 
-/// Where the scope `only` starts under the cursor `resume`. `None` skips
-/// the scope, because the cursor is past it.
+/// Where the scope `key` starts under the cursor `resume`. `None` skips the
+/// scope, because the cursor is past it.
 ///
-/// The scopes go in the order of [`purge_with`]: each override by name,
-/// then the global pass. A scope after the cursor starts at its oldest run.
-fn start_of(resume: Option<&PurgeCursor>, only: Option<&str>) -> Option<Position> {
+/// The scopes go in the order of [`purge_with`], which is the order of
+/// [`ScopeKey`]. A scope after the cursor starts at its oldest run.
+fn start_of(resume: Option<&PurgeCursor>, key: &ScopeKey) -> Option<Position> {
     let Some(cursor) = resume else {
         return Some(origin());
     };
-    let rank = |scope: Option<&str>| (scope.is_none(), scope.unwrap_or_default().to_owned());
-    match rank(only).cmp(&rank(cursor.scope.as_deref())) {
+    match key.cmp(&cursor.scope) {
         std::cmp::Ordering::Less => None,
         std::cmp::Ordering::Equal => Some((cursor.closed_at, cursor.exec_id.clone())),
         std::cmp::Ordering::Greater => Some(origin()),
@@ -406,7 +453,9 @@ fn purge_scope(
                     PURGE_BATCH,
                     scope.only,
                     scope.except,
-                    scope.now_micros
+                    scope.now_micros,
+                    scope.tenant,
+                    scope.except_tenants
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
@@ -504,7 +553,9 @@ mod tests {
 
     use rusqlite::types::Value;
 
-    use super::{CANDIDATES, PINNED_BY_RECORDED_FORK, PurgeCursor, RUN_TABLES, origin, start_of};
+    use super::{
+        CANDIDATES, PINNED_BY_RECORDED_FORK, PurgeCursor, RUN_TABLES, ScopeKey, origin, start_of,
+    };
     use crate::schema;
 
     fn plan(conn: &Connection, sql: &str) -> String {
@@ -535,7 +586,9 @@ mod tests {
                 .replace("?4", "256")
                 .replace("?5", "'w'")
                 .replace("?6", "'[]'")
-                .replace("?7", "0"),
+                .replace("?7", "0")
+                .replace("?8", "'acme'")
+                .replace("?9", "'[]'"),
         );
         assert!(
             candidates.contains("idx_harvest_executions_closed")
@@ -608,24 +661,32 @@ mod tests {
     // it, and starts each scope after it at the oldest run.
     #[test]
     fn a_cursor_resumes_in_its_own_scope() {
-        let at = |scope: Option<&str>| PurgeCursor {
-            scope: scope.map(str::to_owned),
+        let ty = |name: &str| ScopeKey::Type(name.to_owned());
+        let tenant = |name: &str| ScopeKey::Tenant(name.to_owned());
+        let at = |scope: ScopeKey| PurgeCursor {
+            scope,
             closed_at: 7,
             exec_id: Value::Text("e7".to_owned()),
         };
         let position = Some((7, Value::Text("e7".to_owned())));
 
-        let mid = at(Some("b"));
-        assert_eq!(start_of(Some(&mid), Some("a")), None);
-        assert_eq!(start_of(Some(&mid), Some("b")), position);
-        assert_eq!(start_of(Some(&mid), Some("c")), Some(origin()));
-        assert_eq!(start_of(Some(&mid), None), Some(origin()));
+        let mid = at(ty("b"));
+        assert_eq!(start_of(Some(&mid), &tenant("z")), None);
+        assert_eq!(start_of(Some(&mid), &ty("a")), None);
+        assert_eq!(start_of(Some(&mid), &ty("b")), position);
+        assert_eq!(start_of(Some(&mid), &ty("c")), Some(origin()));
+        assert_eq!(start_of(Some(&mid), &ScopeKey::Global), Some(origin()));
 
-        let global = at(None);
-        assert_eq!(start_of(Some(&global), Some("z")), None);
-        assert_eq!(start_of(Some(&global), None), position);
+        let in_tenant = at(tenant("m"));
+        assert_eq!(start_of(Some(&in_tenant), &tenant("a")), None);
+        assert_eq!(start_of(Some(&in_tenant), &tenant("m")), position);
+        assert_eq!(start_of(Some(&in_tenant), &ty("a")), Some(origin()));
 
-        assert_eq!(start_of(None, Some("a")), Some(origin()));
-        assert_eq!(start_of(None, None), Some(origin()));
+        let global = at(ScopeKey::Global);
+        assert_eq!(start_of(Some(&global), &ty("z")), None);
+        assert_eq!(start_of(Some(&global), &ScopeKey::Global), position);
+
+        assert_eq!(start_of(None, &tenant("a")), Some(origin()));
+        assert_eq!(start_of(None, &ScopeKey::Global), Some(origin()));
     }
 }

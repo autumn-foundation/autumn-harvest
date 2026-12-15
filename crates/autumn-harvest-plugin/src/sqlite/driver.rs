@@ -505,11 +505,15 @@ async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
 
 /// The purge policy of `config`, or `None` when it sets no age.
 ///
-/// The ages are the Postgres ones: `max_age_secs` and the per-type
-/// `overrides`. A summary policy demotes each purged run into a summary row.
-/// The build refuses the fields that SQLite cannot honour.
+/// The ages are the Postgres ones: `max_age_secs`, the per-type `overrides`
+/// and the per-tenant `tenant_overrides`. A tenant age alone turns the purge
+/// on, as on Postgres. A summary policy demotes each purged run into a
+/// summary row.
 pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
-    if config.max_age_secs.is_none() && config.overrides.is_empty() {
+    if config.max_age_secs.is_none()
+        && config.overrides.is_empty()
+        && config.tenant_overrides.is_empty()
+    {
         return None;
     }
     let mut policy = PurgePolicy::new().dry_run(config.dry_run);
@@ -521,6 +525,9 @@ pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     }
     for (workflow, secs) in &config.overrides {
         policy = policy.override_age(workflow.clone(), Duration::from_secs(*secs));
+    }
+    for (tenant, secs) in &config.tenant_overrides {
+        policy = policy.tenant_age(tenant.clone(), Duration::from_secs(*secs));
     }
     Some(policy)
 }
