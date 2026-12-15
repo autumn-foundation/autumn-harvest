@@ -15,14 +15,23 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use autumn_harvest::WorkflowInfo;
-use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+use std::path::{Path, PathBuf};
+
+use autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
+use autumn_harvest::event::ForkEffects;
+use autumn_harvest::fork_plan::WorkflowForkRequest;
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
+use autumn_harvest::reset_plan::{ResetPoint, ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::telemetry::{ActivityStatus, MetricsRecorder, WorkflowStatus};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+use autumn_harvest::{UpdateId, WorkflowIdReusePolicy, WorkflowInfo};
+use autumn_harvest_sqlite::{
+    Admission, RunState, SignalWithStart, SqliteRerunRequest, SqliteRuntime, StartOptions,
+    UpdateWithStart,
+};
 use jiff::Timestamp;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// 2026-01-01T00:00:00Z in epoch milliseconds.
 const T0: i64 = 1_767_225_600_000;
@@ -78,6 +87,67 @@ async fn em_failing(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 #[workflow]
 async fn em_tick(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     Ok(n)
+}
+
+/// Registers the `add` update, then waits for `go`.
+#[workflow]
+async fn em_cart(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.register_update_handler_no_validator("add", |input: Value| async move {
+        Ok(json!({ "added": input }))
+    });
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Starts `em_tick` as a child and returns its result.
+#[workflow]
+async fn em_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw("em_tick", json!(n))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Always fails. The run retries once, ten seconds later.
+#[workflow(retry = RetryPolicy {
+    max_attempts: 2,
+    initial_interval: Duration::from_secs(10),
+    backoff_coefficient: 1.0,
+    max_interval: Duration::from_secs(10),
+    non_retryable_errors: Vec::new(),
+    jitter: JitterPolicy::None,
+})]
+async fn em_retried(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    let _ = ctx;
+    Err("broken".to_owned())
+}
+
+/// A start that a two-second debounce holds.
+#[workflow(debounce(key = "input.k", window = "2s"))]
+async fn em_debounced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[activity]
+async fn em_seed(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!(1))
+}
+
+/// One node.
+#[dag]
+fn em_dag(dag: &mut DagBuilder) {
+    let _seed = dag.activity(em_seed);
+}
+
+/// The name of a canary probe run.
+const CANARY: &str = "__harvest_canary_probe__default";
+
+/// A canary probe that completes at once.
+fn em_canary_info() -> WorkflowInfo {
+    WorkflowInfo {
+        name: CANARY,
+        ..em_tick_info()
+    }
 }
 
 /// One recorded call, in a form that a test compares.
@@ -182,37 +252,62 @@ impl MetricsRecorder for Spy {
 /// A runtime on a file, with its clock in epoch milliseconds.
 struct Fixture {
     _dir: tempfile::TempDir,
+    path: PathBuf,
     clock: Arc<AtomicI64>,
     spy: Arc<Spy>,
     rt: SqliteRuntime,
 }
 
+/// A runtime on `path` with each test type registered, the clock of
+/// `clock` and the recorder `spy`.
+fn runtime_at(path: &Path, clock: &Arc<AtomicI64>, spy: &Arc<Spy>) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    for info in [
+        em_flow_info(),
+        em_waiter_info(),
+        em_looper_info(),
+        em_failing_info(),
+        em_tick_info(),
+        em_cart_info(),
+        em_parent_info(),
+        em_retried_info(),
+        em_debounced_info(),
+        em_canary_info(),
+    ] {
+        rt.register_workflow(&info);
+    }
+    rt.register_activity(&em_ping_info());
+    rt.register_activity(&em_broken_info());
+    rt.register_activity(&em_seed_info());
+    rt.register_dag(&__autumn_dag_info_em_dag());
+    let ticks = clock.clone();
+    rt.set_clock(move || Timestamp::from_millisecond(ticks.load(Ordering::SeqCst)).unwrap());
+    rt.set_metrics(spy.clone());
+    rt
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut rt = SqliteRuntime::open(dir.path().join("m.db")).unwrap();
-        for info in [
-            em_flow_info(),
-            em_waiter_info(),
-            em_looper_info(),
-            em_failing_info(),
-            em_tick_info(),
-        ] {
-            rt.register_workflow(&info);
-        }
-        rt.register_activity(&em_ping_info());
-        rt.register_activity(&em_broken_info());
+        let path = dir.path().join("m.db");
         let clock = Arc::new(AtomicI64::new(T0));
-        let ticks = clock.clone();
-        rt.set_clock(move || Timestamp::from_millisecond(ticks.load(Ordering::SeqCst)).unwrap());
         let spy = Arc::new(Spy::default());
-        rt.set_metrics(spy.clone());
+        let rt = runtime_at(&path, &clock, &spy);
         Self {
             _dir: dir,
+            path,
             clock,
             spy,
             rt,
         }
+    }
+
+    /// Close the runtime, then open the same file with a fresh recorder.
+    fn reopen(&mut self) {
+        // The file has one writer, so the old runtime closes first.
+        self.rt = SqliteRuntime::open_in_memory().unwrap();
+        self.spy = Arc::new(Spy::default());
+        self.rt = runtime_at(&self.path, &self.clock, &self.spy);
     }
 
     fn now(&self) -> Timestamp {
@@ -221,6 +316,17 @@ impl Fixture {
 
     fn advance(&self, ms: i64) {
         self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// The stored `start_pending` marker of `exec`.
+    fn start_pending(&self, exec: ExecutionId) -> i64 {
+        let raw = rusqlite::Connection::open(&self.path).unwrap();
+        raw.query_row(
+            "SELECT start_pending FROM harvest_executions WHERE exec_id = ?1",
+            [exec.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
     }
 }
 
@@ -388,4 +494,314 @@ async fn a_fired_schedule_records_a_schedule_run() {
         vec![Call::ScheduleRun("workflow".into(), "em_tick".into())]
     );
     assert_eq!(f.spy.started(), vec![started("em_tick")]);
+}
+
+/// The index of the `ActivityCompleted` event of `exec`.
+fn completed_activity_at(rt: &SqliteRuntime, exec: ExecutionId) -> i64 {
+    let at = rt
+        .load_history(exec)
+        .unwrap()
+        .iter()
+        .position(|event| matches!(event, WorkflowEvent::ActivityCompleted { .. }))
+        .expect("the run completed its activity");
+    i64::try_from(at).unwrap()
+}
+
+/// Drives `exec`, a run of `em_flow`, past its timer to its end.
+async fn finish_flow(f: &mut Fixture, exec: ExecutionId) {
+    let blocked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingTimer), "{blocked:?}");
+    f.advance(2_000);
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+}
+
+/// Signals `go` to `exec` and drives it to its end.
+async fn release(f: &mut Fixture, exec: ExecutionId) {
+    f.rt.send_signal(exec, "go", json!(null)).unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+}
+
+/// An update-with-start writes the update events before the first drive.
+/// The run still records its start once.
+#[tokio::test]
+async fn an_update_with_start_records_its_start_once() {
+    let mut f = Fixture::new();
+    let outcome =
+        f.rt.update_with_start(UpdateWithStart {
+            workflow_name: "em_cart",
+            workflow_id: "cart-1",
+            input: json!(1),
+            reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+            update_name: "add",
+            update_input: json!(2),
+            update_id: UpdateId::new(),
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert!(outcome.started_fresh);
+    for _ in 0..2 {
+        f.rt.poll_once_as_of(f.now()).await.unwrap();
+        f.advance(1_000);
+    }
+    release(&mut f, outcome.exec_id).await;
+
+    assert_eq!(f.spy.started(), vec![started("em_cart")]);
+    assert_eq!(f.spy.terminals().len(), 1);
+}
+
+/// An update of a fresh run before its first drive grows its history. The
+/// first drive still records the start once.
+#[tokio::test]
+async fn an_update_before_the_first_drive_records_its_start_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_cart", json!(1)).unwrap();
+    f.rt.update(exec, "add", json!(2)).await.unwrap();
+    for _ in 0..2 {
+        f.rt.poll_once_as_of(f.now()).await.unwrap();
+        f.advance(1_000);
+    }
+    release(&mut f, exec).await;
+
+    assert_eq!(f.spy.started(), vec![started("em_cart")]);
+    assert_eq!(f.spy.terminals().len(), 1);
+}
+
+/// A fork carries a prefix of its source, so its first drive loads many
+/// events. The fork records its own start once.
+#[tokio::test]
+async fn a_fork_records_its_start_once() {
+    let mut f = Fixture::new();
+    let source = f.rt.start_workflow("em_flow", json!(1)).unwrap();
+    finish_flow(&mut f, source).await;
+    let at = completed_activity_at(&f.rt, source);
+
+    let fork =
+        f.rt.fork(
+            source,
+            WorkflowForkRequest {
+                fork_point: Some(ResetPoint::EventId { event_id: at }),
+                reason: "what-if".to_owned(),
+                operator_id: "tester".to_owned(),
+                effects: ForkEffects::Recorded,
+                ..WorkflowForkRequest::default()
+            },
+        )
+        .unwrap()
+        .new_exec_id;
+    finish_flow(&mut f, fork).await;
+
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_flow"), started("em_flow")],
+        "the source and the fork each record one start"
+    );
+    assert_eq!(f.spy.terminals().len(), 2);
+}
+
+/// A reset carries a prefix of its source. The new run records its own
+/// start once.
+#[tokio::test]
+async fn a_reset_records_its_start_once() {
+    let mut f = Fixture::new();
+    let source = f.rt.start_workflow("em_flow", json!(1)).unwrap();
+    let blocked = f.rt.run_until_blocked_as_of(source, f.now()).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingTimer), "{blocked:?}");
+    let at = completed_activity_at(&f.rt, source);
+
+    let reset =
+        f.rt.reset(
+            source,
+            WorkflowResetRequest {
+                reset_to_event_id: Some(at),
+                reset_point: None,
+                reason: "bad deploy".to_owned(),
+                operator_id: "oncall".to_owned(),
+                signal_reapply: ResetSignalReapplyPolicy::Drop,
+                allow_terminal_source: false,
+            },
+        )
+        .unwrap()
+        .new_exec_id;
+    finish_flow(&mut f, reset).await;
+
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_flow"), started("em_flow")],
+        "the source and the reset run each record one start"
+    );
+}
+
+/// A signal-with-start records the start of the run it creates. A second
+/// call attaches to that run and records no start.
+#[tokio::test]
+async fn a_signal_with_start_records_its_start_once() {
+    let mut f = Fixture::new();
+    let request = || SignalWithStart {
+        workflow_name: "em_waiter",
+        workflow_id: "waiter-1",
+        input: json!(1),
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        signal_name: "go",
+        signal_payload: json!(null),
+        idempotency_key: None,
+    };
+    let first = f.rt.signal_with_start(request()).unwrap();
+    assert!(first.started_fresh);
+    let second = f.rt.signal_with_start(request()).unwrap();
+    assert!(!second.started_fresh, "the second call attaches");
+    assert_eq!(second.exec_id, first.exec_id);
+    let done =
+        f.rt.run_until_blocked_as_of(first.exec_id, f.now())
+            .await
+            .unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+
+    assert_eq!(f.spy.started(), vec![started("em_waiter")]);
+    assert_eq!(f.spy.terminals().len(), 1);
+}
+
+/// A retry successor waits for its backoff. It records its start at its
+/// first drive after the backoff, and only then.
+#[tokio::test]
+async fn a_retry_successor_records_its_start_after_its_backoff() {
+    let mut f = Fixture::new();
+    let first = f.rt.start_workflow("em_retried", json!(1)).unwrap();
+    let failed = f.rt.run_until_blocked_as_of(first, f.now()).await.unwrap();
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
+    let second = f.rt.successor(first).unwrap().expect("a retry");
+    f.advance(5_000);
+    let waiting = f.rt.run_until_blocked_as_of(second, f.now()).await.unwrap();
+    assert!(matches!(waiting, RunState::WaitingTimer), "{waiting:?}");
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_retried")],
+        "the successor records no start before its backoff"
+    );
+
+    f.advance(5_000);
+    let done = f.rt.run_until_blocked_as_of(second, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Failed(_)), "{done:?}");
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_retried"), started("em_retried")]
+    );
+}
+
+/// A debounce holds a start. The run records its start once, when the
+/// window ends and the drive starts it.
+#[tokio::test]
+async fn a_debounced_start_records_its_start_once_on_release() {
+    let mut f = Fixture::new();
+    let admission =
+        f.rt.admit_start("em_debounced", json!({ "k": "a" }), StartOptions::new())
+            .unwrap();
+    assert!(
+        matches!(admission, Admission::Debounced(_)),
+        "{admission:?}"
+    );
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    assert_eq!(f.spy.started(), Vec::new(), "the window holds the start");
+
+    f.advance(2_000);
+    f.rt.run_until_idle().await.unwrap();
+    assert_eq!(f.spy.started(), vec![started("em_debounced")]);
+    assert_eq!(f.spy.terminals().len(), 1);
+}
+
+/// A child records its own start, apart from its parent.
+#[tokio::test]
+async fn a_child_records_its_own_start() {
+    let mut f = Fixture::new();
+    let parent = f.rt.start_workflow("em_parent", json!(1)).unwrap();
+    f.rt.run_until_idle().await.unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked_as_of(parent, f.now()).await.unwrap(),
+        RunState::Completed(_)
+    ));
+
+    let mut names: Vec<Call> = f.spy.started();
+    names.sort_by_key(|call| format!("{call:?}"));
+    assert_eq!(names, vec![started("em_parent"), started("em_tick")]);
+}
+
+/// A rerun starts a new run, which records its own start once.
+#[tokio::test]
+async fn a_rerun_records_its_start_once() {
+    let mut f = Fixture::new();
+    let source = f.rt.start_workflow("em_flow", json!(1)).unwrap();
+    finish_flow(&mut f, source).await;
+
+    let rerun =
+        f.rt.rerun(source, SqliteRerunRequest::default())
+            .unwrap()
+            .exec_id;
+    finish_flow(&mut f, rerun).await;
+
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_flow"), started("em_flow")]
+    );
+}
+
+/// A triggered DAG run records one start, with the name of the DAG.
+#[tokio::test]
+async fn a_triggered_dag_records_its_start_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.trigger_dag("em_dag", None).unwrap();
+    f.rt.run_until_idle().await.unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap(),
+        RunState::Completed(_)
+    ));
+
+    assert_eq!(f.spy.started(), vec![started("em_dag")]);
+}
+
+/// A reopened runtime does not count a run that the closed one counted.
+#[tokio::test]
+async fn a_reopened_runtime_does_not_count_a_counted_run_again() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_waiter", json!(1)).unwrap();
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    assert_eq!(f.spy.started(), vec![started("em_waiter")]);
+
+    f.reopen();
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    release(&mut f, exec).await;
+
+    assert_eq!(f.spy.started(), Vec::new(), "the run counted before");
+    assert_eq!(f.spy.terminals().len(), 1);
+}
+
+/// A reopened runtime counts a run that the closed one never drove.
+#[tokio::test]
+async fn a_reopened_runtime_counts_a_run_that_never_ran() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_waiter", json!(1)).unwrap();
+
+    f.reopen();
+    f.rt.poll_once_as_of(f.now()).await.unwrap();
+    release(&mut f, exec).await;
+
+    assert_eq!(f.spy.started(), vec![started("em_waiter")]);
+    assert_eq!(f.spy.terminals().len(), 1);
+}
+
+/// A canary probe records no catalogue call. Its first drive still takes
+/// the start marker.
+#[tokio::test]
+async fn a_canary_run_records_no_start() {
+    assert!(CANARY.starts_with(CANARY_WORKFLOW_NAME_PREFIX));
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow(CANARY, json!(1)).unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+
+    assert_eq!(f.spy.started(), Vec::new());
+    assert_eq!(f.spy.durations(), Vec::new());
+    assert_eq!(f.spy.terminals(), Vec::new());
+    assert_eq!(f.start_pending(exec), 0, "the first drive takes the marker");
 }

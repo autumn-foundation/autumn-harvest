@@ -411,6 +411,37 @@ async fn an_erasure_tombstones_the_heartbeat_checkpoint_of_a_task() {
     );
 }
 
+/// An erasure tombstones only the task rows of the erased run. The task
+/// rows of another run keep their input and their checkpoint.
+#[tokio::test]
+async fn an_erasure_keeps_the_task_rows_of_another_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.db");
+    let mut rt = runtime(&path);
+    let erased = completed(&mut rt, "beat_wf").await;
+    let kept = completed(&mut rt, "beat_wf").await;
+    let input_pii = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                     AND input_json LIKE '%alice@example.com%'";
+    let checkpoint_pii = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                          AND heartbeat_details LIKE '%alice@example.com%'";
+    let tombstoned = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                      AND json_extract(input_json, '$._harvest_erased') = 1 \
+                      AND json_extract(heartbeat_details, '$._harvest_erased') = 1";
+
+    rt.erase_workflow_payloads(erased, "gdpr-one-run").unwrap();
+
+    assert_eq!(count(&path, tombstoned, erased), 1, "the erased run");
+    assert_eq!(count(&path, input_pii, erased), 0);
+    assert_eq!(count(&path, checkpoint_pii, erased), 0);
+    assert_eq!(count(&path, input_pii, kept), 1, "the other input stays");
+    assert_eq!(
+        count(&path, checkpoint_pii, kept),
+        1,
+        "the other checkpoint stays"
+    );
+    assert_eq!(count(&path, tombstoned, kept), 0);
+}
+
 /// Mirrors `erase_workflow_payloads_deletes_logs_and_reports_the_count`.
 #[tokio::test]
 async fn erase_deletes_logs_and_reports_the_count() {

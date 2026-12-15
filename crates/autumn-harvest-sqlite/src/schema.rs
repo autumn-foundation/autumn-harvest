@@ -2124,6 +2124,36 @@ mod tests {
         }
     }
 
+    // An old file gains the start marker. An open run of that file reads 0,
+    // so it records no second start. A fresh schema has the column too.
+    #[test]
+    fn an_old_file_gains_the_start_marker() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "harvest_executions", "start_pending").unwrap());
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        assert!(column_exists(&conn, "harvest_executions", "start_pending").unwrap());
+        let pending: i64 = conn
+            .query_row(
+                "SELECT start_pending FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0, "an old run records no second start");
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        assert!(column_exists(&fresh, "harvest_executions", "start_pending").unwrap());
+    }
+
     // The schedule origin columns reach an older file. An old row reads NULL
     // in both, as a Postgres row from before the origin column does.
     #[test]
