@@ -214,6 +214,12 @@ pub struct SqliteRuntime {
     /// The payload codecs that the codec functions of `conn` hold. The result
     /// writer encodes a blob with them, as the history encodes an event.
     payload_codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// Where the codec-column pass of the re-encryption sweep stopped. It
+    /// lives in memory, as the column cursor of a Postgres worker does.
+    codec_column_cursor: crate::codec_rotation::ColumnCursor,
+    /// The rows of one batch of the re-encryption sweep. `0` or less turns
+    /// the sweep off.
+    codec_rotation_batch_size: i64,
 }
 
 impl Drop for SqliteRuntime {

@@ -850,6 +850,7 @@ async fn start(
         effective_config: Some(effective_config),
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
+        codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let (runtime, auth_store) = open_control(

@@ -197,6 +197,9 @@ pub struct Registry {
     /// The payload store of the builder, behind its offloader. The fan-out
     /// result writer stores each result in it, as on Postgres.
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
+    /// file with it. `0` or less turns the sweep off, as on Postgres.
+    pub codec_rotation_batch_size: i64,
 }
 
 impl Registry {
@@ -223,6 +226,7 @@ impl Registry {
             effective_config: None,
             codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             payload_offloader: None,
+            codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
         }
     }
 }
@@ -703,6 +707,7 @@ impl Driver {
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
         runtime.set_payload_offloader(registry.payload_offloader.clone());
+        runtime.set_codec_rotation_batch_size(registry.codec_rotation_batch_size);
         Ok(runtime)
     }
 
@@ -878,6 +883,7 @@ async fn drive_loop(
     let mut last_error: Option<String> = None;
     let mut next_purge = retention.periodic().then(Instant::now);
     let mut purging = false;
+    let mut next_rotation = Instant::now();
     loop {
         if purging || next_purge.is_some_and(|at| Instant::now() >= at) || retention.take_request()
         {
@@ -902,6 +908,10 @@ async fn drive_loop(
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
             }
+        }
+        if Instant::now() >= next_rotation {
+            rotate_codec_keys(runtime);
+            next_rotation = Instant::now() + tick;
         }
         let pass_started = jiff::Timestamp::now().as_millisecond();
         // A pass can move a healthy run while another run fails. The
@@ -960,6 +970,18 @@ async fn drive_loop(
             },
             () = tokio::time::sleep(wait) => {}
         }
+    }
+}
+
+/// Run one batch of the codec re-encryption sweep, as the Postgres timeout
+/// scanner does on each of its ticks.
+///
+/// The batch runs on its own cadence, so a busy file still converges. With
+/// no keyed codec, the batch sends no statement. A failed batch logs a
+/// warning, and the next tick tries again from the stored cursor.
+fn rotate_codec_keys(runtime: &mut SqliteRuntime) {
+    if let Err(error) = runtime.sweep_codec_reencryption() {
+        tracing::warn!(error = %error, "harvest-sqlite codec re-encryption batch failed");
     }
 }
 
@@ -1896,6 +1918,109 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        driver.shutdown().await;
+    }
+
+    /// The codecs of a driver: AES-256-GCM keys `k1` and `k2`, `k1` active.
+    fn two_key_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+        let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        for (key_id, byte) in [("k1", 0x11), ("k2", 0x22)] {
+            let key = DataKey::from_bytes(&[byte; 32]).expect("key");
+            AeadCodec::new(key_id, &key)
+                .expect("codec")
+                .register_with(&codecs)
+                .expect("register");
+        }
+        codecs.set_active_key("k1").expect("activate k1");
+        codecs
+    }
+
+    /// The key id of the stored `WorkflowStarted` input of `exec`.
+    fn stored_input_key_id(path: &std::path::Path, exec: autumn_harvest::ExecutionId) -> String {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        let text: String = conn
+            .query_row(
+                "SELECT event_json FROM harvest_events WHERE exec_id = ?1 AND seq = 0",
+                [exec.to_string()],
+                |row| row.get(0),
+            )
+            .expect("the started event");
+        let event: serde_json::Value = serde_json::from_str(&text).expect("json");
+        autumn_harvest::payload_codec::codec_envelope_key_id(&event["data"]["input"])
+            .expect("an envelope")
+            .to_owned()
+    }
+
+    /// Start a `parked` run on `driver` and return its id.
+    async fn start_parked(driver: &Driver) -> autumn_harvest::ExecutionId {
+        let (reply, started) = oneshot::channel();
+        driver
+            .sender
+            .send(Command::Start {
+                workflow_name: "parked".to_owned(),
+                input: serde_json::json!(7),
+                options: StartOptions::new(),
+                reply,
+            })
+            .await
+            .expect("send");
+        started
+            .await
+            .expect("reply")
+            .expect("start")
+            .outcome
+            .exec_id
+    }
+
+    /// The driver runs the codec re-encryption sweep on its tick, as the
+    /// Postgres timeout scanner does. A flip of the active key moves each
+    /// stored envelope onto the new key with no admin call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_driver_sweeps_stored_envelopes_onto_the_active_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let codecs = two_key_codecs();
+        let registry = Registry {
+            workflows: vec![parked_info()],
+            codecs: codecs.clone(),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let exec = start_parked(&driver).await;
+        assert_eq!(stored_input_key_id(&path, exec), "k1");
+
+        codecs.set_active_key("k2").expect("flip");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stored_input_key_id(&path, exec) != "k2" {
+            assert!(Instant::now() < deadline, "the driver did not sweep");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        driver.shutdown().await;
+    }
+
+    /// A batch size of `0` turns the sweep of the driver off, as on Postgres.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_batch_size_turns_the_driver_sweep_off() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let codecs = two_key_codecs();
+        let registry = Registry {
+            workflows: vec![parked_info()],
+            codecs: codecs.clone(),
+            codec_rotation_batch_size: 0,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let exec = start_parked(&driver).await;
+
+        codecs.set_active_key("k2").expect("flip");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(stored_input_key_id(&path, exec), "k1");
         driver.shutdown().await;
     }
 

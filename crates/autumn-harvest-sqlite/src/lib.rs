@@ -509,6 +509,11 @@
 //! [`SqliteRuntime::sweep_orphaned_blobs`] deletes a blob that no run
 //! references.
 //!
+//! [`SqliteRuntime::sweep_codec_reencryption_once`] rotates the codec key of
+//! the stored payloads, as the Postgres sweep does. It moves each envelope
+//! under another key onto the active key. Only the ciphertext changes, so
+//! each history replays as before. See [`codec_rotation`] for the rules.
+//!
 //! ## Long-lived runs (issue #2023)
 //!
 //! `ctx.continue_as_new(input)` seals the run `CONTINUED_AS_NEW` and starts a
