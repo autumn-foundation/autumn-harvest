@@ -2499,6 +2499,7 @@ mod tests {
     fn open() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         conn
     }
 
@@ -4080,6 +4081,7 @@ mod tests {
         conn.execute_batch("PRAGMA busy_timeout = 0;\nPRAGMA journal_mode = WAL;")
             .unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
 
         let exec = ExecutionId::new();
         seed_exec_with_pending_activity(&conn, exec, "act");
@@ -4147,6 +4149,7 @@ mod tests {
         conn.execute_batch("PRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;")
             .unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         let exec = ExecutionId::new();
         seed_exec_with_pending_activity(&conn, exec, "act");
         if frozen {

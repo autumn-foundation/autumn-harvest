@@ -941,6 +941,7 @@ pub mod append_only;
 mod auth;
 mod batch;
 mod calendar;
+mod codec;
 mod composition;
 mod dispatch;
 mod dispatch_pause;

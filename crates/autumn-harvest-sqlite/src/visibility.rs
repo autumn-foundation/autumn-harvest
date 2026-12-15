@@ -358,10 +358,17 @@ impl SqliteReader {
         // A read waits this long for the writer to commit, as the runtime's
         // own connection does.
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        crate::codec::install_identity(&conn)?;
         Ok(Self { conn })
     }
 
     /// Set the payload codecs of this reader (issue #2945).
+    ///
+    /// [`load_history`](Self::load_history) and
+    /// [`replay_input`](Self::replay_input) then decode with them. The
+    /// history page and the timed history serve the stored rows, as the
+    /// Postgres operator reads do. The default codecs are the identity
+    /// codecs, so a full load fails on an envelope of another codec.
     ///
     /// # Errors
     ///
@@ -371,8 +378,7 @@ impl SqliteReader {
         &self,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
     ) -> SqliteResult<()> {
-        drop(codecs);
-        Ok(())
+        crate::codec::install(&self.conn, codecs)
     }
 
     /// Calls `observe` after each statement that this reader finishes, as

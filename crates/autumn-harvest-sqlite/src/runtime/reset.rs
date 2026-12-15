@@ -353,10 +353,8 @@ fn check_reset(
         refuse_held_mutex(conn, exec)?;
     }
     let rows = stored::event_rows(conn, exec)?;
-    let events = rows
-        .iter()
-        .map(|(_, json)| serde_json::from_str(json))
-        .collect::<Result<Vec<WorkflowEvent>, _>>()?;
+    // The decoded history, as the Postgres reset reads it (issue #2945).
+    let events = store::load_history(conn, exec)?;
     if let Some(point) = request.reset_point.clone() {
         let resolved = resolve_reset_point(&events, &point)
             .map_err(|reason| SqliteError::Reset(skip_reason_to_error(exec, reason)))?;
@@ -454,10 +452,7 @@ pub(super) fn resolve_batch_one(
         Err(SqliteError::Reset(refusal)) => return Ok(Err(batch_skip_reason(&refusal))),
         Err(error) => return Err(error),
     }
-    let events = stored::event_rows(conn, exec)?
-        .iter()
-        .map(|(_, json)| serde_json::from_str(json))
-        .collect::<Result<Vec<WorkflowEvent>, _>>()?;
+    let events = store::load_history(conn, exec)?;
     let resolved = match resolve_reset_point(&events, point) {
         Ok(resolved) => resolved,
         Err(reason) => return Ok(Err(reason)),

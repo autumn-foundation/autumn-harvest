@@ -309,6 +309,7 @@ mod tests {
     /// operator call while the body runs.
     fn fail_from_outside(path: &Path) {
         let mut other = rusqlite::Connection::open(path).unwrap();
+        crate::codec::install_identity(&other).unwrap();
         other
             .busy_timeout(std::time::Duration::from_secs(5))
             .unwrap();
