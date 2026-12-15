@@ -176,6 +176,73 @@ async fn a_fail_fast_breaker_fails_the_task_with_circuit_open() {
     assert_replays("charge_fast_wf", charge_fast_wf_info().handler, history).await;
 }
 
+/// The number of `ActivityStarted` events in `history`.
+fn starts(history: &[WorkflowEvent]) -> usize {
+    count(history, |e| {
+        matches!(e, WorkflowEvent::ActivityStarted { .. })
+    })
+}
+
+/// A `FailFast` short circuit appends one `ActivityStarted`, then the
+/// `CircuitOpen` failure, as Postgres does. Each tripping attempt also
+/// appends one start, because its body ran.
+#[tokio::test]
+async fn a_fail_fast_short_circuit_appends_a_start_before_circuit_open() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&charge_fast_wf_info());
+    let failing = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_body(&charge_fast_info(), switchable(&failing, &calls));
+    for n in 0..2 {
+        let exec = rt.start_workflow("charge_fast_wf", json!(n)).unwrap();
+        rt.run_until_blocked(exec).await.unwrap();
+        let history = rt.load_history(exec).unwrap();
+        assert_eq!(starts(&history), 1, "the body ran once: {history:?}");
+    }
+
+    let exec = rt.start_workflow("charge_fast_wf", json!(9)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the body did not run");
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(starts(&history), 1, "{history:?}");
+    let started = history
+        .iter()
+        .position(|e| matches!(e, WorkflowEvent::ActivityStarted { .. }))
+        .expect("one ActivityStarted");
+    let failed = history
+        .iter()
+        .position(|e| {
+            matches!(e, WorkflowEvent::ActivityFailed { error_type, .. }
+                if error_type == "CircuitOpen")
+        })
+        .expect("one CircuitOpen failure");
+    assert!(started < failed, "the start comes first: {history:?}");
+    assert_replays("charge_fast_wf", charge_fast_wf_info().handler, history).await;
+}
+
+/// A `Defer` breaker puts the task back before the body runs. So it appends
+/// no `ActivityStarted`, as Postgres does.
+#[tokio::test]
+async fn a_deferred_breaker_appends_no_start() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&charge_wf_info());
+    let failing = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicU32::new(0));
+    rt.register_activity_with_body(&charge_info(), switchable(&failing, &calls));
+    for n in 0..2 {
+        let exec = rt.start_workflow("charge_wf", json!(n)).unwrap();
+        rt.run_until_blocked(exec).await.unwrap();
+    }
+
+    let exec = rt.start_workflow("charge_wf", json!(5)).unwrap();
+    assert_waiting(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        "an open breaker defers the task",
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(starts(&history), 0, "{history:?}");
+}
+
 /// A non-retryable failure is not evidence of a sick downstream. It never
 /// trips the breaker.
 #[tokio::test]

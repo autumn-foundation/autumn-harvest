@@ -9,7 +9,9 @@
 #![allow(clippy::used_underscore_binding)]
 
 use std::path::Path;
+use std::time::Duration;
 
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_plugin::HarvestPlugin;
@@ -32,6 +34,37 @@ async fn billed(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Sleeps 50 ms, then returns its input. The sleep gives the attempt a
+/// measurable span.
+#[activity]
+async fn pause_briefly(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Ok(n)
+}
+
+/// Sleeps 20 ms, then fails on each of its two attempts.
+#[activity(retry = RetryPolicy::fixed(2, Duration::from_millis(10)))]
+async fn always_refuse(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    Err("the downstream refuses".to_owned())
+}
+
+/// Runs `pause_briefly` once, then completes.
+#[workflow]
+async fn metered_run(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&pause_briefly_info(), n)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Runs `always_refuse` until its retries run out, then fails.
+#[workflow]
+async fn doomed_run(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&always_refuse_info(), n)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Completes at once. A code schedule starts it.
 #[workflow]
 async fn nightly(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -42,8 +75,8 @@ async fn nightly(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 /// that fires once a day.
 fn plugin() -> HarvestPlugin {
     HarvestPlugin::new()
-        .workflows(workflows![billed, nightly])
-        .activities(activities![double])
+        .workflows(workflows![billed, nightly, metered_run, doomed_run])
+        .activities(activities![double, pause_briefly, always_refuse])
         .workflow_schedule(
             WorkflowSchedule::new("nightly", Schedule::Cron("0 9 * * *".to_owned()))
                 .with_input(json!(1)),
@@ -88,6 +121,31 @@ async fn start_billed(client: &TestClient, workflow_id: &str, attrs: &Value) -> 
     let started = answer(&response);
     assert_eq!(started.status, 201, "{started:?}");
     started.body["execution_id"].as_str().unwrap().to_owned()
+}
+
+/// Start the workflow `name` with the input `1`. Return the execution id.
+async fn start_run(client: &TestClient, name: &str, workflow_id: &str) -> String {
+    let response = client
+        .post(&format!("/harvest/workflows/{name}/start"))
+        .json(&json!({ "workflow_id": workflow_id, "input": 1 }))
+        .send()
+        .await;
+    let started = answer(&response);
+    assert_eq!(started.status, 201, "{started:?}");
+    started.body["execution_id"].as_str().unwrap().to_owned()
+}
+
+/// The usage group `name` of the default window.
+async fn usage_group(client: &TestClient, name: &str) -> Value {
+    let usage = get(client, &usage_path(None)).await;
+    assert_eq!(usage.status, 200, "{usage:?}");
+    usage.body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .find(|group| group["group"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("no group {name}: {usage:?}"))
 }
 
 /// The history of `exec` replays on the core.
@@ -356,6 +414,16 @@ async fn a_completed_run_counts_in_its_group() {
     assert_eq!(group["completed"], json!(2));
     assert_eq!(group["failed"], json!(0));
     assert_eq!(group["llm_calls"], json!(0));
+    assert_eq!(
+        group["activity_executions"],
+        json!(2),
+        "each run dispatched one activity attempt: {by_name:?}"
+    );
+    assert_eq!(group["activity_executions_failed"], json!(0));
+    assert!(
+        group["activity_compute_seconds"].as_f64() >= Some(0.0),
+        "{by_name:?}"
+    );
     assert_eq!(by_name.body["groups"].as_array().map(Vec::len), Some(1));
 
     let by_tenant = get(&client, &usage_path(Some("search_attr:tenant_id"))).await;
@@ -373,6 +441,50 @@ async fn a_completed_run_counts_in_its_group() {
         })
         .collect();
     assert_eq!(groups, [("(unattributed)", 1), ("acme", 1)]);
+}
+
+/// Mirrors `a_real_completed_activity_counts_one_execution_and_its_span`.
+/// One completed attempt counts one execution and no failure. Its compute
+/// time covers the 50 ms sleep of the body.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_completed_activity_counts_one_execution_and_its_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let exec = start_run(&client, "metered_run", "metered-1").await;
+    super::wait_completed(&client, &exec).await;
+
+    let group = usage_group(&client, "metered_run").await;
+    assert_eq!(group["completed"], json!(1), "{group}");
+    assert_eq!(group["activity_executions"], json!(1), "{group}");
+    assert_eq!(group["activity_executions_failed"], json!(0), "{group}");
+    let seconds = group["activity_compute_seconds"]
+        .as_f64()
+        .unwrap_or_default();
+    assert!(seconds >= 0.05, "the span covers the sleep: {group}");
+    assert_replays(&client, &exec, metered_run_info()).await;
+}
+
+/// Mirrors `a_real_retried_failing_activity_counts_each_attempt_and_one_failure`.
+/// Each of the two attempts counts one execution. Only the terminal failure
+/// counts as failed, and its span covers the sleep of the final attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_retried_failing_activity_counts_each_attempt_and_one_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let exec = start_run(&client, "doomed_run", "doomed-1").await;
+    super::wait_for(&client, &format!("/harvest/workflows/{exec}"), |body| {
+        body["execution"]["state"] == "FAILED"
+    })
+    .await;
+
+    let group = usage_group(&client, "doomed_run").await;
+    assert_eq!(group["failed"], json!(1), "{group}");
+    assert_eq!(group["activity_executions"], json!(2), "{group}");
+    assert_eq!(group["activity_executions_failed"], json!(1), "{group}");
+    let seconds = group["activity_compute_seconds"]
+        .as_f64()
+        .unwrap_or_default();
+    assert!(seconds >= 0.02, "the span covers the final sleep: {group}");
 }
 
 // ── Admin gate ──────────────────────────────────────────────────────────────
