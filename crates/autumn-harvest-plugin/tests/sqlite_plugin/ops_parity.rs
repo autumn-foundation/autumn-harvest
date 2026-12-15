@@ -579,24 +579,52 @@ async fn run_now_queues_a_pass() {
     assert_eq!(status["per_shard"][0]["deleted_by_workflow"]["tick"], 1);
 }
 
-/// A retention field with no SQLite store fails the build and names it.
-#[test]
-fn a_tenant_retention_age_fails_the_build() {
+/// A tenant retention age purges the runs of its tenant only (issue #1977).
+/// It turns retention on alone, so a run with no tenant stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_retention_age_purges_only_its_tenant() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = retention(60, 60);
-    config.tenant_overrides = BTreeMap::from([("acme".to_owned(), 60)]);
-    let built = std::panic::catch_unwind(|| {
-        TestApp::new()
-            .config(super::config(dir.path()))
-            .plugin(base().retention(config))
-    });
-    let payload = built.err().expect("the build refuses the field");
-    let message = payload
-        .downcast_ref::<String>()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        message.contains("RetentionConfig::tenant_overrides"),
-        "{message}"
-    );
+    let config = RetentionConfig {
+        tenant_overrides: BTreeMap::from([("acme".to_owned(), 1)]),
+        tick_interval_secs: 1,
+        ..RetentionConfig::default()
+    };
+    let client = boot(dir.path(), "dev", base().retention(config));
+    let handle = client
+        .state()
+        .extension::<autumn_harvest_plugin::sqlite::HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let start = |tenant: Option<&str>| {
+        let mut options = autumn_harvest_plugin::sqlite::StartOptions::new();
+        if let Some(tenant) = tenant {
+            options = options.tenant(tenant);
+        }
+        let handle = handle.clone();
+        async move {
+            handle
+                .start("tick", json!(1), options)
+                .await
+                .expect("start")
+                .exec_id
+        }
+    };
+    let acme = start(Some("acme")).await;
+    let plain = start(None).await;
+    eventually(
+        &client,
+        &format!("/harvest/workflows/{plain}"),
+        |status, body| status == 200 && body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    eventually(
+        &client,
+        &format!("/harvest/workflows/{acme}"),
+        |status, _| status == 404,
+    )
+    .await;
+    let kept = client
+        .get(&format!("/harvest/workflows/{plain}"))
+        .send()
+        .await;
+    kept.assert_ok();
 }

@@ -14,7 +14,9 @@ use autumn_harvest::fork_plan::{ForkActivityOverride, WorkflowForkError, Workflo
 use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetPoint, ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest_sqlite::{ActivitySpec, ExecutionId, RunState, SqliteError, SqliteRuntime};
+use autumn_harvest_sqlite::{
+    ActivitySpec, ExecutionId, PURGE_BATCH, PurgePolicy, RunState, SqliteError, SqliteRuntime,
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -941,4 +943,69 @@ async fn retention_does_not_keep_the_source_of_a_quiet_live_fork() {
         "a quiet live fork pins nothing"
     );
     assert_eq!(column(&path, quiet, "state").as_deref(), Some("RUNNING"));
+}
+
+/// Mirrors `retention_moves_past_more_pinned_sources_than_one_tick_reads`.
+///
+/// The oldest runs fill a whole bounded call, and an open recorded fork
+/// reads each of them. The next call starts past them, so the newer runs go.
+#[tokio::test]
+async fn retention_moves_past_more_pinned_sources_than_one_call_reads() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let mut pinned = Vec::new();
+    for n in 0..=PURGE_BATCH {
+        let source = completed_source(&mut rt, json!({ "tag": "pin", "amount": n })).await;
+        fork(&mut rt, source, request(ForkEffects::Recorded));
+        pinned.push(source);
+    }
+    let free = [
+        completed_source(&mut rt, json!({ "tag": "free", "amount": 1 })).await,
+        completed_source(&mut rt, json!({ "tag": "free", "amount": 2 })).await,
+    ];
+
+    let policy = PurgePolicy::new()
+        .max_age(std::time::Duration::from_secs(3600))
+        .batch_limit(1);
+    let later = Timestamp::now() + jiff::SignedDuration::from_hours(2);
+    let mut cursor = None;
+    let mut removed = 0;
+    for _ in 0..3 {
+        let report = rt
+            .purge_with_as_of(later, &policy.clone().resume_from(cursor))
+            .unwrap();
+        removed += report.removed;
+        cursor = report.next_cursor;
+        if report.complete {
+            break;
+        }
+    }
+    assert_eq!(removed, 2, "only the runs that no fork reads go");
+    for exec in free {
+        assert!(
+            matches!(rt.describe(exec), Err(SqliteError::ExecutionNotFound(_))),
+            "{exec} goes"
+        );
+    }
+    for exec in &pinned {
+        assert!(column(&path, *exec, "state").is_some(), "{exec} stays");
+    }
+    assert_replays(rt.load_history(pinned[0]).unwrap()).await;
+
+    // With only pinned runs left, a bounded pass still reaches its end.
+    let mut calls = 0;
+    let mut cursor = None;
+    loop {
+        calls += 1;
+        let report = rt
+            .purge_with_as_of(later, &policy.clone().resume_from(cursor))
+            .unwrap();
+        assert_eq!(report.removed, 0);
+        if report.complete {
+            assert_eq!(report.next_cursor, None, "a complete pass starts over");
+            break;
+        }
+        assert!(calls < 3, "the pass ends past the pinned runs");
+        cursor = report.next_cursor;
+    }
 }

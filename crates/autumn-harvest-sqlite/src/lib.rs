@@ -915,7 +915,9 @@
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
 //! its window, with all its rows. It keeps every live run, and each run under
-//! an active legal hold. [`SqliteRuntime::set_legal_hold`] places a hold, and
+//! an active legal hold. A [`PurgePolicy`] with a summary policy demotes each
+//! removed run into a summary row, as on Postgres.
+//! [`SqliteReader::list_summaries`] lists those rows. [`SqliteRuntime::set_legal_hold`] places a hold, and
 //! [`SqliteRuntime::annotate_workflow`] sets the triage tags of a run. Neither
 //! appends an event.
 //!
@@ -926,7 +928,7 @@
 //!
 //! [`SqliteRuntime::erase_workflow_payloads`] is the sanctioned writer. It
 //! tombstones the payloads of a terminal run and of its terminal children,
-//! as the Postgres erasure does. A run under an active legal hold is
+//! as the Postgres erasure does. It also scrubs the summary of a purged run. A run under an active legal hold is
 //! refused.
 //!
 //! # The agent cost ledger (issue #2275)
@@ -1006,6 +1008,7 @@ mod session;
 mod sla;
 pub mod statement_trace;
 mod store;
+mod summaries;
 mod swarm_board;
 mod triage;
 mod update;
@@ -1053,7 +1056,7 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
-pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
+pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
@@ -1075,6 +1078,7 @@ pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter}
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
+pub use crate::summaries::SummaryRow;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;
 #[doc(hidden)]

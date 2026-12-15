@@ -229,10 +229,13 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- breaches at most once.
     sla_breached_at INTEGER,               -- the time of the breach scan in epoch
                                            -- microseconds. NULL = no breach.
-    start_pending INTEGER NOT NULL DEFAULT 0 -- 1 until the start metric of the
+    start_pending INTEGER NOT NULL DEFAULT 0, -- 1 until the start metric of the
                                            -- run is recorded. Each start writes 1.
                                            -- The first cycle sets it to 0, so a
                                            -- reopen does not count the run again.
+    tenant TEXT                            -- the verified tenant of the run (issue
+                                           -- #1977). NULL = no tenant. A derived
+                                           -- run copies it. History never holds it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -883,6 +886,35 @@ CREATE TABLE IF NOT EXISTS harvest_codec_rotation_cursor (
     updated_at           INTEGER NOT NULL,
     next_revalidation_at INTEGER           -- the next re-census of a completed pass.
 );
+
+-- The summary tier of retention, as on Postgres. A purge with a summary
+-- policy writes one row for each run that it removes, in the transaction of
+-- the delete. The times hold epoch microseconds. `result` and `error` stay
+-- NULL unless the policy captures the payload. A file is one shard, so the
+-- table has no shard column. The table is new, so `CREATE TABLE IF NOT
+-- EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_execution_summaries (
+    exec_id        TEXT PRIMARY KEY,
+    workflow_name  TEXT    NOT NULL,
+    workflow_id    TEXT    NOT NULL,
+    state          TEXT    NOT NULL,
+    started_at     INTEGER NOT NULL,
+    completed_at   INTEGER NOT NULL,
+    duration_ms    INTEGER,
+    search_attrs   TEXT,
+    result         TEXT,
+    error          TEXT,
+    parent_exec_id TEXT,
+    summarized_at  INTEGER NOT NULL
+);
+-- The summary GC and the keyset list read the rows in this order.
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_completed
+    ON harvest_execution_summaries (completed_at, exec_id);
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_key
+    ON harvest_execution_summaries (workflow_name, workflow_id);
+-- The cascade of an erasure finds the summarized children of a run.
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_parent
+    ON harvest_execution_summaries (parent_exec_id) WHERE parent_exec_id IS NOT NULL;
 "
 );
 
@@ -1059,6 +1091,9 @@ use crate::error::SqliteResult;
 ///   0, so an open run of an older file records no second start. The
 ///   upgrade sets it on each open run whose history holds one event. So a
 ///   run that the old runtime never drove still records its start.
+/// - **issue #1977** — `harvest_executions.tenant`, the verified tenant of a
+///   run. It is nullable, so an old row has no tenant. A tenant start then
+///   counts the row as a run of another tenant, as on Postgres.
 ///
 /// # Errors
 ///
@@ -1161,6 +1196,13 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_triage_hold_columns(conn)?;
     add_sla_columns(conn)?;
     add_start_marker(conn)?;
+    // issue #1977: the verified tenant of a run.
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "tenant",
+        "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
+    )?;
     widen_ledger_model_check(conn)
 }
 

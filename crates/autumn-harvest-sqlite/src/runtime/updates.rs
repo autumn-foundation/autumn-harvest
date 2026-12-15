@@ -17,6 +17,7 @@ use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{capped, capped_pair, refuse_unless_running};
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
+use super::start::check_tenant;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::terminal::settle_update_context;
 
@@ -298,6 +299,7 @@ impl SqliteRuntime {
             update_input,
             update_id,
             idempotency_key,
+            tenant,
         } = request;
         // The depth cap binds an attach and a keyed retry too. Each check below
         // recurses over a payload, or drops it by recursion on a refusal.
@@ -306,6 +308,7 @@ impl SqliteRuntime {
         if workflow_id.trim().is_empty() {
             return Err(SqliteError::BlankWorkflowId);
         }
+        check_tenant(tenant)?;
         self.check_registered(workflow_name)?;
         // A retry replays its first admission before any check that only a
         // fresh start meets, as on Postgres. An empty key is a key, because
@@ -320,18 +323,12 @@ impl SqliteRuntime {
         // a matching gate refuses an attach to a live run too.
         super::admission::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
         // The Postgres route checks the input before the attach decision.
-        if let Some(info) = self.workflow_infos.get(workflow_name)
-            && let Err(violations) = info.validate_input(&input)
-        {
-            return Err(SqliteError::WorkflowInputInvalid {
-                workflow: workflow_name.to_string(),
-                violations,
-            });
-        }
+        self.check_input_schema(workflow_name, &input)?;
         // An overdue prior ends first, so the call replaces it.
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let now = (self.now_fn)().as_millisecond();
-        let config = self.start_config(workflow_name, now)?;
+        let mut config = self.start_config(workflow_name, now)?;
+        config.tenant = tenant.map(str::to_owned);
         let deferrable = self.refuse_deferrable(workflow_name, &input);
         let mut scope = StartScope::begin(self)?;
         let started = start_in_tx(
@@ -615,6 +612,22 @@ impl Drop for StartScope<'_> {
                 "harvest-sqlite: a dropped update-with-start did not roll back"
             );
         }
+    }
+}
+
+impl SqliteRuntime {
+    /// Check `input` against the `input_schema` of `workflow_name`, if the
+    /// type declares one (issue #2467).
+    fn check_input_schema(&self, workflow_name: &str, input: &Value) -> SqliteResult<()> {
+        if let Some(info) = self.workflow_infos.get(workflow_name)
+            && let Err(violations) = info.validate_input(input)
+        {
+            return Err(SqliteError::WorkflowInputInvalid {
+                workflow: workflow_name.to_string(),
+                violations,
+            });
+        }
+        Ok(())
     }
 }
 

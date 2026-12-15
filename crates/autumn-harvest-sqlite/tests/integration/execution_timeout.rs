@@ -346,6 +346,7 @@ async fn signal_with_start_replaces_an_overdue_run() {
             signal_name: "never",
             signal_payload: json!(7),
             idempotency_key: None,
+            tenant: None,
         })
         .unwrap();
     assert_ne!(outcome.exec_id, old);

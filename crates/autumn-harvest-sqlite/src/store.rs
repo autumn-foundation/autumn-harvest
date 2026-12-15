@@ -59,6 +59,9 @@ pub struct RunConfig {
     pub sla_ms: Option<i64>,
     /// The epoch-millisecond SLA deadline. `None` = no SLA.
     pub sla_deadline_at: Option<i64>,
+    /// The verified tenant of the run (issue #1977). `None` = no tenant.
+    /// A successor, a child, a reset, a fork and a rerun copy it.
+    pub tenant: Option<String>,
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -74,8 +77,8 @@ pub fn insert_execution(
     insert_execution_with_config(conn, exec_id, workflow_name, workflow_id, input, &config)
 }
 
-/// Insert a `RUNNING` row with the timeout and retry settings of `config`
-/// (issue #2029).
+/// Insert a `RUNNING` row with the timeout and retry settings and the
+/// tenant of `config` (issues #2029 and #1977).
 ///
 /// Each start path of a run reaches this insert, so it sets the start
 /// marker that [`take_start_pending`] reads.
@@ -90,8 +93,8 @@ pub fn insert_execution_with_config(
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
-           retry_of_exec_id, sla_ms, sla_deadline_at, start_pending) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
+           retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending) \
+         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -106,6 +109,7 @@ pub fn insert_execution_with_config(
         config.retry_of.map(|e| e.to_string()),
         config.sla_ms,
         config.sla_deadline_at,
+        config.tenant,
     ])?;
     Ok(())
 }
@@ -183,7 +187,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
              cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
-             sla_ms, sla_deadline_at, start_pending \
+             sla_ms, sla_deadline_at, start_pending, tenant \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -199,6 +203,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<i64>>(7)?,
                     r.get::<_, Option<i64>>(14)?,
                     r.get::<_, Option<i64>>(15)?,
+                    r.get::<_, Option<String>>(17)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -276,6 +281,7 @@ type RunConfigColumns = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
+    Option<String>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -290,6 +296,7 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         local_retry_at,
         sla_ms,
         sla_deadline_at,
+        tenant,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -307,6 +314,7 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         local_retry_at,
         sla_ms,
         sla_deadline_at,
+        tenant,
     })
 }
 
@@ -315,7 +323,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
     let row = conn
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
-             retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at \
+             retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
+             tenant \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -329,11 +338,48 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .optional()?
         .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
     run_config_of(row)
+}
+
+/// The verified tenant of `exec_id` (issue #1977). `None` = no tenant.
+///
+/// An unknown id is [`SqliteError::ExecutionNotFound`].
+pub fn run_tenant(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<String>> {
+    conn.prepare_cached("SELECT tenant FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .ok_or(SqliteError::ExecutionNotFound(exec_id))
+}
+
+/// Whether a live or terminal run of the key `(workflow_name, workflow_id)`
+/// has a tenant other than `tenant` (issue #1977).
+///
+/// A sealed run is out of the reuse set, so it never counts. A run with no
+/// tenant counts as another tenant, as on Postgres.
+pub fn other_tenant_holds_key(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: &str,
+    tenant: &str,
+) -> SqliteResult<bool> {
+    let found = conn
+        .prepare_cached(
+            "SELECT 1 FROM harvest_executions \
+             WHERE workflow_name = ?1 AND workflow_id = ?2 \
+               AND state NOT IN ('CONTINUED_AS_NEW','TERMINATED') \
+               AND (tenant IS NULL OR tenant <> ?3) \
+             LIMIT 1",
+        )?
+        .query_row(params![workflow_name, workflow_id, tenant], |_| Ok(()))
+        .optional()?;
+    Ok(found.is_some())
 }
 
 /// Park `exec_id` until the local-activity backoff ends at `at` (issue
@@ -1481,6 +1527,7 @@ mod tests {
             local_retry_at: None,
             sla_ms: Some(3_000),
             sla_deadline_at: Some(7_000),
+            tenant: Some("acme".to_string()),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)

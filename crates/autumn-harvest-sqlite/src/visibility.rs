@@ -31,7 +31,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 21] = [
+const OPTIONAL_COLUMNS: [&str; 22] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -53,11 +53,12 @@ const OPTIONAL_COLUMNS: [&str; 21] = [
     "sla_deadline_at",
     "sla_breached",
     "sla_breached_at",
+    "tenant",
 ];
 
 /// The columns that a describe reads after the columns of a summary, in
 /// the order that `description` reads them.
-const PAYLOAD_COLUMNS: [&str; 16] = [
+const PAYLOAD_COLUMNS: [&str; 17] = [
     "input_json",
     "output_json",
     "error",
@@ -74,6 +75,7 @@ const PAYLOAD_COLUMNS: [&str; 16] = [
     "sla_deadline_at",
     "sla_breached",
     "sla_breached_at",
+    "tenant",
 ];
 
 /// One stored field, read without failing its row.
@@ -353,6 +355,9 @@ pub struct ExecutionDescription {
     pub sla_breached: Stored<bool>,
     /// When the breach scan flagged the run. A run with no breach has none.
     pub sla_breached_at: Stored<Timestamp>,
+    /// The verified tenant of the run (issue #1977). A run with no tenant
+    /// has none.
+    pub tenant: Stored<String>,
 }
 
 /// One page of a listing, newest first.
@@ -528,6 +533,17 @@ impl SqliteReader {
     /// [`SqliteError::Sqlite`] if the query fails.
     pub fn successor(&self, exec: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
         crate::store::successor(&self.conn, exec)
+    }
+
+    /// The verified tenant of `exec`, or `None` for a run with no tenant
+    /// (issue #1977).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn run_tenant(&self, exec: ExecutionId) -> SqliteResult<Option<String>> {
+        crate::store::run_tenant(&self.conn, exec)
     }
 
     /// The parent run of `exec`, if it is a child run (issue #2489).
@@ -852,6 +868,20 @@ impl SqliteReader {
     /// Returns [`SqliteError::Sqlite`] if a query fails.
     pub fn usage(&self, query: &crate::UsageQuery) -> SqliteResult<Vec<crate::UsageRow>> {
         crate::admin_reads::usage(&self.conn, query)
+    }
+
+    /// The summaries that match `query`, up to `limit` rows, as the
+    /// Postgres `list_execution_summaries` reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_summaries(
+        &self,
+        query: &autumn_harvest::retention::SummaryQuery,
+        limit: u32,
+    ) -> SqliteResult<Vec<crate::SummaryRow>> {
+        crate::summaries::list(&self.conn, query, limit)
     }
 
     /// The number of runs per `(state, workflow_name)` group.
@@ -1307,7 +1337,7 @@ pub fn search_attr_term(
 const I64_RANGE_EDGE: f64 = 9_223_372_036_854_775_808.0;
 
 /// Push `value` and return its placeholder.
-fn bind(params: &mut Vec<Param>, value: Param) -> String {
+pub fn bind(params: &mut Vec<Param>, value: Param) -> String {
     params.push(value);
     format!("?{}", params.len())
 }
@@ -1355,6 +1385,7 @@ fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
             Stored::Unreadable => Stored::Unreadable,
         },
         sla_breached_at: time(row.get_ref(24)?),
+        tenant: text(row.get_ref(25)?),
     })
 }
 

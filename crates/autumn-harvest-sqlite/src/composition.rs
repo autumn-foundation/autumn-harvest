@@ -202,6 +202,8 @@ pub fn start_child(
     if policy.is_none() {
         config.retry_policy_json = None;
     }
+    // A child belongs to the tenant of its parent (issue #1977).
+    config.tenant = store::run_tenant(conn, parent)?;
     store::insert_child_execution(
         conn,
         child_id,

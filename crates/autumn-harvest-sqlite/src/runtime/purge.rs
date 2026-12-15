@@ -1,5 +1,7 @@
 //! Retention purges.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 
 use crate::error::SqliteResult;
@@ -90,5 +92,51 @@ impl SqliteRuntime {
         let cutoff = now.as_microsecond().saturating_sub(window);
         self.history_cache.clear();
         retention::purge_terminal(&mut self.conn, now.as_microsecond(), cutoff)
+    }
+
+    /// Remove each summary row past the age of `policy`, as the Postgres
+    /// summary GC does. Returns the removed rows by workflow type.
+    ///
+    /// The age counts back from the close of each run. An unbounded policy
+    /// keeps every row and runs no query. A dry run counts the rows and
+    /// removes none. A real pass records
+    /// `harvest.retention.summary_deleted` for each type, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
+    pub fn purge_expired_summaries(
+        &mut self,
+        policy: &autumn_harvest::retention::SummaryPolicy,
+        dry_run: bool,
+    ) -> SqliteResult<BTreeMap<String, u64>> {
+        self.purge_expired_summaries_as_of(Timestamp::now(), policy, dry_run)
+    }
+
+    /// Like [`purge_expired_summaries`](Self::purge_expired_summaries), with
+    /// the age counted back from `now`. A test seam that ages rows without a
+    /// sleep.
+    ///
+    /// # Errors
+    ///
+    /// See [`purge_expired_summaries`](Self::purge_expired_summaries).
+    #[doc(hidden)]
+    pub fn purge_expired_summaries_as_of(
+        &mut self,
+        now: Timestamp,
+        policy: &autumn_harvest::retention::SummaryPolicy,
+        dry_run: bool,
+    ) -> SqliteResult<BTreeMap<String, u64>> {
+        let Some(age) = policy.retention_age() else {
+            return Ok(BTreeMap::new());
+        };
+        let counts =
+            crate::summaries::purge_expired(&mut self.conn, now.as_microsecond(), age, dry_run)?;
+        if !dry_run {
+            for (workflow, count) in &counts {
+                self.metrics.record_summary_deleted(workflow, *count);
+            }
+        }
+        Ok(counts)
     }
 }

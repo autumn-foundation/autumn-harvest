@@ -23,6 +23,18 @@ treated it as recorded, so it kept the source lineage. The pin now skips
 on SQLite, and a unit test on each backend that ties the skipped labels to
 `ForkEffects::is_live`.
 
+**SQLite retention moves past pinned fork sources (issue #3135).** A
+bounded SQLite purge call started at the oldest expired run each time.
+When open recorded forks read enough of the oldest runs to fill a call,
+each call read only those runs and removed nothing. The plugin driver then
+never left its purge loop. A call now returns `PurgeReport::next_cursor`,
+and `PurgePolicy::resume_from` starts the next call there. The plugin
+driver keeps the cursor between steps, as the Postgres tick keeps its scan
+cursor, and clears it when a pass reaches its end. Tests:
+`retention_moves_past_more_pinned_sources_than_one_tick_reads` on Postgres,
+`retention_moves_past_more_pinned_sources_than_one_call_reads` on SQLite
+and `a_retention_pass_moves_past_pinned_runs` in the plugin driver.
+
 **Fork payload depth.** A fork refuses an input or an activity override
 output that nests past `MAX_PAYLOAD_DEPTH` (100) with `InvalidOverride`,
 on both backends. Before this fix, a deep value from an embedder overflowed
@@ -342,6 +354,50 @@ Postgres formatter. Describe returns `sla`, `sla_deadline_at`,
 queue, so a scrape never reads the finished tasks. Tests: `engine_metrics`
 in the SQLite suite, and `observability_parity` in the SQLite plugin
 suite.
+
+**The retention summary tier on SQLite (issue #2946).** The SQLite plugin
+used to refuse `RetentionConfig::summary`. Now a purge with a summary policy
+demotes each removed run into a `harvest_execution_summaries` row, in the
+transaction of the delete, with the core payload caps. Each pass then
+removes the rows past the summary age and records
+`harvest.retention.summary_deleted`. `GET /admin/retention` reports
+`summarized_count`, and `GET /workflows/summaries` serves the rows with the
+Postgres filters, order and keyset cursor. An erasure of a summarized run
+tombstones its summary, and the cascade reaches a summarized child. An old
+Harvest file gains the table on open. Tests: `retention_summary` in the
+SQLite suite, and `summary_parity` in the SQLite plugin suite.
+
+**The run tenant on the SQLite runtime (issue #2947).** A SQLite run keeps
+a verified tenant in the new `harvest_executions.tenant` column, as a
+Postgres run does. `StartOptions::tenant`, `SignalWithStart::tenant` and
+`UpdateWithStart::tenant` set it, and `validate_tenant` checks it. A start
+with a tenant refuses a run of its key that has another tenant, with
+`SqliteError::TenantConflict`, before any write. A start with no tenant
+attaches as trusted code. A tenant start that a debounce, a batch or a
+throttle would hold is refused. Children, continue-as-new successors,
+retries, resets, forks and reruns copy the tenant. `ActivityContext::run_tenant`
+reads it on SQLite, and history never holds it. An old Harvest file gains
+the column on open. The tenant binding of the plugin reads this column.
+Tests: `run_tenant` in the SQLite suite.
+
+**Tenant retention on the SQLite plugin (issue #2947).** The SQLite plugin
+used to refuse `RetentionConfig::tenant_overrides`. Now each tenant age runs
+its own purge pass, and it wins over a type age and over the global age, as
+on Postgres. The type and global passes leave the runs of such a tenant
+alone. A tenant age alone turns retention on. `PurgePolicy::tenant_age` sets
+one on the runtime. Tests: `retention_policy` in the SQLite suite, and
+`ops_parity` in the SQLite plugin suite.
+
+**Tenant binding on the SQLite plugin (issue #2947).** The SQLite plugin
+used to refuse a token mint with a tenant (`400`) and each request of a
+verified tenant (`501`). Now it binds the tenant as Postgres does. A start
+stamps the verified tenant on the run, and a start that meets a run of
+another tenant is `409`. A run of another tenant is `404`, and a route
+outside the tenant scope is `403`, each with one audit row. With
+`sqlite_per_tenant`, a tenant run lives in the fleet file of its tenant,
+and a control route of a bound caller serves that file. `GET` of a run now
+returns its `tenant`. Tests: `tenant_parity` and `auth_parity` in the SQLite
+plugin suite, and the tenant token tests in `sqlite_plugin_fleet`.
 
 **SQLite start metric on every start path.** A SQLite run now records
 `harvest.workflow.started` once, on every start path. Before, a fork, a

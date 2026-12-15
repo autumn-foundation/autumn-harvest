@@ -219,6 +219,27 @@ The auth layer and the #1802 mutation gate cover these routes too. The gate
 passes a read, and a read opens its tenant, which starts its driver. Put the
 API behind `api_with_auth` outside `dev`.
 
+### The fleet key and the run tenant
+
+The fleet key picks a Harvest file. The run tenant is a verified claim on
+one run (issue #1977), as on Postgres. A start by a tenant-bound caller
+stamps the tenant, and each later call checks it on the row.
+
+- **A tenant run lives in the file of its tenant.** A tenant-bound caller
+  is bound to the file of its tenant on every route. On a control route,
+  such as `POST /harvest/workflows/{name}/start`, the API serves the fleet
+  file of the verified tenant. A run with no tenant stays in the control
+  file.
+- **A tenant route must name the verified tenant.** The path key of
+  `/tenants/{key}/..` fills the tenant header. So a caller bound to `acme`
+  gets `403` on `/tenants/globex/..`, with an audit row.
+- **The row check stays.** In a `slot` fleet many tenants share one file.
+  A run of another tenant in the same file is `404`, the same as an unknown
+  id. An agent id and a workflow id are unique for each file, not for each
+  tenant.
+- **No tenant file, no run.** The binding never creates a tenant. A
+  tenant-bound call for a tenant with no file is `404`.
+
 ### Waking a closed tenant
 
 The fleet closes an idle tenant, and a closed tenant runs no driver. So each
@@ -538,8 +559,8 @@ delays the next write. An activity runs on the driver task, so make these
 calls from app code. A call from an activity body can wait for its own
 driver and hang.
 
-SQLite keeps no run tenant, so an answer check admits the tenant that the
-task declares. The agent keys its memory and its workspace by agent id,
+An answer check does not read the run tenant on SQLite. It admits the
+tenant that the task declares. The agent keys its memory and its workspace by agent id,
 with no tenant. So the build refuses `agent` with `sqlite_per_tenant()`.
 
 The agent reads its profile overlays through the store of the harness,
@@ -638,7 +659,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` | admin only. Optional `reason` |
 | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
 | `GET /workflows/count` | `group_by`, `workflow_name`, `state`, `started_after`, `started_before`, `limit_groups` (#2468) |
-| `GET /workflows/summaries` | admin only. Always empty: this backend never demotes a run |
+| `GET /workflows/summaries` | admin only. The Postgres filters, order and keyset cursor. Each row has `shard_id: 0` |
 | `GET /workflows/registered/{name}/schema`, `/interface` | |
 | `GET /workflows/{id}/children` | `status`, `workflow_name`, `limit`, `cursor`, `depth`. Also by-id |
 | `GET /workflows/{id}/tree` | `max_depth`, `max_nodes`, `summary` |
@@ -1168,11 +1189,12 @@ control Harvest gets the code schedules.
 | `RetentionConfig` field | On SQLite |
 | --- | --- |
 | `max_age_secs`, `overrides` | honoured: a type override wins, and a type with neither stays. A run under an active legal hold stays |
+| `tenant_overrides` | honoured: a tenant override wins over a type override and over `max_age_secs`, as on Postgres. A tenant override alone starts the pass. A run with no tenant takes the type and global ages |
 | `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs |
 | `tick_interval_secs` | the interval of the pass. The first pass runs at boot |
 | `audit_retention_days` | honoured by the token and audit store |
 | `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass. With `sqlite_per_tenant`, the control file sweeps for every file |
-| `tenant_overrides`, `summary` | refused at build: SQLite has no run tenant and no summary table |
+| `summary` | honoured: a pass demotes each removed run into a summary row, with the Postgres payload caps. Each pass then removes the rows past the summary age. A dry run writes and removes no row |
 
 The other fields tune Postgres machinery, such as partitions and the
 task-queue janitor. They change nothing here.
@@ -1182,9 +1204,14 @@ task-queue janitor. They change nothing here.
   it for long. A pass removes the events, tasks, timers, signals, attempts,
   ledger rows, logs, blob references and row of each run. Each step then
   deletes the blobs that no run references any more.
+- **Each step resumes.** A step starts where the step before stopped, as
+  the Postgres tick starts at its scan cursor. Runs that an open recorded
+  fork reads can fill a whole step. The next step starts past them, so the
+  pass reaches its end. A dry pass that stops early also leaves its cursor
+  for the next pass.
 - **`GET /admin/retention`** answers the Postgres `RetentionStatus`, with
-  one shard: `deleted_count`, `candidate_count`, `deleted_by_workflow` and
-  `last_error` of the last finished pass. A dry run counts its would-be
+  one shard: `deleted_count`, `candidate_count`, `deleted_by_workflow`,
+  `summarized_count` and `last_error` of the last finished pass. A dry run counts its would-be
   deletes in `deleted_count`, as on Postgres. `oldest_age_secs_skipped` is
   always `null`.
 - **`POST /admin/retention/run-now`** queues a pass, as on Postgres. The
@@ -1274,8 +1301,6 @@ stay off until #2949. The pages hold no form that writes.
   storage. Postgres keeps the whole reason.
 - A cancel or a terminate body has no `failed_task_count`. This backend
   deletes the pending tasks of the run. It does not mark them failed.
-- `GET /workflows/summaries` is always empty. A purge removes a whole run,
-  so no run is ever a summary.
 - A run chain gives each run its execution id as `run_id`. This backend
   has no separate run id. A key with more than 256 runs answers the queried
   run alone, with `head_unknown: true`. Postgres reads the whole chain.
@@ -1365,11 +1390,6 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **No tenant binding.** The SQLite store keeps no tenant on a run. So it
-  cannot check a tenant-bound credential (#1977). A token mint with a
-  `tenant` is a `400`. A request with a verified tenant, from a token or
-  from `VerifiedTenant`, is a `501` on each non-public route. Both name the
-  epic. Neither runs the request unchecked.
 - **The workflow routes write no audit row.** On Postgres, a start, a
   signal, a cancel and the other mutations each write one. On SQLite,
   `GET /admin/audit` lists the token and deny rows. It also lists each
@@ -1390,7 +1410,6 @@ no-op would let an app believe a protection or a feature is on.
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 | `agent_overlay_store`, `cost_deferrable_activities`, `WorkerConfig::with_cost_hold` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
 | `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |
-| `RetentionConfig::tenant_overrides`, `summary` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) and [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946): see [Retention](#retention) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |

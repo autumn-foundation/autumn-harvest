@@ -1168,6 +1168,7 @@ async fn completed_snapshot(rt: &mut SqliteRuntime, key: &str) -> ExecutionId {
                 signal_name: ENTITY_OP_SIGNAL,
                 signal_payload: serde_json::to_value(message).unwrap(),
                 idempotency_key: None,
+                tenant: None,
             })
             .unwrap();
         exec = Some(outcome.exec_id);

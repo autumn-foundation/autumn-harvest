@@ -386,6 +386,30 @@ a warning, and the last good checkpoint stays.
 Postgres applies the same cap to activity results, external completions and
 heartbeats (issue #2225).
 
+### The run tenant (issue #1977)
+
+A run can carry a verified tenant, as on Postgres. Set it with
+`StartOptions::tenant`, or with the `tenant` field of `SignalWithStart` and
+`UpdateWithStart`. Set it only from a verified source, such as a
+tenant-bound credential. Never set it from caller input.
+
+- `validate_tenant` must accept the key. Otherwise the start returns
+  `SqliteError::InvalidTenant` with the Postgres text.
+- A start with a tenant refuses a live or terminal run of its key that has
+  another tenant. It returns `SqliteError::TenantConflict` and writes
+  nothing. A run with no tenant counts as another tenant.
+- A start with no tenant is trusted code. It attaches to a run of any
+  tenant.
+- A tenant start that a debounce, a batch or a throttle would hold returns
+  `SqliteError::InvalidAdmission`. A held start keeps no tenant.
+- Children, continue-as-new successors, retries, resets, forks and reruns
+  copy the tenant.
+- `ActivityContext::run_tenant` reads the tenant of the run.
+  `SqliteRuntime::run_tenant` reads it too.
+
+History never holds the tenant, so replay does not depend on it. An old
+file gains the column on open, and its rows have no tenant.
+
 ### Workflow admission options
 
 The runtime honors each admission option of `#[workflow(...)]`, as Postgres
@@ -922,7 +946,8 @@ cancelled instead. `live` and `live_quiet` run each activity that has no
 override.
 
 **Retention.** A run stays while an open recorded fork has it in its fork
-lineage. A live fork keeps nothing.
+lineage. A live fork keeps nothing. Kept runs do not stall a bounded purge:
+the next call starts past them (see the retention section below).
 
 **Refusals.** Each refusal is `SqliteError::Fork` and writes nothing:
 
@@ -1367,6 +1392,37 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
   run, as after a Postgres retention sweep.
 - The purge frees pages for reuse, so the file stops growing. It does not
   shrink. Run `VACUUM` to shrink it.
+- `PurgePolicy::batch_limit` bounds the batches of one `purge_with` call.
+  A call that stops early names its position in `PurgeReport::next_cursor`.
+  `PurgePolicy::resume_from` starts the next call there, as the Postgres
+  tick starts at its scan cursor. A kept run moves the cursor too, so runs
+  that open recorded forks read cannot fill each call. A complete call
+  clears the cursor, and the next pass starts at the oldest run.
+- `PurgePolicy::tenant_age` sets the age of each run of one tenant, as
+  `RetentionConfig::tenant_overrides` does on Postgres. A tenant age wins
+  over `override_age` and `max_age`. Each tenant age runs its own pass
+  first. A run with no tenant takes the type and global ages.
+
+**The summary tier.** `PurgePolicy::summary` takes the core
+`SummaryPolicy`. A purge with it demotes each removed run into a row of
+`harvest_execution_summaries`, as on Postgres. The transaction of the
+delete writes the row, so a run never goes without its summary. The row
+keeps the identity, the state, the start and close times, the duration, the
+search attributes and the parent of the run. A policy that captures the
+payload also keeps the result and the error, under the core byte caps. An
+offloaded result becomes the `offloaded` marker. A dry run writes no row.
+`PurgeReport::summarized` counts the rows.
+
+- `purge_expired_summaries` removes the rows that closed before the summary
+  age, and records `harvest.retention.summary_deleted` for each type. An
+  unbounded policy keeps every row.
+- `SqliteReader::list_summaries` lists the rows with the Postgres
+  `SummaryQuery`: the filters, the order and the keyset cursor.
+- A file has one residence, so a row has no residence history. Postgres
+  keeps one for a run that a shard rebalance moved.
+- The row copies the run row, which holds plain values on this backend. So
+  a captured result is plain too. The Postgres row copies the encoded
+  column of its run.
 
 **Triage tags and legal holds.** `annotate_workflow` sets, changes or
 clears the `owner`, `severity` and note of a run. It takes the shared
@@ -1409,7 +1465,10 @@ handoff, in every state. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with
 the Postgres text. The cascade erases each terminal child. A child that is not
-terminal, or under an active hold, is a skip, not a failure. One transaction
+terminal, or under an active hold, is a skip, not a failure. A run that only
+a summary keeps is erased too, as on Postgres. The erasure tombstones the
+result and the search attributes of the summary, and keeps the error. The
+cascade reaches a summarized child. One transaction
 holds every gate read and every scrub. `POST /workflows/{id}/erase-payloads`
 serves it on the plugin. The erasure hooks of the core take a Postgres
 connection, so this backend runs none.
@@ -2432,8 +2491,10 @@ implementation does not ship. The silent gaps follow the list.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
-- The synthetic canary, its routes and the summary tier: #2946.
-- Tenants, workflow audit rows and the agent options: #2947.
+- The synthetic canary and its routes: #2946.
+- Workflow audit rows and the agent options: #2947. The runtime keeps the
+  run tenant, the management API binds it, and retention honours the tenant
+  ages.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.

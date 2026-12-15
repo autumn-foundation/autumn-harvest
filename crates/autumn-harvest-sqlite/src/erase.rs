@@ -41,15 +41,47 @@ pub fn gate_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<Era
     .map_err(Into::into)
 }
 
-/// The children of `exec`, in start order.
+/// The children of `exec`: the runs in start order, then the summaries in
+/// start order, as the Postgres `collect_child_ids` reads both.
+///
+/// A terminal child can be purged before its parent. Only its summary then
+/// names its parent, so the cascade of an erasure reads the summaries too.
 pub fn child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<ExecutionId>> {
     let mut stmt = conn.prepare_cached(
         "SELECT exec_id FROM harvest_executions WHERE parent_exec_id = ?1 \
          ORDER BY started_at, rowid",
     )?;
-    let rows = stmt.query_map(params![exec.to_string()], |r| r.get::<_, String>(0))?;
-    rows.map(|id| id?.parse().map_err(|_| SqliteError::corrupt("exec_id")))
+    let runs = stmt.query_map(params![exec.to_string()], |r| r.get::<_, String>(0))?;
+    let mut ids: Vec<String> = runs.collect::<Result<_, _>>()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT exec_id FROM harvest_execution_summaries WHERE parent_exec_id = ?1 \
+         ORDER BY started_at, exec_id",
+    )?;
+    let summaries = stmt.query_map(params![exec.to_string()], |r| r.get::<_, String>(0))?;
+    for id in summaries {
+        let id = id?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.into_iter()
+        .map(|id| id.parse().map_err(|_| SqliteError::corrupt("exec_id")))
         .collect()
+}
+
+/// Tombstone the result and the search attributes of the summary of
+/// `exec`, as the Postgres `erase_execution_summary` does. The error text
+/// stays, as it does on the run row. Returns `false` when `exec` has no
+/// summary.
+pub fn scrub_summary(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
+    let tombstone = tombstone_text();
+    let updated = conn
+        .prepare_cached(
+            "UPDATE harvest_execution_summaries SET result = ?2, search_attrs = ?2 \
+             WHERE exec_id = ?1",
+        )?
+        .execute(params![exec.to_string(), tombstone])?;
+    Ok(updated > 0)
 }
 
 /// Tombstone each payload field of the stored events of `exec`. Returns

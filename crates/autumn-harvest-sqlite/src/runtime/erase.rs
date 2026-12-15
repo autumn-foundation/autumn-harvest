@@ -9,6 +9,10 @@
 //! It tombstones the input of each external activity handoff too. It
 //! deletes the log lines and the cost ledger rows.
 //!
+//! A purge with a summary policy keeps only a summary of a run. An erasure
+//! of that run tombstones the result and the search attributes of the
+//! summary, as on Postgres. The cascade reaches a summarized child too.
+//!
 //! The gate refuses a run that is not terminal, and a run under an active
 //! legal hold. The cascade then erases each terminal child. A child that is
 //! not terminal, or under an active hold, is a skip, not a failure.
@@ -48,12 +52,19 @@ impl SqliteRuntime {
     ) -> SqliteResult<EraseOutcome> {
         let now = (self.now_fn)();
         let tx = self.conn.transaction()?;
-        let gate = stored::gate_row(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
-        if let Some(refusal) = gate.refusal(&exec, now) {
-            return Err(SqliteError::EraseRefused(refusal));
-        }
         let mut visited = HashSet::from([exec]);
-        let outcome = scrub_node(&tx, exec, now, &mut visited)?;
+        let outcome = match stored::gate_row(&tx, exec)? {
+            Some(gate) => {
+                if let Some(refusal) = gate.refusal(&exec, now) {
+                    return Err(SqliteError::EraseRefused(refusal));
+                }
+                scrub_node(&tx, exec, now, &mut visited)?
+            }
+            // A purge with a summary policy keeps only a summary of the run.
+            // An id with no run and no summary is unknown, as on Postgres.
+            None => summary_only_node(&tx, exec, now, &mut visited)?
+                .ok_or(SqliteError::ExecutionNotFound(exec))?,
+        };
         tx.commit()?;
         // The cache holds the events from before the scrub.
         for erased in visited {
@@ -79,14 +90,16 @@ fn scrub_node(
     let logs_deleted = stored::delete_logs(conn, exec)?;
     let ledger_rows_deleted = stored::delete_ledger(conn, exec)?;
     let entity_states_scrubbed = stored::scrub_entity_state(conn, exec)?;
+    // A run and its summary do not exist together. The scrub is harmless and
+    // idempotent, as on Postgres.
+    let summary_scrubbed = stored::scrub_summary(conn, exec)?;
     let (children, skipped_children, failures) = cascade(conn, exec, now, visited)?;
     Ok(EraseOutcome {
         execution_id: exec.to_string(),
         events_scrubbed,
         fields_tombstoned,
         execution_row_scrubbed: true,
-        // This backend keeps no execution summary.
-        summary_scrubbed: false,
+        summary_scrubbed,
         signals_scrubbed,
         logs_deleted,
         // This backend keeps no durable stream chunk.
@@ -104,6 +117,45 @@ fn scrub_node(
         prior_residences: Vec::new(),
         retired_residences: Vec::new(),
     })
+}
+
+/// Scrub the summary of a purged run, then cascade to its children, as the
+/// Postgres `erase_summary_only_node` does.
+///
+/// The purge removed every other row of the run, so only the summary holds
+/// its data. Returns `None` when `exec` has no summary and no child.
+fn summary_only_node(
+    conn: &Connection,
+    exec: ExecutionId,
+    now: Timestamp,
+    visited: &mut HashSet<ExecutionId>,
+) -> SqliteResult<Option<EraseOutcome>> {
+    let summary_scrubbed = stored::scrub_summary(conn, exec)?;
+    let (children, skipped_children, failures) = cascade(conn, exec, now, visited)?;
+    if !summary_scrubbed && children.is_empty() && skipped_children.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(EraseOutcome {
+        execution_id: exec.to_string(),
+        events_scrubbed: 0,
+        fields_tombstoned: 0,
+        execution_row_scrubbed: false,
+        summary_scrubbed,
+        signals_scrubbed: 0,
+        // The purge removed the log lines, the ledger rows and the entity
+        // state of the run.
+        logs_deleted: 0,
+        stream_chunks_deleted: 0,
+        ledger_rows_deleted: 0,
+        entity_states_scrubbed: 0,
+        completion_deliveries_scrubbed: 0,
+        dead_letters_scrubbed: 0,
+        children,
+        skipped_children,
+        failures,
+        prior_residences: Vec::new(),
+        retired_residences: Vec::new(),
+    }))
 }
 
 /// The cascade of one run: the erased children, the skipped children and
@@ -129,6 +181,8 @@ fn cascade(
             continue;
         }
         let Some(gate) = stored::gate_row(conn, child)? else {
+            // A purged child keeps only its summary.
+            children.extend(summary_only_node(conn, child, now, visited)?);
             continue;
         };
         if let Some(skip) = gate.child_skip(&child, now) {

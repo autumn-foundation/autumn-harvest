@@ -81,6 +81,7 @@ fn request(
         update_input: json!(1),
         update_id,
         idempotency_key: None,
+        tenant: None,
     }
 }
 

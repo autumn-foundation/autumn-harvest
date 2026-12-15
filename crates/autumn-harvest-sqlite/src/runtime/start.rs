@@ -154,10 +154,12 @@ impl SqliteRuntime {
             reuse_policy,
             memo,
             search_attributes,
+            tenant,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
+            tenant: tenant.as_deref(),
         };
         self.start_workflow_with_policy_inner(
             workflow_name,
@@ -274,7 +276,8 @@ impl SqliteRuntime {
             self.seal_key_if_overdue(workflow_name, id)?;
         }
         let now = (self.now_fn)().as_millisecond();
-        let config = self.start_config(workflow_name, now)?;
+        let mut config = self.start_config(workflow_name, now)?;
+        config.tenant = fields.tenant.map(str::to_owned);
         let tx = self.conn.transaction()?;
         let outcome = start_in_tx(
             &tx,
@@ -328,9 +331,11 @@ impl SqliteRuntime {
     }
 }
 
-/// The checks of the options of a start: primitive search attributes, and a
-/// memo within the global input cap and the depth cap.
+/// The checks of the options of a start. Each search attribute is a
+/// primitive. A memo is within the global input cap and the depth cap. A
+/// tenant is valid.
 pub(super) fn check_options(options: &StartOptions) -> SqliteResult<()> {
+    check_tenant(options.tenant.as_deref())?;
     for (key, value) in &options.search_attributes {
         if value.is_object() || value.is_array() {
             return Err(SqliteError::InvalidSearchAttribute(format!(
@@ -352,4 +357,16 @@ pub(super) fn check_options(options: &StartOptions) -> SqliteResult<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse a tenant that [`validate_tenant`](autumn_harvest::tenant::validate_tenant)
+/// rejects, with the text of the Postgres `HarvestError::Config` (issue
+/// #1977).
+pub(super) fn check_tenant(tenant: Option<&str>) -> SqliteResult<()> {
+    match tenant.map(autumn_harvest::tenant::validate_tenant) {
+        Some(Err(error)) => Err(SqliteError::InvalidTenant(format!(
+            "invalid tenant: {error}"
+        ))),
+        _ => Ok(()),
+    }
 }

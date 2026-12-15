@@ -41,7 +41,7 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart,
+    Admission, AdmittedUpdate, PurgeCursor, PurgePolicy, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
     UpdateWithStart, UpdateWithStartOutcome,
 };
@@ -262,6 +262,9 @@ pub struct Retention {
     status: Mutex<RetentionStatus>,
     /// The pass in progress, if any.
     pass: Mutex<Option<(Instant, RetentionTickResult)>>,
+    /// Where the next purge step starts, as the Postgres scan cursor of a
+    /// shard. A pass that reaches its end clears it.
+    cursor: Mutex<Option<PurgeCursor>>,
     /// Set by run-now. The driver takes it on its next turn.
     requested: AtomicBool,
     /// Where the orphan sweep stopped, and whether it is off.
@@ -297,6 +300,7 @@ impl Retention {
                 per_shard: vec![RetentionTickResult::default()],
             }),
             pass: Mutex::new(None),
+            cursor: Mutex::new(None),
             requested: AtomicBool::new(false),
             orphans: Mutex::new(OrphanSweepState::default()),
             sweeps_orphans,
@@ -331,10 +335,31 @@ impl Retention {
 
     /// Whether the driver runs a pass on its own.
     ///
-    /// An orphan grace alone makes it periodic. The Postgres loop sweeps the
-    /// orphaned blobs on each tick, with or without a history age.
-    const fn periodic(&self) -> bool {
-        self.policy.is_some() || (self.sweeps_orphans && self.config.payload_orphan_sweep_active())
+    /// An orphan grace alone makes it periodic. So does a summary GC. The
+    /// Postgres loop runs each of them on each tick, with or without a
+    /// history age.
+    fn periodic(&self) -> bool {
+        self.policy.is_some()
+            || (self.sweeps_orphans && self.config.payload_orphan_sweep_active())
+            || self.collects_summaries()
+    }
+
+    /// Whether a pass runs the summary GC. A dry run removes nothing, so it
+    /// runs no GC, as on Postgres. An unbounded summary age keeps each row.
+    fn collects_summaries(&self) -> bool {
+        self.config.summary_gc_active() && !self.config.dry_run
+    }
+
+    /// Remove the summaries past the summary age, as the Postgres loop does
+    /// once per tick. A failure is logged and changes no tick count, as on
+    /// Postgres. The runtime records the deletion counter.
+    fn collect_summaries(&self, runtime: &mut SqliteRuntime) {
+        let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
+            return;
+        };
+        if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
+            tracing::warn!(%error, "harvest-sqlite execution-summary GC failed");
+        }
     }
 
     /// Run one step of the pass. Returns `true` while more remains.
@@ -342,6 +367,12 @@ impl Retention {
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
     /// step only, so its count is a lower bound on a large backlog.
+    /// The next dry pass starts where that step stopped, as the next Postgres
+    /// tick does.
+    ///
+    /// Each step starts where the step before stopped. Runs that an open
+    /// recorded fork reads can fill a whole step. A step that started at
+    /// the oldest run each time could then read them forever.
     ///
     /// Each step deletes the blobs that its purge released, as the Postgres
     /// pass does after each delete. The last step of a pass then runs the
@@ -363,12 +394,18 @@ impl Retention {
             });
         let more = match &self.policy {
             None => false,
-            Some(policy) => match runtime.purge_with(policy) {
-                Ok(report) => {
+            Some(policy) => match runtime.purge_with(&self.resumed(policy)) {
+                Ok(mut report) => {
+                    // A failed step keeps the cursor, as a failed Postgres
+                    // tick does.
+                    *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
+                        report.next_cursor.take();
                     release(runtime, &report.released_blobs).await;
                     let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
                     tick.candidate_count = tick.candidate_count.saturating_add(removed);
                     tick.deleted_count = tick.deleted_count.saturating_add(removed);
+                    let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
+                    tick.summarized_count = tick.summarized_count.saturating_add(summarized);
                     for (workflow, count) in report.by_workflow {
                         *tick.deleted_by_workflow.entry(workflow).or_default() += count;
                     }
@@ -382,6 +419,7 @@ impl Retention {
             },
         };
         if !more {
+            self.collect_summaries(runtime);
             self.sweep_orphans(runtime, stop).await;
         }
         tick.duration_ms = started.elapsed().as_millis();
@@ -398,6 +436,16 @@ impl Retention {
 }
 
 impl Retention {
+    /// `policy` from the cursor of the step before.
+    fn resumed(&self, policy: &PurgePolicy) -> PurgePolicy {
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        policy.clone().resume_from(cursor)
+    }
+
     /// Record the last finished pass as the Postgres retention loop does.
     ///
     /// A failed pass records nothing. A dry run records its tick but no
@@ -457,18 +505,29 @@ async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
 
 /// The purge policy of `config`, or `None` when it sets no age.
 ///
-/// The ages are the Postgres ones: `max_age_secs` and the per-type
-/// `overrides`. The build refuses the fields that SQLite cannot honour.
+/// The ages are the Postgres ones: `max_age_secs`, the per-type `overrides`
+/// and the per-tenant `tenant_overrides`. A tenant age alone turns the purge
+/// on, as on Postgres. A summary policy demotes each purged run into a
+/// summary row.
 pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
-    if config.max_age_secs.is_none() && config.overrides.is_empty() {
+    if config.max_age_secs.is_none()
+        && config.overrides.is_empty()
+        && config.tenant_overrides.is_empty()
+    {
         return None;
     }
     let mut policy = PurgePolicy::new().dry_run(config.dry_run);
+    if let Some(summary) = config.summary {
+        policy = policy.summary(summary);
+    }
     if let Some(secs) = config.max_age_secs {
         policy = policy.max_age(Duration::from_secs(secs));
     }
     for (workflow, secs) in &config.overrides {
         policy = policy.override_age(workflow.clone(), Duration::from_secs(*secs));
+    }
+    for (tenant, secs) in &config.tenant_overrides {
+        policy = policy.tenant_age(tenant.clone(), Duration::from_secs(*secs));
     }
     Some(policy)
 }
@@ -1146,6 +1205,7 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                     update_input: request.update_input,
                     update_id: request.update_id,
                     idempotency_key: request.idempotency_key.as_deref(),
+                    tenant: None,
                 })
                 .await;
             let _ = reply.send(outcome);
@@ -1316,6 +1376,7 @@ fn signal_with_start(
         signal_name: &request.signal_name,
         signal_payload: request.signal_payload,
         idempotency_key: request.idempotency_key.as_deref(),
+        tenant: None,
     })?;
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }
@@ -1780,6 +1841,76 @@ mod tests {
             "one step ends the pass"
         );
         assert_eq!(store.keys(), ["young"]);
+    }
+
+    /// Ends at once.
+    #[workflow]
+    async fn done(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        let _ = ctx;
+        Ok(n)
+    }
+
+    /// A completed run of `done` that an open recorded fork reads.
+    async fn pinned_run(runtime: &mut SqliteRuntime, n: i64) -> ExecutionId {
+        let source = runtime
+            .start_workflow("done", serde_json::json!(n))
+            .unwrap();
+        runtime.run_until_blocked(source).await.unwrap();
+        let request = autumn_harvest::fork_plan::WorkflowForkRequest {
+            reason: "what-if".to_owned(),
+            operator_id: "tester".to_owned(),
+            ..autumn_harvest::fork_plan::WorkflowForkRequest::default()
+        };
+        runtime.fork(source, request).unwrap();
+        source
+    }
+
+    /// Runs steps until a pass ends. Returns the number of steps.
+    async fn steps_of_one_pass(retention: &Retention, runtime: &mut SqliteRuntime) -> u32 {
+        let mut steps = 1;
+        while retention.step(runtime, &CancellationToken::new()).await {
+            steps += 1;
+            assert!(steps <= 4, "the pass ends past the pinned runs");
+        }
+        steps
+    }
+
+    /// More pinned runs than one step reads do not hold the driver in its
+    /// purge loop. Each step starts where the step before stopped.
+    #[tokio::test]
+    async fn a_retention_pass_moves_past_pinned_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![done_info()],
+            retention: RetentionConfig {
+                max_age_secs: Some(0),
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let mut retention = Retention::new(&registry.retention);
+        retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
+        let total = i64::from(autumn_harvest_sqlite::PURGE_BATCH) + 1;
+        for n in 0..total {
+            pinned_run(&mut runtime, n).await;
+        }
+        let free = runtime
+            .start_workflow("done", serde_json::json!(-1))
+            .unwrap();
+        runtime.run_until_blocked(free).await.unwrap();
+
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 1);
+        assert!(matches!(
+            runtime.describe(free),
+            Err(SqliteError::ExecutionNotFound(_))
+        ));
+
+        // Only pinned runs are left. A new pass still ends.
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 0);
     }
 
     /// A tenant file of a fleet app runs no orphan sweep. The control file

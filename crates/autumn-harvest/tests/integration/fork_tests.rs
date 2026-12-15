@@ -2686,16 +2686,12 @@ async fn aged_source(url: &str, pool: &DbPool, label: &str) -> (ExecutionId, Str
     (source, queue)
 }
 
-/// Run one retention tick that deletes only the old runs of `tenant`.
+/// A retention config that deletes only the old runs of `tenant`.
 ///
-/// Every pass that reads other rows is off, so the tick is safe on a shared
+/// Every pass that reads other rows is off, so a tick is safe on a shared
 /// database.
-async fn retention_tick(
-    pool: &DbPool,
-    tenant: &str,
-    archiver: Option<Arc<dyn autumn_harvest::HistoryArchiver>>,
-) -> autumn_harvest::retention::RetentionTickResult {
-    let config = autumn_harvest::retention::RetentionConfig {
+fn tenant_retention(tenant: &str) -> autumn_harvest::retention::RetentionConfig {
+    autumn_harvest::retention::RetentionConfig {
         max_age_secs: None,
         audit_retention_days: 0,
         schedule_decision_retention_days: 0,
@@ -2707,10 +2703,18 @@ async fn retention_tick(
         ..autumn_harvest::retention::RetentionConfig::default()
     }
     .without_rate_limit_bucket_gc()
-    .with_tenant_override(tenant, RETENTION_AGE);
+    .with_tenant_override(tenant, RETENTION_AGE)
+}
+
+/// Run one retention tick under [`tenant_retention`].
+async fn retention_tick(
+    pool: &DbPool,
+    tenant: &str,
+    archiver: Option<Arc<dyn autumn_harvest::HistoryArchiver>>,
+) -> autumn_harvest::retention::RetentionTickResult {
     let runtime = autumn_harvest::retention::RetentionRuntime::spawn(
         autumn_harvest::shard::ShardedDbPool::single(pool.clone()),
-        config,
+        tenant_retention(tenant),
         Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         archiver,
         None,
@@ -2799,6 +2803,73 @@ async fn retention_keeps_the_source_of_a_running_recorded_fork() {
         "a kept source is not archived"
     );
     assert_deleted_once_closed(&url, &pool, &tenant, source, &[forked]).await;
+}
+
+/// Pinned sources fill a whole tick, and newer runs wait behind them. The
+/// tick keeps its scan cursor, so the next tick starts past the pinned rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_moves_past_more_pinned_sources_than_one_tick_reads() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let pool = build_test_pool(&url);
+    let tenant = unique("cursor");
+    let mut conn = connect(&url).await;
+    let mut pinned = Vec::new();
+    for n in 0..3 {
+        let queue = unique(&format!("cursor-pin-{n}"));
+        let source = completed_source(&url, &pool, &queue, &queue).await;
+        age_into_tenant(&mut conn, source, &tenant).await;
+        fork(&url, source, request(ForkEffects::Recorded)).await;
+        pinned.push(source);
+    }
+    let mut free = Vec::new();
+    for n in 0..2 {
+        let queue = unique(&format!("cursor-free-{n}"));
+        let source = completed_source(&url, &pool, &queue, &queue).await;
+        age_into_tenant(&mut conn, source, &tenant).await;
+        free.push(source);
+    }
+
+    // Each tick reads two candidates, fewer than the pinned sources.
+    let config = autumn_harvest::retention::RetentionConfig {
+        batch_size: 2,
+        ..tenant_retention(&tenant)
+    };
+    let runtime = autumn_harvest::retention::RetentionRuntime::spawn(
+        autumn_harvest::shard::ShardedDbPool::single(pool.clone()),
+        config,
+        Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+        None,
+        None,
+    )
+    .expect("a tenant override turns retention on");
+    let mut last = None;
+    for _ in 0..4 {
+        runtime.run_now();
+        let mut ran = None;
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ran = runtime
+                .monitor()
+                .snapshot()
+                .per_shard
+                .into_iter()
+                .find(|tick| tick.shard == 0 && tick.ran_at.is_some() && tick.ran_at != last);
+            if ran.is_some() {
+                break;
+            }
+        }
+        let tick = ran.expect("the retention tick reports in time");
+        assert_eq!(tick.last_error, None, "the retention tick must not fail");
+        last = tick.ran_at;
+    }
+    runtime.shutdown();
+
+    for source in free {
+        assert!(!exists(&mut conn, source).await, "no fork reads it");
+    }
+    for source in pinned {
+        assert!(exists(&mut conn, source).await, "a fork reads it");
+    }
 }
 
 /// Issue #2122 AC2: the source is a candidate again once each recorded fork

@@ -4,7 +4,7 @@
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_executions"]
+tables = ["harvest_execution_summaries", "harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
 
@@ -77,5 +77,13 @@ driver = "per_request"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_signals"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_summary"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_execution_summaries"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"

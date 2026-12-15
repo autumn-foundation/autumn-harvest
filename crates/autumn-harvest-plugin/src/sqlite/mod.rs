@@ -59,6 +59,7 @@ mod rate_limits;
 mod reads;
 mod replica;
 mod reset;
+mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
@@ -86,6 +87,7 @@ pub use handle::{HarvestSqlite, HarvestSqliteError};
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
+pub(crate) use run_tenants::RunTenants;
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
@@ -371,6 +373,12 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         ..auth
     };
     let handles = Handles::default();
+    // The tenant binding layer reads the run tenant from the file of the
+    // verified tenant (issue #1977).
+    api_state.install_sqlite_run_tenants(RunTenants::new(
+        Arc::clone(&handles.control),
+        Arc::clone(&handles.fleet),
+    ));
 
     // The trigger routes are app-level routes, as on Postgres. Each one
     // reaches the handle through `api_state` (issue #2471).
@@ -447,8 +455,6 @@ fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> Ha
     api_state.set_sqlite_backend();
     api_state.set_allow_unauthenticated_mutations(allow_unauthenticated_mutations);
     api_state.set_admin_auth_boundary(boundary);
-    // The SQLite store keeps no run tenant, so tenant binding fails closed.
-    api_state.set_no_run_tenants();
     api_state
 }
 
@@ -600,15 +606,24 @@ impl OptionCheck {
 }
 
 /// The checks of the options that live on the builder.
+///
+/// No retention field is refused (issues #2471 and #1977). The driver
+/// honours `max_age_secs`, `overrides`, `tenant_overrides`, `dry_run`,
+/// `summary` and `tick_interval_secs`. The audit store honours
+/// `audit_retention_days`.
+///
+/// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
+/// of the builder after each pass, as the Postgres retention loop does.
+///
+/// The other retention fields tune Postgres machinery, such as partitions
+/// and the task-queue janitor. They change nothing here.
 pub(crate) fn builder_checks(builder: &HarvestBuilder) -> Vec<OptionCheck> {
-    let mut checks = retention_checks(builder.retention_config());
     // The SQLite worker reads no cost hold, so a held type would run.
-    checks.push(OptionCheck::new(
+    vec![OptionCheck::new(
         "WorkerConfig::with_cost_hold",
         2947,
         builder.worker_config().cost_hold.is_some(),
-    ));
-    checks
+    )]
 }
 
 /// The options set on the builder that have no SQLite port.
@@ -657,31 +672,6 @@ const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfi
     } else {
         config.audit_retention_days
     }
-}
-
-/// The retention fields that this backend cannot honour (issue #2471).
-///
-/// The driver honours `max_age_secs`, `overrides`, `dry_run` and
-/// `tick_interval_secs`. The audit store honours `audit_retention_days`.
-/// These fields need a store that SQLite does not have:
-///
-/// - `tenant_overrides`: no SQLite run has a tenant.
-/// - `summary`: no summary table, so a purge would lose the run.
-///
-/// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
-/// of the builder after each pass, as the Postgres retention loop does.
-///
-/// The other fields tune Postgres machinery, such as partitions and the
-/// task-queue janitor. They change nothing here.
-fn retention_checks(config: &autumn_harvest::retention::RetentionConfig) -> Vec<OptionCheck> {
-    vec![
-        OptionCheck::new(
-            "RetentionConfig::tenant_overrides",
-            2947,
-            !config.tenant_overrides.is_empty(),
-        ),
-        OptionCheck::new("RetentionConfig::summary", 2946, config.summary.is_some()),
-    ]
 }
 
 /// The panic message for a refused option, or `None` when there is none.
@@ -1654,10 +1644,10 @@ mod tests {
         assert!(!sqlite_scheduler(Some(false)));
     }
 
-    /// A run purge is honoured now (issue #2471). Only the fields with no
-    /// SQLite store are refused.
+    /// A run purge is honoured (issue #2471). The tenant overrides are
+    /// honoured too, because each SQLite run keeps its tenant (issue #1977).
     #[test]
-    fn a_run_purge_is_honoured_and_its_storeless_fields_are_refused() {
+    fn a_run_purge_and_its_tenant_overrides_are_honoured() {
         use autumn_harvest::retention::{RetentionConfig, SummaryPolicy};
         let config = RetentionConfig {
             max_age_secs: Some(60),
@@ -1676,25 +1666,26 @@ mod tests {
         let builder = HarvestBuilder::default().retention(swept);
         assert_eq!(builder_refusals(&builder), []);
 
-        let storeless = RetentionConfig {
+        // The summary tier demotes each purged run into a summary row.
+        let summarized = RetentionConfig {
+            summary: Some(SummaryPolicy::for_days(7).with_payload_capture()),
+            ..config.clone()
+        };
+        let builder = HarvestBuilder::default().retention(summarized);
+        assert_eq!(builder_refusals(&builder), []);
+
+        let tenanted = RetentionConfig {
             tenant_overrides: [("acme".to_owned(), 30)].into(),
-            summary: Some(SummaryPolicy::for_days(7)),
             ..config
         };
-        let builder = HarvestBuilder::default().retention(storeless);
-        assert_eq!(
-            builder_refusals(&builder),
-            [
-                ("RetentionConfig::tenant_overrides", 2947),
-                ("RetentionConfig::summary", 2946),
-            ]
-        );
+        let builder = HarvestBuilder::default().retention(tenanted);
+        assert_eq!(builder_refusals(&builder), []);
     }
 
     /// The driver maps the Postgres ages and the dry run (issue #2471).
     #[test]
     fn the_purge_policy_takes_the_postgres_ages() {
-        use autumn_harvest::retention::RetentionConfig;
+        use autumn_harvest::retention::{RetentionConfig, SummaryPolicy};
         assert!(driver::purge_policy(&RetentionConfig::default()).is_none());
         let config = RetentionConfig {
             max_age_secs: Some(60),
@@ -1709,10 +1700,30 @@ mod tests {
             Some(&Duration::from_secs(30))
         );
         assert!(policy.dry_run);
+        assert_eq!(policy.summary, None);
+        let summarized = RetentionConfig {
+            summary: Some(SummaryPolicy::unbounded()),
+            ..config.clone()
+        };
+        assert_eq!(
+            driver::purge_policy(&summarized).unwrap().summary,
+            Some(SummaryPolicy::unbounded())
+        );
         let only = RetentionConfig {
             overrides: [("greet".to_owned(), 30)].into(),
             ..RetentionConfig::default()
         };
         assert_eq!(driver::purge_policy(&only).unwrap().max_age, None);
+        // A tenant override alone turns retention on, as on Postgres.
+        let tenant_only = RetentionConfig {
+            tenant_overrides: [("acme".to_owned(), 45)].into(),
+            ..RetentionConfig::default()
+        };
+        let policy = driver::purge_policy(&tenant_only).expect("a tenant age is set");
+        assert_eq!(
+            policy.tenant_overrides.get("acme"),
+            Some(&Duration::from_secs(45))
+        );
+        assert_eq!(policy.max_age, None);
     }
 }

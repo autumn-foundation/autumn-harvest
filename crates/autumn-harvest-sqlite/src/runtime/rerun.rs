@@ -226,6 +226,7 @@ impl SqliteRuntime {
                 fields: RunFields {
                     memo: memo.as_ref(),
                     search_attrs: search_attrs.as_ref(),
+                    tenant: None,
                 },
                 input_check: None,
                 admission,

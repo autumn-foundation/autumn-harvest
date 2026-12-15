@@ -32,6 +32,9 @@ mod wire_parity;
 #[path = "sqlite_plugin/read_parity.rs"]
 mod read_parity;
 
+#[path = "sqlite_plugin/summary_parity.rs"]
+mod summary_parity;
+
 #[path = "support/token_contract.rs"]
 mod token_contract;
 
@@ -117,6 +120,9 @@ mod codec_rotation_parity;
 
 #[path = "sqlite_plugin/observability_parity.rs"]
 mod observability_parity;
+
+#[path = "sqlite_plugin/tenant_parity.rs"]
+mod tenant_parity;
 
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]

@@ -546,6 +546,7 @@ async fn an_update_with_start_records_its_start_once() {
             update_input: json!(2),
             update_id: UpdateId::new(),
             idempotency_key: None,
+            tenant: None,
         })
         .await
         .unwrap();
@@ -655,6 +656,7 @@ async fn a_signal_with_start_records_its_start_once() {
         signal_name: "go",
         signal_payload: json!(null),
         idempotency_key: None,
+        tenant: None,
     };
     let first = f.rt.signal_with_start(request()).unwrap();
     assert!(first.started_fresh);

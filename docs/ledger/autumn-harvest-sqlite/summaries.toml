@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/summaries.rs`. See `docs/ledger/README.md`.
+
+["demote"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_execution_summaries", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/summaries.md"
+
+["list"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/summaries.md"
+
+["purge_expired"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/summaries.md"

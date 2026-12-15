@@ -615,6 +615,9 @@ pub struct RunOwner<'a> {
     pub workflow_id: &'a str,
     /// The run's workflow type, the `#[workflow]` fn name.
     pub workflow_type: &'a str,
+    /// The verified tenant of the run (issue #1977). `ActivityContext::run_tenant`
+    /// reads it. `None` = no tenant.
+    pub tenant: Option<&'a str>,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
     /// The worker that hosts the sessions of the run.
@@ -683,6 +686,7 @@ fn activity_context(
         tx,
         task.heartbeat_details.clone(),
     )
+    .with_embedded_run_tenant(owner.tenant.map(str::to_owned))
     .with_queue_name(task.queue.clone())
     .with_task_id(task_id)
     .with_deadline(attempt_deadline(
@@ -2812,6 +2816,7 @@ mod tests {
         super::RunOwner {
             workflow_id: "wf-test",
             workflow_type: "test_workflow",
+            tenant: None,
             state: &TEST_STATE,
             sessions: crate::session::SessionHost {
                 worker_id: "worker-test",

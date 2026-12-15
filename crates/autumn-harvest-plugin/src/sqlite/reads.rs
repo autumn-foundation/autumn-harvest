@@ -24,8 +24,12 @@ use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::history_export::HistoryPayloadPolicy;
+use autumn_harvest::models::ExecutionSummary;
+use autumn_harvest::retention::SummaryQuery;
 use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
-use autumn_harvest_sqlite::{ChildRun, CountFilter, ExecutionDescription, LogFilter, SqliteReader};
+use autumn_harvest_sqlite::{
+    ChildRun, CountFilter, ExecutionDescription, LogFilter, SqliteReader, SummaryRow,
+};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
@@ -160,17 +164,76 @@ pub(super) async fn count(
 
 /// `GET /workflows/summaries` (issue #752).
 ///
-/// This backend never demotes a run to a summary. A purge removes the whole
-/// run (issue #2031). So the page is always empty, after the filters pass
-/// the Postgres checks.
+/// The filters, the order and the cursor are the Postgres ones. The read
+/// asks for one row past the page, as each Postgres shard does. That row
+/// only says that a next page exists.
 pub(super) async fn summaries(
+    State(state): State<ApiState>,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<api::SummaryListPage>, AutumnError> {
-    api::parse_summary_filters(&decode(raw.as_deref())?)?;
+    let filters = api::parse_summary_filters(&decode(raw.as_deref())?)?;
+    let query = SummaryQuery {
+        workflow_name: filters.workflow_name.clone(),
+        workflow_id: filters.workflow_id.clone(),
+        states: filters.states.clone(),
+        completed_after: filters.completed_after,
+        completed_before: filters.completed_before,
+        search_attrs: filters.search_attrs.clone(),
+        cursor: filters.cursor,
+        ascending: filters.order == api::WorkflowSortOrder::Asc,
+    };
+    let probe = u32::try_from(filters.limit.saturating_add(1)).unwrap_or(u32::MAX);
+    let mut rows = state
+        .handle()?
+        .read(move |reader| reader.list_summaries(&query, probe))
+        .await
+        .map_err(map_error)?;
+    let limit = usize::try_from(filters.limit).unwrap_or(usize::MAX);
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let summaries = rows
+        .into_iter()
+        .map(|row| {
+            Ok(api::SummaryListItem {
+                summary: execution_summary(row)?,
+                summarized: true,
+                history_available: false,
+            })
+        })
+        .collect::<Result<Vec<_>, AutumnError>>()?;
+    let next_cursor = more.then(|| summaries.last()).flatten().map(|last| {
+        api::encode_workflow_list_cursor_raw(&last.summary.completed_at, &last.summary.execution_id)
+    });
     Ok(Json(api::SummaryListPage {
-        summaries: Vec::new(),
-        next_cursor: None,
+        summaries,
+        next_cursor,
     }))
+}
+
+/// A stored summary in the Postgres shape, on shard 0. A file has one
+/// residence, so no summary names an earlier shard.
+fn execution_summary(row: SummaryRow) -> Result<ExecutionSummary, AutumnError> {
+    let id = |text: &str| {
+        uuid::Uuid::parse_str(text).map_err(|_| {
+            AutumnError::internal_server_error_msg(format!("summary id '{text}' is not a uuid"))
+        })
+    };
+    Ok(ExecutionSummary {
+        execution_id: id(&row.exec_id)?,
+        workflow_name: row.workflow_name,
+        workflow_id: row.workflow_id,
+        state: row.state,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        duration_ms: row.duration_ms,
+        shard_id: SHARD,
+        search_attrs: row.search_attrs,
+        result: row.result,
+        error: row.error,
+        parent_id: row.parent_exec_id.as_deref().map(id).transpose()?,
+        summarized_at: row.summarized_at,
+        migrated_from_shards: None,
+    })
 }
 
 // ── Registered workflows ────────────────────────────────────────────────────

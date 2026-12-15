@@ -183,7 +183,9 @@ A complete, runnable version is in
   schedule with their origin and slot. `backfill_schedule` starts the runs
   of planned past slots, as the Postgres backfill route does.
   `purge_terminal(older_than)`
-  removes old terminal runs and keeps live ones. Two triggers keep
+  removes old terminal runs and keeps live ones. A `PurgePolicy` with a
+  summary policy demotes each removed run into a summary row, as on
+  Postgres. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue
   #1817. They refuse each `UPDATE` that no sanctioned writer makes, and an
   `INSERT OR REPLACE`. The guard has two sanctioned writers.
