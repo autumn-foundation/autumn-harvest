@@ -260,7 +260,7 @@ Classification rule:
 | `wasm_store` | diesel, advisory-lock, raw-pg-sql, raw-sql | (b) | Content-hash upsert; advisory lock subsumed. |
 | `worker` | diesel, skip-locked, row-lock, advisory-lock, listen/notify, raw-pg-sql, raw-sql | (c) | The dispatch loop; wakeups and persistence are interleaved. |
 | `workers` | diesel, interval-sql, raw-pg-sql, raw-sql | (b) | Fleet registry rows, but the sticky-lease filter embeds `NOW()` and the capability-miss fleet lookup adds an `INTERVAL` liveness window plus a `queues @> to_jsonb($2::text)` containment test. SQLite: `CURRENT_TIMESTAMP`/epoch ms; JSON1 `EXISTS (SELECT 1 FROM json_each(queues) …)` for the containment. |
-| `write_ledger` | diesel, raw-sql, row-lock | (b) | The opt-in write ledger of agent writes (issue #3072, epic #2972). The export claim takes the cursor row `FOR UPDATE` and stamps a dense seq and a keyed chain, as `audit_chain` does. The single write lock subsumes the row lock. The SQLite twin ships in `autumn-harvest-sqlite`: `write_ledger.rs` and `write_ledger_export.rs`. |
+| `write_ledger` | advisory-lock, diesel, raw-sql, row-lock | (b) | The opt-in write ledger of agent writes (issue #3072, epic #2972). The export claim takes the cursor row `FOR UPDATE` and stamps a dense seq and a keyed chain, as `audit_chain` does. The cursor provisioning takes a database-wide advisory lock, so two shards never both create a cursor. The single write lock subsumes both locks. The SQLite twin ships in `autumn-harvest-sqlite`: `write_ledger.rs` and `write_ledger_export.rs`. |
 
 The shape matters more than the totals. The (a) column is genuinely
 mechanical CRUD. The (b) column is dominated by **pessimistic row locking**:
