@@ -458,6 +458,16 @@ failed row for a malformed id or an unknown run. Tests: `cost_hold` in the
 SQLite suite, and `audit_parity` and the cost hold tests in the SQLite plugin
 suite.
 
+**Start and signal audit rows on SQLite (issue #2947).** A start, a signal,
+a by-id signal, a signal-with-start and an update-with-start on the SQLite
+plugin wrote no audit row. Now each writes the Postgres row, with the same
+action, status, target, route, summary, shard and key. A succeeded start
+names its run, or the business id of a held start. A by-id signal writes the
+row of the execution route, and a key with no run a failed row on the by-id
+route. A DAG on a workflow start route now answers the Postgres `400` and
+writes its failed row. Tests: `audit_parity` and
+`a_workflow_route_refuses_a_dag_and_audits_it` in the SQLite plugin suite.
+
 **Agent profile and sampling policy routes on SQLite (issue #2947).** The
 SQLite plugin used to refuse `agent_overlay_store` and answer `501` on the
 agent profile, refine policy and sampling policy routes. Now its control

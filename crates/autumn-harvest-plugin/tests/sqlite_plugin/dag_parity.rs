@@ -385,3 +385,56 @@ async fn the_mcp_start_tool_triggers_the_dag() {
     let run = super::wait_completed(&client, exec).await;
     assert_eq!(run["input"], json!({ "day": 2 }));
 }
+
+/// A DAG starts through its trigger route only. The workflow start routes
+/// answer the Postgres `400` and write one failed row each, as
+/// `start_workflow`, `signal_with_start_workflow` and
+/// `update_with_start_workflow` do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_route_refuses_a_dag_and_audits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let calls = [
+        (
+            "start",
+            "workflow.start",
+            json!({}),
+            "registered DAG cannot be started via workflow route",
+        ),
+        (
+            "signal-with-start",
+            "workflow.signal_with_start",
+            json!({ "workflow_id": "w", "signal_name": "go" }),
+            "registered DAG cannot receive signal-with-start via workflow route",
+        ),
+        (
+            "update-with-start",
+            "workflow.update_with_start",
+            json!({ "workflow_id": "w", "update_name": "go" }),
+            "registered DAG cannot receive update-with-start via workflow route",
+        ),
+    ];
+    for (verb, operation, body, summary) in calls {
+        let response = client
+            .post(&format!("/harvest/workflows/plugin_etl/{verb}"))
+            .json(&body)
+            .send()
+            .await;
+        response.assert_status(400);
+        let answer: Value = response.json();
+        assert!(
+            answer.to_string().contains("is a registered DAG"),
+            "{verb}: {answer}"
+        );
+        let rows: Value = client
+            .get(&format!("/harvest/admin/audit?operation={operation}"))
+            .send()
+            .await
+            .json();
+        let rows = rows.as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 1, "{verb}: {rows:?}");
+        assert_eq!(rows[0]["status"], "failed");
+        assert_eq!(rows[0]["target_id"], "plugin_etl");
+        assert_eq!(rows[0]["error_summary"], summary);
+    }
+}
