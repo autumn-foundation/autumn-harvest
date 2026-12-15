@@ -56,7 +56,6 @@ impl HarvestPlugin {
                 2946,
                 self.canary_config.is_some(),
             ),
-            crate::sqlite::tenant_check(&self.builder, self.sqlite_per_tenant),
         ];
         checks.extend(crate::sqlite::builder_checks(&self.builder));
         checks

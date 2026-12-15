@@ -419,3 +419,13 @@ the control Harvest file. Each route writes its audit row through the auth
 store, so the row lands in the Harvest file on SQLite and in the default
 shard on Postgres. No `/tenants/{key}/..` route serves them. Tests:
 `agent_routes_parity` in the SQLite plugin suite.
+
+**The agent with a Harvest per tenant on SQLite (issue #2947).** The SQLite
+plugin used to refuse `agent` with `sqlite_per_tenant()`, because each tenant
+driver shares one harness. Now `AgentHarness::scope_stores` takes a
+`StoreScope`, and the plugin passes one that names the fleet database of the
+running driver. The memory, episode, transcript, workspace and response cache
+keys of a tenant run go to the namespace of its tenant. A control run keeps
+its keys. A store call off every driver is refused. Tests:
+`two_tenants_with_one_agent_id_keep_their_own_memory` in `sqlite_plugin_fleet`,
+and the `store_scope` unit tests of the agent crate.

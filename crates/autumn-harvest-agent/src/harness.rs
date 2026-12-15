@@ -55,6 +55,7 @@ use crate::sampling::{
 };
 use crate::score::Scorer;
 use crate::skill::{LOAD_SKILL_TOOL, SkillTool};
+use crate::store_scope::StoreScope;
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES;
 use autumn_harvest::failure::{ActivityFailure, IntoActivityErrorString};
@@ -1017,6 +1018,51 @@ impl AgentHarness {
     #[must_use]
     pub fn transcript_store(mut self, store: Arc<dyn TranscriptStore>) -> Self {
         self.transcripts = store;
+        self
+    }
+
+    /// Put each key of the memory, episode, transcript, workspace and
+    /// response cache stores in the namespace that `scope` names.
+    ///
+    /// An app that runs this harness on a Harvest per tenant calls it, so
+    /// two tenants with one agent id never share data. Call it after each
+    /// store is set. A store set later is not scoped.
+    ///
+    /// A [`CacheScope::Shared`](crate::CacheScope::Shared) response cache
+    /// keeps one namespace, as its scope asks. The other stores of the
+    /// harness hold data of a kind or of the app, so they keep their keys.
+    #[must_use]
+    pub fn scope_stores(mut self, scope: Arc<dyn StoreScope>) -> Self {
+        use crate::store_scope::{
+            ScopedBlobs, ScopedEpisodes, ScopedIndex, ScopedMemory, ScopedTranscripts,
+        };
+        self.memory = self.memory.map(|inner| -> Arc<dyn MemoryStore> {
+            Arc::new(ScopedMemory {
+                inner,
+                scope: Arc::clone(&scope),
+            })
+        });
+        self.episodes = self.episodes.map(|inner| -> Arc<dyn EpisodeStore> {
+            Arc::new(ScopedEpisodes {
+                inner,
+                scope: Arc::clone(&scope),
+            })
+        });
+        self.transcripts = Arc::new(ScopedTranscripts {
+            inner: self.transcripts,
+            scope: Arc::clone(&scope),
+        });
+        self.workspace = self.workspace.map(|store| {
+            store.map_blobs(|inner| {
+                Arc::new(ScopedBlobs {
+                    inner,
+                    scope: Arc::clone(&scope),
+                })
+            })
+        });
+        self.cache = self
+            .cache
+            .map(|cache| cache.map_index(|inner| Arc::new(ScopedIndex { inner, scope })));
         self
     }
 

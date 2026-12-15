@@ -18,15 +18,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use autumn_harvest::prelude::*;
-use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
 use autumn_harvest_agent::{
-    AgentError, AgentHarness, AgentId, AgentMemory, AgentModel, AgentOp, AgentProfile, ChatMessage,
-    ChatRequest, ChatResponse, ContentPart, InMemoryMemoryStore, InMemoryOverlayStore, StopReason,
-    TokenUsage, agent_info,
+    AGENT_WORKFLOW_NAME, AgentError, AgentHarness, AgentId, AgentMemory, AgentModel, AgentOp,
+    AgentProfile, ChatMessage, ChatRequest, ChatResponse, ContentPart, InMemoryMemoryStore,
+    InMemoryOverlayStore, StopReason, TokenUsage, agent_info,
 };
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::{
-    HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions, agent,
+    ExecutionFilter, ExecutionSummary, HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions,
+    agent,
 };
 use autumn_web::config::{AutumnConfig, DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet::DatabaseFleet;
@@ -1333,6 +1334,44 @@ async fn answered(harvest: &HarvestSqlite, id: &AgentId, done: impl Fn(&str) -> 
     }
 }
 
+/// Delete the agent `id`, wait for its run to end, then replay each of its
+/// runs on the core.
+async fn ended_replays(harvest: &HarvestSqlite, id: &AgentId) -> Vec<ReplayReport> {
+    agent::delete(harvest, id, None)
+        .await
+        .expect("the delete is sent");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while agent::current_run(harvest, id)
+        .await
+        .expect("the run reads")
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "the run of {id} did not end");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let filter = ExecutionFilter::new()
+        .workflow_name(AGENT_WORKFLOW_NAME)
+        .workflow_id(id.as_str());
+    let page = harvest.list(filter).await.expect("list");
+    let mut reports = Vec::new();
+    for exec in page
+        .executions
+        .iter()
+        .filter_map(ExecutionSummary::execution_id)
+    {
+        let events = harvest.history(exec).await.expect("history");
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_state(memory_harness())
+            .with_workflow_id(id.as_str())
+            .replay_from_events(events)
+            .await;
+        reports.push(report);
+    }
+    assert!(!reports.is_empty(), "the agent has a run");
+    reports
+}
+
 /// Two tenants run one agent id, each on its own driver. Each tenant keeps
 /// its own memory, and each run replays.
 #[tokio::test(flavor = "multi_thread")]
@@ -1375,22 +1414,14 @@ async fn two_tenants_with_one_agent_id_keep_their_own_memory() {
     assert!(bee_prompt.contains("beta"), "{bee_prompt}");
     assert!(!bee_prompt.contains("alpha"), "{bee_prompt}");
 
+    // A strict replay needs a whole history, so each run ends first.
     for tenant in [&acme, &bee] {
-        let exec = agent::current_run(tenant, &id)
-            .await
-            .expect("the run reads")
-            .expect("a run");
-        let events = tenant.history(exec).await.expect("history");
-        let report = WorkflowReplayer::new()
-            .register(vec![agent_info()])
-            .with_state(memory_harness())
-            .with_workflow_id(id.as_str())
-            .replay_from_events(events)
-            .await;
-        assert!(
-            matches!(report.status, ReplayStatus::ReplaySucceeded),
-            "{report}"
-        );
+        for report in ended_replays(tenant, &id).await {
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
     }
 
     // The agent routes read global stores, so only the control router has

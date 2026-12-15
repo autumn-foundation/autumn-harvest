@@ -672,24 +672,6 @@ pub(crate) fn set_only(checks: Vec<OptionCheck>) -> Vec<(&'static str, u32)> {
         .collect()
 }
 
-/// The check of the one option that a Harvest per fleet tenant cannot
-/// honor.
-///
-/// Each tenant driver shares the one plugin state. The agent keys its
-/// memory, its workspace and its transcript by agent id, with no tenant. So
-/// two tenants with the same agent id would share that data.
-pub(crate) fn tenant_check(builder: &HarvestBuilder, per_tenant: bool) -> OptionCheck {
-    let agent = builder
-        .workflow_infos()
-        .iter()
-        .any(|info| info.name == autumn_harvest_agent::AGENT_WORKFLOW_NAME);
-    OptionCheck::new(
-        "HarvestPlugin::agent with sqlite_per_tenant",
-        2947,
-        per_tenant && agent,
-    )
-}
-
 /// The days to keep an audit row. A dry run keeps every row.
 const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfig) -> i64 {
     if config.dry_run {
@@ -910,6 +892,8 @@ async fn start(
     .map_err(AutumnError::service_unavailable_msg)?;
     let tick = Duration::from_millis(sqlite_config.tick_ms);
     let effective_config = Arc::new(parts.effective_config(tick));
+    // Each tenant driver shares the one agent harness, so its stores take a tenant namespace.
+    fleet::scope_agent_stores(&mut parts.state, fleet.is_some());
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,

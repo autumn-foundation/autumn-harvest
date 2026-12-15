@@ -566,8 +566,19 @@ calls from app code. A call from an activity body can wait for its own
 driver and hang.
 
 An answer check does not read the run tenant on SQLite. It admits the
-tenant that the task declares. The agent keys its memory and its workspace by agent id,
-with no tenant. So the build refuses `agent` with `sqlite_per_tenant()`.
+tenant that the task declares.
+
+The agent keys its stores by agent id, with no tenant. With
+`sqlite_per_tenant()`, each tenant driver shares the one harness. So the
+plugin puts the memory, episode, transcript, workspace and response cache
+keys of a tenant run in the namespace of its fleet database. Two tenants
+with one agent id then keep their own data. A run on the control driver
+keeps the keys as they are. A store call off every driver has no tenant,
+so the harness refuses it. A `CacheScope::Shared` response cache stays
+shared, as its scope asks. In a `slot` fleet, the tenants of one slot
+share one namespace, as they share one Harvest file. The overlay,
+sampling policy, directory and mesh spend stores hold data of a kind or
+of the app, so they keep their keys.
 
 The agent reads its profile overlays through the store of the harness,
 such as `SqliteOverlayStore` in a file of its own. In a fleet database that
@@ -1418,7 +1429,6 @@ no-op would let an app believe a protection or a feature is on.
 | Option or mode | Issue |
 | --- | --- |
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
-| `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
