@@ -305,14 +305,53 @@ pub fn load_key(
 /// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when a statement
 /// fails. The savepoint then keeps the key as it was.
 pub fn destroy_key(conn: &Connection, execution: ExecutionId) -> SqliteResult<bool> {
+    with_secure_delete(conn, |conn| destroy_key_rows(conn, execution))
+}
+
+/// Delete every key row of `execution`, whose run row is gone, and leave no
+/// marker.
+///
+/// It is the twin of `autumn_harvest::write_ledger::pg::delete_keys_of_run`.
+/// Erasure calls it for a run that only a summary keeps. The run is gone, so
+/// no later attempt can add a key, and the row needs no marker. No ledger
+/// row changes. The delete runs with `secure_delete` on, as in
+/// [`destroy_key`].
+///
+/// Returns `true` when a live key was deleted.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the delete
+/// fails.
+pub fn delete_keys_of_run(conn: &Connection, execution: ExecutionId) -> SqliteResult<bool> {
+    let exec = execution.to_string();
+    with_secure_delete(conn, |conn| {
+        let live = conn
+            .prepare_cached(
+                "DELETE FROM harvest_write_ledger_keys \
+                 WHERE exec_id = ?1 AND root_id IS NOT NULL",
+            )?
+            .execute([&exec])?;
+        conn.prepare_cached("DELETE FROM harvest_write_ledger_keys WHERE exec_id = ?1")?
+            .execute([&exec])?;
+        Ok(live > 0)
+    })
+}
+
+/// Run `delete` with `secure_delete` on, so a freed page holds zeros and not
+/// a sealed key. The connection then gets its own setting back.
+fn with_secure_delete(
+    conn: &Connection,
+    delete: impl FnOnce(&Connection) -> SqliteResult<bool>,
+) -> SqliteResult<bool> {
     let previous: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
     conn.execute_batch("PRAGMA secure_delete = ON;")?;
-    let destroyed = destroy_key_rows(conn, execution);
+    let deleted = delete(conn);
     // The connection keeps its own setting for every other delete.
     let restored = conn.execute_batch(&format!("PRAGMA secure_delete = {previous};"));
-    let destroyed = destroyed?;
+    let deleted = deleted?;
     restored?;
-    Ok(destroyed)
+    Ok(deleted)
 }
 
 /// The delete and the marker of [`destroy_key`], in one savepoint.

@@ -89,6 +89,9 @@ fn scrub_node(
     stored::scrub_external_inputs(conn, exec)?;
     let logs_deleted = stored::delete_logs(conn, exec)?;
     let ledger_rows_deleted = stored::delete_ledger(conn, exec)?;
+    // Destroy the write ledger digest key of the run, and leave a marker. No
+    // ledger row changes, so the keyed chain still verifies.
+    crate::write_ledger::destroy_key(conn, exec)?;
     let entity_states_scrubbed = stored::scrub_entity_state(conn, exec)?;
     // A run and its summary do not exist together. The scrub is harmless and
     // idempotent, as on Postgres.
@@ -131,8 +134,11 @@ fn summary_only_node(
     visited: &mut HashSet<ExecutionId>,
 ) -> SqliteResult<Option<EraseOutcome>> {
     let summary_scrubbed = stored::scrub_summary(conn, exec)?;
+    // A live key is data to erase, even with no run row. The run is gone, so
+    // no attempt can add a key, and this path leaves no marker.
+    let key_destroyed = crate::write_ledger::delete_keys_of_run(conn, exec)?;
     let (children, skipped_children, failures) = cascade(conn, exec, now, visited)?;
-    if !summary_scrubbed && children.is_empty() && skipped_children.is_empty() {
+    if !summary_scrubbed && !key_destroyed && children.is_empty() && skipped_children.is_empty() {
         return Ok(None);
     }
     Ok(Some(EraseOutcome {

@@ -5718,10 +5718,10 @@ replay write none.
 erasure destroys that key, and changes no ledger row. So the chain still
 verifies. The live store and the root cannot recompute an old digest. A
 backup, replica or WAL copy from before the erasure keeps the sealed key
-until it expires (docs/audit-export.md). SQLite has no erase yet
-(#2945): call `SqliteRuntime::destroy_write_ledger_key`, or
-`HarvestSqlite::destroy_write_ledger_key` under `HarvestPlugin`, for each
-run that you erase.
+until it expires (docs/audit-export.md). SQLite erasure destroys the key
+in the same way. `SqliteRuntime::destroy_write_ledger_key`, or
+`HarvestSqlite::destroy_write_ledger_key` under `HarvestPlugin`, destroys
+the key of one run on its own.
 
 [The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
 section of the audit export guide holds the fields, the OCSF shape, the

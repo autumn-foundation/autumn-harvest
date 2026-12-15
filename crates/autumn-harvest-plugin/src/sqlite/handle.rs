@@ -622,8 +622,8 @@ impl HarvestSqlite {
 
     /// Destroy the write ledger digest key of `exec` (issue #3075).
     ///
-    /// This backend has no erase yet (#2945), so an app calls this for each
-    /// run that it erases. It runs
+    /// An erasure destroys the key of each run that it erases. This call
+    /// destroys the key of one run on its own. It runs
     /// `SqliteRuntime::destroy_write_ledger_key` on the driver task. No
     /// ledger row changes, so the keyed chain still verifies. The delete
     /// zeroes the freed page, so the live file and the root cannot

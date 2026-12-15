@@ -1386,9 +1386,10 @@ a digest. A destroyed key lets nobody do that again.
 - **Postgres.** Erasure destroys the key of each erased execution: a run
   with its row, a run that only a summary keeps, and each child on the same
   shard or on another shard.
-- **SQLite.** This backend has no erase yet (#2945).
-  `SqliteRuntime::destroy_write_ledger_key` destroys the key, and the later
-  erase calls it. Under `HarvestPlugin`, call
+- **SQLite.** Erasure destroys the key of each erased execution in the
+  same way: a run with its row, a run that only a summary keeps, and each
+  child. `SqliteRuntime::destroy_write_ledger_key` destroys the key of one
+  run on its own. Under `HarvestPlugin`, call
   `HarvestSqlite::destroy_write_ledger_key`.
 - A marker with no key material stays. A later attempt of the run then gets
   no key and records rows with no digest.

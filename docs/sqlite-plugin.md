@@ -595,10 +595,10 @@ Postgres:
 - A fleet tenant file that the plugin wakes for its due work sends its
   ledger backlog before the file closes. A file that closes with a backlog
   records a wake, so the rows stream without a new run.
-- This backend has no erase yet (#2945). Call
-  `HarvestSqlite::destroy_write_ledger_key` for each run that you erase.
-  `HarvestFleet::open_for` gives the handle of a tenant. The later erase
-  makes the same call.
+- `POST /workflows/{id}/erase-payloads` destroys the key of each run that
+  it erases. `HarvestSqlite::destroy_write_ledger_key` destroys the key of
+  one run on its own. `HarvestFleet::open_for` gives the handle of a
+  tenant.
 
 The build does not refuse the write ledger with `sqlite_per_tenant()`. The
 agent stays refused per tenant (see [The durable agent](#the-durable-agent)),

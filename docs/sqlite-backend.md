@@ -1460,8 +1460,10 @@ backend keeps a finished task row until the run is purged. A second
 erasure writes no task row or attempt row again. The Postgres erasure
 tombstones the input, the checkpoint and the output of each task queue row
 of the run and of each erased child. That output holds the activity result,
-and the workflow task holds a copy of the run output. The erasure also tombstones the input of each external activity
-handoff, in every state. `list_external_handoffs` then serves the tombstone.
+and the workflow task holds a copy of the run output. The erasure also
+tombstones the input of each external activity handoff, in every state. It
+destroys the write ledger digest key of each erased run and leaves a marker.
+A summarized run keeps no marker, as on Postgres. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with
 the Postgres text. The cascade erases each terminal child. A child that is not

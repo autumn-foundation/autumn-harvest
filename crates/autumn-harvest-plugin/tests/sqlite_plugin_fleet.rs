@@ -1364,8 +1364,8 @@ async fn each_tenant_streams_its_ledger_under_its_own_stream_id() {
 }
 
 /// Issue #3077: the plugin handle destroys the write ledger digest key of a
-/// run. SQLite has no erase yet (#2945), so this is the step an app takes.
-/// The first destroy deletes the live key. The second finds only the marker.
+/// run on its own. The first destroy deletes the live key. The second finds
+/// only the marker.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_handle_destroys_the_write_ledger_key_of_a_run() {
     use autumn_harvest::ledger_digest::LedgerRoot;

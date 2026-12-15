@@ -436,3 +436,12 @@ Tests: `an_erasure_tombstones_the_task_queue_rows_of_the_run` in
 `an_erasure_keeps_the_task_rows_of_another_run` and
 `an_erasure_tombstones_the_task_rows_of_an_erased_child_once` in the SQLite
 `erasure` suite.
+
+**The write ledger key on SQLite erasure.** A SQLite erasure now destroys
+the write ledger digest key of each run that it erases, each child
+included, and leaves a marker, as the Postgres erasure does. An erasure of
+a run that only a summary keeps deletes a stray key and leaves no marker.
+No ledger row changes, so the keyed chain still verifies. Tests:
+`an_erasure_destroys_the_digest_key_of_the_run` and
+`a_summary_erasure_deletes_a_stray_key_and_leaves_no_marker` in the SQLite
+`write_ledger_export` suite.
