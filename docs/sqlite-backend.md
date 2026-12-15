@@ -1123,8 +1123,10 @@ payload codec wrote, not the plain JSON:
 - An update, an update-with-start and an external result or extension count
   every row that they append.
 
-Postgres measures `pg_column_size` instead. That size includes row overhead
-and TOAST compression, so the two byte counts can differ.
+Postgres measures `pg_column_size(event_data)` instead. That size is the
+stored datum of the one column, with its header. It includes no tuple or row
+overhead. Postgres stores the payload as binary jsonb, and TOAST can compress
+a large value. So the two byte counts can differ.
 
 ### Timers, mutex, local activities, timeout and retry (issue #2029)
 

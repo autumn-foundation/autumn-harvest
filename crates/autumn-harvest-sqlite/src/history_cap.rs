@@ -30,8 +30,8 @@ pub enum HistoryCapReason {
     ///
     /// `bytes` is the sum of the stored event lengths. Each stored event
     /// holds the encoded payloads, so a payload codec changes the count.
-    /// Postgres measures `pg_column_size` instead, so the two counts can
-    /// differ.
+    /// Postgres measures `pg_column_size(event_data)` instead, so the two
+    /// counts can differ.
     HistoryBytesCapExceeded {
         /// The stored bytes that reached the cap.
         bytes: u64,
@@ -67,7 +67,7 @@ impl std::fmt::Display for HistoryCapReason {
 /// The check reads the stored rows inside the transaction of the write,
 /// after its appends. The codec function encodes each row on insert. So the
 /// byte count is the stored, encoded size, as on Postgres, where the worker
-/// sums `pg_column_size` of the stored rows.
+/// sums `pg_column_size(event_data)` of the stored rows.
 ///
 /// `base` is the stored history before the write. Each constructor sets
 /// which rows after `base` count toward the byte cap. The event cap always
