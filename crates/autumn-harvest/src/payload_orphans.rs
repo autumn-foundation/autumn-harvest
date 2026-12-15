@@ -227,7 +227,19 @@ where
 /// Delete each of `keys` that `referenced` does not name, and return the
 /// count of deleted blobs.
 ///
-/// A failed check returns its error and deletes nothing.
+/// A purge of a run releases its blobs through this one rule, on each
+/// backend. The check runs first, over every reference scope that can share
+/// the store. A failed check returns its error and deletes nothing, because
+/// a guess can delete a blob that another run still reads. The orphan sweep
+/// collects a skipped blob later.
+///
+/// The row of the purged run is already gone. So a failed delete only leaks
+/// storage. It logs a warning, and the release goes on with the next key.
+/// The count does not include it.
+///
+/// # Errors
+///
+/// Returns the error of `referenced`. The call then deletes no blob.
 pub async fn release_unreferenced_blobs<F, Fut, E>(
     store: &dyn PayloadStore,
     keys: &[String],
@@ -237,8 +249,24 @@ where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: Future<Output = Result<HashSet<String>, E>>,
 {
-    let _ = (store, keys, referenced);
-    Ok(0)
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let still_referenced = referenced(keys.to_vec()).await?;
+    let mut deleted = 0u64;
+    let mut seen = HashSet::new();
+    for key in keys {
+        if still_referenced.contains(key) || !seen.insert(key.as_str()) {
+            continue;
+        }
+        match store.delete(key).await {
+            Ok(()) => deleted += 1,
+            Err(error) => {
+                tracing::warn!(blob_key = %key, error = %error, "harvest blob release failed; a later sweep collects it");
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 /// The subset of `keys` that a `harvest_payload_refs` row names on any

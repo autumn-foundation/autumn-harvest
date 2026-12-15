@@ -4,7 +4,9 @@
 //! An erasure tombstones each payload field of the stored events of a run.
 //! The event type, the `seq`, the order and the append time stay, so an
 //! erased history still replays structurally. It also tombstones the run
-//! row, the signals, the activity rows and the entity state snapshot. It
+//! row, the signals, the activity rows and the entity state snapshot. The
+//! activity rows include the task inputs and their heartbeat checkpoints.
+//! It tombstones the input of each external activity handoff too. It
 //! deletes the log lines and the cost ledger rows.
 //!
 //! The gate refuses a run that is not terminal, and a run under an active
@@ -73,6 +75,7 @@ fn scrub_node(
     stored::scrub_execution_row(conn, exec)?;
     let signals_scrubbed = stored::scrub_signals(conn, exec)?;
     stored::scrub_activity_rows(conn, exec)?;
+    stored::scrub_external_inputs(conn, exec)?;
     let logs_deleted = stored::delete_logs(conn, exec)?;
     let ledger_rows_deleted = stored::delete_ledger(conn, exec)?;
     let entity_states_scrubbed = stored::scrub_entity_state(conn, exec)?;
