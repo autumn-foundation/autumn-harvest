@@ -213,15 +213,32 @@ pub(super) fn refuse_other_tenant(
     request: &StartWorkflowParams<'_>,
     existing: &WorkflowExecution,
 ) -> HarvestResult<()> {
-    match request.tenant {
-        Some(tenant) if existing.tenant.as_deref() != Some(tenant) => {
-            Err(HarvestError::TenantConflict {
-                workflow_name: request.workflow_name.to_string(),
-                workflow_id: request.workflow_id.to_string(),
-            })
-        }
-        _ => Ok(()),
+    refuse_tenant_crossing(
+        request.tenant,
+        existing.tenant.as_deref(),
+        request.workflow_name,
+        request.workflow_id,
+    )
+}
+
+/// Refuse a caller with tenant `caller` that would get a run with tenant
+/// `run` of the key `(workflow_name, workflow_id)` (issue #1977).
+///
+/// [`crate::tenant::crosses_tenant`] holds the rule. A start, an attach and a
+/// keyed with-start replay each call this before they return a run.
+pub(super) fn refuse_tenant_crossing(
+    caller: Option<&str>,
+    run: Option<&str>,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> HarvestResult<()> {
+    if crate::tenant::crosses_tenant(caller, run) {
+        return Err(HarvestError::TenantConflict {
+            workflow_name: workflow_name.to_string(),
+            workflow_id: workflow_id.to_string(),
+        });
     }
+    Ok(())
 }
 
 /// Refuse a tenant-bound start whose idempotency claim names a run of another

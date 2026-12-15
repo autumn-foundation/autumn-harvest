@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::cancel::cancel_workflow_execution_collect_now;
 use super::lookup::try_load_by_key;
 use super::params::StartCancelledRun;
+use super::params::refuse_tenant_crossing;
 use super::with_start::SWS_LIVE_STATES;
 use super::with_start::StartEffects;
 use super::with_start::WithStartStep;
@@ -252,6 +253,8 @@ pub(super) fn check_sws_input_schema(
 /// # Errors
 ///
 /// - [`HarvestError::AlreadyExists`] when `RejectDuplicate` rejects.
+/// - [`HarvestError::TenantConflict`] when a call with a tenant meets a run of
+///   another tenant. A keyed retry checks the run that it replays too.
 /// - Propagates queue/event-store failures from the start transaction.
 #[allow(clippy::too_many_lines)] // orchestrates idempotency, cap checks, start, TOCTOU retry, and signal atomically
 pub async fn signal_with_start_workflow_execution(
@@ -354,6 +357,14 @@ pub async fn signal_with_start_workflow_execution_with_metrics_and_codecs(
                 )
                 .await?
             {
+                // A keyed replay must not hand a tenant the run of another
+                // tenant (issue #1977).
+                refuse_tenant_crossing(
+                    request.tenant,
+                    prior.tenant.as_deref(),
+                    request.workflow_name,
+                    request.workflow_id,
+                )?;
                 return Ok((
                     SignalWithStartOutcome {
                         exec_id: ExecutionId::from_uuid(prior.id),

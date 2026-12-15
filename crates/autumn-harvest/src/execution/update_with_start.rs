@@ -8,6 +8,7 @@ use diesel_async::RunQueryDsl;
 use jiff_diesel::ToDiesel;
 use uuid::Uuid;
 
+use super::params::refuse_tenant_crossing;
 use super::with_start::StartEffects;
 use super::with_start::UWS_LIVE_STATES;
 use super::with_start::WithStartStep;
@@ -150,11 +151,14 @@ pub struct UpdateWithStartOutcome {
 /// When `idempotency_key` is `Some`, the call checks `harvest_events` for an
 /// existing `UpdateAdmitted` event with the same `update_id` scoped to
 /// `(workflow_name, workflow_id)`. A match returns the prior outcome without
-/// re-starting or re-admitting.
+/// re-starting or re-admitting. A call with a tenant gets
+/// [`HarvestError::TenantConflict`] when that run has another tenant.
 ///
 /// # Errors
 ///
 /// - [`HarvestError::AlreadyExists`] when `RejectDuplicate` rejects.
+/// - [`HarvestError::TenantConflict`] when a call with a tenant meets a run of
+///   another tenant. A keyed retry checks the run that it replays too.
 /// - [`HarvestError::WorkflowPaused`] when attaching to a PAUSED execution.
 /// - Propagates queue/event-store failures from the start/admit transactions.
 #[allow(clippy::too_many_lines)]
@@ -233,6 +237,14 @@ pub async fn update_with_start_workflow_execution_with_metrics_and_codecs(
                 )
                 .await?
             {
+                // A keyed replay must not hand a tenant the run of another
+                // tenant (issue #1977).
+                refuse_tenant_crossing(
+                    request.tenant,
+                    prior.tenant.as_deref(),
+                    request.workflow_name,
+                    request.workflow_id,
+                )?;
                 return Ok((
                     UpdateWithStartOutcome {
                         exec_id: prior.exec_id,
@@ -297,6 +309,14 @@ pub async fn update_with_start_workflow_execution_with_metrics_and_codecs(
                 )
                 .await?
             {
+                // A keyed replay must not hand a tenant the run of another
+                // tenant (issue #1977).
+                refuse_tenant_crossing(
+                    request.tenant,
+                    prior.tenant.as_deref(),
+                    request.workflow_name,
+                    request.workflow_id,
+                )?;
                 return Ok((
                     UpdateWithStartOutcome {
                         exec_id: prior.exec_id,
@@ -386,6 +406,9 @@ pub struct UpdateDedupeRow {
     pub workflow_id: String,
     /// The execution's current state string.
     pub state: String,
+    /// The verified tenant of the execution (issue #1977). `None` means no
+    /// tenant. A tenant-bound replay checks it before it returns the run.
+    pub tenant: Option<String>,
 }
 
 /// Cross-execution idempotency dedupe for `update_with_start`.
@@ -420,10 +443,12 @@ pub async fn lookup_idempotent_update_dedupe(
         workflow_id: String,
         #[diesel(sql_type = diesel::sql_types::Text)]
         state: String,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        tenant: Option<String>,
     }
 
     let row: Option<Row> = sql_query(
-        "SELECT wf.id, wf.workflow_name, wf.workflow_id, wf.state \
+        "SELECT wf.id, wf.workflow_name, wf.workflow_id, wf.state, wf.tenant \
          FROM harvest_events e \
          JOIN harvest_workflow_executions wf ON e.workflow_exec_id = wf.id \
          WHERE wf.workflow_name = $1 \
@@ -446,6 +471,7 @@ pub async fn lookup_idempotent_update_dedupe(
         workflow_name: r.workflow_name,
         workflow_id: r.workflow_id,
         state: r.state,
+        tenant: r.tenant,
     }))
 }
 

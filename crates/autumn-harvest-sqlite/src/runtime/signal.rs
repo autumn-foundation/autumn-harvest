@@ -11,7 +11,7 @@ use super::SqliteRuntime;
 use super::checks::{capped, capped_pair, key_in_chain, signal_key, stage_keyed};
 use super::outcome::{SignalDelivery, SignalWithStart, SignalWithStartOutcome};
 use super::run_rows::RunFields;
-use super::start::check_tenant;
+use super::start::{check_tenant, refuse_crossed_replay};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 impl SqliteRuntime {
@@ -208,6 +208,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::BlankWorkflowId`] for a blank id.
     /// - [`SqliteError::UnknownWorkflow`] for an unregistered workflow.
     /// - [`SqliteError::AlreadyExists`] for a `RejectDuplicate` collision.
+    /// - [`SqliteError::TenantConflict`] when a call with a tenant meets a run
+    ///   of another tenant. A keyed retry checks the run that it replays too.
     /// - [`SqliteError::PayloadTooLarge`] for an oversized input or payload.
     /// - [`SqliteError::PayloadTooDeep`] for an input or payload nested too
     ///   deep. It comes before each other check.
@@ -263,6 +265,9 @@ impl SqliteRuntime {
         // a matching gate refuses an attach to a live run too.
         super::admission::gate::check(&tx, workflow_name, owner)?;
         if let Some(holder) = key_in_chain(&tx, workflow_name, workflow_id, signal_name, key)? {
+            // A keyed replay must not hand a tenant the run of another
+            // tenant. The refusal drops the transaction, so nothing commits.
+            refuse_crossed_replay(&tx, tenant, holder, workflow_name, workflow_id)?;
             return Ok(SignalWithStartOutcome {
                 exec_id: holder,
                 started_fresh: false,
