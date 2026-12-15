@@ -40,11 +40,51 @@ fn init_sql() -> Vec<u8> {
 
 type HarvestApiApp = axum::Router;
 
+/// Keeps the database of one test alive. A drop removes it.
+struct TestDb {
+    /// A testcontainers Postgres. Its drop stops the container.
+    _container: Option<ContainerAsync<Postgres>>,
+    /// The admin URL and the name of a database on the cluster of
+    /// `HARVEST_TEST_DATABASE_URL`.
+    cluster: Option<(String, String)>,
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let Some((admin_url, name)) = self.cluster.take() else {
+            return;
+        };
+        // A drop cannot await, and it can run on a runtime thread. So a new
+        // thread with its own runtime removes the database. The removal is
+        // best effort, and it never fails the test.
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                if let Ok(mut admin) =
+                    <AsyncPgConnection as AsyncConnection>::establish(&admin_url).await
+                {
+                    let _ =
+                        diesel::sql_query(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                            .execute(&mut admin)
+                            .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 /// A fresh migrated database for one test.
 ///
 /// Set `HARVEST_TEST_DATABASE_URL` to a Postgres URL to create the database on
-/// that cluster. Otherwise the test starts a testcontainers Postgres 16.
-async fn setup_single_shard() -> (String, Option<ContainerAsync<Postgres>>) {
+/// that cluster. The drop of the returned [`TestDb`] removes that database.
+/// Otherwise the test starts a testcontainers Postgres 16.
+async fn setup_single_shard() -> (String, TestDb) {
     if let Ok(base_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
         let db = format!("harvest_usage_{}", Uuid::new_v4().simple());
         let mut admin = <AsyncPgConnection as AsyncConnection>::establish(&base_url)
@@ -54,6 +94,11 @@ async fn setup_single_shard() -> (String, Option<ContainerAsync<Postgres>>) {
             .execute(&mut admin)
             .await
             .expect("create db");
+        // From here, a failed step still removes the database.
+        let guard = TestDb {
+            _container: None,
+            cluster: Some((base_url.clone(), db.clone())),
+        };
         let (prefix, _) = base_url.rsplit_once('/').expect("a database segment");
         let url = format!("{prefix}/{db}");
         let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&url)
@@ -65,7 +110,7 @@ async fn setup_single_shard() -> (String, Option<ContainerAsync<Postgres>>) {
         )
         .await
         .expect("migrate test db");
-        return (url, None);
+        return (url, guard);
     }
     let container = Postgres::default()
         .with_init_sql(init_sql())
@@ -76,7 +121,11 @@ async fn setup_single_shard() -> (String, Option<ContainerAsync<Postgres>>) {
     let host = container.get_host().await.expect("host");
     let port = container.get_host_port_ipv4(5432).await.expect("port");
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, Some(container))
+    let guard = TestDb {
+        _container: Some(container),
+        cluster: None,
+    };
+    (url, guard)
 }
 
 async fn setup_two_shards() -> ((String, String), ContainerAsync<Postgres>) {
@@ -1092,6 +1141,8 @@ async fn group_count_far_over_cap_is_still_413_via_bounded_shard_query() {
 /// Real-worker twins of the SQLite usage tests in
 /// `sqlite_plugin/admin_read_parity.rs`. A worker runs each activity, so the
 /// engine writes each event. No test hand-inserts a row.
+// The `#[activity]` macro reads its unused input through an underscore binding.
+#[allow(clippy::used_underscore_binding)]
 mod real_worker {
     use std::sync::Arc;
     use std::time::Duration;
@@ -1148,7 +1199,7 @@ mod real_worker {
             activities![pause_briefly, always_refuse],
         ));
         let mut config = WorkerRuntimeConfig::from(WorkerConfig::default());
-        config.worker_id = "usage-worker".to_owned();
+        "usage-worker".clone_into(&mut config.worker_id);
         config.poll_interval = Duration::from_millis(25);
         config.shard_assignments = vec![ShardId::new(0)];
         let worker = Arc::new(Worker::new(config, registry).expect("a valid worker"));
