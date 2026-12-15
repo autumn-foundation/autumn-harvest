@@ -866,9 +866,7 @@ impl HarvestSqlite {
         &self,
         exec: ExecutionId,
     ) -> Result<Option<String>, HarvestSqliteError> {
-        Err(HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(
-            exec,
-        )))
+        self.read(move |reader| reader.run_tenant(exec)).await
     }
 
     /// One page of runs, newest first.

@@ -59,6 +59,7 @@ mod rate_limits;
 mod reads;
 mod replica;
 mod reset;
+mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
@@ -86,6 +87,7 @@ pub use handle::{HarvestSqlite, HarvestSqliteError};
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
+pub(crate) use run_tenants::RunTenants;
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
@@ -371,6 +373,12 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         ..auth
     };
     let handles = Handles::default();
+    // The tenant binding layer reads the run tenant from the file of the
+    // verified tenant (issue #1977).
+    api_state.install_sqlite_run_tenants(RunTenants::new(
+        Arc::clone(&handles.control),
+        Arc::clone(&handles.fleet),
+    ));
 
     // The trigger routes are app-level routes, as on Postgres. Each one
     // reaches the handle through `api_state` (issue #2471).
@@ -447,8 +455,6 @@ fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> Ha
     api_state.set_sqlite_backend();
     api_state.set_allow_unauthenticated_mutations(allow_unauthenticated_mutations);
     api_state.set_admin_auth_boundary(boundary);
-    // The SQLite store keeps no run tenant, so tenant binding fails closed.
-    api_state.set_no_run_tenants();
     api_state
 }
 

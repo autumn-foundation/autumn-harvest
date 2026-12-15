@@ -377,8 +377,8 @@ attaches as trusted code. A tenant start that a debounce, a batch or a
 throttle would hold is refused. Children, continue-as-new successors,
 retries, resets, forks and reruns copy the tenant. `ActivityContext::run_tenant`
 reads it on SQLite, and history never holds it. An old Harvest file gains
-the column on open. The plugin still refuses a tenant credential until the
-binding layer reads this column. Tests: `run_tenant` in the SQLite suite.
+the column on open. The tenant binding of the plugin reads this column.
+Tests: `run_tenant` in the SQLite suite.
 
 **Tenant retention on the SQLite plugin (issue #2947).** The SQLite plugin
 used to refuse `RetentionConfig::tenant_overrides`. Now each tenant age runs
@@ -387,3 +387,14 @@ on Postgres. The type and global passes leave the runs of such a tenant
 alone. A tenant age alone turns retention on. `PurgePolicy::tenant_age` sets
 one on the runtime. Tests: `retention_policy` in the SQLite suite, and
 `ops_parity` in the SQLite plugin suite.
+
+**Tenant binding on the SQLite plugin (issue #2947).** The SQLite plugin
+used to refuse a token mint with a tenant (`400`) and each request of a
+verified tenant (`501`). Now it binds the tenant as Postgres does. A start
+stamps the verified tenant on the run, and a start that meets a run of
+another tenant is `409`. A run of another tenant is `404`, and a route
+outside the tenant scope is `403`, each with one audit row. With
+`sqlite_per_tenant`, a tenant run lives in the fleet file of its tenant,
+and a control route of a bound caller serves that file. `GET` of a run now
+returns its `tenant`. Tests: `tenant_parity` and `auth_parity` in the SQLite
+plugin suite, and the tenant token tests in `sqlite_plugin_fleet`.

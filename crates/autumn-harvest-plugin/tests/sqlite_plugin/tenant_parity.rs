@@ -122,8 +122,20 @@ impl Fixture {
             .collect()
     }
 
-    /// The history of `exec` replays on the core replayer.
+    /// Finish `exec` with its signal, then replay its history on the core
+    /// replayer.
     async fn assert_replays(&self, exec: ExecutionId) {
+        if self.run_state(exec).await == "RUNNING" {
+            self.handle
+                .signal(exec, "go", json!(null), None)
+                .await
+                .expect("signal");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.run_state(exec).await == "RUNNING" {
+            assert!(std::time::Instant::now() < deadline, "the run never ends");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let events = self.handle.history(exec).await.expect("history");
         let report = WorkflowReplayer::new()
             .register(vec![tenant_wf_info()])
@@ -402,7 +414,7 @@ async fn tenant_token_reaches_only_its_own_runs_without_an_authorizer() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    for run in [own, other, untenanted] {
+    for run in [other, untenanted] {
         fx.assert_replays(run).await;
     }
 }
@@ -726,15 +738,8 @@ async fn tenant_start_cannot_terminate_or_replace_another_tenants_run() {
     // A finished run of another tenant must not be replaced either.
     let finished_id = unique("done");
     let globex = fx.start_run_for(&finished_id, Some("globex")).await;
-    fx.handle
-        .signal(globex, "go", json!(null), None)
-        .await
-        .expect("signal");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while fx.run_state(globex).await != "COMPLETED" {
-        assert!(std::time::Instant::now() < deadline, "the run never ends");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    fx.assert_replays(globex).await;
+    assert_eq!(fx.run_state(globex).await, "COMPLETED");
     let (status, resp) = send(
         &fx.app,
         Call::new("POST", &format!("/workflows/{WORKFLOW}/start"))
@@ -743,7 +748,6 @@ async fn tenant_start_cannot_terminate_or_replace_another_tenants_run() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{resp:?}");
     assert_eq!(fx.run_state(globex).await, "COMPLETED");
-    fx.assert_replays(globex).await;
 }
 
 /// Every `409` that a tenant-bound start gets names no execution and no

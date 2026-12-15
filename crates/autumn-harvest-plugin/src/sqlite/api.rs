@@ -115,8 +115,10 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     let admin = crate::api::auth_admin_routes(state.flags.clone());
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
+    let verified = middleware::from_fn_with_state(state.clone(), verified_tenant_scope);
     let control = auth(
         routes(&state.flags)
+            .layer(verified)
             .with_state(state.clone())
             .merge(admin)
             .layer(gate.clone()),
@@ -192,6 +194,37 @@ async fn tenant_scope(
         )
             .into_response();
     };
+    match fleet.open_existing_for(&tenant).await {
+        Ok(handle) => TENANT.scope(handle, next.run(request)).await,
+        Err(error) => map_error(error).into_response(),
+    }
+}
+
+/// Serve a request of a verified tenant on the file of that tenant (issue
+/// #1977).
+///
+/// With `sqlite_per_tenant`, the runs of a tenant live in its fleet file. So
+/// a control route serves the fleet file of the verified tenant, and a
+/// tenant start places its run there. A public route and a request with no
+/// verified tenant keep the control file. The binding layer runs first, so a
+/// verified tenant here has passed it. A tenant with no file is a `404`,
+/// because the API never creates a tenant.
+async fn verified_tenant_scope(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let tenant = request
+        .extensions()
+        .get::<crate::tenant::VerifiedTenant>()
+        .map(|tenant| tenant.as_str().to_owned());
+    let (Some(fleet), Some(tenant)) = (state.fleet.get(), tenant) else {
+        return next.run(request).await;
+    };
+    let class = crate::api::classify_route(request.method(), request.uri().path());
+    if class == autumn_harvest::audit::RouteClass::PublicSafe {
+        return next.run(request).await;
+    }
     match fleet.open_existing_for(&tenant).await {
         Ok(handle) => TENANT.scope(handle, next.run(request)).await,
         Err(error) => map_error(error).into_response(),
@@ -427,8 +460,9 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::ActivityTaskNotFound { .. }
         | SqliteError::UnknownDag(_) => AutumnError::not_found_msg(message),
         // The Postgres activity routes answer a state conflict as a `400`
-        // body with status `409`.
-        SqliteError::ActivityTaskConflict(_) => {
+        // body with status `409`. A tenant conflict names the key that the
+        // caller sent, never a run, as on Postgres (issue #1977).
+        SqliteError::ActivityTaskConflict(_) | SqliteError::TenantConflict { .. } => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::CONFLICT)
         }
         // Postgres answers an erase refusal with the bare `Config` text and
@@ -445,6 +479,7 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
+        | SqliteError::InvalidTenant(_)
         | SqliteError::InvalidSignal(_)
         | SqliteError::InvalidSearchAttribute(_)
         | SqliteError::InvalidFilter(_)
@@ -681,6 +716,11 @@ fn execution_json(description: &ExecutionDescription) -> Value {
         );
         // The triage tags and the hold, as the Postgres row serializes them.
         // Only `triage_note` is left out when it is not set.
+        // The verified tenant, as the Postgres row serializes it: only when
+        // it is set (issue #1977).
+        if let Some(tenant) = description.tenant.value() {
+            fields.insert("tenant".into(), Value::from(tenant.clone()));
+        }
         fields.insert("owner".into(), stored_json(&description.owner));
         fields.insert("severity".into(), stored_json(&description.severity));
         if let Some(note) = description.triage_note.value() {
@@ -1375,6 +1415,7 @@ pub(super) async fn start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
     session: Option<axum::Extension<Session>>,
+    verified: Option<axum::Extension<crate::tenant::VerifiedTenant>>,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
@@ -1409,6 +1450,9 @@ pub(super) async fn start(
     options.workflow_id = request.workflow_id;
     options.memo = request.memo;
     options.search_attributes = request.search_attrs.unwrap_or_default();
+    // The binding layer sets the verified tenant, and the new run keeps it.
+    // The body cannot set a tenant (issue #1977).
+    options.tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
     let input = request.input.unwrap_or(Value::Null);
     Ok(start_reply(&state.handle()?, &workflow_name, input, options).await)
 }

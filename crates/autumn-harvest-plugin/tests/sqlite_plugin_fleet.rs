@@ -1195,7 +1195,7 @@ async fn a_tenant_token_reaches_its_own_runs_in_its_own_file() {
 async fn a_shared_slot_file_keeps_a_run_from_another_tenant() {
     let fx = boot_plugin("dev", "slot", &[], plugin().enable_api_tokens());
     let slot = key(&fx.fleet, "t0");
-    let neighbour = (1..)
+    let neighbour = (1..1_000_000)
         .map(|n| format!("t{n}"))
         .find(|tenant| key(&fx.fleet, tenant) == slot)
         .expect("two tenants share a slot");

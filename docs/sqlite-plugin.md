@@ -219,6 +219,27 @@ The auth layer and the #1802 mutation gate cover these routes too. The gate
 passes a read, and a read opens its tenant, which starts its driver. Put the
 API behind `api_with_auth` outside `dev`.
 
+### The fleet key and the run tenant
+
+The fleet key picks a Harvest file. The run tenant is a verified claim on
+one run (issue #1977), as on Postgres. A start by a tenant-bound caller
+stamps the tenant, and each later call checks it on the row.
+
+- **A tenant run lives in the file of its tenant.** A tenant-bound caller
+  is bound to the file of its tenant on every route. On a control route,
+  such as `POST /harvest/workflows/{name}/start`, the API serves the fleet
+  file of the verified tenant. A run with no tenant stays in the control
+  file.
+- **A tenant route must name the verified tenant.** The path key of
+  `/tenants/{key}/..` fills the tenant header. So a caller bound to `acme`
+  gets `403` on `/tenants/globex/..`, with an audit row.
+- **The row check stays.** In a `slot` fleet many tenants share one file.
+  A run of another tenant in the same file is `404`, the same as an unknown
+  id. An agent id and a workflow id are unique for each file, not for each
+  tenant.
+- **No tenant file, no run.** The binding never creates a tenant. A
+  tenant-bound call for a tenant with no file is `404`.
+
 ### Waking a closed tenant
 
 The fleet closes an idle tenant, and a closed tenant runs no driver. So each
@@ -538,8 +559,8 @@ delays the next write. An activity runs on the driver task, so make these
 calls from app code. A call from an activity body can wait for its own
 driver and hang.
 
-SQLite keeps no run tenant, so an answer check admits the tenant that the
-task declares. The agent keys its memory and its workspace by agent id,
+An answer check does not read the run tenant on SQLite. It admits the
+tenant that the task declares. The agent keys its memory and its workspace by agent id,
 with no tenant. So the build refuses `agent` with `sqlite_per_tenant()`.
 
 The agent reads its profile overlays through the store of the harness,
@@ -1367,11 +1388,6 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **No tenant binding.** The SQLite store keeps no tenant on a run. So it
-  cannot check a tenant-bound credential (#1977). A token mint with a
-  `tenant` is a `400`. A request with a verified tenant, from a token or
-  from `VerifiedTenant`, is a `501` on each non-public route. Both name the
-  epic. Neither runs the request unchecked.
 - **The workflow routes write no audit row.** On Postgres, a start, a
   signal, a cancel and the other mutations each write one. On SQLite,
   `GET /admin/audit` lists the token and deny rows. It also lists each
