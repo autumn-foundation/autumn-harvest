@@ -419,3 +419,52 @@ async fn a_cancelled_fresh_start_rolls_back_and_frees_the_connection() {
     assert_eq!(outcome.exec_id, exec);
     assert_eq!(outcome.result, Some(Ok(json!({ "added": 1 }))));
 }
+
+#[tokio::test]
+async fn a_keyed_retry_of_another_tenant_is_a_tenant_conflict() {
+    let mut rt = runtime();
+    let key = "tenant-uws-key";
+    let update_id = UpdateId::from_uuid(uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_DNS,
+        key.as_bytes(),
+    ));
+    let keyed = |tenant| UpdateWithStart {
+        idempotency_key: Some(key),
+        tenant,
+        ..request(
+            "cart-tenant",
+            update_id,
+            WorkflowIdReusePolicy::AllowDuplicate,
+        )
+    };
+
+    let first = rt
+        .update_with_start(keyed(Some("acme")))
+        .await
+        .expect("the acme call");
+    assert!(first.started_fresh && first.update_admitted);
+
+    // The key is shared, but the run and its result belong to acme.
+    let other = rt.update_with_start(keyed(Some("globex"))).await;
+    assert!(
+        matches!(
+            &other,
+            Err(SqliteError::TenantConflict { workflow_name, workflow_id })
+                if workflow_name == "cart" && workflow_id == "cart-tenant"
+        ),
+        "another tenant must not replay the acme admission, got: {other:?}"
+    );
+
+    // The owner and trusted code with no tenant replay the first outcome.
+    for tenant in [Some("acme"), None] {
+        let retry = rt
+            .update_with_start(keyed(tenant))
+            .await
+            .expect("the retry");
+        assert_eq!(retry.exec_id, first.exec_id, "{tenant:?}");
+        assert!(!retry.update_admitted, "{tenant:?}");
+        assert!(!retry.started_fresh, "{tenant:?}");
+    }
+    assert_eq!(admissions(&rt, first.exec_id, update_id), 1);
+    assert_eq!(runs_of(&rt, "cart", "cart-tenant"), 1);
+}
