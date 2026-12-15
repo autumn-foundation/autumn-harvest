@@ -308,17 +308,8 @@ pub(super) async fn process_workflow_task(
     //    load_workflow_replay_state prepends SignalReceived/TimerFired for
     //    pending signals and fired timers, so checking raw length alone is
     //    unreliable for brand-new workflows.
-    let has_scheduling_events = prepared.history_events.iter().any(|e| {
-        matches!(
-            e,
-            WorkflowEvent::ActivityScheduled { .. }
-                | WorkflowEvent::TimerStarted { .. }
-                | WorkflowEvent::ChildWorkflowStarted { .. }
-                | WorkflowEvent::LocalActivityScheduled { .. }
-                | WorkflowEvent::ActivityAwaitingExternal { .. }
-                | WorkflowEvent::MarkerRecorded { .. }
-        )
-    });
+    let has_scheduling_events =
+        crate::telemetry::scheduled_work_since_run_start(&prepared.history_events);
     // Synthetic liveness canary (issue #796, AC8): a probe emits ONLY
     // `harvest.canary.*` and no `harvest.workflow.*` business counter, so it is
     // excluded from `harvest.workflow.started` too.
