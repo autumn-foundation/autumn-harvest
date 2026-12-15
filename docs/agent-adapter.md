@@ -2405,7 +2405,8 @@ answers a wait with the "Answer agent wait" form.
 **Profile overlays (issue #2374).** The `profile` commands use the routes
 of the overlay store. Install the store with
 `HarvestPlugin::agent_overlay_store`. Without it, each route is `404`. The
-SQLite plugin does not serve these routes yet (epic #2466).
+SQLite plugin serves these routes on its control router, and writes their
+audit rows to the Harvest file.
 
 - `list` shows each version with its provenance and created time. The
   active version has `active: true`.
@@ -3379,7 +3380,8 @@ with the non-retryable error `SamplingPolicyInvalid`.
 Only an operator. The routes are `PUT` and `DELETE`
 `/admin/agents/{kind}/sampling-policy`, and both need the operator role.
 Without it, the call returns 403 and nothing changes. `GET` reads the
-policy and its newest audit rows.
+policy and its newest audit rows. On the SQLite plugin, the policy and
+both audit trails live in the control Harvest file.
 
 ```sh
 harvest agents sampling policy researcher show

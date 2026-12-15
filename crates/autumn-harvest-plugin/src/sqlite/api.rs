@@ -21,6 +21,10 @@
 //! the token and audit tables of the Harvest file. `sqlite::build` wraps
 //! this router in the admin-auth layer stack of `api.rs`, as on Postgres.
 //!
+//! The agent profile, refine policy and sampling policy routes are the
+//! Postgres handlers too. Their audit rows go to the Harvest file, and the
+//! sampling policy lives in it. Only the control router serves them.
+//!
 //! The schedule and retention admin routes are in `ops` (issue #2471).
 //!
 //! The admin read models are in `admin_reads` and `version_reads`. They call
@@ -111,8 +115,11 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     );
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
     // The token and audit routes use the Harvest file of the control
-    // Harvest, so no tenant route serves them (issue #2469).
-    let admin = crate::api::auth_admin_routes(state.flags.clone());
+    // Harvest, so no tenant route serves them (issue #2469). The agent
+    // profile and sampling policy stores are global to the app, so their
+    // routes are on the control router only.
+    let admin = crate::api::auth_admin_routes(state.flags.clone())
+        .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
     let verified = middleware::from_fn_with_state(state.clone(), verified_tenant_scope);

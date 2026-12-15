@@ -95,8 +95,9 @@ oidc = ["autumn-web/oauth2"]
 # SQLite database, and serves the core management API from it. Only an end
 # application may enable it. Cargo unifies features across the graph, so a
 # library that turns it on flips `autumn-web` to SQLite for every crate in the
-# build. See `docs/sqlite-plugin.md`.
-sqlite = ["autumn-web/sqlite", "dep:autumn-harvest-sqlite"]
+# build. See `docs/sqlite-plugin.md`. The agent store of the sampling policy
+# routes then lives in the Harvest file too.
+sqlite = ["autumn-web/sqlite", "dep:autumn-harvest-sqlite", "autumn-harvest-agent/sqlite"]
 
 
 [dependencies]

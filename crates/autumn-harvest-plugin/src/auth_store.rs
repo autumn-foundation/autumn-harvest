@@ -123,6 +123,27 @@ impl AuthStore {
     }
 }
 
+/// Write one audit row to the control store of `api_state`.
+///
+/// Each error is the error of the Postgres path. With no store yet, it is
+/// the error of a missing pool. With no connection, it is `503`.
+pub async fn insert_audit_row(
+    api_state: &crate::api::HarvestApiState,
+    record: &NewAuditRecord<'_>,
+) -> Result<(), AutumnError> {
+    let store = api_state.auth_store().ok_or_else(|| {
+        crate::api::map_error(HarvestError::Config(
+            "harvest storage pool is not configured".to_owned(),
+        ))
+    })?;
+    let to_http = |error: StoreError| match error {
+        StoreError::Unavailable(error) => error,
+        StoreError::Failed(error) => crate::api::map_error(error),
+    };
+    let mut session = store.session().await.map_err(to_http)?;
+    session.insert_audit(record).await.map_err(to_http)
+}
+
 /// One use of the store. See [`AuthStore::session`].
 pub enum AuthSession {
     /// One connection to the default shard. It is boxed, as a pool

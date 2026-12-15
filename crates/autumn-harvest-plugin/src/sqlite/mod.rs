@@ -151,6 +151,9 @@ pub(crate) struct SqliteParts {
     /// `HarvestPlugin::cost_deferrable_activities`. The start reads the
     /// cost signal of the app state for it, as on Postgres.
     pub cost_deferral: crate::cost::CostDeferral,
+    /// `HarvestPlugin::agent_overlay_store`. The agent profile routes read
+    /// it, as on Postgres.
+    pub agent_overlay_store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
     /// Each option that was set but has no SQLite port: its name and issue.
     pub refused: Vec<(&'static str, u32)>,
 }
@@ -364,6 +367,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         #[cfg(feature = "metrics")]
         metrics_scrape,
         cost_deferral,
+        agent_overlay_store,
         refused,
     } = parts;
 
@@ -391,6 +395,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     // Both are in place before the server binds.
     api_state.set_payload_codecs(start_parts.codecs.clone());
     api_state.set_decode_payloads_on_read(decode_payloads_on_read);
+    api_state.set_agent_overlay_store(agent_overlay_store);
     // The roles of a login replace those of `with_roles`, as on Postgres.
     #[cfg(feature = "oidc")]
     let auth = crate::api::AdminAuthLayers {
@@ -936,7 +941,7 @@ async fn start(
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
-    let (runtime, auth_store) = open_control(
+    let (runtime, stores) = open_control(
         path.clone(),
         Arc::clone(&registry),
         parts.audit_retention_days,
@@ -951,8 +956,9 @@ async fn start(
             return Err(AutumnError::service_unavailable_msg(error));
         }
     };
-    let auth_store = Arc::new(auth_store);
+    let auth_store = Arc::new(stores.auth);
     api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
+    api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
     let handle = HarvestSqlite::new(
         driver.sender.clone(),
         reader,
@@ -1058,20 +1064,26 @@ fn tenant_fleet(
     Ok(None)
 }
 
+/// The stores that the control file opens beside its runtime.
+struct ControlStores {
+    /// The token and audit store.
+    auth: autumn_harvest_sqlite::SqliteAuthStore,
+    /// The store of the sampling policy routes.
+    sampling: autumn_harvest_agent::sampling::SqliteSamplingPolicyStore,
+}
+
 /// Open the control file on a blocking thread: the runtime with its code
-/// schedules, then the token and audit store.
+/// schedules, then the token and audit store and the sampling policy
+/// store.
 ///
-/// Tokens and audit rows live in the Harvest file (issue #2469). The store
-/// opens before the driver starts, so its schema step never meets a driver
-/// write.
+/// Tokens and audit rows live in the Harvest file (issue #2469). So does
+/// the sampling policy of each agent kind. The stores open before the
+/// driver starts, so their schema steps never meet a driver write.
 async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
     audit_retention_days: i64,
-) -> autumn_web::AutumnResult<(
-    autumn_harvest_sqlite::SqliteRuntime,
-    autumn_harvest_sqlite::SqliteAuthStore,
-)> {
+) -> autumn_web::AutumnResult<(autumn_harvest_sqlite::SqliteRuntime, ControlStores)> {
     tokio::task::spawn_blocking(move || {
         let mut runtime = Driver::open(&path, &registry)?;
         Driver::upsert_code_schedules(&mut runtime, &registry)?;
@@ -1083,7 +1095,20 @@ async fn open_control(
                     path.display()
                 )
             })?;
-        Ok::<_, String>((runtime, auth_store))
+        let sampling = autumn_harvest_agent::sampling::SqliteSamplingPolicyStore::open(&path)
+            .map_err(|error| {
+                format!(
+                    "cannot open the sampling policy store on {}: {error}",
+                    path.display()
+                )
+            })?;
+        Ok::<_, String>((
+            runtime,
+            ControlStores {
+                auth: auth_store,
+                sampling,
+            },
+        ))
     })
     .await
     .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?

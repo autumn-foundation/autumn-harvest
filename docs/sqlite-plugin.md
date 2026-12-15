@@ -573,9 +573,14 @@ The agent reads its profile overlays through the store of the harness,
 such as `SqliteOverlayStore` in a file of its own. In a fleet database that
 a replicator checkpoints, open it with `SqliteOverlayStore::with_connector`.
 Each call then opens its own connection with the pragmas of the fleet. See
-the profile overlay section of `docs/agent-adapter.md`. The
-`/agents/{kind}/profile` routes still need Postgres, so the build refuses
-`agent_overlay_store`.
+the profile overlay section of `docs/agent-adapter.md`.
+
+Pass the same store to `HarvestPlugin::agent_overlay_store` to serve the
+`/agents/{kind}/profile` routes, as on Postgres. The control router serves
+them and the `/admin/agents/{kind}/sampling-policy` routes. The sampling
+policy lives in the control Harvest file. Each audit row of these routes
+goes to that file, so `GET /admin/audit` lists it. No `/tenants/{key}/..`
+route serves them, because the stores are global to the app.
 
 ## The transactional outbox
 
@@ -1413,7 +1418,6 @@ no-op would let an app believe a protection or a feature is on.
 | Option or mode | Issue |
 | --- | --- |
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
-| `agent_overlay_store` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
 | `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |

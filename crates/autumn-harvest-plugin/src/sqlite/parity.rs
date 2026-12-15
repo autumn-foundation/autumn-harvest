@@ -22,7 +22,6 @@ const OPTION_GAPS: &[(&str, u32)] = &[
     ("SourceBinding::queue", 2948),
     ("a Starts connector binding in BrokerCoordinates mode", 2948),
     ("HarvestPlugin::synthetic_canary", 2946),
-    ("HarvestPlugin::agent_overlay_store", 2947),
     ("HarvestPlugin::agent with sqlite_per_tenant", 2947),
 ];
 
