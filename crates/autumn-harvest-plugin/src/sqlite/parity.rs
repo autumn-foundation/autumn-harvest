@@ -23,9 +23,7 @@ const OPTION_GAPS: &[(&str, u32)] = &[
     ("a Starts connector binding in BrokerCoordinates mode", 2948),
     ("HarvestPlugin::synthetic_canary", 2946),
     ("HarvestPlugin::agent_overlay_store", 2947),
-    ("HarvestPlugin::cost_deferrable_activities", 2947),
     ("HarvestPlugin::agent with sqlite_per_tenant", 2947),
-    ("WorkerConfig::with_cost_hold", 2947),
 ];
 
 /// Each check of the SQLite build, by key and issue.

@@ -170,13 +170,9 @@ impl CostHold {
     }
 
     /// Report each change of the hold to `metrics`. The handler registry
-    /// sets it.
-    #[cfg(feature = "db")]
+    /// sets it. The SQLite runtime sets it from its own recorder.
     #[must_use]
-    pub(crate) fn with_metrics(
-        mut self,
-        metrics: Arc<dyn crate::telemetry::MetricsRecorder>,
-    ) -> Self {
+    pub fn with_metrics(mut self, metrics: Arc<dyn crate::telemetry::MetricsRecorder>) -> Self {
         self.metrics = Some(metrics);
         self
     }
@@ -253,10 +249,12 @@ impl CostHold {
     /// error. An unregistered name and a `schedule_to_start` default only
     /// log a warning.
     ///
+    /// The Postgres builder and the SQLite plugin build call it.
+    ///
     /// # Errors
     ///
     /// Returns a message for the first invalid name.
-    pub(crate) fn validate(&self, activities: &[crate::info::ActivityInfo]) -> Result<(), String> {
+    pub fn validate(&self, activities: &[crate::info::ActivityInfo]) -> Result<(), String> {
         for name in self.activities.iter() {
             if name.is_empty() {
                 return Err("cost hold names an empty activity".to_owned());

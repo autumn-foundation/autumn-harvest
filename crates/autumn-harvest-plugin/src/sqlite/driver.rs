@@ -178,6 +178,10 @@ pub struct Registry {
     /// `WorkerConfig::labels`. An activity with `requires` runs only when
     /// they meet it, as on Postgres.
     pub worker_labels: std::collections::HashMap<String, String>,
+    /// The cost hold of the worker configuration, or of
+    /// `HarvestPlugin::cost_deferrable_activities` (autumn#1720). Each
+    /// driver shares it, so one signal holds every file.
+    pub cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
     /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
     /// itself, as on Postgres.
     pub max_workflow_pause_duration: Duration,
@@ -226,6 +230,7 @@ impl Registry {
             scheduler_enabled: true,
             max_sessions: 0,
             worker_labels: std::collections::HashMap::new(),
+            cost_hold: None,
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             worker_id: uuid::Uuid::new_v4().to_string(),
@@ -820,6 +825,7 @@ impl Driver {
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
+        runtime.set_cost_hold(registry.cost_hold.clone());
         runtime.set_worker_id(registry.worker_id.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
         runtime

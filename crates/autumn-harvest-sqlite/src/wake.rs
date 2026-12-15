@@ -22,7 +22,10 @@
 //!   expiry of a held start;
 //! - an open batch job. Each drive dispatches a chunk of it, so the job is
 //!   due again at once. Its wake is its last write, and never before the
-//!   bound of the read.
+//!   bound of the read;
+//! - the recheck of a cost hold, while its signal is high and a task of a
+//!   held type is ready. The runtime adds it with [`has_ready_task_of`],
+//!   because the hold lives in memory.
 //!
 //! A backoff gates a drive only until it ends. A drive does not clear it.
 //! So a backoff that ended before the last drive started is no deadline.
@@ -56,6 +59,10 @@ use crate::error::SqliteResult;
 /// no deadline. `MIN` with a `NULL` argument is `NULL`, so each argument
 /// falls back to the other one.
 ///
+/// A ready task of a type that a cost hold holds now waits for the signal
+/// to fall. `?6` names those types. Only its deadlines count here, as for a
+/// parked task. The runtime adds the recheck of the hold.
+///
 /// A held task waits for a resume, not for a time. Its start budget does not
 /// apply while it is held. So only its close deadline counts, and a held
 /// task with none is no deadline. Its due time is in the past, so a read
@@ -75,7 +82,9 @@ SELECT MIN(at) FROM (
     SELECT CASE WHEN ",
     crate::dispatch_pause::held_task_sql!("k"),
     " THEN k.schedule_to_close_at
-                WHEN k.parked = 0 THEN k.run_at
+                WHEN k.parked = 0
+                 AND NOT (k.run_at <= ?4 AND k.name IN (SELECT value FROM json_each(?6)))
+                THEN k.run_at
                 ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
                          COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
@@ -122,7 +131,7 @@ SELECT MIN(at) FROM (
 
 /// The inputs of one [`next_wake_after`] read.
 #[derive(Debug, Clone, Copy)]
-pub struct Wake {
+pub struct Wake<'a> {
     /// The start of the last drive, in epoch milliseconds. That drive
     /// started each run whose backoff ended before it. So a backoff counts
     /// only after `consumed`.
@@ -138,6 +147,9 @@ pub struct Wake {
     /// The pause ceiling in milliseconds. A paused run resumes at
     /// `paused_at` plus the ceiling. `None` means that no pause ends.
     pub pause_ceiling_ms: Option<i64>,
+    /// The activity types that a cost hold holds now. Empty when no hold
+    /// is set, or when its signal is low.
+    pub cost_held: &'a [String],
 }
 
 /// The earliest time, in epoch milliseconds, at which a drive has due work
@@ -150,7 +162,7 @@ pub struct Wake {
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
 /// fails.
-pub fn next_wake_after(conn: &Connection, wake: &Wake) -> SqliteResult<Option<i64>> {
+pub fn next_wake_after(conn: &Connection, wake: &Wake<'_>) -> SqliteResult<Option<i64>> {
     let mut stmt = conn.prepare_cached(NEXT_WAKE_AT_SQL)?;
     Ok(stmt.query_row(
         params![
@@ -158,11 +170,50 @@ pub fn next_wake_after(conn: &Connection, wake: &Wake) -> SqliteResult<Option<i6
             wake.schedules,
             wake.after,
             wake.now,
-            wake.pause_ceiling_ms
+            wake.pause_ceiling_ms,
+            names_json(wake.cost_held)
         ],
         |row| row.get(0),
     )?)
 }
+
+/// `names` as a JSON array, for `json_each`.
+fn names_json(names: &[String]) -> String {
+    serde_json::to_string(names).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// Whether a running run has a ready task of one of `names` at `now`.
+///
+/// A ready task is `PENDING`, due, not parked and not held by an operator.
+/// A cost hold skips such a task, so the host must come back for it. A task
+/// that is due later has its own wake in [`next_wake_after`].
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
+/// fails.
+pub fn has_ready_task_of(conn: &Connection, names: &[String], now: i64) -> SqliteResult<bool> {
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached(HAS_READY_TASK_OF_SQL)?;
+    Ok(stmt.query_row(params![names_json(names), now], |row| row.get(0))?)
+}
+
+/// The read of [`has_ready_task_of`]. It reads the running runs through the
+/// state index, then their `PENDING` tasks by key, as the wake read does.
+const HAS_READY_TASK_OF_SQL: &str = concat!(
+    "\
+SELECT EXISTS (
+    SELECT 1
+      FROM harvest_executions r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
+     WHERE cast(r.state as blob) = cast('RUNNING' as blob)
+       AND k.state = 'PENDING' AND k.parked = 0 AND k.run_at <= ?2
+       AND k.name IN (SELECT value FROM json_each(?1))
+       AND NOT ",
+    crate::dispatch_pause::held_task_sql!("k"),
+    ")"
+);
 
 #[cfg(test)]
 mod tests {
@@ -177,9 +228,10 @@ mod tests {
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_WAKE_AT_SQL}"))
             .unwrap()
-            .query_map(params![0_i64, true, 0_i64, 0_i64, 60_000_i64], |row| {
-                row.get::<_, String>(3)
-            })
+            .query_map(
+                params![0_i64, true, 0_i64, 0_i64, 60_000_i64, "[]"],
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -206,5 +258,31 @@ mod tests {
                 "{alias}: {plan:#?}"
             );
         }
+    }
+
+    /// The held task read finds the running runs through the state index,
+    /// then their `PENDING` tasks by key.
+    #[test]
+    fn the_held_task_read_finds_tasks_by_run() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {HAS_READY_TASK_OF_SQL}"))
+            .unwrap()
+            .query_map(params![r#"["a"]"#, 0_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH r USING INDEX idx_harvest_executions_state")),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH k ")
+                    && step.ends_with("(exec_id=? AND state=?)")),
+            "{plan:#?}"
+        );
     }
 }

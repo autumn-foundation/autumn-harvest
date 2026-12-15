@@ -285,7 +285,8 @@ impl SqliteRuntime {
     /// - the unfired timers and pending activity retries of running runs;
     /// - the deadlines and backoffs of running runs;
     /// - the end of the pause ceiling of each paused run;
-    /// - the slots of unpaused schedules.
+    /// - the slots of unpaused schedules;
+    /// - the recheck of a cost hold, while it holds a ready task.
     ///
     /// A slot counts only while schedules are on. A backoff counts only
     /// while it is in the future. See
@@ -324,8 +325,9 @@ impl SqliteRuntime {
             after: i64::MIN,
             now,
             pause_ceiling_ms: self.pause_ceiling_ms(),
+            cost_held: self.cost_held_now(),
         };
-        crate::wake::next_wake_after(&self.conn, &wake)
+        self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)
     }
 
     /// As [`next_wake_since`](Self::next_wake_since), but only the deadlines
@@ -346,8 +348,45 @@ impl SqliteRuntime {
             after,
             now,
             pause_ceiling_ms: self.pause_ceiling_ms(),
+            cost_held: self.cost_held_now(),
         };
-        crate::wake::next_wake_after(&self.conn, &wake)
+        self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)
+    }
+
+    /// The activity types that the cost hold holds now. The last claim
+    /// read the signal, as on Postgres. Empty with no hold, or with a low
+    /// signal.
+    fn cost_held_now(&self) -> &[String] {
+        self.cost_hold
+            .as_ref()
+            .filter(|hold| hold.last_state() == Some(true))
+            .map_or(&[], autumn_harvest::cost_hold::CostHold::activities)
+    }
+
+    /// `deadline`, or the recheck of the cost hold when that comes first.
+    ///
+    /// The hold lives in memory, so the wake read cannot see it. A ready
+    /// task of a held type is due work while the signal is high. It is due
+    /// at the recheck time, not at once. So a host neither spins on it nor
+    /// sleeps past a fall of the signal.
+    fn with_cost_hold_wake(
+        &self,
+        deadline: Option<i64>,
+        wake: &crate::wake::Wake<'_>,
+    ) -> SqliteResult<Option<i64>> {
+        let Some(hold) = self.cost_hold.as_ref() else {
+            return Ok(deadline);
+        };
+        if !crate::wake::has_ready_task_of(&self.conn, wake.cost_held, wake.now)? {
+            return Ok(deadline);
+        }
+        let recheck = wake
+            .now
+            .saturating_add(super::duration_to_millis_saturating(hold.recheck()));
+        if recheck <= wake.after {
+            return Ok(deadline);
+        }
+        Ok(Some(deadline.map_or(recheck, |at| at.min(recheck))))
     }
 
     /// Set the app state that `ctx.state::<T>()` returns (issue #2467).
@@ -392,13 +431,18 @@ impl SqliteRuntime {
     /// The engine lifecycle counters go to it too, as on Postgres. A run
     /// records its start, its end, each activity attempt and each timer.
     /// A schedule records each run that it creates. Call it before the
-    /// first drive, so that no start goes to the old recorder.
+    /// first drive, so that no start goes to the old recorder. A cost hold
+    /// reports its gauge to the new recorder too.
     pub fn set_metrics(
         &mut self,
         metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     ) {
         // A parked context holds the old recorder.
         self.history_cache.drop_residents();
+        self.cost_hold = self
+            .cost_hold
+            .take()
+            .map(|hold| hold.with_metrics(std::sync::Arc::clone(&metrics)));
         self.metrics = metrics;
     }
 

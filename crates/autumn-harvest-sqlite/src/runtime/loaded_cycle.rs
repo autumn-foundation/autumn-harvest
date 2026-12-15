@@ -718,6 +718,7 @@ impl SqliteRuntime {
                 // Clones of the `Arc`s, so the drive can borrow `self` mutably.
                 let labels = std::sync::Arc::clone(&self.worker_labels);
                 let breakers = std::sync::Arc::clone(&self.breakers);
+                let cost_hold = self.cost_hold.clone();
                 // Clones of the store and the codecs, for the same reason.
                 let offloader = self.payload_offloader.clone();
                 let codecs = self.payload_codecs.clone();
@@ -737,6 +738,7 @@ impl SqliteRuntime {
                         .and_then(|p| p.admission.quota),
                     labels: &labels,
                     breakers: &breakers,
+                    cost_hold: cost_hold.as_ref(),
                     result_store: offloader.as_deref().map(|offloader| worker::ResultStore {
                         offloader,
                         codecs: &codecs,

@@ -459,6 +459,12 @@ flowchart LR
 - **Worker labels.** `WorkerConfig::labels` are the labels of each file. An
   activity with `requires` runs only when they meet it. See
   [the backend guide](sqlite-backend.md#activity-dispatch-options).
+- **Cost hold.** `cost_deferrable_activities` and
+  `WorkerConfig::with_cost_hold` hold their activity types while the cost
+  signal is high, as on Postgres. Each driver shares the one hold, so one
+  signal holds every file. A held task stays `PENDING`. The driver wakes at
+  `cost_hold_recheck` to read the signal again. A local activity in the
+  hold fails the build. See [Cost-aware deferral](cost-deferral.md).
 - **Pause ceiling.** `WorkerConfig::max_workflow_pause_duration` is the
   longest pause of a run in each file. A longer pause resumes itself, as on
   Postgres. `HarvestSqlite::pause_workflow` and `resume_workflow` pause and
@@ -646,7 +652,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429` |
 | `POST /workflows/{workflow_name}/signal-with-start` | |
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query |
-| `POST /workflows/{id}/cancel`, `/terminate` | optional `reason` |
+| `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
 | `GET`/`POST /workflows/{id}/query/{query_name}` | |
 | `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
 | `GET /workflows/{id}/update/{update_id}/result` | searches the retry chain, deepest first. `200`, `409`, `202` or `404`, as on Postgres |
@@ -656,7 +662,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/by-id/{workflow_name}/{workflow_id}` | also `/result` |
 | `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | |
 | `GET`/`POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` | wraps the answer as `execution_id` and `result` |
-| `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` | admin only. Optional `reason` |
+| `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` | admin only. Optional `reason`. The row of the cancel names the execution route, as on Postgres |
 | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
 | `GET /workflows/count` | `group_by`, `workflow_name`, `state`, `started_after`, `started_before`, `limit_groups` (#2468) |
 | `GET /workflows/summaries` | admin only. The Postgres filters, order and keyset cursor. Each row has `shard_id: 0` |
@@ -1388,11 +1394,12 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **The workflow routes write no audit row.** On Postgres, a start, a
-  signal, a cancel and the other mutations each write one. On SQLite,
-  `GET /admin/audit` lists the token and deny rows. It also lists each
-  refusal of a reserved name or type, and each agent answer (issue #2972).
-  See [Agent answers](#agent-answers).
+- **A start and a signal write no audit row when they succeed.** On
+  Postgres each writes one. On SQLite, `GET /admin/audit` lists the token
+  and deny rows. It also lists each refusal of a reserved name or type, and
+  each agent answer (issue #2972). See [Agent answers](#agent-answers). A
+  cancel, a terminate, a pause and the operator routes write the Postgres
+  rows.
 - The token and audit routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 
@@ -1406,7 +1413,7 @@ no-op would let an app believe a protection or a feature is on.
 | Option or mode | Issue |
 | --- | --- |
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
-| `agent_overlay_store`, `cost_deferrable_activities`, `WorkerConfig::with_cost_hold` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
+| `agent_overlay_store` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
 | `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
@@ -1426,7 +1433,8 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions`, `labels` and `max_workflow_pause_duration`,
+`max_concurrent_sessions`, `labels`, `cost_hold` and
+`max_workflow_pause_duration`,
 `load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.

@@ -398,3 +398,15 @@ outside the tenant scope is `403`, each with one audit row. With
 and a control route of a bound caller serves that file. `GET` of a run now
 returns its `tenant`. Tests: `tenant_parity` and `auth_parity` in the SQLite
 plugin suite, and the tenant token tests in `sqlite_plugin_fleet`.
+
+**Cost hold and stop audit rows on SQLite (issue #2947).** The SQLite plugin
+used to refuse `cost_deferrable_activities` and `WorkerConfig::with_cost_hold`.
+Now `SqliteRuntime::set_cost_hold` holds the named activity types while the
+cost signal is high, as on Postgres. A held task stays `PENDING` and spends
+no attempt, and the `harvest_cost_hold` gauge follows each change. A held
+task wakes the driver at the recheck time of the hold. The build refuses a
+local activity in the hold, as `try_build` does. Cancel and terminate now
+write the Postgres audit rows: one succeeded row on the stopped run, and one
+failed row for a malformed id or an unknown run. Tests: `cost_hold` in the
+SQLite suite, and `audit_parity` and the cost hold tests in the SQLite plugin
+suite.

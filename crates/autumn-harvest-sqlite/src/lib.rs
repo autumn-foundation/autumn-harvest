@@ -672,6 +672,9 @@
 //!       refused, as on Postgres.
 //!     - `requires`: a task waits until the worker labels meet it. Set them
 //!       with [`set_worker_labels`](crate::SqliteRuntime::set_worker_labels).
+//!     - A cost hold (autumn#1720): a task of a held type waits while the
+//!       cost signal is high. Set it with
+//!       [`set_cost_hold`](crate::SqliteRuntime::set_cost_hold).
 //!     - A raised `max_input_bytes` / `max_result_bytes`: the larger of the
 //!       declared and the global cap applies.
 //! - **REJECTED:** only what Postgres refuses.
