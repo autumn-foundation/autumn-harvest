@@ -240,6 +240,7 @@ impl SqliteRuntime {
             activity_input_caps: HashMap::new(),
             max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             payload_offloader: None,
+            payload_ref_scope: None,
             payload_codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
         })
     }

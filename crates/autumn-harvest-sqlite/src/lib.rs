@@ -967,6 +967,7 @@ mod operator;
 mod overlay_log;
 mod pause;
 mod payload_refs;
+mod payload_scope;
 mod query;
 mod queue;
 mod rate_limit_admin;
@@ -1027,6 +1028,7 @@ pub use crate::operator::{
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
 pub use crate::overlay_log::SqliteOverlayLog;
+pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};

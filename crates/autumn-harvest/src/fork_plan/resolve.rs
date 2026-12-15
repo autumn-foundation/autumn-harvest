@@ -793,6 +793,26 @@ fn unavailable(activity_id: ActivityExecId, name: &str, occurrence: u32) -> Work
     }
 }
 
+/// The blob key of the stored result that `event` records, or `None`.
+#[must_use]
+pub const fn stored_result_key(_event: &WorkflowEvent) -> Option<String> {
+    None
+}
+
+/// The failure that a recorded fork serves for a stored result whose blob
+/// no run references any more.
+#[must_use]
+pub fn served_blob_unavailable(activity_id: ActivityExecId, _key: &str) -> WorkflowEvent {
+    WorkflowEvent::ActivityFailed {
+        activity_id,
+        error: String::new(),
+        attempt: 0,
+        error_type: String::new(),
+        non_retryable: false,
+        details: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1715,5 +1735,42 @@ mod tests {
             live_effect_refusal(&[marker, signal]),
             Some("SignalExternalWorkflow")
         );
+    }
+
+    /// The failure for a lost blob is a non-retryable fork effect failure.
+    /// Its text names the key, and both backends serve the same event.
+    #[test]
+    fn served_blob_unavailable_is_a_non_retryable_fork_effect_failure() {
+        let id = ActivityExecId::new();
+        let WorkflowEvent::ActivityFailed {
+            activity_id,
+            error,
+            attempt,
+            error_type,
+            non_retryable,
+            details,
+        } = served_blob_unavailable(id, "k-1")
+        else {
+            panic!("the failure is an ActivityFailed");
+        };
+        assert_eq!(activity_id, id);
+        assert_eq!(
+            error,
+            "fork record names payload blob k-1, which no run references any more; set an \
+             activity override, or fork with effects = live to run it"
+        );
+        assert_eq!(attempt, 1);
+        assert_eq!(error_type, ERROR_TYPE_FORK_EFFECT_UNAVAILABLE);
+        assert!(non_retryable);
+        assert_eq!(details, None);
+
+        let stored =
+            crate::fan_out::StoredResult::new("mem", "k-1".to_string(), 3, "abc".to_string());
+        assert_eq!(
+            stored_result_key(&completed(id, stored.to_recorded_value())),
+            Some("k-1".to_string())
+        );
+        assert_eq!(stored_result_key(&completed(id, json!("plain"))), None);
+        assert_eq!(stored_result_key(&started(json!({}))), None);
     }
 }

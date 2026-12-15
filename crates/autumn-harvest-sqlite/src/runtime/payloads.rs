@@ -11,6 +11,7 @@ use autumn_harvest::retention::RetentionConfig;
 use tokio_util::sync::CancellationToken;
 
 use crate::ExecutionId;
+use crate::PayloadRefScope;
 use crate::error::SqliteResult;
 use crate::payload_refs;
 
@@ -33,6 +34,20 @@ impl SqliteRuntime {
     #[must_use]
     pub const fn payload_offloader(&self) -> Option<&Arc<PayloadOffloader>> {
         self.payload_offloader.as_ref()
+    }
+
+    /// Set the files that share the payload store of this runtime.
+    ///
+    /// A host that gives one store to several Harvest files sets it on each
+    /// runtime. `None` checks the own file only.
+    pub fn set_payload_ref_scope(&mut self, scope: Option<Arc<dyn PayloadRefScope>>) {
+        self.payload_ref_scope = scope;
+    }
+
+    /// The files that share the payload store of this runtime.
+    #[must_use]
+    pub fn payload_ref_scope(&self) -> Option<&Arc<dyn PayloadRefScope>> {
+        self.payload_ref_scope.as_ref()
     }
 
     /// The payload blobs that `exec` references, ordered by key.

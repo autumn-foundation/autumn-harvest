@@ -197,6 +197,9 @@ pub struct Registry {
     /// The payload store of the builder, behind its offloader. The fan-out
     /// result writer stores each result in it, as on Postgres.
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The Harvest files that share the payload store. A fleet app sets it,
+    /// because each file of the fleet gets the same store.
+    pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
 }
 
 impl Registry {
@@ -223,6 +226,7 @@ impl Registry {
             effective_config: None,
             codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             payload_offloader: None,
+            payload_ref_scope: None,
         }
     }
 }

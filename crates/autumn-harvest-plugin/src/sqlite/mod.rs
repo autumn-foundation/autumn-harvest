@@ -53,6 +53,7 @@ mod outbox;
 #[cfg(test)]
 mod parity;
 mod pause;
+mod payload_scope;
 mod rate_limits;
 mod reads;
 mod replica;
@@ -850,6 +851,7 @@ async fn start(
         effective_config: Some(effective_config),
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
+        payload_ref_scope: None,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let (runtime, auth_store) = open_control(
