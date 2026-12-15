@@ -204,9 +204,6 @@ pub async fn drain_ready(
             elapsed,
             silent,
         } = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
-        if !silent {
-            record_attempt(owner.metrics, &task.name, elapsed, &result);
-        }
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
         // [`finalize_heartbeat_timeout`].
@@ -221,6 +218,7 @@ pub async fn drain_ready(
             }
             continue;
         }
+        record_attempt(owner.metrics, &task.name, elapsed, &result);
 
         // Enforce the start-to-close timeout (#1069) when the scheduling command
         // set one (`start_to_close_override`, stored on the task row). A
@@ -263,14 +261,7 @@ pub async fn drain_ready(
         //
         // The start-to-close check comes first, so an overrun of both records
         // `StartToClose`, as before.
-        let timed_out = if start_to_close_exceeded(elapsed, task.start_to_close_ms) {
-            Some(TimeoutType::StartToClose)
-        } else if schedule_to_close_exceeded(finalize_now, task.schedule_to_close_at) {
-            Some(TimeoutType::ScheduleToClose)
-        } else {
-            None
-        };
-        if let Some(timeout) = timed_out {
+        if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
             ticket.finish(AttemptOutcome::RetryableFailure);
             finalize_activity_timeout(conn, exec_id, &task, timeout)?;
             produced = true;
@@ -1726,6 +1717,23 @@ pub fn finalize_activity_result(
 
 /// Finalize the body result of `task`, through the result writer when the
 /// task has one. `clock` holds the cycle `now` and the finalize time.
+/// Returns the timeout that an attempt overran, if any.
+///
+/// Start-to-close comes first, so an overrun of both records `StartToClose`.
+fn post_body_timeout(
+    elapsed: std::time::Duration,
+    task: &ClaimedTask,
+    finalize_now: i64,
+) -> Option<TimeoutType> {
+    if start_to_close_exceeded(elapsed, task.start_to_close_ms) {
+        Some(TimeoutType::StartToClose)
+    } else if schedule_to_close_exceeded(finalize_now, task.schedule_to_close_at) {
+        Some(TimeoutType::ScheduleToClose)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finalize_body_result(
     conn: &mut Connection,
