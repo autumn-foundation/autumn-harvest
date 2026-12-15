@@ -916,8 +916,8 @@ pub struct PurgeGuard {
 /// It is the rule of the Postgres purge, for the one shard of a file:
 ///
 /// - It never deletes a decommission or a reactivate row.
-/// - It keeps a row that a live export still owes: a row with no seq, or
-///   a seq above the acknowledged seq of a live cursor.
+/// - It keeps each row that a live export still owes. Such a row has no
+///   seq, or a seq above the acknowledged seq of a live cursor.
 /// - A live cursor, `protect_unexported`, or a configured export with no
 ///   cursor yet turns that protection on.
 ///
