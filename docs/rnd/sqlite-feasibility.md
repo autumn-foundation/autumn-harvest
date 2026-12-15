@@ -495,8 +495,8 @@ by `sqlite_history_replays_on_core_replayer` in
 by the SQLite backend replays clean on the core `WorkflowReplayer`. Alongside
 it, `stored_event_matches_golden_encoding` pins the adjacently-tagged JSON
 byte-for-byte and `pg_shaped_history_with_activity_started_is_replay_equivalent`
-proves a Postgres-shaped history (which carries an `ActivityStarted` the SQLite
-backend never writes) is replay-equivalent.
+proves a Postgres-shaped history, with an `ActivityStarted` for each attempt,
+is replay-equivalent. The SQLite backend now writes the same start.
 
 **No new `WorkflowEvent` variant was introduced.** That was the point: the
 event log is portable *because* the schema did not change.

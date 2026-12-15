@@ -176,11 +176,12 @@ pub async fn drain_ready(
         }
 
         // Ask the breaker after the deadline checks, as Postgres does. An open
-        // breaker runs no body. An admitted task records its start here, and
-        // no other task does. See [`breaker_admit`].
+        // breaker runs no body. An admitted task and a `FailFast` short
+        // circuit record a start here. No other task does. See
+        // [`breaker_admit`].
         let ticket = match breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync)? {
             BreakerAdmit::Run(ticket) => ticket,
-            BreakerAdmit::Deferred => continue,
+            BreakerAdmit::Deferred | BreakerAdmit::Lost => continue,
             BreakerAdmit::Failed => {
                 produced = true;
                 if settle_after_first_terminal {
@@ -854,6 +855,9 @@ enum BreakerAdmit<'a> {
     Deferred,
     /// A `FailFast` breaker failed the task with `CircuitOpen`.
     Failed,
+    /// The claim is no longer current, so no body runs. An operator fail-now
+    /// took the task and recorded its terminal event.
+    Lost,
 }
 
 /// The dispatch token of one attempt that a breaker tracks.
@@ -905,6 +909,10 @@ impl Drop for BreakerTicket<'_> {
 /// A task that runs records its start before this function returns, at the
 /// `sync` level of its claim. See [`record_start`]. A deferred task records
 /// no start, as on Postgres.
+///
+/// A claim that an operator fail-now took returns [`BreakerAdmit::Lost`],
+/// and no body runs, as on Postgres. The breaker hears that the call did not
+/// start, and the rate token of the call goes back to its bucket.
 fn breaker_admit<'a>(
     conn: &mut Connection,
     exec_id: ExecutionId,
@@ -921,7 +929,17 @@ fn breaker_admit<'a>(
         token: None,
     };
     let Some(policy) = breakers.policy(&task.name) else {
-        record_start(conn, exec_id, task, owner.sessions.worker_id, sync)?;
+        // The claim took the rate token of this task.
+        if !record_start(
+            conn,
+            exec_id,
+            task,
+            owner.sessions.worker_id,
+            sync,
+            claim_now,
+        )? {
+            return Ok(BreakerAdmit::Lost);
+        }
         return Ok(BreakerAdmit::Run(untracked));
     };
     match breakers.on_dispatch(&task.name, std::time::Instant::now()) {
@@ -947,9 +965,18 @@ fn breaker_admit<'a>(
                     return Ok(BreakerAdmit::Deferred);
                 }
             }
-            // An error here drops the ticket, so the breaker hears that the
-            // call did not start.
-            record_start(conn, exec_id, task, owner.sessions.worker_id, sync)?;
+            // An error or a lost claim here drops the ticket, so the breaker
+            // hears that the call did not start.
+            if !record_start(
+                conn,
+                exec_id,
+                task,
+                owner.sessions.worker_id,
+                sync,
+                claim_now,
+            )? {
+                return Ok(BreakerAdmit::Lost);
+            }
             Ok(BreakerAdmit::Run(ticket))
         }
         DispatchDecision::ShortCircuit {
@@ -978,20 +1005,13 @@ fn breaker_admit<'a>(
                 .into_error_payload();
                 // Postgres records a start before the `CircuitOpen` failure,
                 // although no body runs. Both commit in one transaction here.
+                // A lost claim writes nothing.
                 let tx = conn.transaction()?;
-                if queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
-                    append_start(&tx, exec_id, task, owner.sessions.worker_id)?;
-                    finalize_within_tx(
-                        &tx,
-                        exec_id,
-                        task,
-                        1,
-                        claim_now,
-                        claim_now,
-                        Err(error),
-                        &[],
-                    )?;
+                if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+                    return Ok(BreakerAdmit::Lost);
                 }
+                append_start(&tx, exec_id, task, owner.sessions.worker_id)?;
+                finalize_within_tx(&tx, exec_id, task, 1, claim_now, claim_now, Err(error), &[])?;
                 tx.commit()?;
                 Ok(BreakerAdmit::Failed)
             }
@@ -1003,7 +1023,12 @@ fn breaker_admit<'a>(
 ///
 /// Postgres appends this event after its dispatch gates, in its own
 /// transaction, and only while the claim is held. This function does the
-/// same. A claim that an operator fail-now took writes nothing.
+/// same.
+///
+/// The return is `false` when an operator fail-now took the claim. Then the
+/// call writes no start, and the body must not run. The rate token that the
+/// call took goes back to its bucket in the same transaction, as on
+/// Postgres.
 ///
 /// `sync` is the level of the claim commit. Under [`ClaimSync::Deferred`]
 /// this commit is not synced either. A power loss that drops the start then
@@ -1015,15 +1040,16 @@ fn record_start(
     task: &ClaimedTask,
     worker_id: &str,
     sync: ClaimSync,
-) -> SqliteResult<()> {
+    claim_now: i64,
+) -> SqliteResult<bool> {
     if sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
-        let recorded = record_start_tx(relaxed.conn, exec_id, task, worker_id);
+        let recorded = record_start_tx(relaxed.conn, exec_id, task, worker_id, claim_now);
         // Restore the sync level first, so an error below cannot skip it.
         relaxed.restore()?;
         return recorded;
     }
-    record_start_tx(conn, exec_id, task, worker_id)
+    record_start_tx(conn, exec_id, task, worker_id, claim_now)
 }
 
 /// One transaction of [`record_start`].
@@ -1032,13 +1058,17 @@ fn record_start_tx(
     exec_id: ExecutionId,
     task: &ClaimedTask,
     worker_id: &str,
-) -> SqliteResult<()> {
+    claim_now: i64,
+) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
-    if queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+    let current = queue::claim_is_current(&tx, &task.task_id, task.attempt)?;
+    if current {
         append_start(&tx, exec_id, task, worker_id)?;
+    } else if let Some(key) = &task.dispatch.rate_limit_key {
+        dispatch::refund_token(&tx, key, claim_now)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(current)
 }
 
 /// Append `ActivityStarted` for `task` in the caller's transaction.
@@ -1585,7 +1615,8 @@ impl SignalIngest {
 ///
 /// Returns `true` if a terminal event was appended, so the run may progress.
 /// A crash before the commit leaves the task `RUNNING` for orphan reclaim. A
-/// crash after it leaves a clean `DONE` row and a terminal-only history.
+/// crash after it leaves a clean `DONE` row. The history then holds the start
+/// of the attempt and one terminal event.
 ///
 /// A completion also writes `llm_calls` to the cost ledger in the same
 /// transaction (issue #2275). Any other outcome drops them.
@@ -3705,6 +3736,50 @@ mod tests {
         assert_eq!(
             task_state, "DONE",
             "the timed-out task is terminal (not requeued)"
+        );
+    }
+
+    // An operator fail-now that takes the claim before the start leaves no
+    // start, and the body must not run, as on Postgres.
+    #[test]
+    fn a_claim_lost_before_the_start_runs_no_body() {
+        let mut conn = open();
+        let exec = ExecutionId::new();
+        store::insert_execution(
+            &conn,
+            exec,
+            "wf",
+            &exec.to_string(),
+            &serde_json::json!(null),
+        )
+        .unwrap();
+        seed_pending_activity(&conn, exec, "act");
+        let activities = one_activity();
+        let owner = test_owner();
+        let (task, spec, sync) =
+            super::claim_ready(&mut conn, exec, 0, 0, &activities, &owner, ClaimSync::Full)
+                .unwrap()
+                .expect("the task is claimed");
+
+        // A second writer fails the task while the claim is in flight.
+        conn.execute(
+            "UPDATE harvest_tasks SET state = 'FAILED' WHERE task_id = ?1",
+            [&task.task_id],
+        )
+        .unwrap();
+
+        let admit =
+            super::breaker_admit(&mut conn, exec, &task, spec.unwrap(), &owner, 0, sync).unwrap();
+        assert!(
+            matches!(admit, super::BreakerAdmit::Lost),
+            "a lost claim runs no body"
+        );
+        let history = store::load_history(&conn, exec).unwrap();
+        assert!(
+            !history
+                .iter()
+                .any(|e| matches!(e, autumn_harvest::WorkflowEvent::ActivityStarted { .. })),
+            "a lost claim records no start:\n{history:?}"
         );
     }
 
