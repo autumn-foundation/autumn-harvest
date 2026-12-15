@@ -20,10 +20,12 @@
 //!
 //! A ledger row has no shard, so the seq space belongs to the database. So
 //! one live cursor exports each database. A shard creates its cursor only
-//! when no other live cursor is there. Of two live cursors, the one that
-//! sorts first by stream and shard exports, and the other sends nothing. So
-//! two shards that share a database never send a row twice, and the stream
-//! never stops while the first exporter runs.
+//! when no other live cursor is there. An advisory lock serializes that
+//! check, so two first ticks never both create a cursor. An operator insert
+//! can still leave two live cursors. The one that sorts first by stream and
+//! shard exports, and the other sends nothing. So two shards that share a
+//! database never send a row twice, and the stream never stops while the
+//! first exporter runs.
 
 use diesel::{
     ExpressionMethods as _, OptionalExtension as _, QueryDsl as _, Queryable, Selectable,
@@ -170,14 +172,87 @@ async fn earlier_live_cursor(
 /// label that the link of the row does not bind. A retired row stays
 /// retired.
 ///
+/// A database-wide advisory lock serializes the provisioning. Two inserts
+/// of different shards could each see no live cursor, and both commit. The
+/// lock makes the second insert wait for the first commit. Its snapshot
+/// then sees the first cursor, so it inserts nothing.
+///
+/// The snapshot must come after the lock wait, so the provisioning needs
+/// READ COMMITTED. With no open transaction, it pins that level on its own
+/// `BEGIN`, so a database default of REPEATABLE READ cannot disable the
+/// guarantee. Inside a caller transaction, it refuses any other level.
+///
 /// # Errors
 ///
-/// [`WriteLedgerStoreError::Database`] when the statement fails.
+/// - [`WriteLedgerStoreError::Database`] when a statement fails.
+/// - [`WriteLedgerError::ProvisionIsolation`] when a caller transaction is
+///   not READ COMMITTED.
 pub async fn ensure_export_cursor(
     conn: &mut AsyncPgConnection,
     stream_id: &LedgerCode,
     shard: i32,
 ) -> Result<(), WriteLedgerStoreError> {
+    if at_top_level(conn) {
+        let mut tx = conn.build_transaction().read_committed();
+        Box::pin(tx.run::<_, WriteLedgerStoreError, _>(async move |conn| {
+            provision_cursor(conn, stream_id, shard).await
+        }))
+        .await
+    } else {
+        Box::pin(
+            conn.transaction::<_, WriteLedgerStoreError, _>(async move |conn| {
+                provision_cursor(conn, stream_id, shard).await
+            }),
+        )
+        .await
+    }
+}
+
+/// Whether `conn` has no open transaction.
+fn at_top_level(conn: &mut AsyncPgConnection) -> bool {
+    use diesel_async::{AnsiTransactionManager, TransactionManager};
+    matches!(
+        <AnsiTransactionManager as TransactionManager<AsyncPgConnection>>::transaction_manager_status_mut(conn)
+            .transaction_depth(),
+        Ok(None)
+    )
+}
+
+#[derive(diesel::QueryableByName)]
+struct Isolation {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    isolation: String,
+}
+
+/// Take the provisioning lock. Returns the isolation level of the open
+/// transaction.
+///
+/// The same lock comes first in [`ensure_export_cursor`] and in
+/// [`retire_export_cursor`]. Each takes a cursor row only after it. So an
+/// operator transaction that retires and then provisions cannot deadlock
+/// with a tick.
+async fn lock_provisioning(conn: &mut AsyncPgConnection) -> Result<String, WriteLedgerStoreError> {
+    let row: Isolation = diesel::sql_query(
+        "SELECT current_setting('transaction_isolation') AS isolation \
+         FROM (SELECT pg_advisory_xact_lock( \
+                   hashtextextended('harvest_write_ledger_cursor:provision', 0))) l",
+    )
+    .get_result(conn)
+    .await?;
+    Ok(row.isolation)
+}
+
+/// The body of [`ensure_export_cursor`], inside its transaction.
+async fn provision_cursor(
+    conn: &mut AsyncPgConnection,
+    stream_id: &LedgerCode,
+    shard: i32,
+) -> Result<(), WriteLedgerStoreError> {
+    // The lock and the insert are two statements. So the insert reads a
+    // snapshot that it takes after the lock.
+    if lock_provisioning(conn).await? != "read committed" {
+        return Err(WriteLedgerError::ProvisionIsolation.into());
+    }
     diesel::sql_query(
         "INSERT INTO harvest_write_ledger_cursor \
              (stream_id, shard_id, last_assigned_seq, last_acked_seq) \
@@ -535,30 +610,40 @@ pub async fn release_export_claim(
 ///
 /// Returns `true` when a live cursor was retired.
 ///
+/// It takes the provisioning lock of [`ensure_export_cursor`] before the
+/// cursor row. So a retire and a provisioning in one operator transaction
+/// cannot deadlock with a tick.
+///
 /// # Errors
 ///
-/// [`WriteLedgerStoreError::Database`] when the statement fails.
+/// [`WriteLedgerStoreError::Database`] when a statement fails.
 pub async fn retire_export_cursor(
     conn: &mut AsyncPgConnection,
     stream_id: &LedgerCode,
     shard: i32,
 ) -> Result<bool, WriteLedgerStoreError> {
-    use harvest_write_ledger_cursor::dsl as c;
-    let now = Timestamp::now().to_diesel();
-    let retired = diesel::update(
-        c::harvest_write_ledger_cursor
-            .filter(c::stream_id.eq(stream_id.as_str()))
-            .filter(c::shard_id.eq(shard))
-            .filter(c::retired_at.is_null()),
+    Box::pin(
+        conn.transaction::<_, WriteLedgerStoreError, _>(async move |conn| {
+            use harvest_write_ledger_cursor::dsl as c;
+            lock_provisioning(conn).await?;
+            let now = Timestamp::now().to_diesel();
+            let retired = diesel::update(
+                c::harvest_write_ledger_cursor
+                    .filter(c::stream_id.eq(stream_id.as_str()))
+                    .filter(c::shard_id.eq(shard))
+                    .filter(c::retired_at.is_null()),
+            )
+            .set((
+                c::retired_at.eq(Some(now)),
+                c::lease_until.eq(None::<jiff_diesel::Timestamp>),
+                c::updated_at.eq(now),
+            ))
+            .execute(conn)
+            .await?;
+            Ok(retired > 0)
+        }),
     )
-    .set((
-        c::retired_at.eq(Some(now)),
-        c::lease_until.eq(None::<jiff_diesel::Timestamp>),
-        c::updated_at.eq(now),
-    ))
-    .execute(conn)
-    .await?;
-    Ok(retired > 0)
+    .await
 }
 
 /// Start a new chain of `stream_id` on `shard` after its stamped rows.

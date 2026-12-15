@@ -402,8 +402,11 @@ strands each unstamped row.
   URL. The SQLite plugin has no audit webhook stream, so it needs no check.
 - No redrive, decommission or status route for the ledger cursor ships
   yet. The audit cursor keeps its own.
-- One live cursor exports a database. A ledger row names no shard. So of
-  two live cursors, the one with the lower `(stream_id, shard_id)` exports,
+- One live cursor exports a database. A ledger row names no shard. A
+  cursor is created only when no other live cursor is there. On Postgres
+  an advisory lock and READ COMMITTED serialize that check. On SQLite the
+  write lock of the file does. Of two live cursors, as an operator insert
+  can leave them, the one with the lower `(stream_id, shard_id)` exports,
   and the other defers with the refusal `SharedDatabase`. A new cursor
   starts after the stamped rows. `retire_export_cursor` and
   `SqliteRuntime::retire_write_ledger_cursor` hand a database to a new

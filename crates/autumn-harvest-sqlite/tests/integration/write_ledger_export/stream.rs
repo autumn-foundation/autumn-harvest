@@ -478,6 +478,44 @@ async fn the_cursor_is_provisioned_once_and_claims_one_epoch_at_a_time() {
     assert!(second.is_none());
 }
 
+/// Two first ticks race on one file. Shard 0 creates its cursor in an open
+/// writer turn. Shard 1 waits for that commit, then creates none. The
+/// write lock of the file comes before the read of the insert, so the
+/// check and the insert are one step. The Postgres twin needs an advisory
+/// lock for this.
+#[tokio::test]
+async fn two_first_ticks_in_one_file_create_one_cursor() {
+    let (_dir, path, conn) = file();
+    let now = Timestamp::now();
+    conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
+    ensure_export_cursor(&conn, &LEDGER_STREAM, 0, now).expect("cursor 0");
+
+    let other = Connection::open(&path).expect("a second connection");
+    other
+        .busy_timeout(std::time::Duration::from_secs(30))
+        .expect("busy timeout");
+    let second = std::thread::spawn(move || {
+        ensure_export_cursor(&other, &LEDGER_STREAM, 1, now).expect("cursor 1");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !second.is_finished(),
+        "the second tick waits for the writer turn of the first"
+    );
+    conn.execute_batch("COMMIT").expect("commit");
+    second.join().expect("the second tick");
+
+    let mut stmt = conn
+        .prepare("SELECT shard_id FROM harvest_write_ledger_cursor ORDER BY shard_id")
+        .expect("prepare");
+    let shards: Vec<i32> = stmt
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("cursors");
+    assert_eq!(shards, vec![0], "one cursor per file");
+}
+
 /// A file can stream under its own stream id, as a fleet tenant file does.
 /// The links bind it, so the chain verifies under that id only.
 #[tokio::test]

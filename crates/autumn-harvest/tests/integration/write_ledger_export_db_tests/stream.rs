@@ -12,15 +12,15 @@ use autumn_harvest::completion_callback::CallbackSecret;
 use autumn_harvest::ledger_digest::{DigestRole, LedgerKey};
 use autumn_harvest::types::{ActivityExecId, ExecutionId};
 use autumn_harvest::write_ledger::pg::{
-    apply_export_outcome, claim_export_batch, ensure_export_cursor, export_once, insert_entries,
-    reanchor_export_chain, retire_export_cursor, verify_export_chain,
+    WriteLedgerStoreError, apply_export_outcome, claim_export_batch, ensure_export_cursor,
+    export_once, insert_entries, reanchor_export_chain, retire_export_cursor, verify_export_chain,
 };
 use autumn_harvest::write_ledger::{
     LEDGER_STREAM, LedgerPosition, LedgerStep, ROLE_TOOL_ARGS, ROLE_TOOL_RESULT, WriteLedgerBatch,
-    WriteLedgerConfig, WriteLedgerEntry, WriteLedgerExport, WriteLedgerRecord, WriteLedgerSink,
-    ledger_link,
+    WriteLedgerConfig, WriteLedgerEntry, WriteLedgerError, WriteLedgerExport, WriteLedgerRecord,
+    WriteLedgerSink, ledger_link,
 };
-use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 
 use super::{at, code, fixture, ledger_rows};
 
@@ -548,8 +548,8 @@ async fn two_shards_in_one_database_export_each_row_once() {
     assert!(report.is_intact(), "{report:?}");
 }
 
-/// Two live cursors that already exist, as after a race of two first
-/// ticks: the lower one exports, the other one sends nothing.
+/// Two live cursors that already exist, as an operator insert can leave
+/// them: the lower one exports, the other one sends nothing.
 #[tokio::test]
 async fn of_two_live_cursors_the_lower_one_exports() {
     let mut f = fixture("wl_stream_two_cursors").await;
@@ -573,6 +573,142 @@ async fn of_two_live_cursors_the_lower_one_exports() {
     assert_eq!(drain_shard(conn, &export, 0).await, 2);
     assert_eq!(drain_shard(conn, &export, 1).await, 0);
     assert_eq!(sink.records().len(), 2);
+}
+
+#[derive(diesel::QueryableByName)]
+struct Waiting {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    waiting: bool,
+}
+
+/// Whether a session other than this one waits on an advisory lock.
+async fn advisory_waiter(conn: &mut AsyncPgConnection) -> bool {
+    diesel::sql_query(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+               AND wait_event_type = 'Lock' AND wait_event = 'advisory' \
+         ) AS waiting",
+    )
+    .get_result::<Waiting>(conn)
+    .await
+    .expect("pg_stat_activity")
+    .waiting
+}
+
+/// Two first ticks race on one database under the session default
+/// `isolation`. Returns the shards of the cursors that remain.
+///
+/// Shard 0 creates its cursor in an open READ COMMITTED transaction. Shard
+/// 1 runs while that transaction is open. Its provisioning must wait for
+/// the commit, then create none.
+async fn race_two_first_ticks(prefix: &str, isolation: &str) -> Vec<i32> {
+    let f = fixture(prefix).await;
+    let session = format!("SET default_transaction_isolation = '{isolation}'");
+    let mut conn = AsyncPgConnection::establish(&f.db.url())
+        .await
+        .expect("a first connection");
+    let mut other = AsyncPgConnection::establish(&f.db.url())
+        .await
+        .expect("a second connection");
+    let mut probe = AsyncPgConnection::establish(&f.db.url())
+        .await
+        .expect("a probe connection");
+    conn.batch_execute(&session).await.expect("session level");
+    other.batch_execute(&session).await.expect("session level");
+    // A diesel transaction, so the nested provisioning is a savepoint and
+    // only this closure commits.
+    let mut tx = conn.build_transaction().read_committed();
+    let second = Box::pin(tx.run::<_, diesel::result::Error, _>(async move |conn| {
+        ensure_export_cursor(conn, &LEDGER_STREAM, 0)
+            .await
+            .expect("cursor 0");
+        let second = tokio::spawn(async move {
+            ensure_export_cursor(&mut other, &LEDGER_STREAM, 1)
+                .await
+                .expect("cursor 1");
+        });
+        // Commit only when the second tick has finished or waits on the
+        // lock. So it always runs while the first is uncommitted.
+        for _ in 0..500 {
+            if second.is_finished() || advisory_waiter(&mut probe).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(second)
+    }))
+    .await
+    .expect("commit");
+    second.await.expect("the second tick");
+    cursor_shards(&mut conn).await
+}
+
+/// Two first ticks race on one database. A snapshot check alone lets each
+/// one see no cursor and create its own.
+#[tokio::test]
+async fn two_first_ticks_in_one_database_create_one_cursor() {
+    assert_eq!(
+        race_two_first_ticks("wl_stream_cursor_race", "read committed").await,
+        vec![0],
+        "one cursor per database"
+    );
+}
+
+/// A database default of REPEATABLE READ takes the snapshot before the lock
+/// wait. The provisioning pins READ COMMITTED, so the default changes
+/// nothing (issue #807 is the same bug class).
+#[tokio::test]
+async fn two_first_ticks_create_one_cursor_under_a_repeatable_read_default() {
+    assert_eq!(
+        race_two_first_ticks("wl_stream_cursor_race_rr", "repeatable read").await,
+        vec![0],
+        "one cursor per database"
+    );
+}
+
+/// Inside a caller transaction, the provisioning cannot pin its level. It
+/// refuses REPEATABLE READ rather than check a stale snapshot.
+#[tokio::test]
+async fn a_nested_provisioning_refuses_repeatable_read() {
+    let mut f = fixture("wl_stream_cursor_rr_refused").await;
+    let conn = &mut f.conn;
+    let mut tx = conn.build_transaction().repeatable_read();
+    let refused = Box::pin(tx.run::<_, diesel::result::Error, _>(async |conn| {
+        Ok(ensure_export_cursor(conn, &LEDGER_STREAM, 0).await)
+    }))
+    .await
+    .expect("the transaction");
+    assert!(
+        matches!(
+            refused,
+            Err(WriteLedgerStoreError::Invalid(
+                WriteLedgerError::ProvisionIsolation
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(cursor_shards(conn).await, Vec::<i32>::new());
+}
+
+/// An operator retires a cursor and provisions the next one in one
+/// transaction. Both take the provisioning lock first, so the second take
+/// is a re-entry and the flow commits.
+#[tokio::test]
+async fn a_retire_and_a_new_cursor_share_one_transaction() {
+    let mut f = fixture("wl_stream_cursor_handover").await;
+    let conn = &mut f.conn;
+    ensure_export_cursor(conn, &LEDGER_STREAM, 0)
+        .await
+        .expect("cursor 0");
+    let mut tx = conn.build_transaction().read_committed();
+    Box::pin(tx.run::<_, WriteLedgerStoreError, _>(async |conn| {
+        assert!(retire_export_cursor(conn, &LEDGER_STREAM, 0).await?);
+        ensure_export_cursor(conn, &LEDGER_STREAM, 1).await
+    }))
+    .await
+    .expect("the handover");
+    assert_eq!(cursor_shards(conn).await, vec![0, 1]);
 }
 
 /// An unsharded cursor 0 stays in a database that became shard 1. An

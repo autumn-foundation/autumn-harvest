@@ -143,4 +143,12 @@ pub enum WriteLedgerError {
          no commit; stage each entry before the commit"
     )]
     AfterCommit,
+    /// The cursor provisioning ran inside a caller transaction that is not
+    /// READ COMMITTED. Its check would then read a snapshot from before its
+    /// lock wait, so two shards could each create a cursor.
+    #[error(
+        "the write ledger cursor provisioning needs READ COMMITTED; call it outside a \
+         transaction, or inside a READ COMMITTED one"
+    )]
+    ProvisionIsolation,
 }

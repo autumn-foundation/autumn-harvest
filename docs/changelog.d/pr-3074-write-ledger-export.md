@@ -38,7 +38,8 @@ records the same bytes as before.
   `harvest_write_ledger:<key name>`. A tenant id over 36 bytes does not fit
   one, so that file is not streamed, and the plugin logs an error.
 - One live cursor exports a database, because a ledger row names no shard.
-  Of two live cursors, the lower `(stream_id, shard_id)` exports and the
+  A cursor is created only when no other live cursor is there. An advisory
+  lock serializes that check on Postgres. Of two live cursors, the lower `(stream_id, shard_id)` exports and the
   other defers with `SharedDatabase`. A new cursor starts after the stamped
   rows, so it never sends a row again. `retire_export_cursor` and
   `SqliteRuntime::retire_write_ledger_cursor` hand a database to a new

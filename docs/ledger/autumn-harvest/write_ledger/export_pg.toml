@@ -21,11 +21,11 @@ kind = ["read"]
 tables = ["harvest_write_ledger_cursor"]
 measured = "unmeasured"
 
-["ensure_export_cursor"]
+["lock_provisioning"]
 driver = "per_tick"
 backend = ["postgres"]
-kind = ["read", "write"]
-tables = ["harvest_write_ledger", "harvest_write_ledger_cursor"]
+kind = ["read"]
+tables = ["harvest_write_ledger_cursor"]
 measured = "unmeasured"
 
 ["other_live_cursor"]
@@ -33,6 +33,13 @@ driver = "per_tick"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_write_ledger_cursor"]
+measured = "unmeasured"
+
+["provision_cursor"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger", "harvest_write_ledger_cursor"]
 measured = "unmeasured"
 
 ["read_cursor"]

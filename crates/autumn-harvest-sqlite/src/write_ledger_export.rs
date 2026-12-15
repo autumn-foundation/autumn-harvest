@@ -9,8 +9,10 @@
 //!   file draws it at random when it is created. So a deleted and re-created
 //!   file never reuses the stream, shard and seq of an old record.
 //! - One live cursor exports a file, because a row has no shard. A cursor
-//!   is created only when no other live cursor is in the file. Of two live
-//!   cursors, the one that sorts first by stream and shard exports.
+//!   is created only when no other live cursor is in the file. The insert
+//!   takes the write lock of the file before it reads, so two first ticks
+//!   never both create a cursor. Of two live cursors, the one that sorts
+//!   first by stream and shard exports.
 //! - The claim runs in one `BEGIN IMMEDIATE` writer turn, so no other
 //!   writer stamps a seq at the same time.
 //! - The delivery runs outside the writer turn. The apply is a second writer

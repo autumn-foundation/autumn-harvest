@@ -1260,12 +1260,16 @@ cursor keeps its own routes.
 A ledger row names no shard, so one cursor stamps every row of a database.
 Each store keeps that rule:
 
-- **Postgres.** Each shard checker creates its own cursor row. When the
-  database already has a live cursor, a new cursor starts with its
-  `last_acked_seq` at the highest stamped seq, so it never sends those rows
-  again. Of two live cursors, the one with the lower `(stream_id, shard_id)`
-  exports. The other claims nothing and logs a warning with the refusal
-  `SharedDatabase`.
+- **Postgres.** A shard checker creates its cursor row only when the
+  database has no other live cursor. A database-wide advisory lock
+  serializes that check, and the check runs under READ COMMITTED, so two
+  first ticks never both create a cursor. A provisioning inside a caller
+  transaction at another isolation level fails with
+  `ProvisionIsolation`. A new cursor starts with its `last_acked_seq` at
+  the highest stamped seq, so it never sends those rows again. An operator
+  insert can still leave two live cursors. Then the one with the lower
+  `(stream_id, shard_id)` exports. The other claims nothing and logs a
+  warning with the refusal `SharedDatabase`.
 - **SQLite.** Each file draws a random shard once, when the file is
   created, and keeps it in `harvest_write_ledger_file`. A file that a fleet
   deletes and creates again under the same tenant id gets a new shard, so
