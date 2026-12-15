@@ -20,11 +20,12 @@ The full statement text is in `docs/perf-artifacts/ledger-census/statements.json
 
 ## `child_ids`
 
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT exec_id FROM harvest_executions WHERE parent_exec_id = ?1 ORDER BY started_at, rowid` | `harvest_executions`: Search on `idx_harvest_executions_parent`; a temp B-tree sorts the rows |
+| 1 | `SELECT exec_id FROM harvest_execution_summaries WHERE parent_exec_id = ?1 ORDER BY started_at, ex...` | `harvest_execution_summaries`: Search on `idx_harvest_execution_summaries_parent`; a temp B-tree sorts the rows |
+| 2 | `SELECT exec_id FROM harvest_executions WHERE parent_exec_id = ?1 ORDER BY started_at, rowid` | `harvest_executions`: Search on `idx_harvest_executions_parent`; a temp B-tree sorts the rows |
 
 ## `delete_ledger`
 
@@ -91,3 +92,11 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `UPDATE harvest_signals SET payload_json = ?2 WHERE exec_id = ?1` | `harvest_signals`: Search on `idx_harvest_signals_exec_arrival` |
+
+## `scrub_summary`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_execution_summaries SET result = ?2, search_attrs = ?2 WHERE exec_id = ?1` | `harvest_execution_summaries`: Search on `sqlite_autoindex_harvest_execution_summaries_1` |

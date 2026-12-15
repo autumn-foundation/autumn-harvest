@@ -905,6 +905,9 @@ CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_completed
     ON harvest_execution_summaries (completed_at, exec_id);
 CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_key
     ON harvest_execution_summaries (workflow_name, workflow_id);
+-- The cascade of an erasure finds the summarized children of a run.
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_parent
+    ON harvest_execution_summaries (parent_exec_id) WHERE parent_exec_id IS NOT NULL;
 "
 );
 
