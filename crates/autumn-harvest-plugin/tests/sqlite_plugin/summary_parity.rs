@@ -406,3 +406,41 @@ async fn a_retention_pass_demotes_the_run_into_a_summary() {
     assert_eq!(rows[0]["result"], 7, "the policy captures the result");
     wire_contract::summaries_shape(&body);
 }
+
+/// An erasure of a run that only a summary keeps answers `200`. It
+/// tombstones the result and the search attributes of the summary.
+#[tokio::test(flavor = "multi_thread")]
+async fn erase_scrubs_summary_only_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", plugin());
+    let exec = seed_summary(
+        dir.path(),
+        "erase_wf",
+        "e-1",
+        "COMPLETED",
+        Timestamp::now() - SignedDuration::from_mins(5),
+        Some(json!({"pii": "secret-attr"})),
+        Some(json!({"pii": "secret-result"})),
+    );
+
+    let response = client
+        .post(&format!("/harvest/workflows/{exec}/erase-payloads"))
+        .json(&json!({}))
+        .send()
+        .await;
+    let status = response.status.as_u16();
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(status, 200, "a summary-only erase succeeds: {body}");
+    assert_eq!(body["summary_scrubbed"], true, "{body}");
+
+    let (_, list) = get(&client, "/workflows/summaries?workflow_name=erase_wf").await;
+    let rows = items(&list);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["result"], json!({"_harvest_erased": true}));
+    assert_eq!(rows[0]["search_attrs"], json!({"_harvest_erased": true}));
+    let text = list.to_string();
+    assert!(
+        !text.contains("secret-attr") && !text.contains("secret-result"),
+        "no original data survives: {text}"
+    );
+}

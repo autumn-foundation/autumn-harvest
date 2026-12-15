@@ -39,6 +39,14 @@ async fn echo(_ctx: &WorkflowContext, value: Value) -> Result<Value, String> {
     Ok(value)
 }
 
+/// Runs an `echo` child with its input and returns the child result.
+#[workflow]
+async fn elder(ctx: &WorkflowContext, value: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw("echo", value)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 const DAY: Duration = Duration::from_hours(24);
 
 /// Records each `record_summary_deleted` call.
@@ -66,6 +74,7 @@ fn runtime(path: &Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     rt.register_workflow(&orders_info());
     rt.register_workflow(&echo_info());
+    rt.register_workflow(&elder_info());
     rt
 }
 
@@ -100,6 +109,7 @@ async fn finish(
     );
     let handler = match workflow {
         "orders" => orders_info().handler,
+        "elder" => elder_info().handler,
         _ => echo_info().handler,
     };
     assert_replays(workflow, handler, rt.load_history(exec).unwrap()).await;
@@ -509,4 +519,116 @@ async fn the_reader_lists_summaries_with_filters_and_a_cursor() {
         ["b-1"],
         "the cursor walks past the first row"
     );
+}
+
+/// The erasure tombstone of a payload field.
+fn erased() -> Value {
+    json!({"_harvest_erased": true})
+}
+
+/// The only child run of `parent`.
+fn only_child(path: &Path, parent: ExecutionId) -> ExecutionId {
+    raw(path)
+        .query_row(
+            "SELECT exec_id FROM harvest_executions WHERE parent_exec_id = ?1",
+            [parent.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// An erasure of a run that only a summary keeps succeeds. It tombstones the
+/// result and the search attributes of the summary, and keeps the error, as
+/// on Postgres.
+#[tokio::test]
+async fn erase_scrubs_a_summary_only_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("erase.db");
+    let mut rt = runtime(&path);
+    let secret = finish(
+        &mut rt,
+        "echo",
+        "e-1",
+        json!({"pii": "secret-result"}),
+        Some(json!({"pii": "secret-attr"})),
+    )
+    .await;
+    let failed = finish(&mut rt, "orders", "e-2", json!(1), None).await;
+    let policy = PurgePolicy::new()
+        .max_age(DAY)
+        .summary(SummaryPolicy::for_days(30).with_payload_capture());
+    rt.purge_with_as_of(two_days_on(), &policy).unwrap();
+    assert!(gone(&rt, secret));
+
+    let outcome = rt.erase_workflow_payloads(secret, "dsr").unwrap();
+    assert!(outcome.summary_scrubbed, "{outcome:?}");
+    assert!(!outcome.execution_row_scrubbed, "{outcome:?}");
+    assert_eq!(outcome.execution_id, secret.to_string());
+    let row = summary(&path, secret).unwrap();
+    assert_eq!(row.result, Some(erased()));
+    assert_eq!(row.search_attrs, Some(erased()));
+    assert_eq!(row.workflow_id, "e-1", "the identity stays");
+
+    let outcome = rt.erase_workflow_payloads(failed, "dsr").unwrap();
+    assert!(outcome.summary_scrubbed);
+    let row = summary(&path, failed).unwrap();
+    assert_eq!(row.error.as_deref(), Some("boom"), "the error text stays");
+
+    assert!(
+        matches!(
+            rt.erase_workflow_payloads(ExecutionId::new(), "dsr"),
+            Err(SqliteError::ExecutionNotFound(_))
+        ),
+        "an id with no run and no summary is unknown"
+    );
+}
+
+/// The cascade of an erasure reaches a child that only a summary keeps,
+/// whether the parent is a summary too or still a run.
+#[tokio::test]
+async fn erase_cascades_into_a_summarized_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cascade.db");
+    let mut rt = runtime(&path);
+    let live_parent = finish(&mut rt, "elder", "p-1", json!({"pii": "kid-1"}), None).await;
+    let live_kid = only_child(&path, live_parent);
+    assert_replays(
+        "echo",
+        echo_info().handler,
+        rt.load_history(live_kid).unwrap(),
+    )
+    .await;
+
+    // Only the children go, so the first parent stays a run.
+    let kids_only = PurgePolicy::new()
+        .override_age("echo", DAY)
+        .summary(SummaryPolicy::for_days(30).with_payload_capture());
+    rt.purge_with_as_of(two_days_on(), &kids_only).unwrap();
+    assert!(gone(&rt, live_kid) && !gone(&rt, live_parent));
+
+    let outcome = rt.erase_workflow_payloads(live_parent, "dsr").unwrap();
+    assert!(outcome.execution_row_scrubbed);
+    assert_eq!(outcome.children.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.children[0].execution_id, live_kid.to_string());
+    assert!(outcome.children[0].summary_scrubbed);
+    assert_eq!(summary(&path, live_kid).unwrap().result, Some(erased()));
+
+    // Now both levels are summaries.
+    let parent = finish(&mut rt, "elder", "p-2", json!({"pii": "kid-2"}), None).await;
+    let kid = only_child(&path, parent);
+    let everything = PurgePolicy::new()
+        .max_age(DAY)
+        .summary(SummaryPolicy::for_days(30).with_payload_capture());
+    rt.purge_with_as_of(two_days_on(), &everything).unwrap();
+    assert!(gone(&rt, parent) && gone(&rt, kid));
+
+    let outcome = rt.erase_workflow_payloads(parent, "dsr").unwrap();
+    assert!(outcome.summary_scrubbed);
+    assert_eq!(outcome.children.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.children[0].execution_id, kid.to_string());
+    assert!(outcome.children[0].summary_scrubbed);
+    assert_eq!(summary(&path, parent).unwrap().result, Some(erased()));
+    assert_eq!(summary(&path, kid).unwrap().result, Some(erased()));
 }
