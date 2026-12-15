@@ -2,9 +2,7 @@
 
 use std::collections::HashMap;
 
-use autumn_harvest::{
-    ActivityExecId, ExecutionId, ExternalActivityToken, TimerId, WorkflowCommand, WorkflowEvent,
-};
+use autumn_harvest::{ActivityExecId, ExecutionId, TimerId, WorkflowCommand, WorkflowEvent};
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -274,10 +272,11 @@ pub(super) fn schedule_local_activity(
 /// The rules are the Postgres ones:
 ///
 /// - `AcquireMutex` must be the only awaitable in its batch, so that its
-///   `MutexGranted` lands at a clean replay cursor (issue #691).
+///   `MutexGranted` lands at a clean replay cursor (issue #691). A timer arm
+///   of either kind is bookkeeping beside it.
 /// - `RunLocalActivity` resolves within the cycle, so it cannot share a
-///   batch with a durable awaitable (issue #950). This backend runs one
-///   local activity per batch.
+///   batch with a durable awaitable (issue #950). The first local activity of
+///   a batch runs. The body emits the next one on its next cycle.
 ///
 /// The error names the offending commands and seals the run `FAILED`.
 pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()> {
@@ -293,14 +292,12 @@ pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()
     if acquires == 0 && locals == 0 {
         return Ok(());
     }
-    // Postgres accepts an `ArmTimer` await beside an acquire. This backend
-    // does not: the timer can fire first, and its `TimerFired` then sits where
-    // the positional grant matcher expects `MutexGranted`, so replay
-    // diverges.
+    // An await arm is bookkeeping beside an acquire, as on Postgres. A local
+    // activity still refuses it.
     let mut found: Vec<&'static str> = commands
         .iter()
         .copied()
-        .filter(|c| awaits_durably(c))
+        .filter(|c| awaits_durably(c) && (locals > 0 || !is_await_arm(c)))
         .map(command_name)
         .collect();
     found.sort_unstable();
@@ -308,7 +305,7 @@ pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()
     if acquires > 1 || (acquires > 0 && locals > 0) {
         found.push("AcquireMutex");
     }
-    if locals > 1 || (acquires > 0 && locals > 0) {
+    if acquires > 0 && locals > 0 {
         found.push("RunLocalActivity");
     }
     if found.is_empty() {
@@ -331,14 +328,44 @@ pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()
     Err(SqliteError::Unsupported(message))
 }
 
+/// True for a command that waits for the next cycle after a deferred local.
+///
+/// A batch runs its first local activity. The body emits the next one on its
+/// next cycle. A later command with a positional event waits too, so that
+/// event never lands before the schedule event of that local. A race-loser
+/// teardown waits with its winner marker. An update result never waits: no
+/// later cycle emits it again, and replay skips its event. Postgres defers
+/// the same commands.
+pub(super) const fn waits_with_deferred_local(cmd: &WorkflowCommand) -> bool {
+    matches!(
+        cmd,
+        WorkflowCommand::RecordMarker { .. }
+            | WorkflowCommand::RecordSideEffect { .. }
+            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
+            | WorkflowCommand::RunLocalActivity { .. }
+            | WorkflowCommand::CancelTimer { .. }
+            | WorkflowCommand::ArmTimer { .. }
+            | WorkflowCommand::CancelRaceLosers { .. }
+    )
+}
+
+/// True for a timer arm of an await.
+const fn is_await_arm(cmd: &WorkflowCommand) -> bool {
+    matches!(
+        cmd,
+        WorkflowCommand::ArmTimer {
+            for_await: true,
+            ..
+        }
+    )
+}
+
 /// Refuse an external activity that shares its batch with another command
 /// that is not bookkeeping.
 ///
 /// Postgres records an external activity only as the one suspending command
-/// of its batch, and refuses any other shape. The matcher reads the result
-/// of an external activity right after its own record. A second awaitable in
-/// the same batch puts its events between them, and replay then waits
-/// forever. So this backend refuses the same shapes.
+/// of its batch (`extract_single_command`), and refuses any other shape. So
+/// this backend refuses the same shapes.
 fn check_external_alone(commands: &[WorkflowCommand]) -> SqliteResult<()> {
     let suspending: Vec<&'static str> = commands
         .iter()
@@ -355,71 +382,9 @@ fn check_external_alone(commands: &[WorkflowCommand]) -> SqliteResult<()> {
     )))
 }
 
-/// Refuse a batch that would record an event that the external matcher cannot
-/// skip after the record of an external activity.
-///
-/// The matcher reads the result of an external activity after its record. It
-/// skips signals, updates and a few command events, but it stops at a
-/// marker, a side effect or a timer change. Replay then waits forever, even
-/// after the result arrives. Such an event lands after the record in two
-/// cases. The command follows a fresh external activity in its batch. Or
-/// the external activity was already recorded, so every new event follows it.
-/// A side effect before a fresh external activity is safe.
-pub(super) fn check_external_order(
-    commands: &[WorkflowCommand],
-    history: &[WorkflowEvent],
-) -> SqliteResult<()> {
-    let recorded = |token: &ExternalActivityToken| {
-        history.iter().any(|event| {
-            matches!(
-                event,
-                WorkflowEvent::ActivityAwaitingExternal { token: t, .. } if t == token
-            )
-        })
-    };
-    let mut external_first = commands.iter().any(|cmd| {
-        matches!(cmd, WorkflowCommand::ScheduleExternalActivity { token, .. } if recorded(token))
-    });
-    let mut late: Vec<&'static str> = Vec::new();
-    for cmd in commands {
-        if matches!(cmd, WorkflowCommand::ScheduleExternalActivity { .. }) {
-            external_first = true;
-        } else if external_first && records_opaque_event(cmd) {
-            late.push(command_name(cmd));
-        }
-    }
-    if late.is_empty() {
-        return Ok(());
-    }
-    late.dedup();
-    Err(SqliteError::Unsupported(format!(
-        "ScheduleExternalActivity — {} would follow the record of an external activity, and \
-         replay cannot read past it. Record it before the external activity, or after its \
-         result.",
-        late.join(", ")
-    )))
-}
-
-/// True for a bookkeeping command whose event stops the external matcher.
-const fn records_opaque_event(cmd: &WorkflowCommand) -> bool {
-    matches!(
-        cmd,
-        WorkflowCommand::RecordMarker { .. }
-            | WorkflowCommand::RecordSideEffect { .. }
-            | WorkflowCommand::ArmTimer {
-                for_await: false,
-                ..
-            }
-            | WorkflowCommand::CancelTimer { .. }
-    )
-}
-
-/// True for a command that the solo rule ignores. Each one records a fact or
-/// tears down a loser, and parks nothing.
-///
-/// Postgres also ignores an `ArmTimer` for an await. This backend does not:
-/// a fired timer of that await sits between the external record and its
-/// result, and replay then waits forever.
+/// True for a command that the solo rule ignores. Each one records a fact,
+/// arms a timer or tears down a loser, and parks nothing. Postgres ignores
+/// the same commands.
 const fn is_batch_bookkeeping(cmd: &WorkflowCommand) -> bool {
     matches!(
         cmd,
@@ -433,10 +398,7 @@ const fn is_batch_bookkeeping(cmd: &WorkflowCommand) -> bool {
             | WorkflowCommand::RecordLog { .. }
             | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
             | WorkflowCommand::CancelRaceLosers { .. }
-            | WorkflowCommand::ArmTimer {
-                for_await: false,
-                ..
-            }
+            | WorkflowCommand::ArmTimer { .. }
             | WorkflowCommand::CancelTimer { .. }
             | WorkflowCommand::ReleaseMutex { .. }
     )

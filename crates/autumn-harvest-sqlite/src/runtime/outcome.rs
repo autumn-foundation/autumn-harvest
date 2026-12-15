@@ -49,6 +49,15 @@ pub enum RunState {
     /// that run itself. The run can also wait on a timer, such as a child
     /// deadline. Drive it again after the deadline.
     WaitingWorkflow(ExecutionId),
+    /// The run is `PAUSED`. The drive ran no cycle.
+    ///
+    /// Signals stay staged, and the activities and timers of the run wait,
+    /// because they run inside the cycle. Call
+    /// [`SqliteRuntime::resume_workflow`](crate::SqliteRuntime::resume_workflow),
+    /// then drive the run again. A pause past the ceiling of
+    /// [`SqliteRuntime::set_max_workflow_pause_duration`](crate::SqliteRuntime::set_max_workflow_pause_duration)
+    /// resumes at the next drive.
+    Paused,
 }
 
 /// The stored, non-driving outcome of an execution — a pure read accessor.

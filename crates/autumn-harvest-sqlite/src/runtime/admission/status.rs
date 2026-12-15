@@ -173,7 +173,8 @@ pub fn throttle_backlog(conn: &Connection, now: i64) -> SqliteResult<Vec<Throttl
 pub fn concurrency_usage(conn: &Connection) -> SqliteResult<Vec<ConcurrencyUsage>> {
     conn.prepare_cached(
         "SELECT workflow_name, concurrency_key, COUNT(*) FROM harvest_executions \
-          WHERE concurrency_key IS NOT NULL AND state = 'RUNNING' AND cancel_reason IS NULL \
+          WHERE concurrency_key IS NOT NULL AND state IN ('RUNNING', 'PAUSED') \
+            AND cancel_reason IS NULL \
           GROUP BY workflow_name, concurrency_key \
           ORDER BY concurrency_key, workflow_name",
     )?
@@ -194,7 +195,8 @@ pub fn quota_usage(conn: &Connection) -> SqliteResult<Vec<QuotaUsage>> {
     conn.prepare_cached(
         "WITH active AS ( \
              SELECT exec_id, workflow_name, quota_key FROM harvest_executions \
-              WHERE quota_key IS NOT NULL AND state = 'RUNNING' AND cancel_reason IS NULL \
+              WHERE quota_key IS NOT NULL AND state IN ('RUNNING', 'PAUSED') \
+                AND cancel_reason IS NULL \
          ) \
          SELECT a.workflow_name, a.quota_key, COUNT(DISTINCT a.exec_id), \
                 COALESCE(SUM(length(CAST(e.event_json AS BLOB))), 0) \

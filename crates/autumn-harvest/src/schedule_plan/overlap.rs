@@ -1,4 +1,7 @@
 //! Overlap policies and the buffered-run list of a schedule.
+//!
+//! Nothing here needs a database, so the `SQLite` backend applies the same
+//! policies as the Postgres scheduler.
 
 use jiff::Timestamp;
 
@@ -37,6 +40,7 @@ pub const ALLOW_ALL_MAX_STARTS_PER_TICK: u32 = 100;
 /// `buffered` is the current set of already-buffered fire times.
 /// `buffer_all_max` is the cap for [`OverlapPolicy::BufferAll`].
 #[allow(clippy::missing_const_for_fn)]
+#[must_use]
 pub fn apply_overlap_policy(
     policy: OverlapPolicy,
     fire_time: Timestamp,
@@ -75,6 +79,7 @@ pub fn apply_overlap_policy(
 ///
 /// Malformed entries are silently skipped, so a partial JSON corruption cannot
 /// permanently wedge a schedule.
+#[must_use]
 pub fn parse_buffered_runs(value: &serde_json::Value) -> Vec<Timestamp> {
     let Some(arr) = value.as_array() else {
         return vec![];
@@ -95,6 +100,7 @@ pub fn parse_buffered_runs_pub(value: &serde_json::Value) -> Vec<Timestamp> {
 }
 
 /// Serialize a list of fire times back into the `buffered_runs` JSONB column.
+#[must_use]
 pub fn buffered_runs_to_json(runs: &[Timestamp]) -> serde_json::Value {
     serde_json::Value::Array(
         runs.iter()

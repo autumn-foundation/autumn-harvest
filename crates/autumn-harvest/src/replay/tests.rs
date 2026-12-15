@@ -5111,6 +5111,108 @@ fn matcher_external_activity_preserves_detached_spawn_before_external_completion
     );
 }
 
+/// One pending external activity, the event `between`, then its result.
+fn external_with(between: WorkflowEvent, output: &Value) -> Vec<WorkflowEvent> {
+    let activity_id = ActivityExecId::new();
+    let token = ExternalActivityToken::new();
+    vec![
+        WorkflowEvent::ActivityAwaitingExternal {
+            activity_id,
+            token,
+            name: "ship_order".into(),
+            input: Value::Null,
+            queue: "fulfillment".into(),
+            schedule_to_close_secs: 60,
+        },
+        between,
+        WorkflowEvent::ActivityCompletedExternally {
+            activity_id,
+            token,
+            output: output.clone(),
+        },
+    ]
+}
+
+#[test]
+fn match_external_activity_reads_past_a_side_effect() {
+    let output = serde_json::json!({"accepted": true});
+    let side_effect = WorkflowEvent::SideEffectRecorded {
+        kind: SideEffectKind::Custom,
+        name: Some("tag".into()),
+        value: serde_json::json!(7),
+    };
+    let mut matcher = HistoryMatcher::new(external_with(side_effect, &output));
+
+    assert_eq!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::Matched { output }
+    );
+    assert_eq!(
+        matcher.match_side_effect("tag"),
+        HistoryMatch::Matched {
+            output: serde_json::json!(7)
+        }
+    );
+    assert_eq!(matcher.first_unconsumed_command_event(), None);
+}
+
+#[test]
+fn match_external_activity_reads_past_a_marker() {
+    let output = serde_json::json!("done");
+    let marker = WorkflowEvent::MarkerRecorded {
+        name: "version:v1".into(),
+        details: serde_json::json!(2),
+    };
+    let mut matcher = HistoryMatcher::new(external_with(marker, &output));
+
+    assert_eq!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::Matched { output }
+    );
+    assert_eq!(matcher.match_version("v1", 1, 3), 2);
+}
+
+#[test]
+fn match_external_activity_reads_past_a_sibling_timer_fire() {
+    let output = serde_json::json!(1);
+    let fired = WorkflowEvent::TimerFired {
+        timer_id: TimerId::new("gate"),
+    };
+    let mut matcher = HistoryMatcher::new(external_with(fired, &output));
+
+    assert_eq!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::Matched { output }
+    );
+    assert_eq!(matcher.match_timer_or_cancel("gate"), TimerFireMatch::Fired);
+    assert_eq!(matcher.first_unconsumed_command_event(), None);
+}
+
+#[test]
+fn a_pending_external_activity_rewinds_to_a_crossed_side_effect() {
+    let mut events = external_with(
+        WorkflowEvent::SideEffectRecorded {
+            kind: SideEffectKind::Custom,
+            name: Some("tag".into()),
+            value: serde_json::json!(7),
+        },
+        &Value::Null,
+    );
+    events.pop();
+    let mut matcher = HistoryMatcher::new(events);
+
+    assert!(matches!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::AwaitingExternalCompletion { .. }
+    ));
+    assert_eq!(
+        matcher.match_side_effect("tag"),
+        HistoryMatch::Matched {
+            output: serde_json::json!(7)
+        }
+    );
+}
+
 #[test]
 fn matcher_external_signal_preserves_detached_spawn_before_delivery() {
     let signal_id = ExternalSignalId::new();

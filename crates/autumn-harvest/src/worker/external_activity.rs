@@ -4,6 +4,7 @@ use super::abandoned_dispatch::pre_suspension_events_from_commands;
 use super::commands::{
     DetachedSpawnPersistence, ScheduledExternalActivityCommand, build_suspension_events,
 };
+use super::suspension::park_until;
 use super::timer_lifecycle::{apply_race_loser_cancellations, plan_timer_lifecycle};
 use crate::context::WorkflowCommand;
 use crate::error::{HarvestError, HarvestResult};
@@ -70,9 +71,9 @@ pub(super) async fn persist_scheduled_external_activity(
             // Cancellable/renewable timer bookkeeping (issue #768): resolve the
             // ArmTimer/CancelTimer row mutations first. Then interleave their
             // TimerStarted/TimerCancelled events at their command positions in the
-            // marker batch. The next wake observes armed timers, so the deadline is
-            // unused here.
-            let (mut timer_events, _min_fires_at) =
+            // marker batch. An awaited timer gives a deadline. The park keeps it,
+            // so the timer wakes the run.
+            let (mut timer_events, armed_fires_at) =
                 plan_timer_lifecycle(conn, exec_id, commands).await?;
             let marker_events = pre_suspension_events_from_commands(commands, &mut timer_events);
             for event in marker_events {
@@ -103,7 +104,7 @@ pub(super) async fn persist_scheduled_external_activity(
             // An example is a distinct token whose event targets this same workflow
             // task. If such a path races between that check and the atomic UPDATE of
             // this park, its wake would otherwise drop silently.
-            let had_wake_requested = queue::park_workflow_task(conn, task_id, sticky).await?;
+            let had_wake_requested = park_until(conn, task_id, sticky, armed_fires_at).await?;
             if had_wake_requested || locked.is_some_and(|t| t.state != "PENDING") {
                 // The task is still RUNNING (owned by this worker), so a
                 // wake fired while it was terminal-ineligible would have been
@@ -138,9 +139,9 @@ pub(super) async fn persist_scheduled_external_activity(
             // command emission order. So the ActivityAwaitingExternal event of
             // ScheduleExternalActivity, the markers, the detached-spawn events and the
             // interleaved TimerStarted/TimerCancelled all land at their actual command
-            // positions. The next wake observes armed timers, so the deadline is
-            // unused here.
-            let (mut timer_events, _min_fires_at) =
+            // positions. An awaited timer gives a deadline. The park keeps it, so the
+            // timer wakes the run.
+            let (mut timer_events, armed_fires_at) =
                 plan_timer_lifecycle(conn, exec_id, commands).await?;
             let mut awaiting_event = Some(WorkflowEvent::ActivityAwaitingExternal {
                 activity_id: scheduled.activity_id,
@@ -179,7 +180,7 @@ pub(super) async fn persist_scheduled_external_activity(
                 registry,
             )
             .await?;
-            let had_wake_requested = queue::park_workflow_task(conn, task_id, sticky).await?;
+            let had_wake_requested = park_until(conn, task_id, sticky, armed_fires_at).await?;
             Ok((deferred, had_wake_requested))
         }))
         .await?;

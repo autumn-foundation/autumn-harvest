@@ -20,7 +20,7 @@ use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{WorkflowHandlerFn, WorkflowInfo};
 use autumn_harvest_sqlite::{RunState, SqliteError, SqliteRuntime};
 use jiff::Timestamp;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// A policy with a fixed backoff and no jitter.
 const fn paced(max_attempts: u32, secs: u64) -> RetryPolicy {
@@ -141,15 +141,28 @@ async fn mixes_local_and_remote(ctx: &WorkflowContext, n: i64) -> Result<i64, St
         .map_err(|e| e.to_string())
 }
 
-/// Joins two local activities, which this backend rejects.
+/// Joins two local activities with different inputs.
 #[workflow]
 async fn joins_two_locals(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     let info = double_info();
     let (a, b) = tokio::join!(
         ctx.execute_local_activity::<_, i64>(&info, n),
-        ctx.execute_local_activity::<_, i64>(&info, n),
+        ctx.execute_local_activity::<_, i64>(&info, n + 1),
     );
     Ok(a.map_err(|e| e.to_string())? + b.map_err(|e| e.to_string())?)
+}
+
+/// Joins two local activities with a side effect after them.
+#[workflow]
+async fn joins_two_locals_and_a_side_effect(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let info = double_info();
+    let (a, b, seven) = tokio::join!(
+        ctx.execute_local_activity::<_, i64>(&info, n),
+        ctx.execute_local_activity::<_, i64>(&info, n + 1),
+        async { ctx.side_effect("seven", || 7_i64) },
+    );
+    let seven = seven.map_err(|e| e.to_string())?;
+    Ok(a.map_err(|e| e.to_string())? + b.map_err(|e| e.to_string())? + seven)
 }
 
 /// Joins a local activity with a timer, which issue #950 forbids.
@@ -414,25 +427,51 @@ async fn a_retry_after_hint_sets_the_backoff() {
     )));
 }
 
-// This backend runs one local activity per batch. It rejects a second one,
-// and the run ends `FAILED` with no local activity recorded.
+// Two local activities in one batch run in order, as on Postgres. The first
+// runs in its cycle. The body emits the second on its next cycle.
 #[tokio::test]
-async fn two_local_activities_in_one_batch_end_failed() {
+async fn two_local_activities_in_one_batch_run_in_order() {
     let info = joins_two_locals_info();
     let mut rt = runtime(&info);
     let exec = rt.start_workflow(info.name, json!(1)).unwrap();
-    let err = rt.run_until_blocked(exec).await.unwrap_err();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    // double(1) + double(2) = 6. Each call gets its own result.
     assert!(
-        matches!(err, SqliteError::Unsupported(ref m) if m.starts_with("RunLocalActivity")),
-        "got {err:?}"
+        matches!(state, RunState::Completed(ref v) if v == 6),
+        "got {state:?}"
     );
     let history = rt.load_history(exec).unwrap();
-    assert!(!kinds(&history).contains(&"LocalActivityScheduled"));
-    assert!(matches!(
-        history.last(),
-        Some(WorkflowEvent::WorkflowFailed { error_type: Some(t), .. })
-            if t == autumn_harvest_sqlite::UNSUPPORTED_FEATURE_ERROR_TYPE
-    ));
+    let inputs: Vec<&Value> = history
+        .iter()
+        .filter_map(|e| match e {
+            WorkflowEvent::LocalActivityScheduled { input, .. } => Some(input),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, [&json!(1), &json!(2)], "{history:?}");
+    assert_replays(info.name, info.handler, history).await;
+}
+
+// An event after a deferred local waits for the cycle of that local. So the
+// schedule event of the second local comes before the side effect, and
+// replay matches each call.
+#[tokio::test]
+async fn a_side_effect_after_a_deferred_local_replays() {
+    let info = joins_two_locals_and_a_side_effect_info();
+    let mut rt = runtime(&info);
+    let exec = rt.start_workflow(info.name, json!(1)).unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    // double(1) + double(2) + 7 = 13.
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == 13),
+        "got {state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays(info.name, info.handler, history).await;
 }
 
 // H6: a reopen during a local retry backoff resumes at the next attempt. It

@@ -25,22 +25,22 @@ const HERD_MAX_LIMIT: usize = 500;
 
 /// Query parameters for `GET /admin/schedules/herd`.
 #[derive(Debug, Deserialize)]
-pub(super) struct ScheduleHerdQuery {
+pub struct ScheduleHerdQuery {
     /// RFC 3339 UTC start of the window. Defaults to now.
     #[serde(default)]
-    from: Option<String>,
+    pub from: Option<String>,
     /// The length of the window in hours. Defaults to 24, at most 744.
     #[serde(default = "default_herd_hours")]
-    hours: u32,
+    pub hours: u32,
     /// The bucket width in seconds. Defaults to 60, at most 86400.
     #[serde(default = "default_herd_bucket_secs")]
-    bucket_secs: u64,
+    pub bucket_secs: u64,
     /// The fewest schedules that make a herd. Defaults to 2.
     #[serde(default = "default_min_herd")]
-    min_herd: usize,
+    pub min_herd: usize,
     /// The most spots to list. Defaults to 50, at most 500.
     #[serde(default = "default_herd_limit")]
-    limit: usize,
+    pub limit: usize,
 }
 
 const fn default_herd_hours() -> u32 {

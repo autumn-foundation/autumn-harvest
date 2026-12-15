@@ -645,7 +645,7 @@ pub(super) fn code_declared_schedule(
 /// A clear of the override of a code-declared schedule takes no other field.
 /// An API-created schedule has no override, so `clear_override` and `reason`
 /// do not apply to it.
-pub(super) fn check_override_fields(
+pub fn check_override_fields(
     request: &UpdateWorkflowScheduleRequest,
     code: Option<&WorkflowSchedule>,
     id: uuid::Uuid,

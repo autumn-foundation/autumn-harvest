@@ -25,77 +25,77 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Deserialize)]
-pub(super) struct SubmitBatchOperationRequest {
+pub struct SubmitBatchOperationRequest {
     /// `Cancel`, `Terminate`, or `Signal`.
-    action: String,
+    pub action: String,
     /// Mirrors the `GET /workflows` filter contract.
     #[serde(default)]
-    filter: BatchFilter,
+    pub filter: BatchFilter,
     /// Required when `action == "Signal"`.
     #[serde(default)]
-    signal_name: Option<String>,
+    pub signal_name: Option<String>,
     /// Optional payload sent to each matched workflow when `action == "Signal"`.
     #[serde(default)]
-    signal_payload: Option<Value>,
+    pub signal_payload: Option<Value>,
     /// Operator-supplied retry token. Re-submitting with the same key returns
     /// the existing `batch_job_id` instead of starting a duplicate batch.
     #[serde(default)]
-    idempotency_key: Option<String>,
+    pub idempotency_key: Option<String>,
     /// Optional caller identity (e.g. the on-call handle) for audit.
     #[serde(default)]
-    created_by: Option<String>,
+    pub created_by: Option<String>,
     /// When `true`, resolve the filter and return a read-only preview (200) with the exact blast
     /// radius instead of submitting a job. Omitting it (`false`) submits a real batch,
     /// byte-for-byte unchanged.
     #[serde(default)]
-    dry_run: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct SubmitBatchOperationResponse {
-    batch_job_id: String,
+pub struct SubmitBatchOperationResponse {
+    pub batch_job_id: String,
 }
 
 /// Global cap on the dry-run preview sample size across all shards.
-const BATCH_DRY_RUN_SAMPLE_CAP: usize = 100;
+pub const BATCH_DRY_RUN_SAMPLE_CAP: usize = 100;
 
 /// Per-shard matched-count breakdown in a dry-run preview.
 #[derive(Debug, Serialize)]
-pub(super) struct ShardMatchCount {
-    pub(super) shard_id: i32,
-    pub(super) matched_count: usize,
+pub struct ShardMatchCount {
+    pub shard_id: i32,
+    pub matched_count: usize,
 }
 
 /// Read-only dry-run preview of a batch operation's blast radius.
 #[derive(Debug, Serialize)]
-struct BatchOperationPreview {
+pub struct BatchOperationPreview {
     /// Always `true` — echoes that this was a preview, not a submission.
-    dry_run: bool,
+    pub dry_run: bool,
     /// The resolved action (`Cancel`/`Terminate`/`Signal`).
-    action: String,
+    pub action: String,
     /// The normalized filter echoed back.
-    filter: BatchFilter,
+    pub filter: BatchFilter,
     /// Total number of matched executions across all REACHABLE shards. When
     /// `status == "partial"` this is a LOWER BOUND — matches on an unavailable
     /// shard are not counted.
-    matched_count: usize,
+    pub matched_count: usize,
     /// Per-shard matched-count breakdown for reachable shards; the counts sum
     /// to `matched_count`.
-    per_shard: Vec<ShardMatchCount>,
+    pub per_shard: Vec<ShardMatchCount>,
     /// A bounded sample (≤ `sample_cap`, global across shards) of matched
     /// executions.
-    sample: Vec<BatchTargetSample>,
+    pub sample: Vec<BatchTargetSample>,
     /// The global sample cap (constant, 100).
-    sample_cap: usize,
+    pub sample_cap: usize,
     /// `true` when `matched_count > sample.len()` — the sample is truncated.
-    sample_truncated: bool,
+    pub sample_truncated: bool,
     /// `"complete"` when every shard was reachable, `"partial"` when at least
     /// one shard could not be queried (mirrors `POST /workflows/batch_reset`).
-    status: &'static str,
+    pub status: &'static str,
     /// Shards that could not be queried, named with a reason. Empty (and
     /// omitted from the JSON) on the happy path.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    unavailable_shards: Vec<UnavailableShard>,
+    pub unavailable_shards: Vec<UnavailableShard>,
 }
 
 /// One shard's contribution to a dry-run preview.
@@ -105,7 +105,7 @@ struct BatchOperationPreview {
 /// I/O. It skips the sample query once the global cap is full. The pure
 /// [`fold_batch_shard_previews`] then accumulates them across shards.
 #[derive(Debug)]
-pub(super) enum ShardPreviewOutcome {
+pub enum ShardPreviewOutcome {
     /// A reachable shard: exact `count` of matched executions plus up to the
     /// remaining global cap of sample rows.
     Counted {
@@ -123,13 +123,13 @@ pub(super) enum ShardPreviewOutcome {
 /// So unit tests cover the multi-shard sum, the global sample cap and the
 /// partial degradation without a multi-shard database.
 #[derive(Debug)]
-pub(super) struct FoldedBatchPreview {
-    pub(super) matched_count: usize,
-    pub(super) per_shard: Vec<ShardMatchCount>,
-    pub(super) sample: Vec<BatchTargetSample>,
-    pub(super) sample_truncated: bool,
-    pub(super) status: &'static str,
-    pub(super) unavailable_shards: Vec<UnavailableShard>,
+pub struct FoldedBatchPreview {
+    pub matched_count: usize,
+    pub per_shard: Vec<ShardMatchCount>,
+    pub sample: Vec<BatchTargetSample>,
+    pub sample_truncated: bool,
+    pub status: &'static str,
+    pub unavailable_shards: Vec<UnavailableShard>,
 }
 
 /// Fold per-shard preview outcomes into the cross-shard preview parts.
@@ -138,7 +138,7 @@ pub(super) struct FoldedBatchPreview {
 /// NOT per shard, and computes `sample_truncated`. It degrades to `status = "partial"` and names
 /// each unavailable shard, as `POST /workflows/batch_reset` does. `matched_count` covers reachable
 /// shards only, so it is a lower bound when a shard is unavailable.
-pub(super) fn fold_batch_shard_previews(
+pub fn fold_batch_shard_previews(
     outcomes: Vec<ShardPreviewOutcome>,
     sample_cap: usize,
 ) -> FoldedBatchPreview {
@@ -189,10 +189,10 @@ pub(super) fn fold_batch_shard_previews(
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct ListBatchOperationsQuery {
-    status: Option<String>,
-    action: Option<String>,
-    limit: Option<i64>,
+pub struct ListBatchOperationsQuery {
+    pub status: Option<String>,
+    pub action: Option<String>,
+    pub limit: Option<i64>,
 }
 
 #[allow(clippy::too_many_lines)]

@@ -3,14 +3,12 @@
 mod backfill;
 mod buffered_drain;
 mod cadence;
-mod catchup;
 mod dag_schedule;
 mod failure_counter;
 mod fire;
 mod fire_id;
 mod name_holder;
 mod overdue;
-mod overlap;
 mod registration;
 mod registration_backoff;
 mod routing;
@@ -22,6 +20,10 @@ mod tests;
 mod tick;
 mod tick_one;
 mod update;
+
+// The pure plans live in `schedule_plan`, so the `SQLite` backend shares them.
+use crate::schedule_plan::catchup;
+use crate::schedule_plan::overlap;
 
 /// Validate a [`Schedule`](crate::policy::Schedule) at creation time.
 ///

@@ -51,7 +51,7 @@ fn cancel_and_seal_prior(
     prior_state: &str,
     reason: &str,
 ) -> SqliteResult<()> {
-    let cancelled = (prior_state == "RUNNING").then(|| WorkflowEvent::WorkflowCancelled {
+    let cancelled = crate::pause::is_live(prior_state).then(|| WorkflowEvent::WorkflowCancelled {
         reason: reason.to_string(),
     });
     if let Some(event) = &cancelled {
@@ -63,7 +63,7 @@ fn cancel_and_seal_prior(
     // a prior that reached COMPLETED/FAILED on its own, not only a cancelled one.
     queue::delete_undelivered_signals_for_execution(conn, prior_exec)?;
     store::seal_execution(conn, prior_exec, SEALED_STATE)?;
-    // A RUNNING prior closes here, so settle its parent and its detached
+    // A live prior closes here, so settle its parent and its detached
     // children (issue #2026). A terminal prior settled them when it ended.
     if let Some(event) = &cancelled {
         composition::close_execution(conn, prior_exec, event, Timestamp::now().as_millisecond())?;
@@ -151,17 +151,31 @@ pub(super) struct FreshRun<'a> {
     pub(super) admission: Option<&'a AdmissionPolicy>,
 }
 
-/// Start the run of the slot of `due` inside the caller's fire transaction
-/// (issue #2031). Returns `true` when it creates the run, and `false` when
-/// the slot already has its run.
+/// The run of one schedule slot.
+pub(super) struct SlotStart {
+    /// The new run, or the run that the slot already has.
+    pub(super) exec_id: autumn_harvest::ExecutionId,
+    /// The state of that run.
+    pub(super) state: String,
+    /// `true` when the call created the run.
+    pub(super) created: bool,
+}
+
+/// Start the run of the slot `slot` of the schedule `workflow_name` inside
+/// the caller's fire transaction (issue #2031).
+///
+/// A slot that already has its run creates no second one. The call then
+/// returns that run with `created` false.
 pub(super) fn start_slot(
     conn: &Connection,
-    due: &schedule::Due,
+    workflow_name: &str,
+    slot: i64,
+    input: &Value,
     config: &store::RunConfig,
     admission: Option<&AdmissionPolicy>,
     now: i64,
-) -> SqliteResult<bool> {
-    let workflow_id = schedule::slot_workflow_id(&due.workflow_name, due.slot);
+) -> SqliteResult<SlotStart> {
+    let workflow_id = schedule::slot_workflow_id(workflow_name, slot);
     let fresh = FreshRun {
         config,
         started_at: now,
@@ -171,18 +185,35 @@ pub(super) fn start_slot(
     };
     match start_in_tx(
         conn,
-        &due.workflow_name,
+        workflow_name,
         Some(&workflow_id),
-        due.input.clone(),
+        input.clone(),
         WorkflowIdReusePolicy::RejectDuplicate,
         StartMatrix::Plain,
         fresh,
     ) {
         Ok(outcome) => {
-            store::set_schedule_name(conn, outcome.exec_id, &due.workflow_name)?;
-            Ok(true)
+            store::set_schedule_run(
+                conn,
+                outcome.exec_id,
+                workflow_name,
+                schedule::ORIGIN_SCHEDULED,
+                Some(slot.saturating_mul(1000)),
+            )?;
+            Ok(SlotStart {
+                exec_id: outcome.exec_id,
+                state: "RUNNING".to_string(),
+                created: true,
+            })
         }
-        Err(SqliteError::AlreadyExists { .. }) => Ok(false),
+        Err(SqliteError::AlreadyExists {
+            existing_exec_id,
+            existing_state,
+        }) => Ok(SlotStart {
+            exec_id: existing_exec_id,
+            state: existing_state,
+            created: false,
+        }),
         Err(err) => Err(err),
     }
 }

@@ -4,7 +4,7 @@ use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+use crate::schedule::{ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 use crate::{schedule, store};
 
 use super::SqliteRuntime;
@@ -26,9 +26,11 @@ impl SqliteRuntime {
     ///
     /// [`poll_once`](Self::poll_once) and [`run_until_idle`](Self::run_until_idle)
     /// fire due schedules. [`run_until_blocked`](Self::run_until_blocked)
-    /// drives one run and fires nothing. Catch-up is off: after a gap, a
-    /// schedule fires one run, then counts its next slot from now. `jitter`
-    /// is ignored, because one writer has no fleet to spread.
+    /// drives one run and fires nothing. The tick honors each field that
+    /// the Postgres tick honors, in the same order. These include catch-up,
+    /// the overlap policies, jitter, calendars and the run bounds.
+    /// `execution_timeout` and `chain_execution_timeout` are inert, as on
+    /// Postgres.
     ///
     /// # Errors
     ///
@@ -38,15 +40,48 @@ impl SqliteRuntime {
     /// - [`SqliteError::PayloadTooLarge`]: the input is over the workflow-input
     ///   cap.
     /// - [`SqliteError::InvalidSchedule`]: the spec does not validate.
-    /// - [`SqliteError::Unsupported`]: a field that this backend cannot
-    ///   honor is set. The message starts with `WorkflowSchedule.<field>`.
-    ///   The supported overlap policies are `Skip` and `AllowAll`.
+    /// - [`SqliteError::Unsupported`]: `queue_name` is not `default`, or
+    ///   `all_writable_shards` is set. The message starts with
+    ///   `WorkflowSchedule.<field>`.
     /// - [`SqliteError::Sqlite`]: the write fails.
     pub fn upsert_schedule(&mut self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
         self.check_start(&schedule.workflow_name, &schedule.input)?;
         self.check_dag_schedule(schedule)?;
         let now = (self.now_fn)().as_millisecond();
         schedule::upsert(&self.conn, schedule, now)
+    }
+
+    /// The runs of the schedule `schedule`, newest slot first, as the
+    /// Postgres run history route lists them.
+    ///
+    /// The list returns one row past `filter.limit`, so a caller sees a next
+    /// page. A DAG schedule names its DAG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_runs(
+        &self,
+        schedule: &str,
+        filter: &crate::ScheduleRunFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleRun>> {
+        crate::schedule_runs::list(&self.conn, schedule, filter)
+    }
+
+    /// The scheduled runs of `schedule` by state, as on Postgres. A backfill
+    /// or a manual trigger run is not counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_run_summary(
+        &self,
+        schedule: &str,
+        since: Option<jiff::Timestamp>,
+        until: Option<jiff::Timestamp>,
+    ) -> SqliteResult<Vec<crate::ScheduleRunCount>> {
+        crate::schedule_runs::summary(&self.conn, schedule, since, until)
     }
 
     /// Remove the schedule of `workflow_name` (issue #2031). Its runs keep
@@ -110,15 +145,15 @@ impl SqliteRuntime {
     /// field to its code value, call
     /// [`clear_schedule_override`](Self::clear_schedule_override).
     ///
-    /// The backend can override the cadence, `max_active_runs`, and the
-    /// `Skip` and `AllowAll` overlap policies. A change of cadence counts the
-    /// next slot from now.
+    /// The backend can override each field that a Postgres override sets,
+    /// except `queue_name`. A change of cadence counts the next slot from
+    /// now. The stored jitter is whole seconds, as on Postgres.
     ///
     /// # Errors
     ///
-    /// - [`SqliteError::Unsupported`]: `patch` sets a field that this backend
-    ///   cannot honor. The message starts with `WorkflowSchedulePatch.<field>`.
-    ///   Nothing is written.
+    /// - [`SqliteError::Unsupported`]: `patch` sets `queue_name`, or the code
+    ///   value has a field that this backend cannot honor. The message names
+    ///   the field. Nothing is written.
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
     /// - [`SqliteError::InvalidSchedule`]: the merged value does not validate,
     ///   or the row predates issue #2390 and has no code value yet. Nothing is
@@ -171,6 +206,39 @@ impl SqliteRuntime {
         schedule::list(&self.conn)
     }
 
+    /// The decisions of the schedule tick, newest first, as the Postgres
+    /// decision log holds them. `schedule_name` keeps one schedule, or one
+    /// DAG for a `dag` decision. `None` keeps every decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_decisions(
+        &self,
+        schedule_name: Option<&str>,
+    ) -> SqliteResult<Vec<ScheduleDecision>> {
+        let filter = schedule::DecisionFilter {
+            schedule_name: schedule_name.map(ToString::to_string),
+            ..schedule::DecisionFilter::default()
+        };
+        schedule::decisions(&self.conn, &filter)
+    }
+
+    /// The decisions that `filter` keeps, newest first, as the Postgres
+    /// decision routes list them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn list_schedule_decisions(
+        &self,
+        filter: &schedule::DecisionFilter,
+    ) -> SqliteResult<Vec<ScheduleDecision>> {
+        schedule::decisions(&self.conn, filter)
+    }
+
     /// Start one run of the schedule of `workflow_name` now (issue #2471).
     ///
     /// The run takes the stored input. It counts as a run of the schedule,
@@ -178,16 +246,19 @@ impl SqliteRuntime {
     ///
     /// - A paused schedule starts no run, unless `force` is `true`. A force
     ///   keeps the pause.
-    /// - `overlap` overrides the stored policy for this call. Under `skip`, a
-    ///   schedule at its run limit starts no run.
+    /// - `overlap` overrides the stored policy for this call. Only under
+    ///   `skip` does a schedule at its run limit start no run, as on
+    ///   Postgres. A trigger cancels no other run.
+    /// - A schedule past its `end_at` or at its `max_runs` starts no run.
+    ///   The call returns [`ScheduleTrigger::Exhausted`]. Each other trigger
+    ///   spends a slot of `max_runs`, held or not.
+    /// - The run takes the retry policy of the schedule, if it has one.
     /// - The start throttle takes a token. With none free, it holds the run
     ///   and the call returns [`ScheduleTrigger::Deferred`].
     ///
     /// # Errors
     ///
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
-    /// - [`SqliteError::Unsupported`]: `overlap` is not `Skip` or `AllowAll`.
-    ///   Nothing is written.
     /// - [`SqliteError::UnknownWorkflow`]: the workflow is not registered.
     /// - [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`]: a stored value
     ///   does not parse, or the write fails.
@@ -197,11 +268,8 @@ impl SqliteRuntime {
         force: bool,
         overlap: Option<OverlapPolicy>,
     ) -> SqliteResult<ScheduleTrigger> {
-        if let Some(policy) = overlap {
-            schedule::check_trigger_policy(policy)?;
-        }
         let now = (self.now_fn)().as_millisecond();
-        let config = self.start_config(workflow_name, now)?;
+        let mut config = self.start_config(workflow_name, now)?;
         let cap = self.input_cap(workflow_name);
         let tx = self.conn.transaction()?;
         let Some(manual) = schedule::load_manual(&tx, workflow_name)? else {
@@ -210,9 +278,12 @@ impl SqliteRuntime {
         if manual.paused && !force {
             return Ok(ScheduleTrigger::Paused);
         }
+        if manual.is_exhausted(now) {
+            return Ok(ScheduleTrigger::Exhausted);
+        }
         let workflow_id = schedule::manual_workflow_id(workflow_name, now);
         let policy = overlap.unwrap_or(manual.overlap_policy);
-        if policy != OverlapPolicy::AllowAll
+        if policy == OverlapPolicy::Skip
             && schedule::active_runs(&tx, workflow_name, now)? >= manual.max_active_runs
         {
             return Ok(ScheduleTrigger::SkippedOverlap { workflow_id });
@@ -222,6 +293,15 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
         check_input_cap(&manual.input, cap)?;
+        // The retry policy of the schedule wins over the type policy, as on
+        // a slot.
+        if let Some(retry) = &manual.retry_policy {
+            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+        }
+        // A trigger spends a slot of the run budget before its start. A held
+        // trigger keeps the slot, as on Postgres. Otherwise repeated holds
+        // pass the budget.
+        schedule::reserve_manual_run(&tx, workflow_name)?;
         let admission = self
             .workflow_policies
             .get(workflow_name)
@@ -235,6 +315,11 @@ impl SqliteRuntime {
             workflow_name,
             &workflow_id,
             &manual.input,
+            admission::SlotRun {
+                retry: manual.retry_policy.as_ref(),
+                origin: schedule::ORIGIN_MANUAL_TRIGGER,
+                scheduled_for: None,
+            },
             now,
         )?;
         if matches!(gate, SlotGate::Held) {
@@ -257,7 +342,13 @@ impl SqliteRuntime {
             StartMatrix::Plain,
             fresh,
         )?;
-        store::set_schedule_name(&tx, outcome.exec_id, workflow_name)?;
+        store::set_schedule_run(
+            &tx,
+            outcome.exec_id,
+            workflow_name,
+            schedule::ORIGIN_MANUAL_TRIGGER,
+            None,
+        )?;
         tx.commit()?;
         Ok(ScheduleTrigger::Fired {
             exec_id: outcome.exec_id,

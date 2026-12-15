@@ -9,11 +9,13 @@ use crate::history_cap::HistoryCapReason;
 use crate::{composition, queue, store, worker};
 
 use super::SqliteRuntime;
+use super::admission;
 use super::cancel_seal::TIMED_OUT_STATE;
 use super::commands::is_dispatch;
 use super::outcome::{RunState, UNSUPPORTED_FEATURE_ERROR_TYPE};
 use super::run_rows::{RunFields, delete_open_rows, insert_run, start_retry, successor_config};
 use super::start_tx::{FreshRun, SEALED_STATE};
+use super::successor::Successor;
 use super::terminal::{
     CycleClock, CycleFailure, TerminalCycle, TerminalDrain, persist_terminal_pending_commands,
 };
@@ -152,7 +154,7 @@ impl SqliteRuntime {
         self.forget_sealed_strikes()
     }
 
-    /// Drop the panic strikes of each run that is no longer `RUNNING` (issue
+    /// Drop the panic strikes of each run that is no longer live (issue
     /// #2026). The map holds only runs with a recent panic, so it stays small.
     ///
     /// The cache entry of each run that this connection sealed goes too. A
@@ -166,7 +168,8 @@ impl SqliteRuntime {
         }
         let mut sealed = Vec::new();
         for exec in self.workflow_panic_strikes.keys() {
-            if composition::state_of(&self.conn, *exec)?.as_deref() != Some("RUNNING") {
+            let state = composition::state_of(&self.conn, *exec)?;
+            if !state.as_deref().is_some_and(crate::pause::is_live) {
                 sealed.push(*exec);
             }
         }
@@ -195,7 +198,7 @@ impl SqliteRuntime {
     /// The `WorkflowFailed` event carries [`UNSUPPORTED_FEATURE_ERROR_TYPE`]
     /// and `non_retryable = true`. A retry would meet the same feature again.
     /// `details.feature` is a stable token, such as `RunLocalActivity` or
-    /// `ContinueAsNew.new_workflow_type`. `details.message` holds the full text.
+    /// `AcquireMutex`. `details.message` holds the full text.
     fn seal_unsupported(
         &mut self,
         exec: ExecutionId,
@@ -331,8 +334,8 @@ impl SqliteRuntime {
     /// Seal `exec` `CONTINUED_AS_NEW` and start its successor, in one
     /// transaction (issue #2023).
     ///
-    /// The successor has the same `workflow_name` and `workflow_id`. Its
-    /// `WorkflowStarted` carries `input`. The signals that this cycle replayed
+    /// The successor has the same `workflow_id`. Its type is the type of
+    /// `successor`. Its `WorkflowStarted` carries `input`. The signals that this cycle replayed
     /// are delivered to `exec` first (issue #2020), as on Postgres. The run
     /// could have read them, so a move would deliver them twice. A row past
     /// the room the caps leave was not replayed, so it moves to the successor.
@@ -343,14 +346,16 @@ impl SqliteRuntime {
     /// no one can await the result. Pending tasks and unfired timers of `exec`
     /// are deleted for the same reason.
     ///
-    /// The successor keeps the timeout and the retry policy (issue #2029). Its
-    /// deadline counts from `now`, and its retry attempt is 1, as on Postgres.
+    /// A same-type successor keeps the timeout, the retry policy and the
+    /// admission keys (issue #2029). A cross-type successor takes the ones of
+    /// its type instead. It is still exempt from the quota, as on Postgres.
+    /// Its deadline counts from `now`, and its retry attempt is 1.
     // The inputs of one hand-off. A struct would only rename them.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn continue_as_new(
         &mut self,
         exec: ExecutionId,
-        workflow_name: &str,
+        successor_run: &Successor,
         workflow_id: &str,
         ingest: &worker::SignalIngest,
         pending: &[WorkflowCommand],
@@ -367,6 +372,12 @@ impl SqliteRuntime {
             );
         }
         let successor = ExecutionId::new();
+        // A cross-type successor starts with the settings of its own type.
+        let type_config = successor_run
+            .keys
+            .as_ref()
+            .map(|_| self.start_config(&successor_run.workflow_name, now))
+            .transpose()?;
         let tx = self.conn.transaction()?;
         ingest.apply(&tx, exec)?;
         let history = store::load_history(&tx, exec)?;
@@ -392,17 +403,20 @@ impl SqliteRuntime {
             &WorkflowEvent::WorkflowContinuedAsNew {
                 new_exec_id: successor,
                 input: input.clone(),
-                new_workflow_type: None,
+                new_workflow_type: successor_run.named_type.clone(),
             },
         )?;
         queue::delete_pending_tasks_for_execution(&tx, exec)?;
         queue::delete_unfired_timers_for_execution(&tx, exec)?;
-        let config = successor_config(store::run_config(&tx, exec)?, now, None, 1, None);
+        let config = match type_config {
+            Some(config) => config,
+            None => successor_config(store::run_config(&tx, exec)?, now, None, 1, None),
+        };
         store::seal_execution(&tx, exec, SEALED_STATE)?;
         insert_run(
             &tx,
             successor,
-            workflow_name,
+            &successor_run.workflow_name,
             workflow_id,
             input,
             FreshRun {
@@ -415,6 +429,9 @@ impl SqliteRuntime {
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.
         store::copy_inherited_fields(&tx, exec, successor)?;
+        if let Some(keys) = &successor_run.keys {
+            admission::record_keys(&tx, successor, keys)?;
+        }
         queue::move_undelivered_signals(&tx, exec, successor)?;
         tx.commit()?;
         Ok(RunState::ContinuedAsNew(successor))

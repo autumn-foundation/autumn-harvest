@@ -483,7 +483,6 @@ pub(super) async fn persist_mixed_suspension_batch(
     let shard_id = parent_execution.shard_id;
 
     let outcome = Box::pin(conn.transaction::<_, HarvestError, _>(async |conn| {
-        use crate::schema::harvest_task_queue::dsl as queue_dsl;
         // Issue #2251: the owner fence comes first.
         crate::replication::assert_decision_fence(conn).await?;
         let execute_span = owned_execute_span.clone();
@@ -787,56 +786,7 @@ pub(super) async fn persist_mixed_suspension_batch(
             .chain(armed_deadline)
             .min();
 
-        let had_wake_requested = if let Some(fires_at) = deadline {
-            // Read-and-clear FIRST: `reschedule_task` does not touch
-            // `wake_requested`. A wake can land on the still-claimed row before
-            // this transaction takes its lock. Without this read, that wake
-            // would be discarded and the task would sleep to `fires_at`.
-            let had_wake = queue::take_wake_requested(conn, task_id).await?;
-            queue::reschedule_task(conn, task_id, fires_at).await?;
-            // The `mixed_signal_suspension` sentinel lets ANY other branch's
-            // wake pull this PENDING row forward before its deadline
-            // (`primary_repend_workflow_task_query`'s second arm). It is
-            // stamped unconditionally on this sub-path, so it also covers issue
-            // #678/#1034. When a same-shard external op resolved INLINE this
-            // cycle, the self-wake in the `Suspended` arm of
-            // `persist_workflow_outcome` re-pends this PENDING row through the
-            // same query. (The no-deadline sub-path parks RUNNING, which that
-            // query's FIRST arm already matches, so it needs no stamp.)
-            diesel::update(queue_dsl::harvest_task_queue.find(task_id))
-                .set(queue_dsl::activity_name.eq(Some("mixed_signal_suspension".to_string())))
-                .cache_prepared()
-                .execute(conn)
-                .await
-                .map_err(crate::error::database_error)?;
-            if sticky.is_some() {
-                queue::set_task_sticky_affinity(conn, task_id, sticky).await?;
-            }
-            had_wake
-        } else {
-            let had_wake = queue::park_workflow_task(conn, task_id, sticky).await?;
-            // Clear any `mixed_signal_suspension` sentinel that a PREVIOUS
-            // cycle left on this long-lived row. Neither `park_workflow_task`
-            // nor `claim_task` touches `activity_name`, so a stale sentinel
-            // survives. Sequence: a mixed-deadline park stamps it, the timer
-            // fires, the task is claimed, and this cycle parks with no
-            // deadline. That park would preserve it. It is inert while the row
-            // is a parked `RUNNING`, because the sentinel arm of
-            // `primary_repend_workflow_task_query` requires `PENDING`. But a
-            // LATER bookkeeping-only cycle can reschedule the same row to
-            // `PENDING @ armed_fires_at` without rewriting the column. Any
-            // unrelated wake would then pull it forward early. That is the
-            // exact hazard `requeue_workflow_task_nd_blocked` clears it for
-            // (issue #603). `persist_started_timer` also writes `None` when its
-            // batch is not mixed.
-            diesel::update(queue_dsl::harvest_task_queue.find(task_id))
-                .set(queue_dsl::activity_name.eq(None::<String>))
-                .cache_prepared()
-                .execute(conn)
-                .await
-                .map_err(crate::error::database_error)?;
-            had_wake
-        };
+        let had_wake_requested = park_until(conn, task_id, sticky, deadline).await?;
 
         Ok((
             deferred,
@@ -935,4 +885,74 @@ pub(super) async fn persist_mixed_suspension_batch(
     }
 
     Ok(())
+}
+
+/// Park the claimed workflow task, or reschedule it to `deadline`.
+///
+/// A suspension with a durable deadline reschedules the task to it. The
+/// `mixed_signal_suspension` sentinel lets any other wake pull the task
+/// forward. A suspension with no deadline parks the task. Returns whether a
+/// wake landed on the claimed row before this call.
+///
+/// # Errors
+///
+/// Returns any database error.
+pub(super) async fn park_until(
+    conn: &mut AsyncPgConnection,
+    task_id: uuid::Uuid,
+    sticky: Option<queue::StickyHint<'_>>,
+    deadline: Option<jiff::Timestamp>,
+) -> HarvestResult<bool> {
+    use crate::schema::harvest_task_queue::dsl as queue_dsl;
+
+    if let Some(fires_at) = deadline {
+        // Read-and-clear FIRST: `reschedule_task` does not touch
+        // `wake_requested`. A wake can land on the still-claimed row before
+        // this transaction takes its lock. Without this read, that wake
+        // would be discarded and the task would sleep to `fires_at`.
+        let had_wake = queue::take_wake_requested(conn, task_id).await?;
+        queue::reschedule_task(conn, task_id, fires_at).await?;
+        // The `mixed_signal_suspension` sentinel lets ANY other branch's
+        // wake pull this PENDING row forward before its deadline
+        // (`primary_repend_workflow_task_query`'s second arm). It is
+        // stamped unconditionally on this sub-path, so it also covers issue
+        // #678/#1034. When a same-shard external op resolved INLINE this
+        // cycle, the self-wake in the `Suspended` arm of
+        // `persist_workflow_outcome` re-pends this PENDING row through the
+        // same query. (The no-deadline sub-path parks RUNNING, which that
+        // query's FIRST arm already matches, so it needs no stamp.)
+        diesel::update(queue_dsl::harvest_task_queue.find(task_id))
+            .set(queue_dsl::activity_name.eq(Some("mixed_signal_suspension".to_string())))
+            .cache_prepared()
+            .execute(conn)
+            .await
+            .map_err(crate::error::database_error)?;
+        if sticky.is_some() {
+            queue::set_task_sticky_affinity(conn, task_id, sticky).await?;
+        }
+        Ok(had_wake)
+    } else {
+        let had_wake = queue::park_workflow_task(conn, task_id, sticky).await?;
+        // Clear any `mixed_signal_suspension` sentinel that a PREVIOUS
+        // cycle left on this long-lived row. Neither `park_workflow_task`
+        // nor `claim_task` touches `activity_name`, so a stale sentinel
+        // survives. Sequence: a mixed-deadline park stamps it, the timer
+        // fires, the task is claimed, and this cycle parks with no
+        // deadline. That park would preserve it. It is inert while the row
+        // is a parked `RUNNING`, because the sentinel arm of
+        // `primary_repend_workflow_task_query` requires `PENDING`. But a
+        // LATER bookkeeping-only cycle can reschedule the same row to
+        // `PENDING @ armed_fires_at` without rewriting the column. Any
+        // unrelated wake would then pull it forward early. That is the
+        // exact hazard `requeue_workflow_task_nd_blocked` clears it for
+        // (issue #603). `persist_started_timer` also writes `None` when its
+        // batch is not mixed.
+        diesel::update(queue_dsl::harvest_task_queue.find(task_id))
+            .set(queue_dsl::activity_name.eq(None::<String>))
+            .cache_prepared()
+            .execute(conn)
+            .await
+            .map_err(crate::error::database_error)?;
+        Ok(had_wake)
+    }
 }

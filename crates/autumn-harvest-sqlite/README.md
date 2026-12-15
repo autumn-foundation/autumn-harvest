@@ -120,6 +120,17 @@ A complete, runnable version is in
   An accepted update writes `UpdateAdmitted` and then `UpdateCompleted` or
   `UpdateFailed`, in one transaction. The handler runs on a separate replay,
   so state that it writes does not reach the workflow body.
+- **Pause and resume (issue #2938).** `pause_workflow(exec, reason, actor)`
+  moves a run to `PAUSED`, and `resume_workflow(exec, actor)` moves it back
+  and shifts its open deadlines by the pause span. The rules follow Postgres.
+  A paused run runs no cycle, so its activities and timers wait too. A pause
+  past `max_workflow_pause_duration` resumes itself.
+- **Activity and queue pause (issue #2938).** `pause_activity(name, reason,
+  actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of
+  one activity type or one queue. A resume credits the held time to the
+  start budget of each held task. The rules and result types follow
+  Postgres. A run has no queue here, so a queue hold holds activity tasks
+  only.
 - **Idempotent starts by default (issue #1068).** `start_workflow_with_id`
   applies the `AllowDuplicate` reuse policy. A duplicate `(workflow_name,
   workflow_id)` **attaches** to the existing, non-sealed run instead of
@@ -155,7 +166,15 @@ A complete, runnable version is in
   `successor(exec)` returns. Each records the Postgres events.
 - **Schedules, retention and the append-only guard (issue #2031).**
   `upsert_schedule` stores a core `WorkflowSchedule`. Each `poll_once` pass
-  fires the due slots. A reopen keeps every slot. `purge_terminal(older_than)`
+  fires the due slots. A reopen keeps every slot. The tick honors each
+  schedule field that Postgres honors, such as catch-up, the overlap
+  policies, jitter and calendars. An operator override can set each field
+  that a Postgres override sets, except `queue_name`. `create_calendar`,
+  `replace_calendar_exclusions` and `delete_calendar` manage the named
+  calendars, under the Postgres rules. `schedule_runs` lists the runs of a
+  schedule with their origin and slot. `backfill_schedule` starts the runs
+  of planned past slots, as the Postgres backfill route does.
+  `purge_terminal(older_than)`
   removes old terminal runs and keeps live ones. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue
   #1817. This backend has no sanctioned rewriter, so they refuse every
@@ -171,13 +190,12 @@ ships, a gap is rejected by name:
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - The full management API (`HarvestPlugin` serves the core routes, issue
   #2467; the rest is #2941), sharding (#2949).
-- A continue-as-new to a different workflow type
-  (`continue_as_new_as_type`) — a workflow reaching it is rejected
-  **loudly, by name**, never silently dropped. The run then ends
-  `FAILED` with `error_type = "UnsupportedFeature"` (issue #1834).
-- A batch that breaks a solo rule (issue #2029): a mutex acquire beside
-  another awaitable, or a local activity beside a durable awaitable or a
-  second local activity. It is rejected the same way.
+
+A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
+mutex acquire or an external activity beside another awaitable, or a local
+activity beside a durable awaitable. A workflow reaching it is rejected
+**loudly, by name**, never silently dropped. The run then ends `FAILED` with
+`error_type = "UnsupportedFeature"` (issue #1834).
 
 Since issue #2607, the backend runs external (task-token) activities. A
 dispatcher reads `list_external_handoffs`, then settles each token with

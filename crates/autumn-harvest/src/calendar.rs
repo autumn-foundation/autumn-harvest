@@ -635,9 +635,8 @@ pub fn next_business_day_at_or_after(
 /// Other schedules rebase on the UTC date and time.
 ///
 /// Returns the UTC rebase when the local time cannot be built within two hours.
-#[cfg(feature = "db")]
 #[must_use]
-pub(crate) fn rebase_to_date(
+pub fn rebase_to_date(
     ts: jiff::Timestamp,
     date: jiff::civil::Date,
     schedule: Option<&crate::policy::Schedule>,

@@ -104,6 +104,18 @@ pub fn drop_stale_waits(conn: &Connection, exec: ExecutionId, keep: &[&str]) -> 
     Ok(())
 }
 
+/// True when `exec` is in the queue of a key.
+///
+/// The drain fires no timer of such a run. See
+/// [`drain_ready`](crate::worker::drain_ready).
+pub fn is_waiting(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
+    let waiting = conn
+        .prepare_cached("SELECT 1 FROM harvest_mutex_waiters WHERE waiter_exec_id = ?1 LIMIT 1")?
+        .query_row(params![exec.to_string()], |_| Ok(()))
+        .optional()?;
+    Ok(waiting.is_some())
+}
+
 /// Release every lock that `exec` holds, and remove it from every queue.
 ///
 /// Each terminal state setter in [`store`](crate::store) calls it in the

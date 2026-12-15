@@ -167,11 +167,55 @@ pub struct BatchTargetSample {
     pub state: String,
 }
 
+/// Submission request resolved into the row to insert.
+///
+/// Idempotency: if a row with the same `idempotency_key` exists, its id is
+/// returned and no duplicate batch starts. The caller supplies the key, so
+/// a client retry resolves to the same job and cannot double-cancel.
+#[derive(Debug, Clone)]
+pub struct BatchSubmission {
+    pub action: BatchAction,
+    pub filter: BatchFilter,
+    pub signal_name: Option<String>,
+    pub signal_payload: Option<Value>,
+    pub idempotency_key: Option<String>,
+    pub created_by: Option<String>,
+}
+
+/// Filters accepted by the management list endpoint.
+#[derive(Debug, Default, Clone)]
+pub struct ListFilters {
+    pub status: Option<BatchJobStatus>,
+    pub action: Option<BatchAction>,
+    pub limit: i64,
+}
+
+/// Convenience: shape returned by the management list/get endpoints.
+/// Mirrors the issue's response contract:
+/// `{ id, action, filter, status, total, completed, failed, started_at, completed_at, errors[] }`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchJobView {
+    pub id: String,
+    pub action: String,
+    pub filter: Value,
+    pub signal_name: Option<String>,
+    pub status: String,
+    pub total: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub started_at: Option<jiff::Timestamp>,
+    pub completed_at: Option<jiff::Timestamp>,
+    pub errors: Vec<BatchTargetError>,
+    pub created_at: jiff::Timestamp,
+    pub created_by: Option<String>,
+}
+
 #[cfg(feature = "db")]
 #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 mod db {
     use super::{
-        BatchAction, BatchFilter, BatchJobStatus, BatchTargetError, DEFAULT_BATCH_CONCURRENCY,
+        BatchAction, BatchFilter, BatchJobStatus, BatchJobView, BatchSubmission, BatchTargetError,
+        DEFAULT_BATCH_CONCURRENCY, ListFilters,
     };
     use diesel::ExpressionMethods;
     use diesel::OptionalExtension;
@@ -181,28 +225,12 @@ mod db {
     use diesel_async::RunQueryDsl;
     use jiff::Timestamp;
     use jiff_diesel::ToDiesel;
-    use serde::Serialize;
     use serde_json::Value;
     use uuid::Uuid;
 
     use crate::error::{HarvestError, HarvestResult, database_error};
     use crate::models::{BatchJob, NewBatchJob};
     use crate::schema::harvest_batch_jobs;
-
-    /// Submission request resolved into the row to insert.
-    ///
-    /// Idempotency: if a row with the same `idempotency_key` exists, its id is
-    /// returned and no duplicate batch starts. The caller supplies the key, so
-    /// a client retry resolves to the same job and cannot double-cancel.
-    #[derive(Debug, Clone)]
-    pub struct BatchSubmission {
-        pub action: BatchAction,
-        pub filter: BatchFilter,
-        pub signal_name: Option<String>,
-        pub signal_payload: Option<Value>,
-        pub idempotency_key: Option<String>,
-        pub created_by: Option<String>,
-    }
 
     /// Insert a new batch job row, or return the existing id when an
     /// idempotent retry collides with a prior submission.
@@ -306,14 +334,6 @@ mod db {
             .await
             .optional()
             .map_err(database_error)
-    }
-
-    /// Filters accepted by the management list endpoint.
-    #[derive(Debug, Default, Clone)]
-    pub struct ListFilters {
-        pub status: Option<BatchJobStatus>,
-        pub action: Option<BatchAction>,
-        pub limit: i64,
     }
 
     pub async fn get_batch_job(
@@ -497,26 +517,6 @@ mod db {
             .load(conn)
             .await
             .map_err(database_error)
-    }
-
-    /// Convenience: shape returned by the management list/get endpoints.
-    /// Mirrors the issue's response contract:
-    /// `{ id, action, filter, status, total, completed, failed, started_at, completed_at, errors[] }`.
-    #[derive(Debug, Clone, Serialize)]
-    pub struct BatchJobView {
-        pub id: String,
-        pub action: String,
-        pub filter: Value,
-        pub signal_name: Option<String>,
-        pub status: String,
-        pub total: i64,
-        pub completed: i64,
-        pub failed: i64,
-        pub started_at: Option<Timestamp>,
-        pub completed_at: Option<Timestamp>,
-        pub errors: Vec<BatchTargetError>,
-        pub created_at: Timestamp,
-        pub created_by: Option<String>,
     }
 
     impl BatchJobView {
@@ -1071,10 +1071,9 @@ mod db {
 
 #[cfg(feature = "db")]
 pub use db::{
-    BatchExecutorConfig, BatchJobView, BatchSubmission, ListFilters, count_targets_on_shard,
-    get_batch_job, list_batch_jobs, mark_completed, mark_failed, mark_running, open_jobs,
-    record_progress, run_executor_once, sample_targets_on_shard, submit_batch_job,
-    submit_batch_job_with_codecs,
+    BatchExecutorConfig, count_targets_on_shard, get_batch_job, list_batch_jobs, mark_completed,
+    mark_failed, mark_running, open_jobs, record_progress, run_executor_once,
+    sample_targets_on_shard, submit_batch_job, submit_batch_job_with_codecs,
 };
 
 #[cfg(test)]

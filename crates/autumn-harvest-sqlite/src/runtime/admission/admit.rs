@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use autumn_harvest::builder::DEFAULT_DEBOUNCE_MAX_WAIT;
 use autumn_harvest::debounce::{DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy};
 use autumn_harvest::event_batch::BatchPolicy;
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::throttle::{THROTTLE_KEY_MAX_BYTES, ThrottlePolicy};
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use rusqlite::Connection;
@@ -45,6 +46,10 @@ impl From<StartOptions> for StoredOptions {
             memo: options.memo,
             search_attributes: options.search_attributes,
             schedule: None,
+            batch: false,
+            retry_policy: None,
+            schedule_origin: None,
+            scheduled_for: None,
         }
     }
 }
@@ -70,7 +75,11 @@ fn start_held(
     now: i64,
 ) -> SqliteResult<StartOutcome> {
     let policy = policies.get(workflow_name);
-    let config = fresh_run_config(policy, now)?;
+    let mut config = fresh_run_config(policy, now)?;
+    // The retry policy of a schedule wins over the type policy.
+    if let Some(retry) = &options.retry_policy {
+        config.retry_policy_json = Some(serde_json::to_string(retry)?);
+    }
     let fields = RunFields {
         memo: options.memo.as_ref(),
         search_attrs: (!options.search_attributes.is_empty()).then_some(&options.search_attributes),
@@ -93,7 +102,19 @@ fn start_held(
     if outcome.created
         && let Some(schedule) = &options.schedule
     {
-        store::set_schedule_name(tx, outcome.exec_id, schedule)?;
+        match &options.schedule_origin {
+            Some(origin) => store::set_schedule_run(
+                tx,
+                outcome.exec_id,
+                schedule,
+                origin,
+                options.scheduled_for,
+            )?,
+            None => store::set_schedule_name(tx, outcome.exec_id, schedule)?,
+        }
+    }
+    if outcome.created && options.batch {
+        crate::batch::stamp_batch_source(tx, outcome.exec_id)?;
     }
     Ok(outcome)
 }
@@ -159,6 +180,29 @@ impl SqliteRuntime {
         input: Value,
         options: StartOptions,
     ) -> SqliteResult<Admission> {
+        self.admit(workflow_name, input, options, false)
+    }
+
+    /// Admit a start of a batch item. A start that a throttle holds keeps
+    /// the batch source for its fire.
+    pub(crate) fn admit_batch_start(
+        &mut self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+    ) -> SqliteResult<Admission> {
+        self.admit(workflow_name, input, options, true)
+    }
+
+    /// The admission of [`admit_start`](Self::admit_start). `batch` marks
+    /// a batch item.
+    fn admit(
+        &mut self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+        batch: bool,
+    ) -> SqliteResult<Admission> {
         self.check_registered(workflow_name)?;
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
@@ -189,7 +233,7 @@ impl SqliteRuntime {
             return self.admit_batched(workflow_name, input, options, key, batch, now);
         }
         if let (Some(throttle), Some(key)) = (policy.throttle, throttle_key) {
-            return self.admit_throttled(workflow_name, input, options, &key, throttle, now);
+            return self.admit_throttled(workflow_name, input, options, &key, throttle, now, batch);
         }
         self.start_now(workflow_name, input, options)
             .map(Admission::Started)
@@ -368,6 +412,7 @@ impl SqliteRuntime {
     /// The first is `AllowDuplicate` or `RejectDuplicate` with an open run of
     /// its id. The second is `AllowDuplicateFailedOnly` with an open run that
     /// did not fail. A `TerminateIfRunning` start always takes a token.
+    #[allow(clippy::too_many_arguments)]
     fn admit_throttled(
         &mut self,
         workflow_name: &str,
@@ -376,6 +421,7 @@ impl SqliteRuntime {
         key: &str,
         policy: ThrottlePolicy,
         now: i64,
+        batch: bool,
     ) -> SqliteResult<Admission> {
         if let Some(id) = options
             .workflow_id
@@ -407,7 +453,10 @@ impl SqliteRuntime {
         }
         let expires_at =
             autumn_harvest::throttle::compute_expiry(millis(now), policy.schedule_to_start);
-        let stored = StoredOptions::from(options);
+        let stored = StoredOptions {
+            batch,
+            ..StoredOptions::from(options)
+        };
         let held = throttle::hold(
             &tx,
             &HeldStart {
@@ -649,8 +698,20 @@ pub(in crate::runtime) enum SlotGate {
     Held,
 }
 
+/// The schedule fields that a held slot start keeps for its run.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct SlotRun<'a> {
+    /// The retry policy of the schedule. It wins over the type policy.
+    pub(in crate::runtime) retry: Option<&'a RetryPolicy>,
+    /// How the schedule starts the run: a fire, a backfill or a trigger.
+    pub(in crate::runtime) origin: &'static str,
+    /// The slot of the run in epoch microseconds. A trigger has none.
+    pub(in crate::runtime) scheduled_for: Option<i64>,
+}
+
 /// Apply the start throttle of `policy` to the slot run `workflow_id`,
-/// inside the fire transaction `tx`.
+/// inside the fire transaction `tx`. A held start keeps the fields of
+/// `run`, so its run starts as the fire would.
 ///
 /// # Errors
 ///
@@ -662,6 +723,7 @@ pub(in crate::runtime) fn gate_slot(
     workflow_name: &str,
     workflow_id: &str,
     input: &Value,
+    run: SlotRun<'_>,
     now: i64,
 ) -> SqliteResult<SlotGate> {
     let Some((throttle_policy, key)) =
@@ -683,6 +745,9 @@ pub(in crate::runtime) fn gate_slot(
     let options = StoredOptions {
         reuse_policy: WorkflowIdReusePolicy::RejectDuplicate,
         schedule: Some(workflow_name.to_string()),
+        retry_policy: run.retry.cloned(),
+        schedule_origin: Some(run.origin.to_string()),
+        scheduled_for: run.scheduled_for,
         ..StoredOptions::default()
     };
     let expires_at =
@@ -701,6 +766,26 @@ pub(in crate::runtime) fn gate_slot(
         expires_at,
     )?;
     Ok(SlotGate::Held)
+}
+
+/// Whether the start throttle holds the slot run `workflow_id` at `now`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(in crate::runtime) fn slot_is_held(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: &str,
+    now: i64,
+) -> SqliteResult<bool> {
+    Ok(throttle::held_row(conn, workflow_name, workflow_id, now)?.is_some())
+}
+
+/// Whether a start of `workflow_name` with `input` passes the start
+/// throttle of `policy`.
+pub(in crate::runtime) fn is_throttled(policy: Option<&AdmissionPolicy>, input: &Value) -> bool {
+    policy.is_some_and(|p| p.resolves_throttle(input))
 }
 
 /// Give back the token of a slot that created no run.

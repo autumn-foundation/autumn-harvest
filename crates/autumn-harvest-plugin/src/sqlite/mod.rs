@@ -33,6 +33,8 @@ mod admission;
 pub mod agent;
 mod answers;
 mod api;
+mod batch;
+mod calendars;
 pub(crate) mod dags;
 mod driver;
 mod fleet;
@@ -44,8 +46,13 @@ mod ops;
 mod outbox;
 #[cfg(test)]
 mod parity;
+mod pause;
 mod reads;
 mod replica;
+mod reset;
+mod schedule_backfill;
+mod schedule_forecast;
+mod schedule_history;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
 mod ui;
@@ -73,8 +80,8 @@ pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 pub use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, BatchAdmission, DebounceAdmission, ExecutionDescription,
     ExecutionFilter, ExecutionPage, ExecutionSummary, HistoryFilter, HistoryPage, ListCursor,
-    PagedEvent, SignalDelivery, SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome,
-    Stored, ThrottleAdmission,
+    PagedEvent, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
+    SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome, Stored, ThrottleAdmission,
 };
 
 use crate::api::HarvestApiState;
@@ -183,27 +190,32 @@ struct StartParts {
     /// `HarvestBuilder::write_ledger` (issue #3073). `None` keeps the
     /// ledger off.
     write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The pause ceiling of the worker configuration.
+    max_workflow_pause_duration: Duration,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
 }
 
-/// The parts of the builder that the start hook reads.
-fn start_parts(builder: &mut HarvestBuilder) -> StartParts {
-    StartParts {
-        workflows: builder.workflow_infos().to_vec(),
-        activities: builder.take_activities(),
-        updates: builder.update_handlers().to_vec(),
-        signals: builder.signal_handlers().to_vec(),
-        queries: builder.query_handlers().to_vec(),
-        log_policy: builder.workflow_log_policy(),
-        state: builder.take_state(),
-        audit_retention_days: audit_retention_days(builder.retention_config()),
-        schedules: builder.workflow_schedules().to_vec(),
-        dags: builder.dag_infos().to_vec(),
-        retention: builder.retention_config().clone(),
-        max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
-        worker_labels: builder.worker_config().labels.clone(),
-        write_ledger: builder.write_ledger_config(),
+impl StartParts {
+    /// Take the definitions and worker settings that the start needs.
+    fn take(builder: &mut HarvestBuilder) -> Self {
+        Self {
+            workflows: builder.workflow_infos().to_vec(),
+            activities: builder.take_activities(),
+            updates: builder.update_handlers().to_vec(),
+            signals: builder.signal_handlers().to_vec(),
+            queries: builder.query_handlers().to_vec(),
+            log_policy: builder.workflow_log_policy(),
+            state: builder.take_state(),
+            audit_retention_days: audit_retention_days(builder.retention_config()),
+            schedules: builder.workflow_schedules().to_vec(),
+            dags: builder.dag_infos().to_vec(),
+            retention: builder.retention_config().clone(),
+            max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
+            worker_labels: builder.worker_config().labels.clone(),
+            max_workflow_pause_duration: builder.worker_config().max_workflow_pause_duration,
+            write_ledger: builder.write_ledger_config(),
+        }
     }
 }
 
@@ -260,7 +272,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let app = app.config_section(crate::config::HARVEST_CONFIG_ROOT);
 
     warn_for_builder("sqlite", &builder, mcp_mounted!(mcp));
-    let start_parts = start_parts(&mut builder);
+    let start_parts = StartParts::take(&mut builder);
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
     let boundary = api_middleware.is_some() || oidc.is_some();
@@ -794,6 +806,7 @@ async fn start(
         max_sessions: parts.max_sessions,
         worker_labels: parts.worker_labels,
         write_ledger: parts.write_ledger,
+        max_workflow_pause_duration: parts.max_workflow_pause_duration,
         worker_id: uuid::Uuid::new_v4().to_string(),
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
@@ -1303,13 +1316,13 @@ mod tests {
         use autumn_harvest::ledger_digest::LedgerRoot;
         use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig};
         let mut off = HarvestBuilder::default();
-        assert!(start_parts(&mut off).write_ledger.is_none());
+        assert!(StartParts::take(&mut off).write_ledger.is_none());
         let config = WriteLedgerConfig::new(
             LedgerCode::new("root-1").expect("a code"),
             LedgerRoot::generate(),
         );
         let mut on = HarvestBuilder::default().write_ledger(config);
-        let parts = start_parts(&mut on);
+        let parts = StartParts::take(&mut on);
         let ledger = parts.write_ledger.expect("the switch is on");
         assert_eq!(ledger.root_id().as_str(), "root-1");
     }

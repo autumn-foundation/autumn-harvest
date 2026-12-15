@@ -240,7 +240,7 @@ pub fn truncate_operator_reason(reason: &str) -> String {
     reason.chars().take(OPERATOR_REASON_MAX_CHARS).collect()
 }
 
-pub(super) fn parse_uuid(raw: &str, label: &str) -> Result<uuid::Uuid, AutumnError> {
+pub fn parse_uuid(raw: &str, label: &str) -> Result<uuid::Uuid, AutumnError> {
     raw.parse::<uuid::Uuid>()
         .map_err(|_| AutumnError::bad_request_msg(format!("invalid {label} '{raw}'")))
 }

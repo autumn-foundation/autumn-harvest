@@ -606,8 +606,6 @@ async fn assert_external_batch_rejected(workflow: &str) {
     let mut rt = runtime(&clock);
     rt.register_workflow(&joins_two_externals_info());
     rt.register_workflow(&joins_external_and_timer_info());
-    rt.register_workflow(&joins_external_and_timer_handle_info());
-    rt.register_workflow(&side_effect_after_external_info());
     let exec = rt.start_workflow(workflow, json!(0)).unwrap();
 
     let err = rt.run_until_blocked(exec).await.unwrap_err();
@@ -651,14 +649,97 @@ async fn an_external_activity_beside_a_timer_is_rejected() {
     assert_external_batch_rejected("joins_external_and_timer").await;
 }
 
-#[tokio::test]
-async fn an_external_activity_beside_an_awaited_timer_handle_is_rejected() {
-    assert_external_batch_rejected("joins_external_and_timer_handle").await;
+/// The token of the one open handoff of `rt`.
+fn only_token(rt: &SqliteRuntime) -> ExternalActivityToken {
+    let handoffs = rt
+        .list_external_handoffs(&ExternalHandoffFilter::new())
+        .unwrap();
+    assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+    handoffs[0].token
 }
 
+/// The core replayer reads `history` of `info` to the end.
+async fn assert_replays_as(info: WorkflowInfo, history: Vec<WorkflowEvent>) {
+    let report = WorkflowReplayer::new()
+        .register(vec![info])
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{:?}",
+        report.status
+    );
+}
+
+// An awaited timer handle may share a batch with an external activity, as on
+// Postgres. A timer that fires first lands between the external record and
+// its result. Replay reads past it.
 #[tokio::test]
-async fn a_side_effect_after_the_external_activity_is_rejected() {
-    assert_external_batch_rejected("side_effect_after_external").await;
+async fn an_external_activity_beside_an_awaited_timer_handle_replays_when_the_timer_fires_first() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    rt.register_workflow(&joins_external_and_timer_handle_info());
+    let exec = rt
+        .start_workflow("joins_external_and_timer_handle", json!(0))
+        .unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let token = only_token(&rt);
+
+    clock.set(T0 + 6);
+    rt.run_until_blocked(exec).await.unwrap();
+    assert!(rt.complete_external(token, json!("pong")).unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == "pong"),
+        "{state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    let order: Vec<&str> = history
+        .iter()
+        .map(WorkflowEvent::type_name)
+        .filter(|k| {
+            [
+                "ActivityAwaitingExternal",
+                "TimerFired",
+                "ActivityCompletedExternally",
+            ]
+            .contains(k)
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "ActivityAwaitingExternal",
+            "TimerFired",
+            "ActivityCompletedExternally"
+        ]
+    );
+    assert_replays_as(joins_external_and_timer_handle_info(), history).await;
+}
+
+// A side effect after an external activity in one batch is accepted, as on
+// Postgres. Replay reads the result past the side effect.
+#[tokio::test]
+async fn a_side_effect_after_the_external_activity_replays() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    rt.register_workflow(&side_effect_after_external_info());
+    let exec = rt
+        .start_workflow("side_effect_after_external", json!(0))
+        .unwrap();
+    let RunState::WaitingExternal(token) = rt.run_until_blocked(exec).await.unwrap() else {
+        panic!("expected a park");
+    };
+    assert!(rt.complete_external(token, json!("pong")).unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    assert_replays_as(
+        side_effect_after_external_info(),
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1092,4 +1173,104 @@ async fn a_settle_past_the_history_byte_cap_ends_the_run() {
         rt.run_until_blocked(exec).await.unwrap(),
         RunState::Failed(_)
     ));
+}
+
+#[tokio::test]
+async fn a_settle_in_a_pause_does_not_charge_the_paused_time() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    // The pause starts 9 seconds before the deadline. The reply comes 19
+    // seconds after the pause, so a resume first would accept it.
+    clock.set(T0 + 1);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    clock.set(T0 + 20);
+    assert!(rt.complete_external(token, json!({ "reply": 7 })).unwrap());
+
+    clock.set(T0 + 21);
+    rt.resume_workflow(exec, "ops").unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("ok:{\"reply\":7}")),
+        "{state:?}"
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_failure_in_a_pause_does_not_charge_the_paused_time() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    clock.set(T0 + 1);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    clock.set(T0 + 20);
+    assert!(rt.fail_external(token, "boom", false).unwrap());
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].state, ExternalTaskState::Failed);
+}
+
+#[tokio::test]
+async fn a_settle_in_a_pause_loses_to_a_deadline_that_passed_before_it() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    // The deadline passed before the pause. A resume at the reply would
+    // shift it to `T0 + 15`, which is still before the reply.
+    clock.set(T0 + 15);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    clock.set(T0 + 20);
+    assert!(!rt.complete_external(token, json!(1)).unwrap());
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].state, ExternalTaskState::TimedOut);
+
+    clock.set(T0 + 21);
+    rt.resume_workflow(exec, "ops").unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v.as_str().is_some_and(|s| s.starts_with("err:"))),
+        "{state:?}"
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+#[tokio::test]
+async fn an_extension_in_a_pause_is_accepted_as_on_postgres() {
+    let clock = Clock::at(T0);
+    let mut rt = runtime(&clock);
+    let (exec, token) = parked(&mut rt, 10).await;
+
+    clock.set(T0 + 1);
+    rt.pause_workflow(exec, None, "ops").unwrap();
+    // Past the unshifted deadline, the extension still counts.
+    clock.set(T0 + 20);
+    rt.extend_external_deadline(token, Duration::from_secs(30))
+        .unwrap();
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].state, ExternalTaskState::Pending);
+    assert_eq!(row[0].deadline_at, at(T0 + 50));
+
+    // The resume shifts the new deadline by the whole pause span.
+    clock.set(T0 + 21);
+    rt.resume_workflow(exec, "ops").unwrap();
+    let row = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(row[0].deadline_at, at(T0 + 70));
+    assert!(rt.complete_external(token, json!(2)).unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("ok:2")),
+        "{state:?}"
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
 }

@@ -337,8 +337,8 @@
 //!
 //! ### State-model restriction vs. the Postgres core
 //!
-//! This backend's execution state model is a strict subset of the core's. An
-//! active run is only ever `RUNNING` (there is no `PAUSED`). The terminal states
+//! This backend's execution state model is a subset of the core's. An active
+//! run is `RUNNING` or `PAUSED`. The terminal states
 //! it writes are `COMPLETED`, `FAILED`, `CANCELLED` and `TERMINATED` (issue
 //! #2021), and `TIMED_OUT` (issue #2029). It also writes the `CONTINUED_AS_NEW`
 //! SEAL, for the reuse "replace" cases and for `continue_as_new` (issue #2023).
@@ -383,6 +383,39 @@
 //! signals.
 //! The drives report [`RunState::Cancelled`] and [`RunState::Terminated`].
 //!
+//! ## Pause and resume
+//!
+//! [`SqliteRuntime::pause_workflow`] moves a run to `PAUSED` and appends the
+//! core `WorkflowExecutionPaused` event.
+//! [`SqliteRuntime::resume_workflow`] moves it back to `RUNNING`, appends
+//! `WorkflowExecutionResumed` and shifts the open deadlines by the pause span.
+//! The rules follow Postgres. A paused run buffers signals, refuses updates
+//! with [`SqliteError::WorkflowPaused`] and accepts cancel and terminate. A
+//! pause past the ceiling resumes with the actor [`AUTO_RESUME_ACTOR`].
+//!
+//! A paused run runs no cycle, and the drives report [`RunState::Paused`].
+//! Its activities and timers run inside the cycle, so they wait for the
+//! resume. On Postgres they still run, because a pause holds only the
+//! workflow task.
+//!
+//! ## Pause an activity type or a queue
+//!
+//! [`SqliteRuntime::pause_activity`] and [`SqliteRuntime::pause_queue`] hold
+//! the pending tasks of one activity type or one queue, with the Postgres
+//! rules and result types. A held task spends no attempt, and its start
+//! budget does not apply while it is held. A resume credits the held time to
+//! that budget. Neither call writes to the history. A run has no queue on
+//! this backend, so a queue hold holds activity tasks only.
+//!
+//! ## Batch operations
+//!
+//! [`SqliteRuntime::batch_reset`] resets each run that a filter names.
+//! [`SqliteRuntime::submit_batch_job`] stores a job that cancels, terminates
+//! or signals each run that a filter names. A drive pass runs one chunk of
+//! each open job. [`SqliteRuntime::batch_start`] starts many runs in one
+//! call. Each one takes the Postgres request type, with the Postgres texts
+//! and caps. An atomic batch start rolls back each item on a failure.
+//!
 //! ## Unsupported workflow primitives — rejected LOUDLY, by name
 //!
 //! Every out-of-subset primitive a workflow can reach surfaces as
@@ -397,19 +430,16 @@
 //! not run the handler again. The full v0.1 non-goal set, and the command each
 //! emits:
 //!
-//! - **A cross-type continue-as-new** — `ctx.continue_as_new_as_type(...)`
-//!   (`ContinueAsNew.new_workflow_type`). A same-type `continue_as_new` is
-//!   supported (issue #2023): see [Long-lived runs](#long-lived-runs-issue-2023).
 //! - **A batch that breaks a solo rule.** A mutex acquire must be the only
 //!   awaitable in its batch (`AcquireMutex`). So must an external activity
 //!   (`ScheduleExternalActivity`). A local activity cannot share a
 //!   batch with a durable awaitable (`RunLocalActivity`, issue #950). Postgres
-//!   rejects both shapes too. This backend also rejects a second local
-//!   activity in one batch.
-//! - **A durable command that the last cycle leaves unawaited.** A run that
-//!   returns with an unawaited activity, `ctx.timer` or signal wait fails by
-//!   name (`ScheduleActivity`, `StartTimer`, `WaitForSignal`). This backend
-//!   accepts an unawaited `ctx.start_timer`, which records `TimerStarted`.
+//!   rejects these shapes too. A timer arm and a side effect are bookkeeping
+//!   beside each one, as on Postgres.
+//!
+//! A command that the last cycle leaves unawaited is not refused. A completing
+//! run records no event for it. A failing run records a fresh activity or child
+//! dispatch as abandoned. These are the Postgres rules.
 //!
 //! The command-name table (`runtime/features.rs`) is EXHAUSTIVE. A future core
 //! `WorkflowCommand` variant is a compile error in this backend. That forces an
@@ -447,6 +477,10 @@
 //! Postgres (issue #2020). A backlog past the history caps moves to the
 //! successor. The drive returns
 //! [`RunState::ContinuedAsNew`] with the successor id.
+//!
+//! `ctx.continue_as_new_as_type(target, input)` starts a run of `target`
+//! instead. That run takes the defaults and the admission keys of `target`,
+//! as on Postgres. An unregistered target, a DAG or a held key fails the run.
 //!
 //! The #1804 history caps apply, with the Postgres defaults: 50,000 events and
 //! 50 MiB of stored event JSON per run. A run that reaches a cap fails with a
@@ -812,7 +846,11 @@
 //! drives the fleet. The slot moves in the start transaction, so a crash
 //! cannot fire a slot twice. A reopen keeps every slot. The slot arithmetic
 //! is the core [`schedule_plan`](autumn_harvest::schedule_plan) module, which
-//! the Postgres scheduler also calls.
+//! the Postgres scheduler also calls. The tick follows the order of the
+//! Postgres tick, and honors each schedule field that Postgres honors.
+//! [`SqliteRuntime::schedule_decisions`] reads its decision log.
+//! [`SqliteRuntime::set_schedule_override`] overrides each schedule field
+//! that a Postgres override can set, except `queue_name`.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
 //! its window, with all its rows. It keeps every live run.
@@ -856,8 +894,11 @@ mod agent_store;
 #[doc(hidden)]
 pub mod append_only;
 mod auth;
+mod batch;
+mod calendar;
 mod composition;
 mod dispatch;
+mod dispatch_pause;
 mod entity_state;
 mod error;
 mod external_task;
@@ -870,12 +911,17 @@ mod lock;
 mod mutex;
 mod operator;
 mod overlay_log;
+mod pause;
 mod query;
 mod queue;
 mod refusal;
+mod reset;
 mod retention;
 mod runtime;
 mod schedule;
+mod schedule_backfill;
+mod schedule_runs;
+mod schedule_tick;
 mod schema;
 mod session;
 pub mod statement_trace;
@@ -900,6 +946,7 @@ pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
     StoredToken,
 };
+pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
@@ -923,14 +970,22 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
-    ActivityBody, ActivitySpec, Admission, AdmittedUpdate, BatchAdmission, ConcurrencyUsage,
-    ContextActivityBody, ContextFn, DebounceAdmission, ExecutionOutcome, HeldBatch, HeldDebounce,
-    LedgerActivityBody, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PendingKind, PendingStart,
-    QuotaUsage, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime,
-    StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
-    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, deliver_write_ledger_claim,
+    AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
+    BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
+    BatchStartRequest, ConcurrencyUsage, ContextActivityBody, ContextFn, DebounceAdmission,
+    ExecutionOutcome, HeldBatch, HeldDebounce, LedgerActivityBody, MAX_PAUSE_REASON_LEN,
+    MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution, PendingKind, PendingStart,
+    QuotaUsage, ResumedWorkflowExecution, RunState, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
+    ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    deliver_write_ledger_claim,
 };
-pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+pub use crate::schedule::{
+    DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
+    schedule_id,
+};
+pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
+pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;

@@ -1,14 +1,13 @@
 //! The schedule and retention admin routes on SQLite (issue #2471).
 //!
-//! Each route keeps its Postgres path, status codes and field names. A body
-//! carries the fields this backend stores, so it is a subset of the Postgres
-//! body.
+//! Each route keeps its Postgres path, status codes and field names. A create
+//! and a patch take the Postgres body, with the same validation.
 //!
 //! - A schedule is keyed by its workflow name. Its `{id}` is a UUID v5 of
 //!   that name, so a client can keep the id that a list gave it.
 //! - A read uses the read-only connection. A write runs on the driver task.
-//! - A field that this backend cannot honour is a `400` that names it.
-//!   Backfill, run listing, decisions and preview answer `501`.
+//! - A `queue_name` other than `default` is a `400` that names it. This
+//!   backend has one queue.
 //! - A `PATCH` of a code schedule sets an operator override (issue #2390).
 //!   A `PATCH` of an API schedule edits it in place, as on Postgres.
 //! - Each write adds one audit row, as on Postgres.
@@ -23,9 +22,11 @@ use autumn_harvest::audit::{
     TARGET_RETENTION, TARGET_SCHEDULE,
 };
 use autumn_harvest::models::NewAuditRecord;
-use autumn_harvest::policy::{OverlapPolicy, Schedule, WorkflowSchedule};
+use autumn_harvest::policy::{
+    CatchupPolicy, OverlapPolicy, Schedule, SkipPolicy, WorkflowSchedule,
+};
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
-use autumn_harvest_sqlite::{ScheduleSummary, ScheduleTrigger, SqliteError};
+use autumn_harvest_sqlite::{BackfillLog, ScheduleSummary, ScheduleTrigger, SqliteError};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -35,24 +36,18 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::api::{ApiState, map_error, not_ported};
+use super::api::{ApiState, map_error};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
 
-/// The namespace of the schedule ids. A fixed value keeps each id stable
-/// across restarts and copies of the file.
-const SCHEDULE_ID_NAMESPACE: uuid::Uuid =
-    uuid::Uuid::from_u128(0x7c1d_4a52_9b0e_4f3a_8d61_2471_5c4e_a9b3);
-
-/// The id of the schedule of `workflow_name`.
-pub fn schedule_id(workflow_name: &str) -> uuid::Uuid {
-    uuid::Uuid::new_v5(&SCHEDULE_ID_NAMESPACE, workflow_name.as_bytes())
-}
+/// The id of the schedule of `workflow_name`. The runtime seeds the jitter
+/// of each fire with it, so the routes and the fires agree.
+pub use autumn_harvest_sqlite::schedule_id;
 
 /// The schedule and retention routes. The #1802 gate of the caller covers
 /// the writes. Trigger and retention need harvest admin, as on Postgres.
@@ -61,10 +56,6 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     Router::new()
         .route("/admin/schedules", get(list))
         .route("/admin/schedules/workflow", post(create))
-        // Static paths win over `{id}`. These have no SQLite port.
-        .route("/admin/schedules/decisions", any(not_ported))
-        .route("/admin/schedules/preview", any(not_ported))
-        .route("/admin/schedules/herd", any(not_ported))
         .route(
             "/admin/schedules/{id}",
             get(get_one).patch(patch).delete(delete),
@@ -86,10 +77,10 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
 
 /// One schedule in the Postgres `ScheduleEntry` shape.
 ///
-/// The fields that this backend does not store are left out. A calendar,
-/// a run budget and catch-up do not exist here, so the values that say
-/// "none" are fixed.
+/// It carries a subset of the Postgres fields. Each value comes from the
+/// stored schedule. The other Postgres fields are left out.
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_field_names)]
 struct Entry {
     id: uuid::Uuid,
     kind: &'static str,
@@ -102,14 +93,73 @@ struct Entry {
     last_run_at: Option<Timestamp>,
     max_active_runs: u32,
     catchup: bool,
+    last_backfill: Option<LastBackfill>,
     workflow_input: Value,
     jitter_secs: u64,
     overlap_policy: &'static str,
+    buffered_count: usize,
+    buffer_all_max: u32,
+    calendar_name: Option<String>,
+    skip_policy: &'static str,
+    consecutive_failure_limit: Option<u32>,
+    consecutive_failure_count: u32,
+    auto_paused_at: Option<Timestamp>,
+    end_at: Option<Timestamp>,
+    max_runs: Option<u32>,
+    runs_started: u32,
+    remaining_runs: Option<i32>,
+    exhausted_at: Option<Timestamp>,
+    exhausted_reason: Option<String>,
     catchup_policy_effective: &'static str,
+    catchup_window_secs: Option<i64>,
+    catchup_dropped_last_recovery: u64,
+    last_catchup_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_policy: Option<autumn_harvest::RetryPolicy>,
+}
+
+/// The newest backfill of a schedule, in the Postgres `BackfillSummary`
+/// shape.
+#[derive(Debug, Serialize)]
+struct LastBackfill {
+    id: uuid::Uuid,
+    actor: String,
+    from: Timestamp,
+    to: Timestamp,
+    dry_run: bool,
+    total: i64,
+    dispatched: i64,
+    skipped: i64,
+    failed: i64,
+    status: String,
+    error_summary: Option<String>,
+    started_at: Timestamp,
+    completed_at: Option<Timestamp>,
+}
+
+impl LastBackfill {
+    fn of(log: &BackfillLog) -> Self {
+        Self {
+            id: log.id,
+            actor: log.actor.clone(),
+            from: log.from,
+            to: log.to,
+            dry_run: log.dry_run,
+            total: log.total,
+            dispatched: log.dispatched,
+            skipped: log.skipped,
+            failed: log.failed,
+            status: log.status.clone(),
+            error_summary: log.error_summary.clone(),
+            started_at: log.started_at,
+            completed_at: log.completed_at,
+        }
+    }
 }
 
 impl Entry {
-    fn of(row: &ScheduleSummary) -> Self {
+    /// The entry of `row`, with the newest of the backfill rows `logs`.
+    fn of(row: &ScheduleSummary, logs: &[BackfillLog]) -> Self {
         let (schedule_expr, timezone) = expr_of(&row.schedule);
         Self {
             id: schedule_id(&row.workflow_name),
@@ -122,11 +172,38 @@ impl Entry {
             next_run_at: row.next_run_at,
             last_run_at: row.last_run_at,
             max_active_runs: row.max_active_runs,
-            catchup: false,
+            catchup: row.catchup,
+            last_backfill: logs
+                .iter()
+                .find(|log| log.schedule_name == row.workflow_name)
+                .map(LastBackfill::of),
             workflow_input: row.input.clone(),
-            jitter_secs: 0,
+            jitter_secs: row.jitter.as_secs(),
             overlap_policy: row.overlap_policy.as_str(),
-            catchup_policy_effective: "skip_all",
+            buffered_count: row.buffered_runs.len(),
+            buffer_all_max: row.buffer_all_max,
+            calendar_name: row.calendar.clone(),
+            skip_policy: row.skip_policy.as_str(),
+            consecutive_failure_limit: row.consecutive_failure_limit,
+            consecutive_failure_count: row.consecutive_failure_count,
+            auto_paused_at: row.auto_paused_at,
+            end_at: row.end_at,
+            max_runs: row.max_runs,
+            runs_started: row.runs_started,
+            remaining_runs: crate::api::schedule_remaining_runs(
+                row.max_runs.map(saturating_i32),
+                saturating_i32(row.runs_started),
+            ),
+            exhausted_at: row.exhausted_at,
+            exhausted_reason: row.exhausted_reason.clone(),
+            catchup_policy_effective: row.catchup_policy.as_str(),
+            catchup_window_secs: match row.catchup_policy {
+                CatchupPolicy::Window(window) => Some(secs_of(window)),
+                _ => None,
+            },
+            catchup_dropped_last_recovery: row.last_catchup_dropped,
+            last_catchup_at: row.last_catchup_at,
+            retry_policy: row.retry_policy.clone(),
         }
     }
 }
@@ -142,170 +219,107 @@ pub(super) fn expr_of(schedule: &Schedule) -> (String, String) {
     }
 }
 
-/// `POST /admin/schedules/workflow`, with every Postgres field.
+/// `PATCH /admin/schedules/{id}`, in the Postgres shape. An absent field
+/// keeps its value, and an explicit `null` clears a nullable field.
+type PatchBody = crate::api::UpdateWorkflowScheduleRequest;
+
+/// The new cadence of `request`, or `None` when it keeps the stored one.
 ///
-/// A field that this backend cannot honour is kept, so the refusal can
-/// name it.
-#[derive(Debug, Deserialize)]
-struct CreateBody {
-    workflow_name: String,
-    schedule_expr: String,
-    #[serde(default)]
-    timezone: Option<String>,
-    #[serde(default)]
-    input: Value,
-    #[serde(default)]
-    catchup: bool,
-    #[serde(default)]
-    max_active_runs: Option<u32>,
-    #[serde(default)]
-    paused: bool,
-    #[serde(default)]
-    queue_name: Option<String>,
-    #[serde(default)]
-    jitter_secs: Option<u64>,
-    #[serde(default)]
-    overlap_policy: Option<String>,
-    #[serde(default)]
-    buffer_all_max: Option<u32>,
-    #[serde(default)]
-    calendar: Option<String>,
-    #[serde(default)]
-    skip_policy: Option<String>,
-    #[serde(default)]
-    consecutive_failure_limit: Option<u32>,
-    #[serde(
-        default,
-        deserialize_with = "autumn_harvest::time::parse::de::optional"
-    )]
-    end_at: Option<Timestamp>,
-    #[serde(default)]
-    max_runs: Option<u32>,
-    #[serde(default)]
-    catchup_policy: Option<String>,
-    #[serde(default)]
-    catchup_window_secs: Option<i64>,
-    #[serde(default)]
-    retry_policy: Option<Value>,
+/// An expression with no `timezone` keeps the stored time zone, as on
+/// Postgres. A `cron_tz:` expression names its own.
+fn patched_cadence(
+    request: &PatchBody,
+    stored: &Schedule,
+) -> Result<Option<Schedule>, AutumnError> {
+    let stored_tz = match stored {
+        Schedule::CronInTimezone { tz, .. } => tz.as_str(),
+        _ => "UTC",
+    };
+    match (&request.schedule_expr, &request.timezone) {
+        (Some(expr), tz) => parse_expr(expr, tz.as_deref().unwrap_or(stored_tz)).map(Some),
+        // A time zone alone re-anchors a stored cron, as on Postgres.
+        (None, Some(tz)) => Ok(match stored {
+            Schedule::Cron(expr) | Schedule::CronInTimezone { expr, .. } => {
+                Some(parse_expr(&format!("cron:{expr}"), tz)?)
+            }
+            Schedule::Interval(_) | Schedule::Manual => None,
+        }),
+        (None, None) => Ok(None),
+    }
 }
 
-/// `PATCH /admin/schedules/{id}`. An absent field keeps its value.
+/// The new catch-up policy of `request`, with the Postgres window merge.
 ///
-/// `deny_unknown_fields`: a misspelt field would otherwise be a silent
-/// no-op, as on Postgres.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PatchBody {
-    workflow_name: Option<String>,
-    schedule_expr: Option<String>,
-    timezone: Option<String>,
-    input: Option<Value>,
-    max_active_runs: Option<u32>,
-    overlap_policy: Option<String>,
-    #[serde(default)]
-    clear_override: bool,
-    reason: Option<String>,
-    // The Postgres fields that this backend cannot honour. A present one is
-    // refused by name.
-    catchup: Option<Value>,
-    queue_name: Option<Value>,
-    jitter_secs: Option<Value>,
-    buffer_all_max: Option<Value>,
-    calendar: Option<Value>,
-    skip_policy: Option<Value>,
-    consecutive_failure_limit: Option<Value>,
-    end_at: Option<Value>,
-    max_runs: Option<Value>,
-    catchup_policy: Option<Value>,
-    catchup_window_secs: Option<Value>,
-    retry_policy: Option<Value>,
-}
-
-impl PatchBody {
-    /// Refuse each field that this backend cannot honour. A value that `GET`
-    /// shows, such as `catchup: false`, changes nothing, so it passes. A
-    /// read-modify-write client can then send the body back.
-    fn refuse_unsupported(&self) -> Result<(), AutumnError> {
-        let set_to =
-            |field: &Option<Value>, keep: &Value| field.as_ref().is_some_and(|v| v != keep);
-        unsupported(&[
-            ("catchup", set_to(&self.catchup, &json!(false))),
-            ("queue_name", set_to(&self.queue_name, &json!("default"))),
-            ("jitter_secs", set_to(&self.jitter_secs, &json!(0))),
-            ("buffer_all_max", self.buffer_all_max.is_some()),
-            ("calendar", self.calendar.is_some()),
-            ("skip_policy", set_to(&self.skip_policy, &json!("skip"))),
-            (
-                "consecutive_failure_limit",
-                self.consecutive_failure_limit.is_some(),
-            ),
-            ("end_at", self.end_at.is_some()),
-            ("max_runs", self.max_runs.is_some()),
-            ("catchup_policy", self.catchup_policy.is_some()),
-            ("catchup_window_secs", self.catchup_window_secs.is_some()),
-            ("retry_policy", self.retry_policy.is_some()),
-        ])
-    }
-
-    /// Whether the body edits a field, beyond `clear_override` and `reason`.
-    /// The other Postgres fields are refused before this check.
-    const fn has_edit_fields(&self) -> bool {
-        self.schedule_expr.is_some()
-            || self.timezone.is_some()
-            || self.input.is_some()
-            || self.max_active_runs.is_some()
-            || self.overlap_policy.is_some()
-    }
-
-    /// The Postgres `check_override_fields`, before any write.
-    ///
-    /// This backend has no payload codecs, so a code schedule takes its input
-    /// from code. Postgres takes an input override. A clear stands alone,
-    /// because the other fields resolve against the stored override. An API
-    /// schedule has no override, so a clear or a reason is a mistake.
-    fn check_override_fields(&self, code: bool, id: uuid::Uuid) -> Result<(), AutumnError> {
-        let refusal = if code && self.input.is_some() {
-            Some(format!(
-                "schedule {id} is declared in code; the SQLite backend has no payload codecs, \
-                 so an override cannot change its input"
-            ))
-        } else if code && self.clear_override && self.has_edit_fields() {
-            Some(format!(
-                "schedule {id}: clear_override cannot be combined with other fields; clear \
-                 first, then send the new values"
-            ))
-        } else if !code && (self.clear_override || self.reason.is_some()) {
-            Some(format!(
-                "schedule {id} is not declared in code, so it has no override; clear_override \
-                 and reason apply to a code-declared schedule only"
-            ))
-        } else {
-            None
-        };
-        refusal.map_or(Ok(()), |message| Err(AutumnError::bad_request_msg(message)))
-    }
-
-    /// The new cadence, or `None` when the body keeps it.
-    ///
-    /// An expression with no `timezone` keeps the stored time zone, as on
-    /// Postgres. A `cron_tz:` expression names its own.
-    fn schedule(&self, stored: &Schedule) -> Result<Option<Schedule>, AutumnError> {
-        let stored_tz = match stored {
-            Schedule::CronInTimezone { tz, .. } => tz.as_str(),
-            _ => "UTC",
-        };
-        match (&self.schedule_expr, &self.timezone) {
-            (Some(expr), tz) => parse_expr(expr, tz.as_deref().unwrap_or(stored_tz)).map(Some),
-            // A time zone alone re-anchors a stored cron, as on Postgres.
-            (None, Some(tz)) => Ok(match stored {
-                Schedule::Cron(expr) | Schedule::CronInTimezone { expr, .. } => {
-                    Some(parse_expr(&format!("cron:{expr}"), tz)?)
-                }
-                Schedule::Interval(_) | Schedule::Manual => None,
-            }),
-            (None, None) => Ok(None),
+/// A mode takes the window of the request, else the stored window. A
+/// window alone re-windows a stored `window` policy, and is otherwise
+/// ignored.
+#[allow(clippy::option_option)]
+fn patched_catchup(
+    request: &PatchBody,
+    stored: Option<CatchupPolicy>,
+) -> Result<Option<Option<CatchupPolicy>>, AutumnError> {
+    let stored_window = match stored {
+        Some(CatchupPolicy::Window(window)) => Some(window),
+        _ => None,
+    };
+    match (&request.catchup_policy, request.catchup_window_secs) {
+        (Some(Some(mode)), window) => {
+            let window = window.or_else(|| stored_window.map(secs_of));
+            parse_catchup(mode, window).map(|policy| Some(Some(policy)))
         }
+        (Some(None), _) => Ok(Some(None)),
+        (None, Some(window)) if stored_window.is_some() => {
+            CatchupPolicy::from_user_input("window", Some(window))
+                .map(|policy| Some(Some(policy)))
+                .map_err(|value| {
+                    AutumnError::bad_request_msg(format!(
+                        "invalid catchup_window_secs for stored 'window' catchup policy: '{value}'"
+                    ))
+                })
+        }
+        (None, _) => Ok(None),
     }
+}
+
+/// A count as the `i32` of a Postgres column.
+fn saturating_i32(count: u32) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX)
+}
+
+/// A window length in whole seconds, as the Postgres column stores it.
+fn secs_of(window: std::time::Duration) -> i64 {
+    i64::try_from(window.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// The override fields of `request`, resolved against `stored`.
+///
+/// It validates each field as the Postgres patch does, before any write.
+fn patch_of(
+    request: &PatchBody,
+    stored: &ScheduleSummary,
+) -> Result<WorkflowSchedulePatch, AutumnError> {
+    Ok(WorkflowSchedulePatch {
+        schedule: patched_cadence(request, &stored.schedule)?,
+        input: request.input.clone(),
+        queue_name: request.queue_name.clone(),
+        catchup: request.catchup,
+        max_active_runs: request.max_active_runs,
+        jitter: request.jitter_secs.map(std::time::Duration::from_secs),
+        overlap_policy: request
+            .overlap_policy
+            .as_deref()
+            .map(parse_overlap)
+            .transpose()?,
+        buffer_all_max: request.buffer_all_max,
+        calendar: request.calendar.clone(),
+        skip_policy: request.skip_policy.as_deref().map(parse_skip).transpose()?,
+        consecutive_failure_limit: request.consecutive_failure_limit,
+        end_at: request.end_at,
+        // A run budget of zero means no budget, as on Postgres.
+        max_runs: request.max_runs.map(|inner| inner.filter(|&n| n > 0)),
+        catchup_policy: patched_catchup(request, stored.config.catchup_policy)?,
+        retry_policy: request.retry_policy.clone(),
+    })
 }
 
 /// `POST /admin/schedules/{id}/pause` and `/resume`.
@@ -330,22 +344,6 @@ struct IdParams {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Refuse each request field that this backend cannot honour, by name.
-fn unsupported(fields: &[(&str, bool)]) -> Result<(), AutumnError> {
-    let set: Vec<&str> = fields
-        .iter()
-        .filter_map(|(name, present)| present.then_some(*name))
-        .collect();
-    if set.is_empty() {
-        return Ok(());
-    }
-    Err(AutumnError::bad_request_msg(format!(
-        "not supported on the SQLite backend: {} (autumn-harvest#{})",
-        set.join(", "),
-        super::EPIC_ISSUE
-    )))
-}
-
 fn parse_expr(expr: &str, timezone: &str) -> Result<Schedule, AutumnError> {
     crate::api::parse_schedule_expr_with_tz(expr, timezone)
         .map_err(|error| AutumnError::bad_request_msg(format!("invalid schedule_expr: {error}")))
@@ -358,6 +356,44 @@ fn parse_overlap(raw: &str) -> Result<OverlapPolicy, AutumnError> {
             OverlapPolicy::VALID_VALUES
         ))
     })
+}
+
+fn parse_skip(raw: &str) -> Result<SkipPolicy, AutumnError> {
+    SkipPolicy::from_user_input(raw).map_err(|value| {
+        AutumnError::bad_request_msg(format!(
+            "invalid skip_policy '{value}'; valid values: skip, run_next_business_day, \
+             run_prev_business_day"
+        ))
+    })
+}
+
+fn parse_catchup(mode: &str, window_secs: Option<i64>) -> Result<CatchupPolicy, AutumnError> {
+    CatchupPolicy::from_user_input(mode, window_secs).map_err(|value| {
+        AutumnError::bad_request_msg(format!(
+            "invalid catchup_policy '{value}'; valid values: skip_all, most_recent, window, \
+             unbounded"
+        ))
+    })
+}
+
+/// Refuse a calendar that does not exist, with the Postgres `400`.
+///
+/// It runs on the driver task, in the job that writes the schedule. A
+/// delete of the calendar then cannot come between the check and the write.
+fn check_calendar(
+    runtime: &autumn_harvest_sqlite::SqliteRuntime,
+    calendar: Option<&str>,
+) -> Result<(), AutumnError> {
+    let Some(name) = calendar else {
+        return Ok(());
+    };
+    match runtime.calendar(name) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(AutumnError::bad_request_msg(format!(
+            "calendar '{name}' not found; create it first with POST /calendars"
+        ))),
+        Err(error) => Err(schedule_error(error.into())),
+    }
 }
 
 /// A schedule error. A refused field or an invalid value is a `400`.
@@ -399,6 +435,14 @@ async fn load_one(handle: &HarvestSqlite, raw: &str) -> Result<ScheduleSummary, 
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))
 }
 
+/// The newest backfill of each schedule, read off the driver.
+async fn load_backfills(handle: &HarvestSqlite) -> Result<Vec<BackfillLog>, AutumnError> {
+    handle
+        .read(autumn_harvest_sqlite::SqliteReader::last_backfills)
+        .await
+        .map_err(map_error)
+}
+
 /// The entry of `workflow_name` after a write.
 async fn entry_of(handle: &HarvestSqlite, workflow_name: &str) -> Result<Json<Value>, AutumnError> {
     let row = load_all(handle)
@@ -406,7 +450,8 @@ async fn entry_of(handle: &HarvestSqlite, workflow_name: &str) -> Result<Json<Va
         .into_iter()
         .find(|row| row.workflow_name == workflow_name)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {workflow_name}")))?;
-    Ok(Json(json!(Entry::of(&row))))
+    let logs = load_backfills(handle).await?;
+    Ok(Json(json!(Entry::of(&row, &logs))))
 }
 
 /// The parts of one audit row.
@@ -448,11 +493,67 @@ pub(super) async fn audit(
     row: &Audit<'_>,
     error: Option<String>,
 ) {
+    let status = if error.is_some() {
+        STATUS_FAILED
+    } else {
+        STATUS_SUCCEEDED
+    };
+    audit_row(state, headers, row, status, error.as_deref(), None).await;
+}
+
+/// Write one audit row with an explicit status, summary and shard, best
+/// effort.
+///
+/// A queue or activity hold keeps its reason in the summary of a row that
+/// succeeded, as on Postgres. A queue pause names its `shard_id` too.
+pub(super) async fn audit_row(
+    state: &ApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    status: &str,
+    summary: Option<&str>,
+    shard_id: Option<i32>,
+) {
+    let outcome = AuditOutcome {
+        status,
+        summary,
+        shard_id,
+        ..AuditOutcome::default()
+    };
+    audit_outcome(state, headers, row, &outcome).await;
+}
+
+/// The outcome fields of one audit row.
+#[derive(Default)]
+pub(super) struct AuditOutcome<'a> {
+    /// `succeeded` or `failed`.
+    pub(super) status: &'a str,
+    /// The error summary, or the reason of a hold.
+    pub(super) summary: Option<&'a str>,
+    /// The shard of the row, if the route names one.
+    pub(super) shard_id: Option<i32>,
+    /// The idempotency key of the request, if the route records one.
+    pub(super) idempotency_key: Option<&'a str>,
+    /// The actor in place of the header actor, if the route names one.
+    pub(super) actor: Option<&'a str>,
+}
+
+/// Write one audit row with each outcome field, best effort.
+///
+/// A batch submission records its idempotency key. A DAG run retry records
+/// its operator as the actor of an anonymous call, as on Postgres.
+pub(super) async fn audit_outcome(
+    state: &ApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    outcome: &AuditOutcome<'_>,
+) {
     let flags = &state.flags;
     let Some(store) = flags.auth_store() else {
         return;
     };
-    let (actor, source, request_id) = crate::api::audit_context(headers, flags);
+    let (header_actor, source, request_id) = crate::api::audit_context(headers, flags);
+    let actor = outcome.actor.map_or(header_actor, ToOwned::to_owned);
     let tenant = state
         .handle()
         .ok()
@@ -465,14 +566,10 @@ pub(super) async fn audit(
         target_id: row.target_id,
         route_or_command: &route,
         request_id: request_id.as_deref(),
-        idempotency_key: None,
-        status: if error.is_some() {
-            STATUS_FAILED
-        } else {
-            STATUS_SUCCEEDED
-        },
-        error_summary: error.as_deref(),
-        shard_id: None,
+        idempotency_key: outcome.idempotency_key,
+        status: outcome.status,
+        error_summary: outcome.summary,
+        shard_id: outcome.shard_id,
         source: &source,
     };
     let written = match store.session().await {
@@ -489,16 +586,21 @@ pub(super) async fn audit(
 /// `GET /admin/schedules`. One file is one shard, so the list is complete
 /// and is a plain array, as on Postgres.
 async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let rows = load_all(&state.handle()?).await?;
-    Ok(Json(json!(rows.iter().map(Entry::of).collect::<Vec<_>>())))
+    let handle = state.handle()?;
+    let rows = load_all(&handle).await?;
+    let logs = load_backfills(&handle).await?;
+    let entries: Vec<_> = rows.iter().map(|row| Entry::of(row, &logs)).collect();
+    Ok(Json(json!(entries)))
 }
 
 async fn get_one(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
 ) -> Result<Json<Value>, AutumnError> {
-    let row = load_one(&state.handle()?, &id).await?;
-    Ok(Json(json!(Entry::of(&row))))
+    let handle = state.handle()?;
+    let row = load_one(&handle, &id).await?;
+    let logs = load_backfills(&handle).await?;
+    Ok(Json(json!(Entry::of(&row, &logs))))
 }
 
 /// The route template of the schedule create route.
@@ -557,7 +659,7 @@ async fn create_inner(
     state: &ApiState,
     body: &Bytes,
 ) -> Result<(String, Json<Value>), AutumnError> {
-    let request: CreateBody = serde_json::from_slice(body)
+    let request: crate::api::CreateWorkflowScheduleRequest = serde_json::from_slice(body)
         .map_err(|error| AutumnError::bad_request_msg(format!("invalid request body: {error}")))?;
     let handle = state.handle()?;
     if handle.workflow_info(&request.workflow_name).is_none() {
@@ -566,56 +668,54 @@ async fn create_inner(
             request.workflow_name
         )));
     }
-    unsupported(&[
-        ("catchup", request.catchup),
-        (
-            "queue_name",
-            request
-                .queue_name
-                .as_deref()
-                .is_some_and(|q| q != "default"),
-        ),
-        ("jitter_secs", request.jitter_secs.is_some_and(|j| j > 0)),
-        ("buffer_all_max", request.buffer_all_max.is_some()),
-        ("calendar", request.calendar.is_some()),
-        (
-            "skip_policy",
-            request.skip_policy.as_deref().is_some_and(|p| p != "skip"),
-        ),
-        (
-            "consecutive_failure_limit",
-            request.consecutive_failure_limit.is_some(),
-        ),
-        ("end_at", request.end_at.is_some()),
-        ("max_runs", request.max_runs.is_some()),
-        (
-            "catchup_policy",
-            request
-                .catchup_policy
-                .as_deref()
-                .is_some_and(|p| p != "skip_all"),
-        ),
-        ("catchup_window_secs", request.catchup_window_secs.is_some()),
-        ("retry_policy", request.retry_policy.is_some()),
-    ])?;
-    let schedule = parse_expr(
-        &request.schedule_expr,
-        request.timezone.as_deref().unwrap_or("UTC"),
-    )?;
-    let mut code = WorkflowSchedule::new(request.workflow_name.clone(), schedule)
-        .with_input(request.input)
-        .with_paused(request.paused);
-    code.max_active_runs = request.max_active_runs.unwrap_or(1);
-    if let Some(raw) = &request.overlap_policy {
-        code.overlap_policy = parse_overlap(raw)?;
-    }
+    let code = create_spec(&request)?;
+    let calendar = request.calendar.clone();
     handle
-        .run(move |runtime| runtime.upsert_schedule(&code))
+        .run(move |runtime| {
+            check_calendar(runtime, calendar.as_deref())?;
+            runtime
+                .upsert_schedule(&code)
+                .map_err(|error| schedule_error(error.into()))
+        })
         .await
-        .map_err(schedule_error)?
-        .map_err(|error| schedule_error(error.into()))?;
+        .map_err(schedule_error)??;
     let entry = entry_of(&handle, &request.workflow_name).await?;
     Ok((request.workflow_name, entry))
+}
+
+/// The spec of a create body, validated in the Postgres order.
+///
+/// The engine refuses a `queue_name` other than `default` by name.
+fn create_spec(
+    request: &crate::api::CreateWorkflowScheduleRequest,
+) -> Result<WorkflowSchedule, AutumnError> {
+    let schedule = parse_expr(&request.schedule_expr, &request.timezone)?;
+    let overlap_policy = parse_overlap(&request.overlap_policy)?;
+    let skip_policy = parse_skip(&request.skip_policy)?;
+    let catchup_policy = request
+        .catchup_policy
+        .as_deref()
+        .map(|mode| parse_catchup(mode, request.catchup_window_secs))
+        .transpose()?;
+    let jitter = crate::api::requested_jitter(request.jitter_secs, &schedule);
+    let mut code = WorkflowSchedule::new(request.workflow_name.clone(), schedule)
+        .with_input(request.input.clone())
+        .with_paused(request.paused);
+    code.catchup = request.catchup;
+    code.max_active_runs = request.max_active_runs;
+    code.queue_name.clone_from(&request.queue_name);
+    code.jitter = jitter;
+    code.overlap_policy = overlap_policy;
+    code.buffer_all_max = request.buffer_all_max;
+    code.calendar.clone_from(&request.calendar);
+    code.skip_policy = skip_policy;
+    code.consecutive_failure_limit = request.consecutive_failure_limit;
+    code.end_at = request.end_at;
+    // A run budget of zero means no budget, as on Postgres.
+    code.max_runs = request.max_runs.filter(|&n| n > 0);
+    code.catchup_policy = catchup_policy;
+    code.retry_policy.clone_from(&request.retry_policy);
+    Ok(code)
 }
 
 /// The route of a schedule patch.
@@ -675,29 +775,28 @@ async fn patch_inner(
             "workflow_name is not editable; create a new schedule to target a different workflow",
         ));
     }
-    request.refuse_unsupported()?;
     let handle = state.handle()?;
     let stored = load_one(&handle, id).await?;
     let name = stored.workflow_name.clone();
     let is_code = is_code_schedule(&handle, &name);
-    request.check_override_fields(is_code, schedule_id(&name))?;
-    let overlap = request
-        .overlap_policy
-        .as_deref()
-        .map(parse_overlap)
-        .transpose()?;
+    crate::api::check_override_fields(
+        &request,
+        is_code.then_some(&stored.config),
+        schedule_id(&name),
+    )
+    .map_err(AutumnError::bad_request_msg)?;
     // Each field that derives from the stored row resolves inside the driver
     // job. Two overlapping requests then apply one after the other.
     let job_name = name.clone();
     if is_code {
         let actor = state.flags.extract_actor(headers);
         handle
-            .run(move |runtime| override_code(runtime, &job_name, &request, overlap, &actor))
+            .run(move |runtime| override_code(runtime, &job_name, &request, &actor))
             .await
             .map_err(schedule_error)??;
     } else {
         handle
-            .run(move |runtime| edit_in_place(runtime, &job_name, &request, overlap))
+            .run(move |runtime| edit_in_place(runtime, &job_name, &request))
             .await
             .map_err(schedule_error)??;
     }
@@ -726,15 +825,16 @@ fn edit_in_place(
     runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
     name: &str,
     request: &PatchBody,
-    overlap: Option<OverlapPolicy>,
 ) -> Result<(), AutumnError> {
     let stored = stored_row(runtime, name)?;
-    let schedule = request.schedule(&stored.schedule)?;
-    let mut code = WorkflowSchedule::new(name.to_owned(), schedule.unwrap_or(stored.schedule))
-        .with_input(request.input.clone().unwrap_or(stored.input))
-        .with_paused(stored.paused);
-    code.max_active_runs = request.max_active_runs.unwrap_or(stored.max_active_runs);
-    code.overlap_policy = overlap.unwrap_or(stored.overlap_policy);
+    let patch = patch_of(request, &stored)?;
+    check_calendar(
+        runtime,
+        request.calendar.as_ref().and_then(Option::as_deref),
+    )?;
+    let mut code =
+        autumn_harvest::schedule_patch::effective_workflow_schedule(&stored.config, &patch);
+    code.paused = stored.paused;
     runtime
         .upsert_schedule(&code)
         .map_err(|error| schedule_error(error.into()))
@@ -744,13 +844,12 @@ fn edit_in_place(
 /// the driver task.
 ///
 /// The caller has run `check_override_fields`, so a clear comes alone. The
-/// cadence resolves against the row of this turn, as `edit_in_place` does.
+/// fields resolve against the row of this turn, as `edit_in_place` does.
 /// The engine refuses a field it cannot override by name, before any write.
 fn override_code(
     runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
     name: &str,
     request: &PatchBody,
-    overlap: Option<OverlapPolicy>,
     actor: &str,
 ) -> Result<(), AutumnError> {
     let to_http = |error: SqliteError| schedule_error(error.into());
@@ -758,16 +857,14 @@ fn override_code(
         runtime.clear_schedule_override(name).map_err(to_http)?;
     }
     let stored = stored_row(runtime, name)?;
-    let patch = WorkflowSchedulePatch {
-        schedule: request.schedule(&stored.schedule)?,
-        input: request.input.clone(),
-        max_active_runs: request.max_active_runs,
-        overlap_policy: overlap,
-        ..WorkflowSchedulePatch::default()
-    };
+    let patch = patch_of(request, &stored)?;
     if autumn_harvest::schedule_patch::workflow_fields_are_empty(&patch) {
         return Ok(());
     }
+    check_calendar(
+        runtime,
+        request.calendar.as_ref().and_then(Option::as_deref),
+    )?;
     runtime
         .set_schedule_override(name, &patch, actor, request.reason.as_deref())
         .map(|_| ())
@@ -867,7 +964,8 @@ async fn delete(
 }
 
 /// `POST /admin/schedules/{id}/trigger`. `?force=true` triggers a paused
-/// schedule. A paused schedule without it is a `409`, as on Postgres.
+/// schedule. A paused schedule without it is a `409`, as on Postgres. So is
+/// a schedule past its `end_at` or at its `max_runs`.
 async fn trigger(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
@@ -931,6 +1029,10 @@ async fn trigger_inner(
         }))),
         ScheduleTrigger::Paused => Err(AutumnError::bad_request_msg(format!(
             "schedule {id} is paused; pass ?force=true to trigger a paused schedule"
+        ))
+        .with_status(StatusCode::CONFLICT)),
+        ScheduleTrigger::Exhausted => Err(AutumnError::bad_request_msg(format!(
+            "schedule {id} is exhausted (end_at or max_runs reached)"
         ))
         .with_status(StatusCode::CONFLICT)),
         _ => Err(AutumnError::internal_server_error_msg(

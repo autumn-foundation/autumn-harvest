@@ -461,9 +461,11 @@ pub(super) async fn tree(
 /// The continue-as-new chain that `exec` belongs to (issue #701).
 ///
 /// A run names its successor in its last event. A successor keeps the
-/// workflow id, so the runs of the key hold the whole chain. The read links
-/// each `CONTINUED_AS_NEW` run to its successor, then orders the links from
-/// the queried run, as the Postgres legacy path does.
+/// workflow id, so the runs of the id hold the whole chain. A cross-type
+/// successor has another type, so the read does not filter by type. The read
+/// links each `CONTINUED_AS_NEW` run to its successor, then orders the links
+/// from the queried run. A run of the id outside the chain has no link to
+/// it, so the order skips that run.
 fn run_chain(
     reader: &SqliteReader,
     exec: ExecutionId,
@@ -474,7 +476,6 @@ fn run_chain(
     let queried = Run::read(reader, exec)?;
     let cap = u32::try_from(api::MAX_LEGACY_CANDIDATES + 1).unwrap_or(u32::MAX);
     let filter = autumn_harvest_sqlite::ExecutionFilter::new()
-        .workflow_name(queried.workflow_name.clone())
         .workflow_id(queried.workflow_id.clone())
         .limit(cap);
     let mut candidates = Vec::new();

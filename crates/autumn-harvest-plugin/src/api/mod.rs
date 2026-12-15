@@ -91,6 +91,13 @@ mod workflow_detail;
 mod workflow_list;
 mod workflow_read;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use activity_pause::{
+    ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest,
+    activity_pause_audit_context, local_activity_pause_refusal, resolve_activity_pause_reason,
+    resolve_pause_operator_label, summarise_activity_pause_provenance,
+    summarise_activity_resume_provenance,
+};
 pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
 pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
 #[cfg(feature = "sqlite")]
@@ -103,6 +110,8 @@ pub(crate) use agent_compensation::{
     bad_tree_request, compensation_input, decode_tree_request, not_a_root,
 };
 pub(crate) use audit_list::audit_context;
+#[cfg(feature = "sqlite")]
+pub(crate) use audit_list::parse_audit_datetime;
 pub use audit_list::run_batch_executor_once;
 pub(crate) use auth::{
     AdminAuthLayers, RouteMatchers, apply_admin_auth_layers, build_route_matchers,
@@ -119,9 +128,14 @@ pub(crate) use awaitables::{WorkflowAwaitablesResponse, build_awaitables_report}
 #[cfg(feature = "sqlite")]
 pub(crate) use awaitables::{classify_replayed_wait_set, enrich_activity_deadlines};
 #[cfg(feature = "sqlite")]
-pub(crate) use backfill::parse_schedule_expr_with_tz;
+pub(crate) use backfill::{BackfillShardFailure, parse_schedule_expr_with_tz};
 pub(crate) use backfill::{
     ScheduleBackfillRequest, ScheduleBackfillResponse, schedule_backfill_inner,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use batch_ops::{
+    BATCH_DRY_RUN_SAMPLE_CAP, BatchOperationPreview, ListBatchOperationsQuery, ShardPreviewOutcome,
+    SubmitBatchOperationRequest, SubmitBatchOperationResponse, fold_batch_shard_previews,
 };
 pub(crate) use build_routing::derived_ramp_id;
 pub(crate) use by_id::HEADER_EXECUTION_ID;
@@ -159,6 +173,8 @@ pub(crate) use errors::map_error;
 #[cfg(feature = "sqlite")]
 pub(crate) use errors::quota_exceeded_body;
 #[cfg(feature = "sqlite")]
+pub(crate) use fairness::merge_paused_queue_rows;
+#[cfg(feature = "sqlite")]
 pub(crate) use history_export::parse_history_export_query;
 #[cfg(feature = "sqlite")]
 pub(crate) use history_export_load::history_export_error_response;
@@ -177,10 +193,17 @@ pub(crate) use list_query::{
 };
 pub(crate) use parsing::parse_execution_id;
 #[cfg(feature = "sqlite")]
+pub(crate) use parsing::parse_uuid;
+#[cfg(feature = "sqlite")]
 pub(crate) use parsing::{
     parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
 };
 pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
+#[cfg(feature = "sqlite")]
+pub(crate) use queue_pause::{
+    PauseQueueRequest, ResumeQueueRequest, held_holds_audit_reason, queue_pause_audit_context,
+    resume_released_audit_reason, summarise_pause_provenance, summarise_resume_provenance,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use quotas::quota_limit_fields;
 #[cfg(feature = "sqlite")]
@@ -192,18 +215,38 @@ pub use reserved_names::{
     refuse_reserved_signal, refuse_reserved_workflow_type, reject_agent_answer_key,
     reserved_binding_signal,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use reset_fork::reset_error_response;
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;
-#[cfg(test)]
+#[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedule_bodies::ScheduleKind;
 pub(crate) use schedule_bodies::deserialize_tristate;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_bodies::{
+    CreateWorkflowScheduleRequest, UpdateWorkflowScheduleRequest, requested_jitter,
+};
 pub(crate) use schedule_candidate::compute_schedule_preview_for;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_candidate::{
+    candidate_calendar_not_found, preview_calendar, schedule_preview_from_row, validate_candidate,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_create::check_override_fields;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_herd::{ScheduleHerdQuery, build_herd_report};
 #[cfg(test)]
 pub(crate) use schedule_preview::ScheduleFirePreviewEntry;
 pub(crate) use schedule_preview::SchedulePreview;
-#[cfg(test)]
+#[cfg(feature = "sqlite")]
+pub(crate) use schedule_preview::{
+    CandidateSchedulePreviewRequest, SchedulePreviewQuery, parse_from_param,
+};
+#[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedules::schedule_remaining_runs;
+#[cfg(feature = "sqlite")]
+pub(crate) use schedules::validate_run_filters;
 pub(crate) use schedules::{
     effective_fire_time, load_schedule_runs, remaining_runs_budget, resolve_schedule_with_shard,
 };
@@ -226,12 +269,16 @@ pub use updates::poll_update_result;
 pub(crate) use updates::{AdmitUpdateQuery, AdmitUpdateRequest, admit_update};
 pub(crate) use workers::dedup_workers_by_freshest;
 pub(crate) use workflow_bodies::DagRetryResponse;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::PauseWorkflowRequest;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) use workflow_bodies::SignalWithStartRequest;
 #[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]
 pub(crate) use workflow_bodies::StartWorkflowRequest;
 #[cfg(feature = "mcp")]
 pub(crate) use workflow_bodies::{CancelWorkflowRequest, DagTriggerRequest, SignalQuery};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::{DagRetryRequest, ResetWorkflowQuery, ResetWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail::{
     BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,

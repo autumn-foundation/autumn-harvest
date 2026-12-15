@@ -10,10 +10,11 @@
 //! - `GET /dags/{dag_name}/runs/{run_exec_id}`: the annotated run graph.
 //! - `POST /dags/{dag_name}/trigger`: one run now, under the trigger rules of
 //!   `trigger_unified_dag`. It writes one audit row.
+//! - `POST /dags/{dag_name}/runs/{run_exec_id}/retry`: a reset of a failed
+//!   run to the cut before the named nodes. See [`super::reset`].
 //!
-//! `PATCH /dags/{dag_name}` and the retry of a run answer `501` and name
-//! their issues, because they need DAG schedule overrides (#2940) and reset
-//! (#2939).
+//! `PATCH /dags/{dag_name}` answers `501` and names its issue, because it
+//! needs DAG schedule overrides (#2940).
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{OP_DAG_TRIGGER, TARGET_DAG};
@@ -41,9 +42,6 @@ use super::{HarvestSqlite, HarvestSqliteError};
 /// The issue of DAG schedule overrides on SQLite.
 const OVERRIDE_ISSUE: u32 = 2940;
 
-/// The issue of reset, which a DAG run retry needs.
-const RESET_ISSUE: u32 = 2939;
-
 /// The DAG routes. The #1802 gate of the caller covers the trigger.
 ///
 /// The run graph is an admin read, as on Postgres (`api/router.rs`). The
@@ -63,7 +61,7 @@ pub fn routes(flags: &crate::api::HarvestApiState) -> Router<ApiState> {
         )
         .route(
             "/dags/{dag_name}/runs/{run_exec_id}/retry",
-            any(|| async { not_ported_issue(RESET_ISSUE) }),
+            post(super::reset::retry_dag_run),
         )
         .route("/dags/{dag_name}/trigger", post(trigger))
 }

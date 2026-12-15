@@ -112,31 +112,30 @@ async fn timed(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
 
 /// Reaches an unsupported feature, so the drive seals the run `FAILED`.
 ///
-/// A cross-type `continue_as_new` mints no value. A worker session records a
-/// marker, and a replay past the seal mints that marker again. The query then
-/// refuses, so a session does not serve this test.
+/// A mutex acquire beside a signal wait breaks a solo rule. Postgres refuses
+/// it too. The batch mints no value. A worker session records a marker, and
+/// a replay past the seal mints that marker again. The query then refuses,
+/// so a session does not serve this test.
 #[workflow]
-async fn continues_as_another_type(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+async fn refused_batch(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
     let stage = Arc::new(Mutex::new(json!("started")));
     let read = Arc::clone(&stage);
     ctx.register_query("stage", move || read.lock().unwrap().clone());
-    set(&stage, json!("before-continue"));
-    ctx.continue_as_new_as_type("timed", json!(0))
-        .await
-        .map(|()| Value::Null)
-        .map_err(|e| e.to_string())
+    set(&stage, json!("before-refusal"));
+    let (guard, _go) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("go"));
+    drop(guard);
+    Ok(Value::Null)
 }
 
-/// Like `continues_as_another_type`, with a side effect in the rolled-back
+/// Like `refused_batch`, with a side effect in the rolled-back
 /// cycle.
 #[workflow]
-async fn continues_after_uuid(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+async fn refused_after_uuid(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
     let id = ctx.new_uuid().to_string();
     ctx.register_query("stage", move || json!(id));
-    ctx.continue_as_new_as_type("timed", json!(0))
-        .await
-        .map(|()| Value::Null)
-        .map_err(|e| e.to_string())
+    let (guard, _go) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("go"));
+    drop(guard);
+    Ok(Value::Null)
 }
 
 /// Mints a value, then continues as new once. The seal records the value.
@@ -632,10 +631,8 @@ async fn query_does_not_fire_a_due_timer() {
 async fn unsupported_sealed_run_serves_state_before_the_feature() {
     let (_dir, path) = temp_db();
     let mut rt = SqliteRuntime::open(&path).unwrap();
-    rt.register_workflow(&continues_as_another_type_info());
-    let exec = rt
-        .start_workflow("continues_as_another_type", json!(0))
-        .unwrap();
+    rt.register_workflow(&refused_batch_info());
+    let exec = rt.start_workflow("refused_batch", json!(0)).unwrap();
     let err = rt.run_until_blocked(exec).await.unwrap_err();
     assert!(matches!(err, SqliteError::Unsupported(_)), "got {err:?}");
 
@@ -643,7 +640,7 @@ async fn unsupported_sealed_run_serves_state_before_the_feature() {
     let rows_before = snapshot(&reader);
     let version_before = data_version(&reader);
     let answer = rt.query(exec, "stage", Value::Null).await.unwrap();
-    assert_eq!(answer, json!("before-continue"));
+    assert_eq!(answer, json!("before-refusal"));
     assert_eq!(
         snapshot(&reader),
         rows_before,
@@ -657,8 +654,8 @@ async fn unsupported_sealed_run_serves_state_before_the_feature() {
 #[tokio::test]
 async fn unrecorded_side_effect_on_a_terminal_run_is_query_unavailable() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
-    rt.register_workflow(&continues_after_uuid_info());
-    let exec = rt.start_workflow("continues_after_uuid", json!(0)).unwrap();
+    rt.register_workflow(&refused_after_uuid_info());
+    let exec = rt.start_workflow("refused_after_uuid", json!(0)).unwrap();
     rt.run_until_blocked(exec).await.unwrap_err();
 
     let err = rt.query(exec, "stage", Value::Null).await.unwrap_err();

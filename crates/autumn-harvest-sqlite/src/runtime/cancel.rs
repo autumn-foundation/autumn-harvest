@@ -4,6 +4,7 @@ use autumn_harvest::ExecutionId;
 
 use crate::error::SqliteResult;
 use crate::history_cap::CapCheck;
+use crate::pause::PAUSED_STATE;
 use crate::{composition, store};
 
 use super::SqliteRuntime;
@@ -61,6 +62,9 @@ impl SqliteRuntime {
     /// A repeat call on a run with a pending request keeps the first reason.
     /// Use [`terminate`](Self::terminate) to stop a run at once.
     ///
+    /// A `PAUSED` run ends `CANCELLED` in this call, with no cleanup, as on
+    /// Postgres. Its pause record is cleared.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::ExecutionNotFound`](crate::SqliteError::ExecutionNotFound) for an unknown id and
@@ -71,6 +75,14 @@ impl SqliteRuntime {
         self.seal_if_overdue(exec)?;
         refuse_unless_running(&self.conn, exec)?;
         let reason = reason_or(reason, DEFAULT_CANCEL_REASON);
+        // A paused run runs no cycle, so a stored request would never end
+        // it. The cancel wins over the pause and seals the run now, as on
+        // Postgres.
+        if store::execution_state(&self.conn, exec)? == PAUSED_STATE {
+            let now = (self.now_fn)().as_millisecond();
+            self.seal_cancelled(exec, &reason, None, now)?;
+            return self.forget_sealed_strikes();
+        }
         store::request_cancel(&self.conn, exec, &reason)
     }
 
@@ -120,7 +132,9 @@ impl SqliteRuntime {
     /// instant `now`. An as-of signal passes its own time.
     pub(super) fn seal_if_overdue_at(&mut self, exec: ExecutionId, now: i64) -> SqliteResult<()> {
         let state = store::execution_state(&self.conn, exec)?;
-        if autumn_harvest::erase::is_terminal_state(&state) {
+        // A paused run never times out. The Postgres timeout scan reads
+        // `RUNNING` runs only, and a resume shifts the deadline.
+        if autumn_harvest::erase::is_terminal_state(&state) || state == PAUSED_STATE {
             return Ok(());
         }
         if let Some(deadline) = store::run_config(&self.conn, exec)?

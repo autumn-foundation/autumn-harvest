@@ -66,6 +66,14 @@ kind = ["ddl"]
 tables = ["harvest_executions", "harvest_schedules", "harvest_tasks"]
 measured = "unmeasured"
 
+["seed_calendars"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_calendar_exclusions", "harvest_calendars"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
+
 ["widen_ledger_model_check"]
 driver = "setup"
 backend = ["sqlite"]

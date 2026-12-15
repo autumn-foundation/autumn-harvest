@@ -27,6 +27,21 @@ pub(super) struct StoredOptions {
     /// The schedule of a held slot start. The fire marks its run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) schedule: Option<String>,
+    /// True for an item of a batch start. The fire marks its run with the
+    /// `batch` source, as the Postgres plugin does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) batch: bool,
+    /// The retry policy of the schedule of a held slot start. It wins over
+    /// the type policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
+    /// How the schedule started a held slot start. The fire marks its run.
+    /// A row held before this field has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) schedule_origin: Option<String>,
+    /// The slot of a held slot start, in epoch microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scheduled_for: Option<i64>,
 }
 
 /// The timestamp of `ms` epoch milliseconds, clamped to the `jiff` range.

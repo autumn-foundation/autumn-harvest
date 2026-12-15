@@ -314,14 +314,16 @@ pub fn parent_link(
     }
 }
 
-/// The `RUNNING` detached children of `parent` with their close policies.
+/// The live detached children of `parent` with their close policies. A
+/// `PAUSED` child is live, as on Postgres.
 pub fn running_detached_children(
     conn: &Connection,
     parent: ExecutionId,
 ) -> SqliteResult<Vec<(ExecutionId, String)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT exec_id, parent_close_policy FROM harvest_executions \
-         WHERE parent_exec_id = ?1 AND parent_close_policy IS NOT NULL AND state = 'RUNNING' \
+         WHERE parent_exec_id = ?1 AND parent_close_policy IS NOT NULL \
+           AND state IN ('RUNNING', 'PAUSED') \
          ORDER BY rowid",
     )?;
     let rows = stmt.query_map(params![parent.to_string()], |r| {
@@ -642,13 +644,15 @@ pub fn set_failed(conn: &Connection, exec_id: ExecutionId, error: &str) -> Sqlit
 }
 
 /// Release what a run holds once it ends, in the caller's transaction. Each
-/// terminal setter calls it. The run gives up its mutex locks and waits, and
+/// terminal setter calls it. A paused run loses its pause record, as on
+/// Postgres. The run gives up its mutex locks and waits, and
 /// each `PENDING` external activity token of the run becomes `CANCELLED`.
 /// Each `ACTIVE` session of the run breaks.
 ///
 /// The break time is the wall clock, as the terminal timestamps of this
 /// module are. It is audit data only. No gate and no slot count reads it.
-fn release_run(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
+pub fn release_run(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
+    crate::pause::clear(conn, exec_id)?;
     crate::mutex::release_all(conn, exec_id)?;
     crate::external_task::cancel_pending(conn, exec_id)?;
     crate::session::end_run(conn, exec_id, jiff::Timestamp::now().as_millisecond())
@@ -685,8 +689,9 @@ pub fn set_start_fields(
 /// Copy the fields a successor inherits from `from` to `to`.
 ///
 /// They are the memo and the search attributes (issue #2027), the schedule
-/// (issue #2031), and the concurrency and quota keys. A continue-as-new and
-/// a workflow retry are the same logical run.
+/// (issue #2031) with its origin and slot, and the concurrency and quota
+/// keys. A continue-as-new and a workflow retry are the same logical run,
+/// as on Postgres.
 pub fn copy_inherited_fields(
     conn: &Connection,
     from: ExecutionId,
@@ -694,12 +699,39 @@ pub fn copy_inherited_fields(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
-           (memo, search_attrs, schedule_name, concurrency_key, quota_key) = \
-           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key \
+           (memo, search_attrs, schedule_name, concurrency_key, quota_key, \
+            schedule_origin, scheduled_for) = \
+           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key, \
+                   schedule_origin, scheduled_for \
               FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?
     .execute(params![from.to_string(), to.to_string()])?;
+    Ok(())
+}
+
+/// Mark `exec_id` as a run of the schedule `schedule`, started by `origin`
+/// for the slot `scheduled_for`, in epoch microseconds.
+///
+/// The origin is `scheduled`, `backfill` or `manual_trigger`, as on
+/// Postgres. A manual trigger has no slot.
+pub fn set_schedule_run(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    schedule: &str,
+    origin: &str,
+    scheduled_for: Option<i64>,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET schedule_name = ?2, schedule_origin = ?3, \
+           scheduled_for = ?4 WHERE exec_id = ?1",
+    )?
+    .execute(params![
+        exec_id.to_string(),
+        schedule,
+        origin,
+        scheduled_for
+    ])?;
     Ok(())
 }
 
@@ -1062,7 +1094,8 @@ pub fn find_signal_key_in_chain(
 }
 
 /// The run that a `(workflow_name, workflow_id)` key names, with its state
-/// (issue #2028). The `RUNNING` run wins. Otherwise the newest run wins.
+/// (issue #2028). A live run, `RUNNING` or `PAUSED`, wins. Otherwise the
+/// newest run wins.
 ///
 /// It mirrors the Postgres `resolve_execution_id_by_workflow_id`: active
 /// first, else the newest terminal run.
@@ -1080,7 +1113,7 @@ pub fn resolve_run_by_key(
         .prepare_cached(
             "SELECT exec_id, state FROM harvest_executions \
              WHERE workflow_name = ?1 AND workflow_id = ?2 \
-             ORDER BY state = 'RUNNING' DESC, rowid DESC LIMIT 1",
+             ORDER BY state IN ('RUNNING', 'PAUSED') DESC, rowid DESC LIMIT 1",
         )?
         .query_row(params![workflow_name, workflow_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

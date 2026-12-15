@@ -200,10 +200,12 @@ async fn a_cron_schedule_fires_at_its_slot() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicI64::new(T0 + 1_000));
     let mut rt = runtime_at(&dir.path().join("cron.db"), &clock);
-    rt.upsert_schedule(&WorkflowSchedule::new(
-        "tick",
-        Schedule::Cron("*/5 * * * *".to_string()),
-    ))
+    // A zero jitter keeps the fire at the slot. `schedule_fields` covers
+    // the default cron jitter.
+    rt.upsert_schedule(
+        &WorkflowSchedule::new("tick", Schedule::Cron("*/5 * * * *".to_string()))
+            .with_jitter(Duration::ZERO),
+    )
     .unwrap();
     assert_eq!(next_run_at(&rt, "tick"), Some(T0 + 5 * MINUTE));
 
@@ -435,67 +437,15 @@ async fn a_damaged_schedule_row_does_not_stop_the_others() {
 }
 
 // Each field this backend cannot honor is rejected by name. A bad spec and
-// an unknown workflow are rejected too.
+// an unknown workflow are rejected too. `schedule_fields` covers the fields
+// that Postgres honors.
 #[tokio::test]
 async fn unsupported_fields_are_rejected_by_name() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&tick_info());
     let base = || every_minute("tick");
     let cases: Vec<(&str, WorkflowSchedule)> = vec![
-        ("catchup", {
-            let mut s = base();
-            s.catchup = true;
-            s
-        }),
-        (
-            "catchup_policy",
-            base().with_catchup_policy(CatchupPolicy::MostRecent),
-        ),
-        (
-            "overlap_policy",
-            base().with_overlap_policy(OverlapPolicy::BufferOne),
-        ),
-        ("calendar", {
-            let mut s = base();
-            s.calendar = Some("us-federal-holidays".to_string());
-            s
-        }),
-        ("end_at", {
-            let mut s = base();
-            s.end_at = Some(Timestamp::now());
-            s
-        }),
-        ("max_runs", {
-            let mut s = base();
-            s.max_runs = Some(3);
-            s
-        }),
         ("queue_name", base().with_queue_name("other")),
-        ("dag_name", {
-            let mut s = base();
-            s.dag_name = Some("dag".to_string());
-            s
-        }),
-        ("consecutive_failure_limit", {
-            let mut s = base();
-            s.consecutive_failure_limit = Some(3);
-            s
-        }),
-        ("retry_policy", {
-            let mut s = base();
-            s.retry_policy = Some(RetryPolicy::default());
-            s
-        }),
-        ("execution_timeout", {
-            let mut s = base();
-            s.execution_timeout = Some(Duration::from_secs(5));
-            s
-        }),
-        ("chain_execution_timeout", {
-            let mut s = base();
-            s.chain_execution_timeout = Some(Duration::from_secs(5));
-            s
-        }),
         ("all_writable_shards", {
             let mut s = base();
             s.all_writable_shards = true;
