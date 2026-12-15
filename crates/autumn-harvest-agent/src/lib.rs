@@ -152,6 +152,7 @@ pub mod score;
 pub mod skill;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+pub mod store_scope;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod stores;
 pub mod swarm;
@@ -272,6 +273,7 @@ pub use score::{
     agent_sample_score_info, agent_score, agent_score_info, select,
 };
 pub use skill::{LOAD_SKILL_TOOL, SkillText};
+pub use store_scope::StoreScope;
 #[cfg(feature = "postgres")]
 pub use stores::{PostgresEpisodeStore, PostgresMemoryStore, PostgresTranscriptStore};
 #[cfg(feature = "sqlite")]

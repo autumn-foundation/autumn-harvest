@@ -2556,10 +2556,11 @@ implementation does not ship. The silent gaps follow the list.
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
 - The synthetic canary and its routes: #2946.
-- The audit rows of a start and a signal, and the agent options: #2947.
-  The runtime keeps the run tenant, the management API binds it, and
+- The audit rows of a start and a signal, and the audit export routes:
+  #2947. The runtime keeps the run tenant, the management API binds it, and
   retention honours the tenant ages. The cost hold runs, and a cancel and a
-  terminate write their audit rows.
+  terminate write their audit rows. Each agent option runs, also with a
+  Harvest per tenant.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.

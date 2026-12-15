@@ -14,11 +14,21 @@
 #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
+use autumn_harvest_agent::{
+    AGENT_WORKFLOW_NAME, AgentError, AgentHarness, AgentId, AgentMemory, AgentModel, AgentOp,
+    AgentProfile, ChatMessage, ChatRequest, ChatResponse, ContentPart, InMemoryMemoryStore,
+    InMemoryOverlayStore, StopReason, TokenUsage, agent_info,
+};
 use autumn_harvest_plugin::HarvestPlugin;
-use autumn_harvest_plugin::sqlite::{HarvestFleet, HarvestTenant, StartOptions};
+use autumn_harvest_plugin::sqlite::{
+    ExecutionFilter, ExecutionSummary, HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions,
+    agent,
+};
 use autumn_web::config::{AutumnConfig, DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet::DatabaseFleet;
 use autumn_web::fleet_layout::FleetDbKey;
@@ -1090,7 +1100,6 @@ async fn mint_for_tenant(client: &TestClient, tenant: &str) -> String {
 
 /// The history of `exec` in the file of `tenant` replays on the core.
 async fn assert_replays(client: &TestClient, tenant: &str, exec: &str) {
-    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
     let fleet = client
         .state()
         .extension::<HarvestFleet>()
@@ -1246,6 +1255,188 @@ async fn a_shared_slot_file_keeps_a_run_from_another_tenant() {
     let output = completed(&fx.client, "t0", &exec).await;
     assert_eq!(output["who"], slot.name());
     assert_replays(&fx.client, "t0", &exec).await;
+    fx.fleet.close_all().await;
+}
+
+/// A model with no script. A `remember` message saves its fact in memory.
+/// A tool result gives `noted`. Any other message gives the system prompt
+/// back, so a test reads the memory that the op saw.
+#[derive(Debug)]
+struct EchoMemory;
+
+impl AgentModel for EchoMemory {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let text = |message: &ChatMessage| {
+            message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        let last = request.messages.last().expect("a message");
+        let tool_result = last
+            .content
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+        let content = if tool_result {
+            vec![ContentPart::Text("noted".to_owned())]
+        } else if let Some(fact) = text(last).strip_prefix("remember ") {
+            vec![ContentPart::ToolCall {
+                id: "m1".to_owned(),
+                name: "memory".to_owned(),
+                arguments: json!({ "action": "add", "block": "memory", "text": fact }),
+            }]
+        } else {
+            vec![ContentPart::Text(text(&request.messages[0]))]
+        };
+        let stop_reason = if content
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolCall { .. }))
+        {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        };
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason,
+                usage: TokenUsage::new(1, 0),
+            })
+        })
+    }
+}
+
+fn memory_harness() -> AgentHarness {
+    AgentHarness::new(Arc::new(EchoMemory))
+        .memory(Arc::new(InMemoryMemoryStore::new()))
+        .agent(AgentProfile::new("support").memory(AgentMemory::Store))
+}
+
+/// The state of the agent `id` once its last answer passes `done`.
+async fn answered(harvest: &HarvestSqlite, id: &AgentId, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(Some(state)) = agent::state(harvest, id).await
+            && let Some(answer) = state.last_answer.as_deref()
+            && done(answer)
+        {
+            return answer.to_owned();
+        }
+        assert!(Instant::now() < deadline, "the agent {id} did not answer");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Delete the agent `id`, wait for its run to end, then replay each of its
+/// runs on the core.
+async fn ended_replays(harvest: &HarvestSqlite, id: &AgentId) -> Vec<ReplayReport> {
+    agent::delete(harvest, id, None)
+        .await
+        .expect("the delete is sent");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while agent::current_run(harvest, id)
+        .await
+        .expect("the run reads")
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "the run of {id} did not end");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let filter = ExecutionFilter::new()
+        .workflow_name(AGENT_WORKFLOW_NAME)
+        .workflow_id(id.as_str());
+    let page = harvest.list(filter).await.expect("list");
+    let mut reports = Vec::new();
+    for exec in page
+        .executions
+        .iter()
+        .filter_map(ExecutionSummary::execution_id)
+    {
+        let events = harvest.history(exec).await.expect("history");
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_state(memory_harness())
+            .with_workflow_id(id.as_str())
+            .replay_from_events(events)
+            .await;
+        reports.push(report);
+    }
+    assert!(!reports.is_empty(), "the agent has a run");
+    reports
+}
+
+/// Two tenants run one agent id, each on its own driver. Each tenant keeps
+/// its own memory, and each run replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_tenants_with_one_agent_id_keep_their_own_memory() {
+    let overlays = Arc::new(InMemoryOverlayStore::new(Arc::new(memory_harness())));
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        plugin()
+            .agent(memory_harness())
+            .agent_overlay_store(overlays),
+    );
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let harvest = fx.client.state().extension::<HarvestFleet>().unwrap();
+    let acme = harvest.open_for("acme").await.expect("open acme");
+    let bee = harvest.open_for("bee").await.expect("open bee");
+    let id = AgentId::new("support", "u1").expect("an agent id");
+
+    for (tenant, fact) in [(&acme, "alpha"), (&bee, "beta")] {
+        agent::send(
+            tenant,
+            &id,
+            &AgentOp::message(format!("remember {fact}")),
+            None,
+        )
+        .await
+        .expect("the op is sent");
+        answered(tenant, &id, |answer| answer == "noted").await;
+    }
+    for tenant in [&acme, &bee] {
+        agent::send(tenant, &id, &AgentOp::message("recall"), None)
+            .await
+            .expect("the op is sent");
+    }
+    let acme_prompt = answered(&acme, &id, |answer| answer != "noted").await;
+    let bee_prompt = answered(&bee, &id, |answer| answer != "noted").await;
+    assert!(acme_prompt.contains("alpha"), "{acme_prompt}");
+    assert!(!acme_prompt.contains("beta"), "{acme_prompt}");
+    assert!(bee_prompt.contains("beta"), "{bee_prompt}");
+    assert!(!bee_prompt.contains("alpha"), "{bee_prompt}");
+
+    // A strict replay needs a whole history, so each run ends first.
+    for tenant in [&acme, &bee] {
+        for report in ended_replays(tenant, &id).await {
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+    }
+
+    // The agent routes read global stores, so only the control router has
+    // them.
+    fx.client
+        .get("/harvest/agents/support/profile/versions")
+        .send()
+        .await
+        .assert_ok();
+    let nested = fx
+        .client
+        .get("/harvest/tenants/acme/agents/support/profile/versions")
+        .send()
+        .await;
+    assert_eq!(nested.status, 501, "{}", nested.text());
     fx.fleet.close_all().await;
 }
 

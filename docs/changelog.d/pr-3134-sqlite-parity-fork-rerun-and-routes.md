@@ -482,3 +482,13 @@ the Postgres `with_start_shared_tests`, the two
 `a_keyed_*retry_of_another_tenant_is_a_tenant_conflict` tests in the SQLite
 `update_with_start` and `signal_with_start` suites, and the
 `crosses_tenant` unit tests.
+
+**The agent with a Harvest per tenant on SQLite (issue #2947).** The SQLite
+plugin used to refuse `agent` with `sqlite_per_tenant()`, because each tenant
+driver shares one harness. Now `AgentHarness::scope_stores` takes a
+`StoreScope`, and the plugin passes one that names the fleet database of the
+running driver. The memory, episode, transcript, workspace and response cache
+keys of a tenant run go to the namespace of its tenant. A control run keeps
+its keys. A store call off every driver is refused. Tests:
+`two_tenants_with_one_agent_id_keep_their_own_memory` in `sqlite_plugin_fleet`,
+and the `store_scope` unit tests of the agent crate.

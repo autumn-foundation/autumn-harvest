@@ -831,6 +831,15 @@ impl WorkspaceStore {
         &self.blobs
     }
 
+    /// This store with its blob store replaced by `map` of it.
+    pub(crate) fn map_blobs(
+        mut self,
+        map: impl FnOnce(Arc<dyn WorkspaceBlobs>) -> Arc<dyn WorkspaceBlobs>,
+    ) -> Self {
+        self.blobs = map(self.blobs);
+        self
+    }
+
     /// Load the head of `mount`. No head is an empty workspace.
     ///
     /// # Errors

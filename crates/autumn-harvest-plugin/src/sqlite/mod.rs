@@ -273,10 +273,14 @@ struct StartParts {
 impl StartParts {
     /// Take the definitions and worker settings that the start needs.
     /// `metrics` is the engine recorder of each driver.
+    ///
+    /// Each tenant driver shares the one agent harness. So with a Harvest
+    /// `per_tenant`, its stores take the namespace of each tenant.
     fn take(
         builder: &mut HarvestBuilder,
         metrics: Arc<dyn MetricsRecorder>,
         cost_deferral: crate::cost::CostDeferral,
+        per_tenant: bool,
     ) -> Self {
         Self {
             workflows: builder.workflow_infos().to_vec(),
@@ -285,7 +289,7 @@ impl StartParts {
             signals: builder.signal_handlers().to_vec(),
             queries: builder.query_handlers().to_vec(),
             log_policy: builder.workflow_log_policy(),
-            state: builder.take_state(),
+            state: fleet::scope_agent_stores(builder.take_state(), per_tenant),
             audit_retention_days: audit_retention_days(builder.retention_config()),
             schedules: builder.workflow_schedules().to_vec(),
             dags: builder.dag_infos().to_vec(),
@@ -391,7 +395,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let (app, metrics) = scrape_recorder(app, &mut builder, metrics_scrape);
     #[cfg(not(feature = "metrics"))]
     let metrics: Arc<dyn MetricsRecorder> = Arc::new(autumn_harvest::telemetry::NoOpMetrics);
-    let start_parts = StartParts::take(&mut builder, metrics, cost_deferral);
+    let start_parts = StartParts::take(&mut builder, metrics, cost_deferral, per_tenant);
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
     let boundary = api_middleware.is_some() || oidc.is_some();
@@ -685,30 +689,6 @@ pub(crate) fn set_only(checks: Vec<OptionCheck>) -> Vec<(&'static str, u32)> {
         .filter(|check| check.set)
         .map(|check| (check.option, check.issue))
         .collect()
-}
-
-/// The check of the one option that a Harvest per fleet tenant cannot
-/// honor.
-///
-/// Each tenant driver shares the one plugin state. The agent keys its
-/// memory, its workspace and its transcript by agent id, with no tenant. So
-/// two tenants with the same agent id would share that data.
-pub(crate) fn tenant_check(builder: &HarvestBuilder, per_tenant: bool) -> OptionCheck {
-    let agent = builder
-        .workflow_infos()
-        .iter()
-        .any(|info| info.name == autumn_harvest_agent::AGENT_WORKFLOW_NAME);
-    OptionCheck::new(
-        "HarvestPlugin::agent with sqlite_per_tenant",
-        2947,
-        per_tenant && agent,
-    )
-}
-
-/// The options that a Harvest per fleet tenant cannot honor.
-#[cfg(test)]
-fn tenant_refusals(builder: &HarvestBuilder, per_tenant: bool) -> Vec<(&'static str, u32)> {
-    set_only(vec![tenant_check(builder, per_tenant)])
 }
 
 /// The days to keep an audit row. A dry run keeps every row.
@@ -1483,6 +1463,7 @@ mod tests {
                 &mut off,
                 Arc::new(autumn_harvest::telemetry::NoOpMetrics),
                 crate::cost::CostDeferral::default(),
+                false,
             )
             .write_ledger
             .is_none()
@@ -1496,6 +1477,7 @@ mod tests {
             &mut on,
             Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             crate::cost::CostDeferral::default(),
+            false,
         );
         let ledger = parts.write_ledger.expect("the switch is on");
         assert_eq!(ledger.root_id().as_str(), "root-1");
@@ -1673,21 +1655,15 @@ mod tests {
         assert!(builder_refusals(&HarvestBuilder::default()).is_empty());
     }
 
-    /// Fleet tenants would share one harness, and so one agent memory. The
-    /// build refuses the agent with a Harvest per tenant.
+    /// Each tenant driver scopes the agent stores to its own tenant. So the
+    /// build takes the agent with a Harvest per tenant.
     #[test]
-    fn the_agent_is_refused_with_a_harvest_per_tenant() {
+    fn the_agent_is_taken_with_a_harvest_per_tenant() {
         let model: Arc<dyn autumn_harvest_agent::AgentModel> = Arc::new(Idle);
-        let agent = autumn_harvest_agent::register(
-            HarvestBuilder::default(),
-            autumn_harvest_agent::AgentHarness::new(model),
-        );
-        assert_eq!(
-            tenant_refusals(&agent, true),
-            [("HarvestPlugin::agent with sqlite_per_tenant", 2947)]
-        );
-        assert_eq!(tenant_refusals(&agent, false), []);
-        assert_eq!(tenant_refusals(&HarvestBuilder::default(), true), []);
+        let plugin = crate::HarvestPlugin::new()
+            .agent(autumn_harvest_agent::AgentHarness::new(model))
+            .sqlite_per_tenant();
+        assert_eq!(set_only(plugin.sqlite_option_checks()), []);
     }
 
     /// Issue #3074: an export with a Harvest per tenant is no refusal. Each
@@ -1712,12 +1688,15 @@ mod tests {
             LedgerRoot::generate(),
         )
         .with_export(export);
-        let streamed = HarvestBuilder::default().write_ledger(config);
-        assert_eq!(tenant_refusals(&streamed, true), []);
+        let streamed = HarvestBuilder::default().write_ledger(config.clone());
         assert_eq!(builder_refusals(&streamed), []);
+        let plugin = crate::HarvestPlugin::new()
+            .write_ledger(config)
+            .sqlite_per_tenant();
+        assert_eq!(set_only(plugin.sqlite_option_checks()), []);
     }
 
-    /// A model that the refusal test never calls.
+    /// A model that the build test never calls.
     #[derive(Debug)]
     struct Idle;
 
@@ -1729,7 +1708,7 @@ mod tests {
             'a,
             Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
         > {
-            panic!("the refusal calls no model")
+            panic!("the build calls no model")
         }
     }
 
