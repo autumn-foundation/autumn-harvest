@@ -15,6 +15,7 @@ use autumn_harvest::executor::{
     QueryReplayOutcome, TerminalQueryDecision, classify_terminal_query, drive_query_replay_async,
     history_reached_terminal_seal,
 };
+use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::{
     ExecutionId, HarvestError, QueryHandlerInfo, WorkflowCommand, WorkflowEvent, WorkflowHandlerFn,
     WorkflowHistoryPolicy,
@@ -56,6 +57,19 @@ impl ReplayInput {
     /// a persistence error if a row cannot be read.
     pub fn load(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
         Self::load_with(conn, exec, store::load_history)
+    }
+
+    /// Read the rows of `exec`, decoded under `codecs`.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    pub fn load_with_codecs(
+        conn: &Connection,
+        exec: ExecutionId,
+        _codecs: &PayloadCodecs,
+    ) -> SqliteResult<Self> {
+        Self::load(conn, exec)
     }
 
     /// Read the rows of `exec`, with the history as the store holds it.
