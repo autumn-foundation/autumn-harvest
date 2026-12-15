@@ -60,7 +60,7 @@ binding of `autumn_harvest_agent::sqlite`. The copies would drift.
 |---|---|
 | A builder outside the plugin needs the `postgres` feature. | `register` is at the crate root with no feature gate. |
 | A steer races a checkpoint and fails the send. | `send` routes the steer by workflow id in one driver command. A run that is not live skips it. |
-| The answer check refuses the tenant of the task. | `ActivityContext::keeps_run_tenant` is `false` on SQLite. The check then reads the task tenant. |
+| The answer check refuses the tenant of the task. | SQLite keeps the run tenant, so the check reads it, as on Postgres. |
 | Two fleet tenants share one agent memory. | Each tenant run keys the agent stores in the namespace of its fleet database (issue #2947). |
 | An activity calls the handle and waits for its own driver. | The module docs say to call from app code. |
 | The Postgres call drifts from the neutral one. | `postgres::register` calls `register`. |

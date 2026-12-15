@@ -565,8 +565,8 @@ delays the next write. An activity runs on the driver task, so make these
 calls from app code. A call from an activity body can wait for its own
 driver and hang.
 
-An answer check does not read the run tenant on SQLite. It admits the
-tenant that the task declares.
+An answer check reads the run tenant, as on Postgres. A task tenant alone
+admits nothing.
 
 The agent keys its stores by agent id, with no tenant. With
 `sqlite_per_tenant()`, each tenant driver shares the one harness. So the
