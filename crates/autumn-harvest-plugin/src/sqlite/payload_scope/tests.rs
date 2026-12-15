@@ -17,8 +17,14 @@ use autumn_harvest::payload_store::{
 };
 use autumn_harvest::prelude::*;
 use autumn_harvest::retention::RetentionConfig;
-use autumn_harvest_sqlite::{ExecutionId, PurgePolicy, RunState, SqliteRuntime, StartOptions};
+use autumn_harvest_sqlite::{
+    ExecutionId, PayloadRefScope, PayloadScopeError, PurgePolicy, RunState, SqliteRuntime,
+    StartOptions,
+};
 use autumn_web::db::fleet::DatabaseFleet;
+use autumn_web::db::fleet_replication::FleetReplication;
+use autumn_web::replication::{FileDestination, ReplicationSettings};
+use autumn_web::time::SystemClock;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -130,7 +136,7 @@ async fn stores_items(ctx: &WorkflowContext, n: u64) -> Result<usize, String> {
 
 /// A tenant fleet with a control file and a shared store.
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     fleet: DatabaseFleet,
     control: PathBuf,
     store: Arc<SharedStore>,
@@ -171,7 +177,7 @@ impl Fixture {
             ..Registry::empty()
         });
         Self {
-            _dir: dir,
+            dir,
             fleet,
             control,
             store,
@@ -183,6 +189,30 @@ impl Fixture {
     fn harvest_file(&self, tenant: &str) -> PathBuf {
         let key = self.fleet.key_for(tenant).expect("tenant key");
         tenant_harvest_file(&self.fleet.path_of(&key))
+    }
+
+    /// Install a replication on the fleet that restores a missing tenant
+    /// when `restore_missing` is set.
+    fn replicate(&self, restore_missing: bool) {
+        let destination =
+            FileDestination::new(self.dir.path().join("replicas")).expect("destination");
+        let settings = ReplicationSettings {
+            database_path: PathBuf::new(),
+            root: "fleet".to_owned(),
+            sync_interval: Duration::from_secs(3600),
+            snapshot_interval: Duration::from_secs(3600),
+            max_wal_bytes: 4 * 1024 * 1024,
+            retention: Duration::from_hours(24),
+            verify_interval: None,
+        };
+        let replication = FleetReplication::new(
+            Arc::new(destination),
+            settings,
+            Duration::from_secs(30),
+            restore_missing,
+            Arc::new(SystemClock),
+        );
+        assert!(self.fleet.install_replication(Arc::new(replication)).is_ok());
     }
 
     /// Open the Harvest file of `tenant` as its driver does.
@@ -365,4 +395,40 @@ async fn an_unreadable_tenant_file_fails_the_sweep_closed() {
     };
     assert_eq!((report.deleted, report.error), (1, None));
     assert_eq!(fx.store.keys(), Vec::<String>::new());
+}
+
+/// A fleet that restores a missing tenant from its replica can bring back
+/// a Harvest file that is not on disk. So the files on disk are not every
+/// sharing file. The scope reports it incomplete, and a sweep deletes no
+/// blob.
+#[tokio::test]
+async fn a_fleet_that_restores_missing_tenants_deletes_no_blob() {
+    let fx = Fixture::new(&["acme"]).await;
+    fx.replicate(true);
+    let scope = FleetRefScope::new(fx.control.clone(), fx.fleet.clone());
+    let files = scope.sharing_files().await;
+    assert!(
+        matches!(files, Err(PayloadScopeError::Incomplete(_))),
+        "{files:?}"
+    );
+    fx.store.add_aged("orphan", GRACE * 2);
+
+    let mut control = Driver::open(&fx.control, &fx.registry).expect("open control");
+    sweep_pass(&mut control, &fx.registry).await;
+    assert_eq!(fx.store.keys(), ["orphan"], "a restorable tenant can need it");
+    fx.fleet.close_all().await;
+}
+
+/// A replicated fleet that does not restore a missing tenant keeps its
+/// files on disk only. Its scope is complete, so a true orphan goes.
+#[tokio::test]
+async fn a_replicated_fleet_without_restore_missing_deletes_an_orphan() {
+    let fx = Fixture::new(&["acme"]).await;
+    fx.replicate(false);
+    fx.store.add_aged("orphan", GRACE * 2);
+
+    let mut control = Driver::open(&fx.control, &fx.registry).expect("open control");
+    sweep_pass(&mut control, &fx.registry).await;
+    assert_eq!(fx.store.keys(), Vec::<String>::new());
+    fx.fleet.close_all().await;
 }
