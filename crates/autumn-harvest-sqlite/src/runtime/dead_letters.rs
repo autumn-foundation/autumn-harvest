@@ -1,121 +1,447 @@
 //! The dead letter queue of the runtime, as on Postgres.
+//!
+//! The rules follow the Postgres `dlq` module:
+//!
+//! - A replay refuses a run that is not `RUNNING` with
+//!   [`SqliteError::WorkflowNotRunning`]. A history cap seals its run
+//!   `FAILED`, so the replay of its row is refused, as on Postgres.
+//! - A redrive reopens a `FAILED` run. It appends `WorkflowRedriven`, moves
+//!   the run to `RUNNING` and deletes the row, in one transaction. A live
+//!   run skips and deletes the row. Another terminal state is refused, and
+//!   the row stays.
+//! - A bulk call acts on each row in its own transaction, so a refused row
+//!   rolls back no other row.
+//!
+//! The drive pass drives each `RUNNING` run. So a replay or a redrive
+//! needs no task row here: the next drive resumes the run. A spread redrive
+//! holds each run until its slot with the `start_at` column, as a retry
+//! backoff does.
 
+use std::collections::HashSet;
+
+use autumn_harvest::WorkflowEvent;
 use autumn_harvest::dlq_model::{
-    BulkDlqFilter, BulkDlqResult, DlqAggregateParams, DlqAggregatePartial, RedriveFilter,
-    RedriveOutcome, RedriveResult,
+    BulkDlqFailure, BulkDlqFilter, BulkDlqResult, DlqAggregateParams, DlqAggregatePartial,
+    DlqGroupDimension, RedriveFilter, RedriveOutcome, RedriveResult, group_dead_letter_rows,
+    redrive_schedule, redrive_spread_window,
 };
+use jiff::Timestamp;
 use uuid::Uuid;
 
-use crate::dead_letter::DeadLetter;
+use crate::ExecutionId;
+use crate::dead_letter::{self as stored, DeadLetter, ReopenWindows};
 use crate::error::{SqliteError, SqliteResult};
+use crate::store;
 
 use super::SqliteRuntime;
 
-/// The refusal of each stub below.
-fn not_built() -> SqliteError {
-    SqliteError::Unsupported("dead letters".to_string())
-}
+/// The state of a live run, which a redrive skips.
+const LIVE_STATES: [&str; 2] = ["RUNNING", "PAUSED"];
 
 impl SqliteRuntime {
-    /// The dead letters, newest first.
+    /// The dead letters, newest first, at most `limit`. `owner` keeps the
+    /// rows of one triage owner.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
+    /// Returns a persistence error, or a corrupt stored value.
     pub fn list_dead_letters(
         &self,
-        _limit: i64,
-        _owner: Option<&str>,
+        limit: i64,
+        owner: Option<&str>,
     ) -> SqliteResult<Vec<DeadLetter>> {
-        Err(not_built())
+        stored::list(&self.conn, limit, owner)
     }
 
-    /// The number of dead letters.
+    /// The number of dead letters in this file.
     ///
     /// # Errors
     ///
     /// Returns a persistence error.
     pub fn dead_letter_count(&self) -> SqliteResult<i64> {
-        Err(not_built())
+        stored::count(&self.conn)
     }
 
-    /// The aggregate of the dead letters of this file.
+    /// The aggregate of the dead letters of this file, as the Postgres
+    /// `aggregate_dead_letters` computes it for one shard.
+    ///
+    /// Merge the partials of several files with
+    /// [`merge_dlq_aggregates`](autumn_harvest::dlq_model::merge_dlq_aggregates).
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
+    /// Returns a persistence error, or a corrupt stored value.
     pub fn aggregate_dead_letters(
         &self,
-        _params: &DlqAggregateParams,
+        params: &DlqAggregateParams,
     ) -> SqliteResult<DlqAggregatePartial> {
-        Err(not_built())
+        let (total, rows) = stored::aggregate_rows(&self.conn, params)?;
+        let filtered_total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        let names = if params.group_by.contains(&DlqGroupDimension::WorkflowName) {
+            let execs: Vec<Uuid> = rows.iter().filter_map(|row| row.1).collect();
+            stored::workflow_names(&self.conn, &execs)?
+        } else {
+            std::collections::HashMap::new()
+        };
+        let groups = group_dead_letter_rows(rows, params, &names);
+        Ok(DlqAggregatePartial {
+            total,
+            filtered_total,
+            groups: groups.into_values().collect(),
+        })
     }
 
-    /// Replay the dead letter `id`.
+    /// Replay the dead letter `id`, as the Postgres `replay_dead_letter`
+    /// does. Returns the id of the run.
+    ///
+    /// The run must be `RUNNING`. The drive pass already drives it, so the
+    /// replay deletes the row and schedules nothing.
     ///
     /// # Errors
     ///
-    /// Returns a refusal or a persistence error.
-    pub fn replay_dead_letter(&mut self, _id: Uuid) -> SqliteResult<Uuid> {
-        Err(not_built())
+    /// Returns [`SqliteError::DeadLetterNotFound`] for an unknown row,
+    /// [`SqliteError::ExecutionNotFound`] when its run is gone, and
+    /// [`SqliteError::WorkflowNotRunning`] for a run in another state. A
+    /// refusal writes nothing.
+    pub fn replay_dead_letter(&mut self, id: Uuid) -> SqliteResult<Uuid> {
+        let tx = self.conn.transaction()?;
+        let row = stored::get(&tx, id)?.ok_or(SqliteError::DeadLetterNotFound(id))?;
+        let exec = run_of(&row)?;
+        let run = stored::redrive_run(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
+        if run.state != "RUNNING" {
+            return Err(SqliteError::WorkflowNotRunning {
+                execution_id: exec,
+                state: run.state,
+            });
+        }
+        stored::delete(&tx, id)?;
+        tx.commit()?;
+        Ok(exec.as_uuid())
     }
 
-    /// Replay the dead letters that match `filter`.
+    /// Replay the dead letters `ids`, each in its own transaction, as the
+    /// Postgres `replay_dead_letter_batch` does.
+    ///
+    /// A missing row counts as skipped. Each other refusal goes into the
+    /// failures. The result has `matched` at zero, and the caller sets it.
+    ///
+    /// A replay schedules no task here, so this call has no spread window.
+    ///
+    /// # Errors
+    ///
+    /// Returns no error of its own. Each row error goes into the result.
+    pub fn replay_dead_letter_batch(&mut self, ids: &[Uuid]) -> SqliteResult<BulkDlqResult> {
+        let mut result = BulkDlqResult {
+            matched: 0,
+            acted_on: 0,
+            skipped: 0,
+            ids: Vec::with_capacity(ids.len()),
+            dry_run: false,
+            failures: Vec::new(),
+        };
+        for &id in ids {
+            match self.replay_dead_letter(id) {
+                Ok(_) => {
+                    result.acted_on += 1;
+                    result.ids.push(id.to_string());
+                }
+                Err(SqliteError::DeadLetterNotFound(_)) => result.skipped += 1,
+                Err(error) => result.failures.push(BulkDlqFailure {
+                    id: id.to_string(),
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        Ok(result)
+    }
+
+    /// The number of rows that match `filter`, before its limit.
     ///
     /// # Errors
     ///
     /// Returns a persistence error.
+    pub fn count_bulk_filter_matches(&self, filter: &BulkDlqFilter) -> SqliteResult<i64> {
+        Ok(i64::try_from(self.bulk_matches(filter)?.0).unwrap_or(i64::MAX))
+    }
+
+    /// The match count of `filter` and the ids of its rows, oldest first, up
+    /// to its limit. A cause dimension filters before the limit, as on
+    /// Postgres.
+    fn bulk_matches(&self, filter: &BulkDlqFilter) -> SqliteResult<(usize, Vec<Uuid>)> {
+        let rows: Vec<Uuid> = stored::bulk_candidates(&self.conn, filter)?
+            .into_iter()
+            .filter(|(_, error)| filter.cause_matches(error))
+            .map(|(id, _)| id)
+            .collect();
+        let limit = usize::try_from(filter.effective_limit()).unwrap_or(usize::MAX);
+        let matched = rows.len();
+        Ok((matched, rows.into_iter().take(limit).collect()))
+    }
+
+    /// Replay the dead letters that match `filter`, as the Postgres
+    /// `bulk_replay_dead_letters` does. A dry run writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error when the selection fails. Each row error
+    /// goes into the result.
     pub fn bulk_replay_dead_letters(
         &mut self,
-        _filter: &BulkDlqFilter,
+        filter: &BulkDlqFilter,
     ) -> SqliteResult<BulkDlqResult> {
-        Err(not_built())
+        let (matched, ids) = self.bulk_matches(filter)?;
+        if filter.dry_run {
+            return Ok(dry_run_result(matched, &ids));
+        }
+        let mut result = self.replay_dead_letter_batch(&ids)?;
+        result.matched = matched;
+        Ok(result)
     }
 
-    /// Delete the dead letters `ids`.
+    /// Delete the dead letters `ids` in one statement. Returns the ids that
+    /// went. An id that is gone already is not in the result.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
-    pub fn discard_dead_letters_batch(&mut self, _ids: &[Uuid]) -> SqliteResult<Vec<Uuid>> {
-        Err(not_built())
+    /// Returns a persistence error. Then no row goes.
+    pub fn discard_dead_letters_batch(&mut self, ids: &[Uuid]) -> SqliteResult<Vec<Uuid>> {
+        stored::delete_many(&self.conn, ids)
     }
 
-    /// Delete the dead letters that match `filter`.
+    /// Delete the dead letters that match `filter`, as the Postgres
+    /// `bulk_discard_dead_letters` does. A dry run deletes nothing.
+    ///
+    /// A failed delete is not an error. It goes into the failures, one for
+    /// each selected id, as on Postgres.
     ///
     /// # Errors
     ///
-    /// Returns a persistence error.
+    /// Returns a persistence error when the selection fails.
     pub fn bulk_discard_dead_letters(
         &mut self,
-        _filter: &BulkDlqFilter,
+        filter: &BulkDlqFilter,
     ) -> SqliteResult<BulkDlqResult> {
-        Err(not_built())
+        let (matched, ids) = self.bulk_matches(filter)?;
+        if filter.dry_run {
+            return Ok(dry_run_result(matched, &ids));
+        }
+        Ok(match self.discard_dead_letters_batch(&ids) {
+            Ok(deleted) => {
+                let deleted: HashSet<Uuid> = deleted.into_iter().collect();
+                let acted: Vec<String> = ids
+                    .iter()
+                    .filter(|id| deleted.contains(id))
+                    .map(ToString::to_string)
+                    .collect();
+                BulkDlqResult {
+                    matched,
+                    acted_on: acted.len(),
+                    skipped: ids.len() - acted.len(),
+                    ids: acted,
+                    dry_run: false,
+                    failures: Vec::new(),
+                }
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                BulkDlqResult {
+                    matched,
+                    acted_on: 0,
+                    skipped: 0,
+                    ids: Vec::new(),
+                    dry_run: false,
+                    failures: ids
+                        .iter()
+                        .map(|id| BulkDlqFailure {
+                            id: id.to_string(),
+                            reason: reason.clone(),
+                        })
+                        .collect(),
+                }
+            }
+        })
     }
 
-    /// Redrive the dead letter `id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a refusal or a persistence error.
-    pub fn redrive_dead_letter(
-        &mut self,
-        _id: Uuid,
-        _reason: Option<&str>,
-    ) -> SqliteResult<RedriveOutcome> {
-        Err(not_built())
-    }
-
-    /// Redrive the dead letters that match `filter`.
+    /// The number of rows that match `filter`, before its cap.
     ///
     /// # Errors
     ///
     /// Returns a persistence error.
+    pub fn count_redrive_filter_matches(&self, filter: &RedriveFilter) -> SqliteResult<i64> {
+        let rows = stored::redrive_candidates(&self.conn, filter)?;
+        Ok(i64::try_from(rows.len()).unwrap_or(i64::MAX))
+    }
+
+    /// Redrive the dead letter `id`, as the Postgres `redrive_dead_letter`
+    /// does. `reason` goes into the `WorkflowRedriven` event.
+    ///
+    /// A missing row is [`RedriveOutcome::Skipped`], so a second redrive is
+    /// a no-op. A live run also skips, and its stale row goes. A `FAILED`
+    /// run reopens. The outcome then carries the id of the run, because a
+    /// run here has no task row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::DeadLetterRefused`] for a run in another
+    /// terminal state or with erased payloads. The row then stays. Returns
+    /// [`SqliteError::ExecutionNotFound`] when the run is gone.
+    pub fn redrive_dead_letter(
+        &mut self,
+        id: Uuid,
+        reason: Option<&str>,
+    ) -> SqliteResult<RedriveOutcome> {
+        self.redrive_dead_letter_at(id, reason, None)
+    }
+
+    /// [`redrive_dead_letter`](Self::redrive_dead_letter) for a run that
+    /// becomes due at `not_before`. The execution and SLA windows start at
+    /// that slot, as on Postgres. `None` starts them now.
+    fn redrive_dead_letter_at(
+        &mut self,
+        id: Uuid,
+        reason: Option<&str>,
+        not_before: Option<Timestamp>,
+    ) -> SqliteResult<RedriveOutcome> {
+        let now = (self.now_fn)();
+        let tx = self.conn.transaction()?;
+        let Some(row) = stored::get(&tx, id)? else {
+            return Ok(RedriveOutcome::Skipped);
+        };
+        let exec = run_of(&row)?;
+        let run = stored::redrive_run(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
+        if LIVE_STATES.contains(&run.state.as_str()) {
+            stored::delete(&tx, id)?;
+            tx.commit()?;
+            return Ok(RedriveOutcome::Skipped);
+        }
+        if run.state != "FAILED" {
+            return Err(SqliteError::DeadLetterRefused(format!(
+                "cannot redrive dead-letter {id}: owning execution {exec} is {} \
+                 (terminal, not resurrectable)",
+                run.state
+            )));
+        }
+        // A redrive runs user code on the input again. An erasure leaves a
+        // tombstone there, so refuse the redrive, as Postgres does.
+        if autumn_harvest::erase::execution_input_is_erased(&run.input) {
+            return Err(SqliteError::DeadLetterRefused(format!(
+                "cannot redrive: workflow execution {exec} has erased payloads"
+            )));
+        }
+        let window_start = not_before.map_or(now, |at| at.max(now)).as_millisecond();
+        let windows = ReopenWindows {
+            earliest_drive: not_before.map(Timestamp::as_millisecond),
+            deadline: run
+                .execution_timeout_ms
+                .map(|ms| window_start.saturating_add(ms)),
+            sla_deadline: run.sla_ms.map(|ms| window_start.saturating_add(ms)),
+        };
+        store::append_event(
+            &tx,
+            exec,
+            &WorkflowEvent::WorkflowRedriven {
+                redriven_at: now,
+                dead_letter_id: id,
+                reason: reason.map(str::to_string),
+            },
+        )?;
+        if !stored::reopen_failed(&tx, exec, &windows)? {
+            return Err(SqliteError::DeadLetterRefused(format!(
+                "workflow execution {exec} is no longer FAILED"
+            )));
+        }
+        stored::delete(&tx, id)?;
+        tx.commit()?;
+        // The cache holds the sealed history, without the new event.
+        self.history_cache.forget(exec);
+        Ok(RedriveOutcome::Redriven(exec.as_uuid()))
+    }
+
+    /// Redrive the dead letters that match `filter`, as the Postgres
+    /// `redrive_dead_letters` does. A dry run writes nothing.
+    ///
+    /// Each row goes in its own transaction. A bulk redrive spreads the
+    /// reopened runs over the window of `filter.spread_secs`. Each row
+    /// records one `harvest.dlq.redriven` metric with its outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error when the selection fails. Each row error
+    /// goes into the result.
     pub fn redrive_dead_letters(
         &mut self,
-        _filter: &RedriveFilter,
-        _reason: Option<&str>,
+        filter: &RedriveFilter,
+        reason: Option<&str>,
     ) -> SqliteResult<RedriveResult> {
-        Err(not_built())
+        let rows = stored::redrive_candidates(&self.conn, filter)?;
+        let matched = rows.len();
+        let cap = usize::try_from(filter.effective_max()).unwrap_or(usize::MAX);
+        let rows: Vec<(Uuid, String)> = rows.into_iter().take(cap).collect();
+        if filter.dry_run {
+            return Ok(RedriveResult {
+                matched,
+                redriven: 0,
+                skipped: 0,
+                failed: 0,
+                ids: rows.iter().map(|(id, _)| id.to_string()).collect(),
+                dry_run: true,
+                failures: Vec::new(),
+            });
+        }
+        let ids: Vec<Uuid> = rows.iter().map(|(id, _)| *id).collect();
+        let window = redrive_spread_window(filter.spread_secs, ids.len());
+        let schedule = redrive_schedule((self.now_fn)(), window, &ids);
+        let mut result = RedriveResult {
+            matched,
+            redriven: 0,
+            skipped: 0,
+            failed: 0,
+            ids: Vec::with_capacity(ids.len()),
+            dry_run: false,
+            failures: Vec::new(),
+        };
+        for ((id, queue), not_before) in rows.iter().zip(schedule) {
+            let outcome = match self.redrive_dead_letter_at(*id, reason, not_before) {
+                Ok(RedriveOutcome::Redriven(_)) => {
+                    result.redriven += 1;
+                    result.ids.push(id.to_string());
+                    "redriven"
+                }
+                Ok(RedriveOutcome::Skipped) => {
+                    result.skipped += 1;
+                    "skipped"
+                }
+                Err(error) => {
+                    result.failures.push(BulkDlqFailure {
+                        id: id.to_string(),
+                        reason: error.to_string(),
+                    });
+                    "failed"
+                }
+            };
+            self.metrics.record_dlq_redriven(queue, outcome);
+        }
+        result.failed = result.failures.len();
+        Ok(result)
+    }
+}
+
+/// The run of the dead letter `row`.
+fn run_of(row: &DeadLetter) -> SqliteResult<ExecutionId> {
+    row.workflow_exec_id
+        .map(ExecutionId::from_uuid)
+        .ok_or_else(|| SqliteError::corrupt("dead letter exec_id"))
+}
+
+/// The result of a bulk dry run: the match count and the ids it would act
+/// on.
+fn dry_run_result(matched: usize, ids: &[Uuid]) -> BulkDlqResult {
+    BulkDlqResult {
+        matched,
+        acted_on: 0,
+        skipped: 0,
+        ids: ids.iter().map(ToString::to_string).collect(),
+        dry_run: true,
+        failures: Vec::new(),
     }
 }

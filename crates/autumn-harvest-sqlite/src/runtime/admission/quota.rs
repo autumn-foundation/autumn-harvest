@@ -11,8 +11,8 @@ use crate::error::{SqliteError, SqliteResult};
 ///
 /// A `PAUSED` run is open, as on Postgres. A run with a pending cancel is
 /// no longer open: its next drive ends it.
-/// Postgres ends such a run at once. This backend has no dead letter
-/// queue, so that stock is zero.
+/// Postgres ends such a run at once. The dead letters of the key count by
+/// their copied type and key, so a purged run leaves no stale count.
 const QUOTA_USAGE_SQL: &str = concat!(
     "WITH active AS ( \
          SELECT exec_id FROM harvest_executions \
@@ -22,7 +22,8 @@ const QUOTA_USAGE_SQL: &str = concat!(
      SELECT (SELECT COUNT(*) FROM active), \
             COALESCE((SELECT SUM(",
     crate::store::stored_bytes_sql!("e"),
-    ") FROM harvest_events e WHERE e.exec_id IN (SELECT exec_id FROM active)), 0)"
+    ") FROM harvest_events e WHERE e.exec_id IN (SELECT exec_id FROM active)), 0), \
+     (SELECT COUNT(*) FROM harvest_dead_letters WHERE workflow_name = ?1 AND quota_key = ?2)"
 );
 
 /// The usage of the quota key `key` of `workflow_name`, without the run
@@ -33,15 +34,15 @@ fn usage(
     workflow_name: &str,
     key: &str,
 ) -> SqliteResult<QuotaUsage> {
-    let (active_executions, history_bytes) = conn
+    let (active_executions, history_bytes, dead_letters) = conn
         .prepare_cached(QUOTA_USAGE_SQL)?
         .query_row(params![workflow_name, key, exec.to_string()], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     Ok(QuotaUsage {
         active_executions,
         history_bytes,
-        dead_letters: 0,
+        dead_letters,
     })
 }
 

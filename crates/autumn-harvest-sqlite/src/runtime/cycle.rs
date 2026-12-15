@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::HistoryCapReason;
-use crate::{composition, queue, store, worker};
+use crate::{composition, dead_letter, queue, store, worker};
 
 use super::SqliteRuntime;
 use super::admission;
@@ -19,6 +19,15 @@ use super::successor::Successor;
 use super::terminal::{
     CycleClock, CycleFailure, TerminalCycle, TerminalDrain, persist_terminal_pending_commands,
 };
+
+/// Whether a failure seal writes the dead letter of the run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeadLetter {
+    /// A history cap: the seal writes one row.
+    Write,
+    /// Any other failure: the seal writes none.
+    Skip,
+}
 
 impl SqliteRuntime {
     /// Run one decision cycle, and seal the run `FAILED` when the cycle meets an
@@ -276,7 +285,7 @@ impl SqliteRuntime {
         let error = reason.to_string();
         tracing::warn!(%exec, %error, "workflow history reached a hard cap; failing the run");
         let event = WorkflowEvent::workflow_failed(error.clone());
-        self.seal_failed(exec, &event, &error, now, closed_at)?;
+        self.seal_failed_with(exec, &event, &error, now, closed_at, DeadLetter::Write)?;
         Ok(RunState::Failed(error))
     }
 
@@ -307,6 +316,23 @@ impl SqliteRuntime {
         now: i64,
         closed_at: i64,
     ) -> SqliteResult<()> {
+        self.seal_failed_with(exec, event, error, now, closed_at, DeadLetter::Skip)
+    }
+
+    /// [`seal_failed`](Self::seal_failed), and write the dead letter of the
+    /// run in the same transaction when `dead_letter` says so.
+    ///
+    /// A history cap writes one, as the Postgres worker does. The row and
+    /// `WorkflowFailed` then commit together, so neither exists alone.
+    fn seal_failed_with(
+        &mut self,
+        exec: ExecutionId,
+        event: &WorkflowEvent,
+        error: &str,
+        now: i64,
+        closed_at: i64,
+        dead_letter: DeadLetter,
+    ) -> SqliteResult<()> {
         let tx = self.conn.transaction()?;
         // The failed cycle replayed the staged signals, and its transaction
         // rolled back. A new plan at the same `now` gives the same events, so
@@ -321,6 +347,9 @@ impl SqliteRuntime {
         worker::SignalIngest::plan(&tx, exec, now, budget)?.apply(&tx, exec)?;
         store::append_event(&tx, exec, event)?;
         store::set_failed(&tx, exec, error)?;
+        if dead_letter == DeadLetter::Write {
+            dead_letter::write_for_run(&tx, exec, error, jiff::Timestamp::now().as_microsecond())?;
+        }
         // The cycle's own cleanup, such as a race's loser cancellation, rolled
         // back with the cycle. Retention removes only whole runs, once they
         // age out (issue #2031). So remove the work no one can use any more
