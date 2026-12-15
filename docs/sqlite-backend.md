@@ -1357,6 +1357,27 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
 - The purge frees pages for reuse, so the file stops growing. It does not
   shrink. Run `VACUUM` to shrink it.
 
+**The summary tier.** `PurgePolicy::summary` takes the core
+`SummaryPolicy`. A purge with it demotes each removed run into a row of
+`harvest_execution_summaries`, as on Postgres. The transaction of the
+delete writes the row, so a run never goes without its summary. The row
+keeps the identity, the state, the start and close times, the duration, the
+search attributes and the parent of the run. A policy that captures the
+payload also keeps the result and the error, under the core byte caps. An
+offloaded result becomes the `offloaded` marker. A dry run writes no row.
+`PurgeReport::summarized` counts the rows.
+
+- `purge_expired_summaries` removes the rows that closed before the summary
+  age, and records `harvest.retention.summary_deleted` for each type. An
+  unbounded policy keeps every row.
+- `SqliteReader::list_summaries` lists the rows with the Postgres
+  `SummaryQuery`: the filters, the order and the keyset cursor.
+- A file has one residence, so a row has no residence history. Postgres
+  keeps one for a run that a shard rebalance moved.
+- The row copies the run row, which holds plain values on this backend. So
+  a captured result is plain too. The Postgres row copies the encoded
+  column of its run.
+
 **Triage tags and legal holds.** `annotate_workflow` sets, changes or
 clears the `owner`, `severity` and note of a run. It takes the shared
 `TriagePatch` and its merge rule, so the outcome names the same changed
@@ -1390,7 +1411,10 @@ and the cost ledger rows. It also tombstones the activity inputs of the task
 rows and the outputs of the attempt rows, which Postgres does not keep. A run
 that is not terminal, or that is under an active legal hold, is refused with
 the Postgres text. The cascade erases each terminal child. A child that is not
-terminal, or under an active hold, is a skip, not a failure. One transaction
+terminal, or under an active hold, is a skip, not a failure. A run that only
+a summary keeps is erased too, as on Postgres. The erasure tombstones the
+result and the search attributes of the summary, and keeps the error. The
+cascade reaches a summarized child. One transaction
 holds every gate read and every scrub. `POST /workflows/{id}/erase-payloads`
 serves it on the plugin. The erasure hooks of the core take a Postgres
 connection, so this backend runs none.
@@ -2413,7 +2437,7 @@ implementation does not ship. The silent gaps follow the list.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
-- The synthetic canary, its routes and the summary tier: #2946.
+- The synthetic canary and its routes: #2946.
 - Tenants, workflow audit rows and the agent options: #2947.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.

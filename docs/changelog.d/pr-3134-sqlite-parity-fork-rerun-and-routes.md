@@ -319,3 +319,15 @@ Postgres formatter. Describe returns `sla`, `sla_deadline_at`,
 queue, so a scrape never reads the finished tasks. Tests: `engine_metrics`
 in the SQLite suite, and `observability_parity` in the SQLite plugin
 suite.
+
+**The retention summary tier on SQLite (issue #2946).** The SQLite plugin
+used to refuse `RetentionConfig::summary`. Now a purge with a summary policy
+demotes each removed run into a `harvest_execution_summaries` row, in the
+transaction of the delete, with the core payload caps. Each pass then
+removes the rows past the summary age and records
+`harvest.retention.summary_deleted`. `GET /admin/retention` reports
+`summarized_count`, and `GET /workflows/summaries` serves the rows with the
+Postgres filters, order and keyset cursor. An erasure of a summarized run
+tombstones its summary, and the cascade reaches a summarized child. An old
+Harvest file gains the table on open. Tests: `retention_summary` in the
+SQLite suite, and `summary_parity` in the SQLite plugin suite.

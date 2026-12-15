@@ -915,7 +915,9 @@
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
 //! its window, with all its rows. It keeps every live run, and each run under
-//! an active legal hold. [`SqliteRuntime::set_legal_hold`] places a hold, and
+//! an active legal hold. A [`PurgePolicy`] with a summary policy demotes each
+//! removed run into a summary row, as on Postgres.
+//! [`SqliteReader::list_summaries`] lists those rows. [`SqliteRuntime::set_legal_hold`] places a hold, and
 //! [`SqliteRuntime::annotate_workflow`] sets the triage tags of a run. Neither
 //! appends an event.
 //!
@@ -926,7 +928,7 @@
 //!
 //! [`SqliteRuntime::erase_workflow_payloads`] is the sanctioned writer. It
 //! tombstones the payloads of a terminal run and of its terminal children,
-//! as the Postgres erasure does. A run under an active legal hold is
+//! as the Postgres erasure does. It also scrubs the summary of a purged run. A run under an active legal hold is
 //! refused.
 //!
 //! # The agent cost ledger (issue #2275)
