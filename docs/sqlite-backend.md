@@ -1750,9 +1750,42 @@ codec. A copied event keeps its stored bytes.
 `timed_history` and `stored_replay_input` return each envelope as the file
 holds it, as the Postgres operator reads do.
 
-The run columns hold plain values. `encode_payload_columns`, a payload
-store, erasure and key rotation are not ported yet. See
+The run columns hold plain values. `encode_payload_columns`, erasure and
+key rotation are not ported yet. See
 [Gaps and follow-ups](#12-gaps-and-follow-ups).
+
+### Payload store and the fan-out result writer
+
+`SqliteRuntime::set_payload_offloader` installs the `PayloadStore` of the
+app, behind its `PayloadOffloader`. A fan-out with
+`FanOutOptions::with_result_writer(true)` then stores each result in the
+store, as on Postgres. The blob holds the result under the payload codecs.
+`ActivityCompleted.output` records a small reference, and one
+`harvest_payload_refs` row commits with that event. So each item adds the
+same few bytes to the history, whatever its result size. A stored result
+skips the result cap.
+
+- A fan-out with the writer and no store fails the run with the Postgres
+  configuration error.
+- A writer task on a runtime with no store records its value inline. A
+  value that holds the reserved key `_harvest_stored_result` then fails
+  with `ReservedResultKey`, as on Postgres.
+- A failed upload is a retryable failure of the attempt. Postgres leaves
+  that claim to its lease. This backend has no lease scanner.
+- A purge removes the reference rows of its runs. `PurgeReport::released_blobs`
+  names each blob that no run references after it, and
+  `SqliteRuntime::release_blobs` deletes them. `purge_terminal` keeps them
+  for the orphan sweep.
+- A fork and a reset take their own reference to each stored result that
+  they copy, as on Postgres.
+- `SqliteRuntime::sweep_orphaned_blobs` deletes a blob that no run
+  references, after the grace period. It needs a store that lists.
+  `run_orphan_sweep_pass` is the pass of a retention loop, with the grace of
+  `RetentionConfig::payload_orphan_grace_secs`.
+
+The store holds writer results only. This backend does not move an
+over-threshold payload out of line, so the offload threshold has no effect
+and the input caps still apply. That gap is #2945.
 
 ---
 
@@ -2237,8 +2270,8 @@ implementation does not ship. The silent gaps follow the list.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.
-- A payload store, the codec column encoding, the fan-out result writer,
-  erasure and key rotation: #2945.
+- The offload of an over-threshold payload to the payload store, the codec
+  column encoding, erasure and key rotation: #2945.
 - The SLA scanner and the observability options: #2946.
 - Tenants, workflow audit rows and the agent options: #2947.
 - Queues, several workers and several processes on one database,
@@ -2253,7 +2286,8 @@ Postgres applies the jitter of a retry policy, and this backend waits the
 base delay. `GET /admin/usage` reads `0` for each activity metric, because
 a history here holds no `ActivityStarted` event. `GET /admin/preflight` runs
 a subset of the Postgres checks. These gaps have no child issue yet, so they
-cite the epic.
+cite the epic. The offload threshold of a payload store is accepted and
+ignored too. The store holds fan-out writer results only (#2945).
 
 ### The parity guard (issue #2942)
 

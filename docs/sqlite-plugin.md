@@ -725,8 +725,8 @@ steps. One file is one shard, so each body names shard `0`.
 - `GET /admin/config` reports the configuration that the plugin started
   with. The payload caps and the usage limits come from the builder, as on
   Postgres. `tls.stored` is `null`, because this backend stores no TLS
-  policy. This backend enforces no payload cap and has no payload store, so
-  those fields report the configuration only.
+  policy. This backend enforces no payload cap and offloads no payload by
+  size, so those fields report the configuration only.
 - `GET /admin/overrides` lists the schedule overrides. This backend has no
   run default or activity default override, so those lists are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
@@ -766,6 +766,16 @@ an admin gets the stored envelopes.
 
 The run columns hold plain values on this backend. So the result and stack
 reads decode nothing. Column encoding is not ported yet
+([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+
+### Payload store
+
+The plugin opens each SQLite file with the `PayloadStore` of the builder.
+A fan-out with the result writer then stores each result in it, as on
+Postgres, and the history records a small reference. Retention deletes
+the blobs of the runs it purges, and `payload_orphan_grace_secs` sweeps
+the orphaned blobs. This backend offloads no other payload by size, so
+the offload threshold has no effect here
 ([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
 
 ### Update-with-start
@@ -1074,7 +1084,8 @@ control Harvest gets the code schedules.
 | `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs |
 | `tick_interval_secs` | the interval of the pass. The first pass runs at boot |
 | `audit_retention_days` | honoured by the token and audit store |
-| `tenant_overrides`, `summary`, `payload_orphan_grace_secs` | refused at build: SQLite has no run tenant, no summary table and no payload store |
+| `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass |
+| `tenant_overrides`, `summary` | refused at build: SQLite has no run tenant and no summary table |
 
 The other fields tune Postgres machinery, such as partitions and the
 task-queue janitor. They change nothing here.
@@ -1082,7 +1093,8 @@ task-queue janitor. They change nothing here.
 - **One writer.** The pass runs on the driver in steps of eight batches of
   256 runs. The driver yields between steps, so a large backlog never holds
   it for long. A pass removes the events, tasks, timers, signals, attempts,
-  ledger rows, logs and row of each run.
+  ledger rows, logs, blob references and row of each run. Each step then
+  deletes the blobs that no run references any more.
 - **`GET /admin/retention`** answers the Postgres `RetentionStatus`, with
   one shard: `deleted_count`, `candidate_count`, `deleted_by_workflow` and
   `last_error` of the last finished pass. A dry run counts its would-be
@@ -1291,7 +1303,7 @@ no-op would let an app believe a protection or a feature is on.
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 | `agent_overlay_store`, `cost_deferrable_activities`, `WorkerConfig::with_cost_hold` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
 | `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |
-| `RetentionConfig::tenant_overrides`, `summary`, `payload_orphan_grace_secs` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947), [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) and [#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945): see [Retention](#retention) |
+| `RetentionConfig::tenant_overrides`, `summary` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) and [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946): see [Retention](#retention) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |

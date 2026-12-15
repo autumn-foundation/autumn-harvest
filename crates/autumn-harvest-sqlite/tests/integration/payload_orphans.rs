@@ -380,7 +380,8 @@ async fn a_grace_out_of_range_turns_the_retention_pass_off() {
     assert!(state.is_disabled());
     assert_eq!(store.keys(), ["old"]);
 
-    let mut bare = SqliteRuntime::open(&path).unwrap();
+    let (_bare_dir, bare_path) = temp_db();
+    let mut bare = SqliteRuntime::open(&bare_path).unwrap();
     let mut state = OrphanSweepState::default();
     bare.run_orphan_sweep_pass(&grace_config(Some(GRACE.as_secs())), &mut state, &shutdown)
         .await;

@@ -71,14 +71,38 @@ impl SqliteRuntime {
     }
 
     /// One pass of the orphan sweep of a retention loop.
-    #[allow(clippy::unused_async)]
+    ///
+    /// This is the pass that the Postgres retention loop runs on each tick.
+    /// It reads the grace of `config`, at most a bounded count of pages, and
+    /// resumes at the cursor of `state`. No grace skips the pass. A missing
+    /// store, a store that cannot list and a grace out of range each turn it
+    /// off in `state`, with one log line. The metrics of the runtime record
+    /// the outcome.
     pub async fn run_orphan_sweep_pass(
         &mut self,
         config: &RetentionConfig,
         state: &mut OrphanSweepState,
         shutdown: &CancellationToken,
     ) {
-        let _ = (config, state, shutdown);
+        let offloader = self.payload_offloader.clone();
+        let metrics = Arc::clone(&self.metrics);
+        // A unique borrow keeps the future `Send`, as in the direct sweep.
+        let conn = &mut self.conn;
+        let referenced = move |keys: Vec<String>| {
+            std::future::ready(
+                payload_refs::referenced_keys(conn, &keys)
+                    .map_err(|error| HarvestError::Database(error.to_string())),
+            )
+        };
+        autumn_harvest::payload_orphans::run_orphan_sweep_pass(
+            referenced,
+            config,
+            offloader.as_deref(),
+            state,
+            metrics.as_ref(),
+            shutdown,
+        )
+        .await;
     }
 
     /// Delete the released blobs of a purge from the store.

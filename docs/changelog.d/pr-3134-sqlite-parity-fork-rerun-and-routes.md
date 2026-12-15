@@ -213,3 +213,17 @@ the full history export and the replay diagnosis decode under the Postgres
 gate and write a `payload.decode_read` audit row. The run columns still
 hold plain values. Tests: `payload_codec` in the SQLite suite and
 `payload_codec_parity` in the SQLite plugin suite.
+
+**Payload store and the fan-out result writer on SQLite (issue #2945).**
+`SqliteRuntime::set_payload_offloader` installs the `PayloadStore` of the
+app, and the SQLite plugin passes the store of the builder. A fan-out with
+`with_result_writer(true)` stores each result in the store under the
+payload codecs, and history records a reference with one
+`harvest_payload_refs` row, as on Postgres. A purge removes the reference
+rows and deletes each blob that no run still names. A fork and a reset
+share the blobs that their copied history names. The orphan sweep runs on
+the shared core body, and the plugin accepts
+`RetentionConfig::payload_orphan_grace_secs`. One gap remains: SQLite does
+not move an over-threshold payload out of line, so the offload threshold
+has no effect. Tests: `payload_store` and `payload_orphans` in the SQLite
+suite, and the driver tests of the SQLite plugin.

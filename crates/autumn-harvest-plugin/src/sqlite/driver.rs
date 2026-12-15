@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::context::SharedState;
 use autumn_harvest::info::{ActivityInfo, WorkflowInfo};
+use autumn_harvest::payload_orphans::OrphanSweepState;
 use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
@@ -195,7 +196,6 @@ pub struct Registry {
     pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The payload store of the builder, behind its offloader. The fan-out
     /// result writer stores each result in it, as on Postgres.
-    #[allow(dead_code)]
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
 }
 
@@ -251,6 +251,8 @@ pub struct Retention {
     pass: Mutex<Option<(Instant, RetentionTickResult)>>,
     /// Set by run-now. The driver takes it on its next turn.
     requested: AtomicBool,
+    /// Where the orphan sweep stopped, and whether it is off.
+    orphans: Mutex<OrphanSweepState>,
 }
 
 impl Retention {
@@ -266,6 +268,7 @@ impl Retention {
             }),
             pass: Mutex::new(None),
             requested: AtomicBool::new(false),
+            orphans: Mutex::new(OrphanSweepState::default()),
         }
     }
 
@@ -296,8 +299,11 @@ impl Retention {
     }
 
     /// Whether the driver runs a pass on its own.
+    ///
+    /// An orphan grace alone makes it periodic. The Postgres loop sweeps the
+    /// orphaned blobs on each tick, with or without a history age.
     const fn periodic(&self) -> bool {
-        self.policy.is_some()
+        self.policy.is_some() || self.config.payload_orphan_sweep_active()
     }
 
     /// Run one step of the pass. Returns `true` while more remains.
@@ -305,8 +311,11 @@ impl Retention {
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
     /// step only, so its count is a lower bound on a large backlog.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    async fn step(&self, runtime: &mut SqliteRuntime) -> bool {
+    ///
+    /// Each step deletes the blobs that its purge released, as the Postgres
+    /// pass does after each delete. The last step of a pass then runs the
+    /// orphan sweep. `stop` ends the sweep between pages.
+    async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> bool {
         let (started, mut tick) = self
             .pass
             .lock()
@@ -325,6 +334,7 @@ impl Retention {
             None => false,
             Some(policy) => match runtime.purge_with(policy) {
                 Ok(report) => {
+                    release(runtime, &report.released_blobs).await;
                     let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
                     tick.candidate_count = tick.candidate_count.saturating_add(removed);
                     tick.deleted_count = tick.deleted_count.saturating_add(removed);
@@ -340,6 +350,9 @@ impl Retention {
                 }
             },
         };
+        if !more {
+            self.sweep_orphans(runtime, stop).await;
+        }
         tick.duration_ms = started.elapsed().as_millis();
         if more {
             *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
@@ -350,6 +363,34 @@ impl Retention {
             };
         }
         more
+    }
+}
+
+impl Retention {
+    /// Run one pass of the orphan sweep with the grace of the config.
+    ///
+    /// The state leaves its lock for the pass, so no guard lives across an
+    /// await. Only the driver task runs a step, so no other pass reads it.
+    async fn sweep_orphans(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) {
+        let mut state =
+            std::mem::take(&mut *self.orphans.lock().unwrap_or_else(PoisonError::into_inner));
+        runtime
+            .run_orphan_sweep_pass(&self.config, &mut state, stop)
+            .await;
+        *self.orphans.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+}
+
+/// Delete the blobs that a purge step released from the store.
+///
+/// A failed read only leaks storage, as a failed delete does. The orphan
+/// sweep deletes those blobs later.
+async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
+    if blobs.is_empty() {
+        return;
+    }
+    if let Err(error) = runtime.release_blobs(blobs).await {
+        tracing::warn!(%error, "harvest-sqlite retention left its released blobs in the store");
     }
 }
 
@@ -661,6 +702,7 @@ impl Driver {
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
+        runtime.set_payload_offloader(registry.payload_offloader.clone());
         Ok(runtime)
     }
 
@@ -839,7 +881,7 @@ async fn drive_loop(
     loop {
         if purging || next_purge.is_some_and(|at| Instant::now() >= at) || retention.take_request()
         {
-            purging = retention.step(runtime).await;
+            purging = retention.step(runtime, stop).await;
             if !purging {
                 next_purge = retention
                     .periodic()
@@ -1648,7 +1690,9 @@ mod tests {
         let retention = Retention::new(&registry.retention);
         assert!(retention.periodic(), "the sweep runs on the interval");
         assert!(
-            !retention.step(&mut runtime).await,
+            !retention
+                .step(&mut runtime, &CancellationToken::new())
+                .await,
             "one step ends the pass"
         );
         assert_eq!(store.keys(), ["young"]);
