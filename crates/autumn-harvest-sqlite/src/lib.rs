@@ -1056,7 +1056,7 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
-pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
+pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,

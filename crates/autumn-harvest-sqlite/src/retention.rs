@@ -126,6 +126,9 @@ pub struct PurgePolicy {
     pub max_batches: Option<u32>,
     /// The summary tier. `None` removes a run with no trace.
     pub summary: Option<SummaryPolicy>,
+    /// Where a call starts. `None` starts at the oldest run of the first
+    /// scope.
+    pub resume_from: Option<PurgeCursor>,
 }
 
 impl PurgePolicy {
@@ -173,7 +176,30 @@ impl PurgePolicy {
         self.max_batches = Some(batches);
         self
     }
+
+    /// Start the call at `cursor`, the [`PurgeReport::next_cursor`] of the
+    /// call before. `None` starts at the oldest run.
+    #[must_use]
+    pub fn resume_from(mut self, cursor: Option<PurgeCursor>) -> Self {
+        self.resume_from = cursor;
+        self
+    }
 }
+
+/// Where a bounded call stopped: one scope of the pass and one position in
+/// it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PurgeCursor {
+    /// The type of an override pass, or `None` for the global pass.
+    scope: Option<String>,
+    /// The close time of the last run read, in epoch microseconds.
+    closed_at: i64,
+    /// The id of the last run read.
+    exec_id: Value,
+}
+
+// SQLite stores no NaN, so no stored id breaks the equality.
+impl Eq for PurgeCursor {}
 
 /// What one retention pass removed, or would remove in a dry run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -193,6 +219,9 @@ pub struct PurgeReport {
     /// [`SqliteRuntime::release_blobs`](crate::SqliteRuntime::release_blobs)
     /// deletes them from the store. A dry run names none.
     pub released_blobs: Vec<String>,
+    /// Where the next call starts, when [`complete`](Self::complete) is
+    /// `false`.
+    pub next_cursor: Option<PurgeCursor>,
 }
 
 /// The runs of one scoped pass.

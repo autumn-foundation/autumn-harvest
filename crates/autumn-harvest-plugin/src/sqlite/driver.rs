@@ -1810,6 +1810,76 @@ mod tests {
         assert_eq!(store.keys(), ["young"]);
     }
 
+    /// Ends at once.
+    #[workflow]
+    async fn done(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        let _ = ctx;
+        Ok(n)
+    }
+
+    /// A completed run of `done` that an open recorded fork reads.
+    async fn pinned_run(runtime: &mut SqliteRuntime, n: i64) -> ExecutionId {
+        let source = runtime
+            .start_workflow("done", serde_json::json!(n))
+            .unwrap();
+        runtime.run_until_blocked(source).await.unwrap();
+        let request = autumn_harvest::fork_plan::WorkflowForkRequest {
+            reason: "what-if".to_owned(),
+            operator_id: "tester".to_owned(),
+            ..autumn_harvest::fork_plan::WorkflowForkRequest::default()
+        };
+        runtime.fork(source, request).unwrap();
+        source
+    }
+
+    /// Runs steps until a pass ends. Returns the number of steps.
+    async fn steps_of_one_pass(retention: &Retention, runtime: &mut SqliteRuntime) -> u32 {
+        let mut steps = 1;
+        while retention.step(runtime, &CancellationToken::new()).await {
+            steps += 1;
+            assert!(steps <= 4, "the pass ends past the pinned runs");
+        }
+        steps
+    }
+
+    /// More pinned runs than one step reads do not hold the driver in its
+    /// purge loop. Each step starts where the step before stopped.
+    #[tokio::test]
+    async fn a_retention_pass_moves_past_pinned_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![done_info()],
+            retention: RetentionConfig {
+                max_age_secs: Some(0),
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let mut retention = Retention::new(&registry.retention);
+        retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
+        let total = i64::from(autumn_harvest_sqlite::PURGE_BATCH) + 1;
+        for n in 0..total {
+            pinned_run(&mut runtime, n).await;
+        }
+        let free = runtime
+            .start_workflow("done", serde_json::json!(-1))
+            .unwrap();
+        runtime.run_until_blocked(free).await.unwrap();
+
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 1);
+        assert!(matches!(
+            runtime.describe(free),
+            Err(SqliteError::ExecutionNotFound(_))
+        ));
+
+        // Only pinned runs are left. A new pass still ends.
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 0);
+    }
+
     /// A tenant file of a fleet app runs no orphan sweep. The control file
     /// sweeps the shared store for every file, so an orphan grace alone does
     /// not make a tenant pass periodic.
