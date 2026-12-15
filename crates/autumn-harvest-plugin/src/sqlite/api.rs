@@ -1936,34 +1936,9 @@ pub(super) async fn update(
         .await
     {
         Ok(routed) => routed,
-        Err(HarvestSqliteError::Sqlite(SqliteError::UpdateRejected { reason, .. })) => {
-            return Ok((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": "update rejected by validator", "reason": reason })),
-            )
-                .into_response());
-        }
-        // Postgres admits an update with no handler, and its replay fails it.
-        // This backend writes no event, but the answer is the same.
-        Err(HarvestSqliteError::Sqlite(SqliteError::UpdateHandlerNotFound { name, .. })) => {
-            return Ok((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "update_id": autumn_harvest::UpdateId::new().to_string(),
-                    "error": format!("update handler '{name}' not found"),
-                })),
-            )
-                .into_response());
-        }
-        Err(HarvestSqliteError::Sqlite(error @ SqliteError::UpdateTimedOut { .. })) => {
-            return Ok((
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(json!({
-                    "update_id": autumn_harvest::UpdateId::new().to_string(),
-                    "message": error.to_string(),
-                })),
-            )
-                .into_response());
+        Err(HarvestSqliteError::Sqlite(error)) => {
+            return Ok(update_refusal(error, autumn_harvest::UpdateId::new())
+                .unwrap_or_else(|error| write_error(HarvestSqliteError::Sqlite(error))));
         }
         Err(error) => return Ok(write_error(error)),
     };
@@ -1980,6 +1955,38 @@ pub(super) async fn update(
         )
             .into_response(),
     })
+}
+
+/// The Postgres answer of a refused update, or the error back when it is
+/// not an update refusal. The update and update-with-start routes share it.
+pub(super) fn update_refusal(
+    error: SqliteError,
+    update_id: autumn_harvest::UpdateId,
+) -> Result<Response, SqliteError> {
+    let response = match error {
+        SqliteError::UpdateRejected { reason, .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "update rejected by validator", "reason": reason })),
+        ),
+        // Postgres admits an update with no handler, and its replay fails it.
+        // This backend writes no event, but the answer is the same.
+        SqliteError::UpdateHandlerNotFound { name, .. } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "update_id": update_id.to_string(),
+                "error": format!("update handler '{name}' not found"),
+            })),
+        ),
+        error @ SqliteError::UpdateTimedOut { .. } => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "update_id": update_id.to_string(),
+                "message": error.to_string(),
+            })),
+        ),
+        other => return Err(other),
+    };
+    Ok(response.into_response())
 }
 
 #[cfg(test)]
