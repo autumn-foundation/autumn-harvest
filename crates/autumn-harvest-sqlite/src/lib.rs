@@ -327,7 +327,8 @@
 //! - the rest of the management API (#2941).
 //!
 //! Schedules, retention and worker sessions run here. See
-//! [`SqliteRuntime::set_worker_id`].
+//! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See
+//! [`audit_export`].
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!
@@ -977,6 +978,7 @@ mod agent_policy_log;
 mod agent_store;
 #[doc(hidden)]
 pub mod append_only;
+pub mod audit_export;
 mod auth;
 mod batch;
 mod calendar;
@@ -1044,7 +1046,7 @@ pub use crate::agent_policy_log::SqlitePolicyLog;
 pub use crate::agent_store::SqliteAgentStoreDb;
 pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
-    StoredToken,
+    StoredToken, insert_audit_row,
 };
 pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::DeadLetter;
@@ -1105,6 +1107,9 @@ pub use crate::visibility::{
 pub use crate::workflow_log::{
     LogFilter, LogLine, WORKFLOW_LOG_TRUNCATION_MESSAGE, WORKFLOW_LOG_TRUNCATION_SEQ,
 };
+/// The connection that [`SqliteAuthStore::write_tx`] hands its closure. A
+/// route that pairs a change with its audit row names it (issue #953).
+pub use rusqlite::Connection;
 // The depth cap is shared with the Postgres backend (issue #2225).
 #[doc(inline)]
 pub use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE};
