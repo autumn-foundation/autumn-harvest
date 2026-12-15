@@ -212,7 +212,11 @@ impl Fixture {
             restore_missing,
             Arc::new(SystemClock),
         );
-        assert!(self.fleet.install_replication(Arc::new(replication)).is_ok());
+        assert!(
+            self.fleet
+                .install_replication(Arc::new(replication))
+                .is_ok()
+        );
     }
 
     /// Open the Harvest file of `tenant` as its driver does.
@@ -415,7 +419,11 @@ async fn a_fleet_that_restores_missing_tenants_deletes_no_blob() {
 
     let mut control = Driver::open(&fx.control, &fx.registry).expect("open control");
     sweep_pass(&mut control, &fx.registry).await;
-    assert_eq!(fx.store.keys(), ["orphan"], "a restorable tenant can need it");
+    assert_eq!(
+        fx.store.keys(),
+        ["orphan"],
+        "a restorable tenant can need it"
+    );
     fx.fleet.close_all().await;
 }
 

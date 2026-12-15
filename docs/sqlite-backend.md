@@ -1826,7 +1826,9 @@ that shares the store, open or closed.
 - A scope that can never name every file returns
   `PayloadScopeError::Incomplete`. The sweep and the release delete then
   stay off, and the runtime logs it once. The leaked blobs wait for a
-  complete scope.
+  complete scope. The plugin fleet scope is incomplete with ownership, and
+  with `restore_missing` replication. A tenant file can then be on another
+  host, or only in its replica.
 - With no scope, a runtime checks its own file only. So give a store to
   one file only, or set a scope that names every file. A reference in a
   file that the scope does not name is invisible, and the sweep deletes

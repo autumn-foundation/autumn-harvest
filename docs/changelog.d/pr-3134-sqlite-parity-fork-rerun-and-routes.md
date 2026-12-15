@@ -252,7 +252,9 @@ own file, so one tenant could delete the live results of another. A
 delete now checks the control file and the Harvest file of each tenant
 database on disk, open or closed, as Postgres checks each shard. A file
 that cannot be read deletes nothing. A fleet with ownership cannot read
-the files of other hosts, so it deletes no blob and logs it once. The new
+the files of other hosts, so it deletes no blob and logs it once. A
+fleet with `restore_missing` replication does the same, because a tenant
+can exist only in its replica until its next open. The new
 `PayloadRefScope` of a runtime names the sharing files, and the control
 file runs the orphan sweep for the whole fleet. A recorded fork now also
 takes its own reference to each stored result that its record serves, in

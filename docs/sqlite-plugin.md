@@ -276,6 +276,9 @@ sequenceDiagram
   no purge release. Other hosts keep some tenant files, so a blob can
   have a reference that this host cannot read. See
   [Payload store](#payload-store).
+- With `restore_missing` replication, the payload store deletes no blob
+  either. A tenant can exist only in its replica until its next open, so
+  this disk does not show every reference.
 - A closed tenant runs no timer, retry or activity until the wake sweep
   opens it. An app with no control database runs no sweep: the next open
   resumes the runs, and the boot logs a warning.
@@ -792,7 +795,11 @@ none. A purge in a tenant still releases its blobs, with the same check.
 
 A fleet with ownership keeps some tenant files on other hosts. The plugin
 cannot read them, so the orphan sweep and the release delete are off, and
-the log says so once. Do not share the store with another app or
+the log says so once. A fleet with `restore_missing` replication is the
+same. A tenant can exist only in its replica, for example after a host
+replacement. Its Harvest file comes back at its next open, with its
+references. So the orphan sweep and the release delete are off there too.
+A replicated fleet without `restore_missing` keeps the sweep. Do not share the store with another app or
 deployment. Its references are invisible here.
 
 ### Update-with-start
