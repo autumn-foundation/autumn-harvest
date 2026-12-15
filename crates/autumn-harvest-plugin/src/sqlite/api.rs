@@ -23,6 +23,9 @@
 //!
 //! The schedule and retention admin routes are in `ops` (issue #2471).
 //!
+//! The admin read models are in `admin_reads` and `version_reads`. They call
+//! the pure report steps of the Postgres routes.
+//!
 //! With `sqlite_per_tenant`, `/tenants/{key}/..` serves the same routes on
 //! one fleet tenant (issue #2472). `{key}` is the app's routing key. The gate
 //! covers these routes too.

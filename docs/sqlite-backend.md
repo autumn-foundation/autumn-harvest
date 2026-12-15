@@ -2216,7 +2216,10 @@ activity's `default_queue` routing (#2948) are accepted and ignored. A workflow'
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the
-base delay. These three have no child issue yet, so they cite the epic.
+base delay. `GET /admin/usage` reads `0` for each activity metric, because
+a history here holds no `ActivityStarted` event. `GET /admin/preflight` runs
+a subset of the Postgres checks. These gaps have no child issue yet, so they
+cite the epic.
 
 ### The parity guard (issue #2942)
 
