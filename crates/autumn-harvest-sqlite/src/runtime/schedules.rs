@@ -260,6 +260,8 @@ impl SqliteRuntime {
     ///
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
     /// - [`SqliteError::UnknownWorkflow`]: the workflow is not registered.
+    /// - [`SqliteError::AdmissionBlocked`]: an admission gate matches the
+    ///   workflow. The call spends no slot of the run budget.
     /// - [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`]: a stored value
     ///   does not parse, or the write fails.
     pub fn trigger_schedule(
@@ -271,6 +273,7 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         let mut config = self.start_config(workflow_name, now)?;
         let cap = self.input_cap(workflow_name);
+        let owner = self.gate_owner(workflow_name);
         let tx = self.conn.transaction()?;
         let Some(manual) = schedule::load_manual(&tx, workflow_name)? else {
             return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
@@ -283,6 +286,9 @@ impl SqliteRuntime {
         }
         let workflow_id = schedule::manual_workflow_id(workflow_name, now);
         let policy = overlap.unwrap_or(manual.overlap_policy);
+        // The gate binds before the overlap check and before the trigger
+        // spends a slot of the run budget, as on Postgres.
+        admission::gate::check(&tx, workflow_name, owner)?;
         if policy == OverlapPolicy::Skip
             && schedule::active_runs(&tx, workflow_name, now)? >= manual.max_active_runs
         {
@@ -332,6 +338,7 @@ impl SqliteRuntime {
             fields: RunFields::default(),
             input_check: None,
             admission,
+            gated: false,
         };
         let outcome = start_in_tx(
             &tx,

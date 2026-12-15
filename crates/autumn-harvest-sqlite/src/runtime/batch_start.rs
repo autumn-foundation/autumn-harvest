@@ -150,6 +150,7 @@ fn start_item_in_tx(
             },
             input_check: None,
             admission: policy.map(|p| &p.admission),
+            gated: true,
         },
     )?;
     if outcome.created {

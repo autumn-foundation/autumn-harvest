@@ -23,7 +23,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         2948,
     ),
     ("DELETE /admin/build-routing/ramp/{queue_name}", 2948),
-    ("DELETE /admin/gates/{id}", 2941),
     (
         "DELETE /admin/queues/{queue_name}/fairness/{fairness_key}",
         2948,
@@ -38,7 +37,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/codec/rotation", 2945),
     ("GET /admin/completion-triggers", 2941),
     ("GET /admin/config", 2941),
-    ("GET /admin/gates", 2941),
     ("GET /admin/history/export-sample", 2941),
     ("GET /admin/history/exports", 2941),
     ("GET /admin/metrics", 2946),
@@ -97,7 +95,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("POST /admin/build-routing/ramp", 2948),
     ("POST /admin/build-routing/retire", 2948),
     ("POST /admin/completion-triggers", 2941),
-    ("POST /admin/gates", 2941),
     (
         "POST /admin/queues/{queue_name}/fairness/{fairness_key}",
         2948,

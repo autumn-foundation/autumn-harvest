@@ -10,6 +10,7 @@
 
 mod admit;
 mod deferred;
+pub(super) mod gate;
 mod quota;
 pub mod status;
 mod throttle;
@@ -33,6 +34,7 @@ use super::outcome::StartOutcome;
 pub(in crate::runtime) use admit::{
     SlotGate, SlotRun, gate_slot, give_back_slot, is_throttled, slot_is_held,
 };
+pub use gate::producer_contract;
 pub(in crate::runtime) use quota::enforce_history_bytes;
 pub use quota::llm_budget;
 pub use status::{
@@ -58,6 +60,8 @@ pub(super) struct AdmissionPolicy {
     pub(super) batch: Option<BatchPolicy>,
     /// The start throttle.
     pub(super) throttle: Option<ThrottlePolicy>,
+    /// The team owner of the type. An `owner` admission gate matches it.
+    pub(super) owner: Option<&'static str>,
 }
 
 impl AdmissionPolicy {
@@ -70,6 +74,7 @@ impl AdmissionPolicy {
             debounce: info.debounce,
             batch: info.batch.clone(),
             throttle: info.throttle,
+            owner: info.owner,
         }
     }
 

@@ -9,6 +9,7 @@
 mod batch;
 mod concurrency;
 mod debounce;
+mod gates;
 mod llm_budget;
 mod max_input;
 mod quota;

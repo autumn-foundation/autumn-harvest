@@ -218,6 +218,7 @@ pub(super) fn start_retry(
             fields: RunFields::default(),
             input_check: None,
             admission: None,
+            gated: false,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search

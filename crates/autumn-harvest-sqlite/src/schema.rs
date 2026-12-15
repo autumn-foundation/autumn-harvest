@@ -788,6 +788,26 @@ CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_status
     ON harvest_batch_jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_created_at
     ON harvest_batch_jobs (created_at);
+
+-- An operator admission gate, as on Postgres. Each start producer reads the
+-- active gates in its start transaction and refuses a matching new run. A
+-- lift sets `lifted_at`, so the row stays as an audit of the gate. The times
+-- hold epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_admission_gates (
+    id          TEXT    PRIMARY KEY,
+    scope_kind  TEXT    NOT NULL,   -- `fleet`, `workflow_name`, `queue`, `shard_id` or `owner`.
+    scope_value TEXT,               -- NULL for a `fleet` gate.
+    reason      TEXT    NOT NULL,
+    message     TEXT,
+    created_at  INTEGER NOT NULL,
+    created_by  TEXT    NOT NULL,
+    expires_at  INTEGER,            -- NULL = no expiry.
+    lifted_at   INTEGER,            -- NULL = not lifted.
+    lifted_by   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_admission_gates_open
+    ON harvest_admission_gates (created_at) WHERE lifted_at IS NULL;
 "
 );
 
@@ -918,6 +938,8 @@ use crate::error::SqliteResult;
 ///   registration columns of `harvest_rate_limit_buckets`, and the last four
 ///   of them on `harvest_start_throttle_buckets`. Each is nullable, so an old
 ///   row has no override and no operator baseline.
+/// - **admission gates** — the `harvest_admission_gates` table and its
+///   index. Both are new, so the base [`SCHEMA`] adds them to an older file.
 ///
 /// # Errors
 ///

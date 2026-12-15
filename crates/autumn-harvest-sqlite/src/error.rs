@@ -422,6 +422,29 @@ pub enum SqliteError {
     #[error("invalid admission: {0}")]
     InvalidAdmission(String),
 
+    /// An active admission gate matches a start that would create a run.
+    ///
+    /// The text is the text of the Postgres `HarvestError::AdmissionBlocked`.
+    /// The refused start writes no run and no event.
+    #[error("admission blocked by gate {gate_id}: {reason}")]
+    AdmissionBlocked {
+        /// The id of the gate that matched.
+        gate_id: uuid::Uuid,
+        /// The reason that the operator gave the gate.
+        reason: String,
+    },
+
+    /// A gate that cannot be created, such as one with an empty reason.
+    #[error("{0}")]
+    InvalidGate(String),
+
+    /// The active gates reach their cap, so no gate can be added.
+    #[error("cannot create admission gate: active gate limit of {limit} reached")]
+    GateLimitReached {
+        /// The cap: [`MAX_ACTIVE_GATES`](autumn_harvest::admission_gate::MAX_ACTIVE_GATES).
+        limit: usize,
+    },
+
     /// A start carrying the [`RejectDuplicate`](autumn_harvest::WorkflowIdReusePolicy::RejectDuplicate)
     /// reuse policy collided with an existing, non-sealed execution for the same
     /// `(workflow_name, workflow_id)` key (issue #1068).

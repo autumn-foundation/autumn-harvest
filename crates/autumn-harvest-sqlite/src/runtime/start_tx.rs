@@ -109,6 +109,13 @@ impl StartMatrix {
         input: Value,
         fresh: FreshRun<'_>,
     ) -> SqliteResult<StartOutcome> {
+        // An attach returns before this point, so only a new run meets the
+        // gate. A replace meets it after the seal of its prior. The caller
+        // then drops the transaction, so the prior stays live.
+        if fresh.gated {
+            let owner = fresh.admission.and_then(|policy| policy.owner);
+            super::admission::gate::check(conn, workflow_name, owner)?;
+        }
         if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
                 || AdmissionPolicy::default().input_cap(),
@@ -155,6 +162,10 @@ pub(super) struct FreshRun<'a> {
     /// The admission options of the type. The new run gets its keys, its
     /// quota check and its input cap from them.
     pub(super) admission: Option<&'a AdmissionPolicy>,
+    /// `true` when an admission gate can refuse the run. A producer that
+    /// checks the gate itself, or that relays a start admitted before,
+    /// sets `false`.
+    pub(super) gated: bool,
 }
 
 /// The run of one schedule slot.
@@ -188,6 +199,7 @@ pub(super) fn start_slot(
         fields: RunFields::default(),
         input_check: None,
         admission,
+        gated: false,
     };
     match start_in_tx(
         conn,

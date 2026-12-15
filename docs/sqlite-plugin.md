@@ -660,6 +660,8 @@ stores, so it can be a subset of the Postgres body.
 | `GET /admin/external-handoffs`, `GET /admin/external-handoffs/{token}` | `state`, `workflow_name`, `execution_id`, `activity_name`, `token`, `shard_id`, `due_before`, `updated_before`, `limit` |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
+| `GET /admin/gates` | the gates and the producer contract. See [Admission gates](#admission-gates) |
+| `POST /admin/gates`, `DELETE /admin/gates/{id}` | admin only. A create or a lift adds one audit row |
 | `GET /admin/circuits`, `GET /admin/circuits/{activity_name}` | admin only. See [Circuit and rate-limit routes](#circuit-and-rate-limit-routes) |
 | `POST /admin/circuits/{activity_name}/force-open`, `/force-close` | admin only. Each force adds one audit row |
 | `GET /admin/rate-limits`, `POST /admin/rate-limits/{key}` | admin only. The list holds the start throttle buckets too |
@@ -843,6 +845,29 @@ An override of a start throttle replaces the declared rate or burst of the
 static bucket of a type until its `ttl_secs` ends. The cap is one day, as on
 Postgres. A start, the fire pass and the wake read use it. A type with a key
 expression answers `409`, and a type with no throttle answers `404`.
+
+### Admission gates
+
+The gate routes answer the Postgres bodies, status codes and texts, and
+write the Postgres audit rows. The gates are rows of the Harvest file, so a
+gate binds each process on the file, and it survives a restart.
+
+- `GET /admin/gates` lists each gate that is not lifted, expired gates too.
+  Its `producers` block holds the Postgres contract entry of each start
+  producer of this backend. This backend has no completion trigger and no
+  transactional start, so the block leaves them out.
+- `POST /admin/gates` answers `201` with the gate. A blank reason is a
+  `400`, and a full cap is a `429`. Each refusal adds one failed audit row.
+- `DELETE /admin/gates/{id}` answers `{"lifted": true}`. A lift of an
+  unknown or lifted gate answers `{"lifted": false}` with no audit row.
+
+A run on this backend has the queue `default` and the shard 0, so a gate
+with another queue or shard never matches. A blocked start, signal-with-start,
+update-with-start, rerun or fork answers the Postgres `503` body with
+`gate_id` and `reason`. A blocked schedule trigger or DAG trigger answers
+`503` with the gate text and adds a failed audit row. A backfill fails
+each slot with the gate text. See
+[Admission gates](sqlite-backend.md#admission-gates) for each producer.
 
 ### Circuit and rate-limit routes
 

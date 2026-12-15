@@ -274,6 +274,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::batch::routes(flags))
         .merge(super::calendars::routes(flags))
         .merge(super::circuits::routes(flags))
+        .merge(super::gates::routes(flags))
         .merge(super::rate_limits::routes(flags))
         .merge(super::schedule_history::routes(flags))
         .merge(super::schedule_forecast::routes())
@@ -446,7 +447,12 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::InvalidPause(_)
         | SqliteError::InvalidBatch(_)
         | SqliteError::BuiltInCalendar(_)
+        | SqliteError::InvalidGate(_)
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
+        // A full gate cap is `429` on Postgres.
+        SqliteError::GateLimitReached { .. } => {
+            AutumnError::bad_request_msg(message).with_status(StatusCode::TOO_MANY_REQUESTS)
+        }
         // A route with no flat body answers a quota refusal with this 429
         // shape, as Postgres does.
         SqliteError::QuotaExceeded {
@@ -482,8 +488,11 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
             AutumnError::service_unavailable_msg(message).with_status(StatusCode::GATEWAY_TIMEOUT)
         }
         // A panicked query handler is an engine fault, and a storage error
-        // is safe to retry. Postgres answers both with `503`.
+        // is safe to retry. Postgres answers both with `503`. An admission
+        // gate refusal is the Postgres `503` of the manual and the DAG
+        // trigger, with the text of the core error.
         SqliteError::QueryPanicked { .. }
+        | SqliteError::AdmissionBlocked { .. }
         | SqliteError::DatabaseLocked { .. }
         | SqliteError::Sqlite(_)
         | SqliteError::TaskFailed { .. } => AutumnError::service_unavailable_msg(message),
@@ -1156,11 +1165,29 @@ pub(super) fn write_error(error: HarvestSqliteError) -> Response {
         HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(message)) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response();
         }
+        // An admission gate refusal is the Postgres `503` body of the start
+        // routes.
+        HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason }) => {
+            return admission_blocked(gate_id, &reason);
+        }
         other => return map_error(other).into_response(),
     };
     (
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": message, "violations": violations })),
+    )
+        .into_response()
+}
+
+/// The Postgres `503` body of a start that an admission gate refuses.
+pub(super) fn admission_blocked(gate_id: uuid::Uuid, reason: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "admission blocked",
+            "gate_id": gate_id.to_string(),
+            "reason": reason,
+        })),
     )
         .into_response()
 }

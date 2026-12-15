@@ -117,3 +117,21 @@ The Postgres routes have no tenant segment. Tests:
 `the_activity_routes_read_their_path_on_a_tenant`,
 `the_calendar_routes_read_their_path_on_a_tenant` and
 `the_schedule_routes_read_their_path_on_a_tenant` in `sqlite_plugin_fleet`.
+
+**Admission gates on SQLite (issue #2941).** The SQLite runtime stores
+operator admission gates in `harvest_admission_gates` of the Harvest
+file. `SqliteRuntime` gains `create_admission_gate`,
+`lift_admission_gate` and `admission_gates`, with the Postgres cap and
+reason check. Each start producer reads the active gates in its start
+transaction and matches them with the Postgres `check_admission`: the
+start paths, signal-with-start, update-with-start, batch start, rerun,
+fork, the schedule tick and drain, the manual trigger, the backfill, the
+DAG trigger and the debounce, batch and throttle admissions. A blocked
+start returns `SqliteError::AdmissionBlocked` and writes no run. An
+attach to a live run passes, except on the with-start routes, as on
+Postgres. A throttle fire under a gate holds its row 5 s and drops
+nothing. The outbox relay is exempt. The SQLite plugin serves
+`GET`, `POST /admin/gates` and `DELETE /admin/gates/{id}` with the
+Postgres bodies and audit rows, and answers a blocked start with the
+Postgres `503` body. Tests: `gate_parity` in the SQLite plugin suite and
+`admission::gates` in the SQLite suite.

@@ -433,6 +433,41 @@ The end of an override is a wake time for a bucket with a held start.
 `throttle_backlog`, `throttle_bucket`, `concurrency_usage` and
 `quota_usage`. The plugin serves them on the Postgres admin routes.
 
+### Admission gates
+
+An admission gate stops new runs during an incident, as on Postgres (issue
+#377). `create_admission_gate` adds a gate with a scope, a reason, an
+optional message and an optional expiry. `lift_admission_gate` ends it.
+`admission_gates` lists each gate that is not lifted, expired gates too.
+A lift of an unknown or lifted gate returns `false` and changes nothing.
+
+The gates are rows of the Harvest file, so a gate survives a reopen. Each
+start producer reads the active gates in its start transaction. The match
+is the Postgres `check_admission`. A run on this backend has the queue
+`default` and the shard 0. An `owner` gate matches the `owner` of the
+workflow type, or of the DAG. The expiry uses the wall clock. The cap is
+`MAX_ACTIVE_GATES` active gates, and a blank reason is refused.
+
+A blocked start returns `SqliteError::AdmissionBlocked` and writes no run.
+Each producer follows the Postgres contract:
+
+| Producer | Under a matching gate |
+| --- | --- |
+| `start_workflow`, `admit_start`, rerun, fork | Refused. An attach to a live run creates no run, so it passes. |
+| Signal-with-start, update-with-start | Refused, an attach too, as the Postgres routes check first. A replayed update-with-start passes. |
+| Debounce and event batch | Refused at admission. The later fire is exempt. |
+| Throttle | A fresh admission is refused. The fire holds the row 5 s and drops nothing. |
+| Batch start | The item is `Rejected`. An item that attaches passes. |
+| Schedule tick | The slot is skipped with an `admission_blocked` decision. The schedule moves to its next slot. A buffered drain waits. |
+| Manual trigger, DAG trigger | Refused before the run budget or the run limit. |
+| Backfill | Each slot fails with the gate text. |
+| `start_workflow_undeferred` (the outbox relay) | Exempt: the start was accepted before the gate. |
+
+A continue-as-new, a retry and a child admit no new start, so no gate
+applies. `admission_producer_contract` lists the producers of this
+backend with their Postgres status. The plugin serves the gates on
+`GET`, `POST /admin/gates` and `DELETE /admin/gates/{id}`.
+
 ---
 
 ## 7. The drive model

@@ -41,6 +41,7 @@ pub(crate) mod dags;
 mod driver;
 mod fleet;
 mod fork_rerun;
+mod gates;
 mod handle;
 mod handlers;
 #[cfg(feature = "mcp")]

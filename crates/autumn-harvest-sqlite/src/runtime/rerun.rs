@@ -235,6 +235,7 @@ impl SqliteRuntime {
                 },
                 input_check: None,
                 admission,
+                gated: true,
             },
         )?;
         let source_ref = exec.to_string();
