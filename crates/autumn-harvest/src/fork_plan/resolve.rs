@@ -793,6 +793,40 @@ fn unavailable(activity_id: ActivityExecId, name: &str, occurrence: u32) -> Work
     }
 }
 
+/// The blob key of the stored result that `event` records, or `None`.
+///
+/// A result writer records a reference in `ActivityCompleted.output`. A
+/// codec can hide it in the stored row, so the caller passes a decoded event.
+#[must_use]
+pub fn stored_result_key(event: &WorkflowEvent) -> Option<String> {
+    match event {
+        WorkflowEvent::ActivityCompleted { output, .. } => {
+            crate::fan_out::StoredResult::from_recorded_value(output).map(|stored| stored.key)
+        }
+        _ => None,
+    }
+}
+
+/// The failure that a recorded fork serves for a stored result whose blob
+/// no run references any more.
+///
+/// Retention can delete such a blob at any time, so the record cannot serve
+/// it. Both backends serve this event, so a fork fails in the same way.
+#[must_use]
+pub fn served_blob_unavailable(activity_id: ActivityExecId, key: &str) -> WorkflowEvent {
+    WorkflowEvent::ActivityFailed {
+        activity_id,
+        error: format!(
+            "fork record names payload blob {key}, which no run references any more; set an \
+             activity override, or fork with effects = live to run it"
+        ),
+        attempt: 1,
+        error_type: ERROR_TYPE_FORK_EFFECT_UNAVAILABLE.to_string(),
+        non_retryable: true,
+        details: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1715,5 +1749,42 @@ mod tests {
             live_effect_refusal(&[marker, signal]),
             Some("SignalExternalWorkflow")
         );
+    }
+
+    /// The failure for a lost blob is a non-retryable fork effect failure.
+    /// Its text names the key, and both backends serve the same event.
+    #[test]
+    fn served_blob_unavailable_is_a_non_retryable_fork_effect_failure() {
+        let id = ActivityExecId::new();
+        let WorkflowEvent::ActivityFailed {
+            activity_id,
+            error,
+            attempt,
+            error_type,
+            non_retryable,
+            details,
+        } = served_blob_unavailable(id, "k-1")
+        else {
+            panic!("the failure is an ActivityFailed");
+        };
+        assert_eq!(activity_id, id);
+        assert_eq!(
+            error,
+            "fork record names payload blob k-1, which no run references any more; set an \
+             activity override, or fork with effects = live to run it"
+        );
+        assert_eq!(attempt, 1);
+        assert_eq!(error_type, ERROR_TYPE_FORK_EFFECT_UNAVAILABLE);
+        assert!(non_retryable);
+        assert_eq!(details, None);
+
+        let stored =
+            crate::fan_out::StoredResult::new("mem", "k-1".to_string(), 3, "abc".to_string());
+        assert_eq!(
+            stored_result_key(&completed(id, stored.to_recorded_value())),
+            Some("k-1".to_string())
+        );
+        assert_eq!(stored_result_key(&completed(id, json!("plain"))), None);
+        assert_eq!(stored_result_key(&started(json!({}))), None);
     }
 }

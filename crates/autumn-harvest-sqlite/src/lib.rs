@@ -507,7 +507,9 @@
 //! an over-threshold payload out of line, so the input caps still apply.
 //! Retention releases the blobs of the runs it purges, and
 //! [`SqliteRuntime::sweep_orphaned_blobs`] deletes a blob that no run
-//! references.
+//! references. A store that several files share needs a
+//! [`PayloadRefScope`] on each runtime. Each delete then checks every file
+//! that the scope names, as Postgres checks every shard.
 //!
 //! [`SqliteRuntime::sweep_codec_reencryption_once`] rotates the codec key of
 //! the stored payloads, as the Postgres sweep does. It moves each envelope
@@ -986,6 +988,7 @@ mod operator;
 mod overlay_log;
 mod pause;
 mod payload_refs;
+mod payload_scope;
 mod query;
 mod queue;
 mod rate_limit_admin;
@@ -1047,6 +1050,7 @@ pub use crate::operator::{
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
 pub use crate::overlay_log::SqliteOverlayLog;
+pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};

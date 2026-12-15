@@ -516,6 +516,9 @@ Give each retention process the full shard list. The sweep checks only the
 databases in its own pool set. A reference on an unlisted database is
 invisible, and the sweep deletes that blob.
 
+The SQLite backend applies the same rule to the files that share one store.
+See [A store that several files share](sqlite-backend.md#a-store-that-several-files-share).
+
 ---
 
 ## Operations & Debugging

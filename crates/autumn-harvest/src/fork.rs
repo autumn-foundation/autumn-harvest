@@ -41,7 +41,8 @@ pub use crate::fork_plan::{
     settle_holds, validate_fork,
 };
 use crate::fork_plan::{
-    check_history_caps, check_workflow_id, derived_workflow_id, fork_tail, skip_reason_to_error,
+    check_history_caps, check_workflow_id, derived_workflow_id, fork_tail, served_blob_unavailable,
+    skip_reason_to_error, stored_result_key,
 };
 use crate::models::{HarvestEvent, WorkflowExecution};
 use crate::payload_codec::PayloadCodecs;
@@ -532,16 +533,6 @@ fn shared_keys(
     );
     keys.extend(prefix.iter().filter_map(stored_result_key));
     keys
-}
-
-/// The blob key of a fan-out stored result that `event` records, if any.
-fn stored_result_key(event: &WorkflowEvent) -> Option<String> {
-    match event {
-        WorkflowEvent::ActivityCompleted { output, .. } => {
-            crate::fan_out::StoredResult::from_recorded_value(output).map(|stored| stored.key)
-        }
-        _ => None,
-    }
 }
 
 /// The blob keys that the offload envelopes in the stored `rows` name.
@@ -1199,21 +1190,6 @@ async fn stored_fork_effects(
     ))
 }
 
-/// The failure of a recorded stored result whose blob no run references.
-fn blob_unavailable(activity_id: ActivityExecId, key: &str) -> WorkflowEvent {
-    WorkflowEvent::ActivityFailed {
-        activity_id,
-        error: format!(
-            "fork record names payload blob {key}, which no run references any more; set an \
-             activity override, or fork with effects = live to run it"
-        ),
-        attempt: 1,
-        error_type: ERROR_TYPE_FORK_EFFECT_UNAVAILABLE.to_string(),
-        non_retryable: true,
-        details: None,
-    }
-}
-
 /// Whether the record source exists and is not erased.
 ///
 /// It reads the row `FOR SHARE`, as a fork does. So an erasure of the source
@@ -1334,7 +1310,7 @@ pub(crate) async fn serve_recorded_activities(
             let named = std::collections::HashSet::from([key.clone()]);
             refs = refs_for_keys(conn, source_id, &named).await?;
             if refs.is_empty() {
-                outcome = blob_unavailable(activity_id, &key);
+                outcome = served_blob_unavailable(activity_id, &key);
             }
         }
         crate::store::append_events_offloaded_with_codecs(

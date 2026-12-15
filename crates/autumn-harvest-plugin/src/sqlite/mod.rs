@@ -53,6 +53,7 @@ mod outbox;
 #[cfg(test)]
 mod parity;
 mod pause;
+mod payload_scope;
 mod rate_limits;
 mod reads;
 mod replica;
@@ -97,6 +98,7 @@ use crate::api::HarvestApiState;
 use crate::config::{HarvestMode, HarvestRuntimeConfig, HarvestSqliteConfig};
 use crate::mcp_unserved::warn_for_builder;
 use driver::{Driver, Registry, Retention};
+use payload_scope::FleetRefScope;
 
 /// The epic that tracks every surface this slice does not port.
 pub(crate) const EPIC_ISSUE: u32 = 2466;
@@ -780,6 +782,25 @@ fn note_role_pin(role: &autumn_web::config::Role) {
     }
 }
 
+/// Refuse a start that this build cannot serve, then note the role pin.
+fn check_start_config(
+    runtime_config: &HarvestRuntimeConfig,
+    state: &AppState,
+) -> autumn_web::AutumnResult<()> {
+    if backend_for(runtime_config.mode) != Backend::Sqlite {
+        // The build read `embedded`. A mode that changed since then would
+        // need the Postgres path, which this build did not mount.
+        return Err(AutumnError::service_unavailable_msg(format!(
+            "harvest.mode changed to {:?} after the build. Restart the app",
+            runtime_config.mode
+        )));
+    }
+    apply_driver_check(runtime_config.worker_enabled, state.role())?;
+    refuse_worker_queues(&runtime_config.worker.queues)?;
+    note_role_pin(state.role());
+    Ok(())
+}
+
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -794,17 +815,7 @@ async fn start(
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
     // The outbound HTTP clients read the TLS policy (issue #2866).
     autumn_harvest::pq_tls::set_config_policy(runtime_config.tls.key_exchange);
-    if backend_for(runtime_config.mode) != Backend::Sqlite {
-        // The build read `embedded`. A mode that changed since then would
-        // need the Postgres path, which this build did not mount.
-        return Err(AutumnError::service_unavailable_msg(format!(
-            "harvest.mode changed to {:?} after the build. Restart the app",
-            runtime_config.mode
-        )));
-    }
-    apply_driver_check(runtime_config.worker_enabled, state.role())?;
-    refuse_worker_queues(&runtime_config.worker.queues)?;
-    note_role_pin(state.role());
+    check_start_config(&runtime_config, state)?;
     let sqlite_config = HarvestSqliteConfig::load()
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
     let app_config = state.config();
@@ -850,6 +861,7 @@ async fn start(
         effective_config: Some(effective_config),
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
+        payload_ref_scope: fleet.as_ref().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));

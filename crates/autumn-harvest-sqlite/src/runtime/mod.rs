@@ -211,6 +211,12 @@ pub struct SqliteRuntime {
     /// The payload store of the fan-out result writer.
     /// `None` has no store, as a Postgres worker without one.
     payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The files that share the payload store. `None` checks the own file
+    /// only.
+    payload_ref_scope: Option<std::sync::Arc<dyn crate::PayloadRefScope>>,
+    /// Whether the runtime logged that its scope cannot name every file.
+    /// The sweep and the release delete then stay off, with one log line.
+    payload_scope_off_logged: bool,
     /// The payload codecs that the codec functions of `conn` hold. The result
     /// writer encodes a blob with them, as the history encodes an event.
     payload_codecs: autumn_harvest::payload_codec::PayloadCodecs,

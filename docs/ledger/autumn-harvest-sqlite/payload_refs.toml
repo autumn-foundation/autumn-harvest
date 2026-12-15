@@ -28,6 +28,13 @@ kind = ["read"]
 tables = ["harvest_payload_refs"]
 measured = "unmeasured"
 
+["referenced_keys_in_file"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_payload_refs"]
+measured = "unmeasured"
+
 ["referenced_keys"]
 driver = "per_tick"
 backend = ["sqlite"]

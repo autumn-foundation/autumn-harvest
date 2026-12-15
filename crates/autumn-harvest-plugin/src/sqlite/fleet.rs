@@ -530,8 +530,9 @@ impl Shared {
                 .raise_fleet_epoch(epoch)
                 .map_err(|error| format!("cannot record the epoch of {key}: {error}"))?;
         }
-        // Each tenant file has its own retention status (issue #2471).
-        let retention = Arc::new(Retention::new(&registry.retention));
+        // Each tenant file has its own retention status (issue #2471). The
+        // control file sweeps the shared payload store for each tenant.
+        let retention = Arc::new(Retention::for_tenant(&registry.retention));
         let reader = super::open_reader(&path, &registry);
         drop(registry);
         let reader = reader?;

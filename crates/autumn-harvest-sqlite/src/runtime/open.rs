@@ -242,6 +242,8 @@ impl SqliteRuntime {
             activity_input_caps: HashMap::new(),
             max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             payload_offloader: None,
+            payload_ref_scope: None,
+            payload_scope_off_logged: false,
             payload_codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             codec_column_cursor: crate::codec_rotation::ColumnCursor::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,

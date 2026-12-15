@@ -604,3 +604,113 @@ async fn a_fork_shares_the_blobs_that_its_history_names() {
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     assert_replays(rt.load_history(fork).unwrap()).await;
 }
+
+/// A recorded fork from the start serves each stored result from its
+/// source. Each served result gets its own reference in the same
+/// transaction, as the Postgres `serve_recorded_activities` does. A purge
+/// of the source then frees no blob that the retained fork names.
+#[tokio::test]
+async fn a_recorded_fork_references_each_served_stored_result() {
+    let (_dir, path) = temp_db();
+    let store = Arc::new(MemStore::default());
+    let mut rt = runtime(&path, &store, 1024 * 1024);
+    let (source, _) = run_fan_out(&mut rt, json!({ "n": 3, "size": 64, "writer": true })).await;
+    let request = WorkflowForkRequest {
+        reason: "audit".to_string(),
+        operator_id: "tester".to_string(),
+        effects: ForkEffects::Recorded,
+        ..WorkflowForkRequest::default()
+    };
+    let fork = rt.fork(source, request).unwrap().new_exec_id;
+    assert_eq!(
+        rt.load_payload_refs(fork).unwrap(),
+        Vec::new(),
+        "the copied prefix names no blob"
+    );
+    let puts = store.puts();
+
+    let state = rt.run_until_blocked(fork).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    assert_eq!(store.puts(), puts, "the fork serves, so it stores nothing");
+    let keys = |exec: ExecutionId| {
+        let mut keys: Vec<String> = rt
+            .load_payload_refs(exec)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.blob_key)
+            .collect();
+        keys.sort();
+        keys
+    };
+    let source_keys = keys(source);
+    assert_eq!(source_keys.len(), 3);
+    assert_eq!(
+        keys(fork),
+        source_keys,
+        "each served result has a reference"
+    );
+    assert_replays(rt.load_history(fork).unwrap()).await;
+
+    // A purge of the source keeps each blob that the fork names.
+    rt.set_legal_hold(fork, "audit", None, "tester").unwrap();
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2);
+    let policy = PurgePolicy::new().max_age(Duration::from_secs(3600));
+    let report = rt.purge_with_as_of(later, &policy).unwrap();
+    assert_eq!(report.removed, 1, "only the source goes");
+    assert_eq!(report.released_blobs, Vec::<String>::new());
+    assert!(source_keys.iter().all(|key| store.blob(key).is_some()));
+}
+
+/// A served stored result whose blob no run references fails closed, as on
+/// Postgres. The fork records a non-retryable `ForkEffectUnavailable`
+/// failure, takes no reference, and never runs the activity.
+#[tokio::test]
+async fn a_served_stored_result_with_no_reference_fails_closed() {
+    let (_dir, path) = temp_db();
+    let store = Arc::new(MemStore::default());
+    let mut rt = runtime(&path, &store, 1024 * 1024);
+    let (source, _) = run_fan_out(&mut rt, json!({ "n": 1, "size": 64, "writer": true })).await;
+    let key = rt.load_payload_refs(source).unwrap()[0].blob_key.clone();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "DELETE FROM harvest_payload_refs WHERE exec_id = ?1",
+        rusqlite::params![source.to_string()],
+    )
+    .unwrap();
+    drop(raw);
+    let request = WorkflowForkRequest {
+        reason: "audit".to_string(),
+        operator_id: "tester".to_string(),
+        effects: ForkEffects::Recorded,
+        ..WorkflowForkRequest::default()
+    };
+    let fork = rt.fork(source, request).unwrap().new_exec_id;
+    let puts = store.puts();
+
+    let state = rt.run_until_blocked(fork).await.unwrap();
+    let failure = rt
+        .load_history(fork)
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityFailed {
+                error,
+                error_type,
+                non_retryable,
+                ..
+            } => Some((error, error_type, non_retryable)),
+            _ => None,
+        });
+    let expected = format!(
+        "fork record names payload blob {key}, which no run references any more; set an \
+         activity override, or fork with effects = live to run it"
+    );
+    assert_eq!(
+        failure,
+        Some((expected, "ForkEffectUnavailable".to_string(), true)),
+        "the fork ended {state:?}"
+    );
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(rt.load_payload_refs(fork).unwrap(), Vec::new());
+    assert_eq!(store.puts(), puts, "the activity never ran in the fork");
+}
