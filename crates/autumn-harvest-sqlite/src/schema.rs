@@ -1056,8 +1056,9 @@ use crate::error::SqliteResult;
 ///   0, so an old row has no SLA and no breach. The partial index of the
 ///   breach scan is built here, after the columns.
 /// - **start marker** — `harvest_executions.start_pending`. It defaults to
-///   0, so an open run of an older file records no second start. A run that
-///   was open and never driven at the upgrade records no start at all.
+///   0, so an open run of an older file records no second start. The
+///   upgrade sets it on each open run whose history holds one event. So a
+///   run that the old runtime never drove still records its start.
 ///
 /// # Errors
 ///
@@ -1159,15 +1160,44 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_schedule_origin_columns(conn)?;
     add_triage_hold_columns(conn)?;
     add_sla_columns(conn)?;
-    // The start marker of the start metric. An old row reads 0, so an open
-    // run of an older file records no second start.
-    add_column_if_absent(
+    add_start_marker(conn)?;
+    widen_ledger_model_check(conn)
+}
+
+/// Add the start marker of the start metric to an older file.
+///
+/// An old row reads 0, so an open run that the old runtime counted records
+/// no second start. The old runtime counted a run at its first drive, while
+/// its history held only `WorkflowStarted`. So the upgrade sets the marker
+/// on each open run with one event, and that run counts its start once.
+///
+/// A run with one event that waits for a signal was counted already. It can
+/// count once more, as a restart of the old runtime counted it again. The
+/// back-fill runs only when this call adds the column, so a reopen never
+/// sets the marker again.
+fn add_start_marker(conn: &Connection) -> SqliteResult<()> {
+    let added = add_column_if_absent(
         conn,
         "harvest_executions",
         "start_pending",
         "ALTER TABLE harvest_executions ADD COLUMN start_pending INTEGER NOT NULL DEFAULT 0",
     )?;
-    widen_ledger_model_check(conn)
+    let has_events: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+           WHERE type = 'table' AND name = 'harvest_events')",
+        [],
+        |row| row.get(0),
+    )?;
+    if added && has_events {
+        conn.execute(
+            "UPDATE harvest_executions SET start_pending = 1 \
+             WHERE state = 'RUNNING' \
+               AND (SELECT count(*) FROM harvest_events e \
+                    WHERE e.exec_id = harvest_executions.exec_id) = 1",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// Add the soft SLA of a run to an older file, and the index that the
@@ -2139,31 +2169,47 @@ mod tests {
         }
     }
 
-    // An old file gains the start marker. An open run of that file reads 0,
-    // so it records no second start. A fresh schema has the column too.
+    // An old file gains the start marker. The upgrade sets it on an open run
+    // with one event, which the old runtime had not counted. A run with more
+    // events, or a terminal run, reads 0. A second open sets nothing again.
     #[test]
     fn an_old_file_gains_the_start_marker() {
         let conn = old_database();
-        conn.execute(
-            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
-             VALUES ('e1', 'wf', '{}', 'RUNNING')",
-            [],
+        conn.execute_batch(
+            "CREATE TABLE harvest_events (exec_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+               event_json TEXT NOT NULL, PRIMARY KEY (exec_id, seq)); \
+             INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) VALUES \
+               ('fresh', 'wf', '{}', 'RUNNING'), ('driven', 'wf', '{}', 'RUNNING'), \
+               ('done', 'wf', '{}', 'COMPLETED'); \
+             INSERT INTO harvest_events (exec_id, seq, event_json) VALUES \
+               ('fresh', 1, '{}'), ('driven', 1, '{}'), ('driven', 2, '{}'), ('done', 1, '{}');",
         )
         .unwrap();
         assert!(!column_exists(&conn, "harvest_executions", "start_pending").unwrap());
+        let pending = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT start_pending FROM harvest_executions WHERE exec_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
 
-        migrate(&conn).unwrap();
         migrate(&conn).unwrap();
 
         assert!(column_exists(&conn, "harvest_executions", "start_pending").unwrap());
-        let pending: i64 = conn
-            .query_row(
-                "SELECT start_pending FROM harvest_executions WHERE exec_id = 'e1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(pending, 0, "an old run records no second start");
+        assert_eq!(pending("fresh"), 1, "a run that never ran counts its start");
+        assert_eq!(pending("driven"), 0, "a driven run records no second start");
+        assert_eq!(pending("done"), 0, "a terminal run records no start");
+
+        conn.execute(
+            "UPDATE harvest_executions SET start_pending = 0 WHERE exec_id = 'fresh'",
+            [],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(pending("fresh"), 0, "a reopen sets no marker again");
+
         let fresh = Connection::open_in_memory().unwrap();
         fresh.execute_batch(SCHEMA).unwrap();
         assert!(column_exists(&fresh, "harvest_executions", "start_pending").unwrap());

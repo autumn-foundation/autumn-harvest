@@ -146,16 +146,21 @@ impl SqliteRuntime {
 
         // Issue #2029: a retry waits for its backoff, and a run past its
         // deadline ends `TIMED_OUT` before it runs again.
+        // A seal below can end a run that no cycle drove. The caller then
+        // records its terminal, so the seal records its start first. A run
+        // that only waits for its backoff records no start yet.
         let config = &row.config;
         if config.start_at.is_some_and(|at| now < at) {
             // A retry that has not started yet has no work to clean up, so a
             // pending cancel ends it at once.
             if let Some((reason, _)) = &row.cancel {
+                self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
                 return self.seal_cancelled(exec, reason, None, now);
             }
             return Ok(RunState::WaitingTimer);
         }
         if let Some(deadline) = config.deadline_at.filter(|at| now >= *at) {
+            self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
             return self.seal_timed_out(exec, deadline, now);
         }
         // A local activity waits for its retry backoff here. A pending cancel

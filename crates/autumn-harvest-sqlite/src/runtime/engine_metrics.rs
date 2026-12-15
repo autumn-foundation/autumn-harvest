@@ -48,6 +48,10 @@ impl SqliteRuntime {
     /// count the run again. Postgres commits the attempt of its first claim
     /// before it records the start, for the same reason.
     ///
+    /// A cancel in the retry backoff and a passed deadline can seal a run
+    /// before its first cycle. That seal records a terminal, so it records
+    /// the start first. Each run then has one start for its terminal.
+    ///
     /// A canary probe clears its marker and counts nothing, as on Postgres.
     ///
     /// # Errors

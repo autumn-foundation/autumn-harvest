@@ -121,6 +121,13 @@ async fn em_retried(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
     Err("broken".to_owned())
 }
 
+/// Waits for `go` and has a one-second execution timeout.
+#[workflow(execution_timeout = "1s")]
+async fn em_bounded(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
 /// A start that a two-second debounce holds.
 #[workflow(debounce(key = "input.k", window = "2s"))]
 async fn em_debounced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
@@ -271,6 +278,7 @@ fn runtime_at(path: &Path, clock: &Arc<AtomicI64>, spy: &Arc<Spy>) -> SqliteRunt
         em_cart_info(),
         em_parent_info(),
         em_retried_info(),
+        em_bounded_info(),
         em_debounced_info(),
         em_canary_info(),
     ] {
@@ -688,6 +696,43 @@ async fn a_retry_successor_records_its_start_after_its_backoff() {
         f.spy.started(),
         vec![started("em_retried"), started("em_retried")]
     );
+}
+
+/// A cancel ends a retry successor inside its backoff. The seal ends a run
+/// that no cycle drove, so the seal records its start too. Each run records
+/// one start and one terminal.
+#[tokio::test]
+async fn a_retry_successor_cancelled_in_its_backoff_records_its_start_once() {
+    let mut f = Fixture::new();
+    let first = f.rt.start_workflow("em_retried", json!(1)).unwrap();
+    let failed = f.rt.run_until_blocked_as_of(first, f.now()).await.unwrap();
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
+    let second = f.rt.successor(first).unwrap().expect("a retry");
+    f.rt.cancel(second, "stop").unwrap();
+    let done = f.rt.run_until_blocked_as_of(second, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Cancelled(_)), "{done:?}");
+
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_retried"), started("em_retried")]
+    );
+    assert_eq!(f.spy.terminals().len(), 2);
+    assert_eq!(f.start_pending(second), 0, "the seal takes the marker");
+}
+
+/// A run first driven after its deadline ends `TIMED_OUT` with no cycle.
+/// It still records one start and one terminal.
+#[tokio::test]
+async fn a_run_first_driven_after_its_deadline_records_its_start_once() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_bounded", json!(1)).unwrap();
+    f.advance(2_000);
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::TimedOut(_)), "{done:?}");
+
+    assert_eq!(f.spy.started(), vec![started("em_bounded")]);
+    assert_eq!(f.spy.terminals().len(), 1);
+    assert_eq!(f.start_pending(exec), 0, "the seal takes the marker");
 }
 
 /// A debounce holds a start. The run records its start once, when the
