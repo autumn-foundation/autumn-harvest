@@ -135,3 +135,15 @@ nothing. The outbox relay is exempt. The SQLite plugin serves
 Postgres bodies and audit rows, and answers a blocked start with the
 Postgres `503` body. Tests: `gate_parity` in the SQLite plugin suite and
 `admission::gates` in the SQLite suite.
+
+**A pacing change wakes a gated retry on SQLite.** A SQLite claim moves a
+task with no rate limit token to its next token time. A pacing change woke
+only first attempts, so a gated retry kept that time after a raised rate. A
+claim and the breaker admission now mark such a row `rate_deferred`, and a
+pacing change wakes each marked row. A claim and each other move of
+`run_at` clear the mark, so a retry in its backoff keeps its time, as on
+Postgres. An old file gets the column on open. Tests:
+`an_override_wakes_a_retry_the_rate_limit_holds`,
+`a_new_baseline_wakes_a_retry_the_rate_limit_holds` and
+`a_pacing_change_leaves_a_retry_in_its_backoff` in `circuit_rate_parity`,
+with the Postgres twins in `pacing_override_integration`.

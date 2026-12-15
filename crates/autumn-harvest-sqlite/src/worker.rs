@@ -921,7 +921,7 @@ fn breaker_admit<'a>(
                     // Dropping the ticket tells the breaker that the call did
                     // not start.
                     drop(ticket);
-                    queue::defer_task(
+                    queue::postpone_task(
                         conn,
                         &task.task_id,
                         dispatch::capped_by_deadlines(task, at),

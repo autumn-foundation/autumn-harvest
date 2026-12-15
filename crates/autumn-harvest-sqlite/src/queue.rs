@@ -373,13 +373,24 @@ pub fn unpark_all(conn: &Connection) -> SqliteResult<usize> {
         .execute([])?)
 }
 
-/// Move a ready task to `run_at` and spend no attempt.
+/// Move a task with no rate limit token to `run_at`, its next token, and
+/// spend no attempt.
 ///
-/// A rate limit wait calls it. The start deadline does not move, as on
-/// Postgres, where a claim-time wait keeps `scheduled_at`.
+/// The claim gate and the breaker admission call it. The start deadline does
+/// not move, as on Postgres, where a claim-time wait keeps `scheduled_at`.
+/// The task becomes `PENDING`, so a task that the admission claimed goes
+/// back.
+///
+/// It marks the row `rate_deferred`. The gate only meets a due row, so the
+/// row has no backoff left. A pacing change then wakes it, as a Postgres
+/// claim checks the bucket again at each poll. See
+/// [`wake_waiting`](crate::rate_limit_admin::wake_waiting).
 pub fn postpone_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
-    conn.prepare_cached("UPDATE harvest_tasks SET run_at = ?2 WHERE task_id = ?1")?
-        .execute(params![task_id, run_at])?;
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, rate_deferred = 1 \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, run_at])?;
     Ok(())
 }
 
@@ -396,8 +407,8 @@ pub fn defer_task_to_new_start(
     schedule_to_start_at: Option<i64>,
 ) -> SqliteResult<()> {
     conn.prepare_cached(&format!(
-        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, {RESTART_START_BUDGET} \
-         WHERE task_id = ?1"
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, rate_deferred = 0, \
+         {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
     .execute(params![task_id, run_at, schedule_to_start_at])?;
     Ok(())
@@ -413,7 +424,8 @@ const RESTART_START_BUDGET: &str = "schedule_to_start_at = COALESCE(?3, schedule
 /// member wait this way. The task keeps its `seq`.
 pub fn defer_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2 WHERE task_id = ?1",
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, rate_deferred = 0 \
+         WHERE task_id = ?1",
     )?
     .execute(params![task_id, run_at])?;
     Ok(())
@@ -664,8 +676,10 @@ fn task_dispatch(columns: DispatchColumns) -> SqliteResult<TaskDispatch> {
 /// Flip a task that [`next_ready_task`] read to `RUNNING`, in the claim
 /// transaction. The caller commits.
 pub fn mark_running(tx: &Connection, task_id: &str) -> SqliteResult<()> {
-    tx.prepare_cached("UPDATE harvest_tasks SET state = 'RUNNING' WHERE task_id = ?1")?
-        .execute(params![task_id])?;
+    tx.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'RUNNING', rate_deferred = 0 WHERE task_id = ?1",
+    )?
+    .execute(params![task_id])?;
     Ok(())
 }
 
@@ -798,7 +812,7 @@ pub fn requeue_task(
 ) -> SqliteResult<()> {
     conn.prepare_cached(&format!(
         "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?4, run_at = ?2, last_error = ?5, \
-         {RESTART_START_BUDGET} WHERE task_id = ?1"
+         rate_deferred = 0, {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
     .execute(params![
         task_id,
@@ -840,7 +854,7 @@ pub fn requeue_task_to_back(
     let seq = next_task_seq(conn)?;
     conn.prepare_cached(&format!(
         "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?4, run_at = ?2, seq = ?5, \
-         last_error = ?6, {RESTART_START_BUDGET} WHERE task_id = ?1"
+         last_error = ?6, rate_deferred = 0, {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
     .execute(params![
         task_id,

@@ -315,8 +315,10 @@ Postgres routes change the breaker registry and the bucket table.
   it early. Each returns the stored baseline.
 
 A pacing write settles the balance at the old rate first, as on Postgres.
-It also moves each waiting first attempt of the bucket to now, so the next
-claim gates it at the new pacing. When an override ends inside a refill
+It also moves each task that waits for a token of the bucket to now, so the
+next claim gates it at the new pacing. A retry that the rate limit holds
+wakes too. A task in a retry backoff, a start delay or a breaker cooldown
+keeps its time, as on Postgres. When an override ends inside a refill
 interval, each part accrues at its own rate. The shared
 `autumn_harvest::rate_pacing` module holds these rules for both backends.
 `SqliteReader::rate_limit_buckets` lists each activity and start throttle

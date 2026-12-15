@@ -357,9 +357,14 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     start_credit_ms INTEGER NOT NULL DEFAULT 0, -- The hold time that a resume credits to a
                                            -- start budget that is not set yet. The first
                                            -- claim adds it to the start deadline.
-    close_credit_ms INTEGER NOT NULL DEFAULT 0 -- The pause span that a workflow resume
+    close_credit_ms INTEGER NOT NULL DEFAULT 0, -- The pause span that a workflow resume
                                            -- credits to a total deadline that is not set
                                            -- yet. The first claim adds it to that deadline.
+    rate_deferred INTEGER NOT NULL DEFAULT 0 -- 1 = the rate limit gate moved `run_at` to the
+                                           -- next token. The gate only meets a due row, so
+                                           -- such a row has no backoff left. A pacing change
+                                           -- wakes it. A claim and each other move of
+                                           -- `run_at` clear it.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -873,8 +878,8 @@ use crate::error::SqliteResult;
 ///   task. It defaults to 0, so an old row has no counted reclaim.
 /// - **activity dispatch options** — `harvest_tasks.heartbeat_timeout_ms`,
 ///   `schedule_to_start_ms`, `concurrency_key`, `concurrency_cap`,
-///   `rate_limit_key`, `required_capabilities` and `parked`. Each is nullable
-///   or defaults to 0, so an old row has no dispatch option. The index of the
+///   `rate_limit_key`, `required_capabilities`, `parked` and `rate_deferred`.
+///   Each is nullable or defaults to 0, so an old row has no dispatch option. The index of the
 ///   `RUNNING` rows of a concurrency key is built here, after its column. The
 ///   bucket table is new, so the base [`SCHEMA`] adds it.
 /// - **issue #2026** — `harvest_executions.parent_exec_id` and
@@ -1480,6 +1485,7 @@ fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
         ("parked", "INTEGER NOT NULL DEFAULT 0"),
         ("start_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
         ("close_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("rate_deferred", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         add_column_if_absent(
             conn,
@@ -1794,10 +1800,10 @@ mod tests {
         assert!(column_exists(&conn, "harvest_executions", "cancel_from_seq").unwrap());
     }
 
-    // An old `harvest_tasks` gets the two credit columns.
+    // An old `harvest_tasks` gets the two credit columns and the rate gate mark.
     #[test]
     fn migrate_adds_the_credit_columns() {
-        for column in ["start_credit_ms", "close_credit_ms"] {
+        for column in ["start_credit_ms", "close_credit_ms", "rate_deferred"] {
             let conn = Connection::open_in_memory().unwrap();
             conn.execute_batch(SCHEMA).unwrap();
             conn.execute_batch(&format!("ALTER TABLE harvest_tasks DROP COLUMN {column}"))

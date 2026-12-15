@@ -183,17 +183,117 @@ pub fn clear_override(conn: &Connection, key: &str, now: i64) -> SqliteResult<Op
     Ok(Some((bucket.pacing.refill_rate, bucket.pacing.burst)))
 }
 
-/// Move each waiting first attempt of the bucket `key` to `now`.
+/// Move each task of the bucket `key` that waits for a token to `now`.
 ///
-/// A claim moves a task with no token to its next token. A pacing change
-/// moves that time, and Postgres claims at its next poll. So each waiting
-/// task gates again at once. A task past its first attempt can wait on a
-/// retry delay instead, so it keeps its time.
+/// A claim moves a task with no token to its next token, and marks it
+/// `rate_deferred`. A pacing change moves that time, and Postgres claims at
+/// its next poll. So each such task gates again at once, a retry too.
+///
+/// A task that waits out a retry backoff, a start delay or a breaker
+/// cooldown has no mark. It keeps its time, as its Postgres due time does.
 pub fn wake_waiting(conn: &Connection, key: &str, now: i64) -> SqliteResult<usize> {
     Ok(conn
         .prepare_cached(
             "UPDATE harvest_tasks SET run_at = ?2 \
-             WHERE state = 'PENDING' AND rate_limit_key = ?1 AND run_at > ?2 AND attempt = 0",
+             WHERE state = 'PENDING' AND rate_limit_key = ?1 AND run_at > ?2 \
+               AND rate_deferred = 1",
         )?
         .execute(params![key, now])?)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, params};
+
+    use super::wake_waiting;
+    use crate::{queue, schema};
+
+    const NOW: i64 = 1_000_000;
+    const LATER: i64 = NOW + 3_600_000;
+
+    fn open() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+        conn
+    }
+
+    /// Add a `PENDING` row of the bucket `key` at `LATER`.
+    fn waiting(conn: &Connection, task_id: &str, key: &str, attempt: i64) {
+        conn.execute(
+            "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+             state, attempt, run_at, seq, scheduled_at, rate_limit_key) \
+             VALUES (?1, 'e', 'a', 'act', 'null', 'default', 'PENDING', ?2, ?3, 0, 0, ?4)",
+            params![task_id, attempt, LATER, key],
+        )
+        .unwrap();
+    }
+
+    fn run_at(conn: &Connection, task_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT run_at FROM harvest_tasks WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn mark(conn: &Connection, task_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT rate_deferred FROM harvest_tasks WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    // A pacing change wakes each row that the rate gate moved, a retry too.
+    // A row that waits out a backoff or a start delay keeps its time.
+    #[test]
+    fn a_pacing_change_wakes_only_the_rows_the_rate_gate_moved() {
+        let conn = open();
+        waiting(&conn, "gated_retry", "k", 1);
+        waiting(&conn, "gated_first", "k", 0);
+        waiting(&conn, "backoff", "k", 1);
+        waiting(&conn, "delayed_first", "k", 0);
+        waiting(&conn, "other_key", "other", 1);
+        for task_id in ["gated_retry", "gated_first", "other_key"] {
+            queue::postpone_task(&conn, task_id, LATER).unwrap();
+        }
+
+        assert_eq!(wake_waiting(&conn, "k", NOW).unwrap(), 2);
+
+        assert_eq!(run_at(&conn, "gated_retry"), NOW);
+        assert_eq!(run_at(&conn, "gated_first"), NOW);
+        assert_eq!(run_at(&conn, "backoff"), LATER);
+        assert_eq!(run_at(&conn, "delayed_first"), LATER);
+        assert_eq!(run_at(&conn, "other_key"), LATER);
+    }
+
+    // A claim clears the mark, and so does a retry schedule. So a retry that
+    // the gate once moved waits out its backoff after a pacing change.
+    #[test]
+    fn a_claim_and_a_retry_clear_the_mark() {
+        let conn = open();
+        waiting(&conn, "t", "k", 0);
+        queue::postpone_task(&conn, "t", LATER).unwrap();
+        assert_eq!(mark(&conn, "t"), 1);
+
+        queue::mark_running(&conn, "t").unwrap();
+        assert_eq!(mark(&conn, "t"), 0);
+
+        queue::postpone_task(&conn, "t", LATER).unwrap();
+        queue::requeue_task(&conn, "t", 1, LATER, None, "failed").unwrap();
+        assert_eq!(mark(&conn, "t"), 0);
+        assert_eq!(wake_waiting(&conn, "k", NOW).unwrap(), 0);
+        assert_eq!(run_at(&conn, "t"), LATER);
+
+        queue::postpone_task(&conn, "t", LATER).unwrap();
+        queue::defer_task(&conn, "t", LATER).unwrap();
+        assert_eq!(mark(&conn, "t"), 0, "a session wait clears it");
+
+        queue::postpone_task(&conn, "t", LATER).unwrap();
+        queue::defer_task_to_new_start(&conn, "t", LATER, None).unwrap();
+        assert_eq!(mark(&conn, "t"), 0, "a breaker cooldown clears it");
+    }
 }
