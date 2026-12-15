@@ -410,23 +410,9 @@ async fn recorded_fork_refusal_completes_a_deferred_cancel() {
 
     assert_eq!(calls.lookups(), 0, "the refused local activity never runs");
     assert_eq!(error_of(&path, forked), "operator abort");
-    // The refused cycle stores none of its commands, as on Postgres. So a
-    // strict replay finds the dropped local activity at the cancel event.
-    // The replayer hides the tail of a failed run only, not of a cancelled
-    // run.
-    let report = WorkflowReplayer::new()
-        .register_fn("fork_pay_wf", fork_pay_wf_info().handler)
-        .replay_from_events(rt.load_history(forked).unwrap())
-        .await;
-    assert!(
-        matches!(
-            &report.status,
-            ReplayStatus::NonDeterminismDetected { expected, actual, .. }
-                if expected == "LocalActivityScheduled(fork_lookup)"
-                    && actual == "WorkflowCancelled"
-        ),
-        "{report}"
-    );
+    // The refused cycle stores none of its commands, as on Postgres. The
+    // cancel seals the run at the refused command, so the replay stops there.
+    assert_replays(rt.load_history(forked).unwrap()).await;
 }
 
 /// Mirrors `override_replaces_a_recorded_result`.

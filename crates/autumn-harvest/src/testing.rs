@@ -8335,6 +8335,104 @@ mod tests {
         );
     }
 
+    fn signal_wait_workflow<'a>(
+        ctx: &'a crate::context::WorkflowContext,
+        _input: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move { ctx.wait_for_signal("go").await.map_err(|e| e.to_string()) })
+    }
+
+    fn cancelled(events: &mut Vec<WorkflowEvent>) {
+        events.push(WorkflowEvent::WorkflowCancelled {
+            reason: "stop".into(),
+        });
+    }
+
+    // A cancel seals a run while its body waits for a signal. The body
+    // records nothing for the wait, so the seal follows the start.
+    #[tokio::test]
+    async fn a_run_cancelled_while_it_waits_for_a_signal_replays() {
+        let (_exec_id, mut events) = activity_events();
+        events.truncate(1);
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // A cancel seals a run while its body waits on an activity.
+    #[tokio::test]
+    async fn a_run_cancelled_while_it_waits_on_an_activity_replays() {
+        let (_exec_id, mut events) = activity_events();
+        events.pop();
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("activity", activity_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // The snapshot path applies the same rule.
+    #[tokio::test]
+    async fn a_cancelled_snapshot_replays() {
+        let (exec_id, mut events) = activity_events();
+        events.truncate(1);
+        cancelled(&mut events);
+        let snapshot = HistorySnapshot {
+            workflow_name: "signal".into(),
+            execution_id: exec_id,
+            events,
+            context_headers: None,
+            execution_timeout: None,
+            deadline_at: None,
+            start_provenance: None,
+            parent_execution_id: None,
+            workflow_id: None,
+            queue_name: None,
+        };
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_snapshot(snapshot).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // A divergence before the cancel seal still reports.
+    #[tokio::test]
+    async fn a_cancelled_run_that_diverged_still_reports() {
+        let (_exec_id, mut events) = activity_events();
+        events.pop();
+        if let WorkflowEvent::ActivityScheduled { name, .. } = &mut events[1] {
+            *name = "renamed".into();
+        }
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("activity", activity_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::NonDeterminismDetected { .. }),
+            "{report}"
+        );
+    }
+
+    // A body that parks before a recorded event still reports.
+    #[tokio::test]
+    async fn a_cancelled_run_that_skips_a_recorded_event_still_reports() {
+        let (_exec_id, mut events) = activity_events();
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::NonDeterminismDetected { .. }),
+            "{report}"
+        );
+    }
+
     #[test]
     fn timed_out_seal_start_needs_a_run_before_the_seal() {
         let (_exec_id, mut events) = activity_events();

@@ -122,6 +122,15 @@ impl Fixture {
             .collect()
     }
 
+    /// Wait until the driver ends `exec`.
+    async fn wait_until_ended(&self, exec: ExecutionId) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.run_state(exec).await == "RUNNING" {
+            assert!(std::time::Instant::now() < deadline, "the run never ends");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// Finish `exec` with its signal, then replay its history on the core
     /// replayer.
     async fn assert_replays(&self, exec: ExecutionId) {
@@ -131,11 +140,7 @@ impl Fixture {
                 .await
                 .expect("signal");
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.run_state(exec).await == "RUNNING" {
-            assert!(std::time::Instant::now() < deadline, "the run never ends");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        self.wait_until_ended(exec).await;
         let events = self.handle.history(exec).await.expect("history");
         let report = WorkflowReplayer::new()
             .register(vec![tenant_wf_info()])
@@ -414,7 +419,10 @@ async fn tenant_token_reaches_only_its_own_runs_without_an_authorizer() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    for run in [other, untenanted] {
+    // The cancelled run ends without its signal.
+    fx.wait_until_ended(own).await;
+    assert_eq!(fx.run_state(own).await, "CANCELLED");
+    for run in [own, other, untenanted] {
         fx.assert_replays(run).await;
     }
 }
