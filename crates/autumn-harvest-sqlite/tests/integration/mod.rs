@@ -24,6 +24,7 @@ mod continue_as_new;
 mod cost_hold;
 mod cross_backend;
 mod dag_workflows;
+mod dead_letters;
 mod dispatch_circuit_breaker;
 mod dispatch_heartbeat_timeout;
 mod dispatch_max_concurrent;

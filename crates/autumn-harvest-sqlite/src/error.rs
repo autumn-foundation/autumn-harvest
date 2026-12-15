@@ -138,6 +138,18 @@ pub enum SqliteError {
         state: String,
     },
 
+    /// No dead letter has this id.
+    ///
+    /// The text is the Postgres `NotFound` text of a dead letter, so both
+    /// backends answer with the same words.
+    #[error("workflow execution not found: dead-letter {0}")]
+    DeadLetterNotFound(uuid::Uuid),
+
+    /// A redrive refused a dead letter. The text is the Postgres `Config`
+    /// text of the same refusal.
+    #[error("{0}")]
+    DeadLetterRefused(String),
+
     /// A reset refused its source or its reset point.
     ///
     /// The inner error is the Postgres `WorkflowResetError`, so the text and

@@ -16,6 +16,7 @@ mod codec_rotation;
 mod commands;
 mod cycle;
 mod dags;
+mod dead_letters;
 mod dispatch_pause;
 mod drive;
 mod engine_metrics;
