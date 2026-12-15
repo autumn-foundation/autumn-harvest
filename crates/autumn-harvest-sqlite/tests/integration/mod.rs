@@ -42,6 +42,7 @@ mod fork;
 mod freeze_activity_defaults;
 mod history_caps;
 mod history_page;
+mod ingress_depth;
 mod llm_ledger;
 mod local_activities;
 mod next_wake_at;
