@@ -384,6 +384,17 @@ impl SqliteRuntime {
         &self.worker_labels
     }
 
+    /// Set the cost hold of this worker (autumn#1720). `None` turns it off.
+    pub fn set_cost_hold(&mut self, hold: Option<autumn_harvest::cost_hold::CostHold>) {
+        self.cost_hold = hold;
+    }
+
+    /// The cost hold of this worker, if one is set.
+    #[must_use]
+    pub const fn cost_hold(&self) -> Option<&autumn_harvest::cost_hold::CostHold> {
+        self.cost_hold.as_ref()
+    }
+
     /// Set the time limit for one update handler. The default is 5 seconds.
     /// A deterministic-test seam only, as [`set_clock`](Self::set_clock) is.
     #[doc(hidden)]

@@ -202,6 +202,9 @@ pub struct SqliteRuntime {
     /// The capability labels of this worker. A task runs here only when
     /// they meet its `requires`.
     worker_labels: std::sync::Arc<HashMap<String, String>>,
+    /// The cost hold of this worker. While its signal is high, a claim
+    /// skips each task of a held activity type.
+    cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
     /// The breaker policy of each registered activity that is not local.
     breaker_policies: HashMap<String, autumn_harvest::policy::CircuitBreakerPolicy>,
     /// The in-process circuit breakers, as on a Postgres worker. Each

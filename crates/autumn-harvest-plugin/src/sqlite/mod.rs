@@ -1595,19 +1595,16 @@ mod tests {
         }
     }
 
-    /// The SQLite worker reads no cost hold, so a hold is refused rather than
-    /// silently ignored (autumn#1720).
+    /// The SQLite driver honours a cost hold (autumn#1720), so the build no
+    /// longer refuses it.
     #[test]
-    fn a_cost_hold_is_refused_with_its_issue() {
+    fn a_cost_hold_is_not_refused() {
         let builder = HarvestBuilder::default().worker(
             autumn_harvest::builder::WorkerConfig::default().with_cost_hold(
                 autumn_harvest::cost_hold::CostHold::new(|| true, ["train_model"]),
             ),
         );
-        assert_eq!(
-            builder_refusals(&builder),
-            [("WorkerConfig::with_cost_hold", 2947)]
-        );
+        assert_eq!(builder_refusals(&builder), []);
     }
 
     /// The SQLite replay serves declarative queries (issue #2468), so the
