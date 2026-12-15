@@ -9,6 +9,8 @@
 //! - A store without listing turns the sweep off.
 //! - A page budget bounds one call, and the cursor resumes it.
 //! - A dry run deletes nothing.
+//! - The retention pass sweeps with the configured grace, as the Postgres
+//!   retention loop does. A grace out of range turns it off.
 
 // `#[activity]` needs an `async fn`, also for a body with no `.await`.
 #![allow(clippy::unused_async)]
@@ -17,11 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autumn_harvest::fan_out::FanOutOptions;
-use autumn_harvest::payload_orphans::{OrphanSweep, OrphanSweepOptions, OrphanSweepReport};
+use autumn_harvest::payload_orphans::{
+    OrphanSweep, OrphanSweepOptions, OrphanSweepReport, OrphanSweepState,
+};
 use autumn_harvest::payload_store::{
     BlobPage, PayloadOffloader, PayloadStore, PayloadStoreError, PayloadStoreFuture, StoredBlob,
 };
 use autumn_harvest::prelude::*;
+use autumn_harvest::retention::RetentionConfig;
 use autumn_harvest::telemetry::NoOpMetrics;
 use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use jiff::Timestamp;
@@ -323,4 +328,61 @@ async fn a_dry_run_counts_orphans_and_deletes_nothing() {
     let swept = report(sweep(&mut rt, &opts).await);
     assert_eq!((swept.found, swept.deleted), (1, 0));
     assert_eq!(store.keys(), ["old"]);
+}
+
+/// The retention config with an orphan grace of `secs`.
+fn grace_config(secs: Option<u64>) -> RetentionConfig {
+    RetentionConfig {
+        payload_orphan_grace_secs: secs,
+        ..RetentionConfig::default()
+    }
+}
+
+/// The retention pass sweeps with the grace of the config. A referenced
+/// blob stays, as in the direct sweep.
+#[tokio::test]
+async fn the_retention_pass_sweeps_with_the_configured_grace() {
+    let (_dir, path) = temp_db();
+    let store = ListingStore::listing();
+    let mut rt = runtime(&path, &store);
+    let referenced = referenced_run(&mut rt, 2).await;
+    store.age_all(GRACE * 2);
+    store.add_aged("orphan", GRACE * 2);
+    let mut state = OrphanSweepState::default();
+    let shutdown = CancellationToken::new();
+
+    rt.run_orphan_sweep_pass(&grace_config(None), &mut state, &shutdown)
+        .await;
+    assert_eq!(store.keys().len(), 3, "no grace, no sweep");
+
+    let config = grace_config(Some(GRACE.as_secs()));
+    rt.run_orphan_sweep_pass(&config, &mut state, &shutdown)
+        .await;
+    let mut kept: Vec<String> = referenced.into_iter().collect();
+    kept.sort();
+    assert_eq!(store.keys(), kept);
+    assert!(!state.is_disabled());
+}
+
+/// A grace below the Postgres minimum turns the pass off, as on Postgres.
+/// So does a runtime with no store.
+#[tokio::test]
+async fn a_grace_out_of_range_turns_the_retention_pass_off() {
+    let (_dir, path) = temp_db();
+    let store = ListingStore::listing();
+    let mut rt = runtime(&path, &store);
+    store.add_aged("old", GRACE * 2);
+    let shutdown = CancellationToken::new();
+
+    let mut state = OrphanSweepState::default();
+    rt.run_orphan_sweep_pass(&grace_config(Some(60)), &mut state, &shutdown)
+        .await;
+    assert!(state.is_disabled());
+    assert_eq!(store.keys(), ["old"]);
+
+    let mut bare = SqliteRuntime::open(&path).unwrap();
+    let mut state = OrphanSweepState::default();
+    bare.run_orphan_sweep_pass(&grace_config(Some(GRACE.as_secs())), &mut state, &shutdown)
+        .await;
+    assert!(state.is_disabled(), "no store turns the pass off");
 }

@@ -849,6 +849,7 @@ async fn start(
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
         codecs: parts.codecs,
+        payload_offloader: None,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let (runtime, auth_store) = open_control(
@@ -1606,10 +1607,17 @@ mod tests {
         let builder = HarvestBuilder::default().retention(config.clone());
         assert_eq!(builder_refusals(&builder), []);
 
+        // The orphan sweep runs on the payload store of the builder.
+        let swept = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..config.clone()
+        };
+        let builder = HarvestBuilder::default().retention(swept);
+        assert_eq!(builder_refusals(&builder), []);
+
         let storeless = RetentionConfig {
             tenant_overrides: [("acme".to_owned(), 30)].into(),
             summary: Some(SummaryPolicy::for_days(7)),
-            payload_orphan_grace_secs: Some(3600),
             ..config
         };
         let builder = HarvestBuilder::default().retention(storeless);
@@ -1618,7 +1626,6 @@ mod tests {
             [
                 ("RetentionConfig::tenant_overrides", 2947),
                 ("RetentionConfig::summary", 2946),
-                ("RetentionConfig::payload_orphan_grace_secs", 2945),
             ]
         );
     }

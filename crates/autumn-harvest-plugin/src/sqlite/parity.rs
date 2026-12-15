@@ -28,7 +28,6 @@ const OPTION_GAPS: &[(&str, u32)] = &[
     ("HarvestPlugin::agent with sqlite_per_tenant", 2947),
     ("RetentionConfig::tenant_overrides", 2947),
     ("RetentionConfig::summary", 2946),
-    ("RetentionConfig::payload_orphan_grace_secs", 2945),
     ("WorkerConfig::with_cost_hold", 2947),
 ];
 

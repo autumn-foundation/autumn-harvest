@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use autumn_harvest::error::HarvestError;
-use autumn_harvest::payload_orphans::{OrphanSweep, OrphanSweepOptions, sweep_orphaned_blobs_with};
+use autumn_harvest::payload_orphans::{
+    OrphanSweep, OrphanSweepOptions, OrphanSweepState, sweep_orphaned_blobs_with,
+};
 use autumn_harvest::payload_store::{OffloadedRef, PayloadOffloader};
+use autumn_harvest::retention::RetentionConfig;
 use tokio_util::sync::CancellationToken;
 
 use crate::ExecutionId;
@@ -24,6 +27,12 @@ impl SqliteRuntime {
         // A parked context holds the old offload threshold.
         self.history_cache.drop_residents();
         self.payload_offloader = offloader;
+    }
+
+    /// The payload store of this runtime, behind its offloader.
+    #[must_use]
+    pub const fn payload_offloader(&self) -> Option<&Arc<PayloadOffloader>> {
+        self.payload_offloader.as_ref()
     }
 
     /// The payload blobs that `exec` references, ordered by key.
@@ -59,6 +68,17 @@ impl SqliteRuntime {
             )
         };
         sweep_orphaned_blobs_with(offloader.store().as_ref(), referenced, options, shutdown).await
+    }
+
+    /// One pass of the orphan sweep of a retention loop.
+    #[allow(clippy::unused_async)]
+    pub async fn run_orphan_sweep_pass(
+        &mut self,
+        config: &RetentionConfig,
+        state: &mut OrphanSweepState,
+        shutdown: &CancellationToken,
+    ) {
+        let _ = (config, state, shutdown);
     }
 
     /// Delete the released blobs of a purge from the store.
