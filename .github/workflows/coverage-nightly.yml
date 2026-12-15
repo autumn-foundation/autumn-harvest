@@ -71,7 +71,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-          components: llvm-tools-preview
+          components: llvm-tools-preview, clippy
       # Only the nightly saves the cache. A PR save would evict the CI
       # caches from the repository budget.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -120,7 +120,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-          components: llvm-tools-preview
+          components: llvm-tools-preview, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: coverage-db
