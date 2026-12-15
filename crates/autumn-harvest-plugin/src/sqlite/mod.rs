@@ -690,12 +690,6 @@ pub(crate) fn tenant_check(builder: &HarvestBuilder, per_tenant: bool) -> Option
     )
 }
 
-/// The options that a Harvest per fleet tenant cannot honor.
-#[cfg(test)]
-fn tenant_refusals(builder: &HarvestBuilder, per_tenant: bool) -> Vec<(&'static str, u32)> {
-    set_only(vec![tenant_check(builder, per_tenant)])
-}
-
 /// The days to keep an audit row. A dry run keeps every row.
 const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfig) -> i64 {
     if config.dry_run {
@@ -1619,24 +1613,18 @@ mod tests {
         assert!(builder_refusals(&HarvestBuilder::default()).is_empty());
     }
 
-    /// Fleet tenants would share one harness, and so one agent memory. The
-    /// build refuses the agent with a Harvest per tenant.
+    /// Each tenant driver scopes the agent stores to its own tenant. So the
+    /// build takes the agent with a Harvest per tenant.
     #[test]
-    fn the_agent_is_refused_with_a_harvest_per_tenant() {
+    fn the_agent_is_taken_with_a_harvest_per_tenant() {
         let model: Arc<dyn autumn_harvest_agent::AgentModel> = Arc::new(Idle);
-        let agent = autumn_harvest_agent::register(
-            HarvestBuilder::default(),
-            autumn_harvest_agent::AgentHarness::new(model),
-        );
-        assert_eq!(
-            tenant_refusals(&agent, true),
-            [("HarvestPlugin::agent with sqlite_per_tenant", 2947)]
-        );
-        assert_eq!(tenant_refusals(&agent, false), []);
-        assert_eq!(tenant_refusals(&HarvestBuilder::default(), true), []);
+        let plugin = crate::HarvestPlugin::new()
+            .agent(autumn_harvest_agent::AgentHarness::new(model))
+            .sqlite_per_tenant();
+        assert_eq!(set_only(plugin.sqlite_option_checks()), []);
     }
 
-    /// A model that the refusal test never calls.
+    /// A model that the build test never calls.
     #[derive(Debug)]
     struct Idle;
 
@@ -1648,7 +1636,7 @@ mod tests {
             'a,
             Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
         > {
-            panic!("the refusal calls no model")
+            panic!("the build calls no model")
         }
     }
 
