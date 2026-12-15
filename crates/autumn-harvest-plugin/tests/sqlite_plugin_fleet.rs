@@ -496,6 +496,131 @@ async fn the_rate_limit_routes_serve_each_tenant_file() {
     fx.fleet.close_all().await;
 }
 
+/// One request, sent to the control route and to the same route of tenant
+/// `acme`. Each tenant route reads its parameters by name, so it answers
+/// as the control route does. Returns the shared status.
+async fn same_on_tenant(fx: &Fixture, method: &str, path: &str, body: Option<Value>) -> u16 {
+    let mut statuses = Vec::new();
+    for prefix in ["/harvest", "/harvest/tenants/acme"] {
+        let uri = format!("{prefix}{path}");
+        let request = match method {
+            "GET" => fx.client.get(&uri),
+            "POST" => fx.client.post(&uri),
+            "PUT" => fx.client.put(&uri),
+            "DELETE" => fx.client.delete(&uri),
+            other => panic!("no test method {other}"),
+        };
+        let request = match &body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        let response = request.send().await;
+        statuses.push((response.status.as_u16(), response.text()));
+    }
+    let (control, tenant) = (&statuses[0], &statuses[1]);
+    assert_eq!(
+        control.0, tenant.0,
+        "{method} {path}: control {control:?}, tenant {tenant:?}"
+    );
+    control.0
+}
+
+/// The activity routes read the activity name and the external token by
+/// name. A tenant route then reaches its handler.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_activity_routes_read_their_path_on_a_tenant() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme"]).await;
+    let token = uuid::Uuid::new_v4();
+    assert_eq!(
+        same_on_tenant(&fx, "GET", "/activities/whoami", None).await,
+        200
+    );
+    let unknown = [
+        (
+            "POST",
+            format!("/activities/external/{token}/complete"),
+            Some(json!({ "output": null })),
+        ),
+        (
+            "POST",
+            format!("/activities/external/{token}/fail"),
+            Some(json!({ "error": "boom" })),
+        ),
+        (
+            "POST",
+            format!("/activities/external/{token}/heartbeat"),
+            Some(json!({})),
+        ),
+        ("GET", format!("/admin/external-handoffs/{token}"), None),
+    ];
+    for (method, path, body) in unknown {
+        assert_eq!(same_on_tenant(&fx, method, &path, body).await, 404);
+    }
+    fx.fleet.close_all().await;
+}
+
+/// The calendar routes read the calendar name by name. A tenant route then
+/// reads, replaces and deletes a calendar of the tenant file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_calendar_routes_read_their_path_on_a_tenant() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme"]).await;
+    let create = json!({ "name": "quiet-days" });
+    assert_eq!(
+        same_on_tenant(&fx, "POST", "/calendars", Some(create)).await,
+        201
+    );
+    assert_eq!(
+        same_on_tenant(&fx, "GET", "/calendars/quiet-days", None).await,
+        200
+    );
+    let dates = json!({ "exclusion_dates": ["2026-12-25"] });
+    assert_eq!(
+        same_on_tenant(&fx, "PUT", "/calendars/quiet-days", Some(dates)).await,
+        204
+    );
+    assert_eq!(
+        same_on_tenant(&fx, "DELETE", "/calendars/quiet-days", None).await,
+        204
+    );
+    fx.fleet.close_all().await;
+}
+
+/// The schedule backfill, preview and history routes read the schedule id
+/// by name. A tenant route then answers an unknown schedule as the control
+/// route does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schedule_routes_read_their_path_on_a_tenant() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme"]).await;
+    let id = uuid::Uuid::new_v4();
+    let window = json!({ "from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z" });
+    let cases = [
+        (
+            "POST",
+            format!("/admin/schedules/{id}/backfill"),
+            Some(window),
+            404,
+        ),
+        ("GET", format!("/admin/schedules/{id}/preview"), None, 404),
+        ("GET", format!("/admin/schedules/{id}/decisions"), None, 200),
+        ("GET", format!("/admin/schedules/{id}/runs"), None, 404),
+    ];
+    for (method, path, body, want) in cases {
+        assert_eq!(
+            same_on_tenant(&fx, method, &path, body).await,
+            want,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        same_on_tenant(&fx, "GET", "/admin/schedules/not-a-uuid/preview", None).await,
+        400
+    );
+    fx.fleet.close_all().await;
+}
+
 /// The management API never creates a tenant, even when the fleet creates
 /// on demand. An unknown tenant is a `404` and leaves no file behind.
 #[tokio::test(flavor = "multi_thread")]

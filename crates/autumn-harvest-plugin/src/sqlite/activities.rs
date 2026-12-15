@@ -91,6 +91,20 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
 
 // ── Request bodies ───────────────────────────────────────────────────────────
 
+/// The `{activity_name}` segment. A tenant route adds the tenant to the
+/// path, so a bare `Path<String>` would refuse it.
+#[derive(Deserialize)]
+struct SqliteActivityNameParams {
+    activity_name: String,
+}
+
+/// The `{token}` segment of an external handoff route. It ignores the
+/// tenant segment of a tenant route.
+#[derive(Deserialize)]
+struct SqliteTokenParams {
+    token: String,
+}
+
 #[derive(Deserialize)]
 struct ActivityTaskParams {
     id: String,
@@ -158,7 +172,7 @@ async fn list_activities(State(state): State<ApiState>) -> Result<Json<Value>, A
 /// registered nor held is a `404`.
 async fn get_activity(
     State(state): State<ApiState>,
-    Path(activity_name): Path<String>,
+    Path(SqliteActivityNameParams { activity_name }): Path<SqliteActivityNameParams>,
 ) -> Result<Json<Value>, AutumnError> {
     let activity_name = autumn_harvest::activity_pause::validate_activity_name(&activity_name)
         .map_err(|error| AutumnError::bad_request_msg(error.to_string()))?;
@@ -430,7 +444,7 @@ async fn settle_token(
 /// state. Each call adds an audit row.
 async fn complete(
     State(state): State<ApiState>,
-    Path(token): Path<String>,
+    Path(SqliteTokenParams { token }): Path<SqliteTokenParams>,
     headers: HeaderMap,
     Json(request): Json<SqliteCompleteExternalRequest>,
 ) -> Result<Json<Value>, AutumnError> {
@@ -450,7 +464,7 @@ async fn complete(
 /// [`complete`].
 async fn fail(
     State(state): State<ApiState>,
-    Path(token): Path<String>,
+    Path(SqliteTokenParams { token }): Path<SqliteTokenParams>,
     headers: HeaderMap,
     Json(request): Json<SqliteFailExternalRequest>,
 ) -> Result<Json<Value>, AutumnError> {
@@ -510,7 +524,7 @@ fn beat(
 /// A heartbeat writes no audit row, as on Postgres.
 async fn heartbeat(
     State(state): State<ApiState>,
-    Path(raw): Path<String>,
+    Path(SqliteTokenParams { token: raw }): Path<SqliteTokenParams>,
     Json(request): Json<SqliteHeartbeatExternalRequest>,
 ) -> Result<Json<Value>, AutumnError> {
     let token = crate::api::parse_external_token(&raw)?;
@@ -611,7 +625,7 @@ async fn list_handoffs(
 /// `GET /admin/external-handoffs/{token}`. An unknown token is a `404`.
 async fn get_handoff(
     State(state): State<ApiState>,
-    Path(raw): Path<String>,
+    Path(SqliteTokenParams { token: raw }): Path<SqliteTokenParams>,
 ) -> Result<Json<Value>, AutumnError> {
     let token = crate::api::parse_external_token(&raw)?;
     let filter = ExternalHandoffFilter::new().token(token).limit(1);

@@ -107,6 +107,17 @@ scope open, so its drop closes the savepoint too. Tests:
 `a_cancelled_fresh_start_rolls_back_and_frees_the_connection` in the SQLite
 suite and `a_failed_end_still_closes_the_savepoint` in its unit tests.
 
+**Tenant routes read their path by name.** With `sqlite_per_tenant`, each
+route also serves under `/tenants/{tenant}`, so axum hands a handler two
+path parameters. The activity get, external token, handoff get, calendar
+get, replace and delete, and schedule backfill, preview and history routes
+read one bare `Path` value. So each answered `500` on a tenant before its
+handler ran. Each now reads a named struct that ignores the tenant segment.
+The Postgres routes have no tenant segment. Tests:
+`the_activity_routes_read_their_path_on_a_tenant`,
+`the_calendar_routes_read_their_path_on_a_tenant` and
+`the_schedule_routes_read_their_path_on_a_tenant` in `sqlite_plugin_fleet`.
+
 **Admission gates on SQLite (issue #2941).** The SQLite runtime stores
 operator admission gates in `harvest_admission_gates` of the Harvest
 file. `SqliteRuntime` gains `create_admission_gate`,
