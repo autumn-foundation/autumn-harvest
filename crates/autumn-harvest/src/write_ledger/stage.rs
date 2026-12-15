@@ -123,6 +123,9 @@ impl WriteLedgerConfig {
     }
 
     /// Whether the config names `activity_type` as a write-path activity.
+    ///
+    /// The name is reserved for a codes-only row of a terminal timeout or
+    /// cancel. No engine path reads it yet, on either backend.
     #[must_use]
     pub fn is_write_activity(&self, activity_type: &str) -> bool {
         self.write_activities.contains(activity_type)

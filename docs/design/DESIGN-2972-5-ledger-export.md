@@ -80,7 +80,7 @@ record no option row for phase 5. The decisions of this phase are in
 
 | # | Failure | Answer | Phase |
 |---|---|---|---|
-| R29 | An export becomes a second store of personal data. | The export carries keyed digests and codes, never payloads. Erasure destroys the per-execution digest key, so nobody can reverse or recompute a digest ([section 5](#5-design)). | 5 |
+| R29 | An export becomes a second store of personal data. | The export carries keyed digests and codes, never payloads. Erasure destroys the per-execution digest key, so the live store and the root cannot reverse or recompute a digest. A copy from before the erasure keeps the sealed key until it expires ([section 5.3](#53-erasure)). | 5 |
 
 The [hub index](DESIGN-2972.md#06-reverse-brainstorm-how-can-this-design-fail)
 lists the records that own the other rows.
@@ -96,18 +96,28 @@ keyed chain code of `audit_export`. A new `WriteLedgerSink` trait carries
 `WriteLedgerRecord`. `AuditSink` does not change. The stream never chains
 `harvest_events`, because both sanctioned writers rewrite `event_data`.
 
-- The intent is `ActivityScheduled`. The outcome is a fold over appended
-  events.
+- The plan read the intent from `ActivityScheduled` and the outcome from a
+  fold over appended events. As built (#3073), the write-path activity
+  stages the entry from its request and its `ToolOutcome`, before the
+  completion commit. The engine stores the entry in that commit. So the
+  entry holds what the completion event records, and `occurred_at` is the
+  worker clock at staging, not the time of the event.
 - Each record is one resolved tool step. A compensation step holds refs and
   codes only, with no digest.
 - A record carries keyed digests, kinds, classes, residue codes, the waiver
-  and the kind of the recorded basis of each class. It carries no payload.
+  kind and the kind of the recorded basis of each class. It carries no
+  payload. The waiver kind stays unset until the activity input carries
+  it. That is an open follow-up of epic #2972.
+- A record keeps a tool name only when the name resolves to a tool of the
+  mandate that the harness knows. The model chooses the name, so an
+  unknown name can hold personal data, and erasure does not reach it.
+  The call id is the id that the provider server or the adapter mints.
 - The shape follows an existing OCSF class with the `ai_operation` profile.
   Class, residue and waiver go in an extension.
 
 **No `proven_at` and no `canary_id` (#3069).** The source plan deferred
 proof by a production canary. No phase produces these fields, and no event
-records them. A record is built from events only. In the engine, a canary
+records them. A record holds only what history holds. In the engine, a canary
 is the liveness canary (#796) or the replay canary (#512). Neither one
 proves the class of a tool. The fence conformance kit runs in a test of the
 app and records nothing at run time. A field that is always null adds a
@@ -144,7 +154,9 @@ builds without the `db` feature, and both backends store its one shape.
   `WriteLedgerRecord::check` refuses a decoded record whose two halves
   differ. Each unset field serializes as `null`.
 - The waiver field holds the waiver kind only, because history records no
-  more. The agent maps its types to codes in `reversibility/ledger.rs`.
+  more. It stays `null` until the activity input carries the waiver of the
+  model turn. That is an open follow-up of epic #2972. The agent maps its
+  types to codes in `reversibility/ledger.rs`.
 
 ### 5.2 Storage
 
@@ -328,7 +340,8 @@ lock, so a seq never repeats and never leaves a hole.
   `fire_due_write_ledger_exports`, in the same checker resident as the audit
   export.
 - SQLite: the same stamp and fold run in one `BEGIN IMMEDIATE` writer turn
-  on the driver task. Each file is shard 0.
+  on the driver task. Each file draws a random shard once, when it is
+  created, and keeps it in `harvest_write_ledger_file`.
 - SQLite delivery runs on a separate task, bounded by the lease. Apply is a
   second writer turn, guarded on the epoch.
 - rusqlite 0.43 bundles a SQLite newer than 3.33. So `UPDATE ... FROM` with
@@ -344,8 +357,11 @@ share no seq and no chain, so phase 5 closes no part of #2947.
 So `cargo xtask audit parity-gaps` passes with no new entry.
 
 **Rollout (#3068).** Turn the switch on only after the whole fleet runs
-phase 5. To roll back, turn it off, and wait until
-`last_acked_seq = last_assigned_seq`. Then roll back.
+phase 5. To roll back, keep the export on and stop the write-path work.
+Wait until no row has `export_seq IS NULL`, and until
+`last_acked_seq = last_assigned_seq`. Then turn the switch off and roll
+back. A claim runs only while the export is on, so a removed export
+strands each unstamped row.
 
 **As built (#3074).** The stream ships on both backends.
 
@@ -375,9 +391,10 @@ phase 5. To roll back, turn it off, and wait until
   pump at the driver tick for the control file and for each fleet tenant
   file. The claim and the apply run on the driver, the delivery on the pump
   task.
-- A receiver dedupes on `(stream_id, shard, seq)`. Each SQLite file is
-  shard 0 with its own seq, so each fleet tenant file streams under its own
-  stream id, `harvest_write_ledger:<key name>`. A tenant id over 36 bytes
+- A receiver dedupes on `(stream_id, shard, seq)`. Each SQLite file has
+  its own random shard and its own seq, so a file that a fleet creates again
+  never repeats a key. Each fleet tenant file streams under its own stream
+  id, `harvest_write_ledger:<key name>`. A tenant id over 36 bytes
   does not fit a code. That file records its rows, and the plugin logs an
   error and streams nothing from it. This replaces the refusal that the
   Switch section planned for `sqlite_per_tenant`.
@@ -385,6 +402,17 @@ phase 5. To roll back, turn it off, and wait until
   URL. The SQLite plugin has no audit webhook stream, so it needs no check.
 - No redrive, decommission or status route for the ledger cursor ships
   yet. The audit cursor keeps its own.
+- One live cursor exports a database. A ledger row names no shard. So of
+  two live cursors, the one with the lower `(stream_id, shard_id)` exports,
+  and the other defers with the refusal `SharedDatabase`. A new cursor
+  starts after the stamped rows. `retire_export_cursor` and
+  `SqliteRuntime::retire_write_ledger_cursor` hand a database to a new
+  stream id.
+- The plugin sends the backlog of a woken fleet tenant file before it
+  closes the file. A file that closes with a backlog records a wake.
+- No retention deletes a ledger row, on either backend. A deleted row is a
+  gap that the verifier reports. The guide gives sizing guidance. An
+  operator purge is not built yet.
 
 **Migration rules.**
 
@@ -406,7 +434,13 @@ never touches an exported record:
   A plain digest of an email address or an amount yields to a dictionary.
 - The chain runs over the keyed digests.
 - Erasure of the execution destroys its digest key. The chain still
-  verifies. After that, nobody can reverse or recompute a digest.
+  verifies. After that, the live store and the root cannot reverse or
+  recompute a digest.
+- A copy from before the erasure still holds the sealed key: a backup, a
+  replica, a WAL frame or archive, a Postgres dead tuple before `VACUUM`,
+  or a point-in-time restore. That copy and the root unseal the key. The
+  guarantee holds once those copies expire or the root is retired. The
+  SQLite delete runs with `secure_delete` on, so a freed page holds zeros.
 - The key is random and stored sealed under a deployment root
   ([section 5.2](#52-storage)). Rotation does not re-seal a key, because a
   key row refuses every `UPDATE`.

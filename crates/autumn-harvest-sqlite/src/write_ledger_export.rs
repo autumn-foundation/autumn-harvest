@@ -5,8 +5,14 @@
 //! twin. The shared code of the core crate stamps the chain and delivers a
 //! batch, so this module only reads and writes rows.
 //!
-//! - Each file is shard 0. The claim runs in one `BEGIN IMMEDIATE` writer
-//!   turn, so no other writer stamps a seq at the same time.
+//! - Each file streams under its own shard, which [`file_shard`] reads. The
+//!   file draws it at random when it is created. So a deleted and re-created
+//!   file never reuses the stream, shard and seq of an old record.
+//! - One live cursor exports a file, because a row has no shard. A cursor
+//!   is created only when no other live cursor is in the file. Of two live
+//!   cursors, the one that sorts first by stream and shard exports.
+//! - The claim runs in one `BEGIN IMMEDIATE` writer turn, so no other
+//!   writer stamps a seq at the same time.
 //! - The delivery runs outside the writer turn. The apply is a second writer
 //!   turn, guarded on the epoch of the claim.
 //! - The claim reads the stream id from its caller. So issue #2947 can add
@@ -24,13 +30,13 @@ use autumn_harvest::completion_callback::CallbackSecret;
 use autumn_harvest::time::Timestamp;
 use autumn_harvest::write_ledger::{
     LedgerChainFold, LedgerChainRefusal, LedgerChainRow, LedgerChainVerifier, LedgerClaim,
-    LedgerCode, LedgerCursorChain, LedgerCursorState, WriteLedgerError, WriteLedgerExport,
-    add_cursor_findings, ledger_anchor, ledger_record, reanchored_checkpoint,
+    LedgerCode, LedgerCursorChain, LedgerCursorState, LedgerRow, LedgerRowStamp, WriteLedgerError,
+    WriteLedgerExport, add_cursor_findings, ledger_anchor, ledger_record, reanchored_checkpoint,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
 use crate::error::SqliteResult;
-use crate::write_ledger::{COLUMNS, raw_row};
+use crate::write_ledger::{COLUMNS, STAMP_COLUMN, raw_row};
 
 /// Rows that the verifier reads per query.
 const VERIFY_PAGE_ROWS: i64 = 1_000;
@@ -121,12 +127,47 @@ fn read_cursor(
     }))
 }
 
-/// Whether a live cursor of `stream_id` for another shard is in this file.
+/// The shard of this file in the ledger stream (issue #3074).
+///
+/// The schema draws it at random when it creates the file, and it never
+/// changes. A receiver dedupes on the stream, the shard and the seq. So a
+/// re-created file, whose seq starts at 1 again, never collides with the
+/// records of the file before it.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the query
+/// fails.
+pub fn file_shard(conn: &Connection) -> SqliteResult<i32> {
+    let shard: i32 = conn
+        .prepare_cached("SELECT shard_id FROM harvest_write_ledger_file WHERE id = 1")?
+        .query_row([], |r| r.get(0))?;
+    Ok(shard)
+}
+
+/// Whether a live cursor other than `stream_id` on `shard` is in this file,
+/// of any stream. Two such cursors would share the seq space of one table.
 fn other_live_cursor(conn: &Connection, stream_id: &LedgerCode, shard: i32) -> SqliteResult<bool> {
     let present: bool = conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM harvest_write_ledger_cursor \
-             WHERE stream_id = ?1 AND shard_id <> ?2 AND retired_at IS NULL)",
+             WHERE NOT (stream_id = ?1 AND shard_id = ?2) AND retired_at IS NULL)",
+        )?
+        .query_row(params![stream_id.as_str(), shard], |r| r.get(0))?;
+    Ok(present)
+}
+
+/// Whether a live cursor that sorts before `stream_id` on `shard` is in
+/// this file. That cursor exports the file, so this one defers.
+fn earlier_live_cursor(
+    conn: &Connection,
+    stream_id: &LedgerCode,
+    shard: i32,
+) -> SqliteResult<bool> {
+    let present: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM harvest_write_ledger_cursor \
+             WHERE (stream_id, shard_id) < (?1, ?2) AND retired_at IS NULL)",
         )?
         .query_row(params![stream_id.as_str(), shard], |r| r.get(0))?;
     Ok(present)
@@ -135,9 +176,15 @@ fn other_live_cursor(conn: &Connection, stream_id: &LedgerCode, shard: i32) -> S
 /// Create the cursor of `stream_id` on `shard`, or heartbeat a live one.
 ///
 /// It is the twin of `autumn_harvest::write_ledger::pg::ensure_export_cursor`.
-/// A new row starts at the highest stamped seq of the file. A retired row
-/// stays retired. A guard refuses an `INSERT` over a cursor row, so the
-/// insert skips a stored row first.
+/// It creates no cursor while another live cursor is in the file. A new row
+/// starts at the highest stamped seq of the file, and its acknowledged seq
+/// starts there too. So it never sends a row that another cursor stamped. A
+/// retired row stays retired. A guard refuses an `INSERT` over a cursor
+/// row, so the insert skips a stored row first.
+///
+/// It writes only when it creates the row. One process owns the file, so a
+/// live cursor needs no heartbeat. An idle tick then adds no frame to the
+/// write-ahead log or to a fleet replica.
 ///
 /// # Errors
 ///
@@ -152,15 +199,14 @@ pub fn ensure_export_cursor(
     let now = millis(now);
     conn.prepare_cached(
         "INSERT INTO harvest_write_ledger_cursor \
-             (stream_id, shard_id, last_assigned_seq, next_attempt_at, updated_at) \
-         SELECT ?1, ?2, COALESCE((SELECT MAX(export_seq) FROM harvest_write_ledger), 0), ?3, ?3 \
+             (stream_id, shard_id, last_assigned_seq, last_acked_seq, next_attempt_at, \
+              updated_at) \
+         SELECT ?1, ?2, m.seq, m.seq, ?3, ?3 \
+         FROM (SELECT COALESCE(MAX(export_seq), 0) AS seq FROM harvest_write_ledger) m \
          WHERE NOT EXISTS (SELECT 1 FROM harvest_write_ledger_cursor \
-                           WHERE stream_id = ?1 AND shard_id = ?2)",
-    )?
-    .execute(params![stream_id.as_str(), shard, now])?;
-    conn.prepare_cached(
-        "UPDATE harvest_write_ledger_cursor SET updated_at = ?3 \
-         WHERE stream_id = ?1 AND shard_id = ?2 AND retired_at IS NULL",
+                           WHERE stream_id = ?1 AND shard_id = ?2) \
+           AND NOT EXISTS (SELECT 1 FROM harvest_write_ledger_cursor \
+                           WHERE retired_at IS NULL)",
     )?
     .execute(params![stream_id.as_str(), shard, now])?;
     Ok(())
@@ -176,12 +222,7 @@ fn stamp_rows(
     state: &LedgerCursorState,
 ) -> SqliteResult<()> {
     let key = export.chain_key();
-    let refusal = if other_live_cursor(conn, stream_id, shard)? {
-        Err(LedgerChainRefusal::SharedDatabase)
-    } else {
-        ledger_anchor(key, stream_id, shard, state.last_assigned_seq, &state.chain)
-    };
-    let anchor = match refusal {
+    let anchor = match ledger_anchor(key, stream_id, shard, state.last_assigned_seq, &state.chain) {
         Ok(anchor) => anchor,
         Err(refusal) => {
             tracing::error!(
@@ -298,6 +339,18 @@ pub fn claim_export_batch(
         return Ok(None);
     };
     if !state.is_due(now) {
+        return Ok(None);
+    }
+    if earlier_live_cursor(&tx, stream_id, shard)? {
+        // That cursor exports every row of this file. This one stamps and
+        // sends nothing, so no row goes out twice.
+        tracing::warn!(
+            shard,
+            stream = stream_id.as_str(),
+            refusal = ?LedgerChainRefusal::SharedDatabase,
+            "another live write ledger cursor exports this file, so this one sends \
+             nothing; retire the other cursor if its exporter is gone"
+        );
         return Ok(None);
     }
     stamp_rows(&tx, export, stream_id, shard, &state)?;
@@ -429,6 +482,69 @@ pub fn release_export_claim(
     Ok(())
 }
 
+/// When the ledger of `stream_id` on `shard` next has work for an
+/// exporter, in epoch milliseconds, or `None` when it has none.
+///
+/// The ledger has work when a row is unstamped, or when a stamped row is
+/// not acknowledged. The time is then the end of the backoff and of the
+/// lease of the cursor, or `now` with no cursor yet. A retired cursor has
+/// no exporter, so it gives `None`. A fleet host reads it before it closes
+/// a tenant, so a closed file opens again to stream its rows.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read fails.
+pub fn export_due_at(
+    conn: &Connection,
+    stream_id: &LedgerCode,
+    shard: i32,
+    now: Timestamp,
+) -> SqliteResult<Option<i64>> {
+    let due: Option<i64> = conn
+        .prepare_cached(
+            "SELECT CASE \
+                 WHEN c.retired_at IS NOT NULL THEN NULL \
+                 WHEN EXISTS (SELECT 1 FROM harvest_write_ledger WHERE export_seq IS NULL) \
+                   OR c.last_acked_seq < c.last_assigned_seq \
+                 THEN MAX(COALESCE(c.next_attempt_at, ?3), COALESCE(c.lease_until, ?3)) \
+             END \
+             FROM (SELECT 1) \
+             LEFT JOIN harvest_write_ledger_cursor c \
+               ON c.stream_id = ?1 AND c.shard_id = ?2",
+        )?
+        .query_row(params![stream_id.as_str(), shard, millis(now)], |r| {
+            r.get(0)
+        })?;
+    Ok(due)
+}
+
+/// Retire the cursor of `stream_id` on `shard`.
+///
+/// It is the twin of `autumn_harvest::write_ledger::pg::retire_export_cursor`.
+/// A retired cursor never claims again. Retire the cursor of a stream that
+/// no exporter serves, such as the stream of a file before a fleet took it
+/// over. Returns `true` when a live cursor was retired.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the statement
+/// fails.
+pub fn retire_export_cursor(
+    conn: &Connection,
+    stream_id: &LedgerCode,
+    shard: i32,
+    now: Timestamp,
+) -> SqliteResult<bool> {
+    let retired = conn
+        .prepare_cached(
+            "UPDATE harvest_write_ledger_cursor \
+             SET retired_at = ?3, lease_until = NULL, updated_at = ?3 \
+             WHERE stream_id = ?1 AND shard_id = ?2 AND retired_at IS NULL",
+        )?
+        .execute(params![stream_id.as_str(), shard, millis(now)])?;
+    Ok(retired > 0)
+}
+
 /// Start a new chain of `stream_id` on `shard` after its stamped rows.
 ///
 /// It is the twin of `autumn_harvest::write_ledger::pg::reanchor_export_chain`.
@@ -465,6 +581,26 @@ pub fn reanchor_export_chain(
     Ok(Some(checkpoint))
 }
 
+/// The stamp of a row for the verifier, and the row when it parses.
+///
+/// A Postgres id column holds a UUID only. A `SQLite` one holds any text of
+/// 36 bytes. So an id that does not parse is a changed row: the verifier
+/// reports it, and the read goes on.
+fn verify_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Option<LedgerRow>, LedgerRowStamp)> {
+    match raw_row(row) {
+        Ok((ledger_row, stamp)) => Ok((Some(ledger_row), stamp)),
+        Err(rusqlite::Error::FromSqlConversionFailure(..)) => Ok((
+            None,
+            LedgerRowStamp {
+                export_seq: row.get(STAMP_COLUMN)?,
+                chain_prev: row.get(STAMP_COLUMN + 1)?,
+                chain_hash: row.get(STAMP_COLUMN + 2)?,
+            },
+        )),
+        Err(error) => Err(error),
+    }
+}
+
 /// Verify the chain of `stream_id` on `shard` under any of `keys`.
 ///
 /// It is the twin of `autumn_harvest::write_ledger::pg::verify_export_chain`,
@@ -496,7 +632,7 @@ pub fn verify_export_chain(
     loop {
         let raw = stmt.query_map(
             params![after_seq, bound.unwrap_or(i64::MAX), VERIFY_PAGE_ROWS],
-            raw_row,
+            verify_row,
         )?;
         let mut last = None;
         for read in raw {
@@ -513,7 +649,9 @@ pub fn verify_export_chain(
                 .chain_hash
                 .as_deref()
                 .and_then(autumn_harvest::audit_chain::from_bytes);
-            let stored = row.into_stored(stamp).ok();
+            // A row that breaks a rule pushes no entry, so the verifier
+            // reports it as tampered, as the Postgres twin does.
+            let stored = row.and_then(|row| row.into_stored(stamp).ok());
             verifier.push(LedgerChainRow {
                 seq,
                 entry: stored.as_ref().map(|s| &s.entry),

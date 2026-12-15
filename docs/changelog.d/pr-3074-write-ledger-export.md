@@ -37,6 +37,21 @@ records the same bytes as before.
   its own task. Each fleet tenant file streams under its own stream id,
   `harvest_write_ledger:<key name>`. A tenant id over 36 bytes does not fit
   one, so that file is not streamed, and the plugin logs an error.
+- One live cursor exports a database, because a ledger row names no shard.
+  Of two live cursors, the lower `(stream_id, shard_id)` exports and the
+  other defers with `SharedDatabase`. A new cursor starts after the stamped
+  rows, so it never sends a row again. `retire_export_cursor` and
+  `SqliteRuntime::retire_write_ledger_cursor` hand a database to a new
+  stream id.
+- Each SQLite file draws a random shard once, when it is created, and keeps
+  it in the new append-only table `harvest_write_ledger_file`. A fleet file
+  that is deleted and created again never repeats a record key.
+- The plugin sends the backlog of a woken fleet tenant file before it closes
+  the file. A file that closes with a backlog records a wake.
+- The Postgres pass stops at once on shutdown, and a hung apply releases
+  its connection after the ack bound.
+- No retention deletes a ledger row, on either backend. The guide gives
+  sizing guidance. An operator purge is not built yet.
 - No new event, no writer of `harvest_events`, no migration and no patch id.
 
 Tests: `the_export_carries_no_payload_and_no_plain_digest` on both backends

@@ -511,7 +511,7 @@ mod staging {
     #[test]
     fn a_run_with_no_opt_in_stages_nothing() {
         let ctx = ctx(false);
-        stage_call(&ctx, &request(), &ToolOutcome::ok("sent"));
+        stage_call(&ctx, &request(), &ToolOutcome::ok("sent"), true);
         assert!(ctx.take_staged_writes().is_none());
     }
 
@@ -527,7 +527,7 @@ mod staging {
         });
         outcome.residue = vec![Residue::Unknown; 20];
         outcome.violations = vec![Violation::PreconditionEcho];
-        stage_call(&ctx, &request(), &outcome);
+        stage_call(&ctx, &request(), &outcome, true);
         let staged = ctx.take_staged_writes().expect("one entry");
         assert_eq!(staged.len(), 1);
         assert!(staged.needs_key(), "a call digests its input and result");
@@ -551,12 +551,77 @@ mod staging {
         assert!(entry.waiver.is_none(), "the activity input holds no waiver");
     }
 
+    /// A model that the call path never asks.
+    #[derive(Debug)]
+    struct NoModel;
+
+    impl crate::model::AgentModel for NoModel {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a crate::model::ChatRequest,
+        ) -> crate::model::BoxFuture<'a, Result<crate::model::ChatResponse, crate::AgentError>>
+        {
+            Box::pin(async { Err(crate::AgentError::new(crate::ErrorKind::Provider, "unused")) })
+        }
+    }
+
+    /// A harness with one tool, `send_email`.
+    fn harness() -> crate::AgentHarness {
+        let tool = crate::tool::FnTool::new("send_email", "send", json!({}), |_| async {
+            Ok(json!("sent"))
+        });
+        crate::AgentHarness::new(Arc::new(NoModel)).tool(Arc::new(tool))
+    }
+
+    /// A name that the model makes up can hold personal data, and erasure
+    /// never reaches a ledger row. So a call to an unknown tool records no
+    /// tool name.
+    #[tokio::test]
+    async fn an_unknown_tool_name_is_never_recorded() {
+        let ctx = ctx(true);
+        let mut request = request();
+        request.call.name = "Jane_Doe_DOB_1980-02-03".to_owned();
+        crate::workflow::tool_call_in(&harness(), &ctx, request)
+            .await
+            .expect("an outcome");
+        let entries = ctx.take_staged_writes().expect("staged").into_entries(None);
+        assert_eq!(entries.len(), 1, "the resolved call still has its row");
+        assert!(entries[0].tool.is_none(), "{:?}", entries[0].tool);
+    }
+
+    /// A call outside the mandate records no tool name either.
+    #[tokio::test]
+    async fn a_tool_outside_the_mandate_is_never_recorded() {
+        let ctx = ctx(true);
+        let mut request = request();
+        request.allowed_tools = Some(std::collections::BTreeSet::new());
+        crate::workflow::tool_call_in(&harness(), &ctx, request)
+            .await
+            .expect("an outcome");
+        let entries = ctx.take_staged_writes().expect("staged").into_entries(None);
+        assert!(entries[0].tool.is_none(), "{:?}", entries[0].tool);
+    }
+
+    /// A known tool keeps its name.
+    #[tokio::test]
+    async fn a_known_tool_name_is_recorded() {
+        let ctx = ctx(true);
+        crate::workflow::tool_call_in(&harness(), &ctx, request())
+            .await
+            .expect("an outcome");
+        let entries = ctx.take_staged_writes().expect("staged").into_entries(None);
+        assert_eq!(
+            entries[0].tool.as_ref().map(LedgerId::as_str),
+            Some("send_email")
+        );
+    }
+
     #[test]
     fn a_call_id_that_fails_the_check_keeps_the_rest_of_the_entry() {
         let ctx = ctx(true);
         let mut request = request();
         request.call.id = "id with spaces".to_owned();
-        stage_call(&ctx, &request, &ToolOutcome::ok("sent"));
+        stage_call(&ctx, &request, &ToolOutcome::ok("sent"), true);
         let entries = ctx.take_staged_writes().expect("staged").into_entries(None);
         assert!(entries[0].call.is_none());
         assert_eq!(

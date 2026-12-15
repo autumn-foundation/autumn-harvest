@@ -431,6 +431,65 @@ fn a_destroyed_key_is_never_recreated() {
     assert!(!insert_key(&conn, unkeyed, &root_id, &sealed).expect("insert"));
 }
 
+/// Whether `needle` occurs in the bytes of the file at `path`, or of its
+/// write-ahead log.
+fn file_holds(path: &std::path::Path, needle: &[u8]) -> bool {
+    let mut found = false;
+    for candidate in [path.to_path_buf(), path.with_extension("sqlite3-wal")] {
+        let Ok(bytes) = std::fs::read(&candidate) else {
+            continue;
+        };
+        found |= bytes.windows(needle.len()).any(|window| window == needle);
+    }
+    found
+}
+
+/// A destroyed key leaves no copy of its sealed bytes in a freed page. The
+/// root stays configured, so a copy of the sealed key in the file would
+/// unseal the key again (R29).
+#[test]
+fn a_destroyed_key_leaves_no_sealed_bytes_in_the_file() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("ledger.sqlite3");
+    let rt = SqliteRuntime::open(&path).expect("open");
+    let conn = Connection::open(&path).expect("connect");
+    let root = LedgerRoot::generate();
+    let root_id = code("root-2026");
+    // Three keys on one page. Retention then purges the oldest one, so the
+    // freed space of the destroyed key joins a free block. The marker then
+    // lands in that block, not over the sealed bytes.
+    let purged = ExecutionId::new();
+    let execution = ExecutionId::new();
+    let kept = ExecutionId::new();
+    let sealed = LedgerKey::generate().seal(&root, execution);
+    for (run, key) in [
+        (purged, LedgerKey::generate().seal(&root, purged)),
+        (execution, sealed),
+        (kept, LedgerKey::generate().seal(&root, kept)),
+    ] {
+        assert!(insert_key(&conn, run, &root_id, &key).expect("insert"));
+    }
+    conn.execute(
+        "DELETE FROM harvest_write_ledger_keys WHERE exec_id = ?1",
+        [purged.to_string()],
+    )
+    .expect("retention deletes a key row");
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint");
+    assert!(
+        file_holds(&path, sealed.as_bytes().as_slice()),
+        "the live key is in the file"
+    );
+
+    assert!(rt.destroy_write_ledger_key(execution).expect("destroy"));
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint");
+    assert!(
+        !file_holds(&path, sealed.as_bytes().as_slice()),
+        "a freed page keeps the sealed key"
+    );
+}
+
 /// The cursor never lowers its assigned seq or its claim epoch, and a
 /// cursor row is never deleted.
 #[test]
@@ -479,7 +538,7 @@ async fn an_older_file_gains_the_tables_and_a_run_writes_no_row() {
     let conn = Connection::open(&path).expect("connect");
     conn.execute_batch(
         "DROP TABLE harvest_write_ledger; DROP TABLE harvest_write_ledger_keys; \
-         DROP TABLE harvest_write_ledger_cursor;",
+         DROP TABLE harvest_write_ledger_cursor; DROP TABLE harvest_write_ledger_file;",
     )
     .expect("make the file look older");
     drop(conn);
@@ -495,7 +554,13 @@ async fn an_older_file_gains_the_tables_and_a_run_writes_no_row() {
             |r| r.get(0),
         )
         .expect("count the guards");
-    assert_eq!(triggers, 7, "each guard is back");
+    assert_eq!(triggers, 10, "each guard is back");
+    let shard: i64 = conn
+        .query_row("SELECT shard_id FROM harvest_write_ledger_file", [], |r| {
+            r.get(0)
+        })
+        .expect("the file drew its shard");
+    assert!(shard > 0, "{shard}");
 }
 
 // ── The opt-in writer (issue #3073) ──────────────────────────────────────────

@@ -118,12 +118,20 @@ impl ActivityContext {
     /// - A code-only step passes a value.
     /// - The attempt already staged
     ///   [`crate::write_ledger::MAX_LEDGER_ENTRIES_PER_ATTEMPT`] entries.
+    /// - The attempt already committed through `run_transactional`
+    ///   ([`crate::write_ledger::WriteLedgerError::AfterCommit`]). That
+    ///   commit stores the entries staged before it. So stage each entry
+    ///   before the commit, inside the closure or before the call.
     pub fn record_write(
         &self,
         entry: crate::write_ledger::WriteLedgerEntry,
         input: Option<&[u8]>,
         output: Option<&[u8]>,
     ) -> Result<(), crate::write_ledger::WriteLedgerError> {
+        #[cfg(feature = "db")]
+        if self.write_ledger.enabled() && self.transactional_commit_occurred() {
+            return Err(crate::write_ledger::WriteLedgerError::AfterCommit);
+        }
         self.write_ledger
             .record(self.write_attempt(), entry, input, output)
     }
@@ -672,6 +680,33 @@ mod activity_info_tests {
             .with_queue_name("payments")
             .with_attempt(2)
             .with_max_attempts(5)
+    }
+
+    /// A ledger entry staged after `run_transactional` committed has no
+    /// commit left to store it in. The call refuses it, so the activity
+    /// learns that the call has no row (issue #3073).
+    #[cfg(feature = "db")]
+    #[test]
+    fn a_write_staged_after_a_transactional_commit_is_refused() {
+        let config = crate::write_ledger::WriteLedgerConfig::new(
+            crate::write_ledger::LedgerCode::new("root-1").expect("a code"),
+            crate::ledger_digest::LedgerRoot::generate(),
+        );
+        let ctx = configured().with_write_ledger(Some(std::sync::Arc::new(config)));
+        let entry = ctx
+            .write_ledger_entry(crate::write_ledger::LedgerStep::Call)
+            .expect("the switch is on");
+        ctx.record_write(entry, None, None)
+            .expect("before the commit the entry stages");
+        ctx.transactional_commit_occurred
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let late = ctx
+            .write_ledger_entry(crate::write_ledger::LedgerStep::Call)
+            .expect("the switch is on");
+        assert_eq!(
+            ctx.record_write(late, None, None),
+            Err(crate::write_ledger::WriteLedgerError::AfterCommit)
+        );
     }
 
     /// `with_activity_id` must keep the derived idempotency key in step.

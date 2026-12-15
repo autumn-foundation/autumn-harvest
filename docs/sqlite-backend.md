@@ -826,7 +826,11 @@ the digest key of each erased run. This backend has no erase yet (#2945),
 so `SqliteRuntime::destroy_write_ledger_key` gives the same step on its own.
 It deletes the sealed key and leaves a marker with no key material, so a
 later attempt of the run records no digest. No ledger row changes, so the
-keyed chain still verifies, and nobody can recompute an old digest. The
+keyed chain still verifies. The delete runs with `secure_delete` on, so the
+live file and the root cannot recompute an old digest. A WAL frame, a fleet
+replica or a backup from before the call keeps the sealed key until that
+copy expires, and a fleet restore to an earlier time brings the key back.
+The
 later erase calls it for each run that it erases, each child run included.
 Under `HarvestPlugin`, `HarvestSqlite::destroy_write_ledger_key` runs it on
 the driver task. A retention purge deletes the key with the run, as
@@ -835,12 +839,17 @@ with it.
 
 **The write ledger export (issue #3074).** With an export in the switch,
 the rows stream to a `WriteLedgerSink` under a dense seq and a keyed chain,
-as on Postgres. Each file is shard 0. The claim runs under
+as on Postgres. Each file draws a random shard once, when it is created,
+so a file that a fleet creates again never repeats a `(stream, shard, seq)`
+key. One live cursor exports a file. A new stream id waits until
+`retire_write_ledger_cursor` retires the old one. The claim runs under
 `BEGIN IMMEDIATE`, so it stamps each row once. An embedded app calls
 `SqliteRuntime::export_write_ledger_once` on its own cadence, and
 `verify_write_ledger_chain` checks the chain. The plugin runs a pump at the
 driver tick: the claim and the apply run on the driver, and the delivery on
-a task of its own. Each fleet tenant file streams under its own stream id,
+a task of its own. The plugin sends the backlog of a woken tenant file
+before it closes the file, and a file that closes with a backlog records a
+wake. Each fleet tenant file streams under its own stream id,
 `harvest_write_ledger:tenant:<id>`. A tenant id over 36 bytes does not fit
 one, so that file is not streamed.
 [The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)

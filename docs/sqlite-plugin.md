@@ -556,6 +556,12 @@ Postgres:
   `harvest_write_ledger`, and each fleet tenant file under its own stream
   id. A tenant id over 36 bytes does not fit a stream id, so that file
   records its ledger and streams nothing. The plugin logs an error.
+- Each file draws a random shard once, when it is created. A fleet file
+  that you delete and create again under the same tenant id gets a new
+  shard, so a receiver never drops its new records as duplicates.
+- A fleet tenant file that the plugin wakes for its due work sends its
+  ledger backlog before the file closes. A file that closes with a backlog
+  records a wake, so the rows stream without a new run.
 - This backend has no erase yet (#2945). Call
   `HarvestSqlite::destroy_write_ledger_key` for each run that you erase.
   `HarvestFleet::open_for` gives the handle of a tenant. The later erase

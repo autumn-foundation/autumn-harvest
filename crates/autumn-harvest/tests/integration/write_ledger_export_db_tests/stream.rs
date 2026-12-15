@@ -13,7 +13,7 @@ use autumn_harvest::ledger_digest::{DigestRole, LedgerKey};
 use autumn_harvest::types::{ActivityExecId, ExecutionId};
 use autumn_harvest::write_ledger::pg::{
     apply_export_outcome, claim_export_batch, ensure_export_cursor, export_once, insert_entries,
-    reanchor_export_chain, verify_export_chain,
+    reanchor_export_chain, retire_export_cursor, verify_export_chain,
 };
 use autumn_harvest::write_ledger::{
     LEDGER_STREAM, LedgerPosition, LedgerStep, ROLE_TOOL_ARGS, ROLE_TOOL_RESULT, WriteLedgerBatch,
@@ -477,4 +477,152 @@ async fn the_cursor_is_provisioned_once_and_claims_one_epoch_at_a_time() {
     .await
     .expect("claim");
     assert!(second.is_none());
+}
+
+/// Export `shard` until no batch is left. Returns the count of records.
+async fn drain_shard(
+    conn: &mut AsyncPgConnection,
+    export: &WriteLedgerExport,
+    shard: i32,
+) -> usize {
+    let mut total = 0;
+    for _ in 0..32 {
+        let sent = export_once(conn, export, shard).await.expect("export");
+        if sent == 0 {
+            return total;
+        }
+        total += sent;
+    }
+    panic!("the export did not drain");
+}
+
+#[derive(diesel::QueryableByName)]
+struct CursorRow {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    shard_id: i32,
+}
+
+async fn cursor_shards(conn: &mut AsyncPgConnection) -> Vec<i32> {
+    diesel::sql_query("SELECT shard_id FROM harvest_write_ledger_cursor ORDER BY shard_id")
+        .load::<CursorRow>(conn)
+        .await
+        .expect("cursors")
+        .into_iter()
+        .map(|row| row.shard_id)
+        .collect()
+}
+
+/// Two shards share one database, as in a pre-split rollout. The rows have
+/// no shard, so one cursor exports the database. The second shard sends no
+/// row again under its own label, and the stream never stops.
+#[tokio::test]
+async fn two_shards_in_one_database_export_each_row_once() {
+    let mut f = fixture("wl_stream_two_shards").await;
+    let conn = &mut f.conn;
+    let key = LedgerKey::generate();
+    insert_calls(conn, &key, 3).await;
+    let chain = chain_key(5);
+    let sink = Capture::new(200);
+    let export = export(Arc::clone(&sink), chain.clone(), 100);
+
+    assert_eq!(drain_shard(conn, &export, 0).await, 3);
+    assert_eq!(drain_shard(conn, &export, 1).await, 0, "no resend");
+    assert_eq!(
+        cursor_shards(conn).await,
+        vec![0],
+        "one cursor per database"
+    );
+
+    insert_calls(conn, &key, 2).await;
+    assert_eq!(drain_shard(conn, &export, 1).await, 0);
+    assert_eq!(drain_shard(conn, &export, 0).await, 2, "the stream goes on");
+    let records = sink.records();
+    let seqs: Vec<i64> = records.iter().map(|r| r.stamp().seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+    for record in &records {
+        assert_eq!(record.stamp().shard, 0);
+    }
+    let report = verify_export_chain(conn, &LEDGER_STREAM, 0, &[chain.secret().clone()], None)
+        .await
+        .expect("verify");
+    assert!(report.is_intact(), "{report:?}");
+}
+
+/// Two live cursors that already exist, as after a race of two first
+/// ticks: the lower one exports, the other one sends nothing.
+#[tokio::test]
+async fn of_two_live_cursors_the_lower_one_exports() {
+    let mut f = fixture("wl_stream_two_cursors").await;
+    let conn = &mut f.conn;
+    ensure_export_cursor(conn, &LEDGER_STREAM, 0)
+        .await
+        .expect("cursor 0");
+    conn.batch_execute(
+        "INSERT INTO harvest_write_ledger_cursor (stream_id, shard_id) \
+         VALUES ('harvest_write_ledger', 1)",
+    )
+    .await
+    .expect("cursor 1");
+    let key = LedgerKey::generate();
+    insert_calls(conn, &key, 2).await;
+    let sink = Capture::new(200);
+    let export = export(Arc::clone(&sink), chain_key(6), 100);
+
+    assert_eq!(drain_shard(conn, &export, 1).await, 0);
+    assert_eq!(stamped_seqs(conn).await, vec![None, None]);
+    assert_eq!(drain_shard(conn, &export, 0).await, 2);
+    assert_eq!(drain_shard(conn, &export, 1).await, 0);
+    assert_eq!(sink.records().len(), 2);
+}
+
+/// An unsharded cursor 0 stays in a database that became shard 1. An
+/// operator retires it. The new cursor never sends the old rows under its
+/// own label, and after a re-anchor it streams the new rows.
+#[tokio::test]
+async fn a_new_cursor_never_resends_the_rows_of_a_retired_one() {
+    let mut f = fixture("wl_stream_retire").await;
+    let conn = &mut f.conn;
+    let key = LedgerKey::generate();
+    insert_calls(conn, &key, 3).await;
+    let chain = chain_key(7);
+    let sink = Capture::new(200);
+    let export = export(Arc::clone(&sink), chain.clone(), 100);
+    assert_eq!(drain_shard(conn, &export, 0).await, 3);
+
+    assert!(
+        retire_export_cursor(conn, &LEDGER_STREAM, 0)
+            .await
+            .expect("retire")
+    );
+    assert!(
+        !retire_export_cursor(conn, &LEDGER_STREAM, 0)
+            .await
+            .expect("retire again")
+    );
+    assert_eq!(
+        drain_shard(conn, &export, 0).await,
+        0,
+        "a retired cursor stays"
+    );
+    insert_calls(conn, &key, 2).await;
+    assert_eq!(drain_shard(conn, &export, 1).await, 0, "no resend of 1..3");
+    assert_eq!(cursor_shards(conn).await, vec![0, 1]);
+    assert_eq!(sink.records().len(), 3);
+
+    reanchor_export_chain(conn, &LEDGER_STREAM, 1, &chain)
+        .await
+        .expect("reanchor")
+        .expect("a cursor");
+    assert_eq!(drain_shard(conn, &export, 1).await, 2);
+    let records = sink.records();
+    let tail: Vec<(i32, i64)> = records[3..]
+        .iter()
+        .map(|r| (r.stamp().shard, r.stamp().seq))
+        .collect();
+    assert_eq!(tail, vec![(1, 4), (1, 5)]);
+    let report = verify_export_chain(conn, &LEDGER_STREAM, 1, &[chain.secret().clone()], None)
+        .await
+        .expect("verify");
+    assert!(report.is_intact(), "{report:?}");
+    assert_eq!(report.checked, 2);
 }

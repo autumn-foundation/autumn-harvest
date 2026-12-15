@@ -2,7 +2,8 @@
 //!
 //! This is the twin of the Postgres suite
 //! `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/stream.rs`.
-//! Each file is shard 0. The runtime claims, delivers and applies through
+//! Each file streams under the shard that it drew at creation. The runtime
+//! claims, delivers and applies through
 //! [`SqliteRuntime::export_write_ledger_once`].
 
 use std::path::Path;
@@ -21,7 +22,7 @@ use autumn_harvest::write_ledger::{
 };
 use autumn_harvest_sqlite::SqliteRuntime;
 use autumn_harvest_sqlite::write_ledger::{
-    apply_export_outcome, claim_export_batch, ensure_export_cursor, insert_entries,
+    apply_export_outcome, claim_export_batch, ensure_export_cursor, file_shard, insert_entries,
     verify_export_chain,
 };
 use rusqlite::Connection;
@@ -173,7 +174,8 @@ fn verify(
     keys: &[CallbackSecret],
     known: Option<KnownLink>,
 ) -> autumn_harvest::audit_chain::ChainReport {
-    verify_export_chain(conn, &LEDGER_STREAM, 0, keys, known).expect("verify")
+    let shard = file_shard(conn).expect("the shard of the file");
+    verify_export_chain(conn, &LEDGER_STREAM, shard, keys, known).expect("verify")
 }
 
 /// R29 on `SQLite`: the export carries keyed digests and codes. It carries
@@ -233,7 +235,11 @@ async fn the_claim_stamps_a_dense_seq_and_a_chain_that_verifies() {
     let mut prev = GENESIS;
     for record in &records {
         let stamp = record.stamp();
-        assert_eq!(stamp.shard, 0, "each file is shard 0");
+        assert_eq!(
+            stamp.shard,
+            rt.write_ledger_shard().expect("a shard"),
+            "each record carries the shard of the file"
+        );
         assert_eq!(stamp.chain_prev, prev);
         let position = LedgerPosition {
             stream_id: &stamp.stream_id,
@@ -498,4 +504,176 @@ async fn a_file_streams_under_its_own_stream_id() {
     // The links bind the stream id, so the default id breaks each one.
     let default = verify(&conn, &keys, None);
     assert!(!default.is_intact(), "{default:?}");
+}
+
+/// A receiver dedupes on the stream, the shard and the seq. A file that is
+/// deleted and created again starts its seq at 1. So it must stream under
+/// another shard, or the receiver drops its new records as duplicates.
+#[tokio::test]
+async fn a_recreated_file_never_reuses_a_record_key() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("tenant.sqlite3");
+    let sink = Capture::new(200);
+    let chain = chain_key(3);
+    for _ in 0..2 {
+        drop(SqliteRuntime::open(&path).expect("open"));
+        let conn = Connection::open(&path).expect("connect");
+        insert_calls(&conn, &LedgerKey::generate(), 2);
+        let mut rt = runtime(
+            &path,
+            config(Some(export(Arc::clone(&sink), chain.clone(), 100))),
+        );
+        assert_eq!(drain(&mut rt).await, 2);
+        drop(rt);
+        drop(conn);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+    }
+    let keys: std::collections::BTreeSet<(String, i32, i64)> = sink
+        .records()
+        .iter()
+        .map(|r| {
+            let stamp = r.stamp();
+            (stamp.stream_id.as_str().to_owned(), stamp.shard, stamp.seq)
+        })
+        .collect();
+    assert_eq!(keys.len(), 4, "two files sent one key twice: {keys:?}");
+}
+
+/// A file with stamped rows that a runtime then streams under another
+/// stream id never sends those rows again under the new id. Their links
+/// bind the first id, so a receiver could not verify them.
+#[tokio::test]
+async fn a_second_stream_id_never_resends_the_rows_of_the_first() {
+    let (_dir, path, conn) = file();
+    insert_calls(&conn, &LedgerKey::generate(), 3);
+    let sink = Capture::new(200);
+    let chain = chain_key(3);
+    let mut rt = runtime(
+        &path,
+        config(Some(export(Arc::clone(&sink), chain.clone(), 100))),
+    );
+    assert_eq!(drain(&mut rt).await, 3);
+
+    rt.set_write_ledger_stream(code("harvest_write_ledger:tenant:acme"));
+    insert_calls(&conn, &LedgerKey::generate(), 2);
+    assert_eq!(drain(&mut rt).await, 0, "no resend under the new id");
+    assert_eq!(sink.records().len(), 3);
+}
+
+/// Each file draws its own shard once. It never changes, and no statement
+/// can rewrite it.
+#[test]
+fn each_file_draws_its_own_shard_once() {
+    let (_dir, path, conn) = file();
+    let shard = file_shard(&conn).expect("a shard");
+    assert!(shard > 0, "{shard}");
+    drop(SqliteRuntime::open(&path).expect("open again"));
+    assert_eq!(
+        file_shard(&conn).expect("a shard"),
+        shard,
+        "a reopen keeps it"
+    );
+    let (_other_dir, _other_path, other) = file();
+    assert_ne!(file_shard(&other).expect("a shard"), shard);
+    for sql in [
+        "UPDATE harvest_write_ledger_file SET shard_id = 7",
+        "DELETE FROM harvest_write_ledger_file",
+    ] {
+        let err = conn.execute(sql, []).expect_err(sql).to_string();
+        assert!(err.contains("append-only"), "{err}");
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO harvest_write_ledger_file (id, shard_id, created_at) \
+         VALUES (1, 7, 0)",
+        [],
+    )
+    .expect("the guard skips the insert");
+    assert_eq!(file_shard(&conn).expect("a shard"), shard);
+}
+
+/// After the old stream id is retired, the new one streams the new rows
+/// from the next seq, once an operator re-anchors its chain. It never sends
+/// the old rows.
+#[tokio::test]
+async fn a_retired_stream_hands_the_file_to_the_new_stream_id() {
+    let (_dir, path, conn) = file();
+    insert_calls(&conn, &LedgerKey::generate(), 3);
+    let sink = Capture::new(200);
+    let chain = chain_key(3);
+    let mut rt = runtime(
+        &path,
+        config(Some(export(Arc::clone(&sink), chain.clone(), 100))),
+    );
+    assert_eq!(drain(&mut rt).await, 3);
+    let shard = rt.write_ledger_shard().expect("a shard");
+
+    let tenant = code("harvest_write_ledger:tenant:acme");
+    rt.set_write_ledger_stream(tenant.clone());
+    insert_calls(&conn, &LedgerKey::generate(), 2);
+    assert!(
+        rt.retire_write_ledger_cursor(&LEDGER_STREAM, shard)
+            .expect("retire")
+    );
+    assert!(
+        !rt.retire_write_ledger_cursor(&LEDGER_STREAM, shard)
+            .expect("retire again")
+    );
+    assert_eq!(drain(&mut rt).await, 0, "the new cursor needs a re-anchor");
+    rt.reanchor_write_ledger_chain()
+        .expect("reanchor")
+        .expect("a cursor");
+    assert_eq!(drain(&mut rt).await, 2);
+
+    let records = sink.records();
+    let tail: Vec<(String, i64)> = records[3..]
+        .iter()
+        .map(|r| (r.stamp().stream_id.as_str().to_owned(), r.stamp().seq))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (tenant.as_str().to_owned(), 4),
+            (tenant.as_str().to_owned(), 5)
+        ]
+    );
+    let report = rt
+        .verify_write_ledger_chain(&[chain.secret().clone()], None)
+        .expect("verify");
+    assert!(report.is_intact(), "{report:?}");
+    assert_eq!(report.checked, 2);
+}
+
+/// A stamped row whose id column no longer parses reads as tampered, as on
+/// Postgres. The verifier reports the seq and does not fail.
+#[tokio::test]
+async fn a_row_with_a_broken_id_shows_as_tampered() {
+    let (_dir, path, conn) = file();
+    insert_calls(&conn, &LedgerKey::generate(), 3);
+    let chain = chain_key(3);
+    let mut rt = runtime(
+        &path,
+        config(Some(export(Capture::new(200), chain.clone(), 100))),
+    );
+    drain(&mut rt).await;
+    drop(rt);
+
+    conn.execute_batch(
+        "DROP TRIGGER harvest_write_ledger_stamp_once; \
+         UPDATE harvest_write_ledger SET exec_id = 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' \
+         WHERE export_seq = 2;",
+    )
+    .expect("tamper");
+    let report = verify(&conn, &[chain.secret().clone()], None);
+    assert!(!report.is_intact(), "{report:?}");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::Tampered { seq: 2 })),
+        "{report:?}"
+    );
 }

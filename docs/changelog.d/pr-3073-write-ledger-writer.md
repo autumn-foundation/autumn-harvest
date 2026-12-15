@@ -20,13 +20,18 @@ row and no key, and records the same bytes as before.
   rows: the worker completion, a local activity and a transactional commit
   on Postgres, and the completion and a local activity on SQLite. A failed
   attempt drops them. A terminal timeout or a cancel records no row yet, on
-  either backend.
+  either backend. After a transactional commit, `record_write` returns
+  `WriteLedgerError::AfterCommit`, and the worker logs a warning for each
+  entry that it cannot store.
 - At that commit the engine loads the key of the run, or creates a random
   one from the OS RNG and stores it sealed. Each digest is an HMAC under
   that key. A step with no value to digest, such as a compensation, creates
   no key.
 - `agent_tool_call`, `agent_tool_effect` and `agent_tool_reconcile` stage a
-  `call` entry from the request and the outcome. `agent_tool_compensate`
+  `call` entry from the request and the outcome. The entry names the tool
+  only when the name resolves to a tool of the mandate that the harness
+  knows. The model chooses the name, so an unknown name stays out of the
+  ledger. `agent_tool_compensate`
   stages a `compensation` entry with refs and codes only.
   `autumn_harvest_agent::reversibility::ledger::write_ledger_config` names
   the four write-path activities.

@@ -15,7 +15,9 @@ use super::activity_run::{
 #[cfg(feature = "wasm-activities")]
 use super::activity_start::lost_marker_committed;
 use super::activity_start::{append_start_or_reconcile, claim_of_task, log_lease_lost};
-use super::activity_timeout::{observe_task_cancellation, warn_llm_calls_after_commit};
+use super::activity_timeout::{
+    observe_task_cancellation, warn_llm_calls_after_commit, warn_writes_after_commit,
+};
 #[cfg(feature = "wasm-activities")]
 use super::attempt_support::refund_debited_token;
 use super::attempt_support::{
@@ -1206,7 +1208,12 @@ pub(super) async fn process_activity_task(
     // transactional commit already stored its entries, and a failure drops
     // them.
     let staged_writes = ctx.take_staged_writes();
-    let staged_writes = if committed_transactionally || activity_result.is_err() {
+    let staged_writes = if committed_transactionally {
+        if let Some(late) = &staged_writes {
+            warn_writes_after_commit(activity_name, late.len());
+        }
+        None
+    } else if activity_result.is_err() {
         None
     } else {
         staged_writes

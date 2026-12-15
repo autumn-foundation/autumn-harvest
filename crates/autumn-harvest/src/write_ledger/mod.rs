@@ -136,4 +136,11 @@ pub enum WriteLedgerError {
     /// The signing secret of the export is empty.
     #[error("the write ledger export needs a signing secret that is not empty")]
     EmptySecret,
+    /// The attempt committed through `run_transactional`, so no commit is
+    /// left to store the entry. Stage each entry before the commit.
+    #[error(
+        "the attempt committed through run_transactional, so a later write ledger entry has \
+         no commit; stage each entry before the commit"
+    )]
+    AfterCommit,
 }

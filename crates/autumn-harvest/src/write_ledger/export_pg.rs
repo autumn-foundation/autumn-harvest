@@ -17,6 +17,13 @@
 //! the read and the write, and a seq never leaves a hole. A table check
 //! sets the seq and the two links together, so a row never has a seq with
 //! no link.
+//!
+//! A ledger row has no shard, so the seq space belongs to the database. So
+//! one live cursor exports each database. A shard creates its cursor only
+//! when no other live cursor is there. Of two live cursors, the one that
+//! sorts first by stream and shard exports, and the other sends nothing. So
+//! two shards that share a database never send a row twice, and the stream
+//! never stops while the first exporter runs.
 
 use diesel::{
     ExpressionMethods as _, OptionalExtension as _, QueryDsl as _, Queryable, Selectable,
@@ -111,8 +118,9 @@ struct Present {
     present: bool,
 }
 
-/// Whether a live cursor of `stream_id` for another shard is in this
-/// database. Two such cursors would share the seq space of one table.
+/// Whether a live cursor other than `stream_id` on `shard` is in this
+/// database, of any stream. Two such cursors would share the seq space of
+/// one table.
 async fn other_live_cursor(
     conn: &mut AsyncPgConnection,
     stream_id: &LedgerCode,
@@ -121,7 +129,27 @@ async fn other_live_cursor(
     let row: Present = diesel::sql_query(
         "SELECT EXISTS ( \
              SELECT 1 FROM harvest_write_ledger_cursor \
-             WHERE stream_id = $1 AND shard_id <> $2 AND retired_at IS NULL \
+             WHERE NOT (stream_id = $1 AND shard_id = $2) AND retired_at IS NULL \
+         ) AS present",
+    )
+    .bind::<diesel::sql_types::Text, _>(stream_id.as_str())
+    .bind::<diesel::sql_types::Integer, _>(shard)
+    .get_result(conn)
+    .await?;
+    Ok(row.present)
+}
+
+/// Whether a live cursor that sorts before `stream_id` on `shard` is in
+/// this database. That cursor exports the database, so this one defers.
+async fn earlier_live_cursor(
+    conn: &mut AsyncPgConnection,
+    stream_id: &LedgerCode,
+    shard: i32,
+) -> Result<bool, WriteLedgerStoreError> {
+    let row: Present = diesel::sql_query(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM harvest_write_ledger_cursor \
+             WHERE (stream_id, shard_id) < ($1, $2) AND retired_at IS NULL \
          ) AS present",
     )
     .bind::<diesel::sql_types::Text, _>(stream_id.as_str())
@@ -133,10 +161,14 @@ async fn other_live_cursor(
 
 /// Create the cursor of `stream_id` on `shard`, or heartbeat a live one.
 ///
+/// It creates no cursor while another live cursor is in this database. That
+/// cursor exports every row, because a row has no shard.
+///
 /// A new row starts at the highest stamped seq of this database, so a
-/// rebuilt cursor never hands out a used seq. The ledger has one stream per
-/// database today, so that seq is the seq of this stream. A retired row
-/// stays retired.
+/// rebuilt cursor never hands out a used seq. Its acknowledged seq starts
+/// there too. So it never sends a row that another cursor stamped, under a
+/// label that the link of the row does not bind. A retired row stays
+/// retired.
 ///
 /// # Errors
 ///
@@ -147,8 +179,14 @@ pub async fn ensure_export_cursor(
     shard: i32,
 ) -> Result<(), WriteLedgerStoreError> {
     diesel::sql_query(
-        "INSERT INTO harvest_write_ledger_cursor (stream_id, shard_id, last_assigned_seq) \
-         SELECT $1, $2, COALESCE(MAX(export_seq), 0) FROM harvest_write_ledger \
+        "INSERT INTO harvest_write_ledger_cursor \
+             (stream_id, shard_id, last_assigned_seq, last_acked_seq) \
+         SELECT $1, $2, m.seq, m.seq \
+         FROM (SELECT COALESCE(MAX(export_seq), 0) AS seq FROM harvest_write_ledger) m \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM harvest_write_ledger_cursor \
+             WHERE NOT (stream_id = $1 AND shard_id = $2) AND retired_at IS NULL \
+         ) \
          ON CONFLICT (stream_id, shard_id) DO UPDATE SET updated_at = NOW() \
          WHERE harvest_write_ledger_cursor.retired_at IS NULL",
     )
@@ -185,12 +223,7 @@ async fn stamp_rows(
     use harvest_write_ledger::dsl as l;
 
     let key = export.chain_key();
-    let refusal = if other_live_cursor(conn, stream_id, shard).await? {
-        Err(LedgerChainRefusal::SharedDatabase)
-    } else {
-        ledger_anchor(key, stream_id, shard, state.last_assigned_seq, &state.chain)
-    };
-    let anchor = match refusal {
+    let anchor = match ledger_anchor(key, stream_id, shard, state.last_assigned_seq, &state.chain) {
         Ok(anchor) => anchor,
         Err(refusal) => {
             tracing::error!(
@@ -344,6 +377,18 @@ pub async fn claim_export_batch(
             if !state.is_due(now) {
                 return Ok(None);
             }
+            if earlier_live_cursor(conn, stream_id, shard).await? {
+                // That cursor exports every row of this database. This one
+                // stamps and sends nothing, so no row goes out twice.
+                tracing::warn!(
+                    shard,
+                    stream = stream_id.as_str(),
+                    refusal = ?LedgerChainRefusal::SharedDatabase,
+                    "another live write ledger cursor exports this database, so this one \
+                     sends nothing; retire the other cursor if its exporter is gone"
+                );
+                return Ok(None);
+            }
             stamp_rows(conn, export, stream_id, shard, &state).await?;
 
             let rows: Vec<ReadRow> = l::harvest_write_ledger
@@ -477,6 +522,43 @@ pub async fn release_export_claim(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Retire the cursor of `stream_id` on `shard`.
+///
+/// A retired cursor never claims again, and no tick revives it. Retire the
+/// cursor of an exporter that is gone, such as an unsharded cursor 0 left
+/// in a database that became another shard. Drain it first when you can.
+/// A new cursor starts after every stamped row. So it never sends a row
+/// that the old cursor did not acknowledge. The new cursor then needs a
+/// re-anchor before it stamps (see [`reanchor_export_chain`]).
+///
+/// Returns `true` when a live cursor was retired.
+///
+/// # Errors
+///
+/// [`WriteLedgerStoreError::Database`] when the statement fails.
+pub async fn retire_export_cursor(
+    conn: &mut AsyncPgConnection,
+    stream_id: &LedgerCode,
+    shard: i32,
+) -> Result<bool, WriteLedgerStoreError> {
+    use harvest_write_ledger_cursor::dsl as c;
+    let now = Timestamp::now().to_diesel();
+    let retired = diesel::update(
+        c::harvest_write_ledger_cursor
+            .filter(c::stream_id.eq(stream_id.as_str()))
+            .filter(c::shard_id.eq(shard))
+            .filter(c::retired_at.is_null()),
+    )
+    .set((
+        c::retired_at.eq(Some(now)),
+        c::lease_until.eq(None::<jiff_diesel::Timestamp>),
+        c::updated_at.eq(now),
+    ))
+    .execute(conn)
+    .await?;
+    Ok(retired > 0)
 }
 
 /// Start a new chain of `stream_id` on `shard` after its stamped rows.
@@ -670,8 +752,18 @@ fn delivered(claim: &LedgerClaim, outcome: &ExportOutcome, applied: bool) -> usi
 ///
 /// It checks a connection out for the claim, returns it before the
 /// delivery, and checks one out again for the apply. So a slow sink holds
-/// no pooled connection. `cancel` races the delivery wait only: a shutdown
-/// leaves the claim for the next attempt.
+/// no pooled connection. It mirrors the audit pass of
+/// `audit_export::checker`:
+///
+/// - A pass that starts after `cancel` fired sends no query.
+/// - `cancel` races the claim. The claim waits on the cursor row lock, so a
+///   bare await would hold a shutdown for as long as another session holds
+///   that lock. A cancelled claim detaches its connection, so Postgres rolls
+///   the open transaction back.
+/// - `cancel` races the delivery wait. A shutdown leaves the claim for the
+///   next attempt.
+/// - The apply runs under the acknowledgement share of the reserve, so it
+///   ends inside the lease.
 ///
 /// # Errors
 ///
@@ -683,17 +775,35 @@ pub async fn export_once_via_pool(
     shard: i32,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<usize, WriteLedgerStoreError> {
+    if cancel.is_cancelled() {
+        return Ok(0);
+    }
     let stream = super::export::LEDGER_STREAM;
     let reserve = apply_reserve(export.lease(), SHARD_ACQUIRE_BOUND + ACK_QUERY_BOUND);
-    let (checkout_bound, _) = crate::audit_export::split_reserve(reserve);
+    let (checkout_bound, ack_bound) = crate::audit_export::split_reserve(reserve);
     let claim = {
         let Some(mut conn) = checkout(pool, shard, SHARD_ACQUIRE_BOUND).await else {
             return Ok(0);
         };
-        ensure_export_cursor(&mut conn, &stream, shard).await?;
-        let Some(claim) =
-            claim_export_batch(&mut conn, export, &stream, shard, Timestamp::now()).await?
-        else {
+        let claimed = tokio::select! {
+            result = async {
+                ensure_export_cursor(&mut conn, &stream, shard).await?;
+                claim_export_batch(&mut conn, export, &stream, shard, Timestamp::now()).await
+            } => result?,
+            () = cancel.cancelled() => {
+                tracing::warn!(
+                    shard,
+                    "[write_ledger] shutdown requested while claiming a batch; the connection \
+                     is discarded and the next attempt retries"
+                );
+                // The claim runs in its own transaction. A dropped future
+                // sends no ROLLBACK, so the connection must not go back to
+                // the pool with the cursor row locked.
+                drop(deadpool::managed::Object::take(conn.into_pooled()));
+                return Ok(0);
+            }
+        };
+        let Some(claim) = claimed else {
             return Ok(0);
         };
         claim
@@ -705,15 +815,32 @@ pub async fn export_once_via_pool(
     let Some(mut conn) = checkout(pool, shard, checkout_bound).await else {
         return Ok(0);
     };
-    let applied = apply_export_outcome(
-        &mut conn,
-        &stream,
-        shard,
-        claim.claim_epoch,
-        &outcome,
-        Timestamp::now(),
+    let applied = match tokio::time::timeout(
+        ack_bound,
+        apply_export_outcome(
+            &mut conn,
+            &stream,
+            shard,
+            claim.claim_epoch,
+            &outcome,
+            Timestamp::now(),
+        ),
     )
-    .await?;
+    .await
+    {
+        Ok(applied) => applied?,
+        Err(_elapsed) => {
+            tracing::error!(
+                shard,
+                bound = ?ack_bound,
+                "[write_ledger] timed out acknowledging a batch; the next claim sends it again"
+            );
+            // The dispatched `UPDATE` can still hold the cursor row, so the
+            // connection must not go back to the pool.
+            drop(deadpool::managed::Object::take(conn.into_pooled()));
+            return Ok(0);
+        }
+    };
     Ok(delivered(&claim, &outcome, applied))
 }
 

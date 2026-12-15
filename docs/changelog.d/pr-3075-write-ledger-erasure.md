@@ -9,19 +9,24 @@ ledger row as it is, on both backends.
   `scrub_execution_node` and in `erase_summary_only_node`. So the top-level
   run, a summary-only run, each same-shard child, each cross-shard child on
   its own shard and each prior residence lose their keys. A marker row with
-  no key material stays, so a later attempt records no digest.
+  no key material stays, so a later attempt records no digest. A
+  summary-only run cannot run again, so its erasure deletes the key and
+  adds no marker.
 - A summary-only node whose only data is a live key still counts as erased
   data. An id with nothing stored still answers `NotFound`.
 - SQLite has no erase yet (#2945). The new
   `SqliteRuntime::destroy_write_ledger_key` is the same key step, and the
-  later erase calls it.
+  later erase calls it. The delete runs with `secure_delete` on, so the
+  freed page holds zeros.
 - Retention deletes the key with the run on both backends: the new
   `write_ledger::pg::delete_keys_of_run` in `delete_candidate_execution`
   (purge and demotion to a summary), and `harvest_write_ledger_keys` in the
   SQLite `RUN_TABLES`. A fleet delete removes the tenant file, and the key
   with it.
 - No ledger row changes, stamped or not. The keyed chain still verifies
-  after an erasure, and nobody can reverse or recompute an old digest.
+  after an erasure. The live store and the root can no longer recompute an
+  old digest. A backup, a replica, a WAL archive or a point-in-time copy
+  from before the erasure still holds the sealed key until it expires.
 - `EraseOutcome` and the erase route response do not change.
 - No new `WorkflowEvent` variant, no writer of `harvest_events`, no
   migration and no patch id. A run that does not opt in records the same

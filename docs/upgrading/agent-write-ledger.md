@@ -23,8 +23,11 @@ turns it on:
 - **Erasure writes one marker row.** Postgres erasure destroys the digest
   key of each erased run (issue #3075). It cannot tell whether the run
   opted in, so it adds a marker row with no key material to
-  `harvest_write_ledger_keys` for each erased run. Retention deletes each
-  key row with its run.
+  `harvest_write_ledger_keys` for each erased run with an execution row.
+  An erasure of a run that only a summary keeps deletes its key and adds no
+  marker. Retention deletes each key row with its run.
+- **A SQLite file records its shard.** Each SQLite file draws a random
+  shard once, when the open creates `harvest_write_ledger_file`.
 
 ## Run the migration
 
@@ -33,8 +36,10 @@ turns it on:
 | `20261214173135_harvest_write_ledger` | Creates `harvest_write_ledger`, `harvest_write_ledger_keys` and `harvest_write_ledger_cursor`, the tables of the opt-in write ledger of agent writes (issue #3072). |
 
 The migration creates new tables and locks no existing table. It sets
-`lock_timeout` to 5 s. The ledger and cursor tables stay empty until you
-turn the switch on. The keys table gets a marker row for each erasure.
+`lock_timeout` to 5 s. The ledger and keys tables stay empty until you
+turn the switch on, except for the erasure markers. The switch alone
+writes ledger rows and keys, with no export. The cursor table stays empty
+until you attach an export.
 
 A ledger row holds codes, ids, times and keyed digests only. A trigger
 refuses every `UPDATE` of a row but the one stamp of the export claim. A
@@ -46,6 +51,7 @@ Give the roles these grants:
 | A worker with the switch on | `SELECT`, `INSERT` and `UPDATE` on the three tables |
 | Erasure | `SELECT`, `INSERT` and `DELETE` on `harvest_write_ledger_keys` |
 | Retention | `DELETE` on `harvest_write_ledger_keys` |
+| An operator who retires a cursor | `SELECT` and `UPDATE` on `harvest_write_ledger_cursor` |
 
 ## Turn it on after the roll
 
@@ -93,14 +99,36 @@ it, the rows stay in the store and no claim runs.
   over 36 bytes does not fit one, so that file records its ledger and
   streams nothing.
 - The ledger has no redrive, decommission or status route yet.
+- One live cursor exports a database. A new stream id waits until you
+  retire the old cursor with `retire_export_cursor`, or with
+  `SqliteRuntime::retire_write_ledger_cursor`. After a restore of the
+  database to an earlier time, retire the cursor and start a new stream id.
+
+## Plan the storage
+
+No retention path deletes a ledger row, on either backend. A deleted row
+leaves a gap that the verifier reports. So the table grows by one row for
+each resolved tool step, and the rows of a purged run stay.
+
+- Measure the size of a row on your own data. On Postgres, divide
+  `pg_total_relation_size('harvest_write_ledger')` by the row count.
+- Multiply it by the resolved tool steps that you expect for each day.
+- An operator purge is not built yet. A manual `DELETE` of stamped rows
+  shows as a `Gap` finding of the verifier. Before such a delete, retire
+  the cursor and start a new stream id.
 
 ## Roll back
 
-1. Remove the export, and wait until `last_acked_seq` equals
-   `last_assigned_seq` in `harvest_write_ledger_cursor`.
-2. Turn the switch off.
-3. Roll the processes back.
-4. On Postgres, the `down.sql` then drops the three tables, each ledger
+1. Keep the export on, and stop the write-path work: pause the agent
+   workflows, or drain their task queues.
+2. Wait until no row of `harvest_write_ledger` has `export_seq IS NULL`,
+   and until `last_acked_seq` equals `last_assigned_seq` in
+   `harvest_write_ledger_cursor`. Only a claim stamps a row, and a claim
+   runs only while the export is on. So a removed export strands each
+   unstamped row.
+3. Turn the switch off.
+4. Roll the processes back.
+5. On Postgres, the `down.sql` then drops the three tables, each ledger
    row and each sealed key. Do not run it while a process of this release
    runs: its erasure writes to `harvest_write_ledger_keys`.
 

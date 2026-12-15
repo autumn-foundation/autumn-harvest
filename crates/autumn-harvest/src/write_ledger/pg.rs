@@ -24,7 +24,7 @@ use super::code::LedgerCode;
 pub use super::export_pg::{
     apply_export_outcome, claim_export_batch, ensure_export_cursor, export_once,
     fire_due_write_ledger_exports, reanchor_export_chain, release_export_claim,
-    verify_export_chain,
+    retire_export_cursor, verify_export_chain,
 };
 use super::row::{
     LedgerRow, LedgerRowStamp, StoredLedgerEntry, StoredLedgerKey, rows_of_attempt, step_name,
@@ -317,7 +317,9 @@ pub async fn load_key(
 ///
 /// The marker holds no key material. It keeps [`insert_key`] from adding a
 /// fresh key for the run. No ledger row changes, so the chain still
-/// verifies, and nobody can recompute an old digest. A run with no key gets
+/// verifies. The live store and the root cannot recompute an old digest. The
+/// deleted row stays as a dead tuple until `VACUUM`, and in the WAL archive
+/// and each base backup, until those copies expire. A run with no key gets
 /// the marker too.
 ///
 /// Returns `true` when a live key was deleted. Erasure (issue #3075) calls
@@ -371,10 +373,11 @@ pub async fn destroy_key(
 /// #3075).
 ///
 /// Retention calls it in the transaction that deletes or demotes the run.
-/// The run is gone after that transaction, so no later attempt can add a
-/// key, and the row needs no marker. No ledger row changes.
+/// Erasure calls it for a run that only a summary keeps. The run is gone,
+/// so no later attempt can add a key, and the row needs no marker. No
+/// ledger row changes.
 ///
-/// Returns `true` when a row was deleted.
+/// Returns `true` when a live key was deleted.
 ///
 /// # Errors
 ///
@@ -384,12 +387,17 @@ pub async fn delete_keys_of_run(
     execution: ExecutionId,
 ) -> Result<bool, WriteLedgerStoreError> {
     use harvest_write_ledger_keys::dsl as k;
-    let gone = diesel::delete(
+    let roots: Vec<Option<String>> = diesel::delete(
         k::harvest_write_ledger_keys.filter(k::workflow_exec_id.eq(execution.as_uuid())),
     )
-    .execute(conn)
+    .returning(k::root_id)
+    .get_results(conn)
     .await?;
-    Ok(gone > 0)
+    let mut live = false;
+    for root in &roots {
+        live |= root.is_some();
+    }
+    Ok(live)
 }
 
 /// Store the staged entries of one attempt, with their digests (issue

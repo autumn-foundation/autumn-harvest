@@ -601,8 +601,10 @@ impl HarvestSqlite {
     /// This backend has no erase yet (#2945), so an app calls this for each
     /// run that it erases. It runs
     /// `SqliteRuntime::destroy_write_ledger_key` on the driver task. No
-    /// ledger row changes, so the keyed chain still verifies. Nobody can
-    /// recompute an old digest of the run after it.
+    /// ledger row changes, so the keyed chain still verifies. The delete
+    /// zeroes the freed page, so the live file and the root cannot
+    /// recompute an old digest of the run. A fleet replica or a restore from
+    /// before the call keeps the sealed key until that copy expires.
     ///
     /// Returns `true` when a live key was deleted.
     ///

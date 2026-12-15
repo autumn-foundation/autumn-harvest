@@ -5656,7 +5656,9 @@ option, so it works on both backends:
 | `HarvestPlugin` | `HarvestPlugin::write_ledger(config)` |
 
 `reversibility::ledger::write_ledger_config` builds the config. It names
-the four write-path activities in `WRITE_PATH_ACTIVITIES`. The root seals
+the four write-path activities in `WRITE_PATH_ACTIVITIES`. The names are
+reserved for a codes-only row of a terminal timeout or cancel, and no
+engine path reads them yet. The root seals
 the digest key of each run, so keep it outside the database.
 
 ```rust
@@ -5699,6 +5701,10 @@ reversibility `Off`, the outcome kind and the class are `null`.
   holds no digest. So a compensation run creates no key.
 - A tool name or a call id that fails the id check records as `null`. The
   row still records.
+- The row keeps the tool name only when the name resolves to a tool of the
+  mandate that the harness knows. The model chooses the name, so an
+  unknown name can hold personal data, and erasure never reaches a ledger
+  row. A refused or unknown tool records the name as `null`.
 - The waiver field stays `null`, because the activity input does not
   carry the waiver of the model turn.
 - A terminal timeout or a cancel writes no row yet, on either backend.
@@ -5709,7 +5715,9 @@ replay write none.
 
 **Erasure.** Each digest is an HMAC under a random key of the run. Postgres
 erasure destroys that key, and changes no ledger row. So the chain still
-verifies, and nobody can recompute an old digest. SQLite has no erase yet
+verifies. The live store and the root cannot recompute an old digest. A
+backup, replica or WAL copy from before the erasure keeps the sealed key
+until it expires (docs/audit-export.md). SQLite has no erase yet
 (#2945): call `SqliteRuntime::destroy_write_ledger_key`, or
 `HarvestSqlite::destroy_write_ledger_key` under `HarvestPlugin`, for each
 run that you erase.

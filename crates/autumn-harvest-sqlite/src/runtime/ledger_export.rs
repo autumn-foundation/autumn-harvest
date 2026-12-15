@@ -1,7 +1,8 @@
 //! The write ledger export of a runtime (issue #3074).
 //!
 //! It is the twin of the Postgres resident that streams the ledger beside
-//! the audit export. Each file is shard 0. An embedded app calls
+//! the audit export. Each file streams under the shard that it drew at
+//! creation (see `write_ledger_export::file_shard`). An embedded app calls
 //! [`SqliteRuntime::export_write_ledger_once`] on its own cadence. The
 //! `SQLite` plugin splits the same steps: it claims and applies on the
 //! driver task, and it delivers on a task of its own.
@@ -19,12 +20,9 @@ use autumn_harvest::write_ledger::{
 use super::SqliteRuntime;
 use crate::error::SqliteResult;
 use crate::write_ledger_export::{
-    apply_export_outcome, claim_export_batch, ensure_export_cursor, reanchor_export_chain,
-    release_export_claim, verify_export_chain,
+    apply_export_outcome, claim_export_batch, ensure_export_cursor, export_due_at, file_shard,
+    reanchor_export_chain, release_export_claim, retire_export_cursor, verify_export_chain,
 };
-
-/// The shard of each file.
-const SHARD: i32 = 0;
 
 /// The time that the apply keeps at the end of a lease. One writer turn on
 /// a local file needs far less.
@@ -34,10 +32,14 @@ impl SqliteRuntime {
     /// Set the stream id of the ledger export of this file.
     ///
     /// A receiver dedupes on the stream, the shard and the seq. Each file
-    /// is shard 0 with its own seq from 1. So two files that stream to one
-    /// receiver each need their own stream id. The `SQLite` plugin gives each
+    /// draws its own shard at creation, with its own seq from 1. The stream
+    /// id names the source for a receiver: the `SQLite` plugin gives each
     /// fleet tenant file one. Set it before the first claim: the cursor row
     /// and each link carry it.
+    ///
+    /// A file has one live cursor. A cursor of an earlier stream id keeps
+    /// exporting the file, and the new stream id sends nothing until
+    /// [`Self::retire_write_ledger_cursor`] retires the old one.
     pub fn set_write_ledger_stream(&mut self, stream: LedgerCode) {
         self.write_ledger_stream = stream;
     }
@@ -46,6 +48,16 @@ impl SqliteRuntime {
     #[must_use]
     pub const fn write_ledger_stream(&self) -> &LedgerCode {
         &self.write_ledger_stream
+    }
+
+    /// The shard of this file in the ledger stream. The file draws it at
+    /// random when it is created, and it never changes.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `write_ledger_export::file_shard`.
+    pub fn write_ledger_shard(&self) -> SqliteResult<i32> {
+        file_shard(&self.conn)
     }
 
     /// The export of the write ledger switch, if any.
@@ -72,8 +84,9 @@ impl SqliteRuntime {
         };
         let now = Timestamp::now();
         let stream = &self.write_ledger_stream;
-        ensure_export_cursor(&self.conn, stream, SHARD, now)?;
-        claim_export_batch(&self.conn, &export, stream, SHARD, now)
+        let shard = file_shard(&self.conn)?;
+        ensure_export_cursor(&self.conn, stream, shard, now)?;
+        claim_export_batch(&self.conn, &export, stream, shard, now)
     }
 
     /// Apply the outcome of a delivery of `claim`: the second writer turn.
@@ -180,7 +193,7 @@ impl SqliteRuntime {
         verify_export_chain(
             &self.conn,
             &self.write_ledger_stream,
-            SHARD,
+            file_shard(&self.conn)?,
             keys,
             known_head,
         )
@@ -199,9 +212,54 @@ impl SqliteRuntime {
         reanchor_export_chain(
             &self.conn,
             &self.write_ledger_stream,
-            SHARD,
+            file_shard(&self.conn)?,
             export.chain_key(),
         )
+    }
+
+    /// When the ledger export of this file next has work, in epoch
+    /// milliseconds. `None` with no export, or with nothing to stream.
+    ///
+    /// A fleet host closes an idle tenant, and a closed file runs no pump.
+    /// So the host reads this beside [`Self::next_wake_at`], and opens the
+    /// tenant again while rows wait. The drive never clears this work, so
+    /// the driver does not wait on it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `write_ledger::export_due_at`.
+    pub fn write_ledger_due_at(&self) -> SqliteResult<Option<i64>> {
+        if self.write_ledger_export().is_none() {
+            return Ok(None);
+        }
+        export_due_at(
+            &self.conn,
+            &self.write_ledger_stream,
+            file_shard(&self.conn)?,
+            (self.now_fn)(),
+        )
+    }
+
+    /// Retire the ledger cursor of `stream` on `shard` in this file.
+    ///
+    /// Retire the cursor of a stream id that no exporter serves any more.
+    /// An example is the stream of the file before a fleet took it over. The
+    /// cursor of the current stream id is created at the next claim. It
+    /// starts after every stamped row, so it needs
+    /// [`Self::reanchor_write_ledger_chain`] before it stamps. Drain the old
+    /// cursor first when you can: the new one never sends an old row.
+    ///
+    /// Returns `true` when a live cursor was retired.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `write_ledger_export::retire_export_cursor`.
+    pub fn retire_write_ledger_cursor(
+        &self,
+        stream: &LedgerCode,
+        shard: i32,
+    ) -> SqliteResult<bool> {
+        retire_export_cursor(&self.conn, stream, shard, Timestamp::now())
     }
 }
 

@@ -15,7 +15,10 @@ impl SqliteRuntime {
     /// It deletes the sealed key and leaves a marker with no key material.
     /// The marker keeps a later attempt from adding a fresh key, so that
     /// attempt records no digest. No ledger row changes. So the keyed chain
-    /// still verifies, and nobody can recompute an old digest of the run.
+    /// still verifies. The delete zeroes the freed page, so the live file and
+    /// the root cannot recompute an old digest of the run. A WAL frame, a
+    /// replica or a backup from before the call keeps the sealed key until
+    /// that copy expires.
     ///
     /// This is the twin of the key step of Postgres erasure. It checks no
     /// run state, as `autumn_harvest::write_ledger::pg::destroy_key` checks

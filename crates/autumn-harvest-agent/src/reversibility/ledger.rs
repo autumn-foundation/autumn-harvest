@@ -295,9 +295,9 @@ fn checked(code: Option<&str>) -> Option<LedgerCode> {
 
 /// The write-path activities of the agent (issue #3073).
 ///
-/// Each one stages one ledger entry per resolved step. The engine matches a
-/// timeout or a cancel against these names. [`write_ledger_config`] names
-/// them all.
+/// Each one stages one ledger entry per resolved step. [`write_ledger_config`]
+/// names them all. The names are reserved for a codes-only row of a terminal
+/// timeout or cancel. No engine path reads them yet, on either backend.
 pub const WRITE_PATH_ACTIVITIES: [&str; 4] = [
     "agent_tool_call",
     "agent_tool_effect",
@@ -336,14 +336,28 @@ pub fn write_ledger_config(
 /// The waiver field stays unset. The model turn records the waiver, and
 /// the activity input does not carry it.
 ///
+/// `resolved` says whether the name is a tool of the mandate that the
+/// harness knows. The model chooses the name, so an unknown one can hold
+/// personal data, and erasure never reaches a ledger row. So the entry
+/// keeps the name only when `resolved` holds (R29).
+///
 /// With the switch off, the call does nothing. A refused entry is logged
 /// and dropped, so the ledger never changes the result of the call.
-pub fn stage_call(ctx: &ActivityContext, request: &ToolCallRequest, outcome: &ToolOutcome) {
+pub fn stage_call(
+    ctx: &ActivityContext,
+    request: &ToolCallRequest,
+    outcome: &ToolOutcome,
+    resolved: bool,
+) {
     let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Call) else {
         return;
     };
     entry.call = call_ref(ctx.execution_id(), request.step, &request.call.id);
-    entry.tool = LedgerId::new(&request.call.name).ok();
+    entry.tool = if resolved {
+        LedgerId::new(&request.call.name).ok()
+    } else {
+        None
+    };
     entry.outcome = outcome.kind.map(|kind| outcome_code(kind).clone());
     entry.unknown = outcome.unknown.as_ref().map(ledger_unknown);
     entry.class = outcome.class.as_ref().map(ledger_class);

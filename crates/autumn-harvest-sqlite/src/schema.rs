@@ -65,8 +65,9 @@
 //!   admission options. See [`admission`](crate::runtime::admission).
 //! - `harvest_rate_limit_buckets` — the token buckets of the activity rate
 //!   limits. See [`dispatch`](crate::dispatch).
-//! - `harvest_write_ledger`, `harvest_write_ledger_keys` and
-//!   `harvest_write_ledger_cursor` — the opt-in write ledger of agent writes
+//! - `harvest_write_ledger`, `harvest_write_ledger_keys`,
+//!   `harvest_write_ledger_cursor` and `harvest_write_ledger_file` — the
+//!   opt-in write ledger of agent writes
 //!   (issue #3072), as on Postgres. A row holds codes, ids, times and keyed
 //!   digests only. Guards refuse each `UPDATE` but the one stamp of the
 //!   claim. See [`write_ledger`](crate::write_ledger).
@@ -341,9 +342,38 @@ BEGIN
     SELECT RAISE(ABORT, 'harvest_write_ledger_keys is append-only: a key row never changes (issue #3072)');
 END;
 
--- The delivery cursor of the stream, one row per stream and shard. Each
--- file is shard 0. Its shape follows the Postgres cursor. Each time is the
--- epoch millisecond. The exporter provisions the row (issue #3074).
+-- The shard of the file in the ledger stream: one row, drawn at random when
+-- the file is created. A receiver dedupes on the stream, the shard and the
+-- seq. A deleted and re-created file restarts its seq at 1, so its new shard
+-- keeps its records apart from the old ones. The row never changes.
+CREATE TABLE IF NOT EXISTS harvest_write_ledger_file (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    shard_id   INTEGER NOT NULL CHECK (shard_id BETWEEN 1 AND 2147483647),
+    created_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_once
+    BEFORE INSERT ON harvest_write_ledger_file
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger_file)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_upd
+    BEFORE UPDATE ON harvest_write_ledger_file
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_del
+    BEFORE DELETE ON harvest_write_ledger_file
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');
+END;
+INSERT INTO harvest_write_ledger_file (id, shard_id, created_at)
+    VALUES (1, abs(random() % 2147483647) + 1, CAST(unixepoch('subsec') * 1000 AS INTEGER));
+
+-- The delivery cursor of the stream, one row per stream and shard. The
+-- shard is the shard of the file. Its shape follows the Postgres cursor.
+-- Each time is the epoch millisecond. The exporter provisions the row
+-- (issue #3074).
 CREATE TABLE IF NOT EXISTS harvest_write_ledger_cursor (
     stream_id            TEXT    NOT NULL,
     shard_id             INTEGER NOT NULL,

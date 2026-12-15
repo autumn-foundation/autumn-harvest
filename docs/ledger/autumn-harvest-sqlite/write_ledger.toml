@@ -7,6 +7,13 @@ kind = ["read", "write"]
 tables = ["harvest_write_ledger_keys"]
 measured = "unmeasured"
 
+["destroy_key_rows"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_write_ledger_keys"]
+measured = "unmeasured"
+
 ["entries_of"]
 driver = "per_request"
 backend = ["sqlite"]

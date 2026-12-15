@@ -553,8 +553,9 @@ fn const_literal(source: &str, name: &str) -> String {
     value.trim_start_matches('b').trim_matches('"').to_owned()
 }
 
-/// Issue #3077: the section names the opt-in switch on each backend, says
-/// that it is off by default, and says what a run with no opt-in writes.
+/// Issue #3077: the section names the opt-in switch on each backend. It
+/// says that the switch is off by default, and what a run with no opt-in
+/// writes.
 #[test]
 fn the_write_ledger_section_names_the_opt_in_switch() {
     let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
@@ -592,8 +593,8 @@ fn the_write_ledger_section_says_it_is_not_a_ledger_profile() {
     );
 }
 
-/// Issue #3077: each domain tag that the code uses appears in the section,
-/// so a receiver can recompute a digest or a link from the page.
+/// Issue #3077: each domain tag that the code uses appears in the section.
+/// So a receiver can recompute a digest or a link from the page.
 #[test]
 fn the_write_ledger_section_names_each_domain_tag_of_the_code() {
     let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
@@ -681,7 +682,7 @@ fn the_write_ledger_section_states_the_ocsf_shape() {
 
 /// Issue #3077: the SQLite guides name the switch, the export and the key
 /// destroy of the write ledger. The plugin guide says that the audit export
-/// options do nothing on SQLite yet, so no page implies a parity that the
+/// options do nothing on SQLite yet. So no page implies a parity that the
 /// code does not have.
 #[test]
 fn the_sqlite_guides_name_the_write_ledger_and_the_audit_export_gap() {

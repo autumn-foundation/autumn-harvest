@@ -55,7 +55,9 @@
 //! - The write ledger digest key of the execution (issue #3075). It is
 //!   destroyed, not tombstoned, and a marker row with no key material stays.
 //!   Each `harvest_write_ledger` row stays as it is, so the keyed chain still
-//!   verifies. Nobody can recompute an old digest after that.
+//!   verifies. The live store and the root cannot recompute an old digest
+//!   after that. A backup, a WAL archive or a dead tuple from before the
+//!   erasure keeps the sealed key until it expires (docs/audit-export.md).
 //!
 //! Non-terminal child executions are skipped and reported in
 //! [`EraseOutcome::skipped_children`]; they must be erased separately once
@@ -891,8 +893,10 @@ mod db {
                 scrub_callback_pii(conn, exec_id).await?;
             // Issue #3075: a live key is data to erase, even with no row
             // left. Retention deletes the key with the run, so a key here
-            // is rare. A top-level `NotFound` rolls back the marker.
-            let key_destroyed = destroy_write_ledger_key(conn, exec_id).await?;
+            // is rare. The run row is gone, so no later attempt can add a
+            // key. So this path leaves no marker: no retention pass would
+            // ever delete one.
+            let key_destroyed = drop_write_ledger_keys(conn, exec_id).await?;
             let (children, skipped_children, mut failures) =
                 cascade_children(conn, exec_id, now, visited, pool).await?;
             failures.splice(0..0, hooked);
@@ -1545,6 +1549,17 @@ mod db {
         exec_id: ExecutionId,
     ) -> HarvestResult<bool> {
         Ok(crate::write_ledger::pg::destroy_key(conn, exec_id).await?)
+    }
+
+    /// Delete every write ledger key row of `exec_id`, whose run row is
+    /// gone, and leave no marker (issue #3075).
+    ///
+    /// Returns `true` when a live key was deleted.
+    async fn drop_write_ledger_keys(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        Ok(crate::write_ledger::pg::delete_keys_of_run(conn, exec_id).await?)
     }
 
     /// The failures of each erasure hook on the node `exec_id`, as erase

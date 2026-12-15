@@ -6201,14 +6201,28 @@ pub(crate) async fn tool_call_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
-    let staged = ctx.write_ledger_enabled().then(|| request.clone());
+    let staged = staged_request(harness, ctx, &request);
     let call =
         harness.tool_call_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
     let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
-    if let Some(request) = staged {
-        crate::reversibility::ledger::stage_call(ctx, &request, &outcome);
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
     }
     Ok(outcome)
+}
+
+/// The request that the write ledger stages, and whether its tool
+/// resolves. `None` with the switch off, so a run with no opt-in clones
+/// nothing.
+fn staged_request(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: &ToolCallRequest,
+) -> Option<(ToolCallRequest, bool)> {
+    if !ctx.write_ledger_enabled() {
+        return None;
+    }
+    Some((request.clone(), harness.resolves(request)))
 }
 
 /// One guarded write, as an activity (issue #3037).
@@ -6246,12 +6260,12 @@ pub(crate) async fn tool_effect_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
-    let staged = ctx.write_ledger_enabled().then(|| request.clone());
+    let staged = staged_request(harness, ctx, &request);
     let call =
         harness.tool_effect_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
     let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
-    if let Some(request) = staged {
-        crate::reversibility::ledger::stage_call(ctx, &request, &outcome);
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
     }
     Ok(outcome)
 }
@@ -6292,11 +6306,11 @@ pub(crate) async fn tool_reconcile_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
-    let staged = ctx.write_ledger_enabled().then(|| request.call.clone());
+    let staged = staged_request(harness, ctx, &request.call);
     let call = harness.tool_reconcile(request, cancel.clone(), deadline);
     let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
-    if let Some(request) = staged {
-        crate::reversibility::ledger::stage_call(ctx, &request, &outcome);
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
     }
     Ok(outcome)
 }

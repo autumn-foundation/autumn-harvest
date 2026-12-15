@@ -1020,8 +1020,9 @@ past the retention window returns whatever survives, and
 ## The write ledger of agent writes (epic #2972)
 
 The write ledger records the writes of a durable agent for an auditor
-(phase 5 of epic #2972). Each record is one resolved tool step: a call, a
-compensation, a timeout or a cancel. A record holds codes, ids, times and
+(phase 5 of epic #2972). Each record is one resolved tool step: a call or
+a compensation. The record also defines a timeout step and a cancel step,
+and no engine path writes them yet. A record holds codes, ids, times and
 keyed digests only. It never holds a payload, and never a plain SHA-256 of
 a value. So the ledger is evidence, and not a second store of personal
 data. [ADR 0023](adr/0023-write-reversibility.md) records the decision,
@@ -1056,7 +1057,9 @@ Set it on each backend:
 `autumn_harvest_agent::reversibility::ledger::write_ledger_config` builds a
 config that names the four write-path activities of the agent:
 `agent_tool_call`, `agent_tool_effect`, `agent_tool_reconcile` and
-`agent_tool_compensate`.
+`agent_tool_compensate`. The names are reserved for a codes-only row of a
+terminal timeout or cancel. No engine path reads them yet, on either
+backend.
 
 ```rust
 use autumn_harvest::audit_chain::AuditChainKey;
@@ -1124,9 +1127,9 @@ object shape. A code is 1 to 64 bytes of `a-z`, `0-9`, `_`, `.`, `:` and
 | `activity_type` | The registered type of that activity, such as `agent_tool_call`. |
 | `attempt` | The attempt of the activity that resolved the step. |
 | `step` | `call`, `compensation`, `timeout` or `cancel`. |
-| `occurred_at` | When the step resolved, from the event that resolved it. |
+| `occurred_at` | When the activity staged the entry, by the wall clock of the worker. The completion event comes later, in the commit of the attempt, so the two times differ by the commit latency. |
 | `call` | The run, the step and the provider call id of the call. A compensation names the call that it compensates. |
-| `tool` | The name of the tool. `null` when the name is not a valid id. |
+| `tool` | The name of the tool. `null` when the name is not a valid id, or when it does not resolve to a tool of the mandate that the harness knows. The model chooses the name, so an unknown name can hold personal data. |
 | `outcome` | The outcome kind: `effect`, `no_effect`, `unknown`, `awaiting_authorization` or `other`. |
 | `unknown` | For an `unknown` outcome: the cause, whether a reconcile can resolve it, and the attempt. |
 | `class` | The recorded class: the scope, the class, the declared class, the kind of the basis, and the `retriable` and `confined` flags. The basis is `declared`, `capability_derived`, `harness_verified`, `probed` or `unknown`, never the evidence text of a `probed` basis. |
@@ -1252,6 +1255,53 @@ The stream options are on `WriteLedgerExport`:
 The ledger has no redrive, decommission or status route yet. The audit
 cursor keeps its own routes.
 
+### One live cursor per database
+
+A ledger row names no shard, so one cursor stamps every row of a database.
+Each store keeps that rule:
+
+- **Postgres.** Each shard checker creates its own cursor row. When the
+  database already has a live cursor, a new cursor starts with its
+  `last_acked_seq` at the highest stamped seq, so it never sends those rows
+  again. Of two live cursors, the one with the lower `(stream_id, shard_id)`
+  exports. The other claims nothing and logs a warning with the refusal
+  `SharedDatabase`.
+- **SQLite.** Each file draws a random shard once, when the file is
+  created, and keeps it in `harvest_write_ledger_file`. A file that a fleet
+  deletes and creates again under the same tenant id gets a new shard, so
+  the receiver never sees one `(stream, shard, seq)` twice.
+- **A new stream id.** A cursor with a new stream id waits while the old
+  cursor is live. Call `retire_export_cursor` on Postgres, or
+  `SqliteRuntime::retire_write_ledger_cursor` on SQLite, to retire the old
+  cursor. The new cursor then starts after the rows that the old one
+  stamped.
+- **A restore.** A restore of the database to an earlier time also rewinds
+  the cursor. The store then stamps a seq again that the receiver already
+  holds, with other bytes. Retire the cursor after such a restore, and
+  start a new stream id.
+
+The plugin wakes a SQLite fleet tenant file for its due work. It sends the
+ledger backlog of that file before it closes the file. A file that closes
+with an unsent backlog records a wake for its next attempt, so the rows
+stream without a new run.
+
+### Storage growth
+
+No retention path deletes a ledger row, on either backend. A deleted row
+would leave a gap that the verifier reports. So the ledger grows by one row
+for each resolved step, and the rows of a purged run stay.
+
+- Size the table from your own rows. On Postgres,
+  `pg_total_relation_size('harvest_write_ledger')` divided by the row count
+  gives the bytes for each row, with its indexes.
+- Multiply that by the resolved tool steps that you expect for each day.
+- A key row goes with its run, so the digests of a purged run cannot be
+  tested again.
+- An operator purge of old rows is not built yet. A manual `DELETE` of
+  stamped rows shows as a `Gap` finding. Retire the cursor and start a new
+  stream id before such a delete, so the verifier of the new stream sees no
+  gap.
+
 ### The wire format
 
 The body is JSON lines: one `WriteLedgerRecord` per line, in seq order.
@@ -1261,7 +1311,7 @@ The body is JSON lines: one `WriteLedgerRecord` per line, in seq order.
 | `X-Harvest-Signature` | `sha256=<hex>`: HMAC-SHA256 of the body under the signing secret |
 | `X-Harvest-Timestamp` | the delivery time, RFC 3339 |
 | `X-Harvest-Ledger-Stream` | the stream id |
-| `X-Harvest-Ledger-Shard` | the shard; each SQLite file is shard 0 |
+| `X-Harvest-Ledger-Shard` | the shard; each SQLite file draws its own shard when it is created |
 | `X-Harvest-Ledger-First-Seq` | the lowest seq of the batch |
 | `X-Harvest-Ledger-Last-Seq` | the highest seq of the batch |
 
@@ -1341,8 +1391,21 @@ a digest. A destroyed key lets nobody do that again.
 - No ledger row changes, stamped or not. A delivered record cannot be
   recalled, and the chain shows a changed row as a break. So the chain still
   verifies after an erasure.
-- After an erasure, nobody can reverse or recompute an old digest. The root
-  alone unseals nothing, because the sealed key is gone.
+- After an erasure, the live store holds no copy of the sealed key. The
+  root alone unseals nothing, so nobody can reverse or recompute an old
+  digest from the live store and the root.
+- A copy of the store from before the erasure still holds the sealed key:
+  a backup, a replica, a WAL archive or a point-in-time restore. That copy
+  and the root together unseal the key. So the guarantee holds once those
+  copies expire, or once the root is retired from the accepted list.
+- On SQLite the delete runs with `secure_delete` on, so the freed page
+  holds zeros. A WAL frame from before the erasure keeps the sealed key
+  until the next checkpoint resets the log. Under a fleet replica, the
+  shipped frames keep it until the replica history expires.
+- On Postgres the deleted row stays as a dead tuple until `VACUUM` reclaims
+  it, and in the WAL archive and the base backups.
+- A fleet restore to a time before the erasure brings the live key back.
+  Destroy the key again after such a restore.
 - A retention purge and a demotion to a summary delete the key with the
   run, on both backends. A fleet delete removes the SQLite file, and the key
   with it.

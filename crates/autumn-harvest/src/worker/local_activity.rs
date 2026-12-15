@@ -163,6 +163,17 @@ pub(super) struct FrontierAccounting<'a> {
     pub(super) reset_committed: &'a std::sync::atomic::AtomicBool,
 }
 
+/// The ledger rows that a `LocalActivityCompleted` event writes in its
+/// transaction.
+struct CompletionLedgers<'a> {
+    /// The registered name of the local activity.
+    activity_name: &'a str,
+    /// The LLM calls of the attempt (issue #1996).
+    llm_calls: &'a [crate::llm_ledger::LlmCall],
+    /// The write ledger entries that the attempt staged (issue #3073).
+    staged_writes: Option<crate::write_ledger::StagedWrites>,
+}
+
 /// Append a local activity's **frontier-resolving** events and clear the
 /// capability-miss accounting atomically (issue #804).
 ///
@@ -211,17 +222,6 @@ pub(super) struct FrontierAccounting<'a> {
 /// continuation ([`crate::queue::CleanContinuationChangeset`]). It fires when
 /// the body carries forward to a suspension, not when it stalls at a later
 /// frontier.
-/// The ledger rows that a `LocalActivityCompleted` event writes in its
-/// transaction.
-struct CompletionLedgers<'a> {
-    /// The registered name of the local activity.
-    activity_name: &'a str,
-    /// The LLM calls of the attempt (issue #1996).
-    llm_calls: &'a [crate::llm_ledger::LlmCall],
-    /// The write ledger entries that the attempt staged (issue #3073).
-    staged_writes: Option<crate::write_ledger::StagedWrites>,
-}
-
 async fn append_frontier_resolution(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,

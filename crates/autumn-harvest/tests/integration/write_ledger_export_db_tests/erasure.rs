@@ -235,7 +235,9 @@ async fn old_digests_match_no_recomputation_after_erasure() {
 }
 
 /// A run that retention demoted to a summary keeps no execution row. The
-/// summary-only erasure destroys its key too.
+/// summary-only erasure destroys its key too. The run is gone, so no later
+/// attempt can add a key, and the erasure leaves no marker. Nothing would
+/// ever delete such a marker.
 #[tokio::test]
 async fn erasure_of_a_summary_only_run_destroys_its_key() {
     let mut f = fixture("wl_erase_summary").await;
@@ -263,10 +265,24 @@ async fn erasure_of_a_summary_only_run_destroys_its_key() {
         .await
         .expect("erase");
     assert!(outcome.summary_scrubbed, "{outcome:?}");
-    assert_eq!(
-        load_key(conn, exec).await.expect("load"),
-        Some(StoredLedgerKey::Destroyed)
-    );
+    assert_eq!(load_key(conn, exec).await.expect("load"), None);
+    assert_eq!(sealed_keys(conn).await, 0);
+
+    // A summary-only run with no key gets no marker either.
+    let keyless = ExecutionId::new();
+    diesel::sql_query(
+        "INSERT INTO harvest_execution_summaries \
+         (execution_id, workflow_name, workflow_id, state, started_at, completed_at, shard_id, result) \
+         VALUES ($1, 'wl', 'wl-keyless', 'COMPLETED', now(), now(), 0, '{\"secret\": 1}')",
+    )
+    .bind::<SqlUuid, _>(keyless.as_uuid())
+    .execute(conn)
+    .await
+    .expect("a summary row");
+    erase_workflow_payloads(conn, keyless, "gdpr")
+        .await
+        .expect("erase");
+    assert_eq!(load_key(conn, keyless).await.expect("load"), None);
 
     // A key with no run and no summary still counts as data to erase.
     let orphan = ExecutionId::new();
@@ -279,10 +295,7 @@ async fn erasure_of_a_summary_only_run_destroys_its_key() {
     erase_workflow_payloads(conn, orphan, "gdpr")
         .await
         .expect("an erasure that destroys a key succeeds");
-    assert_eq!(
-        load_key(conn, orphan).await.expect("load"),
-        Some(StoredLedgerKey::Destroyed)
-    );
+    assert_eq!(load_key(conn, orphan).await.expect("load"), None);
 
     // An id with nothing stored stays unknown, and gets no marker.
     let unknown = ExecutionId::new();

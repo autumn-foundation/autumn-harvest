@@ -33,9 +33,13 @@ use uuid::Uuid;
 
 use crate::error::SqliteResult;
 pub use crate::write_ledger_export::{
-    apply_export_outcome, claim_export_batch, ensure_export_cursor, reanchor_export_chain,
-    release_export_claim, verify_export_chain,
+    apply_export_outcome, claim_export_batch, ensure_export_cursor, export_due_at, file_shard,
+    reanchor_export_chain, release_export_claim, retire_export_cursor, verify_export_chain,
 };
+
+/// The index of `export_seq` in [`COLUMNS`]. `chain_prev` and `chain_hash`
+/// follow it.
+pub(crate) const STAMP_COLUMN: usize = 26;
 
 /// The columns of a ledger row, in [`LedgerRow`] order, then the stamp.
 pub(crate) const COLUMNS: &str = "exec_id, activity_id, attempt, entry_index, step, activity_type, \
@@ -215,9 +219,9 @@ pub(crate) fn raw_row(row: &Row<'_>) -> rusqlite::Result<(LedgerRow, LedgerRowSt
     ledger_row.input_digest = row.get(24)?;
     ledger_row.output_digest = row.get(25)?;
     let stamp = LedgerRowStamp {
-        export_seq: row.get(26)?,
-        chain_prev: row.get(27)?,
-        chain_hash: row.get(28)?,
+        export_seq: row.get(STAMP_COLUMN)?,
+        chain_prev: row.get(STAMP_COLUMN + 1)?,
+        chain_hash: row.get(STAMP_COLUMN + 2)?,
     };
     Ok((ledger_row, stamp))
 }
@@ -284,9 +288,15 @@ pub fn load_key(
 /// It is the twin of `autumn_harvest::write_ledger::pg::destroy_key`. The
 /// marker holds no key material. It keeps [`insert_key`] from adding a
 /// fresh key for the run. No ledger row changes, so the chain still
-/// verifies, and nobody can recompute an old digest. A run with no key gets
+/// verifies. A run with no key gets
 /// the marker too. This backend has one writer, so no other insert runs
 /// between the delete and the marker.
+///
+/// The delete runs with `secure_delete` on, so the freed page holds zeros
+/// and not the sealed key. The root stays configured, so a copy of the
+/// sealed key would unseal the key again. Some copies from before the
+/// erasure still hold the sealed key: a write-ahead log frame, a replica or
+/// a backup. Each one holds it until the copy expires or the root is retired.
 ///
 /// Returns `true` when a live key was deleted.
 ///
@@ -295,6 +305,18 @@ pub fn load_key(
 /// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when a statement
 /// fails. The savepoint then keeps the key as it was.
 pub fn destroy_key(conn: &Connection, execution: ExecutionId) -> SqliteResult<bool> {
+    let previous: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+    conn.execute_batch("PRAGMA secure_delete = ON;")?;
+    let destroyed = destroy_key_rows(conn, execution);
+    // The connection keeps its own setting for every other delete.
+    let restored = conn.execute_batch(&format!("PRAGMA secure_delete = {previous};"));
+    let destroyed = destroyed?;
+    restored?;
+    Ok(destroyed)
+}
+
+/// The delete and the marker of [`destroy_key`], in one savepoint.
+fn destroy_key_rows(conn: &Connection, execution: ExecutionId) -> SqliteResult<bool> {
     let exec = execution.to_string();
     in_savepoint(conn, |conn| {
         let deleted = conn

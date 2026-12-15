@@ -5,9 +5,11 @@
 //! turn with every other write. The delivery runs on this task. The driver
 //! then stays free while the sink answers.
 //!
-//! Each file is shard 0 with its own seq. The control file streams as
-//! `harvest_write_ledger`. Each fleet tenant file streams under its own
-//! stream id, so a receiver never mixes two files.
+//! Each file draws a random shard once, when it is created, and has its own
+//! seq. So a file that a fleet creates again never repeats a record key.
+//! The control file streams as `harvest_write_ledger`. Each fleet tenant
+//! file streams under its own stream id, so a receiver never mixes two
+//! files.
 
 use std::time::Duration;
 
@@ -77,6 +79,24 @@ pub(super) fn spawn(
 /// bytes. That file records its ledger, but no pump streams it.
 pub(super) fn tenant_stream(key_name: &str) -> Option<LedgerCode> {
     LedgerCode::new(&format!("{WRITE_LEDGER_STREAM}:{key_name}")).ok()
+}
+
+/// Stream every due batch of `harvest` now, then return.
+///
+/// A fleet wake calls it after the driver settles and before the fleet
+/// closes the tenant. A closed file runs no pump, so rows that the woken
+/// drive wrote would otherwise wait for the next open. It returns at once
+/// with no export. A failed claim, a failed delivery or a backoff ends it.
+pub(super) async fn drain(harvest: &HarvestSqlite) {
+    let Ok(Some(export)) = harvest.run(|runtime| runtime.write_ledger_export()).await else {
+        return;
+    };
+    let stop = CancellationToken::new();
+    while let Turn::Sent(sent) = turn(harvest, &export, &stop).await {
+        if sent == 0 {
+            return;
+        }
+    }
 }
 
 /// Run turns until the stop token fires or the driver stops.

@@ -3,7 +3,7 @@
 ["delete_keys_of_run"]
 driver = "per_tick"
 backend = ["postgres"]
-kind = ["write"]
+kind = ["read", "write"]
 tables = ["harvest_write_ledger_keys"]
 measured = "unmeasured"
 

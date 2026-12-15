@@ -993,13 +993,19 @@ async fn each_tenant_streams_its_ledger_under_its_own_stream_id() {
         })
         .collect();
     stamps.sort();
+    let labels: Vec<(String, i64)> = stamps
+        .iter()
+        .map(|(stream, _, seq)| (stream.clone(), *seq))
+        .collect();
     assert_eq!(
-        stamps,
+        labels,
         vec![
-            ("harvest_write_ledger:tenant:acme".to_owned(), 0, 1),
-            ("harvest_write_ledger:tenant:bee".to_owned(), 0, 1),
+            ("harvest_write_ledger:tenant:acme".to_owned(), 1),
+            ("harvest_write_ledger:tenant:bee".to_owned(), 1),
         ]
     );
+    // Each file streams under the shard that it drew when it was created.
+    assert!(stamps.iter().all(|(_, shard, _)| *shard > 0), "{stamps:?}");
     fx.fleet.close_all().await;
 }
 
