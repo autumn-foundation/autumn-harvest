@@ -195,9 +195,10 @@ captured from the builder at startup, and `HarvestBuilder` gains the
 resolved usage limits and the payload caps view, so both backends report
 the same values. The diagnosis replays the stored history on the core
 `WorkflowReplayer` with the history policy and app state of the drive, and
-writes nothing. Two gaps remain. The usage report reads `0` for each
-activity metric, because a SQLite history holds no `ActivityStarted` event.
-The preflight report runs a subset of the Postgres checks. Tests:
+writes nothing. The SQLite worker now records an `ActivityStarted` for each
+attempt that it runs, as Postgres does. So the usage report counts each
+activity attempt, and a DAG retry sees which bodies ran. One gap remains:
+the preflight report runs a subset of the Postgres checks. Tests:
 `admin_read_parity` and `version_read_parity` in the SQLite plugin suite.
 
 **Payload codec envelopes on SQLite (issue #2945).** `SqliteRuntime`

@@ -736,9 +736,9 @@ steps. One file is one shard, so each body names shard `0`.
   schedules, the dead letters, the retention visibility and the history
   ceiling do not run here yet.
 - `GET /admin/usage` counts the starts, the terminal events and the agent
-  cost ledger rows of each group. A history on this backend holds no
-  `ActivityStarted` event. So `activity_executions`,
-  `activity_executions_failed` and `activity_compute_seconds` read `0`.
+  cost ledger rows of each group, as on Postgres. The worker records an
+  `ActivityStarted` for each attempt that it runs, so the activity metrics
+  count each attempt.
 - `GET /admin/version-gates/usage` and `/retirement-check` read the
   `version:` markers, as on Postgres. A run with no start time from an old
   file reads as the oldest run.
