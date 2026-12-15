@@ -160,4 +160,8 @@ override input. An activity or local activity result past the cap becomes
 the `PayloadTooDeep` failure as soon as the body returns, as on Postgres.
 The depth error now comes before the other refusals of a call. The shared
 helpers are `capped`, `capped_pair` and `capped_start` in
-`runtime/checks.rs`. Tests: `ingress_depth` in the SQLite suite.
+`runtime/checks.rs`. On Postgres, `complete_externally` refused such an
+output and then dropped it by recursion. It now drops the output without
+recursion too. Tests: `ingress_depth` in the SQLite suite, and
+`a_very_deep_external_completion_drops_without_recursion` in
+`payload_depth_tests`.
