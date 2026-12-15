@@ -2025,6 +2025,11 @@ skips the result cap.
   with `ReservedResultKey`, as on Postgres.
 - A failed upload is a retryable failure of the attempt. Postgres leaves
   that claim to its lease. This backend has no lease scanner.
+- The worker checks the start-to-close and schedule-to-close deadlines
+  again after the upload, and the upload time counts toward start-to-close.
+  A deadline that passes during the upload ends the activity
+  `ActivityTimedOut`, as the Postgres timeout scanner ends a `RUNNING` row.
+  The blob then has no reference row, so it is left for the orphan sweep.
 - A purge removes the reference rows of its runs. `PurgeReport::released_blobs`
   names each blob that no run references after it, and
   `SqliteRuntime::release_blobs` deletes them. `purge_terminal` keeps them

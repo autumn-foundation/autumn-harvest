@@ -492,3 +492,16 @@ keys of a tenant run go to the namespace of its tenant. A control run keeps
 its keys. A store call off every driver is refused. Tests:
 `two_tenants_with_one_agent_id_keep_their_own_memory` in `sqlite_plugin_fleet`,
 and the `store_scope` unit tests of the agent crate.
+
+**An activity deadline that passes during the result upload times out on
+SQLite.** The SQLite worker checked the start-to-close and schedule-to-close
+deadlines after the body. The upload of a result-writer output came after
+those checks. So a slow upload that ended past a deadline still recorded
+`ActivityCompleted`. Now the worker reads the clock again after the upload
+and runs the same checks. The upload time counts toward start-to-close. A
+deadline that passed ends the activity `ActivityTimedOut`, as the Postgres
+timeout scanner does for a `RUNNING` row. A lost claim still writes nothing.
+The blob is left for the orphan sweep. Tests:
+`a_schedule_to_close_deadline_that_passes_during_the_upload_times_out` and
+`a_start_to_close_budget_that_the_upload_overruns_times_out` in the SQLite
+`payload_store` suite.
