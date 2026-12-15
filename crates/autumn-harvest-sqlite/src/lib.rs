@@ -1006,6 +1006,7 @@ mod session;
 mod sla;
 pub mod statement_trace;
 mod store;
+mod summaries;
 mod swarm_board;
 mod triage;
 mod update;
@@ -1075,6 +1076,7 @@ pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter}
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
+pub use crate::summaries::SummaryRow;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;
 #[doc(hidden)]

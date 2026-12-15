@@ -1676,25 +1676,29 @@ mod tests {
         let builder = HarvestBuilder::default().retention(swept);
         assert_eq!(builder_refusals(&builder), []);
 
+        // The summary tier demotes each purged run into a summary row.
+        let summarized = RetentionConfig {
+            summary: Some(SummaryPolicy::for_days(7).with_payload_capture()),
+            ..config.clone()
+        };
+        let builder = HarvestBuilder::default().retention(summarized);
+        assert_eq!(builder_refusals(&builder), []);
+
         let storeless = RetentionConfig {
             tenant_overrides: [("acme".to_owned(), 30)].into(),
-            summary: Some(SummaryPolicy::for_days(7)),
             ..config
         };
         let builder = HarvestBuilder::default().retention(storeless);
         assert_eq!(
             builder_refusals(&builder),
-            [
-                ("RetentionConfig::tenant_overrides", 2947),
-                ("RetentionConfig::summary", 2946),
-            ]
+            [("RetentionConfig::tenant_overrides", 2947)]
         );
     }
 
     /// The driver maps the Postgres ages and the dry run (issue #2471).
     #[test]
     fn the_purge_policy_takes_the_postgres_ages() {
-        use autumn_harvest::retention::RetentionConfig;
+        use autumn_harvest::retention::{RetentionConfig, SummaryPolicy};
         assert!(driver::purge_policy(&RetentionConfig::default()).is_none());
         let config = RetentionConfig {
             max_age_secs: Some(60),
@@ -1709,6 +1713,15 @@ mod tests {
             Some(&Duration::from_secs(30))
         );
         assert!(policy.dry_run);
+        assert_eq!(policy.summary, None);
+        let summarized = RetentionConfig {
+            summary: Some(SummaryPolicy::unbounded()),
+            ..config.clone()
+        };
+        assert_eq!(
+            driver::purge_policy(&summarized).unwrap().summary,
+            Some(SummaryPolicy::unbounded())
+        );
         let only = RetentionConfig {
             overrides: [("greet".to_owned(), 30)].into(),
             ..RetentionConfig::default()

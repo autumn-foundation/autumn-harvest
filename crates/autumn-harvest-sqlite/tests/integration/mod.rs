@@ -70,6 +70,7 @@ mod rerun;
 mod reset;
 mod retention;
 mod retention_policy;
+mod retention_summary;
 mod retry_policy_and_failure_fidelity;
 mod reuse_policy;
 mod review_fixes;

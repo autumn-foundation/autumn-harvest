@@ -32,6 +32,9 @@ mod wire_parity;
 #[path = "sqlite_plugin/read_parity.rs"]
 mod read_parity;
 
+#[path = "sqlite_plugin/summary_parity.rs"]
+mod summary_parity;
+
 #[path = "support/token_contract.rs"]
 mod token_contract;
 

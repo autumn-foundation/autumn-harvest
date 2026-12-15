@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use autumn_harvest::retention::SummaryPolicy;
 use rusqlite::types::Value;
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -123,6 +124,8 @@ pub struct PurgePolicy {
     /// The most batches of one call. `None` has no bound. A bound keeps one
     /// call short, so a caller can yield between calls.
     pub max_batches: Option<u32>,
+    /// The summary tier. `None` removes a run with no trace.
+    pub summary: Option<SummaryPolicy>,
 }
 
 impl PurgePolicy {
@@ -153,6 +156,13 @@ impl PurgePolicy {
         self
     }
 
+    /// Demote each removed run into a summary row under `policy`.
+    #[must_use]
+    pub const fn summary(mut self, policy: SummaryPolicy) -> Self {
+        self.summary = Some(policy);
+        self
+    }
+
     /// Stop each call after `batches` batches of [`PURGE_BATCH`] runs.
     ///
     /// A real purge resumes on the next call, because a removed run does not
@@ -173,6 +183,8 @@ pub struct PurgeReport {
     pub removed: u64,
     /// The same count by workflow type.
     pub by_workflow: BTreeMap<String, u64>,
+    /// The summary rows that the pass wrote. A dry run writes none.
+    pub summarized: u64,
     /// `true` when the pass removed nothing on purpose.
     pub dry_run: bool,
     /// `false` when the batch limit stopped the call before its end.

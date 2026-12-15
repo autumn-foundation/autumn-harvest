@@ -854,6 +854,20 @@ impl SqliteReader {
         crate::admin_reads::usage(&self.conn, query)
     }
 
+    /// The summaries that match `query`, up to `limit` rows, as the
+    /// Postgres `list_execution_summaries` reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_summaries(
+        &self,
+        query: &autumn_harvest::retention::SummaryQuery,
+        limit: u32,
+    ) -> SqliteResult<Vec<crate::SummaryRow>> {
+        crate::summaries::list(&self.conn, query, limit)
+    }
+
     /// The number of runs per `(state, workflow_name)` group.
     ///
     /// # Errors

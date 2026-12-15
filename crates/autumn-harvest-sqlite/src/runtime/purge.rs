@@ -91,4 +91,23 @@ impl SqliteRuntime {
         self.history_cache.clear();
         retention::purge_terminal(&mut self.conn, now.as_microsecond(), cutoff)
     }
+
+    /// Remove each summary row past the age of `policy`, as the Postgres
+    /// summary GC does. Returns the removed rows by workflow type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
+    #[doc(hidden)]
+    pub fn purge_expired_summaries_as_of(
+        &mut self,
+        now: Timestamp,
+        policy: &autumn_harvest::retention::SummaryPolicy,
+        dry_run: bool,
+    ) -> SqliteResult<std::collections::BTreeMap<String, u64>> {
+        let Some(age) = policy.retention_age() else {
+            return Ok(std::collections::BTreeMap::new());
+        };
+        crate::summaries::purge_expired(&mut self.conn, now.as_microsecond(), age, dry_run)
+    }
 }
