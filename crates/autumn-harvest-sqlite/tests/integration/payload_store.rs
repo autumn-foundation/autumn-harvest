@@ -11,7 +11,7 @@
 // `#[activity]` needs an `async fn`, also for a body with no `.await`.
 #![allow(clippy::unused_async)]
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -499,6 +499,144 @@ async fn a_writer_with_no_store_fails_the_run() {
         RunState::Failed(error) => assert!(error.contains("needs a PayloadStore"), "{error}"),
         other => panic!("expected a failed run, got {other:?}"),
     }
+}
+
+// ── A deadline that passes during the upload ─────────────────────────────────
+
+/// A store whose upload is slow. Each put moves the runtime clock by
+/// `advance_ms` and waits `delay` of real time.
+struct SlowStore {
+    inner: MemStore,
+    clock: Arc<AtomicI64>,
+    advance_ms: i64,
+    delay: Duration,
+}
+
+impl PayloadStore for SlowStore {
+    fn store_id(&self) -> &'static str {
+        "mem"
+    }
+
+    fn put(&self, bytes: &[u8]) -> PayloadStoreFuture<'_, String> {
+        self.clock.fetch_add(self.advance_ms, Ordering::SeqCst);
+        let delay = self.delay;
+        let put = self.inner.put(bytes);
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            put.await
+        })
+    }
+
+    fn get(&self, key: &str) -> PayloadStoreFuture<'_, Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    fn delete(&self, key: &str) -> PayloadStoreFuture<'_, ()> {
+        self.inner.delete(key)
+    }
+}
+
+/// Run one writer item whose upload is `store`, under `info`. The fan-out
+/// tolerates the failure of its item. Returns the runtime, the run and its
+/// output.
+async fn run_slow_upload(
+    store: SlowStore,
+    info: &autumn_harvest::ActivityInfo,
+) -> (SqliteRuntime, ExecutionId, Value) {
+    let clock = Arc::clone(&store.clock);
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.set_clock(move || jiff::Timestamp::from_millisecond(clock.load(Ordering::SeqCst)).unwrap());
+    rt.set_payload_codecs(xor_codecs()).unwrap();
+    rt.set_payload_offloader(Some(Arc::new(PayloadOffloader::new(
+        Arc::new(store),
+        1024 * 1024,
+        Arc::new(NoOpMetrics),
+    ))));
+    rt.register_workflow(&writer_fan_out_info());
+    rt.register_activity(info);
+    let (exec, output) = run_fan_out(
+        &mut rt,
+        json!({ "n": 1, "size": 64, "writer": true, "count": 1 }),
+    )
+    .await;
+    (rt, exec, output)
+}
+
+/// Assert that the item of `exec` timed out with `timeout_type` and recorded
+/// no completion and no reference row.
+fn assert_upload_timed_out(
+    rt: &SqliteRuntime,
+    exec: ExecutionId,
+    output: &Value,
+    timeout_type: &autumn_harvest::TimeoutType,
+) {
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::ActivityCompleted { .. })),
+        "a result whose deadline passed during the upload must not complete: {history:?}"
+    );
+    assert!(
+        history.iter().any(|e| matches!(
+            e,
+            WorkflowEvent::ActivityTimedOut { timeout_type: t, .. } if t == timeout_type
+        )),
+        "the item must time out with {timeout_type}: {history:?}"
+    );
+    let first: FanOutItem<Value> = serde_json::from_value(output["first"].clone()).unwrap();
+    let expected = format!("timeout: {timeout_type} for make_blob");
+    assert_eq!(
+        first,
+        FanOutItem::Failed(expected),
+        "the workflow sees a timeout"
+    );
+    assert_eq!(output["failed"], json!(1));
+    assert_eq!(rt.load_payload_refs(exec).unwrap(), Vec::new());
+}
+
+/// The total deadline passes while the result uploads. The worker reads the
+/// clock again after the upload, so the item ends `ScheduleToClose`, as the
+/// Postgres scanner ends a `RUNNING` row past the deadline.
+#[tokio::test]
+async fn a_schedule_to_close_deadline_that_passes_during_the_upload_times_out() {
+    let t0 = 1_800_000_000_000;
+    let store = SlowStore {
+        inner: MemStore::default(),
+        clock: Arc::new(AtomicI64::new(t0)),
+        advance_ms: 120_000,
+        delay: Duration::ZERO,
+    };
+    let mut info = make_blob_info();
+    info.default_schedule_to_close = Some(Duration::from_secs(60));
+    let (rt, exec, output) = run_slow_upload(store, &info).await;
+    assert_upload_timed_out(
+        &rt,
+        exec,
+        &output,
+        &autumn_harvest::TimeoutType::ScheduleToClose,
+    );
+}
+
+/// The upload alone runs past the start-to-close budget. The upload is part
+/// of the attempt, so the item ends `StartToClose`.
+#[tokio::test]
+async fn a_start_to_close_budget_that_the_upload_overruns_times_out() {
+    let store = SlowStore {
+        inner: MemStore::default(),
+        clock: Arc::new(AtomicI64::new(1_800_000_000_000)),
+        advance_ms: 0,
+        delay: Duration::from_millis(400),
+    };
+    let mut info = make_blob_info();
+    info.default_start_to_close = Some(Duration::from_millis(150));
+    let (rt, exec, output) = run_slow_upload(store, &info).await;
+    assert_upload_timed_out(
+        &rt,
+        exec,
+        &output,
+        &autumn_harvest::TimeoutType::StartToClose,
+    );
 }
 
 // ── Retention ────────────────────────────────────────────────────────────────
