@@ -1717,8 +1717,8 @@ shadow data.
 and its end-to-end case passes on each. The gate stays open. The
 [gate walk][p5gate] of the phase 5 record lists the open rows: the
 codes-only row of a terminal timeout or cancel, the conformance scenario,
-and the `SQLite` audit-row check. The status becomes landed when no row is
-open.
+and the `SQLite` audit-row check (issues #3142 and #3143). The status
+becomes landed when no row is open.
 
 **The reserved-namespace fix.** It is not a phase of this design. It closes
 a gap in code that ships today, so it gets its own issue and should land

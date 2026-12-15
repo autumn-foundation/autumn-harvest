@@ -107,7 +107,7 @@ keyed chain code of `audit_export`. A new `WriteLedgerSink` trait carries
 - A record carries keyed digests, kinds, classes, residue codes, the waiver
   kind and the kind of the recorded basis of each class. It carries no
   payload. The waiver kind stays unset until the activity input carries
-  it. That is an open follow-up of epic #2972.
+  it. Issue #3142 tracks it.
 - A record keeps a tool name only when the name resolves to a tool of the
   mandate that the harness knows. The model chooses the name, so an
   unknown name can hold personal data, and erasure does not reach it.
@@ -155,7 +155,7 @@ builds without the `db` feature, and both backends store its one shape.
   differ. Each unset field serializes as `null`.
 - The waiver field holds the waiver kind only, because history records no
   more. It stays `null` until the activity input carries the waiver of the
-  model turn. That is an open follow-up of epic #2972. The agent maps its
+  model turn. Issue #3142 tracks it. The agent maps its
   types to codes in `reversibility/ledger.rs`.
 
 ### 5.2 Storage
@@ -585,7 +585,7 @@ open.
 | The keyed chain verifies after erasure. | SQLite | `the_keyed_chain_verifies_after_erasure` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export/erasure.rs` |
 | The old digests no longer match any recomputation. | Postgres | `old_digests_match_no_recomputation_after_erasure` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/erasure.rs` |
 | The old digests no longer match any recomputation. | SQLite | `old_digests_match_no_recomputation_after_erasure` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export/erasure.rs` |
-| The exported code fields match across the two backends. | Both | none: no conformance scenario exists yet | none |
+| The exported code fields match across the two backends. | Both | none: no conformance scenario exists yet (issue #3143) | none |
 | `no_opt_in_writes_no_ledger_row` | Postgres | `no_opt_in_writes_no_ledger_row` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` |
 | `no_opt_in_writes_no_ledger_row` | SQLite | `no_opt_in_writes_no_ledger_row` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export.rs` |
 | `erasure_destroys_the_digest_key` | Postgres | `erasure_destroys_the_digest_key` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/erasure.rs` |
@@ -606,11 +606,11 @@ three items:
 
 - The codes-only row of a terminal timeout or cancel is not built on
   either backend. The Postgres timeout scanner and cancel transaction hold
-  no `WriteLedgerConfig`, and no phase 5 ticket owns that change.
+  no `WriteLedgerConfig`. Issue #3142 tracks it.
 - No conformance scenario compares the exported code fields of the two
-  backends.
+  backends. Issue #3143 tracks it.
 - No `SQLite` test checks that the ledger leaves the audit rows of
-  `harvest_audit_log` as they are.
+  `harvest_audit_log` as they are. Issue #3143 tracks it.
 
 Each other row passes on both backends. The end-to-end case runs the real
 agent loop on each backend. On Postgres the export resident of the worker

@@ -297,7 +297,8 @@ fn checked(code: Option<&str>) -> Option<LedgerCode> {
 ///
 /// Each one stages one ledger entry per resolved step. [`write_ledger_config`]
 /// names them all. The names are reserved for a codes-only row of a terminal
-/// timeout or cancel. No engine path reads them yet, on either backend.
+/// timeout or cancel. No engine path reads them yet, on either backend
+/// (issue #3142).
 pub const WRITE_PATH_ACTIVITIES: [&str; 4] = [
     "agent_tool_call",
     "agent_tool_effect",

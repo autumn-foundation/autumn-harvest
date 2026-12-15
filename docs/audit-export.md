@@ -1059,7 +1059,7 @@ config that names the four write-path activities of the agent:
 `agent_tool_call`, `agent_tool_effect`, `agent_tool_reconcile` and
 `agent_tool_compensate`. The names are reserved for a codes-only row of a
 terminal timeout or cancel. No engine path reads them yet, on either
-backend.
+backend. Issue #3142 tracks that row.
 
 ```rust
 use autumn_harvest::audit_chain::AuditChainKey;
@@ -1110,7 +1110,7 @@ outcome kind and no class, so those fields are `null`.
 | A reconcile of an unknown outcome | One `call` row for the reconcile. The first call has its own row. |
 | A compensation | One `compensation` row, with no digest. It creates no key. |
 | A failed attempt, a lost lease, a replay, a fork or a reset copy | None. |
-| A terminal timeout or a cancel | None yet, on either backend. The `timeout` and `cancel` steps exist in the record, and no engine path writes them yet. |
+| A terminal timeout or a cancel | None yet, on either backend. The `timeout` and `cancel` steps exist in the record, and no engine path writes them yet (issue #3142). |
 
 ### What a record holds
 
@@ -1297,7 +1297,7 @@ for each resolved step, and the rows of a purged run stay.
 - Multiply that by the resolved tool steps that you expect for each day.
 - A key row goes with its run, so the digests of a purged run cannot be
   tested again.
-- An operator purge of old rows is not built yet. A manual `DELETE` of
+- An operator purge of old rows is not built yet (issue #3141). A manual `DELETE` of
   stamped rows shows as a `Gap` finding. Retire the cursor and start a new
   stream id before such a delete, so the verifier of the new stream sees no
   gap.
