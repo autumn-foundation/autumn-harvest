@@ -212,22 +212,23 @@ async fn a_reset_forks_the_run_and_seals_the_source() {
     let exec = start_blocked(&mut rt, "three_steps_then_waits").await;
     assert_eq!(steps.load(Ordering::SeqCst), 3);
     let source_before = event_rows(&path, exec);
-    assert_eq!(source_before.len(), 7, "{source_before:?}");
+    // Each step writes a schedule, a start and a completion.
+    assert_eq!(source_before.len(), 10, "{source_before:?}");
 
-    let result = rt.reset(exec, request(4)).unwrap();
+    let result = rt.reset(exec, request(6)).unwrap();
     let fork = result.new_exec_id;
 
     assert_ne!(fork, exec);
     assert_eq!(result.reset_from_exec_id, exec);
-    assert_eq!(result.reset_to_event_id, 4);
-    assert_eq!(result.events_carried_over, 5);
+    assert_eq!(result.reset_to_event_id, 6);
+    assert_eq!(result.events_carried_over, 7);
     assert_eq!(result.source_signals_dropped, 0);
     assert_eq!(result.source_signals_buffered, 0);
 
     // The source keeps every row and gains one sealing event.
     let source_after = event_rows(&path, exec);
-    assert_eq!(&source_after[..7], &source_before[..]);
-    assert_eq!(source_after.len(), 8);
+    assert_eq!(&source_after[..10], &source_before[..]);
+    assert_eq!(source_after.len(), 11);
     let sealed = rt.load_history(exec).unwrap();
     assert!(
         matches!(
@@ -253,14 +254,14 @@ async fn a_reset_forks_the_run_and_seals_the_source() {
 
     // The fork copies the prefix byte for byte, with the same seq values.
     let fork_rows = event_rows(&path, fork);
-    assert_eq!(fork_rows.len(), 6);
-    assert_eq!(&fork_rows[..5], &source_before[..5]);
+    assert_eq!(fork_rows.len(), 8);
+    assert_eq!(&fork_rows[..7], &source_before[..7]);
     let fork_history = rt.load_history(fork).unwrap();
     assert!(
         matches!(
-            &fork_history[5],
+            &fork_history[7],
             WorkflowEvent::WorkflowResetFork { reset_from_exec_id, reset_to_event_id, reason, operator_id }
-                if *reset_from_exec_id == exec && *reset_to_event_id == 4
+                if *reset_from_exec_id == exec && *reset_to_event_id == 6
                     && reason == "bad deploy" && operator_id == "oncall"
         ),
         "{fork_history:?}"
@@ -348,7 +349,8 @@ async fn a_reset_removes_the_source_timer() {
     let timers = "SELECT COUNT(*) FROM harvest_timers WHERE exec_id = ?1 AND fired = 0";
     assert_eq!(count(&path, timers, exec), 1);
 
-    let result = rt.reset(exec, request(2)).unwrap();
+    // Event 3 is the completion of the step, after its start.
+    let result = rt.reset(exec, request(3)).unwrap();
 
     assert_eq!(result.source_timers_removed, 1);
     assert_eq!(count(&path, timers, exec), 0);
@@ -777,8 +779,8 @@ async fn logical_reset_points_resolve_against_the_history() {
     last.reset_to_event_id = None;
     last.reset_point = Some(ResetPoint::LastWorkflowTask);
     let result = rt.reset(second, last).unwrap();
-    assert_eq!(result.reset_to_event_id, 6);
-    assert_eq!(event_rows(&path, result.new_exec_id).len(), 8);
+    assert_eq!(result.reset_to_event_id, 9);
+    assert_eq!(event_rows(&path, result.new_exec_id).len(), 11);
 }
 
 // The preview counts the side effects of the source and writes nothing.
@@ -791,10 +793,10 @@ async fn the_preview_counts_side_effects_and_writes_nothing() {
     let rows = event_rows(&path, exec);
     let executions = execution_count(&path);
 
-    let plan = rt.preview_reset(exec, request(2)).unwrap();
+    let plan = rt.preview_reset(exec, request(3)).unwrap();
 
-    assert_eq!(plan.reset_to_event_id, 2);
-    assert_eq!(plan.events_carried_over, 3);
+    assert_eq!(plan.reset_to_event_id, 3);
+    assert_eq!(plan.events_carried_over, 4);
     assert_eq!(plan.source_tasks_to_cancel, 0);
     assert_eq!(plan.source_timers_to_remove, 1);
     assert_eq!(plan.source_signals_to_drop, 1);
@@ -803,7 +805,7 @@ async fn the_preview_counts_side_effects_and_writes_nothing() {
     assert_eq!(execution_count(&path), executions);
     assert_eq!(column(&path, exec, "state").as_deref(), Some("RUNNING"));
 
-    let mut buffered = request(2);
+    let mut buffered = request(3);
     buffered.signal_reapply = ResetSignalReapplyPolicy::Buffer;
     let plan = rt.preview_reset(exec, buffered).unwrap();
     assert_eq!(plan.source_signals_to_drop, 0);
@@ -817,7 +819,7 @@ async fn the_fork_runs_after_a_reopen() {
     let fork = {
         let (mut rt, _steps) = runtime(&path);
         let exec = start_blocked(&mut rt, "three_steps_then_waits").await;
-        rt.reset(exec, request(2)).unwrap().new_exec_id
+        rt.reset(exec, request(3)).unwrap().new_exec_id
     };
     let (mut rt, steps) = runtime(&path);
 

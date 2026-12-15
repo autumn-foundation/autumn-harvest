@@ -4,10 +4,10 @@
 //! own (Postgres-oriented) [`WorkflowReplayer`]. Both backends serialize the *same*
 //! [`WorkflowEvent`] with `serde_json` in the shared adjacently-tagged form. The
 //! claim is **per-event encoding byte-identity + replay-equivalent event SETS**,
-//! not identical event streams. The Postgres engine also appends an
-//! `ActivityStarted` on claim, which this backend never writes. The two replay the
-//! same because `HistoryMatcher::scan_activity_terminal` skips `ActivityStarted`.
-//! The PG-shaped-history test below exercises that.
+//! not identical event streams. Both backends append one `ActivityStarted` for
+//! each attempt whose body runs. `HistoryMatcher::scan_activity_terminal` skips
+//! it, so a history replays the same with it or without it. The PG-shaped-history
+//! test and the per-attempt start test below exercise that.
 
 // The `#[workflow]` macro references the workflow's input parameter, so a
 // deliberately-unused param reads as a "used underscore binding" through the
@@ -137,12 +137,11 @@ async fn stored_event_matches_golden_encoding() {
 
 // ── AC5: event-SET equivalence — a genuinely PG-shaped history replays ───────
 //
-// The Postgres engine appends an `ActivityStarted` on claim that this backend
-// never writes, so the two backends' event *streams* differ. They are
-// replay-equivalent because `HistoryMatcher::scan_activity_terminal` skips
-// `ActivityStarted`. The test proves it directly on the in-memory core
-// `WorkflowReplayer`. A PG-shaped history replays cleanly, including the
-// `ActivityStarted` that this backend omits.
+// The Postgres engine appends an `ActivityStarted` for each attempt. This
+// backend does the same, and replay steps over the event because
+// `HistoryMatcher::scan_activity_terminal` skips it. The test proves it
+// directly on the in-memory core `WorkflowReplayer`. A PG-shaped history
+// replays cleanly, with the `ActivityStarted` of its worker.
 
 #[tokio::test]
 async fn pg_shaped_history_with_activity_started_is_replay_equivalent() {
@@ -172,7 +171,7 @@ async fn pg_shaped_history_with_activity_started_is_replay_equivalent() {
 
     assert!(
         matches!(report.status, ReplayStatus::ReplaySucceeded),
-        "a PG-shaped history (with the ActivityStarted this backend omits) must be \
+        "a PG-shaped history (with its ActivityStarted) must be \
          replay-equivalent:\n{report}"
     );
 }

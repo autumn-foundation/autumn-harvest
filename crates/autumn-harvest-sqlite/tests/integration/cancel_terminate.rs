@@ -991,8 +991,9 @@ async fn a_final_batch_past_the_history_cap_is_discarded() {
     let (mut rt, calls) = runtime(&path);
     let exec = start_parked(&mut rt, "mints_on_cancel").await;
     let prefix = rt.load_history(exec).unwrap();
-    // The cleanup activity fits. Its UUID side effect reaches the cap.
-    rt.set_history_event_hard_cap(Some(u64::try_from(prefix.len() + 3).unwrap()));
+    // The cleanup activity fits: the request, the schedule, the start and the
+    // completion. Its UUID side effect reaches the cap.
+    rt.set_history_event_hard_cap(Some(u64::try_from(prefix.len() + 4).unwrap()));
 
     rt.cancel(exec, "stop").unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
@@ -1000,7 +1001,7 @@ async fn a_final_batch_past_the_history_cap_is_discarded() {
     assert!(matches!(&state, RunState::Cancelled(reason) if reason == "stop"));
     let history = rt.load_history(exec).unwrap();
     assert!(
-        history.len() <= prefix.len() + 3,
+        history.len() <= prefix.len() + 4,
         "the seal must not grow history past the cap: {} events",
         history.len()
     );

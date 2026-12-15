@@ -123,6 +123,7 @@ fn strip_volatile(value: &mut Value) {
         Value::Object(map) => {
             for key in [
                 "activity_id",
+                "worker_id",
                 "timer_id",
                 "fire_at",
                 "fires_at",
