@@ -39,6 +39,7 @@ mod batch;
 mod calendars;
 mod circuits;
 pub(crate) mod dags;
+mod decode;
 mod driver;
 mod fleet;
 mod fork_rerun;
@@ -106,6 +107,9 @@ pub(crate) struct SqliteParts {
     pub api_path: Option<String>,
     pub api_middleware: Option<crate::plugin::ApiMiddlewareFn>,
     pub allow_unauthenticated_mutations: bool,
+    /// `HarvestPlugin::decode_payloads_on_read`. It opts the admin reads
+    /// into payload decode, as on Postgres.
+    pub decode_payloads_on_read: bool,
     /// The Harvest file that the app chose with `HarvestPlugin::sqlite_path`.
     pub path: Option<PathBuf>,
     /// One Harvest per open fleet tenant (issue #2472).
@@ -201,6 +205,8 @@ struct StartParts {
     worker_config: autumn_harvest::builder::WorkerConfig,
     /// The resolved payload caps and usage limits, for `GET /admin/config`.
     payload_caps: autumn_harvest::effective_config::PayloadCapsView,
+    /// The payload codecs of the builder.
+    codecs: autumn_harvest::payload_codec::PayloadCodecs,
 }
 
 impl StartParts {
@@ -223,6 +229,7 @@ impl StartParts {
             max_workflow_pause_duration: builder.worker_config().max_workflow_pause_duration,
             worker_config: builder.worker_config().clone(),
             payload_caps: builder.payload_caps_view(),
+            codecs: builder.payload_codecs().clone(),
         }
     }
 
@@ -263,6 +270,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         api_path,
         api_middleware,
         allow_unauthenticated_mutations,
+        decode_payloads_on_read,
         path: code_path,
         per_tenant,
         tenant_replica,
@@ -296,6 +304,10 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
+    // The read routes decode with the codecs of the runtime, as on Postgres.
+    // Both are in place before the server binds.
+    api_state.set_payload_codecs(start_parts.codecs.clone());
+    api_state.set_decode_payloads_on_read(decode_payloads_on_read);
     // The roles of a login replace those of `with_roles`, as on Postgres.
     #[cfg(feature = "oidc")]
     let auth = crate::api::AdminAuthLayers {
@@ -356,6 +368,23 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     );
     // `AppBuilder::nest` takes a `Router<AppState>`. No handler reads it.
     app.nest(&path, router.with_state(()))
+}
+
+/// Open a reader on `path` that decodes with the codecs of `registry`.
+///
+/// # Errors
+///
+/// Returns the open error, or the error of the codec install, as text.
+pub(crate) fn open_reader(
+    path: &std::path::Path,
+    registry: &Registry,
+) -> Result<autumn_harvest_sqlite::SqliteReader, String> {
+    autumn_harvest_sqlite::SqliteReader::open(path)
+        .and_then(|reader| {
+            reader.set_payload_codecs(registry.codecs.clone())?;
+            Ok(reader)
+        })
+        .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))
 }
 
 fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> HarvestApiState {
@@ -819,6 +848,7 @@ async fn start(
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
+        codecs: parts.codecs,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let (runtime, auth_store) = open_control(
@@ -829,14 +859,11 @@ async fn start(
     .await?;
     let retention = Arc::new(Retention::new(&registry.retention));
     let driver = Driver::start(runtime, tick, Arc::clone(&retention));
-    let reader = match autumn_harvest_sqlite::SqliteReader::open(&path) {
+    let reader = match open_reader(&path, &registry) {
         Ok(reader) => reader,
         Err(error) => {
             driver.shutdown().await;
-            return Err(AutumnError::service_unavailable_msg(format!(
-                "cannot open a reader on {}: {error}",
-                path.display()
-            )));
+            return Err(AutumnError::service_unavailable_msg(error));
         }
     };
     let auth_store = Arc::new(auth_store);

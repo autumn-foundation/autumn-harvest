@@ -270,6 +270,13 @@ async fn a_reader_serves_stored_pages_and_decodes_its_load() {
     assert_eq!(started_input(&history), input());
     let replay = reader.replay_input(exec).unwrap();
     assert_replays(replay.history().to_vec()).await;
+    // The stored form keeps each envelope, for a read that decodes under
+    // its own gate.
+    let stored = reader.stored_replay_input(exec).unwrap();
+    let first = serde_json::to_string(&stored.history()[0]).unwrap();
+    assert!(first.contains("\"_harvest_codec_envelope\""), "{first}");
+    assert!(!first.contains(PLAIN), "{first}");
+    assert_eq!(stored.history().len(), replay.history().len());
 }
 
 // ── Fork ─────────────────────────────────────────────────────────────────────

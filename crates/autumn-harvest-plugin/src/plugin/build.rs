@@ -66,13 +66,6 @@ impl HarvestPlugin {
                 2947,
                 self.agent_overlay_store.is_some(),
             ),
-            // This backend stores no codec envelope, so a read has nothing to
-            // decode. The option would only look like a protection.
-            Check::new(
-                "HarvestPlugin::decode_payloads_on_read",
-                2945,
-                self.decode_payloads_on_read,
-            ),
             // The SQLite worker reads no cost hold, so a held type would run.
             Check::new(
                 "HarvestPlugin::cost_deferrable_activities",
@@ -148,8 +141,7 @@ impl HarvestPlugin {
             mcp_tools_prefix,
             mcp_tasks_enabled,
             mcp_tasks_path,
-            // `sqlite_option_checks` refuses it when set.
-            decode_payloads_on_read: _,
+            decode_payloads_on_read,
             role_auth_enabled,
             api_tokens_enabled,
             authorizer,
@@ -195,6 +187,7 @@ impl HarvestPlugin {
                 api_path,
                 api_middleware,
                 allow_unauthenticated_mutations,
+                decode_payloads_on_read,
                 path: sqlite_path,
                 per_tenant: sqlite_per_tenant,
                 tenant_replica: sqlite_tenant_replica,

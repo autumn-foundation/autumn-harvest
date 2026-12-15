@@ -1704,7 +1704,8 @@ Limits:
 - A start does not check search-attribute keys against the
   `upsert_search_attrs` rules, as on Postgres. Search attributes have no
   size cap of their own.
-- The memo is stored as plain JSON. This backend has no payload codec.
+- The memo is stored as plain JSON. The payload codecs encode the event
+  payloads only. See [Payload codecs](#payload-codecs-issue-2945).
 
 ### Operator reads (issue #2468)
 
@@ -1721,6 +1722,37 @@ Limits:
 
 These reads expect the current schema. Open the file with a runtime first,
 so that the runtime migrates it.
+
+### Payload codecs (issue #2945)
+
+`SqliteRuntime::set_payload_codecs` installs the `PayloadCodecs` of the
+app. Each append encodes the payload fields of its event, as on Postgres.
+These are `input`, `output`, `payload`, `details`, `value` and
+`last_completion_result`. Each replay decodes them. The default is the
+identity codec. It stores a plain payload as it is. It wraps a payload that
+has the shape of a codec envelope, as on Postgres, so a read never takes
+data for an envelope.
+
+```rust,ignore
+let mut codecs = PayloadCodecs::default();
+codecs.set_default(Arc::new(MyCodec));
+let mut runtime = SqliteRuntime::open("harvest.db")?;
+runtime.set_payload_codecs(codecs)?;
+```
+
+Open a file with the codecs that wrote it. A runtime that has no codec for
+an envelope refuses the history and names the codec. It never replays
+ciphertext. A fork with a new input encodes that input under the active
+codec. A copied event keeps its stored bytes.
+
+`SqliteReader::set_payload_codecs` installs codecs on a reader.
+`load_history` and `replay_input` then decode. `history_page`,
+`timed_history` and `stored_replay_input` return each envelope as the file
+holds it, as the Postgres operator reads do.
+
+The run columns hold plain values. `encode_payload_columns`, a payload
+store, erasure and key rotation are not ported yet. See
+[Gaps and follow-ups](#12-gaps-and-follow-ups).
 
 ---
 
@@ -2205,8 +2237,8 @@ implementation does not ship. The silent gaps follow the list.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.
-- A payload store, the codec envelope, the fan-out result writer, erasure
-  and key rotation: #2945.
+- A payload store, the codec column encoding, the fan-out result writer,
+  erasure and key rotation: #2945.
 - The SLA scanner and the observability options: #2946.
 - Tenants, workflow audit rows and the agent options: #2947.
 - Queues, several workers and several processes on one database,

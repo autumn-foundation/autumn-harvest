@@ -199,3 +199,17 @@ writes nothing. Two gaps remain. The usage report reads `0` for each
 activity metric, because a SQLite history holds no `ActivityStarted` event.
 The preflight report runs a subset of the Postgres checks. Tests:
 `admin_read_parity` and `version_read_parity` in the SQLite plugin suite.
+
+**Payload codec envelopes on SQLite (issue #2945).** `SqliteRuntime`
+encodes the payload fields of each event on append and decodes them on
+replay, with the `PayloadCodecs` that `set_payload_codecs` installs. The
+default identity codec wraps a payload that has the shape of an envelope,
+as on Postgres. A runtime without the codec of an envelope refuses the
+history and names the codec. `SqliteReader` decodes its replay loads and
+keeps each envelope in its operator reads, and `stored_replay_input` gives
+the stored form. A fork with a new input encodes that input. The SQLite
+plugin now accepts `decode_payloads_on_read()`. Describe, the history page,
+the full history export and the replay diagnosis decode under the Postgres
+gate and write a `payload.decode_read` audit row. The run columns still
+hold plain values. Tests: `payload_codec` in the SQLite suite and
+`payload_codec_parity` in the SQLite plugin suite.

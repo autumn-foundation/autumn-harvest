@@ -24,7 +24,6 @@ const OPTION_GAPS: &[(&str, u32)] = &[
     ("HarvestPlugin::with_metrics_scrape", 2946),
     ("HarvestPlugin::synthetic_canary", 2946),
     ("HarvestPlugin::agent_overlay_store", 2947),
-    ("HarvestPlugin::decode_payloads_on_read", 2945),
     ("HarvestPlugin::cost_deferrable_activities", 2947),
     ("HarvestPlugin::agent with sqlite_per_tenant", 2947),
     ("RetentionConfig::tenant_overrides", 2947),

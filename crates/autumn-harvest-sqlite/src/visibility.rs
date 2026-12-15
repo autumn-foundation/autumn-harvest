@@ -948,6 +948,17 @@ impl SqliteReader {
     pub fn replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
         crate::query::ReplayInput::load(&self.conn, exec)
     }
+
+    /// As [`replay_input`](Self::replay_input), with the history as the store
+    /// holds it. A codec envelope stays an envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub fn stored_replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
+        crate::query::ReplayInput::load_stored(&self.conn, exec)
+    }
 }
 
 /// See [`SqliteReader::list_executions`].

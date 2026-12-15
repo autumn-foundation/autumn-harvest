@@ -745,6 +745,29 @@ steps. One file is one shard, so each body names shard `0`.
 - `POST /workflows/{id}/replay-diagnosis` replays the stored history with
   the history policy and the app state of the drive. It writes nothing.
 
+### Payload decode on read
+
+The history stores codec envelopes, as on Postgres. The runtime and the
+reader use the payload codecs of the builder. `decode_payloads_on_read()`
+opts the admin reads into decode, with the Postgres gate: the flag and an
+admin caller. These reads then decode their response copies:
+
+- `GET /workflows/{id}` and its by-id form: the events and the carry-over.
+- `GET /workflows/{id}/history`.
+- `GET /workflows/{id}/history/export` with `payload_policy=full`. A
+  `redacted` export never decodes.
+- `POST /workflows/{id}/replay-diagnosis`. With the gate closed, only the
+  identity codec decodes. Another codec then gives the Postgres `410`.
+
+A field that does not decode becomes an `_harvest_undecodable` marker, and
+the read still answers `200`. Each read that meets an envelope writes one
+`payload.decode_read` audit row with no payload in it. A caller that is not
+an admin gets the stored envelopes.
+
+The run columns hold plain values on this backend. So the result and stack
+reads decode nothing. Column encoding is not ported yet
+([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+
 ### Update-with-start
 
 `POST /workflows/{workflow_name}/update-with-start` takes the Postgres body
@@ -1265,7 +1288,6 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| `decode_payloads_on_read`: this backend stores no codec envelope, so a read has nothing to decode | [#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945) |
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 | `agent_overlay_store`, `cost_deferrable_activities`, `WorkerConfig::with_cost_hold` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
 | `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |

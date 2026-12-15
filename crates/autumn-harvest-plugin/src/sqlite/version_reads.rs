@@ -20,15 +20,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use autumn_harvest::execution::{REACHABILITY_SAMPLE_CAP, WorkflowTypeNonTerminalCount};
+use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest::version_gate_retirement::{RetirementCheckShardRow, SAMPLE_BLOCKER_LIMIT};
 use autumn_harvest::version_usage::{VersionExecutionStateGroup, VersionUsageShardRow};
-use autumn_harvest::{ExecutionId, HarvestError};
+use autumn_harvest::{ExecutionId, HarvestError, WorkflowEvent};
 use autumn_harvest_sqlite::{MarkerVersion, SqliteError, VersionMarkerRow};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
+use autumn_web::session::Session;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::middleware;
 use axum::routing::{get, post};
 use jiff::Timestamp;
@@ -456,16 +459,18 @@ struct IdParams {
 /// The replay uses the history policy and the app state of the drive. This
 /// backend stores no context headers and no start source, so the snapshot
 /// carries none, as the drive does. The drive sets no build id, so the
-/// replay sets none. This backend has no payload codec and no erasure, so
-/// the history needs no decode.
+/// replay sets none. The history decodes under the read-path gate, as on
+/// Postgres. See [`diagnosis_history`].
 async fn replay_diagnosis(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Json<ReplayDiagnosisResponse>, AutumnError> {
     let exec = parse_exec(&id)?;
     let handle = state.handle()?;
     let (described, replay) = handle
-        .read(move |reader| Ok((reader.describe(exec)?, reader.replay_input(exec)?)))
+        .read(move |reader| Ok((reader.describe(exec)?, reader.stored_replay_input(exec)?)))
         .await
         .map_err(map_error)?;
     let text =
@@ -488,7 +493,9 @@ async fn replay_diagnosis(
         }));
     };
 
-    let reached_seal = autumn_harvest::executor::history_reached_terminal_seal(replay.history());
+    let decoder = super::decode::decoder(&state, session).await;
+    let events = diagnosis_history(&state, &headers, exec, replay.history(), decoder).await?;
+    let reached_seal = autumn_harvest::executor::history_reached_terminal_seal(&events);
     let terminal = crate::api::is_terminal_state(&run_state);
     if terminal && !reached_seal {
         return Err(crate::api::map_error(HarvestError::HistoryUnavailable {
@@ -501,7 +508,7 @@ async fn replay_diagnosis(
         .run(|runtime| (runtime.history_policy(), runtime.query_timeout()))
         .await
         .map_err(map_error)?;
-    let snapshot = snapshot(exec, workflow_id, replay);
+    let snapshot = snapshot(exec, workflow_id, &replay, events);
     let replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
         .with_history_policy(history_policy)
@@ -522,10 +529,65 @@ async fn replay_diagnosis(
 }
 
 /// The replay snapshot of the run `exec`.
+/// The route template of the diagnosis, for its decode audit row.
+const DIAGNOSIS_ROUTE: &str = "POST /workflows/{id}/replay-diagnosis";
+
+/// The history that a diagnosis replays, decoded from `stored`, as on
+/// Postgres.
+///
+/// With the read-path gate open, the codecs of the runtime decode it, as a
+/// drive does. The read then writes its audit row. With the gate closed,
+/// only the identity codec decodes. A history under another codec is then
+/// the Postgres `410`, so no ciphertext reaches a verdict.
+async fn diagnosis_history(
+    state: &ApiState,
+    headers: &HeaderMap,
+    exec: ExecutionId,
+    stored: &[WorkflowEvent],
+    decoder: Option<PayloadCodecs>,
+) -> Result<Vec<WorkflowEvent>, AutumnError> {
+    let Some(codecs) = decoder else {
+        return decode_all(&PayloadCodecs::default(), stored).map_err(|error| match error {
+            HarvestError::UnknownPayloadCodec { .. } => {
+                crate::api::map_error(HarvestError::HistoryUnavailable {
+                    exec_id: exec,
+                    reason: "payload decoding is required to diagnose this execution; \
+                             enable decode-on-read (admin)"
+                        .to_string(),
+                })
+            }
+            error => crate::api::map_error(error),
+        });
+    };
+    let events = decode_all(&codecs, stored).map_err(crate::api::map_error)?;
+    // The count comes from a lossy pass over the stored values. It never
+    // feeds the replay.
+    let mut outcome = LossyDecodeOutcome::default();
+    for event in stored {
+        if let Ok(mut value) = serde_json::to_value(event) {
+            outcome = outcome.merged(codecs.decode_value_lossy(&mut value));
+        }
+    }
+    super::decode::audit_decoded(state, headers, exec, DIAGNOSIS_ROUTE, outcome).await;
+    Ok(events)
+}
+
+/// Decode each stored event with `codecs`. The first failure ends it.
+fn decode_all(
+    codecs: &PayloadCodecs,
+    stored: &[WorkflowEvent],
+) -> Result<Vec<WorkflowEvent>, HarvestError> {
+    stored
+        .iter()
+        .map(|event| codecs.decode_event(serde_json::to_value(event)?))
+        .collect()
+}
+
 fn snapshot(
     exec: ExecutionId,
     workflow_id: String,
-    replay: autumn_harvest_sqlite::ReplayInput,
+    replay: &autumn_harvest_sqlite::ReplayInput,
+    events: Vec<WorkflowEvent>,
 ) -> autumn_harvest::testing::HistorySnapshot {
     let (execution_timeout, deadline_at) = replay.deadline();
     autumn_harvest::testing::HistorySnapshot {
@@ -534,7 +596,7 @@ fn snapshot(
         parent_execution_id: replay.parent(),
         execution_timeout,
         deadline_at,
-        events: replay.into_history(),
+        events,
         context_headers: None,
         start_provenance: None,
         workflow_id: Some(workflow_id),
