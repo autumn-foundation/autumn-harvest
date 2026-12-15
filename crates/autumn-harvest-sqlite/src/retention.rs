@@ -204,6 +204,8 @@ struct Scope<'a> {
     /// The types that the pass leaves alone, as a JSON array.
     except: String,
     dry_run: bool,
+    /// The summary tier. `None` removes a run with no trace.
+    summary: Option<SummaryPolicy>,
 }
 
 /// Remove each terminal run closed before `cutoff_micros`, with all its
@@ -222,6 +224,7 @@ pub fn purge_terminal(
         only: None,
         except: "[]".to_owned(),
         dry_run: false,
+        summary: None,
     };
     let mut tally = BTreeMap::new();
     // No caller releases the blobs here. The orphan sweep deletes them.
@@ -233,6 +236,7 @@ pub fn purge_terminal(
         &mut tally,
         &mut None,
         &mut released,
+        &mut 0,
     )
 }
 
@@ -261,6 +265,7 @@ pub fn purge_with(
             only: Some(workflow_name),
             except: "[]".to_owned(),
             dry_run: policy.dry_run,
+            summary: policy.summary,
         };
         report.removed += purge_scope(
             conn,
@@ -269,6 +274,7 @@ pub fn purge_with(
             &mut report.by_workflow,
             &mut budget,
             &mut report.released_blobs,
+            &mut report.summarized,
         )?;
         if budget == Some(0) {
             report.complete = false;
@@ -282,6 +288,7 @@ pub fn purge_with(
             only: None,
             except: serde_json::to_string(&names)?,
             dry_run: policy.dry_run,
+            summary: policy.summary,
         };
         report.removed += purge_scope(
             conn,
@@ -290,6 +297,7 @@ pub fn purge_with(
             &mut report.by_workflow,
             &mut budget,
             &mut report.released_blobs,
+            &mut report.summarized,
         )?;
         report.complete = budget != Some(0);
     }
@@ -300,7 +308,8 @@ pub fn purge_with(
 ///
 /// `budget` counts down one per full batch. At zero the pass stops, and the
 /// caller reads the zero as "more may remain". Each blob that no run
-/// references after a batch goes to `released`.
+/// references after a batch goes to `released`. Each summary row that the
+/// pass writes adds one to `summarized`.
 fn purge_scope(
     conn: &mut Connection,
     cutoff_micros: i64,
@@ -308,6 +317,7 @@ fn purge_scope(
     tally: &mut BTreeMap<String, u64>,
     budget: &mut Option<u32>,
     released: &mut Vec<String>,
+    summarized: &mut u64,
 ) -> SqliteResult<u64> {
     let mut removed = 0;
     let mut cursor = (i64::MIN, Value::Text(String::new()));
@@ -348,7 +358,16 @@ fn purge_scope(
         let count = if scope.dry_run {
             batch.len()
         } else {
-            let (count, blobs) = delete_runs(&tx, &batch)?;
+            // One bound JSON array names the batch, so each table is one
+            // seek per id.
+            let ids: Vec<&str> = batch.iter().map(|(id, _)| *id).collect();
+            let ids = serde_json::to_string(&ids)?;
+            // The summary goes in before the run goes, in one transaction.
+            // So a run is never removed without its summary.
+            if let Some(policy) = &scope.summary {
+                *summarized += crate::summaries::demote(&tx, &ids, policy, scope.now_micros)?;
+            }
+            let (count, blobs) = delete_runs(&tx, &ids)?;
             released.extend(blobs);
             count
         };
@@ -384,21 +403,18 @@ fn unpinned<'a>(
     Ok(kept)
 }
 
-/// Delete every row of each run in `batch`.
+/// Delete every row of each run in `ids`, a JSON array of run ids.
 ///
 /// Returns the runs removed and the blobs that no run references after the
 /// delete. A blob that another run still references stays, as a blob of a
 /// continue-as-new successor or of a fork does.
-fn delete_runs(tx: &Connection, batch: &[(&str, &str)]) -> SqliteResult<(usize, Vec<String>)> {
-    // One bound JSON array names the batch, so each table is one seek per id.
-    let ids: Vec<&str> = batch.iter().map(|(id, _)| *id).collect();
-    let ids = serde_json::to_string(&ids)?;
-    let blobs = crate::payload_refs::keys_of_runs(tx, &ids)?;
+fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<String>)> {
+    let blobs = crate::payload_refs::keys_of_runs(tx, ids)?;
     let mut deleted = 0;
     for table in RUN_TABLES {
         deleted = tx.execute(
             &format!("DELETE FROM {table} WHERE exec_id IN (SELECT value FROM json_each(?1))"),
-            [&ids],
+            [ids],
         )?;
     }
     let still_referenced = crate::payload_refs::referenced_keys(tx, &blobs)?;

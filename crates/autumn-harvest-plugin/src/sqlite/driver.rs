@@ -331,10 +331,31 @@ impl Retention {
 
     /// Whether the driver runs a pass on its own.
     ///
-    /// An orphan grace alone makes it periodic. The Postgres loop sweeps the
-    /// orphaned blobs on each tick, with or without a history age.
-    const fn periodic(&self) -> bool {
-        self.policy.is_some() || (self.sweeps_orphans && self.config.payload_orphan_sweep_active())
+    /// An orphan grace alone makes it periodic. So does a summary GC. The
+    /// Postgres loop runs each of them on each tick, with or without a
+    /// history age.
+    fn periodic(&self) -> bool {
+        self.policy.is_some()
+            || (self.sweeps_orphans && self.config.payload_orphan_sweep_active())
+            || self.collects_summaries()
+    }
+
+    /// Whether a pass runs the summary GC. A dry run removes nothing, so it
+    /// runs no GC, as on Postgres. An unbounded summary age keeps each row.
+    fn collects_summaries(&self) -> bool {
+        self.config.summary_gc_active() && !self.config.dry_run
+    }
+
+    /// Remove the summaries past the summary age, as the Postgres loop does
+    /// once per tick. A failure is logged and changes no tick count, as on
+    /// Postgres. The runtime records the deletion counter.
+    fn collect_summaries(&self, runtime: &mut SqliteRuntime) {
+        let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
+            return;
+        };
+        if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
+            tracing::warn!(%error, "harvest-sqlite execution-summary GC failed");
+        }
     }
 
     /// Run one step of the pass. Returns `true` while more remains.
@@ -369,6 +390,8 @@ impl Retention {
                     let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
                     tick.candidate_count = tick.candidate_count.saturating_add(removed);
                     tick.deleted_count = tick.deleted_count.saturating_add(removed);
+                    let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
+                    tick.summarized_count = tick.summarized_count.saturating_add(summarized);
                     for (workflow, count) in report.by_workflow {
                         *tick.deleted_by_workflow.entry(workflow).or_default() += count;
                     }
@@ -382,6 +405,7 @@ impl Retention {
             },
         };
         if !more {
+            self.collect_summaries(runtime);
             self.sweep_orphans(runtime, stop).await;
         }
         tick.duration_ms = started.elapsed().as_millis();
@@ -458,12 +482,16 @@ async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
 /// The purge policy of `config`, or `None` when it sets no age.
 ///
 /// The ages are the Postgres ones: `max_age_secs` and the per-type
-/// `overrides`. The build refuses the fields that SQLite cannot honour.
+/// `overrides`. A summary policy demotes each purged run into a summary row.
+/// The build refuses the fields that SQLite cannot honour.
 pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     if config.max_age_secs.is_none() && config.overrides.is_empty() {
         return None;
     }
     let mut policy = PurgePolicy::new().dry_run(config.dry_run);
+    if let Some(summary) = config.summary {
+        policy = policy.summary(summary);
+    }
     if let Some(secs) = config.max_age_secs {
         policy = policy.max_age(Duration::from_secs(secs));
     }

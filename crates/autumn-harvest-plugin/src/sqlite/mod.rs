@@ -661,12 +661,12 @@ const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfi
 
 /// The retention fields that this backend cannot honour (issue #2471).
 ///
-/// The driver honours `max_age_secs`, `overrides`, `dry_run` and
-/// `tick_interval_secs`. The audit store honours `audit_retention_days`.
-/// These fields need a store that SQLite does not have:
+/// The driver honours `max_age_secs`, `overrides`, `dry_run`, `summary`
+/// and `tick_interval_secs`. The audit store honours
+/// `audit_retention_days`. This field needs a store that SQLite does not
+/// have:
 ///
 /// - `tenant_overrides`: no SQLite run has a tenant.
-/// - `summary`: no summary table, so a purge would lose the run.
 ///
 /// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
 /// of the builder after each pass, as the Postgres retention loop does.
@@ -674,14 +674,11 @@ const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfi
 /// The other fields tune Postgres machinery, such as partitions and the
 /// task-queue janitor. They change nothing here.
 fn retention_checks(config: &autumn_harvest::retention::RetentionConfig) -> Vec<OptionCheck> {
-    vec![
-        OptionCheck::new(
-            "RetentionConfig::tenant_overrides",
-            2947,
-            !config.tenant_overrides.is_empty(),
-        ),
-        OptionCheck::new("RetentionConfig::summary", 2946, config.summary.is_some()),
-    ]
+    vec![OptionCheck::new(
+        "RetentionConfig::tenant_overrides",
+        2947,
+        !config.tenant_overrides.is_empty(),
+    )]
 }
 
 /// The panic message for a refused option, or `None` when there is none.

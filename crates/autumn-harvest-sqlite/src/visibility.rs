@@ -1321,7 +1321,7 @@ pub fn search_attr_term(
 const I64_RANGE_EDGE: f64 = 9_223_372_036_854_775_808.0;
 
 /// Push `value` and return its placeholder.
-fn bind(params: &mut Vec<Param>, value: Param) -> String {
+pub fn bind(params: &mut Vec<Param>, value: Param) -> String {
     params.push(value);
     format!("?{}", params.len())
 }

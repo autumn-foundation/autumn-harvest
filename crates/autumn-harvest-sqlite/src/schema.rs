@@ -879,6 +879,32 @@ CREATE TABLE IF NOT EXISTS harvest_codec_rotation_cursor (
     updated_at           INTEGER NOT NULL,
     next_revalidation_at INTEGER           -- the next re-census of a completed pass.
 );
+
+-- The summary tier of retention, as on Postgres. A purge with a summary
+-- policy writes one row for each run that it removes, in the transaction of
+-- the delete. The times hold epoch microseconds. `result` and `error` stay
+-- NULL unless the policy captures the payload. A file is one shard, so the
+-- table has no shard column. The table is new, so `CREATE TABLE IF NOT
+-- EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_execution_summaries (
+    exec_id        TEXT PRIMARY KEY,
+    workflow_name  TEXT    NOT NULL,
+    workflow_id    TEXT    NOT NULL,
+    state          TEXT    NOT NULL,
+    started_at     INTEGER NOT NULL,
+    completed_at   INTEGER NOT NULL,
+    duration_ms    INTEGER,
+    search_attrs   TEXT,
+    result         TEXT,
+    error          TEXT,
+    parent_exec_id TEXT,
+    summarized_at  INTEGER NOT NULL
+);
+-- The summary GC and the keyset list read the rows in this order.
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_completed
+    ON harvest_execution_summaries (completed_at, exec_id);
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_key
+    ON harvest_execution_summaries (workflow_name, workflow_id);
 "
 );
 

@@ -194,6 +194,7 @@ pub(crate) use list_filters::{CmpOp, KNOWN_WORKFLOW_STATES, SearchAttrPredicate,
 #[cfg(feature = "sqlite")]
 pub(crate) use list_filters::{
     DEFAULT_WORKFLOW_LIMIT, MAX_WORKFLOW_LIMIT, WorkflowChildResponse, WorkflowChildrenResponse,
+    WorkflowSortOrder,
 };
 pub use list_query::explain_workflow_list;
 pub(crate) use list_query::{
