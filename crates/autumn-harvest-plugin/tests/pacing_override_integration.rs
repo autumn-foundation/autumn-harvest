@@ -608,6 +608,111 @@ async fn rate_limit_override_activates_immediately_and_reverts_at_ttl_with_no_re
     assert_eq!(entry["effective_burst"], json!(1.0));
 }
 
+// ── A raised rate reaches a retry that the rate limit holds ─────────────────
+
+/// The attempt count of the task `task`.
+async fn task_attempt(conn: &mut AsyncPgConnection, task: uuid::Uuid) -> i32 {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        attempt: i32,
+    }
+    diesel::sql_query("SELECT attempt FROM harvest_task_queue WHERE id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(task)
+        .get_result::<Row>(conn)
+        .await
+        .expect("read attempt")
+        .attempt
+}
+
+/// Enqueue a gated task, run its first attempt and fail it. The first
+/// attempt takes the only token, so the due retry finds none. Returns the
+/// task id.
+async fn gated_retry(conn: &mut AsyncPgConnection, queue: &str, name: &str) -> uuid::Uuid {
+    queue::ensure_rate_limit_bucket(conn, name, 0.001, 1.0)
+        .await
+        .expect("ensure bucket");
+    set_bucket_tokens(conn, name, 1.0).await;
+    let task = enqueue_gated_activity(conn, queue, name).await;
+    assert_eq!(claim(conn, queue).await, Some(task), "the first attempt");
+    queue::requeue_for_retry(
+        conn,
+        task,
+        jiff::SignedDuration::ZERO,
+        "the first attempt fails",
+    )
+    .await
+    .expect("requeue the retry");
+    assert!(task_attempt(conn, task).await > 0, "the task is a retry");
+    assert!(
+        claim(conn, queue).await.is_none(),
+        "the declared rate holds the due retry"
+    );
+    task
+}
+
+/// The SQLite twin is `an_override_wakes_a_retry_the_rate_limit_holds`. A
+/// claim checks the bucket at each poll and never moves the due time, so a
+/// raised rate reaches a retry as it reaches a first attempt.
+#[tokio::test]
+async fn rate_limit_override_wakes_a_retry_the_rate_limit_holds() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let name = leaked_name("send_email");
+    let queue = leaked_name("email-queue");
+    let mut info = rate_limited_activity_info(name, 0.001, 1.0);
+    info.default_queue = Some(queue);
+    let app = build_app(&pool, vec![info], vec![]);
+    let task = {
+        let mut conn = pool.get().await.expect("conn");
+        gated_retry(&mut conn, queue, name).await
+    };
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/admin/rate-limits/{name}/override"),
+        json!({ "refill_rate": 1000.0, "burst": 1000.0, "ttl_secs": 300 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "override response: {body}");
+    let mut conn = pool.get().await.expect("conn");
+    assert_eq!(
+        claim(&mut conn, queue).await,
+        Some(task),
+        "the override reaches the waiting retry at the next claim"
+    );
+}
+
+/// The SQLite twin is `a_new_baseline_wakes_a_retry_the_rate_limit_holds`.
+#[tokio::test]
+async fn rate_limit_baseline_wakes_a_retry_the_rate_limit_holds() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let name = leaked_name("send_email");
+    let queue = leaked_name("email-queue");
+    let mut info = rate_limited_activity_info(name, 0.001, 1.0);
+    info.default_queue = Some(queue);
+    let app = build_app(&pool, vec![info], vec![]);
+    let task = {
+        let mut conn = pool.get().await.expect("conn");
+        gated_retry(&mut conn, queue, name).await
+    };
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/admin/rate-limits/{name}"),
+        json!({ "refill_rate": 1000.0, "burst": 1000.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "baseline response: {body}");
+    let mut conn = pool.get().await.expect("conn");
+    assert_eq!(
+        claim(&mut conn, queue).await,
+        Some(task),
+        "the new baseline reaches the waiting retry at the next claim"
+    );
+}
+
 // ── Rate-limit override: DELETE clears it early ─────────────────────────────
 
 #[tokio::test]

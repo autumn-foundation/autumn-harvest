@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_web::test::{TestApp, TestClient};
@@ -37,6 +38,61 @@ async fn rl_tenant(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Fails its first attempt. Its retry follows at once, so only the rate
+/// limit holds it.
+#[activity(
+    rate_limit_rps = 0.001,
+    rate_limit_burst = 1.0,
+    retry = RetryPolicy {
+        max_attempts: 3,
+        initial_interval: Duration::from_millis(10),
+        backoff_coefficient: 1.0,
+        max_interval: Duration::from_millis(10),
+        non_retryable_errors: Vec::new(),
+        jitter: JitterPolicy::None,
+    }
+)]
+async fn rl_flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if ctx.attempt() == 1 {
+        return Err("the first attempt fails".to_owned());
+    }
+    Ok(n)
+}
+
+/// Fails its first attempt. Its retry waits one hour.
+#[activity(
+    rate_limit_rps = 0.001,
+    rate_limit_burst = 1.0,
+    retry = RetryPolicy {
+        max_attempts: 3,
+        initial_interval: Duration::from_secs(3600),
+        backoff_coefficient: 1.0,
+        max_interval: Duration::from_secs(3600),
+        non_retryable_errors: Vec::new(),
+        jitter: JitterPolicy::None,
+    }
+)]
+async fn rl_backoff(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if ctx.attempt() == 1 {
+        return Err("the first attempt fails".to_owned());
+    }
+    Ok(n)
+}
+
+#[workflow]
+async fn rl_flaky_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&rl_flaky_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[workflow]
+async fn rl_backoff_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&rl_backoff_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[workflow]
 async fn rl_send_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     ctx.execute_activity(&rl_send_info(), n)
@@ -59,8 +115,21 @@ async fn rl_paced_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 
 fn plugin() -> HarvestPlugin {
     HarvestPlugin::new()
-        .workflows(workflows![rl_send_wf, cb_wf, rl_paced_wf])
-        .activities(activities![cb_downstream, cb_plain, rl_send, rl_tenant])
+        .workflows(workflows![
+            rl_send_wf,
+            cb_wf,
+            rl_paced_wf,
+            rl_flaky_wf,
+            rl_backoff_wf
+        ])
+        .activities(activities![
+            cb_downstream,
+            cb_plain,
+            rl_send,
+            rl_tenant,
+            rl_flaky,
+            rl_backoff
+        ])
         .api("/harvest")
 }
 
@@ -707,4 +776,96 @@ async fn the_rate_limit_list_has_the_postgres_fields() {
     );
     assert_eq!(entry["shard_disagreement"], false);
     assert!(entry["baseline_set_at"].is_string(), "{entry}");
+}
+
+/// Start `rl_flaky_wf`, and return its run once the rate limit holds its
+/// retry. The first attempt takes the only token, so the retry finds none.
+async fn start_a_gated_retry(client: &TestClient) -> String {
+    let exec = start(client, "rl_flaky_wf", 7).await;
+    assert_ne!(
+        state_after(client, &exec, Duration::from_millis(1_500)).await,
+        "COMPLETED",
+        "the declared rate holds the retry"
+    );
+    exec
+}
+
+/// Mirrors `rate_limit_override_wakes_a_retry_the_rate_limit_holds`. A
+/// raised rate reaches a retry that waits for a token, as at the first
+/// attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_wakes_a_retry_the_rate_limit_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start_a_gated_retry(&client).await;
+
+    let set = post(
+        &client,
+        "/admin/rate-limits/rl_flaky/override",
+        &json!({ "refill_rate": 1000.0, "burst": 1000.0, "ttl_secs": 300 }),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{set:?}");
+    assert_eq!(
+        state_after(&client, &exec, Duration::from_secs(5)).await,
+        "COMPLETED",
+        "the override reaches the waiting retry"
+    );
+}
+
+/// The permanent baseline route wakes a retry that waits for a token too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_baseline_wakes_a_retry_the_rate_limit_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start_a_gated_retry(&client).await;
+
+    let set = post(
+        &client,
+        "/admin/rate-limits/rl_flaky",
+        &json!({ "refill_rate": 1000.0, "burst": 1000.0 }),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{set:?}");
+    assert_eq!(
+        state_after(&client, &exec, Duration::from_secs(5)).await,
+        "COMPLETED",
+        "the new baseline reaches the waiting retry"
+    );
+}
+
+/// A pacing change wakes no retry that waits out its backoff. On Postgres
+/// the rate limit never moves the due time of a retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pacing_change_leaves_a_retry_in_its_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let exec = start(&client, "rl_backoff_wf", 8).await;
+    assert_ne!(
+        state_after(&client, &exec, Duration::from_millis(1_000)).await,
+        "COMPLETED",
+        "the backoff holds the retry"
+    );
+
+    let set = post(
+        &client,
+        "/admin/rate-limits/rl_backoff/override",
+        &json!({ "refill_rate": 1000.0, "burst": 1000.0, "ttl_secs": 300 }),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{set:?}");
+    let baseline = post(
+        &client,
+        "/admin/rate-limits/rl_backoff",
+        &json!({ "refill_rate": 1000.0, "burst": 1000.0 }),
+    )
+    .await;
+    assert_eq!(baseline.status, 200, "{baseline:?}");
+    let cleared = delete(&client, "/admin/rate-limits/rl_backoff/override").await;
+    assert_eq!(cleared.status, 200, "{cleared:?}");
+    assert_ne!(
+        state_after(&client, &exec, Duration::from_millis(1_500)).await,
+        "COMPLETED",
+        "no pacing change cuts the backoff short"
+    );
 }
