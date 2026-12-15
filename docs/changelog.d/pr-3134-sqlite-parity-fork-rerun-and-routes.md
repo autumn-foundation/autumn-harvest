@@ -244,3 +244,20 @@ worker does. Identity-codec runs measure the same bytes as before. Tests:
 codec for an update, an update-with-start, an external result and a
 signal), `stored_tail_sums_only_the_encoded_rows_in_its_range` and
 `the_cache_and_the_stored_mark_read_one_byte_measure`.
+
+**A shared SQLite payload store keeps the blobs of every file.** With
+`sqlite_per_tenant`, the control file and each tenant file share one
+payload store. The orphan sweep and the purge release checked only their
+own file, so one tenant could delete the live results of another. A
+delete now checks the control file and the Harvest file of each tenant
+database on disk, open or closed, as Postgres checks each shard. A file
+that cannot be read deletes nothing. A fleet with ownership cannot read
+the files of other hosts, so it deletes no blob and logs it once. The new
+`PayloadRefScope` of a runtime names the sharing files, and the control
+file runs the orphan sweep for the whole fleet. A recorded fork now also
+takes its own reference to each stored result that its record serves, in
+the transaction of the outcome. A served blob that no run references
+fails the activity with `ForkEffectUnavailable`, as on Postgres. The
+failure event now lives in `fork_plan`, so both backends build it. Tests:
+`payload_orphans` and `payload_store` in the SQLite suite, and
+`sqlite::payload_scope::tests` in the plugin.

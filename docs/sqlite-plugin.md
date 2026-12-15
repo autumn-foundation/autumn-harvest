@@ -272,6 +272,10 @@ sequenceDiagram
 
 ### Limits
 
+- With ownership, the payload store deletes no blob: no orphan sweep and
+  no purge release. Other hosts keep some tenant files, so a blob can
+  have a reference that this host cannot read. See
+  [Payload store](#payload-store).
 - A closed tenant runs no timer, retry or activity until the wake sweep
   opens it. An app with no control database runs no sweep: the next open
   resumes the runs, and the boot logs a warning.
@@ -778,6 +782,19 @@ the orphaned blobs. This backend offloads no other payload by size, so
 the offload threshold has no effect here
 ([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
 
+With `sqlite_per_tenant`, the control file and every tenant file share
+the one store. A blob is deleted only when no file references it, as
+Postgres checks every shard. The orphan sweep and the purge release read
+the control file and the Harvest file of each tenant database on disk,
+open or closed. A file that cannot be read deletes nothing. The control
+file runs the orphan sweep for the whole store, so a tenant file runs
+none. A purge in a tenant still releases its blobs, with the same check.
+
+A fleet with ownership keeps some tenant files on other hosts. The plugin
+cannot read them, so the orphan sweep and the release delete are off, and
+the log says so once. Do not share the store with another app or
+deployment. Its references are invisible here.
+
 ### Update-with-start
 
 `POST /workflows/{workflow_name}/update-with-start` takes the Postgres body
@@ -1084,7 +1101,7 @@ control Harvest gets the code schedules.
 | `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs |
 | `tick_interval_secs` | the interval of the pass. The first pass runs at boot |
 | `audit_retention_days` | honoured by the token and audit store |
-| `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass |
+| `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass. With `sqlite_per_tenant`, the control file sweeps for every file |
 | `tenant_overrides`, `summary` | refused at build: SQLite has no run tenant and no summary table |
 
 The other fields tune Postgres machinery, such as partitions and the

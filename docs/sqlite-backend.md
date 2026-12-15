@@ -1800,10 +1800,37 @@ skips the result cap.
   for the orphan sweep.
 - A fork and a reset take their own reference to each stored result that
   they copy, as on Postgres.
+- A recorded fork also takes its own reference to each stored result that
+  its record serves later, in the transaction that appends the outcome. So
+  a purge of the source cannot release a blob that the fork names. A blob
+  that no run references any more is not served. The activity then fails
+  with the non-retryable `ForkEffectUnavailable` failure of Postgres.
 - `SqliteRuntime::sweep_orphaned_blobs` deletes a blob that no run
   references, after the grace period. It needs a store that lists.
   `run_orphan_sweep_pass` is the pass of a retention loop, with the grace of
   `RetentionConfig::payload_orphan_grace_secs`.
+
+#### A store that several files share
+
+Postgres deletes a blob only when no shard references it. This backend
+applies the same rule to the files that share one store. A host that gives
+one store to several Harvest files sets a `PayloadRefScope` on each runtime
+with `SqliteRuntime::set_payload_ref_scope`. The scope names every file
+that shares the store, open or closed.
+
+- The orphan sweep and `release_blobs` delete a blob only when no run of
+  any named file references it. A missing file references no blob.
+- A named file that cannot be read stops the sweep before any delete, and
+  `release_blobs` returns `SqliteError::PayloadScope`. Neither deletes a
+  blob on a guess.
+- A scope that can never name every file returns
+  `PayloadScopeError::Incomplete`. The sweep and the release delete then
+  stay off, and the runtime logs it once. The leaked blobs wait for a
+  complete scope.
+- With no scope, a runtime checks its own file only. So give a store to
+  one file only, or set a scope that names every file. A reference in a
+  file that the scope does not name is invisible, and the sweep deletes
+  that blob.
 
 The store holds writer results only. This backend does not move an
 over-threshold payload out of line, so the offload threshold has no effect
