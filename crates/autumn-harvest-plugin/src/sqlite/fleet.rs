@@ -102,14 +102,17 @@ impl autumn_harvest_agent::StoreScope for FleetStoreScope {
     }
 }
 
-/// Put the agent stores in `state` in the namespace of each tenant, when
-/// the app runs a Harvest `per_tenant`.
+/// `state` with the agent stores in the namespace of each tenant, when the
+/// app runs a Harvest `per_tenant`.
 ///
 /// A state with no agent harness does not change.
-pub fn scope_agent_stores(state: &mut autumn_harvest::context::SharedStateMap, per_tenant: bool) {
+pub fn scope_agent_stores(
+    mut state: autumn_harvest::context::SharedStateMap,
+    per_tenant: bool,
+) -> autumn_harvest::context::SharedStateMap {
     let id = std::any::TypeId::of::<autumn_harvest_agent::AgentHarness>();
     let Some(entry) = per_tenant.then(|| state.remove(&id)).flatten() else {
-        return;
+        return state;
     };
     let entry: Box<dyn std::any::Any + Send + Sync> =
         match entry.downcast::<autumn_harvest_agent::AgentHarness>() {
@@ -117,6 +120,7 @@ pub fn scope_agent_stores(state: &mut autumn_harvest::context::SharedStateMap, p
             Err(other) => other,
         };
     state.insert(id, entry);
+    state
 }
 
 /// Where the Harvest file of a fleet database goes: `acme.db` gives

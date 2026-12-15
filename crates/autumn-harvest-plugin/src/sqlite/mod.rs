@@ -273,10 +273,14 @@ struct StartParts {
 impl StartParts {
     /// Take the definitions and worker settings that the start needs.
     /// `metrics` is the engine recorder of each driver.
+    ///
+    /// Each tenant driver shares the one agent harness. So with a Harvest
+    /// `per_tenant`, its stores take the namespace of each tenant.
     fn take(
         builder: &mut HarvestBuilder,
         metrics: Arc<dyn MetricsRecorder>,
         cost_deferral: crate::cost::CostDeferral,
+        per_tenant: bool,
     ) -> Self {
         Self {
             workflows: builder.workflow_infos().to_vec(),
@@ -285,7 +289,7 @@ impl StartParts {
             signals: builder.signal_handlers().to_vec(),
             queries: builder.query_handlers().to_vec(),
             log_policy: builder.workflow_log_policy(),
-            state: builder.take_state(),
+            state: fleet::scope_agent_stores(builder.take_state(), per_tenant),
             audit_retention_days: audit_retention_days(builder.retention_config()),
             schedules: builder.workflow_schedules().to_vec(),
             dags: builder.dag_infos().to_vec(),
@@ -391,7 +395,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let (app, metrics) = scrape_recorder(app, &mut builder, metrics_scrape);
     #[cfg(not(feature = "metrics"))]
     let metrics: Arc<dyn MetricsRecorder> = Arc::new(autumn_harvest::telemetry::NoOpMetrics);
-    let start_parts = StartParts::take(&mut builder, metrics, cost_deferral);
+    let start_parts = StartParts::take(&mut builder, metrics, cost_deferral, per_tenant);
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
     let boundary = api_middleware.is_some() || oidc.is_some();
@@ -907,8 +911,6 @@ async fn start(
     .map_err(AutumnError::service_unavailable_msg)?;
     let tick = Duration::from_millis(sqlite_config.tick_ms);
     let effective_config = Arc::new(parts.effective_config(tick));
-    // Each tenant driver shares the one agent harness, so its stores take a tenant namespace.
-    fleet::scope_agent_stores(&mut parts.state, fleet.is_some());
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,
@@ -1461,6 +1463,7 @@ mod tests {
                 &mut off,
                 Arc::new(autumn_harvest::telemetry::NoOpMetrics),
                 crate::cost::CostDeferral::default(),
+                false,
             )
             .write_ledger
             .is_none()
@@ -1474,6 +1477,7 @@ mod tests {
             &mut on,
             Arc::new(autumn_harvest::telemetry::NoOpMetrics),
             crate::cost::CostDeferral::default(),
+            false,
         );
         let ledger = parts.write_ledger.expect("the switch is on");
         assert_eq!(ledger.root_id().as_str(), "root-1");
