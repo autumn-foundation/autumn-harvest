@@ -31,7 +31,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 10] = [
+const OPTIONAL_COLUMNS: [&str; 17] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -42,16 +42,30 @@ const OPTIONAL_COLUMNS: [&str; 10] = [
     "error",
     "start_source",
     "start_source_ref",
+    "owner",
+    "severity",
+    "triage_note",
+    "legal_hold_set_at",
+    "legal_hold_until",
+    "legal_hold_reason",
+    "legal_hold_actor",
 ];
 
 /// The columns that a describe reads after the columns of a summary, in
 /// the order that `description` reads them.
-const PAYLOAD_COLUMNS: [&str; 5] = [
+const PAYLOAD_COLUMNS: [&str; 12] = [
     "input_json",
     "output_json",
     "error",
     "start_source",
     "start_source_ref",
+    "owner",
+    "severity",
+    "triage_note",
+    "legal_hold_set_at",
+    "legal_hold_until",
+    "legal_hold_reason",
+    "legal_hold_actor",
 ];
 
 /// One stored field, read without failing its row.
@@ -138,6 +152,12 @@ pub struct ExecutionFilter {
     /// A value must be a JSON string, number, boolean or `null`. Numbers
     /// compare as numbers, so `1` matches `1.0`.
     pub search_attributes: Vec<(String, Value)>,
+    /// Only runs with exactly this triage owner.
+    pub owner: Option<String>,
+    /// Only runs with exactly this triage severity.
+    pub severity: Option<String>,
+    /// Only runs under a legal hold that is active at this time.
+    pub legal_hold_at: Option<Timestamp>,
     /// Only rows before this cursor. `None` reads from the newest row.
     pub before: Option<ListCursor>,
     /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
@@ -207,6 +227,28 @@ impl ExecutionFilter {
         self
     }
 
+    /// Only runs with the triage owner `owner`.
+    #[must_use]
+    pub fn owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    /// Only runs with the triage severity `severity`.
+    #[must_use]
+    pub fn severity(mut self, severity: impl Into<String>) -> Self {
+        self.severity = Some(severity.into());
+        self
+    }
+
+    /// Only runs under a legal hold that is active at `now`. A hold is
+    /// active when it is set and its end, if any, is after `now`.
+    #[must_use]
+    pub const fn legal_hold_at(mut self, now: Timestamp) -> Self {
+        self.legal_hold_at = Some(now);
+        self
+    }
+
     /// Only rows before `cursor`.
     #[must_use]
     pub const fn before(mut self, cursor: ListCursor) -> Self {
@@ -271,6 +313,20 @@ pub struct ExecutionDescription {
     pub start_source: Stored<String>,
     /// The run that this run started from, if any.
     pub start_source_ref: Stored<String>,
+    /// The triage owner tag.
+    pub owner: Stored<String>,
+    /// The triage severity tag.
+    pub severity: Stored<String>,
+    /// The triage note.
+    pub triage_note: Stored<String>,
+    /// When the legal hold was placed. A run with no hold has none.
+    pub legal_hold_set_at: Stored<Timestamp>,
+    /// When the legal hold ends. A hold with no end has none.
+    pub legal_hold_until: Stored<Timestamp>,
+    /// The reason of the legal hold.
+    pub legal_hold_reason: Stored<String>,
+    /// Who placed the legal hold.
+    pub legal_hold_actor: Stored<String>,
 }
 
 /// One page of a listing, newest first.
@@ -1013,6 +1069,7 @@ fn build_query(
     for (key, value) in &filter.search_attributes {
         terms.push(search_attr_term(&mut params, &attrs, key, value)?);
     }
+    triage_terms(&column, filter, &mut params, &mut terms);
     let limit = bind(
         &mut params,
         Param::Integer(i64::from(page_size(filter)) + 1),
@@ -1023,6 +1080,31 @@ fn build_query(
         terms.join(" AND ")
     );
     Ok((sql, params))
+}
+
+/// Add the terms of the triage tags and the legal hold of `filter`.
+///
+/// `column` gives the name of a column, or `NULL` when the file lacks it.
+fn triage_terms(
+    column: &impl Fn(&str) -> String,
+    filter: &ExecutionFilter,
+    params: &mut Vec<Param>,
+    terms: &mut Vec<String>,
+) {
+    for (name, value) in [("owner", &filter.owner), ("severity", &filter.severity)] {
+        if let Some(value) = value {
+            let p = bind(params, Param::Text(value.clone()));
+            terms.push(format!("{} = {p}", column(name)));
+        }
+    }
+    if let Some(now) = filter.legal_hold_at {
+        // The predicate of `legal_hold_active`, as the Postgres list uses.
+        let p = bind(params, Param::Integer(now.as_microsecond()));
+        let (set_at, until) = (column("legal_hold_set_at"), column("legal_hold_until"));
+        terms.push(format!(
+            "{set_at} IS NOT NULL AND ({until} IS NULL OR {until} > {p})"
+        ));
+    }
 }
 
 /// The term that matches rows whose search attribute `key` equals `value`.
@@ -1113,6 +1195,13 @@ fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
         error: text(row.get_ref(11)?),
         start_source: text(row.get_ref(12)?),
         start_source_ref: text(row.get_ref(13)?),
+        owner: text(row.get_ref(14)?),
+        severity: text(row.get_ref(15)?),
+        triage_note: text(row.get_ref(16)?),
+        legal_hold_set_at: time(row.get_ref(17)?),
+        legal_hold_until: time(row.get_ref(18)?),
+        legal_hold_reason: text(row.get_ref(19)?),
+        legal_hold_actor: text(row.get_ref(20)?),
     })
 }
 
@@ -1166,7 +1255,10 @@ mod tests {
             .state("RUNNING")
             .workflow_id_prefix("order-")
             .started_after(jiff::Timestamp::now())
-            .search_attribute("stage", serde_json::json!("done"));
+            .search_attribute("stage", serde_json::json!("done"))
+            .owner("alice")
+            .severity("sev1")
+            .legal_hold_at(jiff::Timestamp::now());
         for payloads in [false, true] {
             let (sql, params) =
                 build_query(&present_columns(&conn).unwrap(), &filter, payloads).unwrap();

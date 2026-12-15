@@ -58,6 +58,7 @@ mod reset;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
+mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
 mod ui;

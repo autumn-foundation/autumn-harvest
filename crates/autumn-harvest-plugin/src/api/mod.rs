@@ -278,6 +278,10 @@ pub(crate) use timeline_logs::{
     WorkflowLogLineResponse, WorkflowLogsResponse, parse_workflow_logs_query,
 };
 #[cfg(feature = "sqlite")]
+pub(crate) use triage::{
+    SetLegalHoldRequest, TriageWorkflowRequest, TriageWorkflowResponse, triage_diff_summary,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use update_with_start::UPDATE_ID_NAMESPACE;
 pub use updates::poll_update_result;
 #[cfg(feature = "mcp")]
@@ -287,6 +291,8 @@ pub(crate) use updates::{
     get_terminal_workflow_state, refined_terminal_state, stored_update_response,
 };
 pub(crate) use workers::dedup_workers_by_freshest;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::DagPatchRequest;
 pub(crate) use workflow_bodies::DagRetryResponse;
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::PauseWorkflowRequest;

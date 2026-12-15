@@ -168,6 +168,15 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `INSERT INTO harvest_schedule_decisions (schedule_name, target_kind, decision, reason_code, detai...` | no table |
 
+## `replace_override`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO harvest_schedule_overrides (workflow_name, fields_json, reason, updated_by, created_a...` | no table |
+| 2 | `SELECT paused FROM harvest_schedules WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+
 ## `reserve_manual_run`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -207,15 +216,6 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `UPDATE harvest_schedules SET next_run_at = ?2, due_at = ?3 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-
-## `set_override`
-
-Statements: 2. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `INSERT INTO harvest_schedule_overrides (workflow_name, fields_json, reason, updated_by, created_a...` | no table |
-| 2 | `SELECT paused FROM harvest_schedules WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `set_paused`
 

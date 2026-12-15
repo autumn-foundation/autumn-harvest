@@ -10,6 +10,9 @@
 //! `autumn_harvest::scheduler::trigger_unified_dag`.
 
 use autumn_harvest::policy::{OverlapPolicy, Schedule, WorkflowSchedule};
+use autumn_harvest::schedule_patch::{
+    ScheduleOverrideFields, ScheduleOverridePatch, WorkflowSchedulePatch,
+};
 use autumn_harvest::{DagInfo, WorkflowIdReusePolicy};
 use serde_json::Value;
 
@@ -181,6 +184,66 @@ impl SqliteRuntime {
         Ok(outcome.exec_id)
     }
 
+    /// Merge `patch` over the operator override of the DAG `dag_name`, and
+    /// return the effective schedule, as the Postgres `update_dag_override`
+    /// does.
+    ///
+    /// The merge is the shared [`ScheduleOverridePatch::merge`]. An absent
+    /// field keeps its value, `Some(None)` returns it to the code value, and a
+    /// value sets it. The check runs on the merged value before any write, so
+    /// a bad value writes nothing. The override of an on-demand DAG needs its
+    /// `Manual` row, so the call writes that row first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::UnknownDag`] when no DAG of the name is
+    /// registered, and [`SqliteError::InvalidSchedule`] for a merged value
+    /// that the checks refuse.
+    pub fn set_dag_override(
+        &mut self,
+        dag_name: &str,
+        patch: &ScheduleOverridePatch,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> SqliteResult<WorkflowSchedule> {
+        let now = (self.now_fn)().as_millisecond();
+        self.ensure_dag_schedule(dag_name, now)?;
+        let edit = |stored| with_dag_fields(stored, patch);
+        schedule::replace_override(&self.conn, dag_name, edit, (actor, reason), now)
+    }
+
+    /// Delete the operator override of the DAG `dag_name`, so its schedule
+    /// takes the code value again. Returns whether an override existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::UnknownDag`] when no DAG of the name is
+    /// registered.
+    pub fn clear_dag_override(&mut self, dag_name: &str) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        self.ensure_dag_schedule(dag_name, now)?;
+        schedule::clear_override(&self.conn, dag_name, now)
+    }
+
+    /// Pause or resume the schedule of the DAG `dag_name`, as the `paused`
+    /// field of the Postgres DAG patch does.
+    ///
+    /// A registered DAG gets its `Manual` row first, so an on-demand DAG can
+    /// be paused before its first trigger. A resume counts the next slot
+    /// from now, as [`resume_schedule`](Self::resume_schedule) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when the DAG has no
+    /// schedule row.
+    pub fn set_dag_paused(&mut self, dag_name: &str, paused: bool) -> SqliteResult<()> {
+        let now = (self.now_fn)().as_millisecond();
+        if self.dags.contains_key(dag_name) {
+            self.ensure_dag_schedule(dag_name, now)?;
+        }
+        schedule::set_paused(&self.conn, dag_name, paused, None, now)
+    }
+
     /// Keep the `Manual` schedule row of an on-demand DAG in step with the code.
     ///
     /// An on-demand `#[dag]` declares `max_active_runs` but no schedule. The
@@ -263,6 +326,32 @@ fn local_node(dag: &DagInfo, is_local: impl Fn(&str) -> bool) -> Option<String> 
             .filter(|name| is_local(name))
             .cloned()
     })
+}
+
+/// The stored override `stored` with the DAG fields of `patch` merged in.
+///
+/// A DAG override holds only the fields of [`ScheduleOverrideFields`]. The
+/// other fields of `stored` stay as they are.
+fn with_dag_fields(
+    mut stored: WorkflowSchedulePatch,
+    patch: &ScheduleOverridePatch,
+) -> WorkflowSchedulePatch {
+    let base = ScheduleOverrideFields {
+        schedule: stored.schedule.take(),
+        catchup: stored.catchup.take(),
+        max_active_runs: stored.max_active_runs.take(),
+        jitter: stored.jitter.take(),
+        overlap_policy: stored.overlap_policy.take(),
+        buffer_all_max: stored.buffer_all_max.take(),
+    };
+    let merged = patch.merge(&base);
+    stored.schedule = merged.schedule;
+    stored.catchup = merged.catchup;
+    stored.max_active_runs = merged.max_active_runs;
+    stored.jitter = merged.jitter;
+    stored.overlap_policy = merged.overlap_policy;
+    stored.buffer_all_max = merged.buffer_all_max;
+    stored
 }
 
 /// The `Manual` schedule row of `dag`.

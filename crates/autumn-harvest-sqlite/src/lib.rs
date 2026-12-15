@@ -894,7 +894,10 @@
 //! that a Postgres override can set, except `queue_name`.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
-//! its window, with all its rows. It keeps every live run.
+//! its window, with all its rows. It keeps every live run, and each run under
+//! an active legal hold. [`SqliteRuntime::set_legal_hold`] places a hold, and
+//! [`SqliteRuntime::annotate_workflow`] sets the triage tags of a run. Neither
+//! appends an event.
 //!
 //! Two triggers keep `harvest_events` append-only, as the Postgres trigger of
 //! issue #1817 does. They refuse every `UPDATE`, and an `INSERT OR REPLACE`
@@ -971,6 +974,7 @@ mod session;
 pub mod statement_trace;
 mod store;
 mod swarm_board;
+mod triage;
 mod update;
 mod visibility;
 mod wake;

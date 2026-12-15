@@ -610,7 +610,7 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `limit`, `page_size`, `cursor` |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `limit`, `page_size`, `cursor` |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
@@ -672,6 +672,9 @@ stores, so it can be a subset of the Postgres body.
 | `GET /batch-operations`, `GET /batch-operations/{id}` | `status`, `action`, `limit` |
 | `POST /batch-operations` | admin only. `dry_run` answers the preview. `idempotency_key` names one job |
 | `POST /dags/{dag_name}/runs/{run_exec_id}/retry` | `from_nodes`, `reason`, `operator_id`, `dry_run` |
+| `PATCH /dags/{dag_name}` | `paused`, the override fields, `clear_override`, `reason`. Each outcome adds one audit row |
+| `PATCH /workflows/{id}/triage` | admin only. `owner`, `severity`, `note`. It appends no event. Each call adds one audit row |
+| `POST /workflows/{id}/legal-hold`, `/legal-hold/release` | admin only. `reason`, `hold_until` on a set. Retention keeps a held run |
 
 `GET /workflows/{id}/result` follows the Postgres polling contract. A run
 that is not terminal answers `204` with `Retry-After: 1`. A terminal run
@@ -1009,7 +1012,7 @@ control Harvest gets the code schedules.
 
 | `RetentionConfig` field | On SQLite |
 | --- | --- |
-| `max_age_secs`, `overrides` | honoured: a type override wins, and a type with neither stays |
+| `max_age_secs`, `overrides` | honoured: a type override wins, and a type with neither stays. A run under an active legal hold stays |
 | `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs |
 | `tick_interval_secs` | the interval of the pass. The first pass runs at boot |
 | `audit_retention_days` | honoured by the token and audit store |

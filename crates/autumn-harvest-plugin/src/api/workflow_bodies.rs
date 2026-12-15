@@ -895,8 +895,8 @@ pub(super) struct FailActivityNowRequest {
 )]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct DagPatchRequest {
-    pub(super) paused: Option<bool>,
+pub struct DagPatchRequest {
+    pub paused: Option<bool>,
     /// The cadence, in the create vocabulary: bare cron, `cron:<expr>`,
     /// `cron_tz:<tz>:<expr>`, `interval:<secs>` or `manual`.
     #[serde(default, deserialize_with = "deserialize_tristate")]
@@ -914,9 +914,9 @@ pub(super) struct DagPatchRequest {
     #[serde(default, deserialize_with = "deserialize_tristate")]
     buffer_all_max: Option<Option<u32>>,
     #[serde(default)]
-    pub(super) clear_override: bool,
+    pub clear_override: bool,
     /// The operator's reason, stored with the override.
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 impl DagPatchRequest {
@@ -926,7 +926,7 @@ impl DagPatchRequest {
     ///
     /// Returns a message for a 400 when a value does not parse, or when the
     /// request combines `clear_override` with an override field.
-    pub(super) fn override_patch(&self) -> Result<ScheduleOverridePatch, String> {
+    pub fn override_patch(&self) -> Result<ScheduleOverridePatch, String> {
         let schedule = match (&self.schedule_expr, &self.timezone) {
             (Some(Some(expr)), tz) => Some(Some(
                 parse_schedule_expr_with_tz(expr, tz.as_deref().unwrap_or("UTC"))

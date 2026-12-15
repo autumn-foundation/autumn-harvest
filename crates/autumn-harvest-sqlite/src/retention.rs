@@ -7,6 +7,9 @@
 //! A run closed before issue #2027 has no `closed_at`. Its age is unknown,
 //! so it stays.
 //!
+//! A run under an active legal hold stays too, as on Postgres. A hold is
+//! active when it is set and its end, if any, is after the purge time.
+//!
 //! A [`PurgePolicy`] gives each workflow type its own age, as the Postgres
 //! `RetentionConfig::overrides` does. One scoped pass runs per age.
 
@@ -51,6 +54,7 @@ const RUN_TABLES: [&str; 11] = [
 ///
 /// `?5` names the one type of the pass, or is `NULL` for every type. `?6`
 /// is a JSON array of the types that the pass leaves to their own pass.
+/// `?7` is the purge time. A run with a hold that is active at `?7` stays.
 const CANDIDATES: &str = "\
     SELECT closed_at, exec_id, workflow_name FROM harvest_executions \
     INDEXED BY idx_harvest_executions_closed \
@@ -60,6 +64,8 @@ const CANDIDATES: &str = "\
                     'TIMED_OUT', 'CONTINUED_AS_NEW') \
       AND (?5 IS NULL OR workflow_name = ?5) \
       AND workflow_name NOT IN (SELECT value FROM json_each(?6)) \
+      AND NOT (legal_hold_set_at IS NOT NULL \
+               AND (legal_hold_until IS NULL OR legal_hold_until > ?7)) \
     ORDER BY closed_at, exec_id \
     LIMIT ?4";
 
@@ -172,6 +178,8 @@ pub struct PurgeReport {
 
 /// The runs of one scoped pass.
 struct Scope<'a> {
+    /// The purge time in epoch microseconds. A hold active at it keeps a run.
+    now_micros: i64,
     /// The one type of the pass, or `None` for every type.
     only: Option<&'a str>,
     /// The types that the pass leaves alone, as a JSON array.
@@ -180,12 +188,18 @@ struct Scope<'a> {
 }
 
 /// Remove each terminal run closed before `cutoff_micros`, with all its
-/// rows. Returns the number of runs removed.
+/// rows. Returns the number of runs removed. A run with a hold that is
+/// active at `now_micros` stays.
 ///
 /// A candidate whose `exec_id` is not text is damaged. The purge skips it,
 /// so one bad row cannot stop retention.
-pub fn purge_terminal(conn: &mut Connection, cutoff_micros: i64) -> SqliteResult<u64> {
+pub fn purge_terminal(
+    conn: &mut Connection,
+    now_micros: i64,
+    cutoff_micros: i64,
+) -> SqliteResult<u64> {
     let scope = Scope {
+        now_micros,
         only: None,
         except: "[]".to_owned(),
         dry_run: false,
@@ -215,6 +229,7 @@ pub fn purge_with(
     let mut budget = policy.max_batches;
     for (workflow_name, age) in &policy.overrides {
         let scope = Scope {
+            now_micros,
             only: Some(workflow_name),
             except: "[]".to_owned(),
             dry_run: policy.dry_run,
@@ -234,6 +249,7 @@ pub fn purge_with(
     if let Some(age) = policy.max_age {
         let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
         let scope = Scope {
+            now_micros,
             only: None,
             except: serde_json::to_string(&names)?,
             dry_run: policy.dry_run,
@@ -277,7 +293,8 @@ fn purge_scope(
                     cursor.1,
                     PURGE_BATCH,
                     scope.only,
-                    scope.except
+                    scope.except,
+                    scope.now_micros
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
@@ -385,7 +402,8 @@ mod tests {
                 .replace("?3", "''")
                 .replace("?4", "256")
                 .replace("?5", "'w'")
-                .replace("?6", "'[]'"),
+                .replace("?6", "'[]'")
+                .replace("?7", "0"),
         );
         assert!(
             candidates.contains("idx_harvest_executions_closed")

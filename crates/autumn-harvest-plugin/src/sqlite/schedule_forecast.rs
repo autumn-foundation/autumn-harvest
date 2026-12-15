@@ -41,7 +41,8 @@ fn saturating_i32(count: u32) -> i32 {
 ///
 /// This backend keeps no row times and no fire claim, so `created_at` and
 /// `updated_at` hold the epoch and the claim is empty. No projection reads
-/// them.
+/// them. The answer of `PATCH /dags/{dag_name}` is this row, so it shows the
+/// epoch in both times.
 pub(super) fn harvest_row(row: &ScheduleSummary) -> HarvestSchedule {
     let (schedule_expr, timezone) = expr_of(&row.schedule);
     let (catchup_policy, catchup_window_secs) = row
