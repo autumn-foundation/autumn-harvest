@@ -7844,6 +7844,9 @@ fn the_transparent_external_event_set_is_signals_and_the_external_families() {
             HistoryMatcher::is_transparent_external_event(event),
             "{event:?} must be transparent"
         );
+        // The stash handles each event that the predicate admits.
+        let mut matcher = HistoryMatcher::new(vec![event.clone()]);
+        matcher.stash_transparent_external_event(0);
     }
     let outside = [
         WorkflowEvent::TimerStarted {
