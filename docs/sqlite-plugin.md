@@ -1181,6 +1181,11 @@ task-queue janitor. They change nothing here.
   it for long. A pass removes the events, tasks, timers, signals, attempts,
   ledger rows, logs, blob references and row of each run. Each step then
   deletes the blobs that no run references any more.
+- **Each step resumes.** A step starts where the step before stopped, as
+  the Postgres tick starts at its scan cursor. Runs that an open recorded
+  fork reads can fill a whole step. The next step starts past them, so the
+  pass reaches its end. A dry pass that stops early also leaves its cursor
+  for the next pass.
 - **`GET /admin/retention`** answers the Postgres `RetentionStatus`, with
   one shard: `deleted_count`, `candidate_count`, `deleted_by_workflow`,
   `summarized_count` and `last_error` of the last finished pass. A dry run counts its would-be

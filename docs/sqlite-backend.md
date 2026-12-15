@@ -922,7 +922,8 @@ cancelled instead. `live` and `live_quiet` run each activity that has no
 override.
 
 **Retention.** A run stays while an open recorded fork has it in its fork
-lineage. A live fork keeps nothing.
+lineage. A live fork keeps nothing. Kept runs do not stall a bounded purge:
+the next call starts past them (see the retention section below).
 
 **Refusals.** Each refusal is `SqliteError::Fork` and writes nothing:
 
@@ -1356,6 +1357,12 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
   run, as after a Postgres retention sweep.
 - The purge frees pages for reuse, so the file stops growing. It does not
   shrink. Run `VACUUM` to shrink it.
+- `PurgePolicy::batch_limit` bounds the batches of one `purge_with` call.
+  A call that stops early names its position in `PurgeReport::next_cursor`.
+  `PurgePolicy::resume_from` starts the next call there, as the Postgres
+  tick starts at its scan cursor. A kept run moves the cursor too, so runs
+  that open recorded forks read cannot fill each call. A complete call
+  clears the cursor, and the next pass starts at the oldest run.
 
 **The summary tier.** `PurgePolicy::summary` takes the core
 `SummaryPolicy`. A purge with it demotes each removed run into a row of

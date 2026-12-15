@@ -982,7 +982,10 @@ async fn retention_moves_past_more_pinned_sources_than_one_call_reads() {
     }
     assert_eq!(removed, 2, "only the runs that no fork reads go");
     for exec in free {
-        assert!(column(&path, exec, "state").is_none(), "{exec} goes");
+        assert!(
+            matches!(rt.describe(exec), Err(SqliteError::ExecutionNotFound(_))),
+            "{exec} goes"
+        );
     }
     for exec in &pinned {
         assert!(column(&path, *exec, "state").is_some(), "{exec} stays");

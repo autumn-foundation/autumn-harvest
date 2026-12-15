@@ -41,7 +41,7 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart,
+    Admission, AdmittedUpdate, PurgeCursor, PurgePolicy, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
     UpdateWithStart, UpdateWithStartOutcome,
 };
@@ -262,6 +262,9 @@ pub struct Retention {
     status: Mutex<RetentionStatus>,
     /// The pass in progress, if any.
     pass: Mutex<Option<(Instant, RetentionTickResult)>>,
+    /// Where the next purge step starts, as the Postgres scan cursor of a
+    /// shard. A pass that reaches its end clears it.
+    cursor: Mutex<Option<PurgeCursor>>,
     /// Set by run-now. The driver takes it on its next turn.
     requested: AtomicBool,
     /// Where the orphan sweep stopped, and whether it is off.
@@ -297,6 +300,7 @@ impl Retention {
                 per_shard: vec![RetentionTickResult::default()],
             }),
             pass: Mutex::new(None),
+            cursor: Mutex::new(None),
             requested: AtomicBool::new(false),
             orphans: Mutex::new(OrphanSweepState::default()),
             sweeps_orphans,
@@ -363,6 +367,12 @@ impl Retention {
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
     /// step only, so its count is a lower bound on a large backlog.
+    /// The next dry pass starts where that step stopped, as the next Postgres
+    /// tick does.
+    ///
+    /// Each step starts where the step before stopped. Runs that an open
+    /// recorded fork reads can fill a whole step, so a step that started
+    /// at the oldest run each time could read them forever.
     ///
     /// Each step deletes the blobs that its purge released, as the Postgres
     /// pass does after each delete. The last step of a pass then runs the
@@ -384,8 +394,12 @@ impl Retention {
             });
         let more = match &self.policy {
             None => false,
-            Some(policy) => match runtime.purge_with(policy) {
-                Ok(report) => {
+            Some(policy) => match runtime.purge_with(&self.resumed(policy)) {
+                Ok(mut report) => {
+                    // A failed step keeps the cursor, as a failed Postgres
+                    // tick does.
+                    *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
+                        report.next_cursor.take();
                     release(runtime, &report.released_blobs).await;
                     let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
                     tick.candidate_count = tick.candidate_count.saturating_add(removed);
@@ -422,6 +436,16 @@ impl Retention {
 }
 
 impl Retention {
+    /// `policy` from the cursor of the step before.
+    fn resumed(&self, policy: &PurgePolicy) -> PurgePolicy {
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        policy.clone().resume_from(cursor)
+    }
+
     /// Record the last finished pass as the Postgres retention loop does.
     ///
     /// A failed pass records nothing. A dry run records its tick but no

@@ -168,9 +168,16 @@ impl PurgePolicy {
 
     /// Stop each call after `batches` batches of [`PURGE_BATCH`] runs.
     ///
-    /// A real purge resumes on the next call, because a removed run does not
-    /// come back. A dry run starts again from the oldest run, so its count is
-    /// a lower bound when [`PurgeReport::complete`] is `false`.
+    /// A call that stops early names its position in
+    /// [`PurgeReport::next_cursor`]. Pass it to
+    /// [`resume_from`](Self::resume_from), and the next call starts there.
+    ///
+    /// A call with no cursor starts at the oldest run. A real purge still
+    /// resumes, because a removed run does not come back. A kept run comes
+    /// back, though. Runs that an open recorded fork reads can fill each
+    /// call, so a caller that loops must pass the cursor. A dry run with no
+    /// cursor counts from the oldest run again, so its count is a lower
+    /// bound when [`PurgeReport::complete`] is `false`.
     #[must_use]
     pub const fn batch_limit(mut self, batches: u32) -> Self {
         self.max_batches = Some(batches);
@@ -179,6 +186,10 @@ impl PurgePolicy {
 
     /// Start the call at `cursor`, the [`PurgeReport::next_cursor`] of the
     /// call before. `None` starts at the oldest run.
+    ///
+    /// A run can become a candidate behind the cursor, for example when its
+    /// fork closes. The next pass with no cursor removes it, as the next
+    /// Postgres scan from the start does.
     #[must_use]
     pub fn resume_from(mut self, cursor: Option<PurgeCursor>) -> Self {
         self.resume_from = cursor;
@@ -237,6 +248,15 @@ struct Scope<'a> {
     summary: Option<SummaryPolicy>,
 }
 
+/// A position in one scope: the close time and the id of the last run
+/// read.
+type Position = (i64, Value);
+
+/// The position before the oldest run.
+const fn origin() -> Position {
+    (i64::MIN, Value::Text(String::new()))
+}
+
 /// Remove each terminal run closed before `cutoff_micros`, with all its
 /// rows. Returns the number of runs removed. A run with a hold that is
 /// active at `now_micros` stays.
@@ -255,24 +275,24 @@ pub fn purge_terminal(
         dry_run: false,
         summary: None,
     };
-    let mut tally = BTreeMap::new();
     // No caller releases the blobs here. The orphan sweep deletes them.
-    let mut released = Vec::new();
+    let mut report = PurgeReport::default();
     purge_scope(
         conn,
         cutoff_micros,
         &scope,
-        &mut tally,
+        origin(),
         &mut None,
-        &mut released,
-        &mut 0,
-    )
+        &mut report,
+    )?;
+    Ok(report.removed)
 }
 
 /// Apply `policy` with each window counted back from `now_micros`.
 ///
-/// Each override runs its own pass on its own type. The global pass then
-/// runs on every other type.
+/// Each override runs its own pass on its own type, in name order. The
+/// global pass then runs on every other type. A call starts at
+/// [`PurgePolicy::resume_from`], and skips each scope before it.
 pub fn purge_with(
     conn: &mut Connection,
     now_micros: i64,
@@ -288,71 +308,82 @@ pub fn purge_with(
         ..PurgeReport::default()
     };
     let mut budget = policy.max_batches;
-    for (workflow_name, age) in &policy.overrides {
+    let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
+    let scopes = policy
+        .overrides
+        .iter()
+        .map(|(name, age)| (Some(name.as_str()), *age))
+        .chain(policy.max_age.map(|age| (None, age)));
+    for (only, age) in scopes {
+        let Some(from) = start_of(policy.resume_from.as_ref(), only) else {
+            continue;
+        };
         let scope = Scope {
             now_micros,
-            only: Some(workflow_name),
-            except: "[]".to_owned(),
+            only,
+            except: if only.is_some() {
+                "[]".to_owned()
+            } else {
+                serde_json::to_string(&names)?
+            },
             dry_run: policy.dry_run,
             summary: policy.summary,
         };
-        report.removed += purge_scope(
-            conn,
-            cutoff(*age),
-            &scope,
-            &mut report.by_workflow,
-            &mut budget,
-            &mut report.released_blobs,
-            &mut report.summarized,
-        )?;
-        if budget == Some(0) {
+        let stop = purge_scope(conn, cutoff(age), &scope, from, &mut budget, &mut report)?;
+        if let Some((closed_at, exec_id)) = stop {
             report.complete = false;
+            report.next_cursor = Some(PurgeCursor {
+                scope: only.map(str::to_owned),
+                closed_at,
+                exec_id,
+            });
             return Ok(report);
         }
-    }
-    if let Some(age) = policy.max_age {
-        let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
-        let scope = Scope {
-            now_micros,
-            only: None,
-            except: serde_json::to_string(&names)?,
-            dry_run: policy.dry_run,
-            summary: policy.summary,
-        };
-        report.removed += purge_scope(
-            conn,
-            cutoff(age),
-            &scope,
-            &mut report.by_workflow,
-            &mut budget,
-            &mut report.released_blobs,
-            &mut report.summarized,
-        )?;
-        report.complete = budget != Some(0);
     }
     Ok(report)
 }
 
-/// One scoped pass in batches. It adds each removed run to `tally`, by type.
+/// Where the scope `only` starts under the cursor `resume`. `None` skips
+/// the scope, because the cursor is past it.
 ///
-/// `budget` counts down one per full batch. At zero the pass stops, and the
-/// caller reads the zero as "more may remain". Each blob that no run
-/// references after a batch goes to `released`. Each summary row that the
-/// pass writes adds one to `summarized`.
+/// The scopes go in the order of [`purge_with`]: each override by name,
+/// then the global pass. A scope after the cursor starts at its oldest run.
+fn start_of(resume: Option<&PurgeCursor>, only: Option<&str>) -> Option<Position> {
+    let Some(cursor) = resume else {
+        return Some(origin());
+    };
+    let rank = |scope: Option<&str>| (scope.is_none(), scope.unwrap_or_default().to_owned());
+    match rank(only).cmp(&rank(cursor.scope.as_deref())) {
+        std::cmp::Ordering::Less => None,
+        std::cmp::Ordering::Equal => Some((cursor.closed_at, cursor.exec_id.clone())),
+        std::cmp::Ordering::Greater => Some(origin()),
+    }
+}
+
+/// One scoped pass in batches, from the position `from`. It adds each
+/// removed run to `report`, by type.
+///
+/// Each blob that no run references after a batch goes to
+/// `report.released_blobs`. Each summary row that the pass writes adds one
+/// to `report.summarized`.
+///
+/// `budget` counts down one per full batch. At zero the pass stops and
+/// returns its position, because more may remain. It returns `None` when
+/// the pass reaches the end of its scope. A run that the pass keeps still
+/// moves the position, so the next call starts past it, as the Postgres
+/// tick does with its scan cursor.
 fn purge_scope(
     conn: &mut Connection,
     cutoff_micros: i64,
     scope: &Scope<'_>,
-    tally: &mut BTreeMap<String, u64>,
+    from: Position,
     budget: &mut Option<u32>,
-    released: &mut Vec<String>,
-    summarized: &mut u64,
-) -> SqliteResult<u64> {
-    let mut removed = 0;
-    let mut cursor = (i64::MIN, Value::Text(String::new()));
+    report: &mut PurgeReport,
+) -> SqliteResult<Option<Position>> {
+    let mut cursor = from;
     loop {
         if *budget == Some(0) {
-            return Ok(removed);
+            return Ok(Some(cursor));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows: Vec<(i64, Value, Value)> = tx
@@ -371,7 +402,7 @@ fn purge_scope(
             )?
             .collect::<Result<_, _>>()?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
-            return Ok(removed);
+            return Ok(None);
         };
         let mut batch: Vec<(&str, &str)> = rows
             .iter()
@@ -394,21 +425,21 @@ fn purge_scope(
             // The summary goes in before the run goes, in one transaction.
             // So a run is never removed without its summary.
             if let Some(policy) = &scope.summary {
-                *summarized += crate::summaries::demote(&tx, &ids, policy, scope.now_micros)?;
+                report.summarized += crate::summaries::demote(&tx, &ids, policy, scope.now_micros)?;
             }
             let (count, blobs) = delete_runs(&tx, &ids)?;
-            released.extend(blobs);
+            report.released_blobs.extend(blobs);
             count
         };
         tx.commit()?;
         if count == batch.len() {
             for (_, name) in &batch {
-                *tally.entry((*name).to_owned()).or_default() += 1;
+                *report.by_workflow.entry((*name).to_owned()).or_default() += 1;
             }
         }
-        removed += count as u64;
+        report.removed += count as u64;
         if rows.len() < PURGE_BATCH as usize {
-            return Ok(removed);
+            return Ok(None);
         }
         if let Some(left) = budget {
             *left -= 1;
@@ -461,7 +492,9 @@ mod tests {
 
     use autumn_harvest::event::ForkEffects;
 
-    use super::{CANDIDATES, PINNED_BY_RECORDED_FORK, RUN_TABLES};
+    use rusqlite::types::Value;
+
+    use super::{CANDIDATES, PINNED_BY_RECORDED_FORK, PurgeCursor, RUN_TABLES, origin, start_of};
     use crate::schema;
 
     fn plan(conn: &Connection, sql: &str) -> String {
@@ -559,5 +592,30 @@ mod tests {
                 "{effects:?}"
             );
         }
+    }
+
+    // A call resumes in the scope of its cursor. It skips each scope before
+    // it, and starts each scope after it at the oldest run.
+    #[test]
+    fn a_cursor_resumes_in_its_own_scope() {
+        let at = |scope: Option<&str>| PurgeCursor {
+            scope: scope.map(str::to_owned),
+            closed_at: 7,
+            exec_id: Value::Text("e7".to_owned()),
+        };
+        let position = Some((7, Value::Text("e7".to_owned())));
+
+        let mid = at(Some("b"));
+        assert_eq!(start_of(Some(&mid), Some("a")), None);
+        assert_eq!(start_of(Some(&mid), Some("b")), position);
+        assert_eq!(start_of(Some(&mid), Some("c")), Some(origin()));
+        assert_eq!(start_of(Some(&mid), None), Some(origin()));
+
+        let global = at(None);
+        assert_eq!(start_of(Some(&global), Some("z")), None);
+        assert_eq!(start_of(Some(&global), None), position);
+
+        assert_eq!(start_of(None, Some("a")), Some(origin()));
+        assert_eq!(start_of(None, None), Some(origin()));
     }
 }

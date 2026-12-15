@@ -23,6 +23,18 @@ treated it as recorded, so it kept the source lineage. The pin now skips
 on SQLite, and a unit test on each backend that ties the skipped labels to
 `ForkEffects::is_live`.
 
+**SQLite retention moves past pinned fork sources (issue #3135).** A
+bounded SQLite purge call started at the oldest expired run each time.
+When open recorded forks read enough of the oldest runs to fill a call,
+each call read only those runs and removed nothing. The plugin driver then
+never left its purge loop. A call now returns `PurgeReport::next_cursor`,
+and `PurgePolicy::resume_from` starts the next call there. The plugin
+driver keeps the cursor between steps, as the Postgres tick keeps its scan
+cursor, and clears it when a pass reaches its end. Tests:
+`retention_moves_past_more_pinned_sources_than_one_tick_reads` on Postgres,
+`retention_moves_past_more_pinned_sources_than_one_call_reads` on SQLite
+and `a_retention_pass_moves_past_pinned_runs` in the plugin driver.
+
 **Fork payload depth.** A fork refuses an input or an activity override
 output that nests past `MAX_PAYLOAD_DEPTH` (100) with `InvalidOverride`,
 on both backends. Before this fix, a deep value from an embedder overflowed
