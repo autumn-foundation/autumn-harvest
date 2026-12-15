@@ -137,6 +137,63 @@ fn decode(
     Ok(Some(serde_json::to_string(&event)?))
 }
 
+/// Decode the stored event `text` under `codecs`, with no codec function.
+///
+/// An embedder connection has no codec function. Its replay load decodes
+/// each row here.
+///
+/// # Errors
+///
+/// Returns the error of the codec function when a codec cannot decode a
+/// field. Returns a JSON error when the text is not an event.
+pub fn decode_stored(codecs: &PayloadCodecs, text: &str) -> SqliteResult<WorkflowEvent> {
+    Ok(match decode(codecs, text).map_err(user_error)? {
+        Some(decoded) => serde_json::from_str(&decoded)?,
+        None => serde_json::from_str(text)?,
+    })
+}
+
+/// A test codec that adds [`PadCodec::PAD`] bytes to each payload.
+///
+/// A stored row is then larger than its plain JSON. The unit tests of the
+/// stored byte measure use it.
+#[cfg(test)]
+#[derive(Debug)]
+pub struct PadCodec;
+
+#[cfg(test)]
+impl PadCodec {
+    /// The bytes that the codec adds to each payload.
+    pub const PAD: usize = 1024;
+
+    /// Codecs with this codec as the default.
+    pub fn codecs() -> PayloadCodecs {
+        let mut codecs = PayloadCodecs::default();
+        codecs.set_default(std::sync::Arc::new(Self));
+        codecs
+    }
+}
+
+#[cfg(test)]
+impl autumn_harvest::payload_codec::PayloadCodec for PadCodec {
+    fn codec_id(&self) -> &'static str {
+        "pad"
+    }
+
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+        let mut bytes = raw.to_vec();
+        bytes.extend(std::iter::repeat_n(b'#', Self::PAD));
+        Ok(bytes)
+    }
+
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+        let len = encoded.len().checked_sub(Self::PAD).ok_or_else(|| {
+            autumn_harvest::payload_codec::CodecError("a payload is shorter than its pad".into())
+        })?;
+        Ok(encoded[..len].to_vec())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

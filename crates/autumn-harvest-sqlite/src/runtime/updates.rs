@@ -177,8 +177,7 @@ impl SqliteRuntime {
             });
         }
 
-        let (ctx, run_input, history_bytes) =
-            self.update_context(exec, &workflow_name, &declarative)?;
+        let (ctx, run_input, base) = self.update_context(exec, &workflow_name, &declarative)?;
         settle_update_context(exec, &ctx, handler, run_input).await?;
         // A validator is user code. Contain its panic, as the handler poll does.
         let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -227,11 +226,8 @@ impl SqliteRuntime {
         };
         let outcome = update::result_event(update_id, &result);
         // The caps bound history whether or not a drive follows (issue #2023).
-        // The check counts both new events, as the drive counts a decision.
-        let added = [&admitted, &outcome]
-            .iter()
-            .map(|e| serde_json::to_string(e).map(|json| json.len() as u64))
-            .sum::<Result<u64, _>>()?;
+        // The check reads the stored bytes of both new events after the
+        // append, so a payload codec cannot hide their size.
         // Issue #2021: under a pending cancel the cleanup budget is one more
         // event cap, as on the drive.
         let budget_end = store::cancel_request(&self.conn, exec)?
@@ -241,7 +237,7 @@ impl SqliteRuntime {
             admitted,
             outcome,
             policy: self.cancel_policy(budget_end),
-            start_bytes: history_bytes.saturating_add(added),
+            base,
             workflow_name,
             now: now.as_millisecond(),
             result,
@@ -457,7 +453,7 @@ impl SqliteRuntime {
     }
 
     /// A replay context for `exec`, with the declarative update handlers of
-    /// its workflow, the run input and the stored history bytes.
+    /// its workflow, the run input and the stored history mark.
     ///
     /// It reads but does not drive. [`settle_update_context`] replays the
     /// body so it registers its own handlers.
@@ -466,8 +462,8 @@ impl SqliteRuntime {
         exec: ExecutionId,
         workflow_name: &str,
         declarative: &[UpdateHandlerInfo],
-    ) -> SqliteResult<(WorkflowContext, Value, u64)> {
-        let (history, history_bytes) = store::load_history_sized(&self.conn, exec)?;
+    ) -> SqliteResult<(WorkflowContext, Value, store::StoredMark)> {
+        let (history, base) = store::load_history_sized(&self.conn, exec)?;
         let input = store::execution_input(&self.conn, exec)?;
         let workflow_id = store::workflow_id_of(&self.conn, exec)?;
         // The body sees a pending cancel here, as on the next drive (issue
@@ -495,7 +491,7 @@ impl SqliteRuntime {
         for info in declarative {
             ctx.register_declarative_update_handler(info);
         }
-        Ok((ctx, input, history_bytes))
+        Ok((ctx, input, base))
     }
 }
 
@@ -506,8 +502,8 @@ struct PreparedUpdate {
     outcome: WorkflowEvent,
     /// The caps of the run, with the cleanup budget of a pending cancel.
     policy: WorkflowHistoryPolicy,
-    /// The stored history bytes with the two new events.
-    start_bytes: u64,
+    /// The stored history before the two new events.
+    base: store::StoredMark,
     workflow_name: String,
     /// The epoch-millisecond time of the admission.
     now: i64,
@@ -516,6 +512,9 @@ struct PreparedUpdate {
 
 impl PreparedUpdate {
     /// Append both events, and return the history cap that they reach.
+    ///
+    /// The check reads the stored rows of both events, so it counts the
+    /// bytes that the codec wrote.
     fn append(
         &self,
         conn: &Connection,
@@ -523,12 +522,7 @@ impl PreparedUpdate {
     ) -> SqliteResult<Option<HistoryCapReason>> {
         store::append_event(conn, exec, &self.admitted)?;
         store::append_event(conn, exec, &self.outcome)?;
-        CapCheck {
-            policy: self.policy,
-            start_bytes: self.start_bytes,
-            workflow_type: &self.workflow_name,
-        }
-        .reached(conn, exec)
+        CapCheck::appending(self.policy, self.base, &self.workflow_name).reached(conn, exec)
     }
 
     fn into_admitted(self) -> AdmittedUpdate {

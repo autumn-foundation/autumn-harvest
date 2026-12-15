@@ -813,6 +813,74 @@ pub fn upsert_search_attrs(
 
 // ── Event log ────────────────────────────────────────────────────────────────
 
+/// The stored size in bytes of one `harvest_events` row.
+///
+/// The column holds the text that the codec function wrote, so the size is
+/// the size of the encoded event. With no argument the expression names
+/// `event_json`. With an alias `$t` it names `$t.event_json`.
+///
+/// The history cache, the history caps, the quota and the usage report all
+/// sum this one expression. So they cannot disagree about the size of a run.
+macro_rules! stored_bytes_sql {
+    () => {
+        "length(CAST(event_json AS BLOB))"
+    };
+    ($t:literal) => {
+        concat!("length(CAST(", $t, ".event_json AS BLOB))")
+    };
+}
+pub(crate) use stored_bytes_sql;
+
+/// The stored size of a history up to one row.
+///
+/// `next_seq` is one past the last stored `seq`, or zero for an empty
+/// history. `bytes` is the sum of [`stored_bytes_sql`] over the rows below
+/// `next_seq`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredMark {
+    /// One past the last stored `seq`.
+    pub next_seq: i64,
+    /// The stored bytes of the rows below `next_seq`.
+    pub bytes: u64,
+}
+
+/// The stored rows of `exec_id` from `from_seq` on.
+///
+/// It returns one past the last `seq` at or after `from_seq`, or `from_seq`
+/// when there is no such row. It also returns the stored bytes of the rows
+/// in `from_seq..below_seq`. Call it in a transaction to see the rows that
+/// the transaction appended.
+///
+/// The statement reads only the rows at or after `from_seq`, through the
+/// primary key. So a check after a decision reads the new rows, not the
+/// whole history.
+pub fn stored_tail(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    from_seq: i64,
+    below_seq: i64,
+) -> SqliteResult<(i64, u64)> {
+    let (max, bytes): (Option<i64>, i64) = conn
+        .prepare_cached(concat!(
+            "SELECT MAX(seq), COALESCE(SUM(CASE WHEN seq < ?3 THEN ",
+            stored_bytes_sql!(),
+            " END), 0) FROM harvest_events WHERE exec_id = ?1 AND seq >= ?2"
+        ))?
+        .query_row(params![exec_id.to_string(), from_seq, below_seq], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    let next_seq = max.map_or(from_seq, |m| m.saturating_add(1));
+    Ok((next_seq, u64::try_from(bytes).unwrap_or_default()))
+}
+
+/// The [`StoredMark`] of the whole stored history of `exec_id`.
+///
+/// It reads no event as a value, so it costs no decode.
+pub fn stored_mark(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<StoredMark> {
+    let (next_seq, bytes) = stored_tail(conn, exec_id, 0, i64::MAX)?;
+    Ok(StoredMark { next_seq, bytes })
+}
+
 pub fn next_seq(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<i64> {
     let max: Option<i64> = conn
         .prepare_cached("SELECT MAX(seq) FROM harvest_events WHERE exec_id = ?1")?
@@ -857,32 +925,56 @@ pub fn load_history(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Vec
     Ok(load_history_sized(conn, exec_id)?.0)
 }
 
-/// Load the full ordered history and its stored size in bytes (issue #2023).
+/// Load the full ordered history and its [`StoredMark`].
 ///
-/// The size is the sum of the stored event JSON lengths. The byte cap reads
-/// it, so the load costs no second scan.
+/// The mark sums [`stored_bytes_sql`] over the rows that the load reads.
+/// The byte cap reads it, so the load costs no second scan.
 ///
-/// The codec function decodes each payload field. The size
-/// stays the size of the stored text.
+/// The codec function decodes each payload field. The mark still counts
+/// the stored, encoded text.
 pub fn load_history_sized(
     conn: &Connection,
     exec_id: ExecutionId,
-) -> SqliteResult<(Vec<WorkflowEvent>, u64)> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT harvest_decode_event(event_json), length(CAST(event_json AS BLOB)) \
-         FROM harvest_events WHERE exec_id = ?1 ORDER BY seq",
-    )?;
+) -> SqliteResult<(Vec<WorkflowEvent>, StoredMark)> {
+    let mut stmt = conn.prepare_cached(concat!(
+        "SELECT seq, harvest_decode_event(event_json), ",
+        stored_bytes_sql!(),
+        " FROM harvest_events WHERE exec_id = ?1 ORDER BY seq"
+    ))?;
     let rows = stmt.query_map(params![exec_id.to_string()], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
     })?;
     let mut out = Vec::new();
-    let mut bytes = 0_u64;
+    let mut mark = StoredMark::default();
     for r in rows {
-        let (json, stored) = r?;
-        bytes = bytes.saturating_add(u64::try_from(stored).unwrap_or_default());
+        let (seq, json, stored) = r?;
+        mark.bytes = mark
+            .bytes
+            .saturating_add(u64::try_from(stored).unwrap_or_default());
+        mark.next_seq = seq.saturating_add(1);
         out.push(serde_json::from_str(&json)?);
     }
-    Ok((out, bytes))
+    Ok((out, mark))
+}
+
+/// Load the full ordered history, decoded under `codecs`.
+///
+/// The decode runs here, not in a codec function. So the load also serves
+/// a connection that an embedder opens.
+pub fn load_history_with_codecs(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+) -> SqliteResult<Vec<WorkflowEvent>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq")?;
+    let rows = stmt.query_map(params![exec_id.to_string()], |row| row.get::<_, String>(0))?;
+    rows.map(|row| crate::codec::decode_stored(codecs, &row?))
+        .collect()
 }
 
 /// The successor that `exec_id` continued as, if any (issue #2023).
@@ -1373,5 +1465,53 @@ mod tests {
             super::cycle_row(&conn, unknown),
             Err(SqliteError::ExecutionNotFound(id)) if id == unknown
         ));
+    }
+
+    /// The stored tail sums the encoded rows of its range. It does not sum
+    /// the plain JSON, and its `next_seq` is the one of the whole history.
+    #[test]
+    fn stored_tail_sums_only_the_encoded_rows_in_its_range() {
+        use autumn_harvest::ExecutionId;
+        use serde_json::json;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::codec::install(&conn, crate::codec::PadCodec::codecs()).unwrap();
+        let exec = ExecutionId::new();
+        super::insert_execution(&conn, exec, "wf", "k", &json!(null)).unwrap();
+        let signal = |n: i64| WorkflowEvent::SignalReceived {
+            signal_name: "go".to_string(),
+            payload: json!({ "n": n }),
+        };
+        for n in 0..4 {
+            super::append_event(&conn, exec, &signal(n)).unwrap();
+        }
+        let stored = |from: i64, below: i64| -> u64 {
+            conn.query_row(
+                "SELECT COALESCE(SUM(length(CAST(event_json AS BLOB))), 0) \
+                   FROM harvest_events WHERE exec_id = ?1 AND seq >= ?2 AND seq < ?3",
+                rusqlite::params![exec.to_string(), from, below],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|bytes| u64::try_from(bytes).unwrap())
+            .unwrap()
+        };
+        let plain = serde_json::to_string(&signal(1)).unwrap().len() as u64;
+        let next = super::next_seq(&conn, exec).unwrap();
+        assert_eq!(next, 4);
+
+        let (tail_next, bytes) = super::stored_tail(&conn, exec, 1, 3).unwrap();
+        assert_eq!(tail_next, next);
+        assert_eq!(bytes, stored(1, 3));
+        let pad = crate::codec::PadCodec::PAD as u64;
+        assert!(bytes > 2 * (plain + pad), "the rows hold the pad");
+
+        let mark = super::stored_mark(&conn, exec).unwrap();
+        assert_eq!(mark.next_seq, next);
+        assert_eq!(mark.bytes, stored(0, i64::MAX));
+        assert_eq!(super::load_history_sized(&conn, exec).unwrap().1, mark);
+
+        let (empty_next, none) = super::stored_tail(&conn, exec, 9, i64::MAX).unwrap();
+        assert_eq!((empty_next, none), (9, 0), "no row at or after the start");
     }
 }

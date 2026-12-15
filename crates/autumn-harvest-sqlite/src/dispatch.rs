@@ -459,6 +459,30 @@ pub fn take_token(
     Ok(Token::NextAt(bucket.next_token_at(available, now)))
 }
 
+/// Give one token back to the bucket of `key` at `now`.
+///
+/// A call that took a token and then did not start returns it here. The
+/// effective burst at `now` caps the balance, as on Postgres. A missing
+/// bucket stays missing.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when a read or
+/// a write fails.
+pub fn refund_token(conn: &Connection, key: &str, now: i64) -> SqliteResult<()> {
+    let Some(bucket) = stored_bucket(conn, key)? else {
+        return Ok(());
+    };
+    let burst = bucket.pacing.effective(millis(now)).burst;
+    let tokens = (bucket.available(now) + 1.0).min(burst);
+    conn.prepare_cached(
+        "UPDATE harvest_rate_limit_buckets SET tokens = ?2, last_refilled_at = ?3 \
+         WHERE bucket_key = ?1",
+    )?
+    .execute(params![key, tokens, now])?;
+    Ok(())
+}
+
 /// The timestamp of the epoch millisecond `ms`. An out-of-range value
 /// saturates.
 pub fn millis(ms: i64) -> Timestamp {
@@ -629,6 +653,27 @@ mod tests {
             take_token(&conn, "k", None, 60_000).unwrap(),
             Token::NextAt(60_100)
         );
+    }
+
+    // A refund adds the token back. The burst caps the balance, and a
+    // missing bucket stays missing.
+    #[test]
+    fn a_refund_gives_one_token_back_up_to_the_burst() {
+        let conn = bucket_conn(0.0, 4.0, 2.0, 1_000);
+        refund_token(&conn, "k", 1_000).unwrap();
+        assert_eq!(take_token(&conn, "k", None, 1_000).unwrap(), Token::Taken);
+        assert_eq!(
+            take_token(&conn, "k", None, 1_000).unwrap(),
+            Token::NextAt(1_250)
+        );
+
+        let full = bucket_conn(2.0, 4.0, 2.0, 1_000);
+        refund_token(&full, "k", 1_000).unwrap();
+        let tokens = stored_bucket(&full, "k").unwrap().unwrap().available(1_000);
+        assert!((tokens - 2.0).abs() < 1e-9, "{tokens}");
+
+        refund_token(&conn, "absent", 1_000).unwrap();
+        assert!(stored_bucket(&conn, "absent").unwrap().is_none());
     }
 
     #[test]

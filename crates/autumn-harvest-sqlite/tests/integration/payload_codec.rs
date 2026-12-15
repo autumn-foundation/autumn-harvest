@@ -15,7 +15,7 @@ use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{
-    ActivitySpec, ExecutionId, HistoryFilter, RunState, SqliteReader, SqliteRuntime,
+    ActivitySpec, ExecutionId, HistoryFilter, ReplayInput, RunState, SqliteReader, SqliteRuntime,
 };
 use serde_json::{Value, json};
 
@@ -244,6 +244,49 @@ async fn a_runtime_without_the_codec_refuses_the_history() {
     };
     let rt = runtime(&path, PayloadCodecs::default());
     let error = rt.load_history(exec).unwrap_err();
+    assert!(error.to_string().contains("reverse"), "{error}");
+}
+
+// ── Embedder load ────────────────────────────────────────────────────────────
+
+/// A read-only connection that an embedder opens on its own.
+fn bare_connection(path: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+/// A replay load on a connection that an embedder opens needs no codec
+/// function. It decodes under the default codecs, as the Postgres
+/// `load_history` does.
+#[tokio::test]
+async fn a_bare_connection_loads_the_replay_input() {
+    let (_dir, path) = temp_db();
+    let exec = {
+        let mut rt = runtime(&path, PayloadCodecs::default());
+        completed_run(&mut rt).await
+    };
+    let rows = ReplayInput::load(&bare_connection(&path), exec).unwrap();
+    assert_eq!(rows.workflow_name(), "vault_wf");
+    assert_eq!(started_input(rows.history()), input());
+    assert_replays(rows.into_history()).await;
+}
+
+/// A load under explicit codecs decodes each envelope, as the Postgres
+/// `load_history_with_codecs` does. The default codecs refuse the same
+/// envelopes, so a load never returns ciphertext.
+#[tokio::test]
+async fn a_bare_connection_loads_under_explicit_codecs() {
+    let (_dir, path) = temp_db();
+    let exec = {
+        let mut rt = runtime(&path, reverse_codecs());
+        completed_run(&mut rt).await
+    };
+    let conn = bare_connection(&path);
+    let rows = ReplayInput::load_with_codecs(&conn, exec, &reverse_codecs()).unwrap();
+    assert_eq!(started_input(rows.history()), input());
+    assert_replays(rows.into_history()).await;
+    let error = ReplayInput::load(&conn, exec)
+        .err()
+        .expect("the default codecs refuse");
     assert!(error.to_string().contains("reverse"), "{error}");
 }
 

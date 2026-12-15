@@ -505,6 +505,7 @@ async fn hangs_quietly(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
 /// Awaits a regular activity that never returns, under a one-second timeout.
 #[workflow(execution_timeout = "1s")]
 async fn awaits_a_hung_remote(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.register_query("stage", || json!("waiting"));
     ctx.execute_activity(&hangs_quietly_info(), n)
         .await
         .map_err(|e| e.to_string())
@@ -528,7 +529,109 @@ async fn the_deadline_bounds_a_regular_activity() {
     .expect("the deadline must stop the drain")
     .unwrap();
     assert!(matches!(state, RunState::TimedOut(_)), "got {state:?}");
-    assert_replays(info.name, info.handler, rt.load_history(exec).unwrap()).await;
+    // The hung attempt started, so its open start stays in the history, as on
+    // Postgres. The replay and the query both step over it.
+    let history = rt.load_history(exec).unwrap();
+    let [.., WorkflowEvent::ActivityStarted { .. }, timed_out] = &history[..] else {
+        panic!("the open start comes before the run timeout: {history:?}");
+    };
+    assert!(
+        matches!(timed_out, WorkflowEvent::WorkflowExecutionTimedOut { .. }),
+        "{history:?}"
+    );
+    assert_replays(info.name, info.handler, history).await;
+    let answer = rt.query(exec, "stage", json!(null)).await.unwrap();
+    assert_eq!(answer, json!("waiting"));
+}
+
+/// Fails each attempt. The next attempt waits ten minutes.
+#[activity(retry = RetryPolicy::fixed(5, std::time::Duration::from_secs(600)))]
+async fn fails_with_backoff(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+    Err("down".to_string())
+}
+
+/// Awaits an activity that waits out a retry backoff past the deadline.
+#[workflow(execution_timeout = "30s")]
+async fn awaits_a_backoff(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.register_query("stage", || json!("waiting"));
+    ctx.execute_activity(&fails_with_backoff_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Starts `awaits_a_backoff` and drives it into the retry backoff.
+async fn run_into_backoff() -> (SqliteRuntime, Clock, ExecutionId, WorkflowInfo) {
+    let info = awaits_a_backoff_info();
+    let (mut rt, clock) = runtime(&info);
+    rt.register_activity(&fails_with_backoff_info());
+    let exec = rt.start_workflow(info.name, json!(1)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingTimer), "got {state:?}");
+    (rt, clock, exec, info)
+}
+
+/// The start of the failed attempt is the last activity event. No terminal
+/// event of the activity follows it.
+fn assert_open_start(history: &[WorkflowEvent]) {
+    let last = history.iter().rev().find(|e| {
+        matches!(
+            e,
+            WorkflowEvent::ActivityStarted { .. }
+                | WorkflowEvent::ActivityCompleted { .. }
+                | WorkflowEvent::ActivityFailed { .. }
+                | WorkflowEvent::ActivityTimedOut { .. }
+        )
+    });
+    assert!(
+        matches!(last, Some(WorkflowEvent::ActivityStarted { .. })),
+        "{history:?}"
+    );
+}
+
+// A run in a retry backoff holds an open start. A query on it is served.
+#[tokio::test]
+async fn a_run_in_a_retry_backoff_serves_a_query() {
+    let (rt, _clock, exec, _info) = run_into_backoff().await;
+    assert_open_start(&rt.load_history(exec).unwrap());
+    let answer = rt.query(exec, "stage", json!(null)).await.unwrap();
+    assert_eq!(answer, json!("waiting"));
+}
+
+// A run that an operator terminates in a retry backoff keeps its open start.
+// A query on it is served, as before the start was recorded.
+//
+// The strict replayer reports a body that parks before its cancel, as the
+// `cancel_terminate` tests describe. So this test checks the query only.
+#[tokio::test]
+async fn a_run_terminated_in_a_retry_backoff_serves_a_query() {
+    let (mut rt, _clock, exec, _info) = run_into_backoff().await;
+    rt.terminate(exec, "stop").unwrap();
+    let history = rt.load_history(exec).unwrap();
+    assert_open_start(&history);
+    assert!(
+        matches!(
+            history.last(),
+            Some(WorkflowEvent::WorkflowCancelled { .. })
+        ),
+        "{history:?}"
+    );
+    let answer = rt.query(exec, "stage", json!(null)).await.unwrap();
+    assert_eq!(answer, json!("waiting"));
+}
+
+// A run that times out in a retry backoff keeps its open start. A query on
+// it is served.
+#[tokio::test]
+async fn a_run_timed_out_in_a_retry_backoff_serves_a_query() {
+    let (mut rt, clock, exec, info) = run_into_backoff().await;
+    clock.set(30);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::TimedOut(_)), "got {state:?}");
+    let history = rt.load_history(exec).unwrap();
+    assert_open_start(&history);
+    assert_replays(info.name, info.handler, history).await;
+    let answer = rt.query(exec, "stage", json!(null)).await.unwrap();
+    assert_eq!(answer, json!("waiting"));
 }
 
 /// The clock of `slow_update`. The handler moves it, as a long compute would.

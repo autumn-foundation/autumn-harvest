@@ -219,7 +219,9 @@ impl SqliteRuntime {
             parent,
             ..
         } = row;
-        let history_bytes = loaded.bytes;
+        // The stored history before this cycle. The cap check reads the rows
+        // after it, so it counts the stored, encoded ingest rows.
+        let base = loaded.mark();
         // Issue #2021: a stored cancel request reaches the body through the
         // span meta. The history gets `WorkflowCancelled` only at the seal.
         // A body that ignores the request and keeps working could run forever,
@@ -239,7 +241,7 @@ impl SqliteRuntime {
         // the planned events in memory. Each persisting transaction below
         // applies the plan first, so a discarded cycle consumes no signal.
         // The plan stops at the room the history caps leave.
-        let ingest = self.plan_ingest(exec, now, loaded.events.len(), history_bytes)?;
+        let ingest = self.plan_ingest(exec, now, loaded.events.len(), base.bytes)?;
         loaded.events.extend(ingest.events().cloned());
         let input: Value = serde_json::from_str(&input_json)?;
         // The cycle row holds the persisted business `workflow_id`, read again
@@ -425,11 +427,12 @@ impl SqliteRuntime {
         // checks them too. Issue #2021: under a pending cancel the cleanup
         // budget is one more event cap. A suspending batch and a final batch
         // both stop at it.
-        let caps = CapCheck {
-            policy: self.cancel_policy(budget_end),
-            start_bytes: history_bytes.saturating_add(ingest.bytes()),
-            workflow_type: &workflow_name,
-        };
+        let caps = CapCheck::decision(
+            self.cancel_policy(budget_end),
+            base,
+            ingest.len(),
+            &workflow_name,
+        );
 
         // Contained workflow-handler panic gate (issue #782 analog), BEFORE any
         // terminal side effect and beside the non-determinism gate below. The

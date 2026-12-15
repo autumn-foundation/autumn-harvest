@@ -1112,8 +1112,21 @@ and unkeyed staged signals.
 
 A continuing run is exempt, because its successor starts a new history. The
 event count includes the decision's own appends. The byte count is the stored
-event JSON length when the decision starts. Postgres measures
-`pg_column_size` instead, so the two byte counts can differ.
+size of the event rows. The check reads it with SQL inside the transaction
+of the write, after the appends. So it counts the encoded bytes that a
+payload codec wrote, not the plain JSON:
+
+- A decision counts the stored history before the cycle and the signal and
+  timer rows that the cycle ingested. It does not count its own command
+  events. The Postgres worker measures in the same way when the decision
+  starts.
+- An update, an update-with-start and an external result or extension count
+  every row that they append.
+
+Postgres measures `pg_column_size(event_data)` instead. That size is the
+stored datum of the one column, with its header. It includes no tuple or row
+overhead. Postgres stores the payload as binary jsonb, and TOAST can compress
+a large value. So the two byte counts can differ.
 
 ### Timers, mutex, local activities, timeout and retry (issue #2029)
 
@@ -1758,6 +1771,10 @@ let mut runtime = SqliteRuntime::open("harvest.db")?;
 runtime.set_payload_codecs(codecs)?;
 ```
 
+The history caps, the history-bytes quota, the quota usage report and the
+history cache count the stored, encoded bytes of each event. A codec that
+grows or shrinks a payload changes those counts, as on Postgres.
+
 Open a file with the codecs that wrote it. A runtime that has no codec for
 an envelope refuses the history and names the codec. It never replays
 ciphertext. A fork with a new input encodes that input under the active
@@ -1767,6 +1784,11 @@ codec. A copied event keeps its stored bytes.
 `load_history` and `replay_input` then decode. `history_page`,
 `timed_history` and `stored_replay_input` return each envelope as the file
 holds it, as the Postgres operator reads do.
+
+An embedder can read a run on its own connection. That connection has no
+codec function. `ReplayInput::load` decodes under the default codecs, as the
+Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
+codecs of the app.
 
 The run columns hold plain values. `encode_payload_columns` and key
 rotation are not ported yet. An erasure replaces an envelope with the
@@ -2302,8 +2324,7 @@ activity's `default_queue` routing (#2948) are accepted and ignored. A workflow'
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the
-base delay. `GET /admin/usage` reads `0` for each activity metric, because
-a history here holds no `ActivityStarted` event. `GET /admin/preflight` runs
+base delay. `GET /admin/preflight` runs
 a subset of the Postgres checks. These gaps have no child issue yet, so they
 cite the epic. The offload threshold of a payload store is accepted and
 ignored too. The store holds fan-out writer results only (#2945).

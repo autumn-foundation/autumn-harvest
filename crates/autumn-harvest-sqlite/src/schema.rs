@@ -45,7 +45,8 @@
 //! - `harvest_activity_attempts` — a per-attempt audit log. **Retryable** activity
 //!   failures live here, not in `harvest_events`, mirroring the Postgres engine's
 //!   `requeue_for_retry` (which stores the attempt error on the task-queue row,
-//!   not `harvest_events`). Only terminal outcomes reach the replayable log.
+//!   not `harvest_events`). The replayable log gets one `ActivityStarted` per
+//!   attempt and the terminal outcome, as on Postgres.
 //! - `harvest_mutex_locks`, `harvest_mutex_waiters` and `harvest_mutex_seq` —
 //!   the workflow mutex (issue #2029). A lock row holds a key. The waiter rows
 //!   form a FIFO queue per key. The counter mints each fencing `lock_seq`.

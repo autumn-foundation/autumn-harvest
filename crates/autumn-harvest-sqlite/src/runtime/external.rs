@@ -105,12 +105,8 @@ impl SqliteRuntime {
         }
         let task = self.with_pause_shift(task, now)?;
         let event = event(task.activity_id);
-        let (policy, start_bytes, workflow_type) = self.external_caps(task.exec, &event)?;
-        let caps = CapCheck {
-            policy,
-            start_bytes,
-            workflow_type: &workflow_type,
-        };
+        let (policy, base, workflow_type) = self.external_caps(task.exec)?;
+        let caps = CapCheck::appending(policy, base, &workflow_type);
         let tx = self.conn.transaction()?;
         // A reply after the deadline loses to the timeout.
         if external_task::time_out_if_due(&tx, token, &task, now)? {
@@ -141,24 +137,24 @@ impl SqliteRuntime {
         Ok(task)
     }
 
-    /// The caps of a write outside a drive that appends `event` to `exec`.
-    /// It returns the policy, the stored bytes with the event, and the
+    /// The caps of a write outside a drive that appends events to `exec`.
+    /// It returns the policy, the stored history before the write, and the
     /// workflow type.
     ///
     /// The caps bound history whether or not a drive follows, as for an
-    /// update. Under a pending cancel, the cleanup budget is one more cap.
+    /// update. The check reads the stored rows of the write, so it counts
+    /// the bytes that the codec wrote. Under a pending cancel, the cleanup
+    /// budget is one more cap.
     fn external_caps(
         &self,
         exec: ExecutionId,
-        event: &WorkflowEvent,
-    ) -> SqliteResult<(WorkflowHistoryPolicy, u64, String)> {
-        let (_, history_bytes) = store::load_history_sized(&self.conn, exec)?;
-        let added = serde_json::to_string(event)?.len() as u64;
+    ) -> SqliteResult<(WorkflowHistoryPolicy, store::StoredMark, String)> {
+        let base = store::stored_mark(&self.conn, exec)?;
         let budget_end = store::cancel_request(&self.conn, exec)?
             .map(|(_, from)| from.saturating_add(CANCEL_CLEANUP_EVENT_BUDGET));
         Ok((
             self.cancel_policy(budget_end),
-            history_bytes.saturating_add(added),
+            base,
             store::workflow_name_of(&self.conn, exec)?,
         ))
     }
@@ -208,13 +204,8 @@ impl SqliteRuntime {
         self.refuse_past_deadline(task.exec, now)?;
         let task = self.with_pause_shift(task, now)?;
         let deadline_at = now.saturating_add(duration_to_millis_saturating(extend_by));
-        let (policy, start_bytes, workflow_type) =
-            self.external_caps(task.exec, &external_task::extended_event(token, &task))?;
-        let caps = CapCheck {
-            policy,
-            start_bytes,
-            workflow_type: &workflow_type,
-        };
+        let (policy, base, workflow_type) = self.external_caps(task.exec)?;
+        let caps = CapCheck::appending(policy, base, &workflow_type);
         let tx = self.conn.transaction()?;
         // An extension cannot revive a token whose deadline has passed.
         if external_task::time_out_if_due(&tx, token, &task, now)? {

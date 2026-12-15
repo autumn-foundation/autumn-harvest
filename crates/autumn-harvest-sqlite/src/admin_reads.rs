@@ -228,6 +228,8 @@ pub fn usage(conn: &Connection, query: &UsageQuery) -> SqliteResult<Vec<UsageRow
     // The span of an activity runs from its last `ActivityStarted`, at or
     // before the terminal event, to that event. A failure counts only with a
     // matching start, so an external activity that timed out is left out.
+    // The worker appends one start before each body, as Postgres does, so
+    // each attempt counts as one execution.
     let activity = format!(
         "SELECT a.grp, \
                 COUNT(*) FILTER (WHERE a.kind = 'ActivityStarted'), \

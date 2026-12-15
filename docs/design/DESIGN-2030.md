@@ -35,8 +35,8 @@ SQLite. The suite asserts the same outcome and replay-equivalent histories.
   `CancelRaceLosers` writes a failure event only for a loser that it cancels.
 - `runtime::command_name` in SQLite matches every variant, but nothing lists
   which variants a test covers.
-- Postgres writes `ActivityStarted` when a worker claims an activity. SQLite
-  does not. The core matcher skips it.
+- Each backend writes `ActivityStarted` before the body of each attempt
+  runs. The core matcher skips it.
 - Postgres has no test clock. Timers fire on the database clock, with a
   one-second floor for `ctx.timer`.
 - Postgres ingests every pending signal at task preparation. A signal sent
