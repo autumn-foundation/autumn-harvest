@@ -449,6 +449,7 @@ fn start_request(workflow_id: &str, update_id: UpdateId, input: Value) -> Update
         update_input: input,
         update_id,
         idempotency_key: None,
+        tenant: None,
     }
 }
 

@@ -298,6 +298,7 @@ impl SqliteRuntime {
             update_input,
             update_id,
             idempotency_key,
+            tenant: _,
         } = request;
         // The depth cap binds an attach and a keyed retry too. Each check below
         // recurses over a payload, or drops it by recursion on a refusal.
@@ -320,14 +321,7 @@ impl SqliteRuntime {
         // a matching gate refuses an attach to a live run too.
         super::admission::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
         // The Postgres route checks the input before the attach decision.
-        if let Some(info) = self.workflow_infos.get(workflow_name)
-            && let Err(violations) = info.validate_input(&input)
-        {
-            return Err(SqliteError::WorkflowInputInvalid {
-                workflow: workflow_name.to_string(),
-                violations,
-            });
-        }
+        self.check_input_schema(workflow_name, &input)?;
         // An overdue prior ends first, so the call replaces it.
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let now = (self.now_fn)().as_millisecond();
@@ -615,6 +609,22 @@ impl Drop for StartScope<'_> {
                 "harvest-sqlite: a dropped update-with-start did not roll back"
             );
         }
+    }
+}
+
+impl SqliteRuntime {
+    /// Check `input` against the `input_schema` of `workflow_name`, if the
+    /// type declares one (issue #2467).
+    fn check_input_schema(&self, workflow_name: &str, input: &Value) -> SqliteResult<()> {
+        if let Some(info) = self.workflow_infos.get(workflow_name)
+            && let Err(violations) = info.validate_input(input)
+        {
+            return Err(SqliteError::WorkflowInputInvalid {
+                workflow: workflow_name.to_string(),
+                violations,
+            });
+        }
+        Ok(())
     }
 }
 

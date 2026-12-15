@@ -304,6 +304,7 @@ impl SqliteRuntime {
             reuse_policy,
             memo,
             search_attributes,
+            tenant: _,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),

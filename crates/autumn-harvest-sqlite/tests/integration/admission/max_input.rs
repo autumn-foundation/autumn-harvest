@@ -138,6 +138,7 @@ async fn every_start_path_applies_the_raised_cap() {
             signal_name: "noop",
             signal_payload: json!(null),
             idempotency_key: None,
+            tenant: None,
         })
         .unwrap();
     assert!(outcome.started_fresh);

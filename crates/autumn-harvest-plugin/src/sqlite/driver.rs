@@ -1198,6 +1198,7 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                     update_input: request.update_input,
                     update_id: request.update_id,
                     idempotency_key: request.idempotency_key.as_deref(),
+                    tenant: None,
                 })
                 .await;
             let _ = reply.send(outcome);
@@ -1368,6 +1369,7 @@ fn signal_with_start(
         signal_name: &request.signal_name,
         signal_payload: request.signal_payload,
         idempotency_key: request.idempotency_key.as_deref(),
+        tenant: None,
     })?;
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }

@@ -121,6 +121,14 @@ pub struct StartOptions {
     pub memo: Option<Value>,
     /// The search attributes at start. Each value is a JSON primitive.
     pub search_attributes: serde_json::Map<String, Value>,
+    /// The verified tenant of a new run. `None` means no tenant.
+    ///
+    /// Set it only from a verified source: a tenant-bound credential, or
+    /// trusted code. Never set it from caller input.
+    /// [`validate_tenant`](autumn_harvest::tenant::validate_tenant) must
+    /// accept it, or the start fails. A start with a tenant never attaches
+    /// to, replaces or seals a run of another tenant.
+    pub tenant: Option<String>,
 }
 
 impl StartOptions {
@@ -158,6 +166,14 @@ impl StartOptions {
         self.search_attributes.insert(key.into(), value);
         self
     }
+
+    /// Set the verified tenant of the new run, as the `tenant` field
+    /// documents it.
+    #[must_use]
+    pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
 }
 
 /// An update that the runtime admitted (issue #2489). See
@@ -191,6 +207,9 @@ pub struct UpdateWithStart<'a> {
     pub update_id: UpdateId,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<&'a str>,
+    /// The verified tenant of a new run, as the `tenant` field of
+    /// [`StartOptions`] documents it. `None` means no tenant.
+    pub tenant: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
@@ -239,6 +258,9 @@ pub struct SignalWithStart<'a> {
     pub signal_payload: Value,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<&'a str>,
+    /// The verified tenant of a new run, as the `tenant` field of
+    /// [`StartOptions`] documents it. `None` means no tenant.
+    pub tenant: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).

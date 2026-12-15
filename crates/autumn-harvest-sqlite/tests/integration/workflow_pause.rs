@@ -889,6 +889,7 @@ async fn signal_with_start_attaches_to_a_paused_run() {
             signal_name: "go",
             signal_payload: json!(4),
             idempotency_key: None,
+            tenant: None,
         })
         .unwrap();
     assert_eq!(outcome.exec_id, exec);

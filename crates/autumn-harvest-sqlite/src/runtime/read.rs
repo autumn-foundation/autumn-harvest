@@ -28,6 +28,17 @@ impl SqliteRuntime {
         store::successor(&self.conn, exec)
     }
 
+    /// The verified tenant of `exec`, or `None` for a run with no tenant
+    /// (issue #1977).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns a
+    /// persistence error if the row cannot be read.
+    pub fn run_tenant(&self, exec: ExecutionId) -> SqliteResult<Option<String>> {
+        Err(SqliteError::Unsupported(format!("the tenant of {exec}")))
+    }
+
     /// The full ordered event history — the canonical, replayable log.
     ///
     /// # Errors

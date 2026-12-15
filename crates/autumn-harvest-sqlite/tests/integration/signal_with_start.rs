@@ -141,6 +141,7 @@ fn sws<'a>(
         signal_name: "go",
         signal_payload: payload,
         idempotency_key: key,
+        tenant: None,
     }
 }
 

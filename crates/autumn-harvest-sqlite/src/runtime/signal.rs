@@ -228,6 +228,7 @@ impl SqliteRuntime {
             signal_name,
             signal_payload,
             idempotency_key,
+            tenant: _,
         } = request;
         // The depth cap binds an attach too. Each check below recurses over a
         // payload, or drops it by recursion on a refusal.

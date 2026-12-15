@@ -1003,6 +1003,7 @@ fn signal(
         signal_name: ENTITY_OP_SIGNAL,
         signal_payload: payload,
         idempotency_key,
+        tenant: None,
     })
 }
 
@@ -1034,6 +1035,7 @@ pub fn undo_tree(
         signal_name: crate::reversibility::UNDO_REQUEST_TREE,
         signal_payload: serde_json::to_value(request)?,
         idempotency_key: None,
+        tenant: None,
     })
 }
 

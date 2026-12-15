@@ -479,6 +479,27 @@ pub enum SqliteError {
         existing_state: String,
     },
 
+    /// A start with a tenant met a prior run of another tenant (issue #1977).
+    ///
+    /// The start changes nothing. It does not attach to, cancel, replace or
+    /// seal the prior run. A run with no tenant counts as another tenant.
+    /// The error names no execution, so a caller learns only that the id is
+    /// in use. It mirrors
+    /// [`HarvestError::TenantConflict`](autumn_harvest::HarvestError::TenantConflict).
+    #[error("workflow id {workflow_name}/{workflow_id} is in use by a run of another tenant")]
+    TenantConflict {
+        /// The workflow type of the start.
+        workflow_name: String,
+        /// The business key of the start.
+        workflow_id: String,
+    },
+
+    /// The tenant of a start breaks a rule of
+    /// [`validate_tenant`](autumn_harvest::tenant::validate_tenant) (issue
+    /// #1977). The text is the text of the Postgres `HarvestError::Config`.
+    #[error("{0}")]
+    InvalidTenant(String),
+
     /// No run exists for this `(workflow_name, workflow_id)` key (issue
     /// #2028). [`send_signal_by_workflow_id`](crate::SqliteRuntime::send_signal_by_workflow_id)
     /// returns it.
