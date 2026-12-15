@@ -54,6 +54,11 @@ pub struct RunConfig {
     /// The epoch-millisecond end of a local-activity retry backoff. A drive
     /// before it waits. A new run has none.
     pub local_retry_at: Option<i64>,
+    /// The soft SLA budget in milliseconds, clamped to the execution
+    /// timeout. `None` = no SLA.
+    pub sla_ms: Option<i64>,
+    /// The epoch-millisecond SLA deadline. `None` = no SLA.
+    pub sla_deadline_at: Option<i64>,
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -82,8 +87,8 @@ pub fn insert_execution_with_config(
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
-           retry_of_exec_id) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10)",
+           retry_of_exec_id, sla_ms, sla_deadline_at) \
+         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -96,6 +101,8 @@ pub fn insert_execution_with_config(
         config.attempt.max(1),
         config.retry_policy_json,
         config.retry_of.map(|e| e.to_string()),
+        config.sla_ms,
+        config.sla_deadline_at,
     ])?;
     Ok(())
 }
@@ -170,7 +177,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         .prepare_cached(
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
-             cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id \
+             cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
+             sla_ms, sla_deadline_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -184,6 +192,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(14)?,
+                    r.get::<_, Option<i64>>(15)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -228,6 +238,8 @@ type RunConfigColumns = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    Option<i64>,
+    Option<i64>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -240,6 +252,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         retry_policy_json,
         retry_of,
         local_retry_at,
+        sla_ms,
+        sla_deadline_at,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -255,6 +269,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         retry_policy_json,
         retry_of,
         local_retry_at,
+        sla_ms,
+        sla_deadline_at,
     })
 }
 
@@ -263,7 +279,7 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
     let row = conn
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
-             retry_policy_json, retry_of_exec_id, local_retry_at \
+             retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -275,6 +291,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
             ))
         })
         .optional()?
@@ -1425,6 +1443,8 @@ mod tests {
             retry_policy_json: Some("{}".to_string()),
             retry_of: Some(parent),
             local_retry_at: None,
+            sla_ms: Some(3_000),
+            sla_deadline_at: Some(7_000),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)

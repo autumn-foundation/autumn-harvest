@@ -320,6 +320,14 @@ async fn start_blocked(f: &mut Fixture, workflow: &str) -> ExecutionId {
     exec
 }
 
+/// Signal `go` to a blocked waiter and drive it to its end. The replayer
+/// reads a whole history, so a test completes a run before it replays it.
+async fn complete(f: &mut Fixture, exec: ExecutionId) {
+    f.rt.send_signal(exec, "go", json!(null)).unwrap();
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+}
+
 // ── The scanner ─────────────────────────────────────────────────────────────
 
 /// The start stores the budget and a deadline from the start time.
@@ -422,6 +430,7 @@ async fn breach_scan_leaves_harvest_events_untouched() {
         before,
         "the scan appends no event"
     );
+    complete(&mut f, exec).await;
     let info = sla_waiter_info();
     assert_replays(info.name, info.handler, f.rt.load_history(exec).unwrap()).await;
 }
@@ -577,6 +586,11 @@ async fn a_child_takes_the_sla_of_its_type() {
     f.rt.poll_once().await.unwrap();
     assert!(f.sla(child).breached);
     assert!(!f.sla(parent).breached);
+    f.rt.send_signal(child, "go", json!(null)).unwrap();
+    f.rt.run_until_idle().await.unwrap();
+    assert_eq!(state(&f.path, parent), "COMPLETED");
+    let info = sla_waiter_info();
+    assert_replays(info.name, info.handler, f.rt.load_history(child).unwrap()).await;
     let info = sla_parent_info();
     assert_replays(info.name, info.handler, f.rt.load_history(parent).unwrap()).await;
 }
@@ -699,6 +713,7 @@ async fn a_reset_re_anchors_the_sla() {
     );
     let state = f.rt.run_until_blocked(new_exec).await.unwrap();
     assert!(matches!(state, RunState::WaitingSignal(_)), "{state:?}");
+    complete(&mut f, new_exec).await;
     let info = sla_waiter_info();
     assert_replays(
         info.name,
@@ -725,6 +740,7 @@ async fn a_resume_shifts_a_deadline_that_was_ahead() {
     assert_eq!(f.sla(exec).deadline_at, Some(T0 + 5 * HOUR));
     f.rt.poll_once().await.unwrap();
     assert!(!f.sla(exec).breached);
+    complete(&mut f, exec).await;
     let info = sla_waiter_info();
     assert_replays(info.name, info.handler, f.rt.load_history(exec).unwrap()).await;
 }

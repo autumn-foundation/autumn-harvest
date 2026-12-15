@@ -7,6 +7,11 @@
 //!
 //! `paused_at` holds epoch microseconds, as `started_at` and `closed_at` do.
 //! The deadlines that a resume shifts hold epoch milliseconds.
+//!
+//! A pause stops the SLA clock. A resume, and a terminal write of a paused
+//! run, move the SLA deadline by the pause span. Only a deadline that was
+//! still ahead at the pause moves, as on Postgres. A deadline that passed
+//! before the pause stays in the past, so the next scan still flags it.
 
 use autumn_harvest::ExecutionId;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -82,14 +87,22 @@ pub fn set_paused(
 /// Move a `PAUSED` run back to `RUNNING`, clear its provenance and push its
 /// deadline `span_ms` later. Returns `false` when the run was not `PAUSED`.
 ///
-/// The shift saturates at `i64::MAX`, so a deadline at the end of the range
+/// The SLA deadline moves too, if it was ahead at the pause. The SET
+/// expressions read the old `paused_at`. A deadline in milliseconds is ahead
+/// of a pause in microseconds when it is past the whole milliseconds of the
+/// pause.
+///
+/// Each shift saturates at `i64::MAX`, so a deadline at the end of the range
 /// stays "not due", as on Postgres.
 pub fn set_resumed(conn: &Connection, exec: ExecutionId, span_ms: i64) -> SqliteResult<bool> {
     let updated = conn
         .prepare_cached(
             "UPDATE harvest_executions \
              SET state = 'RUNNING', paused_at = NULL, pause_reason = NULL, pause_actor = NULL, \
-                 deadline_at = MIN(deadline_at, 9223372036854775807 - ?2) + ?2 \
+                 deadline_at = MIN(deadline_at, 9223372036854775807 - ?2) + ?2, \
+                 sla_deadline_at = CASE WHEN sla_deadline_at > paused_at / 1000 \
+                     THEN MIN(sla_deadline_at, 9223372036854775807 - ?2) + ?2 \
+                     ELSE sla_deadline_at END \
              WHERE exec_id = ?1 AND state = 'PAUSED'",
         )?
         .execute(params![exec.to_string(), span_ms])?;
@@ -165,15 +178,30 @@ pub fn shift_open_work(
 
 /// Clear the pause columns of `exec`, in the transaction of a terminal
 /// write.
+///
+/// The terminal write stores `closed_at` first. The SLA deadline then moves
+/// by the span from the pause to the close, rounded up to the millisecond and
+/// bounded to 100 years, as a resume moves it. Without the move, the scan
+/// would read the paused time as a breach. Postgres does the same in cancel
+/// and terminate.
 pub fn clear(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions \
-         SET paused_at = NULL, pause_reason = NULL, pause_actor = NULL \
+         SET paused_at = NULL, pause_reason = NULL, pause_actor = NULL, \
+             sla_deadline_at = CASE WHEN sla_deadline_at > paused_at / 1000 \
+                 THEN MIN(sla_deadline_at, 9223372036854775807 - (MIN(MAX( \
+                     COALESCE(closed_at, paused_at) - paused_at, 0), ?2) + 999) / 1000) \
+                     + (MIN(MAX(COALESCE(closed_at, paused_at) - paused_at, 0), ?2) + 999) / 1000 \
+                 ELSE sla_deadline_at END \
          WHERE exec_id = ?1 AND paused_at IS NOT NULL",
     )?
-    .execute(params![exec.to_string()])?;
+    .execute(params![exec.to_string(), MAX_SHIFT_MICROS])?;
     Ok(())
 }
+
+/// The largest SLA shift of a terminal write, in microseconds: 100 years.
+/// A resume clamps its shift to the same bound.
+const MAX_SHIFT_MICROS: i64 = 100 * 365 * 24 * 3600 * 1_000_000;
 
 /// The `PAUSED` runs paused at or before `cutoff` epoch microseconds,
 /// oldest id first. The auto-resume reads them.

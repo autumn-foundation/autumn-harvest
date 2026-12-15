@@ -604,10 +604,16 @@
 //! admin route does. [`SqliteReader`] gives the operator
 //! views of the held starts and of the concurrency and quota keys.
 //!
-//! Two fields are gaps, because Postgres honors them. This backend accepts
-//! `sla` and runs no scanner, so no `harvest.workflow.sla_breached` metric
-//! comes. Issue #2946 ports the scanner. It drops `chain_execution_timeout`,
-//! so a continue-as-new chain runs with no chain cap.
+//! - **`sla`.** A start stores the budget, clamped to the execution timeout,
+//!   and a deadline from its start. A successor, a child, a retry and a
+//!   reset count a new deadline from their own start. A pause stops the SLA
+//!   clock. Each drive pass flags a run past its deadline and records
+//!   `harvest.workflow.sla_breached` once for it. The flag ends no run and
+//!   appends no event.
+//!
+//! One field is a gap, because Postgres honors it. This backend drops
+//! `chain_execution_timeout`, so a continue-as-new chain runs with no chain
+//! cap.
 //!
 //! The parity guard of the runtime lists each refused or ignored field with
 //! its issue. It fails on a field that it does not list. See "The parity
@@ -994,6 +1000,7 @@ mod schedule_runs;
 mod schedule_tick;
 mod schema;
 mod session;
+mod sla;
 pub mod statement_trace;
 mod store;
 mod swarm_board;

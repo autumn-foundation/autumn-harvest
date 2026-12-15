@@ -197,9 +197,8 @@ rt.register_activity(&reserve_inventory_info());
 
 - **`register_workflow(&WorkflowInfo)`** honors each field that changes
   execution or admission: `execution_timeout` and the workflow-level
-  `retry_policy` (issue #2029), and the admission options. See
-  [Workflow admission options](#workflow-admission-options). It accepts
-  `sla` and runs no scanner, a gap that the parity guard lists.
+  `retry_policy` (issue #2029), `sla`, and the admission options. See
+  [Workflow admission options](#workflow-admission-options).
 - **`register_activity(&ActivityInfo)`** is the default. It runs the
   `#[activity]` body with an `ActivityContext`. It honors the
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
@@ -1191,6 +1190,24 @@ A drive after the deadline seals the run before it reads new input. A timer
 or a signal that came due before the deadline is then lost, if no drive ran
 in between. Drive a run more often than its timeout to avoid this. Postgres
 has the same race when its worker lags behind the timeout sweeper.
+
+**Workflow SLA.** `#[workflow(sla = "2h")]` is a soft budget. A start
+stores it, clamped to the execution timeout, and a deadline from the
+runtime clock. A zero budget is no SLA. A continue-as-new successor, a
+child, a retry and a reset count a new deadline from their own start, with
+a clear flag. A cross-type successor takes the SLA of its new type. A pause
+stops the SLA clock: a resume, a cancel or a terminate moves a deadline
+that was still ahead at the pause by the pause span.
+
+Each drive pass ends with one breach scan. It flags each run past its
+deadline, records `harvest.workflow.sla_breached{workflow, queue}` once for
+it with the queue `default`, and logs a warning. An open run compares the
+deadline with the runtime clock. A closed run compares it with its close
+time, so a run that closed late is flagged after the fact. A paused run is
+not flagged. The scan ends no run, appends no event, and is no progress of
+a pass. An open run with an SLA that has not breached is due one
+millisecond after its deadline, so `next_wake_at` wakes a closed tenant for
+the scan. Postgres runs the same scan in its timeout sweeper.
 
 **Workflow retry.** `#[workflow(retry = ..)]` freezes the policy at start.
 A run that returns a retryable error ends `FAILED`. The same transaction then
@@ -2353,14 +2370,14 @@ implementation does not ship. The silent gaps follow the list.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
-- The SLA scanner and the observability options: #2946.
+- The observability options: #2946.
 - Tenants, workflow audit rows and the agent options: #2947.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.
 
-The silent gaps have issues too. `#[workflow(sla)]` (#2946) and an
-activity's `default_queue` routing (#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
+The silent gaps have issues too. An activity's `default_queue` routing
+(#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the

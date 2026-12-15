@@ -273,3 +273,14 @@ body with one shared function. Key activation and retirement with the key
 state table stay a gap. Tests: `codec_rotation` in the SQLite suite,
 `codec_rotation_parity` in the SQLite plugin suite, and the two driver
 sweep tests.
+
+**Workflow SLA on SQLite (issue #2946).** The SQLite runtime honors
+`#[workflow(sla)]`, which it used to accept and drop. A start stores the
+budget, clamped to the execution timeout, and its deadline. A successor, a
+child, a retry and a reset re-anchor the deadline, and a pause moves it, as
+on Postgres. Each drive pass ends with a breach scan that flags a late run
+once and records `harvest.workflow.sla_breached`. The scan ends no run and
+appends no event. `next_wake_at` wakes a closed tenant for it. An old
+Harvest file gains the SLA columns and the index of the scan on open.
+Tests: `sla_breach` in the SQLite suite, and
+`an_unbreached_sla_is_a_deadline` in `next_wake_at`.

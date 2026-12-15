@@ -107,8 +107,9 @@ pub(super) fn insert_run(
 /// The [`store::RunConfig`] of a successor of a run with `config` (issue
 /// #2029).
 ///
-/// The successor keeps the timeout and the retry policy. Its deadline counts
-/// from `anchor`, its own start. A continue-as-new starts at attempt 1. A
+/// The successor keeps the timeout, the SLA budget and the retry policy. Its
+/// deadline and its SLA deadline count from `anchor`, its own start. Its SLA
+/// has not breached. A continue-as-new starts at attempt 1. A
 /// retry passes the next attempt and the failed run.
 pub(super) fn successor_config(
     config: store::RunConfig,
@@ -128,6 +129,8 @@ pub(super) fn successor_config(
         retry_policy_json: config.retry_policy_json,
         retry_of,
         local_retry_at: None,
+        sla_ms: config.sla_ms,
+        sla_deadline_at: config.sla_ms.map(|ms| anchor.saturating_add(ms)),
     }
 }
 

@@ -158,6 +158,8 @@ pub struct WorkflowPolicy {
     pub(super) execution_timeout: Option<std::time::Duration>,
     /// `#[workflow(retry = ..)]`.
     pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
+    /// `#[workflow(sla = ..)]`.
+    pub(super) sla: Option<std::time::Duration>,
     /// The admission options of the type.
     pub(super) admission: super::admission::AdmissionPolicy,
 }
@@ -168,6 +170,7 @@ impl WorkflowPolicy {
         Self {
             execution_timeout: info.execution_timeout,
             retry_policy: info.retry_policy.clone(),
+            sla: info.sla,
             admission: super::admission::AdmissionPolicy::of(info),
         }
     }
@@ -187,6 +190,7 @@ pub fn fresh_run_config(
         .and_then(|p| p.retry_policy.as_ref())
         .map(serde_json::to_string)
         .transpose()?;
+    let sla_ms = sla_budget_ms(policy.and_then(|p| p.sla), timeout_ms);
     Ok(store::RunConfig {
         execution_timeout_ms: timeout_ms,
         deadline_at: timeout_ms.map(|ms| now.saturating_add(ms)),
@@ -195,5 +199,22 @@ pub fn fresh_run_config(
         retry_policy_json,
         retry_of: None,
         local_retry_at: None,
+        sla_ms,
+        sla_deadline_at: sla_ms.map(|ms| now.saturating_add(ms)),
     })
+}
+
+/// The stored SLA budget of a run, as the Postgres start resolves it.
+///
+/// A zero budget is no SLA. A deadline at the start would breach at the
+/// next scan, which is never a meaningful budget. The hard timeout fires
+/// first, so the budget is clamped to `timeout_ms`.
+pub(super) fn sla_budget_ms(
+    sla: Option<std::time::Duration>,
+    timeout_ms: Option<i64>,
+) -> Option<i64> {
+    let sla_ms = sla
+        .filter(|sla| !sla.is_zero())
+        .map(duration_to_millis_ceil)?;
+    Some(timeout_ms.map_or(sla_ms, |hard| sla_ms.min(hard)))
 }
