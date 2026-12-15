@@ -361,7 +361,7 @@ fn check_reset(
         refuse_held_mutex(conn, exec)?;
     }
     let rows = stored::event_rows(conn, exec)?;
-    // The decoded history, as the Postgres reset reads it (issue #2945).
+    // The decoded history, as the Postgres reset reads it.
     let events = store::load_history(conn, exec)?;
     if let Some(point) = request.reset_point.clone() {
         let resolved = resolve_reset_point(&events, &point)

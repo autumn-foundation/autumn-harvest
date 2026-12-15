@@ -7,6 +7,8 @@
 //! - `POST /workflows/{id}/legal-hold` places a hold on a run. Retention
 //!   keeps a run under an active hold.
 //! - `POST /workflows/{id}/legal-hold/release` releases the hold.
+//! - `POST /workflows/{id}/erase-payloads` tombstones the payloads of a
+//!   terminal run and of its terminal children. A legal hold refuses it.
 //!
 //! Each route needs harvest admin, as on Postgres. The request and answer
 //! types are those of the Postgres routes, so the two backends cannot drift
@@ -17,9 +19,10 @@
 #![allow(clippy::literal_string_with_formatting_args)]
 
 use autumn_harvest::audit::{
-    OP_LEGAL_HOLD_RELEASE, OP_LEGAL_HOLD_SET, OP_WORKFLOW_ANNOTATE, STATUS_FAILED,
-    STATUS_SUCCEEDED, TARGET_WORKFLOW,
+    OP_LEGAL_HOLD_RELEASE, OP_LEGAL_HOLD_SET, OP_WORKFLOW_ANNOTATE, OP_WORKFLOW_ERASE_PAYLOADS,
+    STATUS_FAILED, STATUS_SUCCEEDED, TARGET_WORKFLOW,
 };
+use autumn_harvest::erase::EraseOutcome;
 use autumn_harvest::{ExecutionId, LegalHoldOutcome, TriagePatch};
 use autumn_harvest_sqlite::SqliteError;
 use autumn_web::error::AutumnError;
@@ -37,16 +40,17 @@ use super::HarvestSqliteError;
 use super::api::{ApiState, map_error, parse_exec};
 use super::ops::{Audit, audit_row};
 use crate::api::{
-    HarvestApiState, SetLegalHoldRequest, TriageWorkflowRequest, TriageWorkflowResponse,
-    triage_diff_summary, truncate_operator_reason,
+    EraseWorkflowPayloadsRequest, HarvestApiState, SetLegalHoldRequest, TriageWorkflowRequest,
+    TriageWorkflowResponse, triage_diff_summary, truncate_operator_reason,
 };
 
 const TRIAGE_ROUTE: &str = "PATCH /workflows/{id}/triage";
 const HOLD_ROUTE: &str = "POST /workflows/{id}/legal-hold";
 const RELEASE_ROUTE: &str = "POST /workflows/{id}/legal-hold/release";
+const ERASE_ROUTE: &str = "POST /workflows/{id}/erase-payloads";
 
-/// The triage and legal hold routes. Each needs harvest admin, as on
-/// Postgres.
+/// The triage, legal hold and erase routes. Each needs harvest admin, as
+/// on Postgres.
 pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
@@ -60,7 +64,11 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .route(
             "/workflows/{id}/legal-hold/release",
-            post(release_hold).route_layer(admin),
+            post(release_hold).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/erase-payloads",
+            post(erase_payloads).route_layer(admin),
         )
 }
 
@@ -222,6 +230,45 @@ async fn hold_reply(
             let summary = error.to_string();
             let status = (STATUS_FAILED, Some(summary.as_str()));
             audit_exec(state, headers, labels, exec, status).await;
+            Err(refusal(error))
+        }
+    }
+}
+
+/// `POST /workflows/{id}/erase-payloads`.
+///
+/// A body that does not parse reads as no body, as on Postgres. A malformed
+/// id is a `400` with no audit row. Every call that reaches the runtime
+/// writes one audit row. A run that is not terminal, or that is under an
+/// active legal hold, is a `409`. An unknown run is a `404`.
+async fn erase_payloads(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    request: Option<Json<EraseWorkflowPayloadsRequest>>,
+) -> Result<Json<EraseOutcome>, AutumnError> {
+    let request = request.map(|Json(body)| body).unwrap_or_default();
+    let reason = request
+        .reason
+        .as_deref()
+        .map(truncate_operator_reason)
+        .unwrap_or_default();
+    let exec = parse_exec(&id)?;
+    let handle = state.handle()?;
+    let result = handle
+        .run(move |runtime| runtime.erase_workflow_payloads(exec, &reason))
+        .await
+        .map_err(map_error)?;
+    let labels = (OP_WORKFLOW_ERASE_PAYLOADS, ERASE_ROUTE);
+    match result {
+        Ok(outcome) => {
+            audit_exec(&state, &headers, labels, exec, (STATUS_SUCCEEDED, None)).await;
+            Ok(Json(outcome))
+        }
+        Err(error) => {
+            let summary = error.to_string();
+            let status = (STATUS_FAILED, Some(summary.as_str()));
+            audit_exec(&state, &headers, labels, exec, status).await;
             Err(refusal(error))
         }
     }

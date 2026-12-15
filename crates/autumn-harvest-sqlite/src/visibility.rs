@@ -362,7 +362,7 @@ impl SqliteReader {
         Ok(Self { conn })
     }
 
-    /// Set the payload codecs of this reader (issue #2945).
+    /// Set the payload codecs of this reader.
     ///
     /// [`load_history`](Self::load_history) and
     /// [`replay_input`](Self::replay_input) then decode with them. The

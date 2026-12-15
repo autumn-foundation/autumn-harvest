@@ -168,7 +168,7 @@ impl SqliteRuntime {
         }
         Self::check_override_outputs(&self.activities, &request.activity_overrides)?;
 
-        // The decoded history, as the Postgres fork reads it (issue #2945).
+        // The decoded history, as the Postgres fork reads it.
         let events = store::load_history(&tx, exec)?;
         let fork_event_id = match &request.fork_point {
             None => 0,
@@ -316,7 +316,7 @@ impl SqliteRuntime {
 ///
 /// A fork at point 0 with a new input appends the decoded `WorkflowStarted`
 /// of `events` with that input. The append encodes it, as the Postgres fork
-/// encodes its new start event (issue #2945). Without a new input, each
+/// encodes its new start event. Without a new input, each
 /// copied row keeps its stored bytes.
 fn write_history(
     tx: &Connection,

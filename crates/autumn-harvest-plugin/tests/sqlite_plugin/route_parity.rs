@@ -102,7 +102,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive",
         2941,
     ),
-    ("POST /workflows/{id}/erase-payloads", 2945),
     ("PUT /admin/agents/{kind}/sampling-policy", 2947),
     ("PUT /admin/tls/key-exchange-policy", 2941),
     ("PUT /agents/{kind}/profile/policy", 2947),

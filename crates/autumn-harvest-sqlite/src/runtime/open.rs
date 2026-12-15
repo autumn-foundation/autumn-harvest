@@ -154,6 +154,8 @@ impl SqliteRuntime {
         )?;
         conn.execute_batch(schema::SCHEMA)?;
         conn.execute_batch(schema::APPEND_ONLY_GUARD)?;
+        // A sanction row that a crash left would open the guard.
+        crate::append_only::clear_leaked(conn)?;
         // The entity state projection (issue #2259), as on Postgres.
         conn.execute_batch(crate::entity_state::PROJECTION)?;
         // Bring an existing file up to the current shape (issue #1068). The
@@ -356,7 +358,7 @@ impl SqliteRuntime {
         self.shared_state = state;
     }
 
-    /// Set the payload codecs of this runtime (issue #2945).
+    /// Set the payload codecs of this runtime.
     ///
     /// Each append then encodes the payload fields of its event, and each
     /// replay load decodes them, as the Postgres store does with

@@ -31,7 +31,7 @@ tracing = { workspace = true }
 # The drive awaits `#[activity]` bodies (issue #2024). Its heartbeat channel is
 # the `tokio` one that `ActivityContext` sends on.
 tokio = { workspace = true }
-# The orphan blob sweep stops on the shutdown token of its caller (issue #2945).
+# The orphan blob sweep stops on the shutdown token of its caller.
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]

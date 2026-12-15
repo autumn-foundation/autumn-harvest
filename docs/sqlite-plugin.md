@@ -799,8 +799,18 @@ the log says so once. A fleet with `restore_missing` replication is the
 same. A tenant can exist only in its replica, for example after a host
 replacement. Its Harvest file comes back at its next open, with its
 references. So the orphan sweep and the release delete are off there too.
-A replicated fleet without `restore_missing` keeps the sweep. Do not share the store with another app or
+A replicated fleet without `restore_missing` keeps the sweep. Do not
+share the store with another app or
 deployment. Its references are invisible here.
+
+### Payload erasure
+
+`POST /workflows/{id}/erase-payloads` keeps the Postgres body, status codes
+and audit row. It needs harvest admin. It tombstones the payloads of a
+terminal run and of its terminal children, and answers the Postgres
+`EraseOutcome`. A run that is not terminal, or that is under an active legal
+hold, answers `409` with the Postgres text. A held child is a skip in the
+answer. A file has one residence, so the answer lists no prior residence.
 
 ### Update-with-start
 
