@@ -409,8 +409,7 @@ before the body runs. A cancel in the retry backoff and a passed deadline
 can end a run before its first drive, and that end records the start too.
 The upgrade of an older file sets the marker on each open run whose history
 holds one event. A fork or a reset whose carried history holds scheduled
-work records its start on SQLite, and the Postgres worker does not count
-it. `docs/telemetry.md` states that difference.
+work records its start once on SQLite.
 Tests: `an_update_with_start_records_its_start_once`,
 `an_update_before_the_first_drive_records_its_start_once`,
 `a_fork_records_its_start_once`, `a_reset_records_its_start_once`,
@@ -421,6 +420,17 @@ Tests: `an_update_with_start_records_its_start_once`,
 `a_run_first_driven_after_its_deadline_records_its_start_once` and the
 start path guards in the SQLite `engine_metrics` suite, and
 `an_old_file_gains_the_start_marker`.
+
+**Postgres start metric of a fork or a reset.** The Postgres worker now
+records `harvest.workflow.started` once for a fork or a reset whose carried
+history holds scheduled work. Before, it recorded no start for that run, but
+it recorded its terminal. The scheduling check now reads only the events
+after the last `WorkflowForked` or `WorkflowResetFork` marker. Both backends
+now count a fork or a reset once.
+Tests: `a_fork_records_its_start_once`, `a_reset_records_its_start_once`,
+`a_reset_of_a_fork_records_its_start_once` and
+`a_plain_start_records_its_start_once` in the Postgres
+`fork_start_metric_tests` suite, and the `telemetry::start_rule` unit tests.
 
 **Postgres erasure of task queue rows.** A Postgres erasure now tombstones
 `harvest_task_queue.input`, `heartbeat_details` and `output` of the run and

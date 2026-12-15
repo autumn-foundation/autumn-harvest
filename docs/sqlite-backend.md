@@ -1256,13 +1256,14 @@ each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
 recorder.
 
-Two records differ from Postgres. A run records its duration once, when it
+One record differs from Postgres. A run records its duration once, when it
 ends, and Postgres records one sample for each executor cycle. A fork or a
-reset whose carried history holds scheduled work records its start here.
-The Postgres worker skips the start of a run whose first claim reads
-scheduled work, so it does not count that fork or reset. The upgrade of a
-file from before the marker sets it on each open run whose history holds
-one event. So a run that the old runtime never drove counts its start once.
+reset whose carried history holds scheduled work records its start once on
+both backends. The Postgres worker reads only the events after the fork or
+reset marker, so the carried work of the source does not hide the start.
+The upgrade of a file from before the marker sets it on each open run whose
+history holds one event. So a run that the old runtime never drove counts
+its start once.
 
 **Workflow retry.** `#[workflow(retry = ..)]` freezes the policy at start.
 A run that returns a retryable error ends `FAILED`. The same transaction then

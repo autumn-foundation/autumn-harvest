@@ -845,15 +845,15 @@ records the starts, the run durations and terminal statuses, the activity
 attempts, the timers, the schedule runs and skips, the retention passes and
 the SLA breaches. A plugin with no scrape records on a no-op recorder.
 
-The engine records differ from Postgres in three ways:
+The engine records differ from Postgres in two ways:
 
 - A run records its duration once, when it ends. Postgres records one
   sample for each executor cycle, a suspended cycle included.
-- A run records its start once, on its first drive, on every start path.
-  A restart does not count it again. A fork or a reset whose carried
-  history holds scheduled work records its start here. Postgres does not
-  count that fork or reset.
 - Each label `queue` is `default`, because the driver drains every queue.
+
+A run records its start once, on its first drive, on every start path. A
+restart does not count it again. A fork or a reset whose carried history
+holds scheduled work records its start once on both backends.
 
 `GET /admin/metrics` serves the four queue gauges in the Postgres text,
 built by the Postgres formatter. It needs no admin, as on Postgres. Two
