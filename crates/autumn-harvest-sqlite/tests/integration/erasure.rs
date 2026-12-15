@@ -18,7 +18,10 @@ use autumn_harvest::context::WorkflowLogPolicy;
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest_sqlite::{RunState, SqliteError, SqliteRuntime};
+use autumn_harvest_sqlite::{
+    ExternalActivityToken, ExternalHandoffFilter, ExternalTaskState, RunState, SqliteError,
+    SqliteRuntime,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
@@ -75,6 +78,31 @@ async fn detached_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, S
     Ok(json!("spawned"))
 }
 
+/// Awaits one external activity with its input, and returns the reply.
+#[workflow]
+async fn external_pii_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity_external("bridge", input, "camel", 60)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Checkpoints its input in a heartbeat, then completes.
+#[activity]
+async fn beat_pii(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    ctx.heartbeat(json!({ "seen": input }))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!("done"))
+}
+
+/// Runs `beat_pii` with its input.
+#[workflow]
+async fn beat_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&beat_pii_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn runtime(path: &std::path::Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     rt.register_workflow(&pii_wf_info());
@@ -82,7 +110,10 @@ fn runtime(path: &std::path::Path) -> SqliteRuntime {
     rt.register_workflow(&waiting_child_info());
     rt.register_workflow(&parent_wf_info());
     rt.register_workflow(&detached_parent_info());
+    rt.register_workflow(&external_pii_wf_info());
+    rt.register_workflow(&beat_wf_info());
     rt.register_activity(&copy_pii_info());
+    rt.register_activity(&beat_pii_info());
     rt.set_workflow_log_policy(Some(WorkflowLogPolicy::new()));
     rt
 }
@@ -171,6 +202,39 @@ fn tombstoned_inputs(path: &std::path::Path, exec: ExecutionId) -> i64 {
     )
 }
 
+/// Start `external_pii_wf` and drive it to its park on the handoff.
+async fn parked_external(rt: &mut SqliteRuntime) -> (ExecutionId, ExternalActivityToken) {
+    let exec = rt.start_workflow("external_pii_wf", input()).unwrap();
+    match rt.run_until_blocked(exec).await.unwrap() {
+        RunState::WaitingExternal(token) => (exec, token),
+        other => panic!("expected WaitingExternal, got {other:?}"),
+    }
+}
+
+/// Settle the handoff of a parked `external_pii_wf`, and drive it to its end.
+async fn settled_external(rt: &mut SqliteRuntime) -> (ExecutionId, ExternalActivityToken) {
+    let (exec, token) = parked_external(rt).await;
+    assert!(
+        rt.complete_external(token, json!({ "reply": PII }))
+            .unwrap()
+    );
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    (exec, token)
+}
+
+/// The one handoff of `token`, in any state.
+fn handoff(
+    rt: &SqliteRuntime,
+    token: ExternalActivityToken,
+) -> autumn_harvest_sqlite::ExternalHandoff {
+    let mut rows = rt
+        .list_external_handoffs(&ExternalHandoffFilter::default().token(token))
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows.remove(0)
+}
+
 fn hold_refusal(exec: ExecutionId, reason: &str) -> String {
     format!(
         "invalid configuration: workflow execution {exec} is under legal hold \
@@ -212,6 +276,7 @@ async fn erase_tombstones_pii_in_events_row_and_signals() {
         "harvest_tasks",
         "harvest_activity_attempts",
         "harvest_workflow_logs",
+        "harvest_external_tasks",
     ] {
         assert!(
             !pii_in(&path, table, exec),
@@ -225,6 +290,124 @@ async fn erase_tombstones_pii_in_events_row_and_signals() {
             .unwrap()
             .contains("_harvest_erased"),
         "the history reads the tombstone"
+    );
+}
+
+/// An erasure tombstones the input of a settled external handoff. The
+/// handoff read then serves the tombstone, and the state stays.
+#[tokio::test]
+async fn an_erasure_tombstones_the_input_of_a_settled_external_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.db");
+    let mut rt = runtime(&path);
+    let (exec, token) = settled_external(&mut rt).await;
+    assert!(
+        pii_in(&path, "harvest_external_tasks", exec),
+        "the fixture stores PII in the handoff"
+    );
+
+    rt.erase_workflow_payloads(exec, "gdpr-external").unwrap();
+
+    assert!(
+        !pii_in(&path, "harvest_external_tasks", exec),
+        "PII must not survive in harvest_external_tasks"
+    );
+    let row = handoff(&rt, token);
+    assert_eq!(row.input, autumn_harvest::erase::erasure_tombstone());
+    assert_eq!(row.state, ExternalTaskState::Completed);
+    assert!(!format!("{row:?}").contains(PII), "{row:?}");
+
+    rt.erase_workflow_payloads(exec, "gdpr-external").unwrap();
+    let again = handoff(&rt, token);
+    assert_eq!(again.input, autumn_harvest::erase::erasure_tombstone());
+    assert_eq!(again.state, ExternalTaskState::Completed);
+}
+
+/// A terminate cancels the handoff and keeps its input. An erasure then
+/// tombstones that input, and the handoff stays cancelled.
+#[tokio::test]
+async fn an_erasure_tombstones_the_input_of_a_terminated_external_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external-terminated.db");
+    let mut rt = runtime(&path);
+    let (exec, token) = parked_external(&mut rt).await;
+    rt.terminate(exec, "stop").unwrap();
+    assert_eq!(handoff(&rt, token).state, ExternalTaskState::Cancelled);
+    assert!(
+        pii_in(&path, "harvest_external_tasks", exec),
+        "the cancelled handoff keeps its input"
+    );
+
+    rt.erase_workflow_payloads(exec, "gdpr-terminated").unwrap();
+
+    let row = handoff(&rt, token);
+    assert_eq!(row.input, autumn_harvest::erase::erasure_tombstone());
+    assert_eq!(row.state, ExternalTaskState::Cancelled);
+    assert!(!pii_in(&path, "harvest_external_tasks", exec));
+}
+
+/// An erasure of one run keeps the handoff input of another run.
+#[tokio::test]
+async fn an_erasure_keeps_the_external_input_of_another_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external-adjacent.db");
+    let mut rt = runtime(&path);
+    let (erased, erased_token) = settled_external(&mut rt).await;
+    let (live, live_token) = parked_external(&mut rt).await;
+
+    rt.erase_workflow_payloads(erased, "gdpr-adjacent").unwrap();
+
+    let pending = rt
+        .list_external_handoffs(&ExternalHandoffFilter::pending())
+        .unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].token, live_token);
+    assert_eq!(pending[0].execution_id, live);
+    assert_eq!(pending[0].input, input());
+    assert_eq!(
+        handoff(&rt, erased_token).input,
+        autumn_harvest::erase::erasure_tombstone()
+    );
+}
+
+/// An erasure tombstones the heartbeat checkpoint of a task row. A task
+/// that never heartbeats keeps no checkpoint.
+#[tokio::test]
+async fn an_erasure_tombstones_the_heartbeat_checkpoint_of_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("heartbeat.db");
+    let mut rt = runtime(&path);
+    let exec = completed(&mut rt, "beat_wf").await;
+    let with_pii = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                    AND heartbeat_details LIKE '%alice@example.com%'";
+    let tombstoned = "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+                      AND json_extract(heartbeat_details, '$._harvest_erased') = 1";
+    assert_eq!(
+        count(&path, with_pii, exec),
+        1,
+        "the task keeps a checkpoint"
+    );
+
+    rt.erase_workflow_payloads(exec, "gdpr-heartbeat").unwrap();
+
+    assert_eq!(count(&path, with_pii, exec), 0, "the checkpoint loses PII");
+    assert_eq!(
+        count(&path, tombstoned, exec),
+        1,
+        "the checkpoint is a tombstone"
+    );
+
+    let quiet = completed_pii_run(&mut rt).await;
+    rt.erase_workflow_payloads(quiet, "gdpr-quiet").unwrap();
+    assert_eq!(
+        count(
+            &path,
+            "SELECT count(*) FROM harvest_tasks WHERE exec_id = ?1 \
+             AND heartbeat_details IS NOT NULL",
+            quiet,
+        ),
+        0,
+        "a task with no heartbeat keeps a NULL checkpoint"
     );
 }
 

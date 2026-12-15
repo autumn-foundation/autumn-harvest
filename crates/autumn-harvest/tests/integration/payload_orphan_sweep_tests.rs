@@ -919,3 +919,153 @@ async fn shutdown_ends_a_hung_delete_before_the_timeout() {
     assert_eq!(swept.deleted, 0);
     assert_eq!(store.keys(), ["old"]);
 }
+
+// ---------------------------------------------------------------------------
+// The release of a purged run
+// ---------------------------------------------------------------------------
+
+/// A COMPLETED run, aged past the purge cutoff, that references `keys`.
+async fn completed_with_refs(conn: &mut AsyncPgConnection, keys: &[&str]) -> ExecutionId {
+    let exec = insert_execution(conn, "purged_wf").await;
+    conn.batch_execute(&format!(
+        "UPDATE harvest_workflow_executions SET state = 'COMPLETED', \
+         completed_at = now() - interval '10 days' WHERE id = '{}'",
+        exec.as_uuid()
+    ))
+    .await
+    .expect("age the run");
+    let refs: Vec<OffloadedRef> = keys
+        .iter()
+        .map(|key| OffloadedRef {
+            blob_key: (*key).to_owned(),
+            store_id: "orphans".into(),
+            byte_len: 1,
+        })
+        .collect();
+    store::insert_payload_refs(conn, exec, &refs)
+        .await
+        .expect("insert refs");
+    exec
+}
+
+/// Whether the run row of `exec` still exists.
+async fn run_exists(url: &str, exec: ExecutionId) -> bool {
+    let mut conn = connect(url).await;
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let row: Count = diesel::sql_query(format!(
+        "SELECT count(*) AS n FROM harvest_workflow_executions WHERE id = '{}'",
+        exec.as_uuid()
+    ))
+    .get_result(&mut conn)
+    .await
+    .expect("count the run");
+    row.n > 0
+}
+
+/// A purge alone: a one-hour cutoff, and no orphan sweep.
+fn purge_only() -> RetentionConfig {
+    RetentionConfig {
+        max_age_secs: Some(3600),
+        audit_retention_days: 0,
+        schedule_decision_retention_days: 0,
+        tick_interval_secs: 1,
+        partitions: PartitionMaintenanceConfig {
+            enabled: false,
+            ..PartitionMaintenanceConfig::default()
+        },
+        ..RetentionConfig::default()
+    }
+    .without_rate_limit_bucket_gc()
+    .without_terminal_task_gc()
+}
+
+/// Run one retention tick over `pools` until `purged` holds, then stop.
+async fn run_purge_tick<F, Fut>(pools: ShardedDbPool, store: &Arc<ListingStore>, purged: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let metrics = Arc::new(CapturingMetrics::default());
+    let offloader = Arc::new(PayloadOffloader::new(store.clone(), 1024, metrics.clone()));
+    let runtime = RetentionRuntime::spawn_with_hooks(
+        pools,
+        purge_only(),
+        metrics,
+        RetentionHooks::default().with_offloader(Some(offloader)),
+    )
+    .expect("the purge spawns the runtime");
+    runtime.run_now();
+    for _ in 0..100 {
+        if purged().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    runtime.shutdown();
+    runtime.join().await.expect("join");
+}
+
+/// The twin of the SQLite `a_release_keeps_a_key_that_a_sharing_file_references`.
+/// A purge on shard A keeps a blob that shard B still references.
+#[tokio::test]
+async fn a_purge_release_keeps_a_key_that_another_shard_references() {
+    let (admin, _c) = setup_db().await;
+    let url_a = second_database(&admin).await;
+    let url_b = second_database(&admin).await;
+    let purged = completed_with_refs(&mut connect(&url_a).await, &["shared", "solo"]).await;
+    reference(&mut connect(&url_b).await, "shared").await;
+    // The store cannot list, so only the purge release deletes.
+    let store = ListingStore::new(false, false);
+    store.add_aged("shared", GRACE * 3);
+    store.add_aged("solo", GRACE * 3);
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url_a));
+    pools.insert(ShardId::new(1), build_pool(&url_b));
+    let pools = ShardedDbPool::from_map(pools, ShardId::new(0));
+
+    run_purge_tick(pools, &store, || {
+        let gone = !store.keys().contains(&"solo".to_owned());
+        async move { gone }
+    })
+    .await;
+
+    assert!(!run_exists(&url_a, purged).await, "the tick purges the run");
+    assert_eq!(store.keys(), ["shared"], "shard B still references shared");
+    drop_database(&admin, &url_a).await;
+    drop_database(&admin, &url_b).await;
+}
+
+/// The twin of the SQLite
+/// `a_scope_error_deletes_nothing_and_an_incomplete_scope_turns_the_sweep_off`.
+/// A shard that cannot be checked stops every blob delete of the purge.
+#[tokio::test]
+async fn a_failed_shard_check_releases_no_blob_of_a_purge() {
+    let (admin, _c) = setup_db().await;
+    let url_a = second_database(&admin).await;
+    let purged = completed_with_refs(&mut connect(&url_a).await, &["solo"]).await;
+    let store = ListingStore::new(false, false);
+    store.add_aged("solo", GRACE * 3);
+    // Shard 1 refuses every dial, so its reference check fails.
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url_a));
+    pools.insert(
+        ShardId::new(1),
+        build_pool("postgres://unused:unused@127.0.0.1:1/unused"),
+    );
+    let pools = ShardedDbPool::from_map(pools, ShardId::new(0));
+
+    run_purge_tick(pools, &store, || {
+        let url_a = url_a.clone();
+        async move { !run_exists(&url_a, purged).await }
+    })
+    .await;
+
+    assert!(!run_exists(&url_a, purged).await, "the tick purges the run");
+    assert_eq!(store.keys(), ["solo"], "a failed check deletes no blob");
+    assert_eq!(store.delete_calls(), 0);
+    drop_database(&admin, &url_a).await;
+}
