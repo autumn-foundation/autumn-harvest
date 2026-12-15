@@ -2,6 +2,18 @@
 
 Part of epic #2019. The plan is `docs/design/DESIGN-2019.md`.
 
+**Fork and rerun on SQLite (issue #2939).** `SqliteRuntime::fork` forks a
+run with the Postgres request, result and refusals. A recorded fork serves
+each activity from its source record, and fails a cycle that asks for an
+effect that the record cannot serve. Retention keeps each run that an open
+recorded fork reads. `SqliteRuntime::rerun` starts a new run from the
+recorded start parameters of a finished run, and seals the source when the
+new run takes its key. The new pure module `autumn_harvest::rerun_plan`
+holds the rerun gates and texts of both backends. The plugin serves
+`POST /workflows/{id}/fork` and `POST /workflows/{id}/rerun` with the
+Postgres bodies, status codes and audit rows. The describe body of a run on
+SQLite gains `start_source` and `start_source_ref`.
+
 **Quiet live forks do not pin retention.** A `live_quiet` fork runs each
 activity for real and reads no source. The retention pin of both backends
 treated it as recorded, so it kept the source lineage. The pin now skips
