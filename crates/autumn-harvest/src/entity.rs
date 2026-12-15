@@ -743,10 +743,12 @@ fn record_snapshot<S: Serialize + DeserializeOwned>(
     name: &str,
     run: &mut RunCounters,
 ) -> HarvestResult<()> {
-    let live = serde_json::to_value(SnapshotRef {
-        state: &checkpoint.state,
-        stats: &checkpoint.stats,
-    })?;
+    let live = || {
+        Ok(serde_json::to_value(SnapshotRef {
+            state: &checkpoint.state,
+            stats: &checkpoint.stats,
+        })?)
+    };
     let stats = &checkpoint.stats;
     let omitted = |reason: &'static str| serde_json::json!({ ENTITY_SNAPSHOT_OMITTED_KEY: reason, "stats": stats });
     match ctx.record_entity_snapshot(name, live, omitted)? {
@@ -2186,6 +2188,39 @@ mod tests {
             json!(102),
             "replay adopts the recorded state, then applies the next op"
         );
+    }
+
+    /// A replayed snapshot builds no live value. The frontier builds one and
+    /// records it.
+    #[test]
+    fn a_replayed_snapshot_builds_no_live_value() {
+        let history = vec![
+            started(json!({})),
+            snapshot_record(ENTITY_STATE_SIDE_EFFECT, snapshot(7, 1)),
+        ];
+        let ctx = WorkflowContext::for_replay(ExecutionId::new(), history);
+        let built = std::cell::Cell::new(0_u32);
+        let live = || {
+            built.set(built.get() + 1);
+            Ok(snapshot(8, 2))
+        };
+        let replayed = ctx
+            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}))
+            .expect("replayed");
+        assert!(
+            matches!(&replayed, crate::context::EntitySnapshot::Recorded(v) if *v == snapshot(7, 1)),
+            "{replayed:?}"
+        );
+        assert_eq!(built.get(), 0, "a replay does not build the live value");
+
+        let frontier = ctx
+            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}))
+            .expect("frontier");
+        assert!(
+            matches!(&frontier, crate::context::EntitySnapshot::Live(v) if *v == snapshot(8, 2)),
+            "{frontier:?}"
+        );
+        assert_eq!(built.get(), 1, "the frontier builds the live value once");
     }
 
     /// A history from before issue #2259 has no snapshot. It replays clean

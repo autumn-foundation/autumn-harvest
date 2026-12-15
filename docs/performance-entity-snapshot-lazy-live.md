@@ -100,3 +100,60 @@ replay. Every recorded snapshot matched, so the replay used none of them.
 closure that builds it, and call the closure only there. A replayed op then
 serializes no live snapshot and frees none. The bound is 23.29% of the cart
 replay. The recorded history and the replayed state do not change.
+
+## Change
+
+`record_entity_snapshot` takes `live: impl FnOnce() -> HarvestResult<Value>`
+in place of a built `Value`. The `Matched` arm returns the recorded value and
+does not call `live`. A replay of a value that a cancelled scope captured
+does not call it either. The frontier calls it once and records the result,
+as before. The `NotRecorded` and `Diverged` arms record nothing, but they
+still call `live`. So a state that does not serialize fails there as it did
+before. Only a replay that matched a recorded snapshot skips the
+serialization. The live run recorded that snapshot, so the same state
+serialized then.
+
+`a_replayed_snapshot_builds_no_live_value` in `entity.rs` checks that the
+replay calls the closure zero times and the frontier calls it once. The
+other entity and cancellation-scope unit tests pass unchanged.
+
+## After
+
+Same harness, same machine, same session.
+
+| Shape | Layout | N | `Ir` before | `Ir` after | Delta |
+| ----- | ------ | -: | ----------: | ---------: | ----: |
+| cart | interleaved | 50 | 21,735,256 | 15,607,506 | -28.19% |
+| cart | interleaved | 200 | 342,407,808 | 247,594,537 | -27.69% |
+| cart | interleaved | 800 | 2,373,973,746 | 1,707,569,723 | -28.07% |
+| cart | batched | 200 | 344,304,150 | 248,456,779 | -27.84% |
+| cart | batched | 800 | 2,368,646,741 | 1,709,216,077 | -27.84% |
+| counter | interleaved | 50 | 1,239,392 | 1,059,688 | -14.50% |
+| counter | interleaved | 200 | 5,055,974 | 4,355,137 | -13.86% |
+| counter | interleaved | 800 | 19,158,700 | 16,376,334 | -14.52% |
+| counter | batched | 200 | 5,676,081 | 4,952,142 | -12.75% |
+| counter | batched | 800 | 22,586,336 | 19,705,614 | -12.75% |
+
+The cart saving is 666,404,023 `Ir`, more than the bound of 552,874,900.
+`record_snapshot` falls from 1,148,980,282 to 530,889,425 `Ir`.
+`Published::of` falls from 394,949,019 to 362,189,564 `Ir`, with no change
+to its code. With fewer blocks on the heap, `malloc` and `free` cost less
+for each call that remains. The split between rows moves with the heap
+layout, so read the totals, not the rows.
+
+`dhat`, whole process, cart, interleaved, N=800. The process also decodes
+the 14.8 MB history file, so the replay share of the delta is larger.
+
+| Counter | Before | After | Delta |
+| ------- | -----: | ----: | ----: |
+| Total blocks | 5,284,867 | 4,294,556 | -18.74% |
+| Total bytes | 672,791,924 | 567,551,168 | -15.64% |
+| Peak bytes | 215,688,353 | 215,551,187 | -0.06% |
+
+Both the instruction delta and the allocation delta clear their floors.
+
+## What is left
+
+The profile page lists the other ideas. Publishing the query view lazily is
+now the largest: `Published::of` is 21.21% of the cart replay. The clone in
+`match_entity_snapshot` is 16.49%.
