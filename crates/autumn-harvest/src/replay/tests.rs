@@ -7755,6 +7755,221 @@ fn child_or_timer_stashes_interleaved_external_await_triplet() {
     );
 }
 
+// ── The transparent external event set (Echo clone class) ─────────────
+//
+// Several replay scans restate the set that `is_transparent_external_event`
+// names. These tests pin that set, and the scans that do not have their own
+// characterization test above.
+
+/// Builds a fresh `ExternalSignalRequested` + `ExternalSignalDelivered`
+/// pair. It mirrors `external_cancel_triplet` for issue #492's signal family.
+fn external_signal_triplet() -> (ExecutionId, WorkflowEvent, WorkflowEvent) {
+    let signal_id = ExternalSignalId::new();
+    let target = ExecutionId::new();
+    let requested = WorkflowEvent::ExternalSignalRequested {
+        signal_id,
+        target: crate::types::ExternalTarget::ExecutionId(target),
+        signal_name: "poke".into(),
+        payload: serde_json::json!({"n": 1}),
+        idempotency_key: None,
+    };
+    let delivered = WorkflowEvent::ExternalSignalDelivered { signal_id };
+    (target, requested, delivered)
+}
+
+/// Builds one event of each transparent family, in a fixed order.
+fn every_transparent_family() -> (
+    crate::types::ExternalTarget,
+    ExecutionId,
+    ExecutionId,
+    Vec<WorkflowEvent>,
+) {
+    let (signal_target, signal_requested, signal_delivered) = external_signal_triplet();
+    let (_, cancel_target, cancel_requested, cancel_delivered) = external_cancel_triplet();
+    let (_, await_target, await_requested, await_resolved) = external_await_triplet();
+    let events = vec![
+        WorkflowEvent::SignalReceived {
+            signal_name: "nudge".into(),
+            payload: serde_json::json!({"k": 1}),
+        },
+        signal_requested,
+        signal_delivered,
+        cancel_requested,
+        cancel_delivered,
+        await_requested,
+        await_resolved,
+    ];
+    (cancel_target, await_target, signal_target, events)
+}
+
+#[test]
+fn the_transparent_external_event_set_is_signals_and_the_external_families() {
+    let (signal_target, signal_requested, signal_delivered) = external_signal_triplet();
+    let signal_id = match &signal_requested {
+        WorkflowEvent::ExternalSignalRequested { signal_id, .. } => *signal_id,
+        _ => unreachable!("the helper builds a request"),
+    };
+    let (cancel_id, _, cancel_requested, cancel_delivered) = external_cancel_triplet();
+    let (await_id, await_target, await_requested, await_resolved) = external_await_triplet();
+    let inside = [
+        WorkflowEvent::SignalReceived {
+            signal_name: "nudge".into(),
+            payload: Value::Null,
+        },
+        signal_requested,
+        signal_delivered,
+        WorkflowEvent::ExternalSignalFailed {
+            signal_id,
+            reason_code: "gone".into(),
+        },
+        cancel_requested,
+        cancel_delivered,
+        WorkflowEvent::ExternalCancelFailed {
+            cancel_id,
+            reason_code: "gone".into(),
+        },
+        await_requested,
+        await_resolved,
+        WorkflowEvent::ExternalAwaitFailed {
+            await_id,
+            reason_code: "gone".into(),
+            message: None,
+            error_type: None,
+            details: None,
+            non_retryable: None,
+        },
+    ];
+    for event in &inside {
+        assert!(
+            HistoryMatcher::is_transparent_external_event(event),
+            "{event:?} must be transparent"
+        );
+    }
+    let outside = [
+        WorkflowEvent::TimerStarted {
+            timer_id: TimerId::new("t"),
+            duration_secs: 1,
+        },
+        WorkflowEvent::TimerFired {
+            timer_id: TimerId::new("t"),
+        },
+        WorkflowEvent::TimerCancelled {
+            timer_id: TimerId::new("t"),
+        },
+        child_started_event(signal_target),
+        WorkflowEvent::ChildWorkflowSpawnedDetached {
+            child_id: await_target,
+            workflow_name: "monitor".into(),
+            input: Value::Null,
+            parent_close_policy: ParentClosePolicy::Abandon,
+        },
+        WorkflowEvent::ActivityCompleted {
+            activity_id: ActivityExecId::new(),
+            output: Value::Null,
+        },
+        update_done(UpdateId::new(), 1),
+    ];
+    for event in &outside {
+        assert!(
+            !HistoryMatcher::is_transparent_external_event(event),
+            "{event:?} must not be transparent"
+        );
+    }
+}
+
+#[test]
+fn timer_cancel_scan_crosses_every_transparent_family() {
+    let (cancel_target, await_target, _, family) = every_transparent_family();
+    let mut events = vec![WorkflowEvent::TimerStarted {
+        timer_id: TimerId::new("other"),
+        duration_secs: 60,
+    }];
+    events.extend(family);
+    events.push(WorkflowEvent::TimerCancelled {
+        timer_id: TimerId::new("idle"),
+    });
+    let mut matcher = HistoryMatcher::new(events);
+    assert_eq!(
+        matcher.match_timer_cancel("idle"),
+        HistoryMatch::Matched {
+            output: Value::Null
+        }
+    );
+    assert_eq!(
+        matcher.match_external_cancel(&cancel_target),
+        HistoryMatch::Matched {
+            output: Value::Null
+        }
+    );
+    assert_eq!(
+        matcher.match_external_await(await_target),
+        HistoryMatch::Matched {
+            output: serde_json::json!({"done": true})
+        }
+    );
+}
+
+#[test]
+fn timer_fire_scan_crosses_every_transparent_family() {
+    let (cancel_target, await_target, _, family) = every_transparent_family();
+    let mut events = vec![WorkflowEvent::TimerStarted {
+        timer_id: TimerId::new("other"),
+        duration_secs: 60,
+    }];
+    events.extend(family);
+    events.push(WorkflowEvent::TimerFired {
+        timer_id: TimerId::new("idle"),
+    });
+    let mut matcher = HistoryMatcher::new(events);
+    assert_eq!(matcher.match_timer_or_cancel("idle"), TimerFireMatch::Fired);
+    assert_eq!(
+        matcher.match_external_cancel(&cancel_target),
+        HistoryMatch::Matched {
+            output: Value::Null
+        }
+    );
+    assert_eq!(
+        matcher.match_external_await(await_target),
+        HistoryMatch::Matched {
+            output: serde_json::json!({"done": true})
+        }
+    );
+}
+
+#[test]
+fn child_start_peek_skips_every_transparent_family() {
+    let timer_id = child_timer_id();
+    let (_, _, _, family) = every_transparent_family();
+    let mut events = family.clone();
+    events.push(child_started_event(ExecutionId::new()));
+    events.extend(family);
+    events.push(WorkflowEvent::TimerStarted {
+        timer_id: timer_id.clone(),
+        duration_secs: 300,
+    });
+    let matcher = HistoryMatcher::new(events);
+    assert!(matcher.peek_child_start_at_cursor(timer_id.as_str()));
+    assert!(!matcher.peek_child_start_at_cursor("__child_timeout:2:other"));
+}
+
+#[test]
+fn child_start_peek_stops_at_a_structural_event() {
+    let timer_id = child_timer_id();
+    let events = vec![
+        WorkflowEvent::MarkerRecorded {
+            name: "m".into(),
+            details: Value::Null,
+        },
+        child_started_event(ExecutionId::new()),
+        WorkflowEvent::TimerStarted {
+            timer_id: timer_id.clone(),
+            duration_secs: 300,
+        },
+    ];
+    let matcher = HistoryMatcher::new(events);
+    assert!(!matcher.peek_child_start_at_cursor(timer_id.as_str()));
+}
+
 // ── End-of-cycle command drift check (issue #1791) ────────────────────
 
 fn scheduled(name: &str) -> WorkflowEvent {
