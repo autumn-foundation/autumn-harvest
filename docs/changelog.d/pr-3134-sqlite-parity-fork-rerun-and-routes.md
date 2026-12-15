@@ -227,3 +227,16 @@ the shared core body, and the plugin accepts
 not move an over-threshold payload out of line, so the offload threshold
 has no effect. Tests: `payload_store` and `payload_orphans` in the SQLite
 suite, and the driver tests of the SQLite plugin.
+
+**Sanctioned guard and PII erasure on SQLite (issue #2945).** The SQLite
+append-only guard now keeps the Postgres rules. Only `event_json` changes,
+and only while a sanctioned writer holds a row in
+`harvest_event_rewrite_sanction`. The `type` key and every other column
+stay fixed, and an update that changes nothing passes. Each open deletes a
+sanction row that a crash left. `SqliteRuntime::erase_workflow_payloads`
+erases a terminal run and its terminal children with the Postgres gate,
+texts and `EraseOutcome`. A legal hold refuses the target and skips a held
+child. The shared `EraseGate` in the core holds the gate decision. The
+SQLite plugin serves `POST /workflows/{id}/erase-payloads`. Tests:
+`append_only_guard` and `erasure` in the SQLite suite, and `erase_parity`
+in the SQLite plugin suite.

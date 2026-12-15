@@ -281,7 +281,8 @@ pub(crate) use timeline_logs::{
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use triage::{
-    SetLegalHoldRequest, TriageWorkflowRequest, TriageWorkflowResponse, triage_diff_summary,
+    EraseWorkflowPayloadsRequest, SetLegalHoldRequest, TriageWorkflowRequest,
+    TriageWorkflowResponse, triage_diff_summary,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use update_with_start::UPDATE_ID_NAMESPACE;

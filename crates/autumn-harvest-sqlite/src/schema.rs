@@ -71,9 +71,9 @@
 //! - `harvest_batch_jobs` — the batch operations. One row per job, with its
 //!   progress, as on Postgres. See [`batch`](crate::batch).
 //!
-//! Two triggers keep `harvest_events` append-only (issue #2031). They refuse
-//! every `UPDATE`, and an `INSERT` over a stored `(exec_id, seq)`. See
-//! [`APPEND_ONLY_GUARD`].
+//! Two triggers keep `harvest_events` append-only (issue #2031). One refuses
+//! each `UPDATE` that a sanctioned writer does not make. The other refuses an
+//! `INSERT` over a stored `(exec_id, seq)`. See [`APPEND_ONLY_GUARD`].
 
 /// The DDL of the agent cost ledger (issue #2275).
 ///
@@ -852,19 +852,48 @@ CREATE INDEX IF NOT EXISTS idx_harvest_admission_gates_open
 /// the Postgres trigger of issue #1817.
 ///
 /// Replay reads the log back in order, so a rewritten event changes what a
-/// past run means. This backend has no sanctioned rewrite, so the guard
-/// refuses every `UPDATE`. `INSERT OR REPLACE` deletes the old row and fires
-/// no `UPDATE` trigger. So a second trigger refuses an `INSERT` over a stored
-/// key. `DELETE` stays open, because retention needs it.
+/// past run means. The guard keeps the Postgres rules for each updated row:
 ///
-/// [`SqliteRuntime::open`](crate::SqliteRuntime::open) applies it after
-/// [`SCHEMA`]. Both statements are idempotent, so an older file gains the
-/// guard on its next open.
+/// - `event_json` changes only under a sanction. A sanction is a row in
+///   `harvest_event_rewrite_sanction` with the value of a sanctioned writer.
+/// - The `type` key inside `event_json` never changes.
+/// - No other column changes, the `rowid` included.
+///
+/// A `SQLite` trigger cannot compare whole rows. So a new column of
+/// `harvest_events` needs its own term in the first check.
+///
+/// A writer adds its sanction row inside its write transaction and deletes
+/// it before the commit. Another connection never sees an uncommitted row.
+/// [`SqliteRuntime::open`](crate::SqliteRuntime::open) deletes a row that a
+/// crash left, so a leaked row cannot open the guard.
+///
+/// `INSERT OR REPLACE` deletes the old row and fires no `UPDATE` trigger. So
+/// a second trigger refuses an `INSERT` over a stored key. `DELETE` stays
+/// open, because retention needs it.
+///
+/// The open applies the guard after [`SCHEMA`]. Each statement is
+/// idempotent, so an older file gains the guard on its next open. The guard
+/// of an older file refused every `UPDATE` under another trigger name. The
+/// open drops that trigger.
 pub const APPEND_ONLY_GUARD: &str = r"
-CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_upd
+CREATE TABLE IF NOT EXISTS harvest_event_rewrite_sanction (
+    rewrite TEXT NOT NULL
+);
+DROP TRIGGER IF EXISTS harvest_events_append_only_upd;
+CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_guard
     BEFORE UPDATE ON harvest_events
 BEGIN
-    SELECT RAISE(ABORT, 'harvest_events is append-only (issue #2031)');
+    SELECT RAISE(ABORT, 'harvest_events is append-only: the update changes a column other than event_json')
+     WHERE NEW.rowid IS NOT OLD.rowid
+        OR NEW.exec_id IS NOT OLD.exec_id
+        OR NEW.seq IS NOT OLD.seq
+        OR NEW.recorded_at IS NOT OLD.recorded_at;
+    SELECT RAISE(ABORT, 'harvest_events is append-only: the update changes the event type')
+     WHERE json_extract(NEW.event_json, '$.type') IS NOT json_extract(OLD.event_json, '$.type');
+    SELECT RAISE(ABORT, 'harvest_events is append-only: the update rewrites event_json without a sanction')
+     WHERE NEW.event_json IS NOT OLD.event_json
+       AND NOT EXISTS (SELECT 1 FROM harvest_event_rewrite_sanction
+                       WHERE rewrite IN ('erase', 'codec_rotation'));
 END;
 CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_ins
     BEFORE INSERT ON harvest_events
@@ -875,8 +904,9 @@ BEGIN
 END;
 ";
 
-/// Drop both triggers of [`APPEND_ONLY_GUARD`].
+/// Drop both triggers of [`APPEND_ONLY_GUARD`]. The sanction table stays.
 pub const DROP_APPEND_ONLY_GUARD: &str = "\
+    DROP TRIGGER IF EXISTS harvest_events_append_only_guard; \
     DROP TRIGGER IF EXISTS harvest_events_append_only_upd; \
     DROP TRIGGER IF EXISTS harvest_events_append_only_ins;";
 

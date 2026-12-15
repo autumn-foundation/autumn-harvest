@@ -430,6 +430,11 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         SqliteError::ActivityTaskConflict(_) => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::CONFLICT)
         }
+        // Postgres answers an erase refusal with the bare `Config` text and
+        // status `409`.
+        SqliteError::EraseRefused(text) => {
+            AutumnError::bad_request_msg(text).with_status(StatusCode::CONFLICT)
+        }
         // A paused DAG schedule or a full run limit is a `409` on Postgres.
         SqliteError::AlreadyExists { .. }
         | SqliteError::WorkflowNotRunning { .. }

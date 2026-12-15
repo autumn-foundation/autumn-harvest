@@ -251,6 +251,90 @@ pub fn execution_input_is_erased(input: &Value) -> bool {
     is_tombstone(input)
 }
 
+// ── Gate ──────────────────────────────────────────────────────────────────────
+
+/// The state and the legal hold of one run, as an erasure reads them.
+///
+/// Each backend reads these columns inside its erase transaction. This type
+/// then makes the gate decision, so the backends give the same refusal text
+/// and the same skip reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseGate {
+    /// The state of the run.
+    pub state: String,
+    /// When the legal hold was placed. `None` = no hold.
+    pub legal_hold_set_at: Option<jiff::Timestamp>,
+    /// When the legal hold expires. `None` = no expiry.
+    pub legal_hold_until: Option<jiff::Timestamp>,
+    /// The recorded reason of the hold.
+    pub legal_hold_reason: Option<String>,
+}
+
+impl EraseGate {
+    /// The refusal text of an erasure that targets this run, or `None` when
+    /// the erasure can go on.
+    ///
+    /// A run that is not terminal is refused first. A run under a hold that
+    /// is active at `now` is refused next. The text is the text of the
+    /// `Config` error, which the API answers with `409`.
+    #[must_use]
+    pub fn refusal(
+        &self,
+        exec_id: &impl std::fmt::Display,
+        now: jiff::Timestamp,
+    ) -> Option<String> {
+        let state = &self.state;
+        if !is_terminal_state(state) {
+            return Some(format!(
+                "workflow execution {exec_id} is not in a terminal state \
+                 (current state: {state}); payload erasure is only permitted \
+                 for terminal executions"
+            ));
+        }
+        self.hold_reason(now).map(|reason| {
+            format!(
+                "workflow execution {exec_id} is under legal hold \
+                 (reason: {reason}); payload erasure rejected until the hold \
+                 is released"
+            )
+        })
+    }
+
+    /// The skip of this run as a child of a cascade, or `None` when the
+    /// cascade erases it.
+    ///
+    /// A child that is not terminal is a skip with no reason. A child under
+    /// an active hold is a skip that names the hold, not a failure.
+    #[must_use]
+    pub fn child_skip(
+        &self,
+        exec_id: &impl std::fmt::Display,
+        now: jiff::Timestamp,
+    ) -> Option<SkippedChild> {
+        let reason = if is_terminal_state(&self.state) {
+            Some(format!("legal hold ({})", self.hold_reason(now)?))
+        } else {
+            None
+        };
+        Some(SkippedChild {
+            execution_id: exec_id.to_string(),
+            state: self.state.clone(),
+            reason,
+        })
+    }
+
+    /// The reason of a hold that is active at `now`. A hold with no
+    /// recorded reason reads `no reason recorded`.
+    fn hold_reason(&self, now: jiff::Timestamp) -> Option<&str> {
+        crate::retention::legal_hold_active(self.legal_hold_set_at, self.legal_hold_until, now)
+            .then(|| {
+                self.legal_hold_reason
+                    .as_deref()
+                    .unwrap_or("no reason recorded")
+            })
+    }
+}
+
 // ── Outcome types ─────────────────────────────────────────────────────────────
 
 /// A child execution skipped during cascade erasure.

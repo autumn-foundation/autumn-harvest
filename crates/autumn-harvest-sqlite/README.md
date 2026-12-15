@@ -185,8 +185,10 @@ A complete, runnable version is in
   `purge_terminal(older_than)`
   removes old terminal runs and keeps live ones. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue
-  #1817. This backend has no sanctioned rewriter, so they refuse every
-  `UPDATE` and an `INSERT OR REPLACE`.
+  #1817. They refuse each `UPDATE` that no sanctioned writer makes, and an
+  `INSERT OR REPLACE`. `erase_workflow_payloads` is the sanctioned writer.
+  It tombstones the payloads of a terminal run, as the Postgres erasure
+  does, and refuses a run under an active legal hold.
 
 ## Gaps
 

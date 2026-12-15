@@ -264,11 +264,11 @@ pub(super) async fn annotate_workflow_handler(
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
-pub(super) struct EraseWorkflowPayloadsRequest {
+pub struct EraseWorkflowPayloadsRequest {
     /// Optional operator-supplied reason for the erasure (e.g. "GDPR Art. 17
     /// right-to-erasure request for subject ID 12345"). Included in the audit
     /// trail. Truncated to 500 characters at the API boundary.
-    reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// `POST /workflows/{id}/erase-payloads` — tombstone all payload-bearing

@@ -778,6 +778,15 @@ the orphaned blobs. This backend offloads no other payload by size, so
 the offload threshold has no effect here
 ([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
 
+### Payload erasure
+
+`POST /workflows/{id}/erase-payloads` keeps the Postgres body, status codes
+and audit row. It needs harvest admin. It tombstones the payloads of a
+terminal run and of its terminal children, and answers the Postgres
+`EraseOutcome`. A run that is not terminal, or that is under an active legal
+hold, answers `409` with the Postgres text. A held child is a skip in the
+answer. A file has one residence, so the answer lists no prior residence.
+
 ### Update-with-start
 
 `POST /workflows/{workflow_name}/update-with-start` takes the Postgres body

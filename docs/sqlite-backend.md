@@ -1324,14 +1324,32 @@ tags and the hold, and a listing filters on `owner`, `severity` and an
 active hold.
 
 **The append-only guard.** Two triggers keep `harvest_events` append-only, as
-the Postgres trigger of issue #1817 does. One refuses every `UPDATE`. The
-other refuses an `INSERT` over a stored `(exec_id, seq)`, so
-`INSERT OR REPLACE` cannot rewrite an event. `DELETE` stays open for
-retention. This backend has no erase and no codec rotation, so no writer has a
-sanction. The schema creates both triggers on every open, so an older file
-gains the guard. A test fixture that must damage an event calls
+the Postgres trigger of issue #1817 does. The first keeps the Postgres rules
+for each `UPDATE`. Only `event_json` changes, and only while a sanctioned
+writer holds a row in `harvest_event_rewrite_sanction`. The `type` key never
+changes, and no other column changes. The erasure is the one writer that
+holds a sanction. The second trigger refuses an `INSERT` over a stored
+`(exec_id, seq)`, so `INSERT OR REPLACE` cannot rewrite an event. `DELETE`
+stays open for retention. A writer adds its sanction row in its transaction
+and deletes it before the commit. Each open deletes a row that a crash left.
+The schema creates both triggers on every open, so an older file gains the
+guard. A test fixture that must damage an event calls
 `autumn_harvest_sqlite::append_only::with_guard_off`. Production code must
 not call it.
+
+**PII erasure.** `SqliteRuntime::erase_workflow_payloads` erases a terminal
+run, as the Postgres `erase_workflow_payloads` does. It tombstones each
+payload field of the stored events, and keeps the event type, the order and
+the count. It tombstones the payload columns of the run row, the signals and
+the entity state snapshot that the run wrote last. It deletes the log lines
+and the cost ledger rows. It also tombstones the activity inputs of the task
+rows and the outputs of the attempt rows, which Postgres does not keep. A run
+that is not terminal, or that is under an active legal hold, is refused with
+the Postgres text. The cascade erases each terminal child. A child that is not
+terminal, or under an active hold, is a skip, not a failure. One transaction
+holds every gate read and every scrub. `POST /workflows/{id}/erase-payloads`
+serves it on the plugin. The erasure hooks of the core take a Postgres
+connection, so this backend runs none.
 
 ---
 
@@ -1750,8 +1768,9 @@ codec. A copied event keeps its stored bytes.
 `timed_history` and `stored_replay_input` return each envelope as the file
 holds it, as the Postgres operator reads do.
 
-The run columns hold plain values. `encode_payload_columns`, erasure and
-key rotation are not ported yet. See
+The run columns hold plain values. `encode_payload_columns` and key
+rotation are not ported yet. An erasure replaces an envelope with the
+tombstone as a whole, so it needs no key. See
 [Gaps and follow-ups](#12-gaps-and-follow-ups).
 
 ### Payload store and the fan-out result writer
@@ -2271,7 +2290,7 @@ implementation does not ship. The silent gaps follow the list.
   #2949.
 - The management routes that answer `501`: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
-  column encoding, erasure and key rotation: #2945.
+  column encoding and key rotation: #2945.
 - The SLA scanner and the observability options: #2946.
 - Tenants, workflow audit rows and the agent options: #2947.
 - Queues, several workers and several processes on one database,

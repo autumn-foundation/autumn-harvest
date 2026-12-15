@@ -157,6 +157,14 @@ pub enum SqliteError {
     #[error("{0}")]
     Rerun(String),
 
+    /// An erasure refused its target run.
+    ///
+    /// The run is not terminal, or it is under an active legal hold. The
+    /// text is the text of the Postgres `HarvestError::Config`, and the
+    /// management API answers `409`. The refusal writes nothing.
+    #[error("invalid configuration: {0}")]
+    EraseRefused(String),
+
     /// A batch request that Postgres refuses with `400`.
     ///
     /// The text is the Postgres text, such as the refusal of an empty filter

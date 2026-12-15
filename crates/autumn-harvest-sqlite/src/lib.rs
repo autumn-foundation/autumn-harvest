@@ -907,8 +907,14 @@
 //! appends an event.
 //!
 //! Two triggers keep `harvest_events` append-only, as the Postgres trigger of
-//! issue #1817 does. They refuse every `UPDATE`, and an `INSERT OR REPLACE`
-//! of a stored event. `DELETE` stays open for retention.
+//! issue #1817 does. They refuse each `UPDATE` that no sanctioned writer
+//! makes, and an `INSERT OR REPLACE` of a stored event. `DELETE` stays open
+//! for retention.
+//!
+//! [`SqliteRuntime::erase_workflow_payloads`] is the sanctioned writer. It
+//! tombstones the payloads of a terminal run and of its terminal children,
+//! as the Postgres erasure does. A run under an active legal hold is
+//! refused.
 //!
 //! # The agent cost ledger (issue #2275)
 //!
@@ -953,6 +959,7 @@ mod composition;
 mod dispatch;
 mod dispatch_pause;
 mod entity_state;
+mod erase;
 mod error;
 mod external_task;
 pub mod fleet_epoch;
