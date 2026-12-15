@@ -103,6 +103,9 @@ mod triage_parity;
 #[path = "sqlite_plugin/admin_read_parity.rs"]
 mod admin_read_parity;
 
+#[path = "sqlite_plugin/version_read_parity.rs"]
+mod version_read_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
