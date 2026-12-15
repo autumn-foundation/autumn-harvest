@@ -147,3 +147,17 @@ Postgres. An old file gets the column on open. Tests:
 `a_new_baseline_wakes_a_retry_the_rate_limit_holds` and
 `a_pacing_change_leaves_a_retry_in_its_backoff` in `circuit_rate_parity`,
 with the Postgres twins in `pacing_override_integration`.
+
+**Each SQLite entry point refuses a very deep payload without recursion.**
+A `serde_json::Value` drops, clones, checks and serializes by recursion, so
+an embedder value of 100,000 levels aborted the process. Each public
+`SqliteRuntime` entry point now checks the depth cap first and drops a
+refused value without recursion: the start paths with their memo and search
+attributes, the signal paths, signal-with-start and update-with-start,
+also on an attach or a keyed retry, update, query args, the DAG conf, an
+external completion, a batch start item, a batch job filter and a schedule
+override input. An activity or local activity result past the cap becomes
+the `PayloadTooDeep` failure as soon as the body returns, as on Postgres.
+The depth error now comes before the other refusals of a call. The shared
+helpers are `capped`, `capped_pair` and `capped_start` in
+`runtime/checks.rs`. Tests: `ingress_depth` in the SQLite suite.

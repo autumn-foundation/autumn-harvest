@@ -16,7 +16,6 @@
 //!
 //! [`RERUNNABLE_SOURCE_STATES`]: autumn_harvest::rerun_plan::RERUNNABLE_SOURCE_STATES
 
-use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, within_cap};
 use autumn_harvest::rerun_plan::{
     DIVERGENCE_SEARCH_ATTRS, RerunOutcome, erased_input_refusal, key_holder_refusal,
     retry_successor_refusal, schedule_seal_refusal, state_refusal,
@@ -31,7 +30,7 @@ use crate::store;
 
 use super::SqliteRuntime;
 use super::admission::AdmissionPolicy;
-use super::checks::check_input_cap;
+use super::checks::{capped, check_input_cap};
 use super::run_rows::{RunFields, successor_config};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
@@ -163,12 +162,7 @@ impl SqliteRuntime {
         // The clone and the checks below recurse over the input. So a deep
         // override is refused first, and it drops without recursion.
         let input_override = input_override
-            .map(|input| {
-                within_cap(input).ok_or(SqliteError::PayloadTooDeep {
-                    kind: "workflow_input",
-                    cap_depth: MAX_PAYLOAD_DEPTH,
-                })
-            })
+            .map(|input| capped("workflow_input", input))
             .transpose()?;
         if workflow_id_override
             .as_deref()

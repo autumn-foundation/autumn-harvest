@@ -9,7 +9,7 @@ use crate::{schedule, store};
 
 use super::SqliteRuntime;
 use super::admission::{self, SlotGate};
-use super::checks::check_input_cap;
+use super::checks::{check_depth, check_input_cap};
 use super::run_rows::RunFields;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
@@ -154,6 +154,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::Unsupported`]: `patch` sets `queue_name`, or the code
     ///   value has a field that this backend cannot honor. The message names
     ///   the field. Nothing is written.
+    /// - [`SqliteError::PayloadTooDeep`]: `patch.input` nests past the depth
+    ///   cap. This check comes first, and nothing is written.
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
     /// - [`SqliteError::InvalidSchedule`]: the merged value does not validate,
     ///   or the row predates issue #2390 and has no code value yet. Nothing is
@@ -167,6 +169,10 @@ impl SqliteRuntime {
         actor: &str,
         reason: Option<&str>,
     ) -> SqliteResult<WorkflowSchedule> {
+        // The merge clones the input, and each fired run stores it.
+        if let Some(input) = &patch.input {
+            check_depth("workflow_input", input)?;
+        }
         let now = (self.now_fn)().as_millisecond();
         schedule::set_override(&self.conn, workflow_name, patch, actor, reason, now)
     }

@@ -27,8 +27,8 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
 use autumn_harvest::{HarvestError, UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    ActivitySpec, BatchStartReport, BatchStartRequest, ExternalActivityToken, RunState,
-    SignalWithStart, SqliteError, SqliteRuntime, StartOptions, UpdateWithStart,
+    ActivitySpec, BatchStartReport, BatchStartRequest, ExecutionFilter, ExternalActivityToken,
+    RunState, SignalWithStart, SqliteError, SqliteRuntime, StartOptions, UpdateWithStart,
 };
 use serde_json::{Value, json};
 
@@ -63,6 +63,12 @@ fn assert_too_deep<T: std::fmt::Debug>(result: Result<T, SqliteError>, kind: &st
         Err(SqliteError::PayloadTooDeep { kind: got, .. }) => assert_eq!(got, kind),
         other => panic!("expected PayloadTooDeep for {kind}, got {other:?}"),
     }
+}
+
+/// Assert that no call above stored a run.
+fn assert_no_runs(rt: &SqliteRuntime) {
+    let page = rt.list_executions(&ExecutionFilter::default()).unwrap();
+    assert_eq!(page.executions.len(), 0, "a refused call stores no run");
 }
 
 // ── Workflows ────────────────────────────────────────────────────────────────
@@ -206,12 +212,7 @@ async fn each_start_refuses_a_deep_input() {
         rt.start_workflow_undeferred("missing", deep(), StartOptions::new()),
         "workflow_input",
     );
-    assert!(
-        rt.list_executions(&Default::default())
-            .unwrap()
-            .executions
-            .is_empty()
-    );
+    assert_no_runs(&rt);
 }
 
 #[tokio::test]
@@ -479,12 +480,7 @@ async fn a_batch_start_rejects_a_deep_item() {
             assert!(error.contains("nests more than"), "{error}");
         }
     }
-    assert!(
-        rt.list_executions(&Default::default())
-            .unwrap()
-            .executions
-            .is_empty()
-    );
+    assert_no_runs(&rt);
 }
 
 #[tokio::test]

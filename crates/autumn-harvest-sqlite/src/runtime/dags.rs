@@ -18,7 +18,7 @@ use crate::schedule::StoredCode;
 use crate::{ExecutionId, schedule, store};
 
 use super::SqliteRuntime;
-use super::checks::check_input_cap;
+use super::checks::{capped, check_input_cap};
 use super::run_rows::RunFields;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
@@ -114,6 +114,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::DagTriggerRejected`]: the schedule is paused, or at
     ///   its run limit.
     /// - [`SqliteError::PayloadTooLarge`]: `conf` is over the input cap.
+    /// - [`SqliteError::PayloadTooDeep`]: `conf` nests past the depth cap.
+    ///   This check comes first.
     /// - [`SqliteError::AdmissionBlocked`]: an admission gate matches the
     ///   DAG.
     /// - [`SqliteError::Sqlite`]: the write fails.
@@ -122,6 +124,9 @@ impl SqliteRuntime {
         dag_name: &str,
         conf: Option<Value>,
     ) -> SqliteResult<ExecutionId> {
+        let conf = conf
+            .map(|conf| capped("workflow_input", conf))
+            .transpose()?;
         if !self.dags.contains_key(dag_name) {
             return Err(SqliteError::UnknownDag(dag_name.to_string()));
         }

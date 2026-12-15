@@ -7,6 +7,7 @@ use crate::error::SqliteResult;
 use crate::query::QueryReplay;
 
 use super::SqliteRuntime;
+use super::checks::capped;
 
 impl SqliteRuntime {
     /// Run the query `name` on `exec` with `args`, and return its answer
@@ -42,6 +43,8 @@ impl SqliteRuntime {
     ///
     /// The future resolves to an error in these cases:
     ///
+    /// - [`SqliteError::PayloadTooDeep`](crate::SqliteError::PayloadTooDeep): `args` nests past
+    ///   [`MAX_PAYLOAD_DEPTH`](crate::MAX_PAYLOAD_DEPTH). This check comes first.
     /// - [`SqliteError::ExecutionNotFound`](crate::SqliteError::ExecutionNotFound): the id is unknown.
     /// - [`SqliteError::UnknownWorkflow`](crate::SqliteError::UnknownWorkflow): the workflow is not registered.
     /// - [`SqliteError::QueryNotFound`](crate::SqliteError::QueryNotFound): the replay registers no handler
@@ -61,6 +64,7 @@ impl SqliteRuntime {
         name: &str,
         args: Value,
     ) -> impl std::future::Future<Output = SqliteResult<Value>> + Send + 'static {
+        let args = capped("query_args", args);
         let loaded = QueryReplay::load(
             &self.conn,
             &self.workflows,
@@ -71,7 +75,10 @@ impl SqliteRuntime {
         );
         let name = name.to_string();
         let timeout = self.query_timeout;
-        async move { loaded?.run(name, args, timeout).await }
+        async move {
+            let args = args?;
+            loaded?.run(name, args, timeout).await
+        }
     }
 
     /// List the query handler names of `exec`, sorted.

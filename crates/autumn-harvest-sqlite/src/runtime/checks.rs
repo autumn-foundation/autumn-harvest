@@ -1,25 +1,127 @@
 //! Payload, signal and key checks.
 
 use autumn_harvest::builder::DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES;
-use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, nests_past_cap};
+use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, nests_past_cap, within_cap};
 use autumn_harvest::{ExecutionId, SignalHandlerInfo};
 use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::outcome::StartOptions;
 use crate::error::{SqliteError, SqliteResult};
 use crate::store;
+
+/// The refusal of a payload of `kind` that nests past [`MAX_PAYLOAD_DEPTH`].
+pub(super) const fn too_deep(kind: &'static str) -> SqliteError {
+    SqliteError::PayloadTooDeep {
+        kind,
+        cap_depth: MAX_PAYLOAD_DEPTH,
+    }
+}
 
 /// Returns `Ok` only when `value` nests at most [`MAX_PAYLOAD_DEPTH`] levels.
 /// `kind` names the ingress boundary in the error.
 pub(super) fn check_depth(kind: &'static str, value: &Value) -> SqliteResult<()> {
     if nests_past_cap(value) {
-        return Err(SqliteError::PayloadTooDeep {
-            kind,
-            cap_depth: MAX_PAYLOAD_DEPTH,
-        });
+        return Err(too_deep(kind));
     }
     Ok(())
+}
+
+/// `value` when it nests at most [`MAX_PAYLOAD_DEPTH`] levels. Otherwise the
+/// value drops without recursion, and the call refuses it as `kind`.
+///
+/// A `Value` drops, clones, checks and serializes by recursion. A caller value
+/// of many thousand levels overflows the stack in each of them. So each entry
+/// point calls this function on an owned caller value before any other code.
+pub(super) fn capped(kind: &'static str, value: Value) -> SqliteResult<Value> {
+    within_cap(value).ok_or_else(|| too_deep(kind))
+}
+
+/// Caller payloads that can drop without deep recursion.
+pub(super) trait Payloads {
+    /// Drop each payload. A payload past the cap drops without recursion.
+    fn dispose(self);
+}
+
+impl Payloads for Value {
+    fn dispose(self) {
+        drop(within_cap(self));
+    }
+}
+
+impl<T: Payloads> Payloads for Option<T> {
+    fn dispose(self) {
+        if let Some(payload) = self {
+            payload.dispose();
+        }
+    }
+}
+
+impl Payloads for StartOptions {
+    fn dispose(self) {
+        self.memo.dispose();
+        for (_, value) in self.search_attributes {
+            value.dispose();
+        }
+    }
+}
+
+impl<A: Payloads, B: Payloads> Payloads for (A, B) {
+    fn dispose(self) {
+        self.0.dispose();
+        self.1.dispose();
+    }
+}
+
+/// `payloads` when `check` passes. Otherwise each payload drops without
+/// recursion, and the call returns the error of `check`.
+///
+/// A call that owns more than one payload uses it. A refusal of one payload
+/// must not drop another one by recursion.
+fn checked<T: Payloads>(
+    payloads: T,
+    check: impl FnOnce(&T) -> SqliteResult<()>,
+) -> SqliteResult<T> {
+    match check(&payloads) {
+        Ok(()) => Ok(payloads),
+        Err(error) => {
+            payloads.dispose();
+            Err(error)
+        }
+    }
+}
+
+/// The two payloads of one call, when neither nests past the cap. Otherwise
+/// both drop without recursion. Each pair is a kind and its payload.
+pub(super) fn capped_pair(
+    (first_kind, first): (&'static str, Value),
+    (second_kind, second): (&'static str, Value),
+) -> SqliteResult<(Value, Value)> {
+    checked((first, second), |(first, second)| {
+        check_depth(first_kind, first)?;
+        check_depth(second_kind, second)
+    })
+}
+
+/// The input and the options of a start, when no payload nests past the cap.
+/// Otherwise each payload drops without recursion.
+///
+/// The other start checks keep their order. They run after this call.
+pub(super) fn capped_start(
+    input: Value,
+    options: StartOptions,
+) -> SqliteResult<(Value, StartOptions)> {
+    checked((input, options), |(input, options)| {
+        check_depth("workflow_input", input)?;
+        if let Some(memo) = &options.memo {
+            check_depth("memo", memo)?;
+        }
+        options
+            .search_attributes
+            .values()
+            .try_for_each(|value| check_depth("search_attribute", value))
+    })
 }
 
 /// Returns `Ok` only when `input` fits the workflow-input cap `cap`.
@@ -71,10 +173,8 @@ pub(super) fn signal_key<'a>(
     idempotency_key: Option<&'a str>,
 ) -> SqliteResult<Option<&'a str>> {
     let key = idempotency_key.filter(|key| !key.is_empty());
-    // The settlement decoder below recurses. Check the depth first.
-    if name.starts_with(autumn_harvest::durable_promise::PROMISE_SIGNAL_PREFIX) {
-        check_depth("signal_payload", payload)?;
-    }
+    // The settlement decoder below recurses. Each caller checks the depth of
+    // `payload` first.
     autumn_harvest::durable_promise::settlement_idempotency_key(name, payload, key)
         .map_err(|e| SqliteError::InvalidSignal(e.to_string()))
 }
@@ -143,8 +243,8 @@ pub(super) fn stage_keyed(
     // size. The Postgres HTTP boundary checks the cap before the state. So
     // an oversized signal to a terminal run differs only in its error kind.
     // Both backends refuse it and stage no row. The size is the
-    // serialized-JSON byte length, as in the core.
-    check_depth("signal_payload", payload)?;
+    // serialized-JSON byte length, as in the core. Each entry point checks the
+    // depth before any other check, with `capped`.
     if DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES > 0 {
         let observed = serde_json::to_string(payload).map_or(0, |s| s.len() as u64);
         if observed > DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES {
