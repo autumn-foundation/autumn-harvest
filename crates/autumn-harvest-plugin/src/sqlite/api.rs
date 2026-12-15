@@ -1423,9 +1423,9 @@ fn signal_error(error: HarvestSqliteError) -> Response {
 /// before the registry check (issue #2972). Only an engine call starts such
 /// a type.
 ///
-/// Each outcome writes the Postgres `workflow.start` row: a failed row for
-/// an unknown type, a DAG, an empty id, a bad reuse policy and each refused
-/// admission, and a succeeded row for each admission.
+/// Each later outcome writes the Postgres `workflow.start` row. An unknown
+/// type, a DAG, an empty id, a bad reuse policy and a refused admission each
+/// write a failed row. Each admission writes a succeeded row.
 pub(super) async fn start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
