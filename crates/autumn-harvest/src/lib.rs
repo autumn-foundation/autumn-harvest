@@ -634,6 +634,8 @@ pub mod time;
 pub mod timeline;
 #[cfg(any(test, feature = "testing"))]
 pub mod trace_export;
+/// The triage patch and its merge rule (issue #759). Shared by both backends.
+pub mod triage_patch;
 pub mod types;
 pub mod update;
 /// Pre-deploy upgrade verdict for each in-flight run (issue #1995).
@@ -811,14 +813,14 @@ pub use execution::{
     ORIGIN_SCHEDULED, PausedWorkflowExecution, RETRY_CHAIN_MAX_DEPTH, RETRY_CHAIN_MAX_REDRIVES,
     ResolvedRun, ResumedWorkflowExecution, ScheduleRunQuery, ScheduleRunRow, ScheduleRunStateCount,
     SignalWithStartOutcome, SignalWithStartParams, StartWorkflowParams, StartedWorkflowExecution,
-    TriageFieldChange, TriageOutcome, TriagePatch, UpdateWithStartOutcome, UpdateWithStartParams,
-    WorkflowCountDimension, WorkflowCountQuery, WorkflowCountRow, WorkflowTypeNonTerminalCount,
-    annotate_workflow_execution, auto_resume_expired_pauses, cancel_live_attempt,
-    cancel_workflow_execution, count_workflow_executions_grouped, list_schedule_runs,
-    non_terminal_counts_by_workflow_name, pause_live_attempt, pause_workflow_execution,
-    redrive_target, resolve_execution_id_by_workflow_id, resolve_live_attempt,
-    resolve_live_attempt_id, resume_live_attempt, resume_workflow_execution,
-    schedule_run_state_summary, select_resolved_run, signal_with_start_workflow_execution,
+    UpdateWithStartOutcome, UpdateWithStartParams, WorkflowCountDimension, WorkflowCountQuery,
+    WorkflowCountRow, WorkflowTypeNonTerminalCount, annotate_workflow_execution,
+    auto_resume_expired_pauses, cancel_live_attempt, cancel_workflow_execution,
+    count_workflow_executions_grouped, list_schedule_runs, non_terminal_counts_by_workflow_name,
+    pause_live_attempt, pause_workflow_execution, redrive_target,
+    resolve_execution_id_by_workflow_id, resolve_live_attempt, resolve_live_attempt_id,
+    resume_live_attempt, resume_workflow_execution, schedule_run_state_summary,
+    select_resolved_run, signal_with_start_workflow_execution,
     signal_with_start_workflow_execution_with_metrics,
     signal_with_start_workflow_execution_with_metrics_and_codecs, start_or_load_workflow_execution,
     start_or_load_workflow_execution_idempotent,
@@ -964,6 +966,7 @@ pub use timeline::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use trace_export::export_chrome_trace;
+pub use triage_patch::{TriageFieldChange, TriageOutcome, TriagePatch};
 pub use types::{
     ActivityExecId, BuildId, DeploymentName, ExecutionId, ExternalActivityToken, ExternalAwaitId,
     ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy, Priority, SessionId,
