@@ -529,3 +529,19 @@ The blob is left for the orphan sweep. Tests:
 `a_schedule_to_close_deadline_that_passes_during_the_upload_times_out` and
 `a_start_to_close_budget_that_the_upload_overruns_times_out` in the SQLite
 `payload_store` suite.
+
+**The audit export runs on SQLite (issue #2947).** The `audit_export_*`
+options of the builder used to be accepted and ignored on SQLite, and the
+four audit export routes answered `501`. Now the token and audit store of
+the control file keeps a cursor and a purge watermark, and stamps each row
+once with its seq and its chain links. A trigger refuses each other change.
+The plugin runs an exporter at the driver tick. It sends the Postgres
+batch, signature and chain, and its retention purge keeps each row that a
+live export still owes. `GET /admin/audit-export` and the redrive,
+decommission and reactivate routes keep the Postgres bodies, status codes
+and audit rows. `HarvestBuilder::audit_export` and
+`HarvestPlugin::audit_export` set the options on both backends. A bad
+webhook, a webhook with no secret and a short chain key fail the SQLite
+build too. The delivery and the chain fold move to backend-neutral core
+modules, so both backends share them. Tests: `audit_export` in the SQLite
+suite and `audit_export_parity` in the SQLite plugin suite.

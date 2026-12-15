@@ -91,6 +91,12 @@ Other knobs:
 | `audit_export_secret(k)` | *(required for a webhook)* | HMAC key for `X-Harvest-Signature`. |
 | `audit_export_sink(s)` | *(none)* | Your own `AuditSink`; takes precedence over the webhook. |
 
+`HarvestBuilder::audit_export(config)` sets every option at once from one
+`AuditExportBuilderConfig`. `HarvestPlugin::audit_export(config)` passes it
+through, on both backends. On SQLite the plugin streams the audit rows of
+the control file as shard `0` (issue #953). See
+[the SQLite backend guide](sqlite-backend.md).
+
 ### Bringing your own sink
 
 `AuditSink` lives in core and has no HTTP dependency, so a Kinesis writer, a
