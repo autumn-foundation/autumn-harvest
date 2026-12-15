@@ -90,6 +90,8 @@ pub struct QuotaUsage {
     pub active_executions: i64,
     /// The history bytes of those runs.
     pub history_bytes: i64,
+    /// The stored dead letters of the key.
+    pub dead_letters: i64,
 }
 
 /// Each held debounce start, by type and key.
@@ -212,6 +214,7 @@ pub fn quota_usage(conn: &Connection) -> SqliteResult<Vec<QuotaUsage>> {
             quota_key: row.get(1)?,
             active_executions: row.get(2)?,
             history_bytes: row.get(3)?,
+            dead_letters: 0,
         })
     })?
     .collect::<Result<_, _>>()
