@@ -678,6 +678,25 @@ async fn a_repeated_idempotency_key_returns_the_first_outcome_on_both_routes() {
     assert_eq!(count_rows(&mut conn, "idem-uws").await, 1);
 }
 
+/// The `harvest_signals` rows of `exec` that carry the idempotency key `key`.
+async fn staged(conn: &mut AsyncPgConnection, exec: ExecutionId, key: &str) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    diesel::sql_query(
+        "SELECT COUNT(*) AS n FROM harvest_signals \
+         WHERE workflow_exec_id = $1 AND idempotency_key = $2",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(key)
+    .get_result::<Count>(conn)
+    .await
+    .expect("count staged signals")
+    .n
+}
+
 /// The `UpdateAdmitted` events of `update_id` over every run of the suite.
 async fn admissions(conn: &mut AsyncPgConnection, update_id: UpdateId) -> i64 {
     #[derive(diesel::QueryableByName)]
@@ -737,6 +756,7 @@ async fn a_keyed_retry_of_another_tenant_is_a_tenant_conflict_on_both_routes() {
             "{tenant:?}"
         );
     }
+    assert_eq!(staged(&mut conn, first.exec_id, "tk").await, 1);
     assert_eq!(count_rows(&mut conn, "tenant-sws").await, 1);
 
     let update_id = UpdateId::new();
