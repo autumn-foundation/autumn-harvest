@@ -844,3 +844,23 @@ async fn the_legacy_flusher_keeps_the_stored_checkpoint_on_a_deep_one() {
     assert_eq!(second.heartbeat_details, Some(json!({ "step": 1 })));
     cancel.cancel();
 }
+
+/// A refused external completion drops its output without recursion. A
+/// `Value` drops by recursion, so an output of 100,000 levels used to overflow
+/// the stack after the refusal. The `SQLite` twin is
+/// `a_deep_external_completion_fails_the_activity` in `ingress_depth`.
+#[tokio::test]
+async fn a_very_deep_external_completion_drops_without_recursion() {
+    let mut run = Run::new().await;
+    let error = autumn_harvest::external_task::complete_externally(
+        &mut run.conn,
+        autumn_harvest::types::ExternalActivityToken::new(),
+        nested(100_000, Value::Null),
+    )
+    .await
+    .expect_err("an unknown token is refused");
+    assert!(
+        matches!(error, autumn_harvest::error::HarvestError::NotFound(_)),
+        "got {error}"
+    );
+}
