@@ -12,6 +12,7 @@ mod calendars;
 mod cancel;
 mod cancel_seal;
 mod checks;
+mod codec_rotation;
 mod commands;
 mod cycle;
 mod dags;

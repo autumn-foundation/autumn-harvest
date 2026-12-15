@@ -955,6 +955,7 @@ mod auth;
 mod batch;
 mod calendar;
 mod codec;
+pub mod codec_rotation;
 mod composition;
 mod dispatch;
 mod dispatch_pause;
