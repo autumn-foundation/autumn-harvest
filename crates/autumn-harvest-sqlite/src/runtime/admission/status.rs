@@ -192,18 +192,20 @@ pub fn concurrency_usage(conn: &Connection) -> SqliteResult<Vec<ConcurrencyUsage
 /// The stock of each quota key. The filter is the one that a quota check
 /// counts.
 pub fn quota_usage(conn: &Connection) -> SqliteResult<Vec<QuotaUsage>> {
-    conn.prepare_cached(
+    conn.prepare_cached(concat!(
         "WITH active AS ( \
              SELECT exec_id, workflow_name, quota_key FROM harvest_executions \
               WHERE quota_key IS NOT NULL AND state IN ('RUNNING', 'PAUSED') \
                 AND cancel_reason IS NULL \
          ) \
          SELECT a.workflow_name, a.quota_key, COUNT(DISTINCT a.exec_id), \
-                COALESCE(SUM(length(CAST(e.event_json AS BLOB))), 0) \
+                COALESCE(SUM(",
+        crate::store::stored_bytes_sql!("e"),
+        "), 0) \
            FROM active a LEFT JOIN harvest_events e ON e.exec_id = a.exec_id \
           GROUP BY a.workflow_name, a.quota_key \
           ORDER BY a.workflow_name, a.quota_key",
-    )?
+    ))?
     .query_map([], |row| {
         Ok(QuotaUsage {
             workflow_name: row.get(0)?,

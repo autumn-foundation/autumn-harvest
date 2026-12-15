@@ -1112,8 +1112,19 @@ and unkeyed staged signals.
 
 A continuing run is exempt, because its successor starts a new history. The
 event count includes the decision's own appends. The byte count is the stored
-event JSON length when the decision starts. Postgres measures
-`pg_column_size` instead, so the two byte counts can differ.
+size of the event rows. The check reads it with SQL inside the transaction
+of the write, after the appends. So it counts the encoded bytes that a
+payload codec wrote, not the plain JSON:
+
+- A decision counts the stored history before the cycle and the signal and
+  timer rows that the cycle ingested. It does not count its own command
+  events. The Postgres worker measures in the same way when the decision
+  starts.
+- An update, an update-with-start and an external result or extension count
+  every row that they append.
+
+Postgres measures `pg_column_size` instead. That size includes row overhead
+and TOAST compression, so the two byte counts can differ.
 
 ### Timers, mutex, local activities, timeout and retry (issue #2029)
 
@@ -1739,6 +1750,10 @@ codecs.set_default(Arc::new(MyCodec));
 let mut runtime = SqliteRuntime::open("harvest.db")?;
 runtime.set_payload_codecs(codecs)?;
 ```
+
+The history caps, the history-bytes quota, the quota usage report and the
+history cache count the stored, encoded bytes of each event. A codec that
+grows or shrinks a payload changes those counts, as on Postgres.
 
 Open a file with the codecs that wrote it. A runtime that has no codec for
 an envelope refuses the history and names the codec. It never replays

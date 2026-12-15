@@ -228,3 +228,19 @@ the shared core body, and the plugin accepts
 not move an over-threshold payload out of line, so the offload threshold
 has no effect. Tests: `payload_store` and `payload_orphans` in the SQLite
 suite, and the driver tests of the SQLite plugin.
+
+**History caps count encoded bytes on SQLite.** Under a payload codec, the
+SQLite byte cap counted the plain JSON of an update, an external result
+and an ingested signal, while the file stored the encoded text. An
+expanding codec could then commit a history past the cap, and a
+compressing codec could refuse a history that fit. Each cap check now sums
+the stored rows with SQL inside the transaction of the write, after its
+appends. The new `store::stored_tail` reads only the rows after the stored
+history, through the primary key. The history cache, the caps, the quota
+and the usage report share one stored-size expression. A decision still
+counts its ingested rows and not its own command events, as the Postgres
+worker does. Identity-codec runs measure the same bytes as before. Tests:
+`history_cap_codec` in the SQLite suite (an expanding and a compressing
+codec for an update, an update-with-start, an external result and a
+signal), `stored_tail_sums_only_the_encoded_rows_in_its_range` and
+`the_cache_and_the_stored_mark_read_one_byte_measure`.

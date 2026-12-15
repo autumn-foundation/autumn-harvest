@@ -177,7 +177,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
+| 1 | `SELECT seq, harvest_decode_event(event_json), length(CAST(event_json AS BLOB)) FROM harvest_eve...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
 
 ## `load_history_with_codecs`
 
@@ -354,6 +354,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `UPDATE harvest_executions SET start_source = ?2, start_source_ref = ?3 WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `stored_tail`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT MAX(seq), COALESCE(SUM(CASE WHEN seq < ?3 THEN length(CAST(event_json AS BLOB)) END), 0) ...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
 
 ## `upsert_search_attrs`
 

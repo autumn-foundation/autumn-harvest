@@ -320,6 +320,14 @@ tables = ["harvest_signals"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["stored_tail"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["stamp_start_source"]
 driver = "per_request"
 backend = ["sqlite"]

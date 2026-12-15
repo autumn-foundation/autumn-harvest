@@ -219,13 +219,14 @@ impl SqliteRuntime {
             false,
         )?;
 
-        let bytes = write_history(&tx, exec, new_exec, &events, fork_event_id, &request)?;
+        let mark = write_history(&tx, exec, new_exec, &events, fork_event_id, &request)?;
+        let bytes = mark.bytes;
         // The fork takes its own reference to each stored result that it
         // copies, as the Postgres fork does. Retention of the source then
         // keeps those blobs.
         let carried = events.get(..plan.events_carried_over).unwrap_or(&events);
         crate::payload_refs::share_named_refs(&tx, exec, new_exec, carried, now.as_millisecond())?;
-        let count = u64::try_from(store::next_seq(&tx, new_exec)?).unwrap_or(u64::MAX);
+        let count = u64::try_from(mark.next_seq).unwrap_or(u64::MAX);
         check_history_caps(self.history_policy, count, bytes)?;
         if let (Some(quota), Some(key)) = (&admission.quota, &keys.quota)
             && let Some(limit) = quota.max_history_bytes
@@ -310,7 +311,7 @@ impl SqliteRuntime {
 
 /// Write the history of the fork `new_exec`: the source prefix up to
 /// `fork_event_id`, then the fork marker and the override events. Returns
-/// the stored bytes of the new history.
+/// the stored mark of the new history.
 ///
 /// A fork at point 0 with a new input appends the decoded `WorkflowStarted`
 /// of `events` with that input. The append encodes it, as the Postgres fork
@@ -323,7 +324,7 @@ fn write_history(
     events: &[WorkflowEvent],
     fork_event_id: i64,
     request: &WorkflowForkRequest,
-) -> SqliteResult<u64> {
+) -> SqliteResult<store::StoredMark> {
     if let Some(input) = &request.input {
         store::append_event(tx, new_exec, &with_start_input(events, input)?)?;
     } else {
@@ -333,8 +334,7 @@ fn write_history(
     for event in fork_tail(exec, fork_event_id, request) {
         store::append_event(tx, new_exec, &event)?;
     }
-    let (_, bytes) = store::load_history_sized(tx, new_exec)?;
-    Ok(bytes)
+    store::stored_mark(tx, new_exec)
 }
 
 /// The workflow id of the fork: the caller's choice, or a new derived id.

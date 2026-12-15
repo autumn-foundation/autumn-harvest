@@ -311,11 +311,12 @@ impl SqliteRuntime {
         // The failed cycle replayed the staged signals, and its transaction
         // rolled back. A new plan at the same `now` gives the same events, so
         // the terminal history holds the input that the cycle saw (#2020).
-        let (history, history_bytes) = store::load_history_sized(&tx, exec)?;
+        // The budget reads the stored mark, so the seal decodes no event.
+        let mark = store::stored_mark(&tx, exec)?;
         let budget = worker::IngestBudget::remaining(
             self.history_policy,
-            u64::try_from(history.len()).unwrap_or(u64::MAX),
-            history_bytes,
+            u64::try_from(mark.next_seq).unwrap_or(u64::MAX),
+            mark.bytes,
         );
         worker::SignalIngest::plan(&tx, exec, now, budget)?.apply(&tx, exec)?;
         store::append_event(&tx, exec, event)?;

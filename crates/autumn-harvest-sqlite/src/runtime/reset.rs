@@ -249,11 +249,14 @@ impl SqliteRuntime {
         )?;
         if fork {
             append_fork_tail(&tx, exec, new_exec, &request, &rows, &events)?;
-            let (_, bytes) = store::load_history_sized(&tx, new_exec)?;
-            let count = u64::try_from(store::next_seq(&tx, new_exec)?).unwrap_or(u64::MAX);
-            if let Some(refusal) =
-                cap_refusal(self.history_policy, count, bytes, &source.workflow_name)
-            {
+            let mark = store::stored_mark(&tx, new_exec)?;
+            let count = u64::try_from(mark.next_seq).unwrap_or(u64::MAX);
+            if let Some(refusal) = cap_refusal(
+                self.history_policy,
+                count,
+                mark.bytes,
+                &source.workflow_name,
+            ) {
                 return Err(SqliteError::Reset(refusal));
             }
         }

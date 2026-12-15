@@ -99,10 +99,12 @@ impl Residence {
 /// `seq`.
 ///
 /// The codec function decodes each payload field (issue #2945). The third
-/// column is the size of the stored text, which the byte cap reads.
-const ROWS_FROM_SQL: &str = "SELECT seq, harvest_decode_event(event_json), \
-     length(CAST(event_json AS BLOB)) FROM harvest_events \
-     WHERE exec_id = ?1 AND seq >= ?2 ORDER BY seq";
+/// column is the size of the stored, encoded text, which the byte cap reads.
+const ROWS_FROM_SQL: &str = concat!(
+    "SELECT seq, harvest_decode_event(event_json), ",
+    crate::store::stored_bytes_sql!(),
+    " FROM harvest_events WHERE exec_id = ?1 AND seq >= ?2 ORDER BY seq"
+);
 
 /// The identity of the last cached row of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +158,8 @@ pub struct LoadedHistory {
     /// The stored events, in order.
     pub events: Vec<WorkflowEvent>,
     /// The sum of the stored JSON lengths (issue #2023).
+    ///
+    /// It counts the rows that a load read, not the planned events.
     pub bytes: u64,
     /// The last stored row. `None` for an empty history.
     tail: Option<Tail>,
@@ -164,6 +168,20 @@ pub struct LoadedHistory {
     /// What the last cycle left. A warm load hands it to the cycle. The cycle
     /// sets it again before [`HistoryCache::keep`].
     pub residence: Option<Residence>,
+}
+
+impl LoadedHistory {
+    /// The stored history that this load read.
+    ///
+    /// `next_seq` comes from the tail row, not from the event count. A fork
+    /// or a reset copies the `seq` of each row, so the count can differ.
+    #[must_use]
+    pub fn mark(&self) -> crate::store::StoredMark {
+        crate::store::StoredMark {
+            next_seq: self.tail.map_or(0, |tail| tail.seq.saturating_add(1)),
+            bytes: self.bytes,
+        }
+    }
 }
 
 /// The warm histories of one runtime. See the module docs.
@@ -450,7 +468,8 @@ mod tests {
     /// cache it again. Returns the number of events.
     fn load_and_keep(cache: &mut HistoryCache, conn: &Connection, exec: ExecutionId) -> usize {
         let loaded = cache.load(conn, exec).unwrap();
-        let (events, bytes) = store::load_history_sized(conn, exec).unwrap();
+        let (events, store::StoredMark { bytes, .. }) =
+            store::load_history_sized(conn, exec).unwrap();
         assert_eq!(
             stored_form(&loaded.events),
             stored_form(&events),
@@ -631,7 +650,7 @@ mod tests {
         for exec in &runs {
             append(&conn, *exec, 0..4);
         }
-        let (_, one_run) = store::load_history_sized(&conn, runs[0]).unwrap();
+        let one_run = store::load_history_sized(&conn, runs[0]).unwrap().1.bytes;
         // Room for two runs, not three.
         let mut cache = HistoryCache::new(one_run * 2 + one_run / 2);
 
@@ -657,7 +676,7 @@ mod tests {
         let large = ExecutionId::new();
         append(&conn, small, 0..1);
         append(&conn, large, 0..50);
-        let (_, small_bytes) = store::load_history_sized(&conn, small).unwrap();
+        let small_bytes = store::load_history_sized(&conn, small).unwrap().1.bytes;
         let mut cache = HistoryCache::new(small_bytes);
 
         load_and_keep(&mut cache, &conn, small);

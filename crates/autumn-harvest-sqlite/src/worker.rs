@@ -1481,7 +1481,8 @@ enum IngestRow {
 #[must_use]
 pub struct SignalIngest {
     planned: Vec<(WorkflowEvent, IngestRow)>,
-    /// The stored JSON bytes of the planned events.
+    /// The plain JSON bytes of the planned events, an estimate of their
+    /// stored size.
     bytes: u64,
 }
 
@@ -1491,6 +1492,10 @@ pub struct SignalIngest {
 /// once the room is full. It then holds at most one event past the room,
 /// which makes the cap check fail the run. So a signal flood never loads past
 /// the caps into memory.
+///
+/// The byte room is a bound on memory, not a cap decision. The plan counts
+/// the plain JSON of each event. A payload codec can store an event in more
+/// or fewer bytes. The cap check then reads the stored rows and decides.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IngestBudget {
     events: Option<u64>,
@@ -1582,7 +1587,7 @@ impl SignalIngest {
         Ok(plan)
     }
 
-    /// Add one event and count its stored bytes.
+    /// Add one event and count its plain JSON bytes.
     fn push(&mut self, event: WorkflowEvent, row: IngestRow) -> SqliteResult<()> {
         let bytes = serde_json::to_string(&event)?.len() as u64;
         self.bytes = self.bytes.saturating_add(bytes);
@@ -1590,10 +1595,12 @@ impl SignalIngest {
         Ok(())
     }
 
-    /// The stored JSON bytes of the planned events. The byte cap counts them
-    /// as stored history, as Postgres does after its own ingest.
-    pub const fn bytes(&self) -> u64 {
-        self.bytes
+    /// The number of planned events.
+    ///
+    /// The cap check of a cycle counts the stored bytes of this many rows
+    /// after the stored history.
+    pub const fn len(&self) -> usize {
+        self.planned.len()
     }
 
     /// The planned events, in history order.
@@ -3368,7 +3375,7 @@ mod tests {
         let ingest =
             SignalIngest::plan(&conn, exec, 10, IngestBudget::remaining(policy, 1, 0)).unwrap();
         assert_eq!(ingest.events().count(), 2, "the room under the cap");
-        assert!(ingest.bytes() > 0);
+        assert!(ingest.bytes > 0);
     }
 
     // Issue #2020: the budget holds per event, also inside one signal's group

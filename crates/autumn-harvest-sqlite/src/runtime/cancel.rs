@@ -187,11 +187,7 @@ impl SqliteRuntime {
         now: i64,
     ) -> SqliteResult<RunState> {
         if let Some(batch) = batch {
-            let caps = CapCheck {
-                policy: self.history_policy,
-                start_bytes: batch.caps.start_bytes,
-                workflow_type: batch.caps.workflow_type,
-            };
+            let caps = batch.caps.with_policy(self.history_policy);
             let tx = self.conn.transaction()?;
             batch.ingest.apply(&tx, exec)?;
             let history = store::load_history(&tx, exec)?;
@@ -218,13 +214,11 @@ impl SqliteRuntime {
                 }
             }
         }
-        let (_, history_bytes) = store::load_history_sized(&self.conn, exec)?;
+        // The failures of the dropped tasks do not add to the byte count.
+        // Only the event cap counts them.
+        let base = store::stored_mark(&self.conn, exec)?;
         let workflow_name = store::workflow_name_of(&self.conn, exec)?;
-        let caps = CapCheck {
-            policy: self.history_policy,
-            start_bytes: history_bytes,
-            workflow_type: &workflow_name,
-        };
+        let caps = CapCheck::stored(self.history_policy, base, &workflow_name);
         let tx = self.conn.transaction()?;
         fail_dropped_tasks(&tx, exec, &self.activities)?;
         let cascade = composition::cascade_event_count(&tx, exec)?;

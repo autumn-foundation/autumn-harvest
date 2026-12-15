@@ -488,8 +488,9 @@ async fn fresh_start_bytes(
     stored_bytes(path, exec) - update
 }
 
-/// A fresh start whose update fits under the byte cap in plaintext, but not
-/// as stored rows, commits nothing: no run and no event of the key.
+/// A fresh start can carry an update that fits under the byte cap in
+/// plaintext, but not as stored rows. The start then commits nothing. No run
+/// and no event of the key stay.
 #[tokio::test]
 async fn an_update_with_start_that_the_codec_expands_past_the_cap_commits_nothing() {
     let (_dir, path) = temp_db();
