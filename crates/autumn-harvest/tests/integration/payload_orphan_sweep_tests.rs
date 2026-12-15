@@ -950,12 +950,12 @@ async fn completed_with_refs(conn: &mut AsyncPgConnection, keys: &[&str]) -> Exe
 
 /// Whether the run row of `exec` still exists.
 async fn run_exists(url: &str, exec: ExecutionId) -> bool {
-    let mut conn = connect(url).await;
     #[derive(diesel::QueryableByName)]
     struct Count {
         #[diesel(sql_type = diesel::sql_types::BigInt)]
         n: i64,
     }
+    let mut conn = connect(url).await;
     let row: Count = diesel::sql_query(format!(
         "SELECT count(*) AS n FROM harvest_workflow_executions WHERE id = '{}'",
         exec.as_uuid()
