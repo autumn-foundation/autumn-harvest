@@ -15,9 +15,12 @@
 //!    then times it out. So no gate holds a row past a deadline.
 //! 2. The labels of the worker must meet `required_capabilities`. Else the
 //!    claim parks the row. A parked row spends no attempt and is no wake.
-//! 3. The `RUNNING` rows of the concurrency key must be under its cap. Else
+//! 3. A cost hold must not cover the activity type while its signal is
+//!    high (autumn#1720). Else the claim skips the row. The row stays ready
+//!    and spends no attempt.
+//! 4. The `RUNNING` rows of the concurrency key must be under its cap. Else
 //!    the claim skips the row, and the row stays ready.
-//! 4. The bucket of the rate limit key must hold one token. Else the claim
+//! 5. The bucket of the rate limit key must hold one token. Else the claim
 //!    moves the row to its next token, but never past a deadline.
 //!
 //! The claim takes the token in its own transaction. So a claim that rolls
@@ -551,6 +554,9 @@ pub fn gate<S: std::hash::BuildHasher>(
             return Ok(Verdict::Park);
         }
     }
+    if gates.cost_held {
+        return Ok(Verdict::Skip);
+    }
     if let (Some(key), Some(cap)) = (&dispatch.concurrency_key, dispatch.concurrency_cap)
         && running_with_key(conn, key)? >= i64::from(cap)
     {
@@ -593,6 +599,9 @@ pub struct Gates<'a, S> {
     /// token of an activity with a breaker only after the breaker allows the
     /// call.
     pub take_token: bool,
+    /// `true` when a cost hold covers the activity type of the row and its
+    /// signal is high. The claim then skips the row.
+    pub cost_held: bool,
 }
 
 /// The defer of a short-circuited task under a `Defer` breaker, as on
@@ -736,6 +745,7 @@ mod tests {
             labels,
             rate: None,
             take_token: true,
+            cost_held: false,
         }
     }
 
@@ -824,6 +834,7 @@ mod tests {
             labels: &none,
             rate: None,
             take_token: false,
+            cost_held: false,
         };
         assert_eq!(gate(&conn, &task, &breaker, 0).unwrap(), Verdict::Take);
     }

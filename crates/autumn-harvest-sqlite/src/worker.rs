@@ -462,6 +462,7 @@ fn claim_ready<'a>(
     owner: &RunOwner<'_>,
     claim_sync: ClaimSync,
 ) -> SqliteResult<Option<(ClaimedTask, Option<&'a ActivitySpec>, ClaimSync)>> {
+    // A cost hold reads its signal once per claim, as on Postgres.
     let scan = ClaimScan {
         exec_id,
         now,
@@ -469,6 +470,7 @@ fn claim_ready<'a>(
         activities,
         labels: owner.labels,
         breakers: owner.breakers,
+        held: owner.cost_hold.filter(|hold| hold.holds()),
     };
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
@@ -499,6 +501,8 @@ struct ClaimScan<'a, 'b> {
     /// The breakers of this worker. A task with a breaker takes its token
     /// at the breaker admission.
     breakers: &'b CircuitBreakerRegistry,
+    /// The cost hold of this worker while its signal is high, else `None`.
+    held: Option<&'b autumn_harvest::cost_hold::CostHold>,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -557,6 +561,7 @@ fn claim_in_tx<'a>(
             labels: scan.labels,
             rate: spec.dispatch.rate_limit.as_ref(),
             take_token: !scan.breakers.has_policy(&task.name),
+            cost_held: scan.held.is_some_and(|hold| hold.is_deferrable(&task.name)),
         };
         match dispatch::gate(&tx, &task, &gates, scan.claim_now)? {
             dispatch::Verdict::Take => {
@@ -633,6 +638,9 @@ pub struct RunOwner<'a> {
     /// The write ledger switch of the runtime (issue #3073). `None` keeps
     /// the ledger off.
     pub write_ledger: Option<&'a std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The cost hold of this worker (autumn#1720). A claim skips a task of a
+    /// held type while its signal is high.
+    pub cost_hold: Option<&'a autumn_harvest::cost_hold::CostHold>,
     /// The payload store of the fan-out result writer. `None` has no store.
     pub result_store: Option<ResultStore<'a>>,
     /// The recorder of the catalogue metrics. Each attempt records its
@@ -2929,6 +2937,7 @@ mod tests {
             quota: None,
             labels: &TEST_LABELS,
             breakers: &TEST_BREAKERS,
+            cost_hold: None,
             result_store: None,
             metrics: &autumn_harvest::telemetry::NoOpMetrics,
             write_ledger: None,
@@ -4757,6 +4766,7 @@ mod tests {
             activities: &activities,
             labels: &TEST_LABELS,
             breakers: &TEST_BREAKERS,
+            held: None,
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));

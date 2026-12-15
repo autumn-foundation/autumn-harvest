@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use super::HarvestSqliteError;
 use super::api::{
     ApiState, Caller, audit_route, by_id_response, cancel_exec, map_error, optional_body,
-    parse_exec, refuse_unsupported, resolve_key, update_refusal, write_error,
+    parse_exec, refuse_unsupported, resolve_key, stop_reason, update_refusal, write_error,
 };
 use super::driver::{MAX_RETRY_HOPS, UpdateWithStartParams};
 use super::pause::resolve_audited;
@@ -177,9 +177,11 @@ async fn query_answer(
 
 /// `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel`.
 ///
-/// It resolves the key, then delegates to the execution route. A failed
-/// resolution writes one failed audit row, as on Postgres. Each answer of
-/// the delegate names the resolved run in `X-Harvest-Execution-Id`.
+/// It reads the body, resolves the key, then delegates to the execution
+/// route. A failed resolution writes one failed audit row, as on Postgres.
+/// The delegate writes the row of the cancel on the execution route. Each
+/// answer of the delegate names the resolved run in
+/// `X-Harvest-Execution-Id`.
 async fn cancel_by_id(
     State(state): State<ApiState>,
     Path(ByIdParams {
@@ -189,6 +191,7 @@ async fn cancel_by_id(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
+    let reason = stop_reason(&body)?;
     let exec = resolve_audited(
         &state,
         &headers,
@@ -197,10 +200,7 @@ async fn cancel_by_id(
         (&workflow_name, &workflow_id),
     )
     .await?;
-    let out = match state.handle() {
-        Ok(handle) => cancel_exec(&handle, exec, &body).await,
-        Err(error) => Err(error),
-    };
+    let out = cancel_exec(&state, &headers, exec, reason.as_deref()).await;
     Ok(by_id_response(out, exec))
 }
 

@@ -17,7 +17,6 @@ use serde_json::json;
 /// with the issue that ports it. Remove an entry when its route ships.
 /// Never add one.
 const ROUTE_GAPS: &[(&str, u32)] = &[
-    ("DELETE /admin/agents/{kind}/sampling-policy", 2947),
     (
         "DELETE /admin/build-routing/compat/{build_id}/{compat_with}",
         2948,
@@ -29,7 +28,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ),
     ("DELETE /admin/tls/key-exchange-policy", 2941),
     ("GET /admin/activity-types/{activity_name}/defaults", 2941),
-    ("GET /admin/agents/{kind}/sampling-policy", 2947),
     ("GET /admin/audit-export", 2947),
     ("GET /admin/build-routing", 2948),
     ("GET /admin/build-routing/compat", 2948),
@@ -49,12 +47,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "GET /admin/workflow-types/{workflow_name}/run-defaults",
         2941,
     ),
-    ("GET /agents/{kind}/profile", 2947),
-    ("GET /agents/{kind}/profile/diff", 2947),
-    ("GET /agents/{kind}/profile/policy", 2947),
-    ("GET /agents/{kind}/profile/policy/changes", 2947),
-    ("GET /agents/{kind}/profile/versions", 2947),
-    ("GET /agents/{kind}/profile/versions/{version}", 2947),
     ("GET /dead-letters", 2949),
     ("GET /dead-letters/aggregate", 2949),
     ("GET /executions/{exec_id}/events/stream", 2941),
@@ -88,9 +80,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         2948,
     ),
     ("POST /admin/workflows/replay-canary", 2946),
-    ("POST /agents/{kind}/profile/activate", 2947),
-    ("POST /agents/{kind}/profile/policy/reset", 2947),
-    ("POST /agents/{kind}/profile/rollback", 2947),
     ("POST /dead-letters/discard", 2949),
     ("POST /dead-letters/replay", 2949),
     ("POST /dead-letters/{id}/replay", 2949),
@@ -100,9 +89,7 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive",
         2941,
     ),
-    ("PUT /admin/agents/{kind}/sampling-policy", 2947),
     ("PUT /admin/tls/key-exchange-policy", 2941),
-    ("PUT /agents/{kind}/profile/policy", 2947),
 ];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of

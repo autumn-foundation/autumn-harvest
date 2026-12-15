@@ -56,17 +56,6 @@ impl HarvestPlugin {
                 2946,
                 self.canary_config.is_some(),
             ),
-            Check::new(
-                "HarvestPlugin::agent_overlay_store",
-                2947,
-                self.agent_overlay_store.is_some(),
-            ),
-            // The SQLite worker reads no cost hold, so a held type would run.
-            Check::new(
-                "HarvestPlugin::cost_deferrable_activities",
-                2947,
-                !self.cost_deferral.activities.is_empty(),
-            ),
             crate::sqlite::tenant_check(&self.builder, self.sqlite_per_tenant),
         ];
         checks.extend(crate::sqlite::builder_checks(&self.builder));
@@ -142,8 +131,8 @@ impl HarvestPlugin {
             require_embedded_harvest_mode: _,
             // `sqlite_option_checks` refuses it when set.
             canary_config: _,
-            agent_overlay_store: _,
-            cost_deferral: _,
+            agent_overlay_store,
+            cost_deferral,
             #[cfg(feature = "metrics")]
             metrics_scrape_enabled,
             #[cfg(feature = "webhooks")]
@@ -203,6 +192,8 @@ impl HarvestPlugin {
                 oidc,
                 #[cfg(feature = "metrics")]
                 metrics_scrape: metrics_scrape_enabled,
+                cost_deferral,
+                agent_overlay_store,
                 refused,
             },
         )

@@ -21,6 +21,7 @@ mod cancellable_timers;
 mod codec_rotation;
 mod composition;
 mod continue_as_new;
+mod cost_hold;
 mod cross_backend;
 mod dag_workflows;
 mod dispatch_circuit_breaker;

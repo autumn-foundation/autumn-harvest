@@ -233,6 +233,8 @@ pub use reserved_names::{
 pub(crate) use reset_fork::fork_error_response;
 #[cfg(feature = "sqlite")]
 pub(crate) use reset_fork::reset_error_response;
+#[cfg(feature = "sqlite")]
+pub(crate) use router::agent_routes;
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;

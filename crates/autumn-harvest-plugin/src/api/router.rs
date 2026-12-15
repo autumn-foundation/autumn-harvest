@@ -571,56 +571,8 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
                 .patch(crate::activity_defaults_api::patch_activity_defaults)
                 .route_layer(require_admin.clone()),
         )
-        // Agent profile overlays. Not in `ADMIN_SCOPE_ROUTES`, so the `mutate` scope reaches the
-        // two writes.
-        .route(
-            "/agents/{kind}/profile",
-            get(crate::agent_profile_api::get_active).route_layer(require_admin.clone()),
-        )
-        .route(
-            "/agents/{kind}/profile/versions",
-            get(crate::agent_profile_api::list_versions).route_layer(require_admin.clone()),
-        )
-        .route(
-            "/agents/{kind}/profile/versions/{version}",
-            get(crate::agent_profile_api::get_version).route_layer(require_admin.clone()),
-        )
-        .route(
-            "/agents/{kind}/profile/diff",
-            get(crate::agent_profile_api::diff_versions).route_layer(require_admin.clone()),
-        )
-        .route(
-            "/agents/{kind}/profile/activate",
-            post(crate::agent_profile_api::activate).route_layer(require_admin.clone()),
-        )
-        .route(
-            "/agents/{kind}/profile/rollback",
-            post(crate::agent_profile_api::rollback).route_layer(require_admin.clone()),
-        )
-        // The refine policy of an agent kind. The set and the reset are mutating, so only the
-        // operator role reaches them.
-        .route(
-            "/agents/{kind}/profile/policy",
-            get(crate::agent_profile_api::get_policy)
-                .put(crate::agent_profile_api::set_policy)
-                .route_layer(require_admin.clone()),
-        )
-        .route(
-            "/agents/{kind}/profile/policy/reset",
-            post(crate::agent_profile_api::reset_policy).route_layer(require_admin.clone()),
-        )
-        .route(
-            "/agents/{kind}/profile/policy/changes",
-            get(crate::agent_profile_api::list_policy_changes).route_layer(require_admin.clone()),
-        )
-        .route(
-            // The sampling policy of an agent kind.
-            "/admin/agents/{kind}/sampling-policy",
-            get(crate::sampling_policy_api::get_sampling_policy)
-                .put(crate::sampling_policy_api::put_sampling_policy)
-                .delete(crate::sampling_policy_api::delete_sampling_policy)
-                .route_layer(require_admin.clone()),
-        )
+        // The agent profile, refine policy and sampling policy routes.
+        .merge(agent_routes(&api_state))
         .route(
             // The TLS key exchange policy of the fleet (issue #2920).
             "/admin/tls/key-exchange-policy",
@@ -992,6 +944,66 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
             crate::tenant::enforce_tenant_binding_once,
         ))
         .layer(Extension(api_state))
+}
+
+/// The agent profile, refine policy and sampling policy routes, behind the
+/// admin gate.
+///
+/// The Postgres router and the SQLite control router both mount them. The
+/// SQLite tenant routes do not, because the stores are global to the app.
+pub fn agent_routes(api_state: &HarvestApiState) -> Router<()> {
+    let require_admin = middleware::from_fn_with_state(api_state.clone(), require_harvest_admin);
+    Router::new()
+        // Agent profile overlays. Not in `ADMIN_SCOPE_ROUTES`, so the `mutate` scope reaches the
+        // two writes.
+        .route(
+            "/agents/{kind}/profile",
+            get(crate::agent_profile_api::get_active).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/agents/{kind}/profile/versions",
+            get(crate::agent_profile_api::list_versions).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/agents/{kind}/profile/versions/{version}",
+            get(crate::agent_profile_api::get_version).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/agents/{kind}/profile/diff",
+            get(crate::agent_profile_api::diff_versions).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/agents/{kind}/profile/activate",
+            post(crate::agent_profile_api::activate).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/agents/{kind}/profile/rollback",
+            post(crate::agent_profile_api::rollback).route_layer(require_admin.clone()),
+        )
+        // The refine policy of an agent kind. The set and the reset are mutating, so only the
+        // operator role reaches them.
+        .route(
+            "/agents/{kind}/profile/policy",
+            get(crate::agent_profile_api::get_policy)
+                .put(crate::agent_profile_api::set_policy)
+                .route_layer(require_admin.clone()),
+        )
+        .route(
+            "/agents/{kind}/profile/policy/reset",
+            post(crate::agent_profile_api::reset_policy).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/agents/{kind}/profile/policy/changes",
+            get(crate::agent_profile_api::list_policy_changes).route_layer(require_admin.clone()),
+        )
+        .route(
+            // The sampling policy of an agent kind.
+            "/admin/agents/{kind}/sampling-policy",
+            get(crate::sampling_policy_api::get_sampling_policy)
+                .put(crate::sampling_policy_api::put_sampling_policy)
+                .delete(crate::sampling_policy_api::delete_sampling_policy)
+                .route_layer(require_admin),
+        )
 }
 
 #[cfg(test)]

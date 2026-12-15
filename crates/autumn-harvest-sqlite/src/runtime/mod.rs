@@ -208,6 +208,9 @@ pub struct SqliteRuntime {
     /// The stream id of the ledger export of this file (issue #3074). It is
     /// `LEDGER_STREAM` unless a fleet gives each tenant file its own.
     write_ledger_stream: autumn_harvest::write_ledger::LedgerCode,
+    /// The cost hold of this worker. While its signal is high, a claim
+    /// skips each task of a held activity type.
+    cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
     /// The breaker policy of each registered activity that is not local.
     breaker_policies: HashMap<String, autumn_harvest::policy::CircuitBreakerPolicy>,
     /// The in-process circuit breakers, as on a Postgres worker. Each

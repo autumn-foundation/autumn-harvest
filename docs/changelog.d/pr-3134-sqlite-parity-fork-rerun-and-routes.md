@@ -445,3 +445,24 @@ No ledger row changes, so the keyed chain still verifies. Tests:
 `an_erasure_destroys_the_digest_key_of_the_run` and
 `a_summary_erasure_deletes_a_stray_key_and_leaves_no_marker` in the SQLite
 `write_ledger_export` suite.
+
+**Cost hold and stop audit rows on SQLite (issue #2947).** The SQLite plugin
+used to refuse `cost_deferrable_activities` and `WorkerConfig::with_cost_hold`.
+Now `SqliteRuntime::set_cost_hold` holds the named activity types while the
+cost signal is high, as on Postgres. A held task stays `PENDING` and spends
+no attempt, and the `harvest_cost_hold` gauge follows each change. A held
+task wakes the driver at the recheck time of the hold. The build refuses a
+local activity in the hold, as `try_build` does. Cancel and terminate now
+write the Postgres audit rows: one succeeded row on the stopped run, and one
+failed row for a malformed id or an unknown run. Tests: `cost_hold` in the
+SQLite suite, and `audit_parity` and the cost hold tests in the SQLite plugin
+suite.
+
+**Agent profile and sampling policy routes on SQLite (issue #2947).** The
+SQLite plugin used to refuse `agent_overlay_store` and answer `501` on the
+agent profile, refine policy and sampling policy routes. Now its control
+router serves them with the Postgres handlers. The sampling policy lives in
+the control Harvest file. Each route writes its audit row through the auth
+store, so the row lands in the Harvest file on SQLite and in the default
+shard on Postgres. No `/tenants/{key}/..` route serves them. Tests:
+`agent_routes_parity` in the SQLite plugin suite.

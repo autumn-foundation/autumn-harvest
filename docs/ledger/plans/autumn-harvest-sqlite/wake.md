@@ -18,6 +18,14 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `has_ready_task_of`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS ( SELECT 1 FROM harvest_executions r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_...` | `harvest_activity_pauses`: Search on `sqlite_autoindex_harvest_activity_pauses_1`<br>`harvest_executions`: Search on `idx_harvest_executions_state`<br>`harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1`<br>`harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+
 ## `next_wake_after`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_schedules`.

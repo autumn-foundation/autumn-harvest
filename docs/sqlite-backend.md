@@ -284,6 +284,7 @@ it. A task that a gate holds back stays `PENDING` and spends no attempt.
 | `rate_limit_*` | A token bucket per key, in `harvest_rate_limit_buckets`. A task with no token waits for the next token. A dynamic key reads the workflow input, as on Postgres. The burst must be at least one token. |
 | `max_concurrent` | A task waits while its `concurrency_key` has a full count of `RUNNING` tasks, across runs and activity names. With no key, the key is the activity name. A key with no `max_concurrent` is refused. |
 | `requires` | A task waits until the worker labels meet it. Set them with `rt.set_worker_labels(..)`. `HarvestPlugin` passes `WorkerConfig::labels`. |
+| A cost hold (autumn#1720) | While the signal of `rt.set_cost_hold(..)` is high, a task of a held type stays `PENDING` and spends no attempt. Its start and close deadlines still apply. The wake is the recheck time of the hold. `HarvestPlugin` passes `cost_deferrable_activities` and `WorkerConfig::with_cost_hold`. |
 | `max_input_bytes`, `max_result_bytes` | The larger of the declared and the global cap applies. A declared cap never lowers the global cap. |
 
 The registration panics on an invalid option, as the Postgres builder
@@ -2551,9 +2552,10 @@ implementation does not ship. The silent gaps follow the list.
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
 - The synthetic canary and its routes: #2946.
-- Workflow audit rows and the agent options: #2947. The runtime keeps the
-  run tenant, the management API binds it, and retention honours the tenant
-  ages.
+- The audit rows of a start and a signal, and the agent options: #2947.
+  The runtime keeps the run tenant, the management API binds it, and
+  retention honours the tenant ages. The cost hold runs, and a cancel and a
+  terminate write their audit rows.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.

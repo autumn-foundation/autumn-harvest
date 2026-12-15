@@ -21,6 +21,10 @@
 //! the token and audit tables of the Harvest file. `sqlite::build` wraps
 //! this router in the admin-auth layer stack of `api.rs`, as on Postgres.
 //!
+//! The agent profile, refine policy and sampling policy routes are the
+//! Postgres handlers too. Their audit rows go to the Harvest file, and the
+//! sampling policy lives in it. Only the control router serves them.
+//!
 //! The schedule and retention admin routes are in `ops` (issue #2471).
 //!
 //! The admin read models are in `admin_reads` and `version_reads`. They call
@@ -111,8 +115,11 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     );
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
     // The token and audit routes use the Harvest file of the control
-    // Harvest, so no tenant route serves them (issue #2469).
-    let admin = crate::api::auth_admin_routes(state.flags.clone());
+    // Harvest, so no tenant route serves them (issue #2469). The agent
+    // profile and sampling policy stores are global to the app, so their
+    // routes are on the control router only.
+    let admin = crate::api::auth_admin_routes(state.flags.clone())
+        .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
     let verified = middleware::from_fn_with_state(state.clone(), verified_tenant_scope);
@@ -2006,31 +2013,105 @@ struct ReasonBody {
     reason: Option<String>,
 }
 
+/// The reason of a cancel or terminate `body`. An empty body has none.
+///
+/// # Errors
+///
+/// Returns `400` for a body that is not the JSON object. No audit row
+/// records it, as the Postgres extractor writes none.
+pub(super) fn stop_reason(body: &Bytes) -> Result<Option<String>, AutumnError> {
+    let ReasonBody { reason } = optional_body(body)?;
+    Ok(reason)
+}
+
+/// The route template of the cancel route. The by-id cancel writes its row
+/// on it too, as on Postgres.
+const CANCEL_ROUTE: &str = "POST /workflows/{id}/cancel";
+
+/// The route template of the terminate route.
+const TERMINATE_ROUTE: &str = "POST /workflows/{id}/terminate";
+
+/// Parse `raw`. A malformed id writes one failed audit row on the raw id,
+/// as the Postgres cancel and terminate routes do.
+async fn audited_exec(
+    state: &ApiState,
+    headers: &HeaderMap,
+    operation: &str,
+    route: &str,
+    raw: &str,
+) -> Result<ExecutionId, AutumnError> {
+    let parsed = parse_exec(raw);
+    if parsed.is_err() {
+        let row = super::ops::Audit {
+            operation,
+            target_type: autumn_harvest::audit::TARGET_WORKFLOW,
+            target_id: Some(raw),
+            route,
+        };
+        let summary = Some("malformed execution id");
+        let failed = autumn_harvest::audit::STATUS_FAILED;
+        super::ops::audit_row(state, headers, &row, failed, summary, None).await;
+    }
+    parsed
+}
+
+/// Write the audit row of one stop of `exec`, as on Postgres.
+///
+/// A stop that succeeded names the run that it stopped. That can be a live
+/// retry of `exec`. A failed stop names `exec` and keeps the error as its
+/// summary.
+async fn audit_stop(
+    state: &ApiState,
+    headers: &HeaderMap,
+    (operation, route): (&str, &str),
+    exec: ExecutionId,
+    result: &Result<StopAck, HarvestSqliteError>,
+) {
+    let target = result
+        .as_ref()
+        .map_or_else(|_| exec.to_string(), |ack| ack.exec.to_string());
+    let row = super::ops::Audit {
+        operation,
+        target_type: autumn_harvest::audit::TARGET_WORKFLOW,
+        target_id: Some(&target),
+        route,
+    };
+    let error = result.as_ref().err().map(ToString::to_string);
+    super::ops::audit(state, headers, &row, error).await;
+}
+
 /// `POST /workflows/{id}/cancel`.
 ///
 /// The cancel is cooperative. The next drive replays the body with the
 /// reason set, so a new request leaves the run `RUNNING` and answers
 /// `deferred: true`. A repeat request and a cancelled run answer as no-ops,
-/// as on Postgres.
+/// as on Postgres. Each call on a well-formed body writes one
+/// `workflow.cancel` audit row.
 async fn cancel(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AutumnError> {
-    let exec = parse_exec(&id)?;
-    cancel_exec(&state.handle()?, exec, &body).await
+    let reason = stop_reason(&body)?;
+    let operation = autumn_harvest::audit::OP_WORKFLOW_CANCEL;
+    let exec = audited_exec(&state, &headers, operation, CANCEL_ROUTE, &id).await?;
+    cancel_exec(&state, &headers, exec, reason.as_deref()).await
 }
 
-/// Cancel `exec` with the reason of `body`, and answer the Postgres body.
-/// The by-id cancel route delegates here.
+/// Cancel `exec` with `reason`, write its audit row, and answer the
+/// Postgres body. The by-id cancel route delegates here.
 pub(super) async fn cancel_exec(
-    handle: &HarvestSqlite,
+    state: &ApiState,
+    headers: &HeaderMap,
     exec: ExecutionId,
-    body: &Bytes,
+    reason: Option<&str>,
 ) -> Result<(StatusCode, Json<Value>), AutumnError> {
-    let ReasonBody { reason } = optional_body(body)?;
-    let reason = capped_reason(reason.as_deref());
-    let ack = handle.cancel(exec, &reason).await.map_err(map_error)?;
+    let reason = capped_reason(reason);
+    let result = state.handle()?.cancel(exec, &reason).await;
+    let operation = autumn_harvest::audit::OP_WORKFLOW_CANCEL;
+    audit_stop(state, headers, (operation, CANCEL_ROUTE), exec, &result).await;
+    let ack = result.map_err(map_error)?;
     let deferred = ack.state == "RUNNING";
     Ok((
         StatusCode::ACCEPTED,
@@ -2039,20 +2120,27 @@ pub(super) async fn cancel_exec(
 }
 
 /// `POST /workflows/{id}/terminate`. A terminal run answers as a no-op, as
-/// on Postgres.
+/// on Postgres. Each call on a well-formed body writes one
+/// `workflow.terminate` audit row.
 async fn terminate(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AutumnError> {
-    let exec = parse_exec(&id)?;
-    let ReasonBody { reason } = optional_body(&body)?;
-    let reason = capped_reason(reason.as_deref());
-    let ack = state
-        .handle()?
-        .terminate(exec, &reason)
-        .await
-        .map_err(map_error)?;
+    let reason = capped_reason(stop_reason(&body)?.as_deref());
+    let operation = autumn_harvest::audit::OP_WORKFLOW_TERMINATE;
+    let exec = audited_exec(&state, &headers, operation, TERMINATE_ROUTE, &id).await?;
+    let result = state.handle()?.terminate(exec, &reason).await;
+    audit_stop(
+        &state,
+        &headers,
+        (operation, TERMINATE_ROUTE),
+        exec,
+        &result,
+    )
+    .await;
+    let ack = result.map_err(map_error)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(stop_json(&ack, "newly_terminated", None)),
