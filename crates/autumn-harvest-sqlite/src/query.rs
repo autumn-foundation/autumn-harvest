@@ -55,6 +55,32 @@ impl ReplayInput {
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
     /// a persistence error if a row cannot be read.
     pub fn load(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
+        Self::load_with(conn, exec, store::load_history)
+    }
+
+    /// Read the rows of `exec`, with the history as the store holds it.
+    ///
+    /// A codec envelope stays an envelope. A history export reads this
+    /// form, so it decodes a payload only under its own gate.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    pub fn load_stored(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
+        Self::load_with(conn, exec, |conn, exec| {
+            Ok(crate::operator::timed_history(conn, exec)?
+                .into_iter()
+                .map(|timed| timed.event)
+                .collect())
+        })
+    }
+
+    /// Read the rows of `exec`, with the history that `history` reads.
+    fn load_with(
+        conn: &Connection,
+        exec: ExecutionId,
+        history: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Vec<WorkflowEvent>>,
+    ) -> SqliteResult<Self> {
         // The state read goes first. It is the read that rejects an unknown id.
         let state = store::execution_state(conn, exec)?;
         let terminal = autumn_harvest::erase::is_terminal_state(&state);
@@ -67,7 +93,7 @@ impl ReplayInput {
         };
         Ok(Self {
             exec,
-            history: store::load_history(conn, exec)?,
+            history: history(conn, exec)?,
             input: store::execution_input(conn, exec)?,
             workflow_name: store::workflow_name_of(conn, exec)?,
             workflow_id: store::workflow_id_of(conn, exec)?,

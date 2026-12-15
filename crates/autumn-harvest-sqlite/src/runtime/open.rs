@@ -165,6 +165,8 @@ impl SqliteRuntime {
         // Record each run that this connection seals, so the history cache
         // can drop it. The objects are `TEMP`, so the file never holds them.
         conn.execute_batch(super::sealed_runs::INSTALL)?;
+        // Each append and each replay load goes through the codec functions.
+        crate::codec::install_identity(conn)?;
         // Single-server crash recovery. A process that exited without finalizing
         // claimed each task left `RUNNING`. Flip it back to `PENDING` so its body
         // re-runs (at-least-once).
@@ -348,6 +350,24 @@ impl SqliteRuntime {
         // A parked context holds the old map.
         self.history_cache.drop_residents();
         self.shared_state = state;
+    }
+
+    /// Set the payload codecs of this runtime (issue #2945).
+    ///
+    /// Each append then encodes the payload fields of its event, and each
+    /// replay load decodes them, as the Postgres store does with
+    /// `HarvestBuilder::payload_codec`. The default codecs are the identity
+    /// codecs, which store each payload as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
+    /// `SQLite` refuses the codec functions.
+    pub fn set_payload_codecs(
+        &mut self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> SqliteResult<()> {
+        crate::codec::install(&self.conn, codecs)
     }
 
     /// Set the metrics recorder of workflow code (issue #3009).

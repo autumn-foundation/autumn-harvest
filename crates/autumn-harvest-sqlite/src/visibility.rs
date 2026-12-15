@@ -358,7 +358,27 @@ impl SqliteReader {
         // A read waits this long for the writer to commit, as the runtime's
         // own connection does.
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        crate::codec::install_identity(&conn)?;
         Ok(Self { conn })
+    }
+
+    /// Set the payload codecs of this reader (issue #2945).
+    ///
+    /// [`load_history`](Self::load_history) and
+    /// [`replay_input`](Self::replay_input) then decode with them. The
+    /// history page and the timed history serve the stored rows, as the
+    /// Postgres operator reads do. The default codecs are the identity
+    /// codecs, so a full load fails on an envelope of another codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the codec
+    /// functions.
+    pub fn set_payload_codecs(
+        &self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> SqliteResult<()> {
+        crate::codec::install(&self.conn, codecs)
     }
 
     /// Calls `observe` after each statement that this reader finishes, as
@@ -755,6 +775,49 @@ impl SqliteReader {
         crate::admin_reads::missing_schema_tables(&self.conn)
     }
 
+    /// Each `version:` marker of each run, oldest run first.
+    ///
+    /// `workflow_name` and `change_id` narrow the rows when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn version_markers(
+        &self,
+        workflow_name: Option<&str>,
+        change_id: Option<&str>,
+    ) -> SqliteResult<Vec<crate::VersionMarkerRow>> {
+        crate::version_reads::version_markers(&self.conn, workflow_name, change_id)
+    }
+
+    /// Each run of `workflow_name` with no `version:{change_id}` marker,
+    /// oldest first. The retirement check counts these runs as version `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn runs_without_marker(
+        &self,
+        workflow_name: &str,
+        change_id: &str,
+    ) -> SqliteResult<Vec<crate::RunStartRow>> {
+        crate::version_reads::runs_without_marker(&self.conn, workflow_name, change_id)
+    }
+
+    /// The open runs of each workflow type, by name, with up to `sample` of
+    /// their ids. `workflow_name` narrows the rows to one type when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn open_runs_by_workflow(
+        &self,
+        workflow_name: Option<&str>,
+        sample: usize,
+    ) -> SqliteResult<Vec<crate::OpenRunCount>> {
+        crate::version_reads::open_runs_by_workflow(&self.conn, workflow_name, sample)
+    }
+
     /// The usage of each group in the window of `query`, by group name.
     /// It has the metrics of the Postgres usage report.
     ///
@@ -884,6 +947,17 @@ impl SqliteReader {
     /// read error.
     pub fn replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
         crate::query::ReplayInput::load(&self.conn, exec)
+    }
+
+    /// As [`replay_input`](Self::replay_input), with the history as the store
+    /// holds it. A codec envelope stays an envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub fn stored_replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
+        crate::query::ReplayInput::load_stored(&self.conn, exec)
     }
 }
 

@@ -190,6 +190,9 @@ pub struct Registry {
     /// The configuration that `GET /admin/config` reports. A test registry
     /// has none, and the route then answers `503`.
     pub effective_config: Option<Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
+    /// The payload codecs of the builder. Each runtime encodes with them on
+    /// append, and each reader decodes with them on replay, as on Postgres.
+    pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
 }
 
 impl Registry {
@@ -214,6 +217,7 @@ impl Registry {
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
             effective_config: None,
+            codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
         }
     }
 }
@@ -648,6 +652,9 @@ impl Driver {
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
         runtime.set_worker_id(registry.worker_id.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
+        runtime
+            .set_payload_codecs(registry.codecs.clone())
+            .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
         Ok(runtime)
     }
 

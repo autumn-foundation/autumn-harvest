@@ -97,7 +97,11 @@ impl Residence {
 
 /// The rows of one run from `seq` on, in order. A cold load passes the lowest
 /// `seq`.
-const ROWS_FROM_SQL: &str = "SELECT seq, event_json FROM harvest_events \
+///
+/// The codec function decodes each payload field (issue #2945). The third
+/// column is the size of the stored text, which the byte cap reads.
+const ROWS_FROM_SQL: &str = "SELECT seq, harvest_decode_event(event_json), \
+     length(CAST(event_json AS BLOB)) FROM harvest_events \
      WHERE exec_id = ?1 AND seq >= ?2 ORDER BY seq";
 
 /// The identity of the last cached row of a run.
@@ -362,7 +366,8 @@ fn read_from(
         // Parse the borrowed text. An owned copy of each row costs one
         // allocation and buys nothing.
         let json = event_text(row)?;
-        bytes = bytes.saturating_add(json.len() as u64);
+        let stored: i64 = row.get(2)?;
+        bytes = bytes.saturating_add(u64::try_from(stored).unwrap_or_default());
         events.push(serde_json::from_str(json)?);
         tail = Some(Tail::of(row.get(0)?, json));
     }
@@ -416,12 +421,15 @@ mod tests {
         let conn = Connection::open(dir.path().join("history.db")).unwrap();
         conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         conn.execute_batch(schema::APPEND_ONLY_GUARD).unwrap();
         (dir, conn)
     }
 
     fn second_connection(dir: &tempfile::TempDir) -> Connection {
-        Connection::open(dir.path().join("history.db")).unwrap()
+        let conn = Connection::open(dir.path().join("history.db")).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
+        conn
     }
 
     /// The stored form of each event. `WorkflowEvent` has no `PartialEq`.

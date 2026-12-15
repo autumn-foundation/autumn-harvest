@@ -941,6 +941,7 @@ pub mod append_only;
 mod auth;
 mod batch;
 mod calendar;
+mod codec;
 mod composition;
 mod dispatch;
 mod dispatch_pause;
@@ -977,6 +978,7 @@ mod store;
 mod swarm_board;
 mod triage;
 mod update;
+mod version_reads;
 mod visibility;
 mod wake;
 mod worker;
@@ -1043,6 +1045,8 @@ pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;
+#[doc(hidden)]
+pub use crate::version_reads::{MarkerVersion, OpenRunCount, RunStartRow, VersionMarkerRow};
 pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     ListCursor, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,

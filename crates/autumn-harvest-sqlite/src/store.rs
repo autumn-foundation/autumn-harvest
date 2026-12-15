@@ -837,9 +837,10 @@ pub fn append_event_seq(
     event: &WorkflowEvent,
 ) -> SqliteResult<i64> {
     let seq = next_seq(conn, exec_id)?;
+    // The codec function encodes each payload field (issue #2945).
     conn.prepare_cached(
         "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
-         VALUES (?1, ?2, ?3, ?4)",
+         VALUES (?1, ?2, harvest_encode_event(?3), ?4)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -860,18 +861,25 @@ pub fn load_history(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Vec
 ///
 /// The size is the sum of the stored event JSON lengths. The byte cap reads
 /// it, so the load costs no second scan.
+///
+/// The codec function decodes each payload field (issue #2945). The size
+/// stays the size of the stored text.
 pub fn load_history_sized(
     conn: &Connection,
     exec_id: ExecutionId,
 ) -> SqliteResult<(Vec<WorkflowEvent>, u64)> {
-    let mut stmt = conn
-        .prepare_cached("SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq")?;
-    let rows = stmt.query_map(params![exec_id.to_string()], |row| row.get::<_, String>(0))?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT harvest_decode_event(event_json), length(CAST(event_json AS BLOB)) \
+         FROM harvest_events WHERE exec_id = ?1 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![exec_id.to_string()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
     let mut out = Vec::new();
     let mut bytes = 0_u64;
     for r in rows {
-        let json = r?;
-        bytes = bytes.saturating_add(json.len() as u64);
+        let (json, stored) = r?;
+        bytes = bytes.saturating_add(u64::try_from(stored).unwrap_or_default());
         out.push(serde_json::from_str(&json)?);
     }
     Ok((out, bytes))
@@ -913,7 +921,8 @@ pub fn retry_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<
 fn last_event(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<WorkflowEvent>> {
     let last: Option<String> = conn
         .prepare_cached(
-            "SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq DESC LIMIT 1",
+            "SELECT harvest_decode_event(event_json) FROM harvest_events \
+             WHERE exec_id = ?1 ORDER BY seq DESC LIMIT 1",
         )?
         .query_row(params![exec_id.to_string()], |row| row.get(0))
         .optional()?;
@@ -1313,6 +1322,7 @@ mod tests {
 
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         let parent = ExecutionId::new();
         let child = ExecutionId::new();
         let config = RunConfig {

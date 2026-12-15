@@ -644,6 +644,13 @@ stores, so it can be a subset of the Postgres body.
 | `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
+| `GET /openapi.json` | the Postgres document. It needs no admin |
+| `GET /admin/config`, `/admin/overrides`, `/admin/preflight` | admin only. See [Admin reads](#admin-reads) |
+| `GET /admin/usage` | admin only. `from`, `to`, `group_by` |
+| `GET /admin/version-gates/usage` | admin only. `workflow_name`, `change_id`, `recorded_version`, `state_group`, `shard_id` |
+| `GET /admin/version-gates/retirement-check` | admin only. `change_id`, `min_safe_version`, `workflow_name`, `state_group`, `shard_id` |
+| `GET /admin/workflow-types/reachability` | admin only. `workflow_type` |
+| `POST /workflows/{id}/replay-diagnosis` | admin only. It writes nothing |
 | `GET /admin/schedules`, `GET /admin/schedules/{id}` | [Schedules](#schedules-and-retention) (#2471) |
 | `POST /admin/schedules/workflow` | upserts, and answers `201` |
 | `PATCH`, `DELETE /admin/schedules/{id}` | a `PATCH` of a code schedule sets an override |
@@ -709,6 +716,57 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Admin reads
+
+The admin reads answer with the Postgres bodies, built by the same pure
+steps. One file is one shard, so each body names shard `0`.
+
+- `GET /admin/config` reports the configuration that the plugin started
+  with. The payload caps and the usage limits come from the builder, as on
+  Postgres. `tls.stored` is `null`, because this backend stores no TLS
+  policy. This backend enforces no payload cap and has no payload store, so
+  those fields report the configuration only.
+- `GET /admin/overrides` lists the schedule overrides. This backend has no
+  run default or activity default override, so those lists are empty.
+- `GET /admin/preflight` runs `api_reachability`, `migrations`,
+  `shard_availability`, `writer_lock`, `worker_coverage`,
+  `admin_auth_boundary` and `scanner_liveness`. The checks that read the
+  file share the Postgres budget. The Postgres checks of the catalog, the
+  schedules, the dead letters, the retention visibility and the history
+  ceiling do not run here yet.
+- `GET /admin/usage` counts the starts, the terminal events and the agent
+  cost ledger rows of each group. A history on this backend holds no
+  `ActivityStarted` event. So `activity_executions`,
+  `activity_executions_failed` and `activity_compute_seconds` read `0`.
+- `GET /admin/version-gates/usage` and `/retirement-check` read the
+  `version:` markers, as on Postgres. A run with no start time from an old
+  file reads as the oldest run.
+- `POST /workflows/{id}/replay-diagnosis` replays the stored history with
+  the history policy and the app state of the drive. It writes nothing.
+
+### Payload decode on read
+
+The history stores codec envelopes, as on Postgres. The runtime and the
+reader use the payload codecs of the builder. `decode_payloads_on_read()`
+opts the admin reads into decode, with the Postgres gate: the flag and an
+admin caller. These reads then decode their response copies:
+
+- `GET /workflows/{id}` and its by-id form: the events and the carry-over.
+- `GET /workflows/{id}/history`.
+- `GET /workflows/{id}/history/export` with `payload_policy=full`. A
+  `redacted` export never decodes.
+- `POST /workflows/{id}/replay-diagnosis`. With the gate closed, only the
+  identity codec decodes. Another codec then gives the Postgres `410`.
+
+A field that does not decode becomes an `_harvest_undecodable` marker, and
+the read still answers `200`. Each read that meets an envelope writes one
+`payload.decode_read` audit row with no payload in it. A caller that is not
+an admin gets the stored envelopes.
+
+The run columns hold plain values on this backend. So the result and stack
+reads decode nothing. Column encoding is not ported yet
+([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
 
 ### Update-with-start
 
@@ -1230,7 +1288,6 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| `decode_payloads_on_read`: this backend stores no codec envelope, so a read has nothing to decode | [#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945) |
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 | `agent_overlay_store`, `cost_deferrable_activities`, `WorkerConfig::with_cost_hold` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
 | `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |

@@ -103,6 +103,12 @@ mod triage_parity;
 #[path = "sqlite_plugin/admin_read_parity.rs"]
 mod admin_read_parity;
 
+#[path = "sqlite_plugin/version_read_parity.rs"]
+mod version_read_parity;
+
+#[path = "sqlite_plugin/payload_codec_parity.rs"]
+mod payload_codec_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
@@ -367,7 +373,7 @@ fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
     let built = std::panic::catch_unwind(|| {
         TestApp::new()
             .config(config(dir.path()))
-            .plugin(plugin().decode_payloads_on_read())
+            .plugin(plugin().cost_deferrable_activities(["shout"]))
     });
     let payload = built.err().expect("the build refuses the option");
     let message = payload
@@ -375,7 +381,7 @@ fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
         .cloned()
         .unwrap_or_default();
     assert!(
-        message.contains("decode_payloads_on_read (#2945)"),
+        message.contains("cost_deferrable_activities (#2947)"),
         "{message}"
     );
 }

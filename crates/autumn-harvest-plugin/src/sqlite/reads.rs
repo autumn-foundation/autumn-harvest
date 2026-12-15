@@ -23,12 +23,15 @@
 use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::history_export::HistoryPayloadPolicy;
 use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
 use autumn_harvest_sqlite::{ChildRun, CountFilter, ExecutionDescription, LogFilter, SqliteReader};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
+use autumn_web::session::Session;
 use axum::Json;
 use axum::extract::{Path, RawQuery, State};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -1002,23 +1005,35 @@ pub(super) async fn stack_by_id(
 
 // ── History export ──────────────────────────────────────────────────────────
 
+/// The route template of the export, for its decode audit row.
+const EXPORT_ROUTE: &str = "GET /workflows/{id}/history/export";
+
 /// `GET /workflows/{id}/history/export` (issue #544).
 ///
-/// This backend stores no codec envelope, so the export decodes nothing.
-/// The `redacted` policy still drops each payload.
+/// The export reads the stored history, as on Postgres. The `redacted`
+/// policy drops each payload, envelope and all, and never decodes. The
+/// `full` policy decodes under the read-path gate and writes its audit row.
 pub(super) async fn history_export(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let query = api::parse_history_export_query(&pairs)?;
     let (run, replay) = state
         .handle()?
-        .read(move |reader| Ok((Run::read(reader, exec)?, reader.replay_input(exec)?)))
+        .read(move |reader| Ok((Run::read(reader, exec)?, reader.stored_replay_input(exec)?)))
         .await
         .map_err(map_error)?;
+    // A decode only to redact would expose plaintext for nothing.
+    let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
+        super::decode::decoder(&state, session).await
+    } else {
+        None
+    };
     let (execution_timeout, deadline_at) = replay.deadline();
     let request = autumn_harvest::history_export::HistoryExportRequest {
         workflow_name: run.workflow_name,
@@ -1038,10 +1053,16 @@ pub(super) async fn history_export(
         start_provenance: None,
     };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
-    Ok(
-        match autumn_harvest::history_export::export_history_decoded(request, None, &mut outcome) {
-            Ok(document) => Json(document).into_response(),
-            Err(error) => api::history_export_error_response(error),
-        },
-    )
+    let result = autumn_harvest::history_export::export_history_decoded(
+        request,
+        decoder.as_ref(),
+        &mut outcome,
+    );
+    // The decode runs before the size check, so a rejected export is
+    // audited too, as on Postgres.
+    super::decode::audit_decoded(&state, &headers, exec, EXPORT_ROUTE, outcome).await;
+    Ok(match result {
+        Ok(document) => Json(document).into_response(),
+        Err(error) => api::history_export_error_response(error),
+    })
 }

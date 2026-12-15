@@ -532,9 +532,9 @@ impl Shared {
         }
         // Each tenant file has its own retention status (issue #2471).
         let retention = Arc::new(Retention::new(&registry.retention));
+        let reader = super::open_reader(&path, &registry);
         drop(registry);
-        let reader = autumn_harvest_sqlite::SqliteReader::open(&path)
-            .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))?;
+        let reader = reader?;
         if let Some(replicas) = &self.replicas {
             super::replica::record_database(&path, db.path())?;
             replicas.attach(&key, &path, epoch);

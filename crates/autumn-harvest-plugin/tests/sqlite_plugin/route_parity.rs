@@ -47,9 +47,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/status", 2949),
     ("GET /admin/tasks/{id}/eligibility", 2948),
     ("GET /admin/tls/key-exchange-policy", 2941),
-    ("GET /admin/version-gates/retirement-check", 2941),
-    ("GET /admin/version-gates/usage", 2941),
-    ("GET /admin/workflow-types/reachability", 2941),
     (
         "GET /admin/workflow-types/{workflow_name}/run-defaults",
         2941,
@@ -106,7 +103,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         2941,
     ),
     ("POST /workflows/{id}/erase-payloads", 2945),
-    ("POST /workflows/{id}/replay-diagnosis", 2941),
     ("PUT /admin/agents/{kind}/sampling-policy", 2947),
     ("PUT /admin/tls/key-exchange-policy", 2941),
     ("PUT /agents/{kind}/profile/policy", 2947),

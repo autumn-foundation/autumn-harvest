@@ -51,6 +51,7 @@ mod operator_reads;
 mod overlay_log;
 mod overlay_log_connector;
 mod payload_caps;
+mod payload_codec;
 mod payload_depth;
 mod portable_activity;
 mod portable_fixture;

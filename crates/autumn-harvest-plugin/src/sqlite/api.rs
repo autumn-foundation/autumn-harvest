@@ -23,6 +23,9 @@
 //!
 //! The schedule and retention admin routes are in `ops` (issue #2471).
 //!
+//! The admin read models are in `admin_reads` and `version_reads`. They call
+//! the pure report steps of the Postgres routes.
+//!
 //! With `sqlite_per_tenant`, `/tenants/{key}/..` serves the same routes on
 //! one fleet tenant (issue #2472). `{key}` is the app's routing key. The gate
 //! covers these routes too.
@@ -31,6 +34,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest_sqlite::{
     Admission, ExecutionDescription, ExecutionFilter, ExecutionSummary, HistoryFilter, ListCursor,
     SqliteError, StartOptions, Stored,
@@ -42,7 +46,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -283,6 +287,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::ui::routes())
         .merge(super::handlers::routes(flags))
         .merge(super::admin_reads::routes(flags))
+        .merge(super::version_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
         .route("/{*rest}", any(not_ported))
@@ -859,8 +864,21 @@ async fn list_registered(State(state): State<ApiState>) -> Result<Json<Value>, A
         .map_err(|error| AutumnError::internal_server_error_msg(error.to_string()))
 }
 
+/// The route template of the describe read, for its decode audit row.
+const DESCRIBE_ROUTE: &str = "GET /workflows/{id}";
+
+/// The route template of the history page, for its decode audit row.
+const HISTORY_ROUTE: &str = "GET /workflows/{id}/history";
+
 /// `GET /workflows/{id}`: the run and its first 100 events, as on Postgres.
-async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Value, AutumnError> {
+///
+/// With `decoder`, the events and the carry-over decode, and the outcome
+/// counts each envelope.
+async fn describe_json(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    decoder: Option<&PayloadCodecs>,
+) -> Result<(Value, LossyDecodeOutcome), AutumnError> {
     let description = handle.describe(exec).await.map_err(map_error)?;
     let page_size = u32::try_from(crate::api::DEFAULT_HISTORY_PAGE).unwrap_or(u32::MAX);
     let page = handle
@@ -868,11 +886,17 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
         .await
         .map_err(map_error)?;
     let parent = handle.parent(exec).await.map_err(map_error)?;
-    let events: Vec<Value> = page
+    let mut outcome = LossyDecodeOutcome::default();
+    let mut events: Vec<Value> = page
         .events
         .iter()
         .filter_map(|paged| serde_json::to_value(&paged.event).ok())
         .collect();
+    if let Some(codecs) = decoder {
+        for event in &mut events {
+            outcome = outcome.merged(codecs.decode_value_lossy(event));
+        }
+    }
     let mut body = json!({
         "parent_id": parent.map(|parent| parent.to_string()),
         "execution": execution_json(&description),
@@ -891,9 +915,19 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
     }) = page.events.first().map(|paged| &paged.event)
         && let Value::Object(fields) = &mut body
     {
+        let mut carryover = last_completion_result.clone();
+        let mut last_error = last_error.clone();
+        if let Some(codecs) = decoder {
+            if let Some(value) = carryover.as_mut() {
+                outcome = outcome.merged(codecs.decode_value_lossy(value));
+            }
+            if let Some(error) = last_error.as_mut() {
+                outcome = outcome.merged(crate::api::decode_error_field(codecs, error));
+            }
+        }
         let optional = [
-            ("last_completion_result", last_completion_result.clone()),
-            ("last_error", last_error.clone().map(Value::from)),
+            ("last_completion_result", carryover),
+            ("last_error", last_error.map(Value::from)),
             (
                 "scheduled_time",
                 scheduled_time.and_then(|at| serde_json::to_value(at).ok()),
@@ -905,15 +939,34 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
             }
         }
     }
+    Ok((body, outcome))
+}
+
+/// The describe body of `exec`. A decoded read writes its audit row.
+async fn describe_audited(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    headers: &HeaderMap,
+    session: Option<axum::Extension<Session>>,
+) -> Result<Value, AutumnError> {
+    let decoder = super::decode::decoder(state, session).await;
+    let (body, outcome) = describe_json(handle, exec, decoder.as_ref()).await?;
+    super::decode::audit_decoded(state, headers, exec, DESCRIBE_ROUTE, outcome).await;
     Ok(body)
 }
 
 async fn get_workflow(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Json<Value>, AutumnError> {
     let exec = parse_exec(&id)?;
-    Ok(Json(describe_json(&state.handle()?, exec).await?))
+    let handle = state.handle()?;
+    Ok(Json(
+        describe_audited(&state, &handle, exec, &headers, session).await?,
+    ))
 }
 
 /// Set `X-Harvest-Execution-Id` to the run that a by-id route resolved, as
@@ -963,11 +1016,17 @@ async fn get_by_id(
         workflow_name,
         workflow_id,
     }): Path<ByIdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     let exec = resolve_key(&handle, &workflow_name, &workflow_id).await?;
+    // The Postgres by-id route delegates to the describe route, so its
+    // audit row names that route.
     Ok(by_id_response(
-        describe_json(&handle, exec).await.map(Json),
+        describe_audited(&state, &handle, exec, &headers, session)
+            .await
+            .map(Json),
         exec,
     ))
 }
@@ -996,10 +1055,13 @@ async fn get_history(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Json<Value>, AutumnError> {
     let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let (limit, after, event_types) = crate::api::parse_workflow_history_query(&pairs)?;
+    let decoder = super::decode::decoder(&state, session).await;
     let mut filter = HistoryFilter::new()
         .after(after)
         .limit(u32::try_from(limit).unwrap_or(u32::MAX));
@@ -1009,17 +1071,23 @@ async fn get_history(
         .history_page(exec, filter)
         .await
         .map_err(map_error)?;
+    let mut outcome = LossyDecodeOutcome::default();
     let events: Vec<Value> = page
         .events
         .iter()
         .map(|paged| {
-            let (event_type, data) = match serde_json::to_value(&paged.event) {
+            let (event_type, mut data) = match serde_json::to_value(&paged.event) {
                 Ok(Value::Object(mut fields)) => (
                     fields.remove("type").unwrap_or(Value::Null),
                     fields.remove("data").unwrap_or_else(|| json!({})),
                 ),
                 _ => (Value::Null, json!({})),
             };
+            // One bad envelope degrades to a marker, and the page still
+            // answers `200`, as on Postgres.
+            if let Some(codecs) = decoder.as_ref() {
+                outcome = outcome.merged(codecs.decode_value_lossy(&mut data));
+            }
             json!({
                 "id": paged.id,
                 "event_id": paged.event_id,
@@ -1029,6 +1097,7 @@ async fn get_history(
             })
         })
         .collect();
+    super::decode::audit_decoded(&state, &headers, exec, HISTORY_ROUTE, outcome).await;
     Ok(Json(json!({
         "events": events,
         "next_cursor": page.next.map(|cursor| cursor.to_string()),

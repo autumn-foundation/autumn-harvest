@@ -167,11 +167,8 @@ impl SqliteRuntime {
         }
         Self::check_override_outputs(&self.activities, &request.activity_overrides)?;
 
-        let rows = stored::event_rows(&tx, exec)?;
-        let events = rows
-            .iter()
-            .map(|(_, json)| serde_json::from_str(json))
-            .collect::<Result<Vec<WorkflowEvent>, _>>()?;
+        // The decoded history, as the Postgres fork reads it (issue #2945).
+        let events = store::load_history(&tx, exec)?;
         let fork_event_id = match &request.fork_point {
             None => 0,
             Some(point) => resolve_reset_point(&events, point).map_err(skip_reason_to_error)?,
@@ -222,7 +219,7 @@ impl SqliteRuntime {
             false,
         )?;
 
-        let bytes = write_history(&tx, exec, new_exec, &rows, fork_event_id, &request)?;
+        let bytes = write_history(&tx, exec, new_exec, &events, fork_event_id, &request)?;
         let count = u64::try_from(store::next_seq(&tx, new_exec)?).unwrap_or(u64::MAX);
         check_history_caps(self.history_policy, count, bytes)?;
         if let (Some(quota), Some(key)) = (&admission.quota, &keys.quota)
@@ -310,25 +307,23 @@ impl SqliteRuntime {
 /// `fork_event_id`, then the fork marker and the override events. Returns
 /// the stored bytes of the new history.
 ///
-/// A fork at point 0 with a new input copies `WorkflowStarted` with that
-/// input. Every other field keeps its stored bytes.
+/// A fork at point 0 with a new input appends the decoded `WorkflowStarted`
+/// of `events` with that input. The append encodes it, as the Postgres fork
+/// encodes its new start event (issue #2945). Without a new input, each
+/// copied row keeps its stored bytes.
 fn write_history(
     tx: &Connection,
     exec: ExecutionId,
     new_exec: ExecutionId,
-    rows: &[(i64, String)],
+    events: &[WorkflowEvent],
     fork_event_id: i64,
     request: &WorkflowForkRequest,
 ) -> SqliteResult<u64> {
-    let recorded_at = jiff::Timestamp::now().as_microsecond();
-    match &request.input {
-        Some(input) => {
-            let started = with_start_input(&rows[0].1, input)?;
-            stored::append_raw_events(tx, new_exec, rows[0].0, &[&started], recorded_at)?;
-        }
-        None => {
-            stored::copy_prefix(tx, exec, new_exec, fork_event_id, recorded_at)?;
-        }
+    if let Some(input) = &request.input {
+        store::append_event(tx, new_exec, &with_start_input(events, input)?)?;
+    } else {
+        let recorded_at = jiff::Timestamp::now().as_microsecond();
+        stored::copy_prefix(tx, exec, new_exec, fork_event_id, recorded_at)?;
     }
     for event in fork_tail(exec, fork_event_id, request) {
         store::append_event(tx, new_exec, &event)?;
@@ -368,14 +363,15 @@ fn fork_workflow_id(
     Ok(workflow_id)
 }
 
-/// The stored `WorkflowStarted` row `stored` with `input` as its
-/// `data.input`. The other fields keep their stored bytes.
-fn with_start_input(stored: &str, input: &Value) -> SqliteResult<String> {
-    let mut row: Value = serde_json::from_str(stored)?;
-    if let Some(data) = row.get_mut("data").and_then(Value::as_object_mut) {
-        data.insert("input".to_string(), input.clone());
+/// The first event of `events`, a `WorkflowStarted`, with `input` as its
+/// input. The other fields keep their decoded values.
+fn with_start_input(events: &[WorkflowEvent], input: &Value) -> SqliteResult<WorkflowEvent> {
+    let mut started = events.first().cloned();
+    match &mut started {
+        Some(WorkflowEvent::WorkflowStarted { input: slot, .. }) => slot.clone_from(input),
+        _ => return Err(SqliteError::corrupt("WorkflowStarted")),
     }
-    Ok(serde_json::to_string(&row)?)
+    started.ok_or_else(|| SqliteError::corrupt("WorkflowStarted"))
 }
 
 /// Resolve the activities that a fork scheduled in this cycle, in the cycle
