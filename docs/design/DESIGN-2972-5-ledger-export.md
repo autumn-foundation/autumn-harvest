@@ -215,7 +215,9 @@ computation, so the logic lives once.
 
 - `AuditSink` and `AuditBatch` do not change.
 - The plugin's `ReqwestAuditSink` implements both traits.
-- A receiver dedupes on `(stream_id, seq)`.
+- A receiver dedupes on `(stream_id, shard, seq)`. The first plan said
+  `(stream_id, seq)`. #3074 added the shard, because each shard has its
+  own seq.
 - The build refuses a ledger webhook URL that equals the audit webhook URL.
 - The chain fold uses a domain-parameterized `link`. The `canonical_record`
   tests pin the audit bytes, so the audit stream stays byte-identical.
@@ -311,8 +313,8 @@ lives in core and is off by default.
 - The chain key is required. With a sink set, the streamer runs too.
 - The SQLite plugin reads the config into `SqliteParts`. An embedded app
   calls `SqliteRuntime::set_write_ledger`.
-- The plugin build refuses `write_ledger` with `sqlite_per_tenant` until
-  #2947 allows the agent per tenant.
+- The first plan refused `write_ledger` with `sqlite_per_tenant`. #3073
+  dropped that refusal: see "As built (#3073)". No build refuses it.
 
 **Claim and sequence (#3068).** Each backend stamps a dense seq under a
 lock, so a seq never repeats and never leaves a hole.
@@ -518,6 +520,16 @@ Both backend files also hold these cases:
   of both, under the rules of [section 5.2](#52-storage).
 - Gate: the phase 5 row of [section 9](#9-tests).
 - Risk retired: auditable evidence with no second store of personal data.
+- Ships: the operator docs (#3077). The write ledger section of
+  `docs/audit-export.md` states the switch, the fields, the OCSF shape, the
+  keyed digests, the erasure rule and the chain field order. It says that
+  the export is not a Ledger profile. `docs/sqlite-backend.md`,
+  `docs/sqlite-plugin.md`, section 29 of `docs/agent-adapter.md` and
+  `docs/upgrading/agent-write-ledger.md` cover each backend.
+  `audit_export_docs.rs` guards the section against the code.
+- #3077 also adds `HarvestSqlite::destroy_write_ledger_key`. Before it, an
+  app under `HarvestPlugin` on SQLite could not reach the key destroy of
+  #3075.
 
 Phase 5 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).

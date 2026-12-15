@@ -1002,3 +1002,53 @@ async fn each_tenant_streams_its_ledger_under_its_own_stream_id() {
     );
     fx.fleet.close_all().await;
 }
+
+/// Issue #3077: the plugin handle destroys the write ledger digest key of a
+/// run. SQLite has no erase yet (#2945), so this is the step an app takes.
+/// The first destroy deletes the live key. The second finds only the marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_handle_destroys_the_write_ledger_key_of_a_run() {
+    use autumn_harvest::ledger_digest::LedgerRoot;
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig};
+    use autumn_harvest_plugin::sqlite::HarvestSqlite;
+
+    let ledger = WriteLedgerConfig::new(
+        LedgerCode::new("root-1").expect("a code"),
+        LedgerRoot::generate(),
+    )
+    .with_write_activity("ledger_write")
+    .expect("a code");
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![ledger_flow])
+        .activities(activities![ledger_write])
+        .write_ledger(ledger)
+        .api("/harvest");
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    let response = fx
+        .client
+        .post("/harvest/workflows/ledger_flow/start")
+        .json(&json!({ "input": null }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let exec = response.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for(&fx.client, &format!("/harvest/workflows/{exec}"), |body| {
+        body["execution"]["state"] == "COMPLETED"
+    })
+    .await;
+
+    let control = fx.client.state().extension::<HarvestSqlite>().unwrap();
+    let exec: ExecutionId = exec.parse().expect("an execution id");
+    assert!(
+        control.destroy_write_ledger_key(exec).await.unwrap(),
+        "the run recorded a digest, so it had a live key"
+    );
+    assert!(
+        !control.destroy_write_ledger_key(exec).await.unwrap(),
+        "a second destroy finds only the marker"
+    );
+}

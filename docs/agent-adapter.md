@@ -4538,7 +4538,8 @@ pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
 opt in still records the same bytes as before. Phase 2 adds outcome kinds
 and allows the `Enforce` mode (issue #3031). Phase 3 adds undo tokens and
 compensation, and lifts the class clamp (issue #3052). Phase 4 imports the
-tools of an MCP server at the top class (issue #3067).
+tools of an MCP server at the top class (issue #3067). Phase 5 records
+each resolved write in an opt-in [write ledger](#the-write-ledger-phase-5).
 [Shadow mode](#shadow-mode-phase-1) below tells an operator how to opt in
 safely. [Enforce mode](#enforce-mode-phase-2) says when to turn it on.
 [The lift of the class clamp](#the-lift-of-the-class-clamp-phase-3) says
@@ -5634,4 +5635,89 @@ Read the
 in the phase 4 upgrade guide before you deploy. It also lists each struct
 literal and signature that breaks. The
 [phase 4 gate](design/DESIGN-2972-4-mcp.md#10-gate-and-what-it-ships)
+lists what the phase ships.
+
+### The write ledger (phase 5)
+
+Phase 5 records each resolved write of the agent in an opt-in write ledger
+(issues #3068 to #3077). A record holds codes, ids, times and keyed
+digests only, never a payload. It streams to a sink of your SIEM under a
+keyed chain. It is not a Ledger profile of `docs/ledger/`, which describes
+SQL. Phase 5 adds no `WorkflowEvent` variant, no writer of
+`harvest_events` and no patch id.
+
+**Turn it on.** The ledger is off by default. The switch is an engine
+option, so it works on both backends:
+
+| Where | Call |
+|---|---|
+| Postgres | `HarvestBuilder::write_ledger(config)` |
+| SQLite | `SqliteRuntime::set_write_ledger(Some(Arc::new(config)))` |
+| `HarvestPlugin` | `HarvestPlugin::write_ledger(config)` |
+
+`reversibility::ledger::write_ledger_config` builds the config. It names
+the four write-path activities in `WRITE_PATH_ACTIVITIES`. The root seals
+the digest key of each run, so keep it outside the database.
+
+```rust
+use autumn_harvest::builder::HarvestBuilder;
+use autumn_harvest::ledger_digest::LedgerRoot;
+use autumn_harvest::write_ledger::LedgerCode;
+use autumn_harvest_agent::reversibility::ledger::{
+    WRITE_PATH_ACTIVITIES, write_ledger_config,
+};
+
+fn with_ledger(
+    builder: HarvestBuilder,
+    root: &[u8],
+) -> Result<HarvestBuilder, Box<dyn std::error::Error>> {
+    let root = LedgerRoot::from_bytes(root)?;
+    let config = write_ledger_config(LedgerCode::new("root-2026")?, root)?;
+    for name in WRITE_PATH_ACTIVITIES {
+        assert!(config.is_write_activity(name));
+    }
+    Ok(builder.write_ledger(config))
+}
+```
+
+Add `WriteLedgerConfig::with_export` to stream the rows. Without an export
+the rows stay in the store.
+
+**What the agent records.** With the switch on, each reversibility mode
+writes rows, `Off` included. A row holds what history holds. With
+reversibility `Off`, the outcome kind and the class are `null`.
+
+- A resolved call of `agent_tool_call`, `agent_tool_effect` or
+  `agent_tool_reconcile` stages one `call` row through
+  `reversibility::ledger::stage_call`. The digest of the input covers the
+  JSON bytes of the arguments, under the role `tool_args`. The digest of
+  the output covers the result text that the model reads, under the role
+  `tool_result`.
+- A call with an unknown outcome and its reconcile record two rows.
+- `agent_tool_compensate` stages one `compensation` row through
+  `stage_compensation`. It names the compensated call and its status, and
+  holds no digest. So a compensation run creates no key.
+- A tool name or a call id that fails the id check records as `null`. The
+  row still records.
+- The waiver field stays `null`, because the activity input does not
+  carry the waiver of the model turn.
+- A terminal timeout or a cancel writes no row yet, on either backend.
+
+A ledger write changes no decision. The engine stores the staged rows in
+the transaction that completes the attempt, so a failed attempt and a
+replay write none.
+
+**Erasure.** Each digest is an HMAC under a random key of the run. Postgres
+erasure destroys that key, and changes no ledger row. So the chain still
+verifies, and nobody can recompute an old digest. SQLite has no erase yet
+(#2945): call `SqliteRuntime::destroy_write_ledger_key`, or
+`HarvestSqlite::destroy_write_ledger_key` under `HarvestPlugin`, for each
+run that you erase.
+
+[The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
+section of the audit export guide holds the fields, the OCSF shape, the
+digest formula, the chain field order and the erasure rule. Read the
+[write ledger upgrade guide](upgrading/agent-write-ledger.md) before you
+turn it on. The
+[phase 5 gate](design/DESIGN-2972-5-ledger-export.md#10-gate-and-what-it-ships)
 lists what the phase ships.

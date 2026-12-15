@@ -522,3 +522,319 @@ fn the_lazy_migration_rollback_builds_no_index() {
         path.display()
     );
 }
+
+/// The heading of the write ledger section of `docs/audit-export.md`
+/// (issue #3077).
+const LEDGER_HEADING: &str = "## The write ledger of agent writes (epic #2972)";
+
+/// The write ledger section: its heading up to the next level-2 heading.
+fn ledger_section(doc: &str) -> &str {
+    let start = doc
+        .find(LEDGER_HEADING)
+        .unwrap_or_else(|| panic!("docs/audit-export.md has no `{LEDGER_HEADING}` section"));
+    let body = &doc[start + LEDGER_HEADING.len()..];
+    let end = body
+        .find("\n## ")
+        .map_or(doc.len(), |rel| start + LEDGER_HEADING.len() + rel);
+    &doc[start..end]
+}
+
+/// The text of the string or number literal of `pub const <name>` in
+/// `source`. A byte string drops its `b` prefix.
+fn const_literal(source: &str, name: &str) -> String {
+    let needle = format!("pub const {name}:");
+    let at = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("no `pub const {name}` in the source"));
+    let rest = &source[at..];
+    let eq = rest.find('=').expect("a const has a value");
+    let semi = rest.find(';').expect("a const ends with `;`");
+    let value = rest[eq + 1..semi].trim();
+    value.trim_start_matches('b').trim_matches('"').to_owned()
+}
+
+/// Issue #3077: the section names the opt-in switch on each backend, says
+/// that it is off by default, and says what a run with no opt-in writes.
+#[test]
+fn the_write_ledger_section_names_the_opt_in_switch() {
+    let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
+    let section = ledger_section(&doc);
+    for needle in [
+        "HarvestBuilder::write_ledger",
+        "HarvestPlugin::write_ledger",
+        "SqliteRuntime::set_write_ledger",
+        "reversibility::ledger::write_ledger_config",
+        "WriteLedgerConfig::with_export",
+        "off by default",
+        "writes no ledger row",
+    ] {
+        assert!(
+            contains_collapsed(section, needle),
+            "the write ledger section must name `{needle}`"
+        );
+    }
+}
+
+/// Issue #3077: "write ledger" and "Ledger profile" are easy to confuse.
+/// The section says that the export is not a Ledger profile, and links the
+/// page of the profiles.
+#[test]
+fn the_write_ledger_section_says_it_is_not_a_ledger_profile() {
+    let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
+    let section = ledger_section(&doc);
+    assert!(
+        contains_collapsed(section, "It is not a Ledger profile"),
+        "the write ledger section must say that it is not a Ledger profile"
+    );
+    assert!(
+        section.contains("(ledger/README.md)"),
+        "the write ledger section must link docs/ledger/README.md"
+    );
+}
+
+/// Issue #3077: each domain tag that the code uses appears in the section,
+/// so a receiver can recompute a digest or a link from the page.
+#[test]
+fn the_write_ledger_section_names_each_domain_tag_of_the_code() {
+    let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
+    let section = ledger_section(&doc);
+    let digest = read_normalized(&repo_root().join("crates/autumn-harvest/src/ledger_digest.rs"));
+    let chain =
+        read_normalized(&repo_root().join("crates/autumn-harvest/src/write_ledger/chain.rs"));
+    let tags = [
+        const_literal(&digest, "DIGEST_DOMAIN"),
+        const_literal(&digest, "SEAL_DOMAIN"),
+        const_literal(&chain, "LEDGER_CHAIN_DOMAIN"),
+        const_literal(&chain, "LEDGER_CHECKPOINT_DOMAIN"),
+        const_literal(&chain, "LEDGER_ENCODING_TAG"),
+    ];
+    for tag in tags {
+        assert!(
+            section.contains(&format!("`{tag}`")) || section.contains(&format!("\"{tag}\"")),
+            "the write ledger section must name the domain tag `{tag}`"
+        );
+    }
+}
+
+/// Issue #3077: the section lists each field of `WriteLedgerEntry`. A new
+/// field fails this guard until the page says what it holds.
+#[test]
+fn the_write_ledger_section_names_each_entry_field() {
+    let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
+    let section = ledger_section(&doc);
+    let entry =
+        read_normalized(&repo_root().join("crates/autumn-harvest/src/write_ledger/entry.rs"));
+    let start = entry
+        .find("pub struct WriteLedgerEntry {")
+        .expect("entry.rs defines WriteLedgerEntry");
+    let body = &entry[start..];
+    let body = &body[..body.find("\n}").expect("the struct ends")];
+    let fields: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pub "))
+        .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim()))
+        .collect();
+    assert!(
+        fields.len() >= 19,
+        "the field scan of WriteLedgerEntry found too few fields: {fields:?}"
+    );
+    for field in fields {
+        assert!(
+            section.contains(&format!("`{field}`")),
+            "the write ledger section must name the entry field `{field}`"
+        );
+    }
+}
+
+/// Issue #3077: the section states the OCSF class, activity, profile,
+/// version and extension that the code emits.
+#[test]
+fn the_write_ledger_section_states_the_ocsf_shape() {
+    let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
+    let section = ledger_section(&doc);
+    let ocsf = read_normalized(&repo_root().join("crates/autumn-harvest/src/write_ledger/ocsf.rs"));
+    let class: u32 = const_literal(&ocsf, "OCSF_CLASS_API_ACTIVITY")
+        .parse()
+        .expect("a class uid");
+    let activity: u32 = const_literal(&ocsf, "OCSF_ACTIVITY_OTHER")
+        .parse()
+        .expect("an activity id");
+    let needles = [
+        format!("`{class}`"),
+        format!("`{activity}`"),
+        format!("`{}`", class * 100 + activity),
+        format!("`{}`", const_literal(&ocsf, "OCSF_VERSION")),
+        format!("`{}`", const_literal(&ocsf, "OCSF_PROFILE_AI_OPERATION")),
+        format!("`{}`", const_literal(&ocsf, "WRITE_LEDGER_EXTENSION")),
+        format!(
+            "`\"{}\"`",
+            const_literal(&ocsf, "WRITE_LEDGER_EXTENSION_UID")
+        ),
+    ];
+    for needle in needles {
+        assert!(
+            section.contains(&needle),
+            "the write ledger section must state the OCSF value {needle}"
+        );
+    }
+}
+
+/// Issue #3077: the SQLite guides name the switch, the export and the key
+/// destroy of the write ledger. The plugin guide says that the audit export
+/// options do nothing on SQLite yet, so no page implies a parity that the
+/// code does not have.
+#[test]
+fn the_sqlite_guides_name_the_write_ledger_and_the_audit_export_gap() {
+    let backend = read_normalized(&repo_root().join("docs/sqlite-backend.md"));
+    for needle in [
+        "SqliteRuntime::set_write_ledger",
+        "export_write_ledger_once",
+        "destroy_write_ledger_key",
+    ] {
+        assert!(
+            contains_collapsed(&backend, needle),
+            "docs/sqlite-backend.md must name `{needle}`"
+        );
+    }
+    let plugin = read_normalized(&repo_root().join("docs/sqlite-plugin.md"));
+    assert!(
+        contains_collapsed(&plugin, "HarvestPlugin::write_ledger"),
+        "docs/sqlite-plugin.md must name the write ledger switch"
+    );
+    assert!(
+        markers_near(&plugin, "audit_export_webhook", "2947"),
+        "docs/sqlite-plugin.md must say that the audit export options wait for #2947"
+    );
+}
+
+/// One canonical field as the write ledger section describes it: a
+/// big-endian `u32` length, then the UTF-8 text. `None` is the absent mark.
+fn documented_field(out: &mut Vec<u8>, text: Option<&str>) {
+    match text {
+        Some(text) => {
+            let len = u32::try_from(text.len()).expect("a short field");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        None => out.extend_from_slice(&u32::MAX.to_be_bytes()),
+    }
+}
+
+/// Issue #3077: the section states the text form of each canonical field.
+/// The next guard builds the bytes from these rules.
+#[test]
+fn the_write_ledger_section_states_the_text_form_of_each_field() {
+    let doc = read_normalized(&repo_root().join("docs/audit-export.md"));
+    let section = ledger_section(&doc);
+    for needle in [
+        "`1` retriable, `2` confined, `4` reconcilable and `8` truncated",
+        "hyphenated lowercase UUID",
+        "with one space",
+        "a present field of length 0",
+    ] {
+        assert!(
+            contains_collapsed(section, needle),
+            "the write ledger section must state `{needle}`"
+        );
+    }
+}
+
+/// Issue #3077: a receiver recomputes a link from the page alone. So the
+/// canonical bytes that the section describes equal the bytes that the
+/// chain covers, for an entry that sets each kind of field.
+#[test]
+fn the_write_ledger_section_describes_the_canonical_bytes_of_the_code() {
+    use autumn_harvest::ledger_digest::{DigestRole, LedgerKey};
+    use autumn_harvest::time::Timestamp;
+    use autumn_harvest::types::{ActivityExecId, ExecutionId};
+    use autumn_harvest::write_ledger::{
+        LedgerCallRef, LedgerClass, LedgerCode, LedgerCodes, LedgerId, LedgerPosition, LedgerStep,
+        LedgerTag, LedgerTags, LedgerUnknown, WriteLedgerEntry, canonical_ledger_entry,
+    };
+
+    let code = |text: &str| LedgerCode::new(text).expect("a code");
+    let execution = ExecutionId::new();
+    let activity = ActivityExecId::new();
+    let occurred: Timestamp = "2026-12-14T16:30:00.123456Z".parse().expect("a time");
+    let mut entry = WriteLedgerEntry::new(
+        execution,
+        activity,
+        code("agent_tool_effect"),
+        2,
+        LedgerStep::Call,
+        occurred,
+    );
+    entry.call = Some(LedgerCallRef::new(
+        execution,
+        3,
+        LedgerId::new("toolu_01ABC").expect("an id"),
+    ));
+    entry.tool = Some(LedgerId::new("send_email").expect("an id"));
+    entry.outcome = Some(code("unknown"));
+    entry.unknown = Some(LedgerUnknown::new(code("timeout"), true, 2));
+    let mut class = LedgerClass::new(code("external"), code("residue"), code("declared"));
+    class.retriable = true;
+    class.confined = true;
+    entry.class = Some(class);
+    entry.residue = LedgerTags::new(vec![
+        LedgerTag::new(code("observation"), Some(code("mail.read"))),
+        LedgerTag::new(code("unknown"), None),
+    ])
+    .expect("tags");
+    entry.violations =
+        LedgerCodes::new(vec![code("precondition_echo"), code("late")]).expect("codes");
+    entry.truncated = true;
+    let key = LedgerKey::generate();
+    let input = key.digest(DigestRole::new("tool_args").expect("a role"), b"{}");
+    let input_hex = input.to_hex();
+    entry.input_digest = Some(input);
+
+    let stream = code("harvest_write_ledger");
+    let position = LedgerPosition {
+        stream_id: &stream,
+        shard: 4,
+        seq: 17,
+    };
+    let actual = canonical_ledger_entry(position, &entry).expect("canonical bytes");
+
+    let exec = execution.as_uuid().hyphenated().to_string();
+    let micros = occurred.as_microsecond().to_string();
+    let mut expected = Vec::new();
+    for field in [
+        Some("harvest-write-ledger-entry-v1"),
+        Some("harvest_write_ledger"),
+        Some("4"),
+        Some("17"),
+        Some(exec.as_str()),
+        Some(&activity.as_uuid().hyphenated().to_string()),
+        Some("2"),
+        Some("call"),
+        Some("agent_tool_effect"),
+        Some(micros.as_str()),
+        Some(exec.as_str()),
+        Some("3"),
+        Some("toolu_01ABC"),
+        Some("send_email"),
+        Some("unknown"),
+        Some("timeout"),
+        Some("2"),
+        Some("external"),
+        Some("residue"),
+        None,
+        Some("declared"),
+        Some("15"),
+        Some("observation=mail.read unknown"),
+        Some(""),
+        Some("precondition_echo late"),
+        None,
+        None,
+        Some(input_hex.as_str()),
+        None,
+    ] {
+        documented_field(&mut expected, field);
+    }
+    assert_eq!(
+        actual, expected,
+        "the canonical bytes of the code differ from the bytes that docs/audit-export.md describes"
+    );
+}

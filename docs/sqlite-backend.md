@@ -827,9 +827,11 @@ so `SqliteRuntime::destroy_write_ledger_key` gives the same step on its own.
 It deletes the sealed key and leaves a marker with no key material, so a
 later attempt of the run records no digest. No ledger row changes, so the
 keyed chain still verifies, and nobody can recompute an old digest. The
-later erase calls it for each run that it erases. A retention purge deletes
-the key with the run, as Postgres retention does. A fleet delete removes
-the file, so the key goes with it.
+later erase calls it for each run that it erases, each child run included.
+Under `HarvestPlugin`, `HarvestSqlite::destroy_write_ledger_key` runs it on
+the driver task. A retention purge deletes the key with the run, as
+Postgres retention does. A fleet delete removes the file, so the key goes
+with it.
 
 **The write ledger export (issue #3074).** With an export in the switch,
 the rows stream to a `WriteLedgerSink` under a dense seq and a keyed chain,
@@ -840,9 +842,17 @@ as on Postgres. Each file is shard 0. The claim runs under
 driver tick: the claim and the apply run on the driver, and the delivery on
 a task of its own. Each fleet tenant file streams under its own stream id,
 `harvest_write_ledger:tenant:<id>`. A tenant id over 36 bytes does not fit
-one, so that file is not streamed. [The audit export
-guide](audit-export.md#the-write-ledger-stream-issue-3074) has the wire format
-and the chain.
+one, so that file is not streamed.
+[The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
+section of the audit export guide has the switch, the fields, the OCSF
+shape, the keyed digests, the chain and the erasure rule. They are the
+same on both backends.
+
+**The audit export is not the write ledger.** This backend streams the
+write ledger only. It has no export of `harvest_audit_log` until #2947, so
+the `audit_export_*` options of the builder do nothing here. The two
+streams share no seq and no chain, so the write ledger closes no part of
+#2947.
 
 ---
 
@@ -1703,7 +1713,8 @@ implementation does not ship. The silent gaps follow the list.
 
 The silent gaps have issues too. `#[workflow(sla)]` (#2946), a code
 schedule's `jitter` (#2940) and an activity's `default_queue` routing
-(#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
+(#2948) are accepted and ignored. So are the `audit_export_*` options of
+the plugin builder, until #2947. A workflow's `chain_execution_timeout` is
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the

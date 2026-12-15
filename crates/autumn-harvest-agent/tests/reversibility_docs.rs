@@ -1273,9 +1273,9 @@ fn phase_5_named_cases() -> Vec<String> {
     cases
 }
 
-/// Issue #3076. Each named case of phase 5 has a row for each backend, the
-/// end-to-end case has one too, and each test that a row names exists in
-/// its file. So the gate cannot close over a case that no test covers.
+/// Issue #3076. Each named case of phase 5 has a row for each backend. The
+/// end-to-end case has one too. Each test that a row names exists in its
+/// file. So the gate cannot close over a case that no test covers.
 #[test]
 fn the_phase_5_gate_walk_names_a_test_for_each_case() {
     let named = phase_5_named_cases();

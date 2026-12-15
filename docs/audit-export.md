@@ -1017,36 +1017,206 @@ past the retention window returns whatever survives, and
 
 ---
 
-## The write ledger stream (issue #3074)
+## The write ledger of agent writes (epic #2972)
 
-The opt-in write ledger of agent writes (epic #2972, phase 5) streams
-through the same machinery as the audit trail. It is a second stream with
-its own cursor, its own dense seq and its own keyed chain. The audit stream
-does not change: its rows, its cursor, its seq and its chain bytes stay as
-they were.
+The write ledger records the writes of a durable agent for an auditor
+(phase 5 of epic #2972). Each record is one resolved tool step: a call, a
+compensation, a timeout or a cancel. A record holds codes, ids, times and
+keyed digests only. It never holds a payload, and never a plain SHA-256 of
+a value. So the ledger is evidence, and not a second store of personal
+data. [ADR 0023](adr/0023-write-reversibility.md) records the decision,
+and the
+[phase 5 record](design/DESIGN-2972-5-ledger-export.md) holds the design.
+
+**It is not a Ledger profile.** A Ledger profile in `docs/ledger/`
+describes one SQL statement of Harvest for the Ledger tool
+([Ledger profiles](ledger/README.md)). The write ledger is a stream of
+records about agent writes. The two share a word and nothing else. A
+record is not a profile, and no profile describes a record.
+
+The write ledger ships on Postgres and on SQLite, with the same tables, the
+same record, the same digests and the same chain. It streams through the
+machinery of the audit trail, as a second stream with its own cursor, its
+own dense seq and its own keyed chain. The audit stream does not change:
+its rows, its cursor, its seq and its chain bytes stay as they were. The
+audit stream itself runs on Postgres only until #2947. The SQLite plugin
+ignores the `audit_export_*` options.
 
 ### Turning it on
 
-The ledger stream needs the write ledger switch and an export:
+The write ledger is off by default. `WriteLedgerConfig` is the switch.
+Set it on each backend:
+
+| Where | Call |
+|---|---|
+| Postgres, embedded | `HarvestBuilder::write_ledger(config)` |
+| SQLite, embedded | `SqliteRuntime::set_write_ledger(Some(Arc::new(config)))` |
+| `HarvestPlugin`, either backend | `HarvestPlugin::write_ledger(config)`. On SQLite the driver gives the config to the runtime of the control file and of each fleet tenant file. |
+
+`autumn_harvest_agent::reversibility::ledger::write_ledger_config` builds a
+config that names the four write-path activities of the agent:
+`agent_tool_call`, `agent_tool_effect`, `agent_tool_reconcile` and
+`agent_tool_compensate`.
 
 ```rust
-let export = WriteLedgerExport::new(sink, signing_secret, chain_key)?;
-let config = WriteLedgerConfig::new(root_id, root).with_export(export);
+use autumn_harvest::audit_chain::AuditChainKey;
+use autumn_harvest::completion_callback::CallbackSecret;
+use autumn_harvest::ledger_digest::LedgerRoot;
+use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerExport};
+use autumn_harvest_agent::reversibility::ledger::write_ledger_config;
+use autumn_harvest_plugin::audit_sink::ReqwestAuditSink;
+
+let root = LedgerRoot::from_bytes(&root_bytes)?; // 32 bytes from your secret store
+let sink = Arc::new(ReqwestAuditSink::new("https://siem.example.com/harvest/ledger"));
+let export = WriteLedgerExport::new(sink, CallbackSecret::new(secret), AuditChainKey::new(chain_key)?)?;
+let config = write_ledger_config(LedgerCode::new("root-2026")?, root)?.with_export(export);
 let builder = HarvestBuilder::new().write_ledger(config);
 ```
 
-- `sink` is any `WriteLedgerSink`. The plugin's `ReqwestAuditSink`
-  implements it as well as `AuditSink`.
-- `signing_secret` signs each body. An empty secret is refused.
-- `chain_key` is an `AuditChainKey`. It is required. Rotate it with
-  `with_accepted_key`, as for the audit chain.
-- `with_batch_size`, `with_lease` and `with_backoff` tune the stream. They
-  have the defaults of the audit export.
-- `try_build` refuses a ledger sink whose endpoint equals the audit webhook
-  URL. Give each stream its own URL.
+- The root seals the digest key of each run. Keep it outside the database,
+  as you keep the chain key. `LedgerRoot::from_bytes` takes exactly 32
+  bytes. The store keeps only the root id beside each sealed key.
+- `WriteLedgerConfig::with_accepted_root` keeps an earlier root, so that
+  the keys it sealed still unseal. See
+  [Root rotation](#root-rotation-and-retirement).
+- `WriteLedgerConfig::with_export` attaches the stream. Without an export,
+  the rows stay in the store, and no claim runs.
 
-With no export, no ledger SQL runs for the stream, and no cursor row is
-made.
+The switch decides what a run writes:
+
+- **No switch.** No activity stages an entry. The run sends no ledger SQL
+  and writes no ledger row. Its history, its activity results and its task
+  timing keep the same bytes as before.
+- **The switch with no export.** Each resolved step of a write-path
+  activity writes one row, in the transaction that completes its attempt,
+  beside the LLM cost ledger rows. No row streams.
+- **The switch with an export.** The rows stream to the sink as well.
+
+The switch adds no `WorkflowEvent` variant, no writer of `harvest_events`
+and no patch id. A ledger write changes no decision, so it does not depend
+on the reversibility mode. With reversibility `Off`, history holds no
+outcome kind and no class, so those fields are `null`.
+
+### Which steps write a row
+
+| Step | Row |
+|---|---|
+| A call that completes, on the live path or the durable-op path | One `call` row, with both digests. |
+| A transactional commit | One `call` row, in the commit of the activity. |
+| A local activity | One `call` row, in the transaction of its completion event. |
+| A reconcile of an unknown outcome | One `call` row for the reconcile. The first call has its own row. |
+| A compensation | One `compensation` row, with no digest. It creates no key. |
+| A failed attempt, a lost lease, a replay, a fork or a reset copy | None. |
+| A terminal timeout or a cancel | None yet, on either backend. The `timeout` and `cancel` steps exist in the record, and no engine path writes them yet. |
+
+### What a record holds
+
+The extension `harvest_write_ledger` holds the entry. Each unset field is
+`null`, never omitted, and each list is `[]`. So a receiver sees one
+object shape. A code is 1 to 64 bytes of `a-z`, `0-9`, `_`, `.`, `:` and
+`-`. A tool name and a call id are 1 to 128 bytes of `A-Z`, `a-z`, `0-9`,
+`_`, `.`, `:`, `/` and `-`. A list holds at most 16 entries.
+
+| Field | What it holds |
+|---|---|
+| `execution_id` | The run. Its key signs the digests. |
+| `activity_id` | The activity invocation that resolved the step. |
+| `activity_type` | The registered type of that activity, such as `agent_tool_call`. |
+| `attempt` | The attempt of the activity that resolved the step. |
+| `step` | `call`, `compensation`, `timeout` or `cancel`. |
+| `occurred_at` | When the step resolved, from the event that resolved it. |
+| `call` | The run, the step and the provider call id of the call. A compensation names the call that it compensates. |
+| `tool` | The name of the tool. `null` when the name is not a valid id. |
+| `outcome` | The outcome kind: `effect`, `no_effect`, `unknown`, `awaiting_authorization` or `other`. |
+| `unknown` | For an `unknown` outcome: the cause, whether a reconcile can resolve it, and the attempt. |
+| `class` | The recorded class: the scope, the class, the declared class, the kind of the basis, and the `retriable` and `confined` flags. The basis is `declared`, `capability_derived`, `harness_verified`, `probed` or `unknown`, never the evidence text of a `probed` basis. |
+| `residue` | The residues that the call left. Each is a tag, an object with a `kind` and a `code`. The `code` is `null` when the tool gave none, or when its code failed the check. |
+| `irreversible` | The irreversible effects that the call reports, as tags. |
+| `violations` | The breaches of the tool contract that the harness found, as codes. |
+| `waiver` | The kind of the waiver that lowered the cell. It stays `null` today, because the activity input carries no waiver. |
+| `compensation` | The status of a compensation step, as a tag, such as kind `restored`. |
+| `input_digest` | The keyed digest of the tool arguments. A `call` step only. |
+| `output_digest` | The keyed digest of the tool result. A `call` step only. |
+| `truncated` | `true` when a source list held more than 16 entries, so some codes are missing. |
+
+The extension also holds `stream`, the stamp of the export claim: the
+stream id, the shard, the seq, `chain_prev` and `chain_hash`.
+
+`WriteLedgerRecord::check` refuses a decoded record whose OCSF fields
+disagree with its extension, and a digest on a step other than `call`. Run
+it before you act on a record.
+
+### The OCSF shape
+
+A record is an OCSF `API Activity` event with the `ai_operation` profile.
+Each top-level field is a projection of the extension:
+
+| OCSF field | Value |
+|---|---|
+| `class_uid` / `class_name` | `6003` / `API Activity` |
+| `category_uid` / `category_name` | `6` / `Application Activity` |
+| `activity_id` / `activity_name` | `99` (`Other`) / the step, such as `call` |
+| `type_uid` / `type_name` | `600399` / `API Activity: Other` |
+| `severity_id` / `severity` | `1` / `Informational` |
+| `status_id` / `status` | `1` `Success` for `effect`, `2` `Failure` for `no_effect`, `0` `Unknown` for `unknown` or no outcome, `99` `Other` for any other code |
+| `status_code` | The outcome code, or `null` |
+| `time` | `occurred_at`, in epoch milliseconds |
+| `metadata.version` | `1.10.0` |
+| `metadata.product` | name `autumn-harvest`, vendor `autumn-foundation` |
+| `metadata.profiles` | `["ai_operation"]` |
+| `metadata.extensions` | One entry: name `harvest_write_ledger`, uid `"999"`, version `"1"` |
+| `metadata.log_name` | `harvest_write_ledger` |
+| `metadata.uid` | `<stream>:<shard>:<seq>` |
+| `metadata.sequence` | The seq |
+| `metadata.correlation_uid` and `ai_agent.uid` | The execution id |
+| `api.operation` | The tool, or the activity type when the step has no tool |
+| `api.service.name` | The activity type |
+| `ai_capability` | `{"name": <tool>, "type": "tool"}`, or `null` |
+| `actor.app_name` | `autumn-harvest` |
+| `src_endpoint`, `ai_model` | `null`: no event of the step names them |
+
+The extension uid `"999"` is a private id, not one that OCSF assigned.
+Match an extension on its name, `harvest_write_ledger`.
+
+### The keyed digests
+
+A `call` row carries `input_digest` and `output_digest`. The input is the
+JSON bytes of the tool arguments. The output is the result text that the
+model reads. Each digest is an HMAC-SHA256 under a key of the run, never a
+plain hash:
+
+```text
+digest = HMAC-SHA256(run_key,
+    "harvest-write-ledger-digest-v1" || u8 len(role) || role
+    || u64be len(value) || value)
+```
+
+The role is `tool_args` for the input and `tool_result` for the output. A
+digest is 64 lowercase hex characters on the wire.
+
+- The run key is 32 random bytes from the OS RNG. It is never derived from
+  run data, never logged, never exported and never in `Debug` output.
+- The engine creates the key in the first transaction that has a value to
+  digest. A compensation row has none, so it creates no key.
+- The store keeps the key sealed:
+  `key XOR HMAC-SHA256(root, "harvest-write-ledger-seal-v1" || exec_id)`,
+  where `exec_id` is the 16 bytes of the execution UUID. A database copy, a
+  backup or a SQLite replica alone cannot test a guess against a digest.
+- The holder of the root and the store can test a guess. Compare digests
+  in constant time, as `LedgerKey::matches` does.
+- The domain tags keep the digest, the seal, the ledger chain and the audit
+  chain apart, so a value under one never verifies under another.
+
+A plain SHA-256 of an email address or an amount yields to a dictionary.
+A keyed digest does not, while its key stays secret.
+
+#### Root rotation and retirement
+
+The active root seals each new key. A key row never changes, so a rotation
+does not seal an old key again. Keep the old root with
+`with_accepted_root` while its runs live. A key whose root is in neither
+list stays sealed: its run records later rows with no digest. So retiring
+a root shreds every key that it sealed.
 
 ### Where it runs
 
@@ -1065,16 +1235,30 @@ made.
   That file records its ledger, and the plugin logs an error and streams
   nothing from it.
 
+The stream options are on `WriteLedgerExport`:
+
+- `sink` is any `WriteLedgerSink`. The plugin's `ReqwestAuditSink`
+  implements it as well as `AuditSink`.
+- `signing_secret` signs each body. An empty secret is refused.
+- `chain_key` is an `AuditChainKey`. It is required. Rotate it with
+  `with_accepted_key`, as for the audit chain.
+- `with_batch_size`, `with_lease` and `with_backoff` tune the stream. They
+  have the defaults of the audit export.
+- `try_build` refuses a ledger sink whose endpoint equals the audit webhook
+  URL. Give each stream its own URL.
+- The build does not check the ledger sink URL against an allowlist, as it
+  does for the audit webhook. Use HTTPS, and a host that you control.
+
+The ledger has no redrive, decommission or status route yet. The audit
+cursor keeps its own routes.
+
 ### The wire format
 
-The body is JSON lines: one `WriteLedgerRecord` per line, in seq order. A
-record is an OCSF API Activity event with the `harvest_write_ledger`
-extension. It holds codes, ids, times and keyed digests only. It never
-holds a payload and never a plain SHA-256 of a value.
+The body is JSON lines: one `WriteLedgerRecord` per line, in seq order.
 
 | Header | Value |
 |---|---|
-| `X-Harvest-Signature` | HMAC-SHA256 of the body under the signing secret |
+| `X-Harvest-Signature` | `sha256=<hex>`: HMAC-SHA256 of the body under the signing secret |
 | `X-Harvest-Timestamp` | the delivery time, RFC 3339 |
 | `X-Harvest-Ledger-Stream` | the stream id |
 | `X-Harvest-Ledger-Shard` | the shard; each SQLite file is shard 0 |
@@ -1095,7 +1279,19 @@ chain_hash = HMAC-SHA256(chain_key,
 
 The first `chain_prev` of a shard is 32 zero bytes. `canonical(record)` is a
 list of length-prefixed fields. Each length is a big-endian `u32`, and
-`0xFFFFFFFF` marks an absent field. The fields are, in order:
+`0xFFFFFFFF` marks an absent field. Each field is UTF-8 text:
+
+- A number is decimal text. An id of a run or an activity is the
+  hyphenated lowercase UUID.
+- The time is `occurred_at` in microseconds since the Unix epoch.
+- The flags are one decimal number of bits: `1` retriable, `2` confined,
+  `4` reconcilable and `8` truncated.
+- A tag with no code is its kind. A tag with a code is its kind, `=`, and
+  its code. A list joins its tags or codes with one space. An empty list is
+  a present field of length 0.
+- A digest is 64 lowercase hex characters.
+
+The fields are, in order:
 
 1. the encoding tag `harvest-write-ledger-entry-v1`;
 2. the stream id, the shard and the seq;
@@ -1108,17 +1304,19 @@ list of length-prefixed fields. Each length is a big-endian `u32`, and
 8. the waiver, the compensation, the input digest and the output digest.
 
 A receiver with the chain key recomputes each link from the record alone.
-The domains differ from the audit chain domains, so a ledger link never
-verifies as an audit link under one key. The chain never covers
-`harvest_events`.
+The chain runs over the keyed digests, never over a payload. The domains
+differ from the audit chain domains, so a ledger link never verifies as an
+audit link under one key. The chain never covers `harvest_events`. A later
+encoding gets a new tag, so an old link never changes.
 
 The cursor keeps a checkpoint under a MAC with the domain
 `harvest-write-ledger-checkpoint-v1`, bound to the stream id and the shard.
 A claim extends only a checkpoint that a configured key signed. Otherwise
 it stamps nothing, so no seq is used, and it logs an error. An operator
-then calls `reanchor_export_chain`, which starts a new chain after the
-stamped rows. A rotation keeps each old link: the old key verifies the old
-links, and the new key signs the new ones.
+then calls `reanchor_export_chain`, or
+`SqliteRuntime::reanchor_write_ledger_chain` on SQLite. It starts a new
+chain after the stamped rows. A rotation keeps each old link: the old key
+verifies the old links, and the new key signs the new ones.
 
 `verify_export_chain` (both stores) and
 `SqliteRuntime::verify_write_ledger_chain` report a gap, a changed row, a
@@ -1127,16 +1325,17 @@ does. The ledger has no retention of rows, so each gap is a finding.
 
 ### Erasure and the digest key (issue #3075)
 
-Each digest is an HMAC under a random key of its execution, sealed under
-the deployment root. A live key lets its holder test a guess against a
-digest. So erasure destroys the key, and it changes no ledger row.
+The erasure rule: **erasure destroys the digest key of the run, and never
+changes a ledger record.** A live key lets its holder test a guess against
+a digest. A destroyed key lets nobody do that again.
 
 - **Postgres.** Erasure destroys the key of each erased execution: a run
   with its row, a run that only a summary keeps, and each child on the same
   shard or on another shard.
 - **SQLite.** This backend has no erase yet (#2945).
   `SqliteRuntime::destroy_write_ledger_key` destroys the key, and the later
-  erase calls it.
+  erase calls it. Under `HarvestPlugin`, call
+  `HarvestSqlite::destroy_write_ledger_key`.
 - A marker with no key material stays. A later attempt of the run then gets
   no key and records rows with no digest.
 - No ledger row changes, stamped or not. A delivered record cannot be
