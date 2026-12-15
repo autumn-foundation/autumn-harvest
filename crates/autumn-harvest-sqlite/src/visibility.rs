@@ -344,7 +344,7 @@ pub struct ExecutionPage {
 /// a live [`SqliteRuntime`](crate::SqliteRuntime). It cannot migrate a file.
 /// A column that an older file does not have reads as [`Stored::Null`].
 pub struct SqliteReader {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl SqliteReader {

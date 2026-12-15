@@ -186,9 +186,12 @@ A complete, runnable version is in
   removes old terminal runs and keeps live ones. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue
   #1817. They refuse each `UPDATE` that no sanctioned writer makes, and an
-  `INSERT OR REPLACE`. `erase_workflow_payloads` is the sanctioned writer.
-  It tombstones the payloads of a terminal run, as the Postgres erasure
-  does, and refuses a run under an active legal hold.
+  `INSERT OR REPLACE`. The guard has two sanctioned writers.
+  `erase_workflow_payloads` tombstones the payloads of a terminal run, as
+  the Postgres erasure does, and refuses a run under an active legal hold.
+  `sweep_codec_reencryption_once` moves each stored codec envelope onto the
+  active key, as the Postgres rotation sweep does. Only the ciphertext
+  changes, and a compare-and-swap makes it lose to an erasure.
 
 ## Gaps
 

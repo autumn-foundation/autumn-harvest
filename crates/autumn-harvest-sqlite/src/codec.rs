@@ -96,7 +96,7 @@ fn names_the_envelope_key(text: &str) -> bool {
 
 /// [`CODEC_ENVELOPE_KEY`](autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY)
 /// in quotes, as the serializer writes it.
-const QUOTED_ENVELOPE_KEY: &str = "\"_harvest_codec_envelope\"";
+pub const QUOTED_ENVELOPE_KEY: &str = "\"_harvest_codec_envelope\"";
 
 /// Is the identity codec the one that encodes new writes?
 fn writes_identity(codecs: &PayloadCodecs) -> bool {

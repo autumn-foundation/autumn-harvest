@@ -9,6 +9,8 @@
 //! - `GET /admin/overrides` lists each stored schedule override.
 //! - `GET /admin/preflight` checks the file, the driver and the auth posture.
 //! - `GET /admin/usage` reports the usage of each group in a window.
+//! - `GET /admin/codec/rotation` reports the progress of a codec key
+//!   rotation.
 //!
 //! The file is one shard, so each fan-out body names shard `0`. The pure
 //! steps of the Postgres routes build each body, so the two backends cannot
@@ -59,7 +61,45 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
             "/admin/preflight",
             get(preflight).route_layer(admin.clone()),
         )
-        .route("/admin/usage", get(usage).route_layer(admin))
+        .route("/admin/usage", get(usage).route_layer(admin.clone()))
+        .route(
+            "/admin/codec/rotation",
+            get(codec_rotation).route_layer(admin),
+        )
+}
+
+/// `GET /admin/codec/rotation`, as on Postgres.
+///
+/// The route pins the active key once, before the read. So the body cannot
+/// show a finished rotation beside a key that a concurrent flip set. It only
+/// reads: it never rewrites a row and never moves the sweep. A failed read
+/// reports the shard as unavailable, never as zero rows remaining.
+async fn codec_rotation(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
+    let handle = state.handle()?;
+    let codecs = state.flags.payload_codecs();
+    let active_key_id = codecs.active_key_id();
+    let registered_key_ids = codecs.registered_key_ids();
+    let pinned = active_key_id.clone();
+    let read = handle
+        .read(move |reader| reader.codec_rotation_progress_against(&codecs, &pinned))
+        .await;
+    let observation = match read {
+        Ok(progress) => ShardObservation {
+            shard_id: SHARD,
+            rows: vec![(SHARD, progress)],
+            error: None,
+        },
+        Err(error) => ShardObservation {
+            shard_id: SHARD,
+            rows: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    };
+    Ok(Json(crate::api::codec_rotation_report(
+        &active_key_id,
+        &registered_key_ids,
+        vec![observation],
+    )))
 }
 
 /// The configuration view of a plugin that drives its file every `tick`.

@@ -853,6 +853,7 @@ async fn start(
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
         payload_ref_scope: fleet.as_ref().map(|f| FleetRefScope::shared(&path, f)),
+        codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let (runtime, auth_store) = open_control(

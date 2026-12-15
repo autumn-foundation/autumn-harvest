@@ -812,6 +812,21 @@ terminal run and of its terminal children, and answers the Postgres
 hold, answers `409` with the Postgres text. A held child is a skip in the
 answer. A file has one residence, so the answer lists no prior residence.
 
+### Codec key rotation
+
+Each driver runs one batch of the codec re-encryption sweep per tick, as
+the Postgres timeout scanner does. The batch takes
+`WorkerConfig::codec_rotation_batch_size` rows, and `0` turns the sweep
+off. Register the new key with the payload codecs of the builder and make
+it the active key. The sweep then moves each stored envelope onto it.
+
+`GET /admin/codec/rotation` keeps the Postgres body and needs harvest
+admin. It reports the rows under each key id and the sweep cursor of the
+file as shard `0`. A failed read reports the shard as unavailable, never as
+zero rows remaining. The activation and retirement of a key with the
+Postgres key state table are not ported. Read this report before you
+retire a key.
+
 ### Update-with-start
 
 `POST /workflows/{workflow_name}/update-with-start` takes the Postgres body

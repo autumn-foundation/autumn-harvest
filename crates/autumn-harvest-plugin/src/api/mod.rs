@@ -99,7 +99,7 @@ pub(crate) use activity_pause::{
     summarise_activity_pause_provenance, summarise_activity_resume_provenance,
 };
 #[cfg(feature = "sqlite")]
-pub(crate) use admin_status::EffectiveConfigResponse;
+pub(crate) use admin_status::{EffectiveConfigResponse, codec_rotation_report};
 pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
 pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
 #[cfg(feature = "sqlite")]

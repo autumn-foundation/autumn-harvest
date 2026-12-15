@@ -846,6 +846,23 @@ CREATE TABLE IF NOT EXISTS harvest_admission_gates (
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_admission_gates_open
     ON harvest_admission_gates (created_at) WHERE lifted_at IS NULL;
+
+-- The cursor of the codec re-encryption sweep, as on Postgres. A file is one
+-- shard, so the table holds one row at most. `last_event_id` is the last
+-- `harvest_events` rowid that the pass examined. A cursor of another key is
+-- stale, and the next pass starts from the first row. The times hold epoch
+-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it to
+-- an older file.
+CREATE TABLE IF NOT EXISTS harvest_codec_rotation_cursor (
+    shard_id             INTEGER PRIMARY KEY,
+    active_key_id        TEXT    NOT NULL,
+    last_event_id        INTEGER NOT NULL,
+    rows_reencrypted     INTEGER NOT NULL,
+    unresolved_rows      INTEGER NOT NULL,
+    completed_at         INTEGER,          -- NULL until a census confirms the pass.
+    updated_at           INTEGER NOT NULL,
+    next_revalidation_at INTEGER           -- the next re-census of a completed pass.
+);
 "
 );
 
