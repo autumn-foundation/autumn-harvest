@@ -601,3 +601,38 @@ impl Drop for StartScope<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::StartScope;
+    use crate::runtime::SqliteRuntime;
+
+    /// A deferred foreign key that a release finds broken, so the release
+    /// fails and the transaction stays open.
+    const BROKEN_RELEASE: &str = "PRAGMA foreign_keys = ON;
+        CREATE TEMP TABLE scope_parent (id INTEGER PRIMARY KEY);
+        CREATE TEMP TABLE scope_child (
+            parent INTEGER REFERENCES scope_parent (id) DEFERRABLE INITIALLY DEFERRED
+        );";
+
+    #[test]
+    fn a_failed_end_still_closes_the_savepoint() {
+        let mut rt = SqliteRuntime::open_in_memory().unwrap();
+        rt.conn.execute_batch(BROKEN_RELEASE).unwrap();
+        let scope = StartScope::begin(&mut rt).unwrap();
+        scope
+            .conn
+            .execute_batch("INSERT INTO scope_child (parent) VALUES (1)")
+            .unwrap();
+        assert!(scope.end(true).is_err(), "the release must fail");
+
+        // The scope rolls the start back, so the connection has no open
+        // transaction and the write is gone.
+        assert!(rt.conn.is_autocommit(), "the savepoint must close");
+        let rows: i64 = rt
+            .conn
+            .query_row("SELECT count(*) FROM scope_child", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+}
