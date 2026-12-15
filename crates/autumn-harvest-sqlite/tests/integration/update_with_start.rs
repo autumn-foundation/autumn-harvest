@@ -44,12 +44,25 @@ async fn throttled_cart(ctx: &WorkflowContext, _input: Value) -> Result<Value, S
         .map_err(|e| e.to_string())
 }
 
+/// Registers `hang`, whose handler never ends, then waits for `checkout`.
+#[workflow]
+async fn hanging_cart(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.register_update_handler_no_validator("hang", |_input: Value| async move {
+        std::future::pending::<()>().await;
+        Ok(Value::Null)
+    });
+    ctx.wait_for_signal("checkout")
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 fn runtime() -> SqliteRuntime {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&cart_info());
     rt.register_workflow(&throttled_cart_info());
+    rt.register_workflow(&hanging_cart_info());
     rt
 }
 
@@ -314,4 +327,94 @@ async fn an_update_with_start_to_a_paused_run_is_refused() {
         "{result:?}"
     );
     assert_eq!(runs_of(&rt, "cart", "cart-paused"), 1);
+}
+
+#[tokio::test]
+async fn an_empty_idempotency_key_replays_the_first_admission() {
+    let mut rt = runtime();
+    // The HTTP route derives the id from every key it gets, the empty key too.
+    let update_id = UpdateId::from_uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b""));
+    let keyed = |update_input: Value| UpdateWithStart {
+        idempotency_key: Some(""),
+        update_input,
+        ..request(
+            "cart-empty-key",
+            update_id,
+            WorkflowIdReusePolicy::AllowDuplicate,
+        )
+    };
+
+    let first = rt
+        .update_with_start(keyed(json!(1)))
+        .await
+        .expect("first call");
+    assert!(first.started_fresh);
+    assert!(first.update_admitted);
+
+    // Postgres dedups every provided key, so an empty key is a key too.
+    let retry = rt
+        .update_with_start(keyed(json!(2)))
+        .await
+        .expect("the retry");
+    assert!(!retry.update_admitted, "a retry must not admit again");
+    assert_eq!(retry.exec_id, first.exec_id);
+    assert_eq!(retry.update_id, update_id);
+    assert_eq!(retry.result, Some(Ok(json!({ "added": 1 }))));
+    assert_eq!(admissions(&rt, first.exec_id, update_id), 1);
+
+    // The replay comes before the reuse check, as on Postgres.
+    let rejected = rt
+        .update_with_start(UpdateWithStart {
+            reuse_policy: WorkflowIdReusePolicy::RejectDuplicate,
+            ..keyed(json!(1))
+        })
+        .await
+        .expect("an identical retry replays under reject_duplicate");
+    assert!(!rejected.update_admitted);
+    assert_eq!(rejected.exec_id, first.exec_id);
+    assert_eq!(admissions(&rt, first.exec_id, update_id), 1);
+    assert_eq!(runs_of(&rt, "cart", "cart-empty-key"), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_fresh_start_rolls_back_and_frees_the_connection() {
+    let mut rt = runtime();
+    rt.set_update_timeout(std::time::Duration::from_secs(30));
+
+    // The handler never ends, so the timeout drops the call at its await.
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        rt.update_with_start(UpdateWithStart {
+            workflow_name: "hanging_cart",
+            update_name: "hang",
+            ..request(
+                "cart-cancelled",
+                UpdateId::new(),
+                WorkflowIdReusePolicy::AllowDuplicate,
+            )
+        }),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the handler must still pend: {cancelled:?}"
+    );
+
+    // The dropped call rolls its start back.
+    assert_eq!(runs_of(&rt, "hanging_cart", "cart-cancelled"), 0);
+    // The connection has no open transaction, so a later write commits.
+    let exec = rt
+        .start_workflow_with_id("cart", "cart-after-cancel", json!({ "k": 1 }))
+        .expect("a start after the cancel");
+    rt.run_until_blocked(exec).await.unwrap();
+    let outcome = rt
+        .update_with_start(request(
+            "cart-after-cancel",
+            UpdateId::new(),
+            WorkflowIdReusePolicy::AllowDuplicate,
+        ))
+        .await
+        .expect("an update after the cancel");
+    assert_eq!(outcome.exec_id, exec);
+    assert_eq!(outcome.result, Some(Ok(json!({ "added": 1 }))));
 }

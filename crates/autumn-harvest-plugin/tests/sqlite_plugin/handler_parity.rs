@@ -516,6 +516,54 @@ async fn a_keyed_update_with_start_retry_answers_the_first_admission() {
     assert_eq!(retry.body["result"], json!({ "added": 3 }));
 }
 
+/// Mirrors `uws_empty_idempotency_key_replays_the_first_admission` in
+/// `interface_schema_integration.rs`. An empty key is a key, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_key_update_with_start_retry_answers_the_first_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let keyed = |args: i64, policy: &str| {
+        json!({
+            "workflow_id": "cart-empty-key",
+            "update_name": "add",
+            "update_args": args,
+            "idempotency_key": "",
+            "id_reuse_policy": policy,
+        })
+    };
+    let first = update_with_start(&client, &keyed(3, "allow_duplicate")).await;
+    assert_eq!(first.status, 201, "{first:?}");
+    let exec = first.body["execution_id"].as_str().unwrap().to_owned();
+
+    // A retry with other args answers the first admission and admits nothing.
+    let retry = update_with_start(&client, &keyed(4, "allow_duplicate")).await;
+    assert_eq!(retry.status, 200, "{retry:?}");
+    assert_eq!(retry.body["execution_id"], first.body["execution_id"]);
+    assert_eq!(retry.body["update_id"], first.body["update_id"]);
+    assert_eq!(retry.body["started_fresh"], false);
+    assert_eq!(retry.body["result"], json!({ "added": 3 }));
+
+    // The replay comes before the reuse check.
+    let rejected = update_with_start(&client, &keyed(3, "reject_duplicate")).await;
+    assert_eq!(rejected.status, 200, "{rejected:?}");
+    assert_eq!(rejected.body["update_id"], first.body["update_id"]);
+
+    // The history holds one admission.
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let history = handle
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    let admitted = history
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::UpdateAdmitted { .. }))
+        .count();
+    assert_eq!(admitted, 1, "{history:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn update_with_start_answers_the_postgres_refusals() {
     let dir = tempfile::tempdir().unwrap();
