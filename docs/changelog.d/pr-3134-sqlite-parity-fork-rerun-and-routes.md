@@ -2,6 +2,18 @@
 
 Part of epic #2019. The plan is `docs/design/DESIGN-2019.md`.
 
+**Fork and rerun on SQLite (issue #2939).** `SqliteRuntime::fork` forks a
+run with the Postgres request, result and refusals. A recorded fork serves
+each activity from its source record, and fails a cycle that asks for an
+effect that the record cannot serve. Retention keeps each run that an open
+recorded fork reads. `SqliteRuntime::rerun` starts a new run from the
+recorded start parameters of a finished run, and seals the source when the
+new run takes its key. The new pure module `autumn_harvest::rerun_plan`
+holds the rerun gates and texts of both backends. The plugin serves
+`POST /workflows/{id}/fork` and `POST /workflows/{id}/rerun` with the
+Postgres bodies, status codes and audit rows. The describe body of a run on
+SQLite gains `start_source` and `start_source_ref`.
+
 **Quiet live forks do not pin retention.** A `live_quiet` fork runs each
 activity for real and reads no source. The retention pin of both backends
 treated it as recorded, so it kept the source lineage. The pin now skips
@@ -75,6 +87,25 @@ a debounced one is. The update result answer and the handler list move to
 pure functions that both plugins call. `SqliteRuntime::query_names` lists
 the query handlers of a run. Tests: `handler_parity` in the SQLite plugin
 suite and `update_with_start` in the SQLite suite.
+
+**An empty update-with-start key dedups on SQLite.** The route derives the
+update id from every key it gets, the empty key too. The SQLite runtime
+skipped the replay lookup for an empty key. So a retry admitted the same
+update id again, and a `reject_duplicate` retry answered `409`. Each
+provided key now finds its first admission, as on Postgres. Tests:
+`an_empty_idempotency_key_replays_the_first_admission` in the SQLite suite,
+`an_empty_key_update_with_start_retry_answers_the_first_admission` in the
+SQLite plugin suite and its Postgres twin
+`uws_empty_idempotency_key_replays_the_first_admission`.
+
+**A dropped update-with-start rolls back on SQLite.** A fresh start holds a
+savepoint while the update handler runs. A caller that dropped the call at
+that await left the savepoint open, and each later transaction failed. A
+scope now holds the savepoint. If the scope drops while it is open, it
+rolls the start back and closes the savepoint. A failed release keeps the
+scope open, so its drop closes the savepoint too. Tests:
+`a_cancelled_fresh_start_rolls_back_and_frees_the_connection` in the SQLite
+suite and `a_failed_end_still_closes_the_savepoint` in its unit tests.
 
 **Admission gates on SQLite (issue #2941).** The SQLite runtime stores
 operator admission gates in `harvest_admission_gates` of the Harvest

@@ -1,13 +1,20 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/runtime/updates.rs`. See `docs/ledger/README.md`.
 
-["begin_with_start"]
+["StartScope::begin"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = []
 tables = []
 measured = "unmeasured"
 
-["end_with_start"]
+["StartScope::drop"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = []
+tables = []
+measured = "unmeasured"
+
+["StartScope::end"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = []
