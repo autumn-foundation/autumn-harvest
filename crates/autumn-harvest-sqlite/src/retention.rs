@@ -27,7 +27,7 @@ pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 11] = [
+const RUN_TABLES: [&str; 12] = [
     "harvest_events",
     // The projection row of a key goes with its run, as the Postgres
     // foreign key removes it (issue #2259).
@@ -40,6 +40,9 @@ const RUN_TABLES: [&str; 11] = [
     "harvest_workflow_logs",
     "harvest_external_tasks",
     "harvest_sessions",
+    // The blob references of a run go with it, as the Postgres foreign key
+    // removes them. The purge reads them first, to release the blobs.
+    "harvest_payload_refs",
     "harvest_executions",
 ];
 
@@ -174,8 +177,8 @@ pub struct PurgeReport {
     pub dry_run: bool,
     /// `false` when the batch limit stopped the call before its end.
     pub complete: bool,
-    /// The payload blobs that no run references after the purge (issue
-    /// #2945). [`SqliteRuntime::release_blobs`](crate::SqliteRuntime::release_blobs)
+    /// The payload blobs that no run references after the purge.
+    /// [`SqliteRuntime::release_blobs`](crate::SqliteRuntime::release_blobs)
     /// deletes them from the store. A dry run names none.
     pub released_blobs: Vec<String>,
 }
@@ -209,7 +212,16 @@ pub fn purge_terminal(
         dry_run: false,
     };
     let mut tally = BTreeMap::new();
-    purge_scope(conn, cutoff_micros, &scope, &mut tally, &mut None)
+    // No caller releases the blobs here. The orphan sweep deletes them.
+    let mut released = Vec::new();
+    purge_scope(
+        conn,
+        cutoff_micros,
+        &scope,
+        &mut tally,
+        &mut None,
+        &mut released,
+    )
 }
 
 /// Apply `policy` with each window counted back from `now_micros`.
@@ -244,6 +256,7 @@ pub fn purge_with(
             &scope,
             &mut report.by_workflow,
             &mut budget,
+            &mut report.released_blobs,
         )?;
         if budget == Some(0) {
             report.complete = false;
@@ -264,6 +277,7 @@ pub fn purge_with(
             &scope,
             &mut report.by_workflow,
             &mut budget,
+            &mut report.released_blobs,
         )?;
         report.complete = budget != Some(0);
     }
@@ -273,13 +287,15 @@ pub fn purge_with(
 /// One scoped pass in batches. It adds each removed run to `tally`, by type.
 ///
 /// `budget` counts down one per full batch. At zero the pass stops, and the
-/// caller reads the zero as "more may remain".
+/// caller reads the zero as "more may remain". Each blob that no run
+/// references after a batch goes to `released`.
 fn purge_scope(
     conn: &mut Connection,
     cutoff_micros: i64,
     scope: &Scope<'_>,
     tally: &mut BTreeMap<String, u64>,
     budget: &mut Option<u32>,
+    released: &mut Vec<String>,
 ) -> SqliteResult<u64> {
     let mut removed = 0;
     let mut cursor = (i64::MIN, Value::Text(String::new()));
@@ -320,7 +336,9 @@ fn purge_scope(
         let count = if scope.dry_run {
             batch.len()
         } else {
-            delete_runs(&tx, &batch)?
+            let (count, blobs) = delete_runs(&tx, &batch)?;
+            released.extend(blobs);
+            count
         };
         tx.commit()?;
         if count == batch.len() {
@@ -354,11 +372,16 @@ fn unpinned<'a>(
     Ok(kept)
 }
 
-/// Delete every row of each run in `batch`. Returns the runs removed.
-fn delete_runs(tx: &Connection, batch: &[(&str, &str)]) -> SqliteResult<usize> {
+/// Delete every row of each run in `batch`.
+///
+/// Returns the runs removed and the blobs that no run references after the
+/// delete. A blob that another run still references stays, as a blob of a
+/// continue-as-new successor or of a fork does.
+fn delete_runs(tx: &Connection, batch: &[(&str, &str)]) -> SqliteResult<(usize, Vec<String>)> {
     // One bound JSON array names the batch, so each table is one seek per id.
     let ids: Vec<&str> = batch.iter().map(|(id, _)| *id).collect();
     let ids = serde_json::to_string(&ids)?;
+    let blobs = crate::payload_refs::keys_of_runs(tx, &ids)?;
     let mut deleted = 0;
     for table in RUN_TABLES {
         deleted = tx.execute(
@@ -366,8 +389,13 @@ fn delete_runs(tx: &Connection, batch: &[(&str, &str)]) -> SqliteResult<usize> {
             [&ids],
         )?;
     }
+    let still_referenced = crate::payload_refs::referenced_keys(tx, &blobs)?;
+    let released = blobs
+        .into_iter()
+        .filter(|key| !still_referenced.contains(key))
+        .collect();
     // The last delete is the execution rows, so it counts the runs.
-    Ok(deleted)
+    Ok((deleted, released))
 }
 
 #[cfg(test)]

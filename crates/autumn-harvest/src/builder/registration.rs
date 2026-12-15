@@ -139,8 +139,8 @@ impl HarvestBuilder {
 
     /// The payload offloader that `build` makes, or `None` without a store.
     ///
-    /// Pre-build counterpart of [`BuiltHarvest::payload_offloader`] (issue
-    /// #2945). A backend that never calls `build` reads the store and the
+    /// Pre-build counterpart of [`BuiltHarvest::payload_offloader`]. A
+    /// backend that never calls `build` reads the store and the
     /// offload threshold here. The offloader records to the metrics of the
     /// telemetry config, as the built one does.
     #[must_use]

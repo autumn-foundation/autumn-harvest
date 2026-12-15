@@ -681,6 +681,7 @@ mod tests {
             close_credit_ms: 0,
             dispatch,
             held: false,
+            result_writer: false,
         }
     }
 

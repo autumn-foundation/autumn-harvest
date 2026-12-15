@@ -41,6 +41,7 @@ use autumn_harvest::circuit_breaker::{
     AttemptOutcome, CircuitBreakerRegistry, DispatchDecision, DispatchToken,
 };
 use autumn_harvest::context::{ActivityIdentity, SharedState, StampedHeartbeat};
+use autumn_harvest::fan_out::{STORED_RESULT_KEY, StoredResult};
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::{
@@ -190,16 +191,11 @@ pub async fn drain_ready(
         // it, so resolve it before the body runs.
         let max_attempts = resolved_max_attempts(&task, spec);
 
-        let BodyRun {
-            result,
-            llm_calls,
-            elapsed,
-            silent,
-        } = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
+        let body = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
         // [`finalize_heartbeat_timeout`].
-        if silent {
+        if body.silent {
             ticket.finish(AttemptOutcome::RetryableFailure);
             let finalize_now = failure_now();
             if finalize_heartbeat_timeout(conn, exec_id, &task, max_attempts, now, finalize_now)? {
@@ -222,7 +218,7 @@ pub async fn drain_ready(
         // returned value does not matter. Replay never re-runs the body, so
         // timing that varies across a crash rerun cannot change a committed
         // history.
-        if start_to_close_exceeded(elapsed, task.start_to_close_ms) {
+        if start_to_close_exceeded(body.elapsed, task.start_to_close_ms) {
             ticket.finish(AttemptOutcome::RetryableFailure);
             finalize_activity_timeout(conn, exec_id, &task, TimeoutType::StartToClose)?;
             produced = true;
@@ -268,17 +264,19 @@ pub async fn drain_ready(
             continue;
         }
 
-        ticket.finish(breaker_outcome(&task, &result));
-        if finalize_activity_result(
+        ticket.finish(breaker_outcome(&task, &body.result));
+        if finalize_body_result(
             conn,
             exec_id,
+            owner.result_store,
             &task,
             max_attempts,
-            now,
-            finalize_now,
-            result,
-            &llm_calls,
-        )? {
+            (now, finalize_now),
+            body.result,
+            &body.llm_calls,
+        )
+        .await?
+        {
             produced = true;
             // Under an unsettled race, stop at a terminal event so the workflow
             // cancels the losers before they drain (issue #600). A retryable
@@ -592,6 +590,17 @@ pub struct RunOwner<'a> {
     pub labels: &'a HashMap<String, String>,
     /// The circuit breakers of this worker.
     pub breakers: &'a CircuitBreakerRegistry,
+    /// The payload store of the fan-out result writer. `None` has no store.
+    pub result_store: Option<ResultStore<'a>>,
+}
+
+/// The payload store and the codecs of the fan-out result writer.
+#[derive(Clone, Copy)]
+pub struct ResultStore<'a> {
+    /// The store, behind its offloader.
+    pub offloader: &'a autumn_harvest::payload_store::PayloadOffloader,
+    /// The codecs that encode a blob, as the history encodes an event.
+    pub codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
 }
 
 /// The heartbeat channel capacity. The drain empties it on every poll, so a
@@ -1534,6 +1543,136 @@ pub fn finalize_activity_result(
         result,
         llm_calls,
     )?;
+    tx.commit()?;
+    Ok(produced)
+}
+
+/// Finalize the body result of `task`, through the result writer when the
+/// task has one. `clock` holds the cycle `now` and the finalize time.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_body_result(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    store: Option<ResultStore<'_>>,
+    task: &ClaimedTask,
+    max_attempts: u32,
+    (now, finalize_now): (i64, i64),
+    result: Result<Value, String>,
+    llm_calls: &[LlmCall],
+) -> SqliteResult<bool> {
+    let (result, stored) = store_writer_result(store, task, result).await;
+    match stored {
+        Some(stored) => {
+            finalize_stored_result(conn, exec_id, task, finalize_now, &stored, llm_calls)
+        }
+        None => finalize_activity_result(
+            conn,
+            exec_id,
+            task,
+            max_attempts,
+            now,
+            finalize_now,
+            result,
+            llm_calls,
+        ),
+    }
+}
+
+/// Store the result of a writer task in the payload store.
+///
+/// This mirrors the Postgres worker. The upload runs once, before the
+/// transaction opens. A task with no writer flag, a failure and a result
+/// nested past the depth cap come back as they are. The finalize then
+/// refuses the deep result.
+///
+/// A writer task on a worker with no store records its value inline. A value
+/// that holds the reserved key would then read as a reference, so it fails
+/// with the Postgres `ReservedResultKey` failure.
+///
+/// A failed upload becomes a retryable failure. The Postgres worker leaves
+/// that claim to its lease. This backend has no lease scanner, so the retry
+/// policy decides.
+async fn store_writer_result(
+    store: Option<ResultStore<'_>>,
+    task: &ClaimedTask,
+    result: Result<Value, String>,
+) -> (Result<Value, String>, Option<StoredResult>) {
+    use autumn_harvest::failure::IntoActivityErrorString as _;
+    let output = match result {
+        Ok(output) if task.result_writer => output,
+        other => return (other, None),
+    };
+    let Some(store) = store else {
+        if output.get(STORED_RESULT_KEY).is_none() {
+            return (Ok(output), None);
+        }
+        let error = autumn_harvest::failure::ActivityFailure::non_retryable(
+            "ReservedResultKey",
+            format!(
+                "activity '{}' result carries the reserved key '{STORED_RESULT_KEY}' and \
+                 this worker has no PayloadStore to write it",
+                task.name
+            ),
+        )
+        .into_error_payload();
+        return (Err(error), None);
+    };
+    if autumn_harvest::payload_depth::nests_past_cap(&output) {
+        return (Ok(output), None);
+    }
+    let written = StoredResult::write(
+        store.offloader.store().as_ref(),
+        store.codecs,
+        task.activity_id,
+        &output,
+    )
+    .await;
+    match written {
+        Ok(stored) => (Ok(output), Some(stored)),
+        Err(error) => (
+            Err(format!(
+                "activity '{}' result was not stored in the PayloadStore: {error}",
+                task.name
+            )),
+            None,
+        ),
+    }
+}
+
+/// Record the stored result of a writer task, as Postgres does.
+///
+/// `ActivityCompleted.output` holds the reference, and the codecs encode it
+/// in history. The reference row commits with the event, so retention can
+/// delete the blob with its last run. A stored result skips the result cap,
+/// because its value is out of line. A lost claim writes nothing and leaves
+/// the blob to the orphan sweep.
+fn finalize_stored_result(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    failure_now: i64,
+    stored: &StoredResult,
+    llm_calls: &[LlmCall],
+) -> SqliteResult<bool> {
+    let tx = conn.transaction()?;
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(false);
+    }
+    let output = stored.to_recorded_value();
+    store::record_attempt(
+        &tx,
+        exec_id,
+        &task.name,
+        task.attempt + 1,
+        &Ok(output.clone()),
+    )?;
+    let blob = autumn_harvest::payload_store::OffloadedRef {
+        blob_key: stored.key.clone(),
+        store_id: stored.store_id.clone(),
+        byte_len: stored.len,
+    };
+    crate::payload_refs::insert_refs(&tx, exec_id, &[blob], failure_now)?;
+    let produced = record_completion(&tx, exec_id, task, output, failure_now, llm_calls)?;
     tx.commit()?;
     Ok(produced)
 }
@@ -2528,6 +2667,7 @@ mod tests {
             quota: None,
             labels: &TEST_LABELS,
             breakers: &TEST_BREAKERS,
+            result_store: None,
         }
     }
 
@@ -2579,6 +2719,7 @@ mod tests {
             close_credit_ms: 0,
             dispatch: crate::dispatch::TaskDispatch::default(),
             held: false,
+            result_writer: false,
         }
     }
 

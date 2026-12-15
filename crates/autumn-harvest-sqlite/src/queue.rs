@@ -149,6 +149,9 @@ pub struct ClaimedTask {
     /// Whether an operator hold covers the task. The claim takes a held task
     /// only at its close deadline. See [`dispatch_pause`](crate::dispatch_pause).
     pub held: bool,
+    /// Whether a fan-out with the result writer scheduled the task. The
+    /// worker then stores the result in the `PayloadStore`.
+    pub result_writer: bool,
 }
 
 fn next_task_seq(conn: &Connection) -> SqliteResult<i64> {
@@ -328,6 +331,18 @@ pub fn set_session_fields(
     Ok(())
 }
 
+/// Mark the task `task_id` as a task of a fan-out with the result writer.
+/// The worker then stores its result in the `PayloadStore`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if the update fails.
+pub fn set_result_writer(conn: &Connection, task_id: &str) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET result_writer = 1 WHERE task_id = ?1")?
+        .execute(params![task_id])?;
+    Ok(())
+}
+
 /// Store the dispatch fields and the start deadline of a task.
 ///
 /// A schedule calls it after [`enqueue_activity`] only for a task with a
@@ -491,7 +506,7 @@ const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
      schedule_to_start_at, reclaims, seq, heartbeat_timeout_ms, schedule_to_start_ms, \
      concurrency_key, concurrency_cap, rate_limit_key, required_capabilities, ",
     crate::dispatch_pause::held_task_sql!("harvest_tasks"),
-    ", start_credit_ms, close_credit_ms FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
+    ", start_credit_ms, close_credit_ms, result_writer FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
      AND run_at <= ?2 \
      AND (parked = 0 OR schedule_to_start_at <= ?2 OR schedule_to_close_at <= ?2) \
      AND (schedule_to_close_at <= ?2 OR NOT ",
@@ -506,6 +521,13 @@ const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
 /// for why this replaces `SKIP LOCKED`.
 pub fn begin_claim(conn: &mut Connection) -> SqliteResult<Transaction<'_>> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+/// Parse a nullable JSON column of a task row.
+fn parse_json_column<T: serde::de::DeserializeOwned>(
+    text: Option<&str>,
+) -> SqliteResult<Option<T>> {
+    Ok(text.map(serde_json::from_str).transpose()?)
 }
 
 /// Read the first ready task of `exec_id` after `after_seq`, with its `seq`.
@@ -552,6 +574,7 @@ pub fn next_ready_task(
                     row.get::<_, bool>(25)?,
                     row.get::<_, i64>(26)?,
                     row.get::<_, i64>(27)?,
+                    row.get::<_, bool>(28)?,
                 ),
             ))
         })
@@ -574,7 +597,7 @@ pub fn next_ready_task(
         (queue, heartbeat_json, last_error, reclaims, seq),
         (session_s, session_worker_id, schedule_to_start_at),
         dispatch,
-        (held, start_credit_ms, close_credit_ms),
+        (held, start_credit_ms, close_credit_ms, result_writer),
     )) = row
     else {
         return Ok(None);
@@ -586,14 +609,8 @@ pub fn next_ready_task(
         .parse()
         .map_err(|_| SqliteError::corrupt("activity_id"))?;
     let input: Value = serde_json::from_str(&input_s)?;
-    let retry_policy = retry_policy_json
-        .as_deref()
-        .map(serde_json::from_str::<RetryPolicy>)
-        .transpose()?;
-    let heartbeat_details = heartbeat_json
-        .as_deref()
-        .map(serde_json::from_str::<Value>)
-        .transpose()?;
+    let retry_policy = parse_json_column::<RetryPolicy>(retry_policy_json.as_deref())?;
+    let heartbeat_details = parse_json_column::<Value>(heartbeat_json.as_deref())?;
     let session_id = session_s
         .map(|s| s.parse().map_err(|_| SqliteError::corrupt("session_id")))
         .transpose()?;
@@ -623,6 +640,7 @@ pub fn next_ready_task(
         held,
         start_credit_ms,
         close_credit_ms,
+        result_writer,
     };
     Ok(Some((seq, task)))
 }

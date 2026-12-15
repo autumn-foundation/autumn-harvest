@@ -206,9 +206,12 @@ pub struct SqliteRuntime {
     /// The longest pause. A drive resumes a run paused for longer, as the
     /// Postgres auto-resume scanner does.
     max_workflow_pause_duration: std::time::Duration,
-    /// The payload store of the fan-out result writer (issue #2945).
+    /// The payload store of the fan-out result writer.
     /// `None` has no store, as a Postgres worker without one.
     payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The payload codecs that the codec functions of `conn` hold. The result
+    /// writer encodes a blob with them, as the history encodes an event.
+    payload_codecs: autumn_harvest::payload_codec::PayloadCodecs,
 }
 
 impl Drop for SqliteRuntime {

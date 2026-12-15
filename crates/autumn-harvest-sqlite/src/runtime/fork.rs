@@ -220,6 +220,11 @@ impl SqliteRuntime {
         )?;
 
         let bytes = write_history(&tx, exec, new_exec, &events, fork_event_id, &request)?;
+        // The fork takes its own reference to each stored result that it
+        // copies, as the Postgres fork does. Retention of the source then
+        // keeps those blobs.
+        let carried = events.get(..plan.events_carried_over).unwrap_or(&events);
+        crate::payload_refs::share_named_refs(&tx, exec, new_exec, carried, now.as_millisecond())?;
         let count = u64::try_from(store::next_seq(&tx, new_exec)?).unwrap_or(u64::MAX);
         check_history_caps(self.history_policy, count, bytes)?;
         if let (Some(quota), Some(key)) = (&admission.quota, &keys.quota)

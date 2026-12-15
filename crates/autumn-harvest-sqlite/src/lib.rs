@@ -497,10 +497,17 @@
 //!   non-retryable classification. Also `start_to_close_override`, above.
 //!   Also `session_id` and `session_worker_id`: a member runs only on a
 //!   session of this worker. Also `schedule_to_start_override`, which wins
-//!   over the declared `default_schedule_to_start`.
-//! - `result_writer` (the fan-out result writer) is REJECTED LOUDLY with
-//!   [`SqliteError::Unsupported`], because it needs a `PayloadStore`. This
-//!   backend has no store, so the core context fails the fan-out first.
+//!   over the declared `default_schedule_to_start`. Also `result_writer`,
+//!   the fan-out result writer. The worker stores each result in the
+//!   `PayloadStore` of [`SqliteRuntime::set_payload_offloader`], and history
+//!   records a reference, as on Postgres. With no store, the core context
+//!   fails the fan-out with the Postgres configuration error.
+//!
+//! The payload store holds writer results only. This backend does not move
+//! an over-threshold payload out of line, so the input caps still apply.
+//! Retention releases the blobs of the runs it purges, and
+//! [`SqliteRuntime::sweep_orphaned_blobs`] deletes a blob that no run
+//! references.
 //!
 //! ## Long-lived runs (issue #2023)
 //!
@@ -959,6 +966,7 @@ mod mutex;
 mod operator;
 mod overlay_log;
 mod pause;
+mod payload_refs;
 mod query;
 mod queue;
 mod rate_limit_admin;

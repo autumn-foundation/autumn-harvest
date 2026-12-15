@@ -457,10 +457,16 @@ async fn a_stored_result_skips_the_result_cap() {
     let exec = rt
         .start_workflow("writer_fan_out", json!({ "n": 1, "size": size }))
         .unwrap();
-    match rt.run_until_blocked(exec).await.unwrap() {
-        RunState::Failed(error) => assert!(error.contains("exceeds cap"), "{error}"),
-        other => panic!("expected the cap to fail the run, got {other:?}"),
-    }
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    let capped = rt.load_history(exec).unwrap().into_iter().any(|event| {
+        matches!(
+            event,
+            autumn_harvest::WorkflowEvent::ActivityFailed { error, error_type, .. }
+                if error.contains("exceeds cap") && error_type == "PayloadTooLarge"
+        )
+    });
+    assert!(capped, "the item fails on the result cap");
 }
 
 /// A writer result that carries the reserved key is stored like any other.

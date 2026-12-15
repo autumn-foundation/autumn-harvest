@@ -369,11 +369,15 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     close_credit_ms INTEGER NOT NULL DEFAULT 0, -- The pause span that a workflow resume
                                            -- credits to a total deadline that is not set
                                            -- yet. The first claim adds it to that deadline.
-    rate_deferred INTEGER NOT NULL DEFAULT 0 -- 1 = the rate limit gate moved `run_at` to the
+    rate_deferred INTEGER NOT NULL DEFAULT 0, -- 1 = the rate limit gate moved `run_at` to the
                                            -- next token. The gate only meets a due row, so
                                            -- such a row has no backoff left. A pacing change
                                            -- wakes it. A claim and each other move of
                                            -- `run_at` clear it.
+    result_writer INTEGER NOT NULL DEFAULT 0 -- 1 = a fan-out with the result writer scheduled
+                                           -- the task. The worker then stores
+                                           -- the result in the PayloadStore, and history
+                                           -- records a reference.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -621,6 +625,25 @@ CREATE INDEX IF NOT EXISTS idx_harvest_sessions_exec
 -- An acquire counts the `ACTIVE` sessions of its host.
 CREATE INDEX IF NOT EXISTS idx_harvest_sessions_host
     ON harvest_sessions (host_worker_id, state);
+
+-- The references of each run to its payload blobs, as the
+-- Postgres `harvest_payload_refs`. The result writer adds one row per stored
+-- result, in the transaction of its completion event. A fork adds a row for
+-- each blob that its copied history names. A purge deletes the rows of its
+-- runs, and a blob with no row left goes from the store. The table is new,
+-- so `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_payload_refs (
+    blob_key   TEXT    NOT NULL,
+    exec_id    TEXT    NOT NULL,
+    store_id   TEXT    NOT NULL,
+    byte_len   INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,           -- epoch milliseconds
+    PRIMARY KEY (blob_key, exec_id)
+);
+
+-- A purge deletes the references of a batch of runs by `exec_id`.
+CREATE INDEX IF NOT EXISTS idx_harvest_payload_refs_exec
+    ON harvest_payload_refs (exec_id);
 
 CREATE TABLE IF NOT EXISTS harvest_activity_attempts (
     attempt_seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -957,6 +980,9 @@ use crate::error::SqliteResult;
 /// - **triage and legal hold** — `harvest_executions.owner`, `severity`,
 ///   `triage_note` and the four `legal_hold_*` columns. Each is nullable, so
 ///   an old row has no tags and no hold.
+/// - **payload store** — `harvest_tasks.result_writer`. It defaults to 0, so
+///   an old row writes its result inline. The `harvest_payload_refs` table
+///   is new, so the base [`SCHEMA`] adds it.
 ///
 /// # Errors
 ///
@@ -1521,6 +1547,8 @@ fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
         ("start_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
         ("close_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
         ("rate_deferred", "INTEGER NOT NULL DEFAULT 0"),
+        // The result writer flag of a fan-out task.
+        ("result_writer", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         add_column_if_absent(
             conn,

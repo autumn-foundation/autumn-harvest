@@ -63,6 +63,10 @@ impl SqliteRuntime {
     /// The window counts on the real clock, because a terminal write stamps
     /// `closed_at` from the real clock.
     ///
+    /// This call keeps the payload blobs of the purged runs. The orphan sweep
+    /// deletes them. [`purge_with`](Self::purge_with) names them, for
+    /// [`release_blobs`](Self::release_blobs).
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a delete fails.
