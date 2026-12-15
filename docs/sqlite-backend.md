@@ -1304,12 +1304,24 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
   `ExecutionNotFound`, and a keyed signal that it received no longer
   dedupes a retry.
 - A run closed before issue #2027 has no close time, so it stays.
+- A run under an active legal hold stays, as on Postgres. A hold is active
+  when it is set and its end, if any, is after the purge time.
 - The window counts on the real clock, because a terminal write stamps
   `closed_at` from the real clock.
 - A purged id is gone. A later start with its `workflow_id` creates a fresh
   run, as after a Postgres retention sweep.
 - The purge frees pages for reuse, so the file stops growing. It does not
   shrink. Run `VACUUM` to shrink it.
+
+**Triage tags and legal holds.** `annotate_workflow` sets, changes or
+clears the `owner`, `severity` and note of a run. It takes the shared
+`TriagePatch` and its merge rule, so the outcome names the same changed
+fields as on Postgres. `set_legal_hold` and `release_legal_hold` follow the
+Postgres rules. A set over an active hold keeps its provenance, and a release
+reports whether a hold was set. Each write changes the run row only. None
+appends an event, so a history replays as before. `describe` reads the
+tags and the hold, and a listing filters on `owner`, `severity` and an
+active hold.
 
 **The append-only guard.** Two triggers keep `harvest_events` append-only, as
 the Postgres trigger of issue #1817 does. One refuses every `UPDATE`. The
@@ -1924,8 +1936,17 @@ The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
 
 The plugin serves a retry from a node,
 `POST /dags/{dag_name}/runs/{run_exec_id}/retry`. It forks the failed run
-through the reset above, with the Postgres plan and texts. The DAG schedule
-override (`PATCH /dags/{dag_name}`) is still missing (#2940).
+through the reset above, with the Postgres plan and texts.
+
+`SqliteRuntime::set_dag_override` sets the operator override of a DAG
+schedule, and `clear_dag_override` deletes it. The merge is the shared
+`ScheduleOverridePatch::merge` of Postgres. An absent field keeps its value,
+an explicit `null` returns it to the code value, and a value sets it. The
+checks run on the merged value before any write, so a bad value writes
+nothing. A trigger and a restart keep the override. `set_dag_paused` pauses
+or resumes the DAG schedule. The plugin serves all three as
+`PATCH /dags/{dag_name}`, with the Postgres body, answers and audit rows. A
+DAG schedule lists with `kind: "dag"` and the DAG name, as on Postgres.
 
 ---
 

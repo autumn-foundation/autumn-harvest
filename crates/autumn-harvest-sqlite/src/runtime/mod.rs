@@ -46,6 +46,7 @@ mod start_tx;
 mod successor;
 mod support;
 mod terminal;
+mod triage;
 mod updates;
 
 #[cfg(test)]

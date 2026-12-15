@@ -1,0 +1,33 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/admin_reads.rs`. See `docs/ledger/README.md`.
+
+["llm_usage"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_llm_ledger"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/admin_reads.md"
+
+["missing_schema_tables"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/admin_reads.md"
+
+["schedule_overrides"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedule_overrides", "harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/admin_reads.md"
+
+["usage"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_executions", "harvest_llm_ledger"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/admin_reads.md"

@@ -165,3 +165,21 @@ output and then dropped it by recursion. It now drops the output without
 recursion too. Tests: `ingress_depth` in the SQLite suite, and
 `a_very_deep_external_completion_drops_without_recursion` in
 `payload_depth_tests`.
+
+**DAG overrides, triage tags and legal holds on SQLite (issue #2941).**
+`SqliteRuntime` gains `set_dag_override`, `clear_dag_override` and
+`set_dag_paused`. A DAG override merges with the shared
+`ScheduleOverridePatch` rule, so an explicit `null` returns one field to
+its code value. A trigger and a restart keep it. The SQLite plugin serves
+`PATCH /dags/{dag_name}` with the Postgres body, answers and audit rows,
+and a DAG schedule lists with `kind: "dag"`. `harvest_executions` gains
+the Postgres triage and legal hold columns, and `migrate()` adds them to
+an older file. `annotate_workflow`, `set_legal_hold` and
+`release_legal_hold` follow the Postgres rules and append no event. The
+plugin serves `PATCH /workflows/{id}/triage`,
+`POST /workflows/{id}/legal-hold` and its release. Describe shows the tags
+and the hold, and the list filters on `owner`, `severity` and
+`legal_hold`. Retention keeps a run under an active hold. The triage patch
+and the DAG override patch move to backend-neutral core modules, so both
+backends share one rule. Tests: `dag_parity` and `triage_parity` in the
+SQLite plugin suite, and `legal_hold` in the SQLite suite.

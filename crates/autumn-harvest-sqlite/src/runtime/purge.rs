@@ -48,7 +48,8 @@ impl SqliteRuntime {
     /// The purge removes the run's events, tasks, timers, signals, activity
     /// attempts and row. It works in batches of 256 runs, one short
     /// transaction each. A `RUNNING` run is never removed. A run closed
-    /// before issue #2027 has no close time, so it stays.
+    /// before issue #2027 has no close time, so it stays. A run under an
+    /// active legal hold stays too.
     ///
     /// The rule is the Postgres one: only the close time counts. So the
     /// purge also removes an old run of a chain whose newest run still runs.
@@ -84,6 +85,6 @@ impl SqliteRuntime {
         let window = i64::try_from(older_than.as_micros()).unwrap_or(i64::MAX);
         let cutoff = now.as_microsecond().saturating_sub(window);
         self.history_cache.clear();
-        retention::purge_terminal(&mut self.conn, cutoff)
+        retention::purge_terminal(&mut self.conn, now.as_microsecond(), cutoff)
     }
 }

@@ -215,6 +215,49 @@ impl HarvestBuilder {
         self
     }
 
+    /// The usage window ceiling that [`build`](Self::build) resolves: the
+    /// configured value, or the 90-day default.
+    #[must_use]
+    pub fn resolved_usage_window_ceiling(&self) -> Duration {
+        self.usage_window_ceiling
+            .unwrap_or_else(crate::usage::default_usage_window_ceiling)
+    }
+
+    /// The usage group cap that [`build`](Self::build) resolves: the
+    /// configured value, or the default.
+    #[must_use]
+    pub fn resolved_usage_max_groups(&self) -> usize {
+        self.usage_max_groups
+            .unwrap_or_else(crate::usage::default_usage_max_groups)
+    }
+
+    /// The payload caps that `GET /admin/config` reports, as
+    /// [`build`](Self::build) resolves them.
+    ///
+    /// A backend that never calls `build` reads its config section here.
+    #[must_use]
+    pub fn payload_caps_view(&self) -> crate::effective_config::PayloadCapsView {
+        crate::effective_config::PayloadCapsView::new(
+            self.max_activity_input_bytes,
+            self.max_activity_result_bytes,
+            self.max_signal_payload_bytes,
+            self.max_workflow_input_bytes,
+            self.max_current_details_bytes,
+            self.max_workflow_execution_timeout,
+            self.max_workflow_attempts,
+            self.max_workflow_history_events
+                .or(self.worker_config.max_workflow_history_events),
+            self.resolved_usage_window_ceiling(),
+            self.resolved_usage_max_groups(),
+            self.payload_store.is_some(),
+            if self.payload_store.is_some() {
+                self.payload_offload_threshold
+            } else {
+                0
+            },
+        )
+    }
+
     /// Set the global maximum byte length for activity input payloads (issue #252).
     ///
     /// Default: 2 MiB. Per-activity overrides declared via

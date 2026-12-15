@@ -161,10 +161,16 @@ impl Entry {
     /// The entry of `row`, with the newest of the backfill rows `logs`.
     fn of(row: &ScheduleSummary, logs: &[BackfillLog]) -> Self {
         let (schedule_expr, timezone) = expr_of(&row.schedule);
+        // A DAG schedule reports its kind and the DAG name, as on Postgres.
+        // The id keeps the workflow name, so it is the same in each read.
+        let (kind, name) = row.dag_name.as_ref().map_or_else(
+            || ("workflow", row.workflow_name.clone()),
+            |dag| ("dag", dag.clone()),
+        );
         Self {
             id: schedule_id(&row.workflow_name),
-            kind: "workflow",
-            name: row.workflow_name.clone(),
+            kind,
+            name,
             schedule_expr,
             timezone,
             is_paused: row.paused,

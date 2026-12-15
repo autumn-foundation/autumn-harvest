@@ -604,12 +604,31 @@ pub fn set_override(
     now: i64,
 ) -> SqliteResult<WorkflowSchedule> {
     refuse_unsupported_override(patch)?;
+    let edit = |stored: WorkflowSchedulePatch| merge_workflow_fields(patch, &stored);
+    replace_override(conn, workflow_name, edit, (actor, reason), now)
+}
+
+/// Replace the stored override of `workflow_name` with `edit` of it at
+/// `now`, and return the effective schedule.
+///
+/// `edit` takes the stored fields and returns the new ones. So it can clear
+/// one field, which a merge cannot. A DAG override clears a field this way.
+/// The checks and the write are those of [`set_override`]. A result with no
+/// field deletes the override.
+pub fn replace_override(
+    conn: &Connection,
+    workflow_name: &str,
+    edit: impl FnOnce(WorkflowSchedulePatch) -> WorkflowSchedulePatch,
+    (actor, reason): (&str, Option<&str>),
+    now: i64,
+) -> SqliteResult<WorkflowSchedule> {
     let tx = conn.unchecked_transaction()?;
     let code = load_code(&tx, workflow_name)?;
     let stored = load_override(&tx, workflow_name)?
         .map(|stored| stored.fields)
         .unwrap_or_default();
-    let merged = merge_workflow_fields(patch, &stored);
+    let merged = edit(stored);
+    refuse_unsupported_override(&merged)?;
     // Postgres checks the merged value, then stores and applies its stored
     // form. Only the jitter differs between the two.
     effective_under(&code, &merged)?;

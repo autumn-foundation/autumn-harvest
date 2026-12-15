@@ -268,6 +268,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
         .merge(super::pause::routes(flags))
+        .merge(super::triage::routes(flags))
         .merge(super::activities::routes(flags))
         .merge(super::reset::routes())
         .merge(super::fork_rerun::routes(flags))
@@ -281,6 +282,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::schedule_backfill::routes())
         .merge(super::ui::routes())
         .merge(super::handlers::routes(flags))
+        .merge(super::admin_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
         .route("/{*rest}", any(not_ported))
@@ -666,8 +668,46 @@ fn execution_json(description: &ExecutionDescription) -> Value {
             "start_source_ref".into(),
             stored_json(&description.start_source_ref),
         );
+        // The triage tags and the hold, as the Postgres row serializes them.
+        // Only `triage_note` is left out when it is not set.
+        fields.insert("owner".into(), stored_json(&description.owner));
+        fields.insert("severity".into(), stored_json(&description.severity));
+        if let Some(note) = description.triage_note.value() {
+            fields.insert("triage_note".into(), Value::from(note.clone()));
+        }
+        let hold = [
+            (
+                "legal_hold_set_at",
+                stored_json(&description.legal_hold_set_at),
+            ),
+            (
+                "legal_hold_until",
+                stored_json(&description.legal_hold_until),
+            ),
+            (
+                "legal_hold_reason",
+                stored_json(&description.legal_hold_reason),
+            ),
+            (
+                "legal_hold_actor",
+                stored_json(&description.legal_hold_actor),
+            ),
+        ];
+        for (name, value) in hold {
+            fields.insert(name.into(), value);
+        }
     }
     execution
+}
+
+/// Whether the legal hold of `description` is active now, as the Postgres
+/// describe reports it.
+fn legal_hold_now(description: &ExecutionDescription) -> bool {
+    autumn_harvest::legal_hold_active(
+        description.legal_hold_set_at.value().copied(),
+        description.legal_hold_until.value().copied(),
+        jiff::Timestamp::now(),
+    )
 }
 
 /// Query parameters of `GET /workflows`. Unknown keys are refused.
@@ -678,6 +718,10 @@ struct ListQuery {
     workflow_id_prefix: Option<String>,
     /// One state, or several separated by commas.
     states: Vec<String>,
+    owner: Option<String>,
+    severity: Option<String>,
+    /// Only runs under an active legal hold, as on Postgres.
+    legal_hold: bool,
     limit: Option<i64>,
     page_size: Option<i64>,
     cursor: Option<ListCursor>,
@@ -707,6 +751,9 @@ impl ListQuery {
                 "workflow_name" => query.workflow_name = non_blank(&value),
                 "workflow_id" => query.workflow_id = non_blank(&value),
                 "workflow_id_prefix" => query.workflow_id_prefix = non_blank(&value),
+                "owner" => query.owner = non_blank(&value),
+                "severity" => query.severity = non_blank(&value),
+                "legal_hold" => query.legal_hold = value.trim().eq_ignore_ascii_case("true"),
                 "state" => {
                     // The check is case sensitive, as on Postgres. A state that
                     // no run can have would otherwise list nothing with a `200`.
@@ -763,6 +810,9 @@ impl ListQuery {
         filter.workflow_id = self.workflow_id;
         filter.workflow_id_prefix = self.workflow_id_prefix;
         filter.states = self.states;
+        filter.owner = self.owner;
+        filter.severity = self.severity;
+        filter.legal_hold_at = self.legal_hold.then(jiff::Timestamp::now);
         filter.before = self.cursor;
         filter
     }
@@ -830,8 +880,7 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
         "external_handoffs": [],
         "history_truncated": page.next.is_some(),
         "history_endpoint": format!("/workflows/{exec}/history"),
-        // This backend has no legal hold.
-        "legal_hold": false,
+        "legal_hold": legal_hold_now(&description),
     });
     // The first event carries the schedule carry-over, as on Postgres.
     if let Some(autumn_harvest::WorkflowEvent::WorkflowStarted {

@@ -894,7 +894,10 @@
 //! that a Postgres override can set, except `queue_name`.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
-//! its window, with all its rows. It keeps every live run.
+//! its window, with all its rows. It keeps every live run, and each run under
+//! an active legal hold. [`SqliteRuntime::set_legal_hold`] places a hold, and
+//! [`SqliteRuntime::annotate_workflow`] sets the triage tags of a run. Neither
+//! appends an event.
 //!
 //! Two triggers keep `harvest_events` append-only, as the Postgres trigger of
 //! issue #1817 does. They refuse every `UPDATE`, and an `INSERT OR REPLACE`
@@ -930,6 +933,7 @@
 //! **never** silently dropped, and a history written here always replays
 //! byte-identically on the core `WorkflowReplayer`.
 
+mod admin_reads;
 mod agent_policy_log;
 mod agent_store;
 #[doc(hidden)]
@@ -971,6 +975,7 @@ mod session;
 pub mod statement_trace;
 mod store;
 mod swarm_board;
+mod triage;
 mod update;
 mod visibility;
 mod wake;
@@ -981,6 +986,9 @@ pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
 
 #[doc(hidden)]
+pub use crate::admin_reads::{
+    ScheduleOverrideRow, UNATTRIBUTED_GROUP, UsageQuery, UsageRow, schema_tables,
+};
 pub use crate::agent_policy_log::SqlitePolicyLog;
 #[doc(hidden)]
 pub use crate::agent_store::SqliteAgentStoreDb;

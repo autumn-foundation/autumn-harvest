@@ -206,8 +206,17 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     schedule_origin TEXT,                  -- how a schedule started this run:
                                            -- `scheduled`, `backfill` or
                                            -- `manual_trigger`. NULL for another run.
-    scheduled_for INTEGER                  -- the slot of a schedule run in epoch
+    scheduled_for INTEGER,                 -- the slot of a schedule run in epoch
                                            -- microseconds. NULL for a manual trigger.
+    owner TEXT,                            -- the triage owner tag. NULL = not set.
+    severity TEXT,                         -- the triage severity tag. NULL = not set.
+    triage_note TEXT,                      -- the triage note. NULL = not set.
+    legal_hold_set_at INTEGER,             -- the hold time in epoch microseconds.
+                                           -- NULL = no hold. A held run is not purged.
+    legal_hold_until INTEGER,              -- the hold end in epoch microseconds.
+                                           -- NULL = the hold has no end.
+    legal_hold_reason TEXT,                -- the reason of the hold, if any.
+    legal_hold_actor TEXT                  -- who set the hold.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -945,6 +954,9 @@ use crate::error::SqliteResult;
 ///   row has no override and no operator baseline.
 /// - **admission gates** — the `harvest_admission_gates` table and its
 ///   index. Both are new, so the base [`SCHEMA`] adds them to an older file.
+/// - **triage and legal hold** — `harvest_executions.owner`, `severity`,
+///   `triage_note` and the four `legal_hold_*` columns. Each is nullable, so
+///   an old row has no tags and no hold.
 ///
 /// # Errors
 ///
@@ -1044,6 +1056,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_bucket_admin_columns(conn)?;
     add_start_source_columns(conn)?;
     add_schedule_origin_columns(conn)?;
+    add_triage_hold_columns(conn)?;
     widen_ledger_model_check(conn)
 }
 
@@ -1076,6 +1089,28 @@ fn add_run_config_columns(conn: &Connection) -> SqliteResult<()> {
 const RETRY_OF_INDEX: &str = "\
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_retry_of \
         ON harvest_executions (retry_of_exec_id) WHERE retry_of_exec_id IS NOT NULL;";
+
+/// Add the triage tags and the legal hold of a run to an older file. An
+/// old row reads NULL in each, so it has no tags and no hold.
+fn add_triage_hold_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("owner", "TEXT"),
+        ("severity", "TEXT"),
+        ("triage_note", "TEXT"),
+        ("legal_hold_set_at", "INTEGER"),
+        ("legal_hold_until", "INTEGER"),
+        ("legal_hold_reason", "TEXT"),
+        ("legal_hold_actor", "TEXT"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
+}
 
 /// Add the three pause columns of a run to an older file. An old row reads
 /// NULL in each, so it is not paused.
@@ -1961,6 +1996,48 @@ mod tests {
         let fresh = Connection::open_in_memory().unwrap();
         fresh.execute_batch(SCHEMA).unwrap();
         for column in ["schedule_origin", "scheduled_for"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // The triage and legal hold columns reach an older file. An old row
+    // reads NULL in each, so it has no tags and no hold.
+    #[test]
+    fn migrate_adds_the_triage_and_hold_columns() {
+        const COLUMNS: [&str; 7] = [
+            "owner",
+            "severity",
+            "triage_note",
+            "legal_hold_set_at",
+            "legal_hold_until",
+            "legal_hold_reason",
+            "legal_hold_actor",
+        ];
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let nulls: i64 = conn
+            .query_row(
+                "SELECT (owner IS NULL) + (severity IS NULL) + (triage_note IS NULL) \
+                      + (legal_hold_set_at IS NULL) + (legal_hold_until IS NULL) \
+                      + (legal_hold_reason IS NULL) + (legal_hold_actor IS NULL) \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nulls, 7);
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in COLUMNS {
             assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
         }
     }

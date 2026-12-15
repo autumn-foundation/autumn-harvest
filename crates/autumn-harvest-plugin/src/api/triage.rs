@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 #[allow(clippy::option_option)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct TriageWorkflowRequest {
+pub struct TriageWorkflowRequest {
     #[serde(default, deserialize_with = "deserialize_tristate")]
     owner: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_tristate")]
@@ -100,7 +100,7 @@ impl From<TriageWorkflowRequest> for TriagePatch {
 /// Response body for `PATCH /workflows/{id}/triage` — the execution's current triage view after
 /// applying the patch.
 #[derive(Debug, Serialize)]
-pub(super) struct TriageWorkflowResponse {
+pub struct TriageWorkflowResponse {
     execution_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
@@ -147,7 +147,7 @@ fn escape_triage_audit_value(value: Option<&str>) -> String {
 /// Build a compact `old -> new` diff summary for the triage audit row. `None` when the call changed
 /// nothing (an idempotent repeat), matching the pause/resume "no `error_summary` on a no-op
 /// success" style.
-fn triage_diff_summary(changed: &[TriageFieldChange]) -> Option<String> {
+pub fn triage_diff_summary(changed: &[TriageFieldChange]) -> Option<String> {
     if changed.is_empty() {
         return None;
     }
@@ -352,14 +352,14 @@ pub(super) async fn erase_workflow_payloads_handler(
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
-pub(super) struct SetLegalHoldRequest {
+pub struct SetLegalHoldRequest {
     /// Operator-supplied justification for the hold (e.g. "litigation hold —
     /// case 2026-CV-1234"). Recorded in `legal_hold_reason` and the audit
     /// trail. Truncated to 500 characters at the API boundary.
-    reason: Option<String>,
+    pub reason: Option<String>,
     /// Optional RFC3339 auto-expiry. `None` = indefinite hold (released only by
     /// an explicit release call).
-    hold_until: Option<String>,
+    pub hold_until: Option<String>,
 }
 
 /// `POST /workflows/{id}/legal-hold` — place (or refresh) a per-execution legal hold.
