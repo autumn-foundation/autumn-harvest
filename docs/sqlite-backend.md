@@ -1237,8 +1237,15 @@ the scan. Postgres runs the same scan in its timeout sweeper.
 
 **Engine metrics.** `set_metrics` sets the recorder of the engine
 catalogue, as the Postgres worker records it. A run records
-`harvest.workflow.started` on its first drive, and its duration and
-terminal status when it ends. A canary run records neither. Each activity
+`harvest.workflow.started` once, on its first drive, and its duration and
+terminal status when it ends. Each start path counts: a start, a delayed
+start, a signal-with-start, an update-with-start, a child, a successor, a
+fork, a reset, a rerun, a schedule run and a DAG run. Each start writes a
+marker on the run row, and the first drive clears it before the body runs.
+So a reopen of the file does not count the run again. A cancel in the
+retry backoff and a passed deadline can end a run before its first drive.
+That end clears the marker and records the start, so each terminal has its
+start. A canary run clears its marker and records nothing. Each activity
 attempt records its duration and its attempt. Each new timer records
 `harvest.timer.started`. A schedule records each run that it creates, and
 each skip for a gate or a calendar. Each label `queue` is `default`. Set
@@ -1246,8 +1253,12 @@ the recorder before the first drive, so that no start goes to the default
 recorder.
 
 Two records differ from Postgres. A run records its duration once, when it
-ends, and Postgres records one sample for each executor cycle. A run that
-has only its start event counts its start again after a restart.
+ends, and Postgres records one sample for each executor cycle. A fork or a
+reset whose carried history holds scheduled work records its start here.
+The Postgres worker skips the start of a run whose first claim reads
+scheduled work, so it does not count that fork or reset. The upgrade of a
+file from before the marker sets it on each open run whose history holds
+one event. So a run that the old runtime never drove counts its start once.
 
 **Workflow retry.** `#[workflow(retry = ..)]` freezes the policy at start.
 A run that returns a retryable error ends `FAILED`. The same transaction then
@@ -1446,10 +1457,14 @@ the entity state snapshot that the run wrote last. It deletes the log lines
 and the cost ledger rows. It also tombstones the activity input and the last
 heartbeat checkpoint of each task row, and the output of each successful
 attempt row. A task that sent no heartbeat keeps its empty checkpoint. This
-backend keeps a finished task row until the run is purged. The Postgres
-erasure leaves its task queue row, and the terminal-task sweep deletes that
-row later. The erasure also tombstones the input of each external activity
-handoff, in every state. `list_external_handoffs` then serves the tombstone.
+backend keeps a finished task row until the run is purged. A second
+erasure writes no task row or attempt row again. The Postgres erasure
+tombstones the input, the checkpoint and the output of each task queue row
+of the run and of each erased child. That output holds the activity result,
+and the workflow task holds a copy of the run output. The erasure also
+tombstones the input of each external activity handoff, in every state. It
+destroys the write ledger digest key of each erased run and leaves a marker.
+A summarized run keeps no marker, as on Postgres. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with
 the Postgres text. The cascade erases each terminal child. A child that is not
@@ -1460,6 +1475,63 @@ cascade reaches a summarized child. One transaction
 holds every gate read and every scrub. `POST /workflows/{id}/erase-payloads`
 serves it on the plugin. The erasure hooks of the core take a Postgres
 connection, so this backend runs none.
+
+**The write ledger tables (issue #3072).** Each open adds
+`harvest_write_ledger`, `harvest_write_ledger_keys` and
+`harvest_write_ledger_cursor`, as the Postgres migration
+`20261214173135_harvest_write_ledger` does. The columns, checks and guards
+match Postgres. A guard refuses each `UPDATE` of a ledger row but the one
+stamp of the export claim, each `UPDATE` of a key row, and a cursor that
+moves back. Guards also refuse `INSERT OR REPLACE` over a stored row.
+`autumn_harvest_sqlite::write_ledger` holds the store, with the functions of
+its Postgres twin. `destroy_key` is the call that an erase makes.
+
+**The write ledger writer (issue #3073).** `SqliteRuntime::set_write_ledger`
+is the opt-in switch, the twin of `HarvestBuilder::write_ledger`. The
+plugin passes the builder config to it. With the switch on, the completion
+transaction of an attempt and of a local activity stores the entries that
+the attempt staged, with keyed digests. A run that does not opt in writes
+no row. A terminal timeout or a cancel records no row yet, as on Postgres.
+
+**The write ledger key destroy (issue #3075).** An erasure destroys the
+digest key of each run that it erases, each child run included, as the
+Postgres erasure does. `SqliteRuntime::destroy_write_ledger_key` gives the
+same step on its own. It deletes the sealed key and leaves a marker with no key material, so a
+later attempt of the run records no digest. No ledger row changes, so the
+keyed chain still verifies. The delete runs with `secure_delete` on, so the
+live file and the root cannot recompute an old digest. A WAL frame, a fleet
+replica or a backup from before the call keeps the sealed key until that
+copy expires, and a fleet restore to an earlier time brings the key back.
+Under `HarvestPlugin`, `HarvestSqlite::destroy_write_ledger_key` runs it on
+the driver task. A retention purge deletes the key with the run, as
+Postgres retention does. A fleet delete removes the file, so the key goes
+with it.
+
+**The write ledger export (issue #3074).** With an export in the switch,
+the rows stream to a `WriteLedgerSink` under a dense seq and a keyed chain,
+as on Postgres. Each file draws a random shard once, when it is created,
+so a file that a fleet creates again never repeats a `(stream, shard, seq)`
+key. One live cursor exports a file. A new stream id waits until
+`retire_write_ledger_cursor` retires the old one. The claim runs under
+`BEGIN IMMEDIATE`, so it stamps each row once. An embedded app calls
+`SqliteRuntime::export_write_ledger_once` on its own cadence, and
+`verify_write_ledger_chain` checks the chain. The plugin runs a pump at the
+driver tick: the claim and the apply run on the driver, and the delivery on
+a task of its own. The plugin sends the backlog of a woken tenant file
+before it closes the file, and a file that closes with a backlog records a
+wake. Each fleet tenant file streams under its own stream id,
+`harvest_write_ledger:tenant:<id>`. A tenant id over 36 bytes does not fit
+one, so that file is not streamed.
+[The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
+section of the audit export guide has the switch, the fields, the OCSF
+shape, the keyed digests, the chain and the erasure rule. They are the
+same on both backends.
+
+**The audit export is not the write ledger.** This backend streams the
+write ledger only. It has no export of `harvest_audit_log` until #2947, so
+the `audit_export_*` options of the builder do nothing here. The two
+streams share no seq and no chain, so the write ledger closes no part of
+#2947.
 
 ---
 
@@ -2490,7 +2562,8 @@ implementation does not ship. The silent gaps follow the list.
 - Sharding, the Vantage write pages and dead letters: #2949.
 
 The silent gaps have issues too. An activity's `default_queue` routing
-(#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is
+(#2948) is accepted and ignored. So are the `audit_export_*` options of the
+plugin builder, until #2947. A workflow's `chain_execution_timeout` is
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the

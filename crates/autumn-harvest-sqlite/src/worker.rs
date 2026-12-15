@@ -47,6 +47,7 @@ use autumn_harvest::context::{ActivityIdentity, SharedState, StampedHeartbeat};
 use autumn_harvest::fan_out::{STORED_RESULT_KEY, StoredResult};
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::write_ledger::StagedWrites;
 use autumn_harvest::{
     ActivityContext, ActivityExecId, ExecutionId, TimeoutType, TimerId, WorkflowCommand,
     WorkflowEvent, WorkflowHistoryPolicy,
@@ -196,14 +197,17 @@ pub async fn drain_ready(
         // it, so resolve it before the body runs.
         let max_attempts = resolved_max_attempts(&task, spec);
 
-        let body = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
-        if !body.silent {
-            record_attempt(owner.metrics, &task.name, body.elapsed, &body.result);
-        }
+        let BodyRun {
+            result,
+            llm_calls,
+            staged_writes,
+            elapsed,
+            silent,
+        } = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
         // [`finalize_heartbeat_timeout`].
-        if body.silent {
+        if silent {
             ticket.finish(AttemptOutcome::RetryableFailure);
             let finalize_now = failure_now();
             if finalize_heartbeat_timeout(conn, exec_id, &task, max_attempts, now, finalize_now)? {
@@ -214,6 +218,7 @@ pub async fn drain_ready(
             }
             continue;
         }
+        record_attempt(owner.metrics, &task.name, elapsed, &result);
 
         // Enforce the start-to-close timeout (#1069) when the scheduling command
         // set one (`start_to_close_override`, stored on the task row). A
@@ -226,16 +231,7 @@ pub async fn drain_ready(
         // returned value does not matter. Replay never re-runs the body, so
         // timing that varies across a crash rerun cannot change a committed
         // history.
-        if start_to_close_exceeded(body.elapsed, task.start_to_close_ms) {
-            ticket.finish(AttemptOutcome::RetryableFailure);
-            finalize_activity_timeout(conn, exec_id, &task, TimeoutType::StartToClose)?;
-            produced = true;
-            if settle_after_first_terminal {
-                break;
-            }
-            continue;
-        }
-
+        //
         // Read the clock seam after the body returns (#1069). A policy retry's
         // backoff counts from this instant, not from the cycle-start `now`.
         let finalize_now = failure_now();
@@ -262,9 +258,12 @@ pub async fn drain_ready(
         // event, as the Postgres scanner does when it wins the race. The
         // `continue` skips `finalize_activity_result`, so nothing records a
         // second terminal event.
-        if schedule_to_close_exceeded(finalize_now, task.schedule_to_close_at) {
+        //
+        // The start-to-close check comes first, so an overrun of both records
+        // `StartToClose`, as before.
+        if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
             ticket.finish(AttemptOutcome::RetryableFailure);
-            finalize_activity_timeout(conn, exec_id, &task, TimeoutType::ScheduleToClose)?;
+            finalize_activity_timeout(conn, exec_id, &task, timeout)?;
             produced = true;
             if settle_after_first_terminal {
                 break;
@@ -272,7 +271,7 @@ pub async fn drain_ready(
             continue;
         }
 
-        ticket.finish(breaker_outcome(&task, &body.result));
+        ticket.finish(breaker_outcome(&task, &result));
         if finalize_body_result(
             conn,
             exec_id,
@@ -280,8 +279,9 @@ pub async fn drain_ready(
             &task,
             max_attempts,
             (now, finalize_now),
-            body.result,
-            &body.llm_calls,
+            result,
+            &llm_calls,
+            staged_writes,
         )
         .await?
         {
@@ -635,6 +635,9 @@ pub struct RunOwner<'a> {
     pub labels: &'a HashMap<String, String>,
     /// The circuit breakers of this worker.
     pub breakers: &'a CircuitBreakerRegistry,
+    /// The write ledger switch of the runtime (issue #3073). `None` keeps
+    /// the ledger off.
+    pub write_ledger: Option<&'a std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
     /// The cost hold of this worker (autumn#1720). A claim skips a task of a
     /// held type while its signal is high.
     pub cost_hold: Option<&'a autumn_harvest::cost_hold::CostHold>,
@@ -705,6 +708,7 @@ fn activity_context(
     .with_attempt(attempt)
     .with_earlier_starts(task.attempt.saturating_add(task.reclaims))
     .with_max_attempts(max_attempts)
+    .with_write_ledger(owner.write_ledger.cloned())
     .with_previous_failure(if attempt > 1 {
         task.last_error.clone()
     } else {
@@ -767,6 +771,8 @@ struct HandlerRun {
     result: Result<Value, String>,
     /// The LLM calls that the body recorded on its context.
     llm_calls: Vec<LlmCall>,
+    /// The write ledger entries that the body staged (issue #3073).
+    staged_writes: Option<StagedWrites>,
     /// True when the attempt sent no heartbeat within its heartbeat timeout.
     silent: bool,
 }
@@ -813,6 +819,7 @@ async fn run_handler(
             return HandlerRun {
                 result: panicked(payload),
                 llm_calls: Vec::new(),
+                staged_writes: None,
                 silent: false,
             };
         }
@@ -858,6 +865,7 @@ async fn run_handler(
     HandlerRun {
         result: result.unwrap_or_else(|| Err(heartbeat_timeout_error(&task.name))),
         llm_calls: ctx.llm_calls(),
+        staged_writes: ctx.take_staged_writes(),
         silent,
     }
 }
@@ -1675,7 +1683,8 @@ impl SignalIngest {
 /// of the attempt and one terminal event.
 ///
 /// A completion also writes `llm_calls` to the cost ledger in the same
-/// transaction (issue #2275). Any other outcome drops them.
+/// transaction (issue #2275). Any other outcome drops them. The staged
+/// write ledger entries of the attempt follow the same rule (issue #3073).
 ///
 /// A task that is no longer `RUNNING` at its claimed attempt writes nothing,
 /// and the call returns `false`. An operator fail-now while the body ran has
@@ -1691,6 +1700,7 @@ pub fn finalize_activity_result(
     failure_now: i64,
     result: Result<serde_json::Value, String>,
     llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
     // A result whose claim is lost writes nothing, not even its attempt row.
@@ -1698,7 +1708,7 @@ pub fn finalize_activity_result(
     if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
         return Ok(false);
     }
-    let produced = finalize_within_tx(
+    let produced = finalize_within_tx_with_writes(
         &tx,
         exec_id,
         task,
@@ -1707,6 +1717,7 @@ pub fn finalize_activity_result(
         failure_now,
         result,
         llm_calls,
+        staged_writes,
     )?;
     tx.commit()?;
     Ok(produced)
@@ -1714,6 +1725,23 @@ pub fn finalize_activity_result(
 
 /// Finalize the body result of `task`, through the result writer when the
 /// task has one. `clock` holds the cycle `now` and the finalize time.
+/// Returns the timeout that an attempt overran, if any.
+///
+/// Start-to-close comes first, so an overrun of both records `StartToClose`.
+fn post_body_timeout(
+    elapsed: std::time::Duration,
+    task: &ClaimedTask,
+    finalize_now: i64,
+) -> Option<TimeoutType> {
+    if start_to_close_exceeded(elapsed, task.start_to_close_ms) {
+        Some(TimeoutType::StartToClose)
+    } else if schedule_to_close_exceeded(finalize_now, task.schedule_to_close_at) {
+        Some(TimeoutType::ScheduleToClose)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finalize_body_result(
     conn: &mut Connection,
@@ -1724,12 +1752,19 @@ async fn finalize_body_result(
     (now, finalize_now): (i64, i64),
     result: Result<Value, String>,
     llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
     let (result, stored) = store_writer_result(store, task, result).await;
     match stored {
-        Some(stored) => {
-            finalize_stored_result(conn, exec_id, task, finalize_now, &stored, llm_calls)
-        }
+        Some(stored) => finalize_stored_result(
+            conn,
+            exec_id,
+            task,
+            finalize_now,
+            &stored,
+            llm_calls,
+            staged_writes,
+        ),
         None => finalize_activity_result(
             conn,
             exec_id,
@@ -1739,6 +1774,7 @@ async fn finalize_body_result(
             finalize_now,
             result,
             llm_calls,
+            staged_writes,
         ),
     }
 }
@@ -1818,6 +1854,7 @@ fn finalize_stored_result(
     failure_now: i64,
     stored: &StoredResult,
     llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
     if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
@@ -1837,7 +1874,15 @@ fn finalize_stored_result(
         byte_len: stored.len,
     };
     crate::payload_refs::insert_refs(&tx, exec_id, &[blob], failure_now)?;
-    let produced = record_completion(&tx, exec_id, task, output, failure_now, llm_calls)?;
+    let produced = record_completion(
+        &tx,
+        exec_id,
+        task,
+        output,
+        failure_now,
+        llm_calls,
+        staged_writes,
+    )?;
     tx.commit()?;
     Ok(produced)
 }
@@ -1851,6 +1896,7 @@ fn record_completion(
     output: serde_json::Value,
     failure_now: i64,
     llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
     let seq = store::append_event_seq(
         conn,
@@ -1863,6 +1909,11 @@ fn record_completion(
     // The ledger rows commit with the completion event, as on Postgres
     // (issue #2275). The key is the `seq` of that event.
     crate::llm_ledger::insert_rows(conn, exec_id, seq, &task.name, llm_calls, failure_now)?;
+    // The write ledger rows commit with the event too, as on Postgres (issue
+    // #3073).
+    if let Some(staged) = staged_writes {
+        crate::write_ledger::insert_staged(conn, staged)?;
+    }
     // A completed member pushes the lease of its session, as on Postgres.
     // So a long member does not use up the idle time.
     if let Some(session) = task.session_id {
@@ -1887,6 +1938,33 @@ pub fn finalize_within_tx(
     failure_now: i64,
     result: Result<serde_json::Value, String>,
     llm_calls: &[LlmCall],
+) -> SqliteResult<bool> {
+    finalize_within_tx_with_writes(
+        conn,
+        exec_id,
+        task,
+        max_attempts,
+        now,
+        failure_now,
+        result,
+        llm_calls,
+        None,
+    )
+}
+
+/// [`finalize_within_tx`], with the staged write ledger entries of the
+/// attempt (issue #3073). Only a completion stores them.
+#[allow(clippy::too_many_arguments)]
+fn finalize_within_tx_with_writes(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    max_attempts: u32,
+    now: i64,
+    failure_now: i64,
+    result: Result<serde_json::Value, String>,
+    llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
     // Enforce the activity-result cap (issue #252, #1069), as
     // `handle_activity_result` of the Postgres worker does. An oversized
@@ -1929,7 +2007,15 @@ pub fn finalize_within_tx(
     store::record_attempt(conn, exec_id, &task.name, attempt_num, &result)?;
 
     match result {
-        Ok(output) => record_completion(conn, exec_id, task, output, failure_now, llm_calls),
+        Ok(output) => record_completion(
+            conn,
+            exec_id,
+            task,
+            output,
+            failure_now,
+            llm_calls,
+            staged_writes,
+        ),
         Err(error) => {
             // Classify the failure as the core worker does. A non-retryable
             // failure fails at once with no more retries. Else this worker
@@ -1987,6 +2073,9 @@ struct BodyRun {
     result: Result<Value, String>,
     /// The LLM calls of the attempt, with their latency filled.
     llm_calls: Vec<LlmCall>,
+    /// The write ledger entries of the attempt (issue #3073). Only a
+    /// completion stores them.
+    staged_writes: Option<StagedWrites>,
     /// The real runtime of the body.
     elapsed: std::time::Duration,
     /// `true` when the attempt broke its heartbeat timeout.
@@ -2022,6 +2111,7 @@ async fn run_body(
     // closure or from the `ActivityContext`. Only a completion writes them.
     let started = std::time::Instant::now();
     let mut llm_calls = Vec::new();
+    let mut staged_writes = None;
     let mut silent = false;
     let result = match &spec.body {
         ActivityRunner::Closure(body) => {
@@ -2052,6 +2142,7 @@ async fn run_body(
             let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
             let run = run_handler(conn, handler, ctx, task).await;
             llm_calls = run.llm_calls;
+            staged_writes = run.staged_writes;
             silent = run.silent;
             run.result
         }
@@ -2060,6 +2151,7 @@ async fn run_body(
             let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
             let run = run_handler(conn, body.as_ref(), ctx, task).await;
             llm_calls = run.llm_calls;
+            staged_writes = run.staged_writes;
             silent = run.silent;
             run.result
         }
@@ -2084,6 +2176,7 @@ async fn run_body(
     Ok(BodyRun {
         result,
         llm_calls,
+        staged_writes,
         elapsed,
         silent,
     })
@@ -2414,11 +2507,12 @@ pub async fn run_local_attempt(
     previous_failure: Option<String>,
     deadline_left: Option<std::time::Duration>,
     now_ms: i64,
-) -> (Result<Value, String>, Vec<LlmCall>) {
+) -> (Result<Value, String>, Vec<LlmCall>, Option<StagedWrites>) {
     // The workflow deadline bounds the attempt too (issue #2029).
     let budget = deadline_left.map_or_else(|| run.budget(), |left| run.budget().min(left));
     let started = std::time::Instant::now();
     let mut llm_calls = Vec::new();
+    let mut staged_writes = None;
     let result = match &spec.body {
         ActivityRunner::Closure(body) => {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(run.input.clone())))
@@ -2448,12 +2542,14 @@ pub async fn run_local_attempt(
                 .with_attempt(attempt)
                 .with_max_attempts(run.max_attempts())
                 .with_deadline(deadline)
-                .with_previous_failure(previous_failure);
+                .with_previous_failure(previous_failure)
+                .with_write_ledger(owner.write_ledger.cloned());
             let body = run_local_handler(&spec.body, &ctx, run.input.clone());
             let Some(result) = within_budget(body, budget).await else {
-                return (Err(local_timeout_error(run, budget)), Vec::new());
+                return (Err(local_timeout_error(run, budget)), Vec::new(), None);
             };
             llm_calls = ctx.llm_calls();
+            staged_writes = ctx.take_staged_writes();
             result
         }
     };
@@ -2462,22 +2558,25 @@ pub async fn run_local_attempt(
     let result = autumn_harvest::payload_depth::refuse_deep_result(&run.name, result);
     let elapsed = started.elapsed();
     if elapsed > budget {
-        return (Err(local_timeout_error(run, budget)), Vec::new());
+        return (Err(local_timeout_error(run, budget)), Vec::new(), None);
     }
     if result.is_err() {
         llm_calls.clear();
+        staged_writes = None;
     }
     (
         result,
         crate::llm_ledger::fill_unset_latency(llm_calls, elapsed),
+        staged_writes,
     )
 }
 
 /// Append the events of one local attempt (issue #2275).
 ///
 /// A `LocalActivityCompleted` event also writes `llm_calls` to the cost
-/// ledger, keyed by its `seq`. Call it in the transaction that holds the
-/// attempt, so the rows commit with the event.
+/// ledger, keyed by its `seq`, and `staged_writes` to the write ledger. Call
+/// it in the transaction that holds the attempt, so the rows commit with the
+/// event.
 ///
 /// # Errors
 ///
@@ -2488,6 +2587,7 @@ pub fn append_local_events(
     events: &[WorkflowEvent],
     activity_name: &str,
     llm_calls: &[LlmCall],
+    staged_writes: Option<&StagedWrites>,
     recorded_at_ms: i64,
 ) -> SqliteResult<()> {
     for event in events {
@@ -2501,6 +2601,10 @@ pub fn append_local_events(
                 llm_calls,
                 recorded_at_ms,
             )?;
+            // The write ledger rows commit with the event (issue #3073).
+            if let Some(staged) = staged_writes {
+                crate::write_ledger::insert_staged(conn, staged.clone())?;
+            }
         }
     }
     Ok(())
@@ -2836,6 +2940,7 @@ mod tests {
             cost_hold: None,
             result_store: None,
             metrics: &autumn_harvest::telemetry::NoOpMetrics,
+            write_ledger: None,
         }
     }
 
@@ -3003,6 +3108,7 @@ mod tests {
             0,
             Err("boom".into()),
             &[],
+            None,
         )
         .unwrap();
 
@@ -3059,8 +3165,18 @@ mod tests {
 
         let done = Ok(serde_json::json!("done"));
         assert!(
-            super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 7, done, &two_calls())
-                .unwrap()
+            super::finalize_activity_result(
+                &mut conn,
+                exec,
+                &task,
+                1,
+                0,
+                7,
+                done,
+                &two_calls(),
+                None
+            )
+            .unwrap()
         );
         let rows = crate::llm_ledger::rows_of(&conn, exec).unwrap();
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -3091,6 +3207,7 @@ mod tests {
             0,
             Err("boom".into()),
             &two_calls(),
+            None,
         )
         .unwrap();
         assert!(!retried, "the first failure retries");
@@ -3107,6 +3224,7 @@ mod tests {
             0,
             Err("boom".into()),
             &two_calls(),
+            None,
         )
         .unwrap();
         assert!(terminal, "the last failure ends the activity");
@@ -3118,8 +3236,18 @@ mod tests {
         let cap =
             usize::try_from(autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES).unwrap();
         let oversized = Ok(serde_json::json!("x".repeat(cap + 1)));
-        super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 0, oversized, &two_calls())
-            .unwrap();
+        super::finalize_activity_result(
+            &mut conn,
+            exec,
+            &task,
+            1,
+            0,
+            0,
+            oversized,
+            &two_calls(),
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             store::load_history(&conn, exec).unwrap()[..],
             [autumn_harvest::WorkflowEvent::ActivityFailed { .. }]
@@ -3643,9 +3771,18 @@ mod tests {
 
         // `max_attempts = 3`, yet the non-retryable failure ends the activity
         // on the FIRST attempt.
-        let produced =
-            super::finalize_activity_result(&mut conn, exec, &task, 3, 0, 0, Ok(oversized), &[])
-                .unwrap();
+        let produced = super::finalize_activity_result(
+            &mut conn,
+            exec,
+            &task,
+            3,
+            0,
+            0,
+            Ok(oversized),
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(
             produced,
             "an oversized result is a terminal event, not a retry"
@@ -3704,6 +3841,7 @@ mod tests {
             0,
             Ok(serde_json::json!({"ok": true})),
             &[],
+            None,
         )
         .unwrap();
         assert!(produced);
@@ -3750,7 +3888,7 @@ mod tests {
         let deep = nested(crate::MAX_PAYLOAD_DEPTH + 1);
 
         let produced =
-            super::finalize_activity_result(&mut conn, exec, &task, 3, 0, 0, Ok(deep), &[])
+            super::finalize_activity_result(&mut conn, exec, &task, 3, 0, 0, Ok(deep), &[], None)
                 .unwrap();
         assert!(produced, "a deep result is a terminal event, not a retry");
 
@@ -3836,7 +3974,8 @@ mod tests {
             value = serde_json::Value::Array(vec![value]);
         }
 
-        super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 0, Ok(value), &[]).unwrap();
+        super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 0, Ok(value), &[], None)
+            .unwrap();
         match &store::load_history(&conn, exec).unwrap()[..] {
             [autumn_harvest::WorkflowEvent::ActivityFailed { error_type, .. }] => {
                 assert_eq!(error_type, crate::PAYLOAD_TOO_DEEP_ERROR_TYPE);

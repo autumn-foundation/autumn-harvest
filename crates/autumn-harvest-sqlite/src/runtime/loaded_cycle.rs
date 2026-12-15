@@ -92,7 +92,6 @@ impl SqliteRuntime {
             // A cancel, a terminate or a cascade can end a warm run outside
             // its own cycle. No drive reads its history again.
             self.history_cache.forget(exec);
-            self.counted_starts.remove(&exec);
             return match state.as_str() {
                 "COMPLETED" => Ok(RunState::Completed(
                     store::execution_output(&self.conn, exec)?.unwrap_or(Value::Null),
@@ -125,7 +124,7 @@ impl SqliteRuntime {
         let workflow_name = row.workflow_name.clone();
         let began = std::time::Instant::now();
         let result = self.drive_open_cycle(exec, now, failure_now, row).await;
-        self.record_cycle_end(exec, &workflow_name, began.elapsed(), &result);
+        self.record_cycle_end(&workflow_name, began.elapsed(), &result);
         result
     }
 
@@ -147,16 +146,21 @@ impl SqliteRuntime {
 
         // Issue #2029: a retry waits for its backoff, and a run past its
         // deadline ends `TIMED_OUT` before it runs again.
+        // A seal below can end a run that no cycle drove. The caller then
+        // records its terminal, so the seal records its start first. A run
+        // that only waits for its backoff records no start yet.
         let config = &row.config;
         if config.start_at.is_some_and(|at| now < at) {
             // A retry that has not started yet has no work to clean up, so a
             // pending cancel ends it at once.
             if let Some((reason, _)) = &row.cancel {
+                self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
                 return self.seal_cancelled(exec, reason, None, now);
             }
             return Ok(RunState::WaitingTimer);
         }
         if let Some(deadline) = config.deadline_at.filter(|at| now >= *at) {
+            self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
             return self.seal_timed_out(exec, deadline, now);
         }
         // A local activity waits for its retry backoff here. A pending cancel
@@ -171,7 +175,7 @@ impl SqliteRuntime {
         // A cached event always came from a committed row, so the cache stays
         // right after a failed or a discarded cycle too.
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
-        self.record_first_cycle(exec, &row.workflow_name, loaded.events.len());
+        self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
         // The cycle sets the residence again only when its suspension
         // commits. Every other outcome keeps the history alone.
         let residence = loaded.residence.take();
@@ -723,6 +727,8 @@ impl SqliteRuntime {
                 let offloader = self.payload_offloader.clone();
                 let codecs = self.payload_codecs.clone();
                 let metrics = std::sync::Arc::clone(&self.metrics);
+                // A clone of the `Arc`, so the drive can borrow `self` mutably.
+                let write_ledger = self.write_ledger.clone();
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -744,6 +750,7 @@ impl SqliteRuntime {
                         codecs: &codecs,
                     }),
                     metrics: metrics.as_ref(),
+                    write_ledger: write_ledger.as_ref(),
                 };
                 let mut kept = None;
                 let parking = Parking {

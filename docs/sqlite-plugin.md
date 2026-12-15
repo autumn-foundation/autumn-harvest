@@ -593,6 +593,48 @@ policy lives in the control Harvest file. Each audit row of these routes
 goes to that file, so `GET /admin/audit` lists it. No `/tenants/{key}/..`
 route serves them, because the stores are global to the app.
 
+## The write ledger
+
+`HarvestPlugin::write_ledger(config)` turns on the opt-in write ledger of
+agent writes (epic #2972, phase 5). It is off by default. It works as on
+Postgres:
+
+- The driver gives the config to the runtime of the control file and of
+  each fleet tenant file. Each file holds its own ledger tables and its
+  own digest keys.
+- With the switch on, each resolved write of the agent stores one row in
+  the transaction that completes its attempt. A run that does not opt in
+  writes no ledger row.
+- With `WriteLedgerConfig::with_export`, a pump streams the rows at the
+  driver tick. The claim and the apply run on the driver, and the delivery
+  on a task of its own. The control file streams as
+  `harvest_write_ledger`, and each fleet tenant file under its own stream
+  id. A tenant id over 36 bytes does not fit a stream id, so that file
+  records its ledger and streams nothing. The plugin logs an error.
+- Each file draws a random shard once, when it is created. A fleet file
+  that you delete and create again under the same tenant id gets a new
+  shard, so a receiver never drops its new records as duplicates.
+- A fleet tenant file that the plugin wakes for its due work sends its
+  ledger backlog before the file closes. A file that closes with a backlog
+  records a wake, so the rows stream without a new run.
+- `POST /workflows/{id}/erase-payloads` destroys the key of each run that
+  it erases. `HarvestSqlite::destroy_write_ledger_key` destroys the key of
+  one run on its own. `HarvestFleet::open_for` gives the handle of a
+  tenant.
+
+The build does not refuse the write ledger with `sqlite_per_tenant()`. The
+agent stays refused per tenant (see [The durable agent](#the-durable-agent)),
+so with a Harvest per tenant, only an activity of your own that calls
+`ActivityContext::record_write` records a row.
+
+[The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
+section of the audit export guide has the fields, the OCSF shape, the
+keyed digests, the chain and the erasure rule.
+
+The write ledger is not the audit export. The `audit_export_webhook`,
+`audit_export_sink` and other `audit_export_*` options do nothing on SQLite
+yet: this backend streams no `harvest_audit_log` row until #2947.
+
 ## The transactional outbox
 
 A start from the handle commits in the Harvest file, not in your business
@@ -807,8 +849,10 @@ The engine records differ from Postgres in three ways:
 
 - A run records its duration once, when it ends. Postgres records one
   sample for each executor cycle, a suspended cycle included.
-- A run records its start on its first drive. A restart before the second
-  event of the run can count that start again.
+- A run records its start once, on its first drive, on every start path.
+  A restart does not count it again. A fork or a reset whose carried
+  history holds scheduled work records its start here. Postgres does not
+  count that fork or reset.
 - Each label `queue` is `default`, because the driver drains every queue.
 
 `GET /admin/metrics` serves the four queue gauges in the Postgres text,

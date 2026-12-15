@@ -440,6 +440,30 @@ pub fn report_value(
     Some(later().map_or(retry, |at| at.min(retry)))
 }
 
+/// The wake of a write ledger backlog that is due at `due`, for a stopped
+/// driver.
+///
+/// A closed file runs no pump, so rows that wait need a wake. A backlog
+/// that is due already waited through the last open. The wake drained what
+/// it could, so the rest waits for the retry delay. A broken sink or a
+/// chain that needs a re-anchor then never opens the tenant on each tick.
+const fn ledger_wake(due: i64, now: i64) -> i64 {
+    if due <= now {
+        now.saturating_add(STUCK_RETRY_MS)
+    } else {
+        due
+    }
+}
+
+/// The earlier of two optional times.
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 /// What the last idle point read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Last {
@@ -543,7 +567,13 @@ impl WakeReport {
         let stuck = raw.is_some_and(|at| at <= self.last_pass);
         let later = || runtime.next_wake_after(self.last_pass).ok().flatten();
         let value = report_value(raw, stuck, later, now);
-        self.book.record_in(&self.tenant, value, self.generation);
+        let ledger = runtime
+            .write_ledger_due_at()
+            .ok()
+            .flatten()
+            .map(|due| ledger_wake(due, now));
+        self.book
+            .record_in(&self.tenant, earliest(value, ledger), self.generation);
     }
 }
 
@@ -729,7 +759,15 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     let opened = background.opened;
     match fleet.handle_of(background.db).await {
         Ok(handle) => {
-            match tokio::time::timeout(WAKE_BUDGET, handle.settle()).await {
+            // The pump runs apart from the driver. So the wake streams the
+            // ledger rows of the drive itself before the fleet closes the
+            // tenant.
+            let settle = async {
+                handle.settle().await?;
+                super::ledger::drain(&handle).await;
+                Ok::<(), crate::sqlite::HarvestSqliteError>(())
+            };
+            match tokio::time::timeout(WAKE_BUDGET, settle).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::info!(tenant = %key, %error, "the woken tenant stopped before it was idle");
@@ -1138,5 +1176,73 @@ mod tests {
         report.exit(&runtime);
         let at = book.pending_at(&acme).flatten().expect("a value");
         assert!(at >= before, "a dirty stop records now");
+    }
+
+    /// A sink that answers each batch with 200.
+    struct Ack;
+
+    impl autumn_harvest::write_ledger::WriteLedgerSink for Ack {
+        fn deliver<'a>(
+            &'a self,
+            _batch: &'a autumn_harvest::write_ledger::WriteLedgerBatch<'a>,
+        ) -> autumn_harvest::audit_export::SinkFuture<'a> {
+            Box::pin(async { autumn_harvest::audit_export::SinkAttempt::success(200) })
+        }
+    }
+
+    /// A stop with ledger rows that no pump streamed yet records a wake. A
+    /// closed tenant then opens again and streams them, as the Postgres
+    /// resident does at its next tick.
+    #[tokio::test]
+    async fn a_stop_with_a_ledger_backlog_records_a_wake() {
+        use autumn_harvest::write_ledger::{
+            LedgerCode, LedgerStep, WriteLedgerConfig, WriteLedgerEntry, WriteLedgerExport,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(dir.path()).await;
+        let acme = tenant("acme");
+        let path = dir.path().join("t.harvest.db");
+        let mut runtime = SqliteRuntime::open(&path).expect("open");
+        let export = WriteLedgerExport::new(
+            Arc::new(Ack),
+            autumn_harvest::completion_callback::CallbackSecret::new(b"ledger".to_vec()),
+            autumn_harvest::audit_chain::AuditChainKey::new(vec![3; 32]).expect("a key"),
+        )
+        .expect("an export");
+        let config = WriteLedgerConfig::new(
+            LedgerCode::new("root-1").expect("a code"),
+            autumn_harvest::ledger_digest::LedgerRoot::generate(),
+        )
+        .with_export(export);
+        runtime.set_write_ledger(Some(Arc::new(config)));
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        report.idle(&runtime, now_ms());
+
+        book.lock().clear();
+        report.exit(&runtime);
+        assert_eq!(book.pending_at(&acme), Some(None), "no backlog, no wake");
+
+        let conn = rusqlite::Connection::open(&path).expect("connect");
+        let entry = WriteLedgerEntry::new(
+            autumn_harvest::types::ExecutionId::new(),
+            autumn_harvest::types::ActivityExecId::new(),
+            LedgerCode::new("agent_tool_effect").expect("a code"),
+            1,
+            LedgerStep::Call,
+            autumn_harvest::time::Timestamp::now(),
+        );
+        autumn_harvest_sqlite::write_ledger::insert_entries(&conn, &[entry]).expect("insert");
+        let before = now_ms();
+        report.exit(&runtime);
+        let at = book
+            .pending_at(&acme)
+            .flatten()
+            .expect("a backlog records a wake");
+        assert!(at >= before, "{at}");
+        assert!(at <= now_ms() + STUCK_RETRY_MS, "{at}");
+
+        runtime.export_write_ledger_once().await.expect("export");
+        report.exit(&runtime);
+        assert_eq!(book.pending_at(&acme), Some(None), "a drained file sleeps");
     }
 }

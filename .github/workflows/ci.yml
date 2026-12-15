@@ -2748,6 +2748,16 @@ jobs:
         # check covered them. Nothing compiled them against the API.
         # See xtask/src/check/dags_schedules_examples.rs.
         run: cargo xtask check dags-schedules-examples
+      - name: Check chapter 7 reliability-knob snippets compile
+        # Chapter 7 shows 11 retry, timeout, SLA, continue-as-new and
+        # versioning blocks a reader pastes verbatim. Nothing compiled them.
+        # See xtask/src/check/reliability_knobs_examples.rs.
+        run: cargo xtask check reliability-knobs-examples
+      - name: Check activities page snippets compile
+        # The activities page shows 8 heartbeat, cancellation, interceptor
+        # and local-activity blocks. Nothing compiled them.
+        # See xtask/src/check/activities_examples.rs.
+        run: cargo xtask check activities-examples
       - name: "Run agent guide snippet guards (issue #2482)"
         # The guards refuse a Rust fence that rustdoc skips in the two agent
         # guides. They also check the harness and the step below.

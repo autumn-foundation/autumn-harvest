@@ -46,6 +46,7 @@ mod fork_rerun;
 mod gates;
 mod handle;
 mod handlers;
+mod ledger;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod ops;
@@ -200,6 +201,8 @@ struct Slot {
     relay: Option<Relay>,
     /// The sweep that wakes closed tenants, and its stop token.
     wake_sweep: Option<Relay>,
+    /// The write ledger pump of the control file (issue #3074).
+    ledger_pump: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -245,6 +248,9 @@ struct StartParts {
     max_sessions: u32,
     /// The capability labels of the worker configuration.
     worker_labels: std::collections::HashMap<String, String>,
+    /// `HarvestBuilder::write_ledger` (issue #3073). `None` keeps the
+    /// ledger off.
+    write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
     /// The pause ceiling of the worker configuration.
     max_workflow_pause_duration: Duration,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
@@ -292,6 +298,7 @@ impl StartParts {
             codecs: builder.payload_codecs().clone(),
             payload_offloader: builder.payload_offloader(),
             metrics,
+            write_ledger: builder.write_ledger_config(),
             cost_deferral,
         }
     }
@@ -528,15 +535,23 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let (driver, fleet, relay, wake_sweep) = {
+    let (driver, fleet, relay, wake_sweep, ledger_pump) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
             slot.driver.take(),
             slot.fleet.take(),
             slot.relay.take(),
             slot.wake_sweep.take(),
+            slot.ledger_pump.take(),
         )
     };
+    // The pump releases its claim through the driver, so it stops first.
+    if let Some((stop, task)) = ledger_pump {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite write ledger pump did not stop cleanly");
+        }
+    }
     if let Some((stop, task)) = relay {
         stop.cancel();
         if task.await.is_err() {
@@ -908,6 +923,7 @@ async fn start(
         retention: parts.retention,
         max_sessions: parts.max_sessions,
         worker_labels: parts.worker_labels,
+        write_ledger: parts.write_ledger,
         cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
         worker_id: uuid::Uuid::new_v4().to_string(),
@@ -944,7 +960,7 @@ async fn start(
         catalog,
         retention,
     );
-    keep_control(state, slot, driver, &handle, runtime_config.outbox).await?;
+    keep_control(state, slot, driver, &handle, runtime_config.outbox, tick).await?;
     state.insert_extension(handle.clone());
     api_state.install_sqlite_handle(handle.clone());
     #[cfg(feature = "connectors")]
@@ -1136,8 +1152,11 @@ fn start_connectors(
 /// The relay of the outbox and its stop token.
 type Relay = (CancellationToken, tokio::task::JoinHandle<()>);
 
-/// Start the outbox, then keep the driver and the relay for the shutdown
-/// hook.
+/// Start the outbox and the write ledger pump, then keep the driver, the
+/// relay and the pump for the shutdown hook.
+///
+/// The pump runs only when the write ledger switch has an export. It
+/// polls at `tick`, the interval of the driver.
 ///
 /// # Errors
 ///
@@ -1149,6 +1168,7 @@ async fn keep_control(
     driver: Driver,
     handle: &HarvestSqlite,
     config: crate::config::HarvestOutboxConfig,
+    tick: Duration,
 ) -> autumn_web::AutumnResult<()> {
     let relay = match start_outbox(state, handle, config).await {
         Ok(relay) => relay,
@@ -1162,6 +1182,10 @@ async fn keep_control(
         slot.driver = Some(driver);
         slot.relay = relay;
     }
+    let ledger_pump = ledger::start(handle, tick).await;
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ledger_pump = ledger_pump;
     Ok(())
 }
 
@@ -1425,6 +1449,36 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 mod tests {
     use super::*;
 
+    /// The builder write ledger switch reaches the start parts, so each
+    /// SQLite runtime gets it (issue #3073). With no switch, it stays off.
+    #[test]
+    fn the_write_ledger_switch_reaches_the_start_parts() {
+        use autumn_harvest::ledger_digest::LedgerRoot;
+        use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig};
+        let mut off = HarvestBuilder::default();
+        assert!(
+            StartParts::take(
+                &mut off,
+                Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                crate::cost::CostDeferral::default(),
+            )
+            .write_ledger
+            .is_none()
+        );
+        let config = WriteLedgerConfig::new(
+            LedgerCode::new("root-1").expect("a code"),
+            LedgerRoot::generate(),
+        );
+        let mut on = HarvestBuilder::default().write_ledger(config);
+        let parts = StartParts::take(
+            &mut on,
+            Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+            crate::cost::CostDeferral::default(),
+        );
+        let ledger = parts.write_ledger.expect("the switch is on");
+        assert_eq!(ledger.root_id().as_str(), "root-1");
+    }
+
     /// A cap of `0` or less turns sessions off, as on Postgres.
     #[test]
     fn a_session_cap_below_one_is_off() {
@@ -1604,6 +1658,36 @@ mod tests {
         let model: Arc<dyn autumn_harvest_agent::AgentModel> = Arc::new(Idle);
         let plugin = crate::HarvestPlugin::new()
             .agent(autumn_harvest_agent::AgentHarness::new(model))
+            .sqlite_per_tenant();
+        assert_eq!(set_only(plugin.sqlite_option_checks()), []);
+    }
+
+    /// Issue #3074: an export with a Harvest per tenant is no refusal. Each
+    /// tenant file streams under its own stream id.
+    #[test]
+    fn the_ledger_export_is_not_refused_with_a_harvest_per_tenant() {
+        use autumn_harvest::audit_chain::AuditChainKey;
+        use autumn_harvest::completion_callback::CallbackSecret;
+        use autumn_harvest::ledger_digest::LedgerRoot;
+        use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig, WriteLedgerExport};
+
+        let export = WriteLedgerExport::new(
+            Arc::new(crate::audit_sink::ReqwestAuditSink::new(
+                "https://siem.example.com/ledger",
+            )),
+            CallbackSecret::new(b"ledger".to_vec()),
+            AuditChainKey::new(vec![3; 32]).expect("a chain key"),
+        )
+        .expect("an export");
+        let config = WriteLedgerConfig::new(
+            LedgerCode::new("root-1").expect("a code"),
+            LedgerRoot::generate(),
+        )
+        .with_export(export);
+        let streamed = HarvestBuilder::default().write_ledger(config.clone());
+        assert_eq!(builder_refusals(&streamed), []);
+        let plugin = crate::HarvestPlugin::new()
+            .write_ledger(config)
             .sqlite_per_tenant();
         assert_eq!(set_only(plugin.sqlite_option_checks()), []);
     }

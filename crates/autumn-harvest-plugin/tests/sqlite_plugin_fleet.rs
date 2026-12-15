@@ -1439,3 +1439,167 @@ async fn two_tenants_with_one_agent_id_keep_their_own_memory() {
     assert_eq!(nested.status, 501, "{}", nested.text());
     fx.fleet.close_all().await;
 }
+
+/// A sink that keeps each write ledger record it acknowledges.
+#[derive(Default)]
+struct LedgerKeep(std::sync::Mutex<Vec<autumn_harvest::write_ledger::WriteLedgerRecord>>);
+
+impl autumn_harvest::write_ledger::WriteLedgerSink for LedgerKeep {
+    fn deliver<'a>(
+        &'a self,
+        batch: &'a autumn_harvest::write_ledger::WriteLedgerBatch<'a>,
+    ) -> autumn_harvest::audit_export::SinkFuture<'a> {
+        self.0
+            .lock()
+            .expect("lock")
+            .extend_from_slice(batch.records);
+        Box::pin(async { autumn_harvest::audit_export::SinkAttempt::success(200) })
+    }
+}
+
+/// A write-path step that stages one ledger entry.
+#[activity]
+async fn ledger_write(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    use autumn_harvest::write_ledger::{LedgerCode, LedgerStep};
+    if let Some(mut entry) = ctx.write_ledger_entry(LedgerStep::Call) {
+        entry.outcome = Some(LedgerCode::new("effect").map_err(|e| e.to_string())?);
+        ctx.record_write(entry, Some(b"args"), Some(b"result"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(json!({"sent": true}))
+}
+
+#[workflow]
+async fn ledger_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&ledger_write_info(), json!(null))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Issue #3074: each tenant file streams its ledger under its own stream
+/// id, each with its own dense seq from 1. So a receiver that dedupes on
+/// the stream, the shard and the seq keeps the rows of both tenants.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_tenant_streams_its_ledger_under_its_own_stream_id() {
+    use autumn_harvest::audit_chain::AuditChainKey;
+    use autumn_harvest::completion_callback::CallbackSecret;
+    use autumn_harvest::ledger_digest::LedgerRoot;
+    use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig, WriteLedgerExport};
+
+    let sink = std::sync::Arc::new(LedgerKeep::default());
+    let export = WriteLedgerExport::new(
+        std::sync::Arc::clone(&sink)
+            as std::sync::Arc<dyn autumn_harvest::write_ledger::WriteLedgerSink>,
+        CallbackSecret::new(b"ledger".to_vec()),
+        AuditChainKey::new(vec![3; 32]).expect("a chain key"),
+    )
+    .expect("an export");
+    let ledger = WriteLedgerConfig::new(
+        LedgerCode::new("root-1").expect("a code"),
+        LedgerRoot::generate(),
+    )
+    .with_write_activity("ledger_write")
+    .expect("a code")
+    .with_export(export);
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![ledger_flow])
+        .activities(activities![ledger_write])
+        .write_ledger(ledger)
+        .sqlite_per_tenant()
+        .api("/harvest");
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    provision(&fx.fleet, &["acme", "bee"]).await;
+
+    for tenant in ["acme", "bee"] {
+        let response = fx
+            .client
+            .post(&format!(
+                "/harvest/tenants/{tenant}/workflows/ledger_flow/start"
+            ))
+            .json(&json!({ "input": null }))
+            .send()
+            .await;
+        response.assert_status(201);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sink.0.lock().expect("lock").len() < 2 {
+        assert!(Instant::now() < deadline, "the tenant pumps did not stream");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut stamps: Vec<(String, i32, i64)> = sink
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|record| {
+            record.check().expect("a valid record");
+            let stamp = record.stamp();
+            (stamp.stream_id.as_str().to_owned(), stamp.shard, stamp.seq)
+        })
+        .collect();
+    stamps.sort();
+    let labels: Vec<(String, i64)> = stamps
+        .iter()
+        .map(|(stream, _, seq)| (stream.clone(), *seq))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("harvest_write_ledger:tenant:acme".to_owned(), 1),
+            ("harvest_write_ledger:tenant:bee".to_owned(), 1),
+        ]
+    );
+    // Each file streams under the shard that it drew when it was created.
+    assert!(stamps.iter().all(|(_, shard, _)| *shard > 0), "{stamps:?}");
+    fx.fleet.close_all().await;
+}
+
+/// Issue #3077: the plugin handle destroys the write ledger digest key of a
+/// run on its own. The first destroy deletes the live key. The second finds
+/// only the marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_handle_destroys_the_write_ledger_key_of_a_run() {
+    use autumn_harvest::ledger_digest::LedgerRoot;
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig};
+    use autumn_harvest_plugin::sqlite::HarvestSqlite;
+
+    let ledger = WriteLedgerConfig::new(
+        LedgerCode::new("root-1").expect("a code"),
+        LedgerRoot::generate(),
+    )
+    .with_write_activity("ledger_write")
+    .expect("a code");
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![ledger_flow])
+        .activities(activities![ledger_write])
+        .write_ledger(ledger)
+        .api("/harvest");
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    let response = fx
+        .client
+        .post("/harvest/workflows/ledger_flow/start")
+        .json(&json!({ "input": null }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let exec = response.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for(&fx.client, &format!("/harvest/workflows/{exec}"), |body| {
+        body["execution"]["state"] == "COMPLETED"
+    })
+    .await;
+
+    let control = fx.client.state().extension::<HarvestSqlite>().unwrap();
+    let exec: ExecutionId = exec.parse().expect("an execution id");
+    assert!(
+        control.destroy_write_ledger_key(exec).await.unwrap(),
+        "the run recorded a digest, so it had a live key"
+    );
+    assert!(
+        !control.destroy_write_ledger_key(exec).await.unwrap(),
+        "a second destroy finds only the marker"
+    );
+}

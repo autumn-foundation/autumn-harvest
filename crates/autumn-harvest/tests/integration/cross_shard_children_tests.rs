@@ -1268,6 +1268,23 @@ async fn erasing_a_parent_reaches_a_terminal_cross_shard_childs_payloads() {
             .execute(&mut *child_conn)
             .await
             .expect("force child terminal with a distinguishable output");
+        // Issue #3075: the child holds a write ledger digest key on its own
+        // shard. The cascade must destroy it there.
+        let sealed = autumn_harvest::ledger_digest::LedgerKey::generate().seal(
+            &autumn_harvest::ledger_digest::LedgerRoot::generate(),
+            child_id,
+        );
+        let root_id = autumn_harvest::write_ledger::LedgerCode::new("root-1").expect("a code");
+        assert!(
+            autumn_harvest::write_ledger::pg::insert_key(
+                &mut child_conn,
+                child_id,
+                &root_id,
+                &sealed
+            )
+            .await
+            .expect("store the child's key")
+        );
     }
 
     {
@@ -1311,6 +1328,13 @@ async fn erasing_a_parent_reaches_a_terminal_cross_shard_childs_payloads() {
             .as_ref()
             .is_some_and(autumn_harvest::erase::is_erasure_tombstone),
         "the cross-shard child's output must be tombstoned, got {output:?}"
+    );
+    assert_eq!(
+        autumn_harvest::write_ledger::pg::load_key(&mut child_conn, child_id)
+            .await
+            .expect("load the child's key"),
+        Some(autumn_harvest::write_ledger::StoredLedgerKey::Destroyed),
+        "the cascade destroys the cross-shard child's digest key on its own shard"
     );
 }
 

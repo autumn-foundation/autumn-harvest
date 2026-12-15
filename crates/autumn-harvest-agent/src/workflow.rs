@@ -6201,9 +6201,28 @@ pub(crate) async fn tool_call_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let staged = staged_request(harness, ctx, &request);
     let call =
         harness.tool_call_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
+    }
+    Ok(outcome)
+}
+
+/// The request that the write ledger stages, and whether its tool
+/// resolves. `None` with the switch off, so a run with no opt-in clones
+/// nothing.
+fn staged_request(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: &ToolCallRequest,
+) -> Option<(ToolCallRequest, bool)> {
+    if !ctx.write_ledger_enabled() {
+        return None;
+    }
+    Some((request.clone(), harness.resolves(request)))
 }
 
 /// One guarded write, as an activity (issue #3037).
@@ -6241,9 +6260,14 @@ pub(crate) async fn tool_effect_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let staged = staged_request(harness, ctx, &request);
     let call =
         harness.tool_effect_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
+    }
+    Ok(outcome)
 }
 
 /// The reconcile of one call whose outcome is unknown, as an activity
@@ -6282,8 +6306,13 @@ pub(crate) async fn tool_reconcile_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let staged = staged_request(harness, ctx, &request.call);
     let call = harness.tool_reconcile(request, cancel.clone(), deadline);
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
+    }
+    Ok(outcome)
 }
 
 /// The capture of one call before it runs, as an activity (issue #3036).
@@ -6380,8 +6409,13 @@ pub(crate) async fn tool_compensate_in(
         deadline,
         earlier_starts: ctx.earlier_starts(),
     };
+    let staged = ctx.write_ledger_enabled().then(|| request.clone());
     let call = harness.tool_compensate_for(request, Some(caller), attempt);
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let result = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some(request) = staged {
+        crate::reversibility::ledger::stage_compensation(ctx, &request, &result);
+    }
+    Ok(result)
 }
 
 /// The most attempts of one capture. A capture is a read, so a retry acts

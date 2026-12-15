@@ -52,6 +52,16 @@
 //!   expand to every dead-lettered activity/task for the execution.
 //! - The `harvest_entity_state.snapshot` row that the execution wrote last
 //!   (issue #2259). It copies the payload of an entity snapshot event.
+//! - The `input`, `heartbeat_details` and `output` of each
+//!   `harvest_task_queue` row of the execution and of each erased child. A
+//!   NULL checkpoint or output stays NULL. The terminal-task sweep deletes
+//!   these rows later, and never when that sweep is off.
+//! - The write ledger digest key of the execution (issue #3075). It is
+//!   destroyed, not tombstoned, and a marker row with no key material stays.
+//!   Each `harvest_write_ledger` row stays as it is, so the keyed chain still
+//!   verifies. The live store and the root cannot recompute an old digest
+//!   after that. A backup, a WAL archive or a dead tuple from before the
+//!   erasure keeps the sealed key until it expires (docs/audit-export.md).
 //!
 //! Non-terminal child executions are skipped and reported in
 //! [`EraseOutcome::skipped_children`]; they must be erased separately once
@@ -957,10 +967,17 @@ mod db {
             // redrivable PII survives.
             let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
                 scrub_callback_pii(conn, exec_id).await?;
+            // Issue #3075: a live key is data to erase, even with no row
+            // left. Retention deletes the key with the run, so a key here
+            // is rare. The run row is gone, so no later attempt can add a
+            // key. So this path leaves no marker: no retention pass would
+            // ever delete one.
+            let key_destroyed = drop_write_ledger_keys(conn, exec_id).await?;
             let (children, skipped_children, mut failures) =
                 cascade_children(conn, exec_id, now, visited, pool).await?;
             failures.splice(0..0, hooked);
             if !summary_scrubbed
+                && !key_destroyed
                 && completion_deliveries_scrubbed == 0
                 && dead_letters_scrubbed == 0
                 && children.is_empty()
@@ -1561,6 +1578,74 @@ mod db {
         Ok((completion_deliveries_scrubbed, dead_letters_scrubbed))
     }
 
+    /// Tombstone the input, the heartbeat checkpoint and the output of each
+    /// task row of `exec_id`. Returns the number of rows that changed.
+    ///
+    /// A task row keeps the three columns after the run ends. An activity
+    /// task holds the activity result in `output`. The workflow task holds a
+    /// copy of the run output there. The terminal-task sweep deletes the row
+    /// later, and never when that sweep is off. So the erasure tombstones the
+    /// three columns in its own transaction. A NULL checkpoint or output stays
+    /// NULL. The error text of the task stays, as it does on the execution
+    /// row.
+    ///
+    /// A stored-result reference in `output` takes the tombstone too, as the
+    /// execution output does. The run is terminal, so no reader follows it.
+    ///
+    /// The last filter skips a row that holds the tombstone already. So a
+    /// second erasure writes no row. The keyed index of `workflow_exec_id`
+    /// serves the update, and the run is terminal, so no claim waits on it.
+    async fn scrub_task_rows(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<usize> {
+        diesel::sql_query(
+            "UPDATE harvest_task_queue \
+             SET input = $2, \
+                 heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE $2 END, \
+                 output = CASE WHEN output IS NULL THEN NULL ELSE $2 END \
+             WHERE workflow_exec_id = $1 \
+               AND (input IS DISTINCT FROM $2 \
+                    OR (heartbeat_details IS NOT NULL AND heartbeat_details IS DISTINCT FROM $2) \
+                    OR (output IS NOT NULL AND output IS DISTINCT FROM $2))",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Jsonb, _>(erasure_tombstone())
+        .execute(conn)
+        .await
+        .map_err(database_error)
+    }
+
+    /// Destroy the write ledger digest key of the node `exec_id` (issue
+    /// #3075). Returns `true` when a live key was deleted.
+    ///
+    /// Each ledger digest is an HMAC under this key (R29). With the key
+    /// gone, nobody can test a guess against an old digest. A marker with no
+    /// key material stays, so a later attempt adds no fresh key.
+    ///
+    /// No ledger row changes. A delivered record cannot be recalled, and the
+    /// keyed chain shows a changed row as a break. So the chain still
+    /// verifies after the erasure. A run with no key gets the marker too.
+    /// Erasure has no ledger config, so it cannot tell whether the run
+    /// opted in.
+    async fn destroy_write_ledger_key(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        Ok(crate::write_ledger::pg::destroy_key(conn, exec_id).await?)
+    }
+
+    /// Delete every write ledger key row of `exec_id`, whose run row is
+    /// gone, and leave no marker (issue #3075).
+    ///
+    /// Returns `true` when a live key was deleted.
+    async fn drop_write_ledger_keys(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        Ok(crate::write_ledger::pg::delete_keys_of_run(conn, exec_id).await?)
+    }
+
     /// The failures of each erasure hook on the node `exec_id`, as erase
     /// failures of that node (issue #3047).
     async fn hook_failures(
@@ -1578,8 +1663,8 @@ mod db {
     }
 
     /// Scrub a single execution node's own data (events, row columns, signals,
-    /// completion deliveries, CALLBACK dead letters) and cascade to its
-    /// children. Does NOT check the terminal/hold gate — the caller
+    /// task rows, completion deliveries, CALLBACK dead letters) and cascade to
+    /// its children. Does NOT check the terminal/hold gate — the caller
     /// (`erase_top_level` for the top node, `cascade_children` for a child) has
     /// already gated. `summary_scrubbed` is left `false`; the caller sets it.
     async fn scrub_execution_node(
@@ -1615,6 +1700,7 @@ mod db {
         .execute(conn)
         .await
         .map_err(database_error)?;
+        scrub_task_rows(conn, exec_id).await?;
         // Issue #2258: send the owner of the run an evict wake after the
         // commit. Its disk cache then purges any copy that a missed purge left.
         crate::notify::notify_owner(conn, exec_id.as_uuid(), true).await?;
@@ -1628,6 +1714,8 @@ mod db {
         // The cost ledger (issue #1996) names the run and its models
         // (issue #2267).
         let ledger_rows_deleted = crate::store::delete_llm_ledger(conn, exec_id).await?;
+        // Issue #3075: destroy the write ledger digest key of the run.
+        destroy_write_ledger_key(conn, exec_id).await?;
         // The entity state projection (issue #2259) copies the snapshot
         // payloads of this run.
         let entity_states_scrubbed =

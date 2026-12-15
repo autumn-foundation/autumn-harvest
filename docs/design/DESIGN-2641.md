@@ -27,11 +27,11 @@ management API, no Harvest UI, and a job loop of its own.
   driver calls it with the plugin state.
 - Each agent activity reads the harness with `ctx.state::<AgentHarness>()`.
   No body reads a Postgres table. Each context call has a SQLite form:
-  `check_llm_budget` passes, `run_tenant` reads `None`, and
+  `check_llm_budget` passes, `run_tenant` reads the run tenant, and
   `record_llm_call` writes a ledger row with the completion.
 - No agent `#[activity]` declares a feature that the SQLite audit refuses.
-- One body differs. The answer check reads the run tenant. The closure
-  path reads the task tenant, because SQLite keeps no run tenant.
+- The answer check reads the run tenant on both backends. SQLite keeps a
+  run tenant, so the closure path reads it as the `#[activity]` body does.
 
 So the `#[activity]` bodies run on the plugin driver, with one tenant
 fix. The gap is the registration and the client calls, not the driver.

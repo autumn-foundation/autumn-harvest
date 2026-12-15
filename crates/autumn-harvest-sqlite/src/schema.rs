@@ -71,6 +71,12 @@
 //!   Postgres. See [`dispatch_pause`](crate::dispatch_pause).
 //! - `harvest_batch_jobs` — the batch operations. One row per job, with its
 //!   progress, as on Postgres. See [`batch`](crate::batch).
+//! - `harvest_write_ledger`, `harvest_write_ledger_keys`,
+//!   `harvest_write_ledger_cursor` and `harvest_write_ledger_file` — the
+//!   opt-in write ledger of agent writes
+//!   (issue #3072), as on Postgres. A row holds codes, ids, times and keyed
+//!   digests only. Guards refuse each `UPDATE` but the one stamp of the
+//!   claim. See [`write_ledger`](crate::write_ledger).
 //!
 //! Two triggers keep `harvest_events` append-only (issue #2031). One refuses
 //! each `UPDATE` that a sanctioned writer does not make. The other refuses an
@@ -122,6 +128,314 @@ CREATE TABLE IF NOT EXISTS harvest_llm_ledger (
 -- A usage report reads the ledger in a window of `recorded_at`.
 CREATE INDEX IF NOT EXISTS idx_harvest_llm_ledger_recorded_at
     ON harvest_llm_ledger (recorded_at);
+"
+    };
+}
+
+/// The DDL of the write ledger (issue #3072), as on Postgres.
+///
+/// [`SCHEMA`] holds it, so each open adds the tables and their guards to an
+/// older file. A macro keeps the ledger DDL in one block, because `concat!`
+/// takes only literals.
+macro_rules! write_ledger_ddl {
+    () => {
+        r"
+-- The write ledger of agent writes (issue #3072, epic #2972 phase 5). The
+-- Postgres migration `20261214173135_harvest_write_ledger` holds the same
+-- tables. `write_ledger/row.rs` in the core crate maps an entry to these
+-- columns, so both backends store one shape.
+--
+-- A row holds codes, ids, times and keyed 32-byte digests only. A code is 1
+-- to 64 bytes of `a-z`, `0-9`, `_`, `.`, `:` and `-`. An id is 1 to 128
+-- bytes of ASCII letters, digits, `_`, `.`, `:`, `/` and `-`. A list column
+-- holds at most 16 tags or codes, with one space between two of them. A tag
+-- is `kind` or `kind=code`. GLOB cannot check the length of each tag, so
+-- the decode in the core crate checks it on each read.
+--
+-- `flags` packs four booleans: 1 retriable, 2 confined, 4 reconcilable and
+-- 8 truncated. `occurred_at_us` is the epoch microsecond, the precision of
+-- the Postgres `timestamptz`.
+CREATE TABLE IF NOT EXISTS harvest_write_ledger (
+    exec_id         TEXT    NOT NULL,
+    activity_id     TEXT    NOT NULL,
+    attempt         INTEGER NOT NULL,
+    entry_index     INTEGER NOT NULL,
+    step            TEXT    NOT NULL,
+    activity_type   TEXT    NOT NULL,
+    occurred_at_us  INTEGER NOT NULL,
+    call_exec_id    TEXT,
+    call_step       INTEGER,
+    call_id         TEXT,
+    tool            TEXT,
+    outcome         TEXT,
+    unknown_cause   TEXT,
+    unknown_attempt INTEGER,
+    class_scope     TEXT,
+    class_code      TEXT,
+    class_declared  TEXT,
+    class_basis     TEXT,
+    flags           INTEGER NOT NULL,
+    residue         TEXT    NOT NULL,
+    irreversible    TEXT    NOT NULL,
+    violations      TEXT    NOT NULL,
+    waiver          TEXT,
+    compensation    TEXT,
+    input_digest    BLOB,
+    output_digest   BLOB,
+    -- The stamp of the claim (issue #3074). All three stay NULL until the
+    -- claim stamps the row once.
+    export_seq      INTEGER,
+    chain_prev      BLOB,
+    chain_hash      BLOB,
+    PRIMARY KEY (exec_id, activity_id, attempt, entry_index),
+    CHECK (
+        length(exec_id) = 36 AND length(activity_id) = 36
+        AND (call_exec_id IS NULL OR length(call_exec_id) = 36)
+        AND attempt BETWEEN 0 AND 4294967295
+        AND entry_index BETWEEN 0 AND 63
+        AND (call_step IS NULL OR call_step BETWEEN 0 AND 4294967295)
+        AND (unknown_attempt IS NULL OR unknown_attempt BETWEEN 0 AND 4294967295)
+        AND flags BETWEEN 0 AND 15
+        AND typeof(occurred_at_us) = 'integer'
+    ),
+    CHECK (step IN ('call', 'compensation', 'timeout', 'cancel')),
+    CHECK (
+        (length(activity_type) BETWEEN 1 AND 64 AND activity_type NOT GLOB '*[^a-z0-9_.:-]*')
+        AND (outcome IS NULL OR (length(outcome) BETWEEN 1 AND 64 AND outcome NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (unknown_cause IS NULL OR (length(unknown_cause) BETWEEN 1 AND 64 AND unknown_cause NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_scope IS NULL OR (length(class_scope) BETWEEN 1 AND 64 AND class_scope NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_code IS NULL OR (length(class_code) BETWEEN 1 AND 64 AND class_code NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_declared IS NULL OR (length(class_declared) BETWEEN 1 AND 64 AND class_declared NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_basis IS NULL OR (length(class_basis) BETWEEN 1 AND 64 AND class_basis NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (waiver IS NULL OR (length(waiver) BETWEEN 1 AND 64 AND waiver NOT GLOB '*[^a-z0-9_.:-]*'))
+    ),
+    CHECK (
+        (call_id IS NULL OR (length(call_id) BETWEEN 1 AND 128 AND call_id NOT GLOB '*[^A-Za-z0-9_.:/-]*'))
+        AND (tool IS NULL OR (length(tool) BETWEEN 1 AND 128 AND tool NOT GLOB '*[^A-Za-z0-9_.:/-]*'))
+    ),
+    CHECK (
+        (residue = '' OR (length(residue) <= 2079
+            AND residue NOT GLOB '*[^a-z0-9_.:= -]*'
+            AND residue NOT GLOB ' *' AND residue NOT GLOB '* ' AND residue NOT GLOB '*  *'
+            AND residue NOT GLOB '=*' AND residue NOT GLOB '*=' AND residue NOT GLOB '* =*'
+            AND residue NOT GLOB '*= *' AND residue NOT GLOB '*==*'
+            AND length(residue) - length(replace(residue, ' ', '')) <= 15))
+        AND (irreversible = '' OR (length(irreversible) <= 2079
+            AND irreversible NOT GLOB '*[^a-z0-9_.:= -]*'
+            AND irreversible NOT GLOB ' *' AND irreversible NOT GLOB '* ' AND irreversible NOT GLOB '*  *'
+            AND irreversible NOT GLOB '=*' AND irreversible NOT GLOB '*=' AND irreversible NOT GLOB '* =*'
+            AND irreversible NOT GLOB '*= *' AND irreversible NOT GLOB '*==*'
+            AND length(irreversible) - length(replace(irreversible, ' ', '')) <= 15))
+        AND (violations = '' OR (length(violations) <= 1039
+            AND violations NOT GLOB '*[^a-z0-9_.: -]*'
+            AND violations NOT GLOB ' *' AND violations NOT GLOB '* '
+            AND violations NOT GLOB '*  *'
+            AND length(violations) - length(replace(violations, ' ', '')) <= 15))
+        AND (compensation IS NULL OR (length(compensation) BETWEEN 1 AND 129
+            AND compensation NOT GLOB '*[^a-z0-9_.:=-]*'
+            AND compensation NOT GLOB '=*' AND compensation NOT GLOB '*='
+            AND compensation NOT GLOB '*=*=*'))
+    ),
+    -- A call reference is whole or absent. So is an unknown outcome and a
+    -- class. A class bit needs a class, and the reconcilable bit needs an
+    -- unknown outcome.
+    CHECK (
+        ((call_exec_id IS NULL) = (call_step IS NULL) AND (call_step IS NULL) = (call_id IS NULL))
+        AND (unknown_cause IS NULL) = (unknown_attempt IS NULL)
+        AND ((class_scope IS NULL) = (class_code IS NULL)
+             AND (class_code IS NULL) = (class_basis IS NULL))
+        AND (class_scope IS NOT NULL OR (class_declared IS NULL AND (flags & 3) = 0))
+        AND (unknown_cause IS NOT NULL OR (flags & 4) = 0)
+    ),
+    -- Only a call step holds a digest, and a digest is 32 bytes.
+    CHECK (
+        (input_digest IS NULL OR (step = 'call' AND typeof(input_digest) = 'blob'
+                                  AND length(input_digest) = 32))
+        AND (output_digest IS NULL OR (step = 'call' AND typeof(output_digest) = 'blob'
+                                       AND length(output_digest) = 32))
+    ),
+    -- The stamp is whole or absent, and its seq starts at 1.
+    CHECK (
+        (export_seq IS NULL) = (chain_prev IS NULL)
+        AND (chain_prev IS NULL) = (chain_hash IS NULL)
+        AND (export_seq IS NULL OR export_seq >= 1)
+        AND (chain_prev IS NULL OR (typeof(chain_prev) = 'blob' AND length(chain_prev) = 32))
+        AND (chain_hash IS NULL OR (typeof(chain_hash) = 'blob' AND length(chain_hash) = 32))
+    )
+);
+
+-- The claim scan reads the unstamped rows in time order.
+CREATE INDEX IF NOT EXISTS harvest_write_ledger_unexported_idx
+    ON harvest_write_ledger (occurred_at_us, exec_id, activity_id, attempt, entry_index)
+    WHERE export_seq IS NULL;
+
+-- The delivery scan reads by seq. The index is unique, so no two rows of
+-- one file share a seq.
+CREATE UNIQUE INDEX IF NOT EXISTS harvest_write_ledger_export_seq_idx
+    ON harvest_write_ledger (export_seq)
+    WHERE export_seq IS NOT NULL;
+
+-- A row changes once: the claim sets the three stamp columns of an
+-- unstamped row. Each other `UPDATE` fails. The guard names each other
+-- column, and a test in `schema.rs` checks that it names each one.
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_stamp_once
+    BEFORE UPDATE ON harvest_write_ledger
+    WHEN OLD.export_seq IS NOT NULL
+      OR NEW.export_seq IS NULL
+      OR NEW.exec_id IS NOT OLD.exec_id
+      OR NEW.activity_id IS NOT OLD.activity_id
+      OR NEW.attempt IS NOT OLD.attempt
+      OR NEW.entry_index IS NOT OLD.entry_index
+      OR NEW.step IS NOT OLD.step
+      OR NEW.activity_type IS NOT OLD.activity_type
+      OR NEW.occurred_at_us IS NOT OLD.occurred_at_us
+      OR NEW.call_exec_id IS NOT OLD.call_exec_id
+      OR NEW.call_step IS NOT OLD.call_step
+      OR NEW.call_id IS NOT OLD.call_id
+      OR NEW.tool IS NOT OLD.tool
+      OR NEW.outcome IS NOT OLD.outcome
+      OR NEW.unknown_cause IS NOT OLD.unknown_cause
+      OR NEW.unknown_attempt IS NOT OLD.unknown_attempt
+      OR NEW.class_scope IS NOT OLD.class_scope
+      OR NEW.class_code IS NOT OLD.class_code
+      OR NEW.class_declared IS NOT OLD.class_declared
+      OR NEW.class_basis IS NOT OLD.class_basis
+      OR NEW.flags IS NOT OLD.flags
+      OR NEW.residue IS NOT OLD.residue
+      OR NEW.irreversible IS NOT OLD.irreversible
+      OR NEW.violations IS NOT OLD.violations
+      OR NEW.waiver IS NOT OLD.waiver
+      OR NEW.compensation IS NOT OLD.compensation
+      OR NEW.input_digest IS NOT OLD.input_digest
+      OR NEW.output_digest IS NOT OLD.output_digest
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger is append-only: the claim stamps a row once (issue #3072)');
+END;
+-- `INSERT OR REPLACE` deletes the old row and fires no `UPDATE` trigger.
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_no_replace
+    BEFORE INSERT ON harvest_write_ledger
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger
+                 WHERE exec_id = NEW.exec_id AND activity_id = NEW.activity_id
+                   AND attempt = NEW.attempt AND entry_index = NEW.entry_index)
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger is append-only: a row is never replaced (issue #3072)');
+END;
+
+-- The sealed digest key of each run. A row with no root and no key marks a
+-- destroyed key, so a later insert adds no fresh key. `created_at` is the
+-- epoch millisecond. A key row never changes.
+CREATE TABLE IF NOT EXISTS harvest_write_ledger_keys (
+    exec_id    TEXT    PRIMARY KEY,
+    root_id    TEXT,
+    sealed_key BLOB,
+    created_at INTEGER NOT NULL,
+    CHECK (
+        length(exec_id) = 36
+        AND (root_id IS NULL) = (sealed_key IS NULL)
+        AND (root_id IS NULL OR (length(root_id) BETWEEN 1 AND 64 AND root_id NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (sealed_key IS NULL OR (typeof(sealed_key) = 'blob' AND length(sealed_key) = 32))
+    )
+);
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_keys_immutable_upd
+    BEFORE UPDATE ON harvest_write_ledger_keys
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_keys is append-only: a key row never changes (issue #3072)');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_keys_immutable_ins
+    BEFORE INSERT ON harvest_write_ledger_keys
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger_keys WHERE exec_id = NEW.exec_id)
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_keys is append-only: a key row never changes (issue #3072)');
+END;
+
+-- The shard of the file in the ledger stream: one row, drawn at random when
+-- the file is created. A receiver dedupes on the stream, the shard and the
+-- seq. A deleted and re-created file restarts its seq at 1, so its new shard
+-- keeps its records apart from the old ones. The row never changes.
+CREATE TABLE IF NOT EXISTS harvest_write_ledger_file (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    shard_id   INTEGER NOT NULL CHECK (shard_id BETWEEN 1 AND 2147483647),
+    created_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_once
+    BEFORE INSERT ON harvest_write_ledger_file
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger_file)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_upd
+    BEFORE UPDATE ON harvest_write_ledger_file
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_del
+    BEFORE DELETE ON harvest_write_ledger_file
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');
+END;
+INSERT INTO harvest_write_ledger_file (id, shard_id, created_at)
+    VALUES (1, abs(random() % 2147483647) + 1, CAST(unixepoch('subsec') * 1000 AS INTEGER));
+
+-- The delivery cursor of the stream, one row per stream and shard. The
+-- shard is the shard of the file. Its shape follows the Postgres cursor.
+-- Each time is the epoch millisecond. The exporter provisions the row
+-- (issue #3074).
+CREATE TABLE IF NOT EXISTS harvest_write_ledger_cursor (
+    stream_id            TEXT    NOT NULL,
+    shard_id             INTEGER NOT NULL,
+    last_assigned_seq    INTEGER NOT NULL DEFAULT 0,
+    last_acked_seq       INTEGER NOT NULL DEFAULT 0,
+    claim_epoch          INTEGER NOT NULL DEFAULT 0,
+    lease_until          INTEGER,
+    next_attempt_at      INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_status          INTEGER,
+    last_error           TEXT,
+    last_delivered_at    INTEGER,
+    updated_at           INTEGER NOT NULL DEFAULT 0,
+    retired_at           INTEGER,
+    chain_head           BLOB,
+    chain_start_seq      INTEGER,
+    chain_head_seq       INTEGER,
+    chain_newest_at      INTEGER,
+    chain_mac            BLOB,
+    PRIMARY KEY (stream_id, shard_id),
+    CHECK (
+        (length(stream_id) BETWEEN 1 AND 64 AND stream_id NOT GLOB '*[^a-z0-9_.:-]*')
+        AND shard_id >= 0
+        AND last_acked_seq >= 0
+        AND last_assigned_seq >= 0
+        AND claim_epoch >= 0
+        AND consecutive_failures >= 0
+        AND last_acked_seq <= last_assigned_seq
+        AND (chain_head IS NULL OR length(chain_head) = 32)
+        AND (chain_mac IS NULL OR length(chain_mac) = 32)
+    )
+);
+-- The assigned seq and the epoch never move back, so no seq and no epoch is
+-- used twice. A row is never deleted or replaced, because a new row would
+-- restart the seq at 0.
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_forward
+    BEFORE UPDATE ON harvest_write_ledger_cursor
+    WHEN NEW.stream_id IS NOT OLD.stream_id
+      OR NEW.shard_id IS NOT OLD.shard_id
+      OR NEW.last_assigned_seq < OLD.last_assigned_seq
+      OR NEW.claim_epoch < OLD.claim_epoch
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_cursor never moves back (issue #3072)');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_keep
+    BEFORE DELETE ON harvest_write_ledger_cursor
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_cursor: a cursor row is never deleted (issue #3072)');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_no_replace
+    BEFORE INSERT ON harvest_write_ledger_cursor
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger_cursor
+                 WHERE stream_id = NEW.stream_id AND shard_id = NEW.shard_id)
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_cursor: a cursor row is never deleted (issue #3072)');
+END;
 "
     };
 }
@@ -229,6 +543,10 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- breaches at most once.
     sla_breached_at INTEGER,               -- the time of the breach scan in epoch
                                            -- microseconds. NULL = no breach.
+    start_pending INTEGER NOT NULL DEFAULT 0, -- 1 until the start metric of the
+                                           -- run is recorded. Each start writes 1.
+                                           -- The first cycle sets it to 0, so a
+                                           -- reopen does not count the run again.
     tenant TEXT                            -- the verified tenant of the run (issue
                                            -- #1977). NULL = no tenant. A derived
                                            -- run copies it. History never holds it.
@@ -676,6 +994,7 @@ CREATE INDEX IF NOT EXISTS idx_harvest_activity_attempts_exec
 
 ",
     llm_ledger_ddl!(),
+    write_ledger_ddl!(),
     r"
 -- The durable workflow log lines (issue #2468), as on Postgres (issue #790).
 -- `seq` is the call ordinal of a line, so a re-driven cycle stores it once.
@@ -1050,6 +1369,8 @@ use crate::error::SqliteResult;
 ///   the base [`SCHEMA`] adds it.
 /// - **issue #2275** — the `harvest_llm_ledger` table and its index. Both are
 ///   new, so the base [`SCHEMA`] adds them to an older file.
+/// - **issue #3072** — the three write ledger tables, their indexes and their
+///   guards. All are new, so the base [`SCHEMA`] adds them to an older file.
 /// - **the `OpenRouter` alias** — the model check of `harvest_llm_ledger` now
 ///   accepts `~`. `CREATE TABLE IF NOT EXISTS` keeps the old check of an
 ///   older file, so this step rebuilds that table. The rows and the index
@@ -1083,6 +1404,10 @@ use crate::error::SqliteResult;
 ///   `sla_breached` and `sla_breached_at`. Each is nullable or defaults to
 ///   0, so an old row has no SLA and no breach. The partial index of the
 ///   breach scan is built here, after the columns.
+/// - **start marker** — `harvest_executions.start_pending`. It defaults to
+///   0, so an open run of an older file records no second start. The
+///   upgrade sets it on each open run whose history holds one event. So a
+///   run that the old runtime never drove still records its start.
 /// - **issue #1977** — `harvest_executions.tenant`, the verified tenant of a
 ///   run. It is nullable, so an old row has no tenant. A tenant start then
 ///   counts the row as a run of another tenant, as on Postgres.
@@ -1187,6 +1512,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_schedule_origin_columns(conn)?;
     add_triage_hold_columns(conn)?;
     add_sla_columns(conn)?;
+    add_start_marker(conn)?;
     // issue #1977: the verified tenant of a run.
     add_column_if_absent(
         conn,
@@ -1195,6 +1521,42 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
     )?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the start marker of the start metric to an older file.
+///
+/// An old row reads 0, so an open run that the old runtime counted records
+/// no second start. The old runtime counted a run at its first drive, while
+/// its history held only `WorkflowStarted`. So the upgrade sets the marker
+/// on each open run with one event, and that run counts its start once.
+///
+/// A run with one event that waits for a signal was counted already. It can
+/// count once more, as a restart of the old runtime counted it again. The
+/// back-fill runs only when this call adds the column, so a reopen never
+/// sets the marker again.
+fn add_start_marker(conn: &Connection) -> SqliteResult<()> {
+    let added = add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "start_pending",
+        "ALTER TABLE harvest_executions ADD COLUMN start_pending INTEGER NOT NULL DEFAULT 0",
+    )?;
+    let has_events: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+           WHERE type = 'table' AND name = 'harvest_events')",
+        [],
+        |row| row.get(0),
+    )?;
+    if added && has_events {
+        conn.execute(
+            "UPDATE harvest_executions SET start_pending = 1 \
+             WHERE state = 'RUNNING' \
+               AND (SELECT count(*) FROM harvest_events e \
+                    WHERE e.exec_id = harvest_executions.exec_id) = 1",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// Add the soft SLA of a run to an older file, and the index that the
@@ -1741,6 +2103,39 @@ mod tests {
 
     use super::{SCHEMA, add_recorded_at, column_exists, migrate};
 
+    /// The stamp-once guard of `harvest_write_ledger` (issue #3072) names
+    /// each column but the three stamp columns. So a new column is guarded,
+    /// or this test fails.
+    #[test]
+    fn the_write_ledger_guard_names_each_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let guard: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' \
+                 AND name = 'harvest_write_ledger_stamp_once'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(harvest_write_ledger)")
+            .unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(columns.len(), 29, "the Postgres table has 29 columns too");
+        for column in columns {
+            if ["export_seq", "chain_prev", "chain_hash"].contains(&column.as_str()) {
+                continue;
+            }
+            let check = format!("NEW.{column} IS NOT OLD.{column}");
+            assert!(guard.contains(&check), "the guard must name {column}");
+        }
+    }
+
     // The pre-#1068 `harvest_tasks` shape (no freeze columns) — the 14 columns that
     // existed before this change.
     const OLD_HARVEST_TASKS_DDL: &str = "\
@@ -2164,6 +2559,52 @@ mod tests {
         for column in ["start_source", "start_source_ref"] {
             assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
         }
+    }
+
+    // An old file gains the start marker. The upgrade sets it on an open run
+    // with one event, which the old runtime had not counted. A run with more
+    // events, or a terminal run, reads 0. A second open sets nothing again.
+    #[test]
+    fn an_old_file_gains_the_start_marker() {
+        let conn = old_database();
+        conn.execute_batch(
+            "CREATE TABLE harvest_events (exec_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+               event_json TEXT NOT NULL, PRIMARY KEY (exec_id, seq)); \
+             INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) VALUES \
+               ('fresh', 'wf', '{}', 'RUNNING'), ('driven', 'wf', '{}', 'RUNNING'), \
+               ('done', 'wf', '{}', 'COMPLETED'); \
+             INSERT INTO harvest_events (exec_id, seq, event_json) VALUES \
+               ('fresh', 1, '{}'), ('driven', 1, '{}'), ('driven', 2, '{}'), ('done', 1, '{}');",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "harvest_executions", "start_pending").unwrap());
+        let pending = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT start_pending FROM harvest_executions WHERE exec_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        migrate(&conn).unwrap();
+
+        assert!(column_exists(&conn, "harvest_executions", "start_pending").unwrap());
+        assert_eq!(pending("fresh"), 1, "a run that never ran counts its start");
+        assert_eq!(pending("driven"), 0, "a driven run records no second start");
+        assert_eq!(pending("done"), 0, "a terminal run records no start");
+
+        conn.execute(
+            "UPDATE harvest_executions SET start_pending = 0 WHERE exec_id = 'fresh'",
+            [],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(pending("fresh"), 0, "a reopen sets no marker again");
+
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        assert!(column_exists(&fresh, "harvest_executions", "start_pending").unwrap());
     }
 
     // The schedule origin columns reach an older file. An old row reads NULL

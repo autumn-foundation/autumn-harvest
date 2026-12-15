@@ -2134,6 +2134,32 @@ impl AgentHarness {
         }
     }
 
+    /// Whether the call of `request` names a tool in its mandate that this
+    /// harness knows, as the tool-call activity checks it.
+    ///
+    /// The write ledger records a tool name only when this holds. The model
+    /// chooses the name, so an unknown name can hold personal data. Erasure
+    /// never reaches a ledger row (record section 5.1, R29).
+    pub(crate) fn resolves(&self, request: &ToolCallRequest) -> bool {
+        let mut builtins = self.builtins_labelled(
+            request.memory_scope.as_ref(),
+            std::iter::empty(),
+            &request.flow_labels,
+        );
+        if request.skill.is_some() {
+            builtins.push(Arc::new(SkillTool));
+        }
+        let name = request.call.name.as_str();
+        if !permits(&builtins, request.allowed_tools.as_ref(), name) {
+            return false;
+        }
+        let mut found = false;
+        for tool in self.visible(&builtins) {
+            found |= tool.name() == name;
+        }
+        found
+    }
+
     /// The outcome of a refusal of a call to `tool` before the tool
     /// resolves: the mandate or an unknown name. It records no class.
     ///

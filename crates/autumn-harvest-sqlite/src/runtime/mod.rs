@@ -23,6 +23,8 @@ mod erase;
 mod external;
 mod features;
 mod fork;
+mod ledger_export;
+mod ledger_key;
 mod loaded_cycle;
 mod local_activity;
 mod open;
@@ -74,6 +76,7 @@ pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use engine_metrics::QUEUE as METRICS_QUEUE;
+pub use ledger_export::deliver_write_ledger_claim;
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
@@ -191,9 +194,6 @@ pub struct SqliteRuntime {
     /// The metrics recorder of workflow code (issue #3009). The default
     /// drops every sample.
     metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
-    /// The runs whose start the metrics counted, while their history holds
-    /// only `WorkflowStarted`. See `record_first_cycle`.
-    counted_starts: HashSet<ExecutionId>,
     /// The worker id that hosts the sessions of this runtime. The open
     /// sets a random one.
     worker_id: String,
@@ -202,6 +202,12 @@ pub struct SqliteRuntime {
     /// The capability labels of this worker. A task runs here only when
     /// they meet its `requires`.
     worker_labels: std::sync::Arc<HashMap<String, String>>,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off, so no attempt stages an entry.
+    write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The stream id of the ledger export of this file (issue #3074). It is
+    /// `LEDGER_STREAM` unless a fleet gives each tenant file its own.
+    write_ledger_stream: autumn_harvest::write_ledger::LedgerCode,
     /// The cost hold of this worker. While its signal is high, a claim
     /// skips each task of a held activity type.
     cost_hold: Option<autumn_harvest::cost_hold::CostHold>,

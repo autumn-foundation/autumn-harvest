@@ -549,14 +549,18 @@ impl Scorer for PassAll {
     }
 }
 
-/// Run one `agent_loop` task through the handle, and return its result.
-async fn run_task(handle: &HarvestSqlite, task: &AgentTask) -> WorkflowResult {
+/// Run one `agent_loop` task as a run of `tenant`, and return its result.
+async fn run_task_as(
+    handle: &HarvestSqlite,
+    task: &AgentTask,
+    tenant: Option<&str>,
+) -> WorkflowResult {
+    let options = StartOptions {
+        tenant: tenant.map(str::to_owned),
+        ..StartOptions::default()
+    };
     let started = handle
-        .start(
-            WORKFLOW_NAME,
-            serde_json::to_value(task).unwrap(),
-            StartOptions::default(),
-        )
+        .start(WORKFLOW_NAME, serde_json::to_value(task).unwrap(), options)
         .await
         .unwrap();
     let deadline = Instant::now() + LIMIT;
@@ -570,10 +574,10 @@ async fn run_task(handle: &HarvestSqlite, task: &AgentTask) -> WorkflowResult {
     }
 }
 
-/// SQLite keeps no run tenant, so the answer check admits the tenant that
-/// the task declares, as the `sqlite` module of the agent crate does.
+/// The answer check reads the run tenant, as on Postgres. The tenant that a
+/// task declares does not admit it.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_answer_check_reads_the_task_tenant() {
+async fn the_answer_check_reads_the_run_tenant() {
     let dir = tempfile::tempdir().unwrap();
     let policies = Arc::new(InMemorySamplingPolicyStore::new());
     let policy = SamplingPolicy {
@@ -595,12 +599,14 @@ async fn the_answer_check_reads_the_task_tenant() {
             .tenant(tenant)
     };
 
-    let own = run_task(&handle, &task("acme")).await;
+    for (run_tenant, declared) in [(Some("globex"), "globex"), (None, "acme")] {
+        let refused = run_task_as(&handle, &task(declared), run_tenant).await;
+        assert_eq!(refused.state, WorkflowResultState::Failed);
+        let error = refused.error.unwrap_or_default();
+        assert!(error.contains("other_tenant"), "{error}");
+    }
+    let own = run_task_as(&handle, &task("acme"), Some("acme")).await;
     assert_eq!(own.state, WorkflowResultState::Completed, "{:?}", own.error);
-    let other = run_task(&handle, &task("globex")).await;
-    assert_eq!(other.state, WorkflowResultState::Failed);
-    let error = other.error.unwrap_or_default();
-    assert!(error.contains("other_tenant"), "{error}");
 }
 
 /// A model that calls `send` once in each of its first four turns, then

@@ -384,6 +384,29 @@ impl SqliteRuntime {
         &self.worker_labels
     }
 
+    /// Turn on the opt-in write ledger of agent writes (issue #3073).
+    ///
+    /// It is the twin of `HarvestBuilder::write_ledger` on Postgres, and the
+    /// `SQLite` plugin calls it with the same config. The ledger is off by
+    /// default. With it on, each write-path activity stages one entry per
+    /// resolved step. The completion transaction stores the entries, with
+    /// digests under a random key of the run, sealed under the root of
+    /// `config`. `None` turns the ledger off again.
+    pub fn set_write_ledger(
+        &mut self,
+        config: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    ) {
+        self.write_ledger = config;
+    }
+
+    /// The write ledger switch, or `None` when it is off (issue #3073).
+    #[must_use]
+    pub const fn write_ledger(
+        &self,
+    ) -> Option<&std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>> {
+        self.write_ledger.as_ref()
+    }
+
     /// Set the cost hold of this worker (autumn#1720). `None` turns it off.
     ///
     /// While the signal of the hold is high, a claim skips each task of a

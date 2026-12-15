@@ -51,6 +51,43 @@ async fn beat(_ctx: &WorkflowContext, _n: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Stages one write ledger entry, as an agent write does.
+#[activity]
+async fn ledger_write(ctx: &ActivityContext, _n: Value) -> Result<Value, String> {
+    let entry = ctx
+        .write_ledger_entry(autumn_harvest::write_ledger::LedgerStep::Call)
+        .ok_or("the ledger switch is off")?;
+    ctx.record_write(entry, None, None)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"sent": true}))
+}
+
+/// Sleeps on a durable timer, then writes one ledger row.
+#[workflow]
+async fn napper_then_write(ctx: &WorkflowContext, secs: u64) -> Result<Value, String> {
+    ctx.timer("nap", secs).await.map_err(|e| e.to_string())?;
+    ctx.execute_activity(&ledger_write_info(), json!(secs))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A ledger sink that keeps each record.
+#[derive(Default)]
+struct Keep(std::sync::Mutex<Vec<autumn_harvest::write_ledger::WriteLedgerRecord>>);
+
+impl autumn_harvest::write_ledger::WriteLedgerSink for Keep {
+    fn deliver<'a>(
+        &'a self,
+        batch: &'a autumn_harvest::write_ledger::WriteLedgerBatch<'a>,
+    ) -> autumn_harvest::audit_export::SinkFuture<'a> {
+        self.0
+            .lock()
+            .expect("lock")
+            .extend_from_slice(batch.records);
+        Box::pin(async { autumn_harvest::audit_export::SinkAttempt::success(200) })
+    }
+}
+
 struct Host {
     fleet: DatabaseFleet,
     client: TestClient,
@@ -93,6 +130,40 @@ fn boot(dir: &Path, host: &str, fleet: DatabaseFleet) -> Host {
         .workflows(workflows![napper, beat])
         .sqlite_per_tenant()
         .sqlite_path(dir.join(format!("{host}.harvest.db")))
+        .api("/harvest");
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(control_pool(dir))
+        .with_fleet(fleet.clone())
+        .plugin(plugin)
+        .build();
+    Host { fleet, client }
+}
+
+/// Boot one host, as [`boot`] does, with the write ledger streamed to
+/// `sink`.
+fn boot_with_ledger(dir: &Path, fleet: DatabaseFleet, sink: Arc<Keep>) -> Host {
+    use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig, WriteLedgerExport};
+    let export = WriteLedgerExport::new(
+        sink,
+        autumn_harvest::completion_callback::CallbackSecret::new(b"ledger".to_vec()),
+        autumn_harvest::audit_chain::AuditChainKey::new(vec![3; 32]).expect("a chain key"),
+    )
+    .expect("an export");
+    let ledger = WriteLedgerConfig::new(
+        LedgerCode::new("root-1").expect("a code"),
+        autumn_harvest::ledger_digest::LedgerRoot::generate(),
+    )
+    .with_export(export);
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(control_url(dir));
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![napper_then_write])
+        .activities(activities![ledger_write])
+        .write_ledger(ledger)
+        .sqlite_per_tenant()
+        .sqlite_path(dir.join("a.harvest.db"))
         .api("/harvest");
     let client = TestApp::new()
         .config(config)
@@ -252,6 +323,53 @@ async fn a_closed_tenant_wakes_for_its_timer() {
         host.fleet.get_open(&acme).is_none() && harvest.open_tenants().is_empty()
     })
     .await;
+    host.fleet.close_all().await;
+}
+
+/// A closed tenant wakes for a timer, and the woken drive writes a ledger
+/// row. The wake streams that row before the fleet closes the tenant, as
+/// the Postgres resident streams it at its next tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_woken_tenant_streams_its_ledger_rows_before_it_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fleet");
+    let sink = Arc::new(Keep::default());
+    let host = boot_with_ledger(dir.path(), fleet_at(&root), Arc::clone(&sink));
+    drop(
+        host.fleet
+            .provision(&key(&host.fleet, "acme"))
+            .await
+            .expect("provision"),
+    );
+    let exec = start(&host.client, "acme", "napper_then_write", json!(2)).await;
+    armed(&host.client, "acme", &exec).await;
+    close(&host, "acme").await;
+
+    let file = harvest_file(&host.fleet, "acme");
+    let run = || {
+        runs(&file, "napper_then_write")
+            .into_iter()
+            .next()
+            .expect("the run")
+    };
+    eventually(
+        Duration::from_secs(2) + TICK + SLACK * 4,
+        "the run ends",
+        || state(&run()) == "COMPLETED",
+    )
+    .await;
+    let harvest = harvest_fleet(&host);
+    let acme = key(&host.fleet, "acme");
+    eventually(Duration::from_secs(10), "the tenant closes again", || {
+        host.fleet.get_open(&acme).is_none() && harvest.open_tenants().is_empty()
+    })
+    .await;
+    let records = sink.0.lock().expect("lock").clone();
+    assert_eq!(
+        records.len(),
+        1,
+        "the wake streamed the row before the close"
+    );
     host.fleet.close_all().await;
 }
 

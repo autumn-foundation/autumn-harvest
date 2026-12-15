@@ -203,6 +203,7 @@ mod e2e_bench_support;
 mod entity_state_db_tests;
 mod entity_tests;
 mod erasure_hook_db_tests;
+mod erasure_task_queue_db_tests;
 #[cfg(feature = "db")]
 mod event_batch_fire_scan_perf;
 mod event_batch_tests;
@@ -561,4 +562,6 @@ mod workflow_task_timeout_tests;
 mod workflow_test_env_mid_run_tests;
 #[cfg(feature = "testing")]
 mod workflow_test_env_tests;
+#[cfg(feature = "db")]
+mod write_ledger_export_db_tests;
 mod xtask_bin;

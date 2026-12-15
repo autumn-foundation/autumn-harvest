@@ -112,6 +112,7 @@ below it.
 
 | Command | Module | Replaces |
 |---|---|---|
+| `cargo xtask check activities-examples` | `xtask/src/check/activities_examples.rs` | none |
 | `cargo xtask check agent-adapter-deps` | `xtask/src/check/agent_adapter_deps.rs` | `scripts/check-agent-adapter-deps.sh` |
 | `cargo xtask check agentd-runtime-artifacts-ignored` | `xtask/src/check/agentd_runtime_artifacts_ignored.rs` | `scripts/check-agentd-runtime-artifacts-ignored.sh` |
 | `cargo xtask check broker-connector-cutover-example` | `xtask/src/check/broker_connector_cutover_example.rs` | `scripts/check-broker-connector-cutover-example.sh` |
@@ -135,6 +136,7 @@ below it.
 | `cargo xtask check readme-front-door-snippets` | `xtask/src/check/readme_front_door_snippets.rs` | `scripts/check-readme-front-door-snippets.sh` |
 | `cargo xtask check readme-testing-dep-version` | `xtask/src/check/readme_testing_dep_version.rs` | `scripts/check-readme-testing-dep-version.sh` |
 | `cargo xtask check readme-upgrade-guide-current` | `xtask/src/check/readme_upgrade_guide_current.rs` | `scripts/check-readme-upgrade-guide-current.sh` |
+| `cargo xtask check reliability-knobs-examples` | `xtask/src/check/reliability_knobs_examples.rs` | none |
 | `cargo xtask check search-attr-query-syntax` | `xtask/src/check/search_attr_query_syntax.rs` | `scripts/check-search-attr-query-syntax.sh` |
 | `cargo xtask check signals-clean-approval-example-determinism` | `xtask/src/check/signals_clean_approval_example_determinism.rs` | `scripts/check-signals-clean-approval-example-determinism.sh` |
 | `cargo xtask check sqlite-outcome-match-example` | `xtask/src/check/sqlite_outcome_match_example.rs` | `scripts/check-sqlite-outcome-match-example.sh` |

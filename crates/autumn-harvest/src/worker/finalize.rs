@@ -263,6 +263,7 @@ pub async fn finalize_activity_completion(
         codecs,
         None,
         &[],
+        None,
     )
     .await
     .map(|_| ())
@@ -296,6 +297,8 @@ pub(super) async fn finalize_activity_completion_write(
     stored: Option<&crate::fan_out::StoredResult>,
     // Issue #1996: written after the event, in the same transaction.
     llm_calls: &[crate::llm_ledger::LlmCall],
+    // Issue #3073: stored after the LLM cost rows, in the same transaction.
+    staged_writes: Option<&crate::write_ledger::StagedWrites>,
 ) -> HarvestResult<queue::ClaimWrite> {
     let Some(activity_name) = task.activity_name.as_deref() else {
         return Ok(queue::ClaimWrite::LeaseLost);
@@ -384,6 +387,10 @@ pub(super) async fn finalize_activity_completion_write(
                     llm_calls,
                 )
                 .await?;
+                // Issue #3073: the write ledger rows commit with the event.
+                if let Some(staged) = staged_writes {
+                    crate::write_ledger::pg::insert_staged(conn, staged.clone()).await?;
+                }
                 // Worker sessions (issue #606): a session member activity's
                 // completion pushes the session's lease forward. So the
                 // broken-session scanner's `expires_at < NOW()` check does not

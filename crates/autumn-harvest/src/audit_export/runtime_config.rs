@@ -56,9 +56,7 @@ pub const ACK_QUERY_BOUND: std::time::Duration = std::time::Duration::from_secs(
 /// checkout alone consume a reserve meant to cover both steps. The
 /// acknowledgement would then get no margin at all.
 #[cfg(feature = "db")]
-pub(super) fn split_reserve(
-    reserve: std::time::Duration,
-) -> (std::time::Duration, std::time::Duration) {
+pub fn split_reserve(reserve: std::time::Duration) -> (std::time::Duration, std::time::Duration) {
     let total = SHARD_ACQUIRE_BOUND + ACK_QUERY_BOUND;
     let checkout_nanos = reserve.as_nanos() * SHARD_ACQUIRE_BOUND.as_nanos() / total.as_nanos();
     let checkout =
