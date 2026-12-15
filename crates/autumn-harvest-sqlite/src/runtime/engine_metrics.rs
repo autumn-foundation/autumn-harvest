@@ -1,10 +1,10 @@
 //! The catalogue metrics of the runtime.
 //!
-//! The Postgres worker records each one at a durable step: the first
-//! dispatch of a run, the end of a run, each activity attempt, each armed
-//! timer and each schedule slot that starts a run. This runtime records the
-//! same calls at the same steps, on the recorder of
-//! [`SqliteRuntime::set_metrics`]. One writer drains every queue, so each
+//! The Postgres worker records each one at a durable step. These steps are
+//! the first dispatch of a run, the end of a run and each activity attempt.
+//! Each armed timer and each schedule slot that starts a run are steps too.
+//! This runtime records the same calls at the same steps, on the recorder
+//! of [`SqliteRuntime::set_metrics`]. One writer drains every queue, so each
 //! call names the `default` queue.
 
 use std::time::Duration;

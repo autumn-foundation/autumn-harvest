@@ -2509,8 +2509,8 @@ mod tests {
     /// An older file has the task index on `exec_id` alone. An open replaces
     /// it with the claim index and keeps each stored task. The migration also
     /// adds the index of the `RUNNING` rows of a concurrency key. The schema
-    /// adds the indexes of the `PENDING` rows of a name and of a queue, and
-    /// the index of the live rows of a queue.
+    /// adds the indexes of the `PENDING` rows of a name and of a queue. It
+    /// also adds the index of the live rows of a queue.
     #[test]
     fn the_schema_replaces_the_task_index_of_an_older_file() {
         let conn = Connection::open_in_memory().unwrap();

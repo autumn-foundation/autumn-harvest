@@ -1,10 +1,10 @@
 //! The catalogue metrics that the `SQLite` runtime records.
 //!
-//! The Postgres worker records `harvest.workflow.started` once for each run,
-//! the duration of each workflow and activity, each timer that it arms, and
-//! each schedule slot that starts a run. This runtime records the same calls
-//! on the recorder of `set_metrics`, with the same labels. Each history here
-//! replays on the core `WorkflowReplayer`.
+//! The Postgres worker records `harvest.workflow.started` once for each run.
+//! It records the duration of each workflow and activity, and each timer
+//! that it arms. It also records each schedule slot that starts a run. This
+//! runtime records the same calls on the recorder of `set_metrics`, with the
+//! same labels. Each history here replays on the core `WorkflowReplayer`.
 
 // The `#[workflow]` macro references its input param through expansion.
 #![allow(clippy::used_underscore_binding)]
