@@ -549,11 +549,6 @@ impl Scorer for PassAll {
     }
 }
 
-/// Run one `agent_loop` task through the handle, and return its result.
-async fn run_task(handle: &HarvestSqlite, task: &AgentTask) -> WorkflowResult {
-    run_task_as(handle, task, None).await
-}
-
 /// Run one `agent_loop` task as a run of `tenant`, and return its result.
 async fn run_task_as(
     handle: &HarvestSqlite,
