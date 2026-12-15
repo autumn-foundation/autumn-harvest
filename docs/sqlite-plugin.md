@@ -764,8 +764,10 @@ The engine records differ from Postgres in three ways:
 
 - A run records its duration once, when it ends. Postgres records one
   sample for each executor cycle, a suspended cycle included.
-- A run records its start on its first drive. A restart before the second
-  event of the run can count that start again.
+- A run records its start once, on its first drive, on every start path.
+  A restart does not count it again. A fork or a reset whose carried
+  history holds scheduled work records its start here. Postgres does not
+  count that fork or reset.
 - Each label `queue` is `default`, because the driver drains every queue.
 
 `GET /admin/metrics` serves the four queue gauges in the Postgres text,

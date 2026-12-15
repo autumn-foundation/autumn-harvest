@@ -342,3 +342,31 @@ Postgres formatter. Describe returns `sla`, `sla_deadline_at`,
 queue, so a scrape never reads the finished tasks. Tests: `engine_metrics`
 in the SQLite suite, and `observability_parity` in the SQLite plugin
 suite.
+
+**SQLite start metric on every start path.** A SQLite run now records
+`harvest.workflow.started` once, on every start path. Before, a fork, a
+reset, an update-with-start and an update before the first drive recorded
+no start, because their first drive loads more than one event. A reopen of
+the file also counted a waiting run again. Each start now writes the new
+`harvest_executions.start_pending` marker, and the first drive clears it
+before the body runs. An open run of a file from before the marker records
+no start. A fork or a reset whose carried history holds scheduled work
+records its start on SQLite, and the Postgres worker does not count it.
+Tests: `an_update_with_start_records_its_start_once`,
+`an_update_before_the_first_drive_records_its_start_once`,
+`a_fork_records_its_start_once`, `a_reset_records_its_start_once`,
+`a_reopened_runtime_does_not_count_a_counted_run_again`,
+`a_reopened_runtime_counts_a_run_that_never_ran`,
+`a_canary_run_records_no_start` and the start path guards in the SQLite
+`engine_metrics` suite, and `an_old_file_gains_the_start_marker`.
+
+**Postgres erasure of task queue rows.** A Postgres erasure now tombstones
+`harvest_task_queue.input` and `heartbeat_details` of the run and of each
+erased child, in the erase transaction. A NULL checkpoint stays NULL. A
+second erasure writes no row. Before, both columns kept the payload until
+the terminal-task sweep deleted the row, and for good when that sweep was
+off. The SQLite erasure already tombstoned both copies. Tests:
+`an_erasure_tombstones_the_task_queue_rows_of_the_run` in
+`erasure_task_queue_db_tests`, and
+`an_erasure_keeps_the_task_rows_of_another_run` in the SQLite `erasure`
+suite.

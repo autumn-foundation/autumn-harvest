@@ -1211,8 +1211,13 @@ the scan. Postgres runs the same scan in its timeout sweeper.
 
 **Engine metrics.** `set_metrics` sets the recorder of the engine
 catalogue, as the Postgres worker records it. A run records
-`harvest.workflow.started` on its first drive, and its duration and
-terminal status when it ends. A canary run records neither. Each activity
+`harvest.workflow.started` once, on its first drive, and its duration and
+terminal status when it ends. Each start path counts: a start, a delayed
+start, a signal-with-start, an update-with-start, a child, a successor, a
+fork, a reset, a rerun, a schedule run and a DAG run. Each start writes a
+marker on the run row, and the first drive clears it before the body runs.
+So a reopen of the file does not count the run again. A canary run clears
+its marker and records nothing. Each activity
 attempt records its duration and its attempt. Each new timer records
 `harvest.timer.started`. A schedule records each run that it creates, and
 each skip for a gate or a calendar. Each label `queue` is `default`. Set
@@ -1220,8 +1225,11 @@ the recorder before the first drive, so that no start goes to the default
 recorder.
 
 Two records differ from Postgres. A run records its duration once, when it
-ends, and Postgres records one sample for each executor cycle. A run that
-has only its start event counts its start again after a restart.
+ends, and Postgres records one sample for each executor cycle. A fork or a
+reset whose carried history holds scheduled work records its start here.
+The Postgres worker skips the start of a run whose first claim reads
+scheduled work, so it does not count that fork or reset. An open run of a
+file from before the marker records no start.
 
 **Workflow retry.** `#[workflow(retry = ..)]` freezes the policy at start.
 A run that returns a retryable error ends `FAILED`. The same transaction then
@@ -1390,8 +1398,8 @@ and the cost ledger rows. It also tombstones the activity input and the last
 heartbeat checkpoint of each task row, and the output of each successful
 attempt row. A task that sent no heartbeat keeps its empty checkpoint. This
 backend keeps a finished task row until the run is purged. The Postgres
-erasure leaves its task queue row, and the terminal-task sweep deletes that
-row later. The erasure also tombstones the input of each external activity
+erasure tombstones the same two columns of each task queue row of the run.
+The erasure also tombstones the input of each external activity
 handoff, in every state. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with
