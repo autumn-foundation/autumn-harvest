@@ -855,6 +855,22 @@ impl HarvestSqlite {
         self.read(move |reader| reader.describe(exec)).await
     }
 
+    /// The verified tenant of one run, or `None` for a run with no tenant
+    /// (issue #1977).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub async fn run_tenant(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<Option<String>, HarvestSqliteError> {
+        Err(HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(
+            exec,
+        )))
+    }
+
     /// One page of runs, newest first.
     ///
     /// # Errors

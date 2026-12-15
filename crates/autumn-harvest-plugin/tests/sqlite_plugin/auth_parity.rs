@@ -503,10 +503,10 @@ async fn the_read_only_role_reads_and_cannot_mutate() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
-/// The SQLite store keeps no run tenant, so a tenant-bound token cannot be
-/// checked. The mint is a `400`. Both fail closed.
+/// A tenant-bound token is minted and stored with its tenant, as on
+/// Postgres (issue #1977).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tenant_bound_token_is_refused() {
+async fn a_tenant_bound_token_is_minted() {
     let mut backend = Sqlite::new();
     let app = backend.boundary().await;
     let (status, body) = send(
@@ -516,15 +516,18 @@ async fn a_tenant_bound_token_is_refused() {
             .body(json!({ "name": "acme-ci", "scope": "mutate", "tenant": "acme" })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.to_string().contains("#2466"), "{body}");
-    assert_eq!(backend.stored_hashes().await.len(), 0, "nothing is minted");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["tenant"], "acme", "{body}");
+    let stored = backend.store().list_tokens().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].tenant.as_deref(), Some("acme"));
 }
 
-/// A seeded tenant-bound token, or any verified tenant, gets `501` on every
-/// non-public route. The store cannot prove which runs the tenant owns.
+/// A seeded tenant-bound token is bound to its tenant, as on Postgres. A
+/// list route is a `403` with an audit row. A start runs and stamps the
+/// tenant. An unknown run is a `404`, the same as a run of another tenant.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_verified_tenant_is_refused_and_audited() {
+async fn a_verified_tenant_is_bound_and_audited() {
     let mut backend = Sqlite::new();
     let app = backend.boundary().await;
     let secret = autumn_harvest::api_token::mint_secret();
@@ -543,29 +546,34 @@ async fn a_verified_tenant_is_refused_and_audited() {
             tenant: Some("acme"),
         })
         .unwrap();
-    for (method, path) in [
-        ("GET", "/workflows"),
-        ("POST", "/workflows/wf/start"),
-        ("GET", "/workflows/0190f3c2-0000-7000-8000-000000000000"),
-    ] {
-        let (status, body) = send(
-            &app,
-            PREFIX,
-            Call::new(method, path).body(json!({})).bearer(&secret),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_IMPLEMENTED,
-            "{method} {path}: {body}"
-        );
-        assert!(body.to_string().contains("2466"), "{body}");
-    }
+    let (status, body) = send(&app, PREFIX, Call::new("GET", "/workflows").bearer(&secret)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = send(
+        &app,
+        PREFIX,
+        Call::new("POST", "/workflows/wf/start")
+            .body(json!({}))
+            .bearer(&secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let exec: autumn_harvest::ExecutionId = body["execution_id"].as_str().unwrap().parse().unwrap();
+    let (_, _, handle) = backend.running.as_ref().unwrap();
+    assert_eq!(
+        handle.run_tenant(exec).await.unwrap().as_deref(),
+        Some("acme")
+    );
+    let (status, body) = send(
+        &app,
+        PREFIX,
+        Call::new("GET", "/workflows/0190f3c2-0000-7000-8000-000000000000").bearer(&secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let (status, _) = send(&app, PREFIX, Call::new("GET", "/health").bearer(&secret)).await;
     assert_eq!(status, StatusCode::OK, "a public route passes");
     let actors = audit_actors(&app, PREFIX, "authz.deny").await;
-    assert_eq!(actors.len(), 3);
-    assert!(actors.iter().all(|a| a == &format!("token:{id}")));
+    assert_eq!(actors, vec![format!("token:{id}")]);
 }
 
 /// A token minted on SQLite starts and signals a run. A read token and an

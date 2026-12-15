@@ -1071,3 +1071,180 @@ async fn a_tenant_dag_triggers_lists_and_shows_its_graph() {
     graph.assert_ok();
     assert_eq!(graph.json::<Value>()["state"], "COMPLETED");
 }
+
+/// Mint a `mutate` token for `tenant` on the control Harvest. Returns the
+/// `Bearer` header.
+async fn mint_for_tenant(client: &TestClient, tenant: &str) -> String {
+    let minted = client
+        .post("/harvest/admin/tokens")
+        .json(&json!({ "name": tenant, "scope": "mutate", "tenant": tenant }))
+        .send()
+        .await;
+    minted.assert_status(201);
+    let secret = minted.json::<Value>()["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    format!("Bearer {secret}")
+}
+
+/// The history of `exec` in the file of `tenant` replays on the core.
+async fn assert_replays(client: &TestClient, tenant: &str, exec: &str) {
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    let fleet = client
+        .state()
+        .extension::<HarvestFleet>()
+        .expect("the plugin installs HarvestFleet");
+    let harvest = fleet.open_for(tenant).await.expect("open the tenant");
+    let events = harvest
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    let report = WorkflowReplayer::new()
+        .register(vec![tenant_flow_info()])
+        .replay_from_events(events)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+/// A tenant token reaches its own run in the file of its tenant, on the
+/// tenant route and on the control route (issue #1977). A start on either
+/// route puts its run in that file, with the tenant. The route of another
+/// tenant is a `403`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_token_reaches_its_own_runs_in_its_own_file() {
+    let fx = boot_plugin("dev", "tenant", &[], plugin().enable_api_tokens());
+    provision(&fx.fleet, &["acme", "globex"]).await;
+    let acme = mint_for_tenant(&fx.client, "acme").await;
+
+    let started = fx
+        .client
+        .post("/harvest/tenants/acme/workflows/tenant_flow/start")
+        .header("authorization", &acme)
+        .json(&json!({ "input": false }))
+        .send()
+        .await;
+    started.assert_status(201);
+    let exec = started.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let output = completed(&fx.client, "acme", &exec).await;
+    assert_eq!(output["who"], "tenant:acme");
+    for path in [
+        format!("/harvest/tenants/acme/workflows/{exec}"),
+        format!("/harvest/workflows/{exec}"),
+    ] {
+        let read = fx
+            .client
+            .get(&path)
+            .header("authorization", &acme)
+            .send()
+            .await;
+        read.assert_ok();
+        assert_eq!(
+            read.json::<Value>()["execution"]["tenant"],
+            "acme",
+            "{path}"
+        );
+    }
+    let other = fx
+        .client
+        .get(&format!("/harvest/tenants/globex/workflows/{exec}"))
+        .header("authorization", &acme)
+        .send()
+        .await;
+    other.assert_status(403);
+    // The run is in the file of its tenant, not in the control file.
+    fx.client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .assert_status(404);
+
+    let control = fx
+        .client
+        .post("/harvest/workflows/tenant_flow/start")
+        .header("authorization", &acme)
+        .json(&json!({ "input": false }))
+        .send()
+        .await;
+    control.assert_status(201);
+    let placed = control.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let output = completed(&fx.client, "acme", &placed).await;
+    assert_eq!(output["who"], "tenant:acme", "the run is in the acme file");
+    fx.client
+        .get(&format!("/harvest/workflows/{placed}"))
+        .send()
+        .await
+        .assert_status(404);
+    assert_replays(&fx.client, "acme", &exec).await;
+    assert_replays(&fx.client, "acme", &placed).await;
+    fx.fleet.close_all().await;
+}
+
+/// In a slot fleet, two tenants can share one file. The row check keeps the
+/// run of one tenant from the other, as a `404` (issue #1977).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_slot_file_keeps_a_run_from_another_tenant() {
+    let fx = boot_plugin("dev", "slot", &[], plugin().enable_api_tokens());
+    let slot = key(&fx.fleet, "t0");
+    let neighbour = (1..)
+        .map(|n| format!("t{n}"))
+        .find(|tenant| key(&fx.fleet, tenant) == slot)
+        .expect("two tenants share a slot");
+    provision(&fx.fleet, &["t0"]).await;
+    let first = mint_for_tenant(&fx.client, "t0").await;
+    let second = mint_for_tenant(&fx.client, &neighbour).await;
+
+    let started = fx
+        .client
+        .post("/harvest/tenants/t0/workflows/tenant_flow/start")
+        .header("authorization", &first)
+        .json(&json!({ "input": true }))
+        .send()
+        .await;
+    started.assert_status(201);
+    let exec = started.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.client
+        .get(&format!("/harvest/tenants/{neighbour}/workflows/{exec}"))
+        .header("authorization", &second)
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .post(&format!(
+            "/harvest/tenants/{neighbour}/workflows/{exec}/cancel"
+        ))
+        .header("authorization", &second)
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .get(&format!("/harvest/tenants/t0/workflows/{exec}"))
+        .header("authorization", &first)
+        .send()
+        .await
+        .assert_ok();
+    fx.client
+        .post(&format!("/harvest/tenants/t0/workflows/{exec}/signal/go"))
+        .header("authorization", &first)
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(202);
+    let output = completed(&fx.client, "t0", &exec).await;
+    assert_eq!(output["who"], slot.name());
+    assert_replays(&fx.client, "t0", &exec).await;
+    fx.fleet.close_all().await;
+}
