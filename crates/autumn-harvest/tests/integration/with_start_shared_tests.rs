@@ -713,22 +713,22 @@ async fn a_keyed_retry_of_another_tenant_is_a_tenant_conflict_on_both_routes() {
         )
     };
 
-    let keyed_sws = |tenant| {
+    let signal_call = |tenant| {
         let mut p = sws("tenant-sws", ALLOW);
         p.idempotency_key = Some("tk".to_string());
         p.tenant = tenant;
         p
     };
-    let first = run_sws(&mut conn, keyed_sws(Some("acme")))
+    let first = run_sws(&mut conn, signal_call(Some("acme")))
         .await
         .expect("the acme call");
     assert!(first.started_fresh && first.signal_delivered);
     // The key is shared, but the run belongs to acme.
-    let other = run_sws(&mut conn, keyed_sws(Some("globex"))).await;
+    let other = run_sws(&mut conn, signal_call(Some("globex"))).await;
     assert!(conflict(other.as_ref().err(), "tenant-sws"), "{other:?}");
     // The owner and trusted code with no tenant replay the first outcome.
     for tenant in [Some("acme"), None] {
-        let again = run_sws(&mut conn, keyed_sws(tenant))
+        let again = run_sws(&mut conn, signal_call(tenant))
             .await
             .expect("the retry");
         assert_eq!(again.exec_id, first.exec_id, "{tenant:?}");
@@ -740,21 +740,21 @@ async fn a_keyed_retry_of_another_tenant_is_a_tenant_conflict_on_both_routes() {
     assert_eq!(count_rows(&mut conn, "tenant-sws").await, 1);
 
     let update_id = UpdateId::new();
-    let keyed_uws = |tenant| {
+    let update_call = |tenant| {
         let mut p = uws("tenant-uws", ALLOW);
         p.idempotency_key = Some("tk".to_string());
         p.update_id = update_id;
         p.tenant = tenant;
         p
     };
-    let first = run_uws(&mut conn, keyed_uws(Some("acme")))
+    let first = run_uws(&mut conn, update_call(Some("acme")))
         .await
         .expect("the acme call");
     assert!(first.started_fresh && first.update_admitted);
-    let other = run_uws(&mut conn, keyed_uws(Some("globex"))).await;
+    let other = run_uws(&mut conn, update_call(Some("globex"))).await;
     assert!(conflict(other.as_ref().err(), "tenant-uws"), "{other:?}");
     for tenant in [Some("acme"), None] {
-        let again = run_uws(&mut conn, keyed_uws(tenant))
+        let again = run_uws(&mut conn, update_call(tenant))
             .await
             .expect("the retry");
         assert_eq!(again.exec_id, first.exec_id, "{tenant:?}");

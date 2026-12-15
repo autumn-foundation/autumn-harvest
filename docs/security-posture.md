@@ -1255,7 +1255,9 @@ the tenant. A retry of it would start a second run. A replayed answer gets
   `tenant` field of the typed start options. Set it only from a verified
   source. With a tenant, the engine refuses to touch a prior run of another
   tenant with `HarvestError::TenantConflict`. It also refuses to return one
-  as an idempotency duplicate.
+  as an idempotency duplicate. A keyed signal-with-start or
+  update-with-start retry gets the same refusal before it replays the run,
+  or the recorded update result, of another tenant.
 - These start paths carry no tenant: transactional starts, the outbox,
   debounce, throttle, event batches, schedules, webhooks, broker connectors
   and the MCP tools. Their runs have no tenant.

@@ -466,3 +466,19 @@ the control Harvest file. Each route writes its audit row through the auth
 store, so the row lands in the Harvest file on SQLite and in the default
 shard on Postgres. No `/tenants/{key}/..` route serves them. Tests:
 `agent_routes_parity` in the SQLite plugin suite.
+
+**A keyed with-start retry of another tenant is refused (issue #1977).** A
+keyed signal-with-start or update-with-start retry replayed its first
+outcome before any tenant check. A caller with a tenant could so get the
+run, and the recorded update result, of another tenant that used the same
+key. Both backends now check the replayed run before they return it. A run
+of another tenant, or a run with no tenant, gives `TenantConflict`. A
+caller with no tenant is trusted code and still replays. The new
+`autumn_harvest::tenant::crosses_tenant` holds the rule for both backends,
+and the Postgres start conflict check calls it too.
+`UpdateDedupeRow` gains the `tenant` of the run. Tests:
+`a_keyed_retry_of_another_tenant_is_a_tenant_conflict_on_both_routes` in
+the Postgres `with_start_shared_tests`, the two
+`a_keyed_*retry_of_another_tenant_is_a_tenant_conflict` tests in the SQLite
+`update_with_start` and `signal_with_start` suites, and the
+`crosses_tenant` unit tests.

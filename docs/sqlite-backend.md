@@ -399,6 +399,10 @@ tenant-bound credential. Never set it from caller input.
 - A start with a tenant refuses a live or terminal run of its key that has
   another tenant. It returns `SqliteError::TenantConflict` and writes
   nothing. A run with no tenant counts as another tenant.
+- A keyed `signal_with_start` or `update_with_start` retry with a tenant
+  checks the run that it replays. A run of another tenant returns
+  `SqliteError::TenantConflict`, so the retry never gets that run or its
+  recorded update result.
 - A start with no tenant is trusted code. It attaches to a run of any
   tenant.
 - A tenant start that a debounce, a batch or a throttle would hold returns
