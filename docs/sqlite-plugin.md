@@ -1076,10 +1076,10 @@ body. Each row carries `shard_id: 0`, and a held start names the queue
 
 - `GET /admin/concurrency` counts the open runs of each key, as a
   supersede counts them. A `defer` holds no task here, so `pending` is 0.
-- `GET /admin/quotas` counts the runs and the history bytes that a quota
-  check counts. This backend stores no quota override. So `override` is
-  `null` and `override_source` is `none`. It has no dead letter queue, so
-  `dead_letters` is 0.
+- `GET /admin/quotas` counts the runs, the history bytes and the dead
+  letters that a quota check counts. A key with dead letters and no open
+  run has a row, as on Postgres. This backend stores no quota override. So
+  `override` is `null` and `override_source` is `none`.
 - `GET /admin/debounce`, `GET /batches/pending` and `GET
   /admin/start-throttle` list the held starts. The `id` of a debounce or a
   batch is a UUID v5 of its type and key.

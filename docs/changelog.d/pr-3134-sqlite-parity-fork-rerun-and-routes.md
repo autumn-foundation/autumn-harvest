@@ -476,3 +476,17 @@ keys of a tenant run go to the namespace of its tenant. A control run keeps
 its keys. A store call off every driver is refused. Tests:
 `two_tenants_with_one_agent_id_keep_their_own_memory` in `sqlite_plugin_fleet`,
 and the `store_scope` unit tests of the agent crate.
+
+**Dead letters on SQLite (issue #2949).** A SQLite run that reached a history
+cap used to fail with no dead letter, and the quota dead letter stock was
+always zero. Now the seal writes one row to `harvest_dead_letters`, in the
+Postgres shape. Each Harvest file holds the dead letters of its own runs.
+`SqliteRuntime` lists, counts and aggregates them, and replays, discards and
+redrives them, as the Postgres routes do. A redrive appends
+`WorkflowRedriven` and reopens the `FAILED` run. The quota check and
+`GET /admin/quotas` count the dead letters of each key, and a purge deletes
+the dead letters of a run. The pure dead letter model moves to
+`autumn_harvest::dlq_model`, so it builds without the `db` feature. The
+plugin dead letter routes still answer `501`. Tests: `dead_letters` and
+`admission::quota` in the SQLite suite, and `admission_parity` in the SQLite
+plugin suite.
