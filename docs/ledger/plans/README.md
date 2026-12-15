@@ -107,6 +107,7 @@ One page for each source file. See [the Ledger profiles](../README.md).
 - [`autumn-harvest-sqlite/schema`](autumn-harvest-sqlite/schema.md)
 - [`autumn-harvest-sqlite/sla`](autumn-harvest-sqlite/sla.md)
 - [`autumn-harvest-sqlite/store`](autumn-harvest-sqlite/store.md)
+- [`autumn-harvest-sqlite/summaries`](autumn-harvest-sqlite/summaries.md)
 - [`autumn-harvest-sqlite/triage`](autumn-harvest-sqlite/triage.md)
 - [`autumn-harvest-sqlite/version_reads`](autumn-harvest-sqlite/version_reads.md)
 - [`autumn-harvest-sqlite/visibility`](autumn-harvest-sqlite/visibility.md)
