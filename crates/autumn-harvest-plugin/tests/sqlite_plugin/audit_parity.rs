@@ -1,4 +1,4 @@
-//! The audit rows of cancel and terminate on the SQLite plugin.
+//! The audit rows of the workflow writes on the SQLite plugin.
 //!
 //! These tests mirror the Postgres test `terminate_writes_audit_record` and
 //! the cancel and terminate handlers of `api/lifecycle.rs`:
@@ -9,8 +9,17 @@
 //!   `malformed execution id`.
 //! - A call on an unknown run writes one `failed` row on the id, with the
 //!   error as its summary.
+//!
+//! The start, signal, signal-with-start and update-with-start tests mirror
+//! the rows of `api/start.rs`, `api/signal_query.rs`, `api/by_id.rs`,
+//! `api/signal_with_start.rs` and `api/update_with_start.rs`. Each row
+//! keeps the Postgres action, status, target, route, summary, shard and
+//! key. One file is one shard, so a Postgres row on a shard names `0`.
 
-use autumn_harvest::audit::{OP_WORKFLOW_CANCEL, OP_WORKFLOW_TERMINATE};
+use autumn_harvest::audit::{
+    OP_WORKFLOW_CANCEL, OP_WORKFLOW_SIGNAL, OP_WORKFLOW_SIGNAL_WITH_START, OP_WORKFLOW_START,
+    OP_WORKFLOW_TERMINATE, OP_WORKFLOW_UPDATE_WITH_START,
+};
 use autumn_harvest::prelude::*;
 use autumn_web::test::TestClient;
 use serde_json::{Value, json};
@@ -148,4 +157,389 @@ async fn a_cancel_by_id_writes_the_execution_row() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["status"], "succeeded");
     assert_eq!(rows[0]["route_or_command"], "POST /workflows/{id}/cancel");
+}
+
+// ── Start, signal, signal-with-start and update-with-start ───────────────────
+
+/// The route of each start row.
+const START_ROUTE: &str = "POST /workflows/{workflow_name}/start";
+
+/// The route of each signal row. The by-id signal writes on it too.
+const SIGNAL_ROUTE: &str = "POST /workflows/{id}/signal/{signal_name}";
+
+/// The route of a by-id signal that resolves no run.
+const SIGNAL_BY_ID_ROUTE: &str =
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}";
+
+/// The route of each signal-with-start row.
+const SWS_ROUTE: &str = "POST /workflows/{workflow_name}/signal-with-start";
+
+/// The route of each update-with-start row.
+const UWS_ROUTE: &str = "POST /workflows/{workflow_name}/update-with-start";
+
+/// The request id of each request. The audit rows name it.
+const REQUEST_ID: &str = "req-audit-1";
+
+/// The fields that one audit row must hold.
+struct Expected<'a> {
+    status: &'a str,
+    route: &'a str,
+    summary: Option<&'a str>,
+    shard: Option<i32>,
+    key: Option<&'a str>,
+}
+
+impl Expected<'_> {
+    /// Check each field of `row`, and the caller fields.
+    fn check(&self, row: &Value) {
+        assert_eq!(row["status"], self.status, "{row}");
+        assert_eq!(row["route_or_command"], self.route, "{row}");
+        assert_eq!(row["error_summary"], json!(self.summary), "{row}");
+        assert_eq!(row["shard_id"], json!(self.shard), "{row}");
+        assert_eq!(row["idempotency_key"], json!(self.key), "{row}");
+        assert_eq!(row["target_type"], "workflow", "{row}");
+        assert_eq!(row["actor"], ACTOR, "{row}");
+        assert_eq!(row["source"], "api", "{row}");
+        assert_eq!(row["request_id"], REQUEST_ID, "{row}");
+    }
+}
+
+/// A succeeded row on a shard, as each start admission writes.
+const fn admitted<'a>(route: &'a str, key: Option<&'a str>) -> Expected<'a> {
+    Expected {
+        status: "succeeded",
+        route,
+        summary: None,
+        shard: Some(0),
+        key,
+    }
+}
+
+/// POST `body` to `path` with the caller headers, and return the status
+/// and the body.
+async fn send(client: &TestClient, path: &str, body: &Value) -> (u16, Value) {
+    let response = client
+        .post(&format!("/harvest{path}"))
+        .header("x-harvest-actor", ACTOR)
+        .header("x-request-id", REQUEST_ID)
+        .json(body)
+        .send()
+        .await;
+    let status = response.status.as_u16();
+    let body = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// The only row of `operation` on `target`.
+async fn only_row(client: &TestClient, operation: &str, target: &str) -> Value {
+    let rows = rows_on(client, operation, target).await;
+    assert_eq!(rows.len(), 1, "one {operation} row on {target}: {rows:?}");
+    rows[0].clone()
+}
+
+/// The rows of `operation` with no target.
+async fn untargeted_rows(client: &TestClient, operation: &str) -> Vec<Value> {
+    audit_rows(client, operation)
+        .await
+        .into_iter()
+        .filter(|row| row["target_id"].is_null())
+        .collect()
+}
+
+/// A start writes one succeeded row on the run, an attach another, and a
+/// signal one row on the run that took it. The history replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_and_a_signal_write_their_succeeded_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let body = json!({ "input": "yak", "workflow_id": "audit-start" });
+    let (status, started) = send(&client, "/workflows/greet/start", &body).await;
+    assert_eq!(status, 201, "{started}");
+    let exec = started["execution_id"].as_str().unwrap().to_owned();
+    only_row(&client, OP_WORKFLOW_START, &exec).await;
+    let (status, attached) = send(&client, "/workflows/greet/start", &body).await;
+    assert_eq!(status, 200, "{attached}");
+    let rows = rows_on(&client, OP_WORKFLOW_START, &exec).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        admitted(START_ROUTE, None).check(row);
+    }
+
+    let path = format!("/workflows/{exec}/signal/go?idempotency_key=sig-1");
+    let (status, ack) = send(&client, &path, &json!("now")).await;
+    assert_eq!(status, 202, "{ack}");
+    let row = only_row(&client, OP_WORKFLOW_SIGNAL, &exec).await;
+    Expected {
+        status: "succeeded",
+        route: SIGNAL_ROUTE,
+        summary: None,
+        shard: None,
+        key: Some("sig-1"),
+    }
+    .check(&row);
+
+    super::wait_completed(&client, &exec).await;
+    super::handler_parity::assert_replays(&client, &exec, super::greet_info()).await;
+}
+
+/// Each refused start writes one failed row, with the Postgres summary,
+/// target and shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_start_writes_its_failed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let failed = |summary, shard| Expected {
+        status: "failed",
+        route: START_ROUTE,
+        summary: Some(summary),
+        shard,
+        key: None,
+    };
+
+    let (status, _) = send(&client, "/workflows/nope/start", &json!({})).await;
+    assert_eq!(status, 404);
+    let row = only_row(&client, OP_WORKFLOW_START, "nope").await;
+    failed("workflow not registered", None).check(&row);
+
+    let (status, _) = send(
+        &client,
+        "/workflows/greet/start",
+        &json!({ "workflow_id": "" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = send(
+        &client,
+        "/workflows/greet/start",
+        &json!({ "reuse_policy": "bogus" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let rows = rows_on(&client, OP_WORKFLOW_START, "greet").await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    failed("empty workflow_id", None).check(&rows[0]);
+    failed("invalid reuse policy", None).check(&rows[1]);
+
+    let exec = super::start(
+        &client,
+        &json!({ "input": "yak", "workflow_id": "audit-dup" }),
+    )
+    .await;
+    let (status, _) = send(
+        &client,
+        "/workflows/greet/start",
+        &json!({ "workflow_id": "audit-dup", "reuse_policy": "reject_duplicate" }),
+    )
+    .await;
+    assert_eq!(status, 409);
+    let row = rows_on(&client, OP_WORKFLOW_START, &exec)
+        .await
+        .into_iter()
+        .find(|row| row["status"] == "failed")
+        .expect("the conflict row");
+    failed("workflow already exists", Some(0)).check(&row);
+}
+
+/// A refused signal writes one failed row. A by-id signal writes the row
+/// of the execution route, and an unknown key a row on the by-id route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_or_by_id_signal_writes_the_postgres_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let failed = |summary, route| Expected {
+        status: "failed",
+        route,
+        summary: Some(summary),
+        shard: None,
+        key: None,
+    };
+
+    let (status, _) = send(&client, "/workflows/not-a-uuid/signal/go", &json!(1)).await;
+    assert_eq!(status, 400);
+    let row = only_row(&client, OP_WORKFLOW_SIGNAL, "not-a-uuid").await;
+    failed("malformed execution id", SIGNAL_ROUTE).check(&row);
+
+    let unknown = ExecutionId::new().to_string();
+    let (status, _) = send(
+        &client,
+        &format!("/workflows/{unknown}/signal/go"),
+        &json!(1),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let row = only_row(&client, OP_WORKFLOW_SIGNAL, &unknown).await;
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["route_or_command"], SIGNAL_ROUTE, "{row}");
+    assert!(
+        row["error_summary"].as_str().is_some_and(|s| !s.is_empty()),
+        "{row}"
+    );
+
+    let (status, _) = send(
+        &client,
+        "/workflows/by-id/greet/missing/signal/go",
+        &json!(1),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let row = only_row(&client, OP_WORKFLOW_SIGNAL, "greet/missing").await;
+    failed("business-id resolution failed", SIGNAL_BY_ID_ROUTE).check(&row);
+
+    let exec = super::start(
+        &client,
+        &json!({ "input": "yak", "workflow_id": "audit-by-id-signal" }),
+    )
+    .await;
+    let (status, _) = send(
+        &client,
+        "/workflows/by-id/greet/audit-by-id-signal/signal/go",
+        &json!(1),
+    )
+    .await;
+    assert_eq!(status, 202);
+    let row = only_row(&client, OP_WORKFLOW_SIGNAL, &exec).await;
+    Expected {
+        status: "succeeded",
+        route: SIGNAL_ROUTE,
+        summary: None,
+        shard: None,
+        key: None,
+    }
+    .check(&row);
+}
+
+/// A signal-with-start writes one succeeded row on its run, and each
+/// refusal one failed row, with the key of the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_with_start_writes_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let path = "/workflows/greet/signal-with-start";
+    let body = json!({
+        "workflow_id": "audit-sws",
+        "start_input": "yak",
+        "signal_name": "go",
+        "signal_payload": 1,
+        "idempotency_key": "sws-1",
+    });
+    let (status, fresh) = send(&client, path, &body).await;
+    assert_eq!(status, 201, "{fresh}");
+    let exec = fresh["execution_id"].as_str().unwrap().to_owned();
+    let row = only_row(&client, OP_WORKFLOW_SIGNAL_WITH_START, &exec).await;
+    admitted(SWS_ROUTE, Some("sws-1")).check(&row);
+
+    let failed = |summary, shard| Expected {
+        status: "failed",
+        route: SWS_ROUTE,
+        summary: Some(summary),
+        shard,
+        key: Some("sws-2"),
+    };
+    let refused = |fields: Value| {
+        let mut body = json!({
+            "workflow_id": "audit-sws-2",
+            "signal_name": "go",
+            "idempotency_key": "sws-2",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        body
+    };
+    let (status, _) = send(
+        &client,
+        "/workflows/nope/signal-with-start",
+        &refused(json!({})),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let row = only_row(&client, OP_WORKFLOW_SIGNAL_WITH_START, "nope").await;
+    failed("workflow not registered", None).check(&row);
+
+    let (status, _) = send(
+        &client,
+        path,
+        &refused(json!({ "id_reuse_policy": "bogus" })),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = send(&client, path, &refused(json!({ "workflow_id": "" }))).await;
+    assert_eq!(status, 400);
+    let rows = rows_on(&client, OP_WORKFLOW_SIGNAL_WITH_START, "greet").await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    failed("invalid id_reuse_policy", None).check(&rows[0]);
+    failed("empty workflow_id", None).check(&rows[1]);
+
+    super::wait_completed(&client, &exec).await;
+    let (status, _) = send(
+        &client,
+        path,
+        &refused(json!({ "workflow_id": "audit-sws", "id_reuse_policy": "reject_duplicate" })),
+    )
+    .await;
+    assert_eq!(status, 409);
+    let rows = rows_on(&client, OP_WORKFLOW_SIGNAL_WITH_START, &exec).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    failed("workflow already exists", Some(0)).check(&rows[1]);
+    super::handler_parity::assert_replays(&client, &exec, super::greet_info()).await;
+}
+
+/// An update-with-start writes one succeeded row on its run, also for a
+/// failed handler. A refusal writes one failed row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_with_start_writes_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::handler_parity::app(dir.path(), "dev");
+    let path = "/workflows/shop/update-with-start";
+    let body = json!({
+        "workflow_id": "audit-uws",
+        "start_input": 0,
+        "update_name": "add",
+        "update_args": 1,
+        "idempotency_key": "uws-1",
+    });
+    let (status, fresh) = send(&client, path, &body).await;
+    assert_eq!(status, 201, "{fresh}");
+    let exec = fresh["execution_id"].as_str().unwrap().to_owned();
+    let row = only_row(&client, OP_WORKFLOW_UPDATE_WITH_START, &exec).await;
+    admitted(UWS_ROUTE, Some("uws-1")).check(&row);
+
+    let (status, _) = send(
+        &client,
+        path,
+        &json!({ "workflow_id": "audit-uws", "update_name": "fail" }),
+    )
+    .await;
+    assert_eq!(status, 409);
+    let rows = rows_on(&client, OP_WORKFLOW_UPDATE_WITH_START, &exec).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    admitted(UWS_ROUTE, None).check(&rows[1]);
+
+    let failed = |summary, shard| Expected {
+        status: "failed",
+        route: UWS_ROUTE,
+        summary: Some(summary),
+        shard,
+        key: None,
+    };
+    let (status, _) = send(
+        &client,
+        "/workflows/nope/update-with-start",
+        &json!({ "workflow_id": "w", "update_name": "add" }),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let row = only_row(&client, OP_WORKFLOW_UPDATE_WITH_START, "nope").await;
+    failed("workflow not registered", None).check(&row);
+
+    let (status, _) = send(
+        &client,
+        path,
+        &json!({ "workflow_id": "audit-uws-2", "update_name": "restock", "update_args": -1 }),
+    )
+    .await;
+    assert_eq!(status, 422);
+    let rows = untargeted_rows(&client, OP_WORKFLOW_UPDATE_WITH_START).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    failed("update validator rejected", Some(0)).check(&rows[0]);
 }
