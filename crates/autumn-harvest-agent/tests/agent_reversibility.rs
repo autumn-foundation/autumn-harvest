@@ -3353,11 +3353,17 @@ mod write_ledger_run {
     /// A harness whose model calls the tool twice in one turn, then answers.
     /// Its ceiling allows a `Shadow` opt-in.
     fn harness() -> AgentHarness {
-        let model = TryFnModel::new(|request| match results(request) {
+        harness_sending("a", "b")
+    }
+
+    /// The harness of [`harness`], with `first` and `second` as the
+    /// argument of each call.
+    fn harness_sending(first: &'static str, second: &'static str) -> AgentHarness {
+        let model = TryFnModel::new(move |request| match results(request) {
             0 => calls(
                 &[
-                    ("c1", SEND, json!({"to": "a"})),
-                    ("c2", SEND, json!({"to": "b"})),
+                    ("c1", SEND, json!({"to": first})),
+                    ("c2", SEND, json!({"to": second})),
                 ],
                 1,
             ),
@@ -3492,6 +3498,73 @@ mod write_ledger_run {
         }
         ids.sort();
         assert_eq!(ids, ["c1", "c2"]);
+    }
+
+    /// Issue #3076: the end-to-end case of phase 5 on this backend.
+    ///
+    /// An opted-in agent calls a write tool twice. The runtime exports both
+    /// rows under the keyed chain. The key-destroy operation stands in for
+    /// erasure until #2945. The export then still verifies, and nobody can
+    /// recompute an old digest. The Postgres twin is in
+    /// `agent_reversibility_postgres.rs`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_tool_call_exports_and_survives_erasure_end_to_end() {
+        use crate::common::ledger::{
+            Keep, SECRET_A, SECRET_B, chain_key, check_after_erasure, check_export, config, unseal,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent-e2e.db");
+        let mut rt = runtime(&db, harness_sending(SECRET_A, SECRET_B));
+        let sink = Arc::new(Keep::default());
+        let switch = Arc::new(config(&sink));
+        rt.set_write_ledger(Some(Arc::clone(&switch)));
+
+        // Opt in and call.
+        let mut task = AgentTask::new("send both");
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let results = tool_results(&report(state));
+        assert_eq!(results.len(), 2, "{results:?}");
+
+        // Export. A second pass finds nothing due.
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 2);
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 0);
+        let records = sink.records_of(exec);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let stored = entries_of(&conn, exec).unwrap();
+        let key = unseal(load_key(&conn, exec).unwrap(), exec);
+        check_export(exec, &records, &stored, &key, SEND, &results);
+        drop(key);
+
+        // Erase: destroy the key of the run.
+        assert!(
+            rt.destroy_write_ledger_key(exec).unwrap(),
+            "a live key goes"
+        );
+        assert_eq!(
+            entries_of(&conn, exec).unwrap(),
+            stored,
+            "the destroy changes no ledger row"
+        );
+
+        // Verify: the stored chain, the delivered records and the digests.
+        let chain = rt
+            .verify_write_ledger_chain(&[chain_key().secret().clone()], None)
+            .unwrap();
+        assert!(chain.is_intact(), "{chain:?}");
+        assert_eq!(chain.checked, 2);
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 0);
+        assert_eq!(sink.records_of(exec), records, "no record goes again");
+        let stored_key = load_key(&conn, exec).unwrap();
+        check_after_erasure(exec, &records, stored_key, &switch, &results);
+        assert_eq!(
+            records[0].stamp().chain_prev,
+            autumn_harvest::audit_chain::GENESIS,
+            "the first record of a new file links to the genesis"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

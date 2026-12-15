@@ -499,6 +499,7 @@ hold the two criteria that span every phase. The test row of
 | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` (new, registered with `ci_run_coverage`) | The export carries no payload and no plain digest. The keyed chain verifies after erasure. The old digests no longer match any recomputation. | 5 |
 | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export.rs` (new, a module of the one SQLite test binary) | The same cases on SQLite. The key-destroy API stands in for erasure until #2945. | 5 |
 | A conformance scenario (new) | The exported code fields match across the two backends. | 5 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility_postgres.rs` and `crates/autumn-harvest-agent/tests/agent_reversibility.rs` (#3076) | The end-to-end case: an opted-in agent calls a tool, the export streams its rows, erasure destroys the key, and the chain still verifies. | 5 |
 
 Both backend files also hold these cases:
 
@@ -520,6 +521,57 @@ Both backend files also hold these cases:
 
 Phase 5 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).
+
+**Gate walk (#3076).** Each case of [section 9](#9-tests) has a row here for
+each backend. The conformance case has one row for both.
+`crates/autumn-harvest-agent/tests/reversibility_docs.rs` checks that each
+case has its rows and that each named test exists in its file. A row that
+names no test is open. The hub marks phase 5 landed only when no row is
+open.
+
+| Case | Backend | Tests | File |
+|---|---|---|---|
+| The end-to-end case: opt in, call, export, erase, verify. | Postgres | `an_opted_in_tool_call_exports_and_survives_erasure_end_to_end` | `crates/autumn-harvest-agent/tests/agent_reversibility_postgres.rs` |
+| The end-to-end case: opt in, call, export, erase, verify. | SQLite | `an_opted_in_tool_call_exports_and_survives_erasure_end_to_end` | `crates/autumn-harvest-agent/tests/agent_reversibility.rs` |
+| The export carries no payload and no plain digest. | Postgres | `the_export_carries_no_payload_and_no_plain_digest` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/stream.rs` |
+| The export carries no payload and no plain digest. | SQLite | `the_export_carries_no_payload_and_no_plain_digest` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export/stream.rs` |
+| The keyed chain verifies after erasure. | Postgres | `the_keyed_chain_verifies_after_erasure` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/erasure.rs` |
+| The keyed chain verifies after erasure. | SQLite | `the_keyed_chain_verifies_after_erasure` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export/erasure.rs` |
+| The old digests no longer match any recomputation. | Postgres | `old_digests_match_no_recomputation_after_erasure` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/erasure.rs` |
+| The old digests no longer match any recomputation. | SQLite | `old_digests_match_no_recomputation_after_erasure` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export/erasure.rs` |
+| The exported code fields match across the two backends. | Both | none: no conformance scenario exists yet | none |
+| `no_opt_in_writes_no_ledger_row` | Postgres | `no_opt_in_writes_no_ledger_row` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` |
+| `no_opt_in_writes_no_ledger_row` | SQLite | `no_opt_in_writes_no_ledger_row` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export.rs` |
+| `erasure_destroys_the_digest_key` | Postgres | `erasure_destroys_the_digest_key` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/erasure.rs` |
+| `erasure_destroys_the_digest_key` | SQLite | `erasure_destroys_the_digest_key` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export/erasure.rs` |
+| `a_destroyed_key_is_never_recreated` | Postgres | `a_destroyed_key_is_never_recreated` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` |
+| `a_destroyed_key_is_never_recreated` | SQLite | `a_destroyed_key_is_never_recreated` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export.rs` |
+| `a_stamped_ledger_row_refuses_update` | Postgres | `a_stamped_ledger_row_refuses_update` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` |
+| `a_stamped_ledger_row_refuses_update` | SQLite | `a_stamped_ledger_row_refuses_update` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export.rs` |
+| `the_audit_stream_is_unchanged_with_the_ledger_on` | Postgres | `the_audit_stream_is_unchanged_with_the_ledger_on` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/stream.rs` |
+| `the_audit_stream_is_unchanged_with_the_ledger_on` | SQLite | none: this backend has no audit stream until #2947, and no test checks that the ledger leaves the audit log table as it is | none |
+| `a_timed_out_write_records_a_code_only_row` | Postgres | none: the terminal timeout and cancel paths write no row yet (the exit-path table of [section 5.2](#52-storage)) | none |
+| `a_timed_out_write_records_a_code_only_row` | SQLite | none: the terminal timeout and cancel paths write no row yet (the exit-path table of [section 5.2](#52-storage)) | none |
+| `a_compensation_step_creates_no_key` | Postgres | `a_compensation_step_creates_no_key` | `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests.rs` |
+| `a_compensation_step_creates_no_key` | SQLite | `a_compensation_step_creates_no_key` | `crates/autumn-harvest-sqlite/tests/integration/write_ledger_export.rs` |
+
+**Gate status (#3076).** The gate is open. Four rows above are open, for
+three items:
+
+- The codes-only row of a terminal timeout or cancel is not built on
+  either backend. The Postgres timeout scanner and cancel transaction hold
+  no `WriteLedgerConfig`, and no phase 5 ticket owns that change.
+- No conformance scenario compares the exported code fields of the two
+  backends.
+- No `SQLite` test checks that the ledger leaves the audit rows of
+  `harvest_audit_log` as they are.
+
+Each other row passes on both backends. The end-to-end case runs the real
+agent loop on each backend. On Postgres the export resident of the worker
+streams the rows, and erasure destroys the key. On `SQLite` the runtime
+exports the rows, and `SqliteRuntime::destroy_write_ledger_key` stands in
+for erasure until #2945. The audits of the
+[hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes) pass.
 
 ## 11. Open questions
 

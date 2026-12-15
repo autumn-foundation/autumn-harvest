@@ -1708,10 +1708,17 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 | 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | landed |
 | 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | landed |
 | 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | landed |
-| 5 | [Write ledger export][p5] | The opt-in export, on both backends | The phase 5 test rows | The export, its Postgres migration, its SQLite tables and its Ledger profiles | not started |
+| 5 | [Write ledger export][p5] | The opt-in export, on both backends | The phase 5 test rows | The export, its Postgres migration, its SQLite tables and its Ledger profiles | built, gate open |
 
 `Enforce` stays opt-in per task or profile. An operator turns it on only from
 shadow data.
+
+**Phase 5 status (#3076).** The code of phase 5 is built on both backends,
+and its end-to-end case passes on each. The gate stays open. The
+[gate walk][p5gate] of the phase 5 record lists the open rows: the
+codes-only row of a terminal timeout or cancel, the conformance scenario,
+and the `SQLite` audit-row check. The status becomes landed when no row is
+open.
 
 **The reserved-namespace fix.** It is not a phase of this design. It closes
 a gap in code that ships today, so it gets its own issue and should land
@@ -1796,3 +1803,4 @@ name. Until this closes, it takes the role of its class (#2980).
 [p3]: DESIGN-2972-3-compensation.md
 [p4]: DESIGN-2972-4-mcp.md
 [p5]: DESIGN-2972-5-ledger-export.md
+[p5gate]: DESIGN-2972-5-ledger-export.md#10-gate-and-what-it-ships

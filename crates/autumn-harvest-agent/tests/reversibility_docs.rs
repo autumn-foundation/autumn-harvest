@@ -1194,3 +1194,167 @@ fn the_guide_states_how_to_import_an_mcp_tool() {
         assert!(text.contains(&fact), "{IMPORTED} must state {fact}");
     }
 }
+
+/// The phase 5 record (issue #3076).
+const PHASE_5: &str = "DESIGN-2972-5-ledger-export.md";
+
+/// The heading of the test rows of the phase 5 record.
+const PHASE_5_TESTS: &str = "## 9. Tests";
+
+/// The heading of the gate of the phase 5 record.
+const PHASE_5_GATE_HEADING: &str = "## 10. Gate and what it ships";
+
+/// The mark of the gate walk in the phase 5 gate.
+const PHASE_5_GATE_WALK: &str = "**Gate walk (#3076).**";
+
+/// The line before the named cases of both backend files.
+const PHASE_5_NAMED: &str = "Both backend files also hold these cases:";
+
+/// The end-to-end case of issue #3076.
+const END_TO_END: &str = "an_opted_in_tool_call_exports_and_survives_erasure_end_to_end";
+
+/// One row of the phase 5 gate walk.
+struct WalkRow {
+    /// The case as the row states it.
+    case: String,
+    /// `Postgres`, `SQLite` or `Both`.
+    backend: String,
+    /// The tests that the row names. Empty for an open row.
+    tests: Vec<String>,
+    /// The file of the tests, if any.
+    file: Option<String>,
+}
+
+/// Each row of the gate walk of the phase 5 record.
+fn phase_5_walk() -> Vec<WalkRow> {
+    let record = design(PHASE_5);
+    let gate = section(&record, PHASE_5_GATE_HEADING);
+    let walk = gate
+        .split_once(PHASE_5_GATE_WALK)
+        .unwrap_or_else(|| {
+            panic!("{PHASE_5_GATE_HEADING} of {PHASE_5} lacks `{PHASE_5_GATE_WALK}`")
+        })
+        .1;
+    let mut rows = Vec::new();
+    for cells in table_rows(walk) {
+        let [case, backend, tests, file] = cells.as_slice() else {
+            continue;
+        };
+        if case == "Case" {
+            continue;
+        }
+        rows.push(WalkRow {
+            case: case.clone(),
+            backend: backend.clone(),
+            tests: code_spans(tests).into_iter().map(str::to_owned).collect(),
+            file: code_spans(file).first().map(|file| (*file).to_owned()),
+        });
+    }
+    rows
+}
+
+/// The named cases that section 9 of the phase 5 record lists for both
+/// backend files.
+fn phase_5_named_cases() -> Vec<String> {
+    let record = design(PHASE_5);
+    let tests = section(&record, PHASE_5_TESTS);
+    let named = tests
+        .split_once(PHASE_5_NAMED)
+        .unwrap_or_else(|| panic!("{PHASE_5_TESTS} of {PHASE_5} lacks `{PHASE_5_NAMED}`"))
+        .1;
+    let mut cases = Vec::new();
+    for line in named.lines() {
+        if let Some(item) = line.strip_prefix("- ")
+            && let Some(case) = code_spans(item).first()
+        {
+            cases.push((*case).to_owned());
+        }
+    }
+    cases
+}
+
+/// Issue #3076. Each named case of phase 5 has a row for each backend, the
+/// end-to-end case has one too, and each test that a row names exists in
+/// its file. So the gate cannot close over a case that no test covers.
+#[test]
+fn the_phase_5_gate_walk_names_a_test_for_each_case() {
+    let named = phase_5_named_cases();
+    assert!(
+        named
+            .iter()
+            .any(|case| case == "a_timed_out_write_records_a_code_only_row"),
+        "{PHASE_5_TESTS} of {PHASE_5} no longer lists the timeout case; update this guard"
+    );
+    let rows = phase_5_walk();
+    for backend in ["Postgres", "SQLite"] {
+        for case in &named {
+            let wanted = format!("`{case}`");
+            let row = rows
+                .iter()
+                .find(|row| row.case == wanted && row.backend == backend)
+                .unwrap_or_else(|| {
+                    panic!("the phase 5 gate walk has no {backend} row for `{case}`")
+                });
+            assert!(
+                row.tests.is_empty() || row.tests.contains(case),
+                "the {backend} row of `{case}` must name the test `{case}`"
+            );
+        }
+        assert!(
+            rows.iter().any(
+                |row| row.backend == backend && row.tests.iter().any(|test| test == END_TO_END)
+            ),
+            "the phase 5 gate walk has no {backend} row for `{END_TO_END}`"
+        );
+    }
+    for row in &rows {
+        assert!(
+            ["Postgres", "SQLite", "Both"].contains(&row.backend.as_str()),
+            "the gate walk row `{}` names the backend `{}`",
+            row.case,
+            row.backend
+        );
+        if row.tests.is_empty() {
+            assert!(
+                row.file.is_none(),
+                "the open row `{}` names a file",
+                row.case
+            );
+            continue;
+        }
+        let file = row
+            .file
+            .as_deref()
+            .unwrap_or_else(|| panic!("the gate walk row `{}` names no file", row.case));
+        let source = read(file);
+        for test in &row.tests {
+            assert!(
+                source.contains(&format!("fn {test}(")),
+                "the gate walk row `{}` names `{test}`, which {file} does not define",
+                row.case
+            );
+        }
+    }
+}
+
+/// Issue #3076. The hub marks phase 5 landed only when no row of the gate
+/// walk is open, and marks it landed once none is.
+#[test]
+fn the_hub_marks_phase_5_landed_only_when_no_gate_row_is_open() {
+    let hub = design(HUB_FILE);
+    let row = section(&hub, "### 6.2 Phase index")
+        .lines()
+        .find(|line| line.starts_with("| 5 | "))
+        .expect("the phase index has a row for phase 5");
+    let landed = row.trim_end().ends_with("| landed |");
+    let open: Vec<String> = phase_5_walk()
+        .into_iter()
+        .filter(|row| row.tests.is_empty())
+        .map(|row| format!("{} ({})", row.case, row.backend))
+        .collect();
+    assert_eq!(
+        landed,
+        open.is_empty(),
+        "the hub phase 5 status `{row}` disagrees with the open gate rows {open:?}"
+    );
+}
