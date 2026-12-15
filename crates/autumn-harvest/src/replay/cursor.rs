@@ -29,6 +29,10 @@ impl HistoryMatcher {
 
     /// The events that `drain_early_signals` moves to a stash: signals and
     /// the external signal, cancel and await events.
+    ///
+    /// Every forward scan that stashes these events reads its set from this
+    /// predicate. A new transparent family goes here and in
+    /// `stash_transparent_external_event`, and no scan keeps its own list.
     pub(super) const fn is_transparent_external_event(event: &WorkflowEvent) -> bool {
         matches!(
             event,
