@@ -282,7 +282,9 @@ measurement.
 
 1. **Skip the live snapshot in a replay.** Pass a closure that builds the live
    value, and call it only at the frontier. The bound is 589,023,198 `Ir`,
-   23.61% of the cart replay.
+   23.61% of the cart replay. Done: see
+   [the lazy live snapshot](performance-entity-snapshot-lazy-live.md). The
+   cart replay fell by 28.07%.
 2. **Publish the query view lazily.** The worker calls no query handler
    during a decision. A view built when a query asks for it saves the
    second serialization and its free. The bound is 599,217,202 `Ir`,
