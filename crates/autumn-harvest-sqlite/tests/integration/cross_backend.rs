@@ -4,10 +4,10 @@
 //! own (Postgres-oriented) [`WorkflowReplayer`]. Both backends serialize the *same*
 //! [`WorkflowEvent`] with `serde_json` in the shared adjacently-tagged form. The
 //! claim is **per-event encoding byte-identity + replay-equivalent event SETS**,
-//! not identical event streams. The Postgres engine also appends an
-//! `ActivityStarted` on claim, which this backend never writes. The two replay the
-//! same because `HistoryMatcher::scan_activity_terminal` skips `ActivityStarted`.
-//! The PG-shaped-history test below exercises that.
+//! not identical event streams. Both backends append one `ActivityStarted` for
+//! each attempt whose body runs. `HistoryMatcher::scan_activity_terminal` skips
+//! it, so a history replays the same with it or without it. The PG-shaped-history
+//! test and the per-attempt start test below exercise that.
 
 // The `#[workflow]` macro references the workflow's input parameter, so a
 // deliberately-unused param reads as a "used underscore binding" through the
@@ -137,12 +137,11 @@ async fn stored_event_matches_golden_encoding() {
 
 // ── AC5: event-SET equivalence — a genuinely PG-shaped history replays ───────
 //
-// The Postgres engine appends an `ActivityStarted` on claim that this backend
-// never writes, so the two backends' event *streams* differ. They are
-// replay-equivalent because `HistoryMatcher::scan_activity_terminal` skips
-// `ActivityStarted`. The test proves it directly on the in-memory core
-// `WorkflowReplayer`. A PG-shaped history replays cleanly, including the
-// `ActivityStarted` that this backend omits.
+// The Postgres engine appends an `ActivityStarted` for each attempt. This
+// backend does the same, and replay steps over the event because
+// `HistoryMatcher::scan_activity_terminal` skips it. The test proves it
+// directly on the in-memory core `WorkflowReplayer`. A PG-shaped history
+// replays cleanly, with the `ActivityStarted` of its worker.
 
 #[tokio::test]
 async fn pg_shaped_history_with_activity_started_is_replay_equivalent() {
@@ -172,7 +171,7 @@ async fn pg_shaped_history_with_activity_started_is_replay_equivalent() {
 
     assert!(
         matches!(report.status, ReplayStatus::ReplaySucceeded),
-        "a PG-shaped history (with the ActivityStarted this backend omits) must be \
+        "a PG-shaped history (with its ActivityStarted) must be \
          replay-equivalent:\n{report}"
     );
 }
@@ -834,4 +833,85 @@ async fn caught_activity_panic_honors_handler_panic_non_retryable_policy() {
         "the terminal event records the HandlerPanic class (RED pre-fix: \"Error\")"
     );
     assert_eq!(attempt, 1, "terminal after the first attempt (not retried)");
+}
+
+// ── Each dispatched attempt appends one `ActivityStarted`, as on Postgres ────
+
+/// An activity fails twice, then succeeds on its third attempt. Each attempt
+/// appends one `ActivityStarted` with the activity id and the worker id of the
+/// runtime, before the terminal event. Postgres writes the same rows, and the
+/// usage read counts them. The history still replays on the core.
+#[tokio::test]
+async fn each_activity_attempt_appends_activity_started() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let body_calls = calls.clone();
+    rt.register_workflow(&single_activity_info());
+    rt.register_activity_raw(
+        "work",
+        ActivitySpec::new(3, move |input: serde_json::Value| {
+            if body_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err("transient".to_string())
+            } else {
+                Ok(input)
+            }
+        }),
+    );
+    let exec = rt.start_workflow("single_activity", json!(3)).unwrap();
+    let mut at = jiff::Timestamp::now();
+    let mut state = rt.run_until_blocked_as_of(exec, at).await.unwrap();
+    for _ in 0..10 {
+        if !matches!(state, RunState::WaitingTimer) {
+            break;
+        }
+        at += jiff::SignedDuration::from_mins(5);
+        state = rt.run_until_blocked_as_of(exec, at).await.unwrap();
+    }
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v.as_i64() == Some(6)),
+        "{state:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "three attempts ran");
+
+    let history = rt.load_history(exec).unwrap();
+    let scheduled = history
+        .iter()
+        .find_map(|e| match e {
+            WorkflowEvent::ActivityScheduled { activity_id, .. } => Some(*activity_id),
+            _ => None,
+        })
+        .expect("one ActivityScheduled");
+    let starts: Vec<(usize, ActivityExecId, String)> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(index, e)| match e {
+            WorkflowEvent::ActivityStarted {
+                activity_id,
+                worker_id,
+            } => Some((index, *activity_id, worker_id.to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 3, "one start for each attempt: {history:?}");
+    for (_, activity_id, worker_id) in &starts {
+        assert_eq!(*activity_id, scheduled, "{history:?}");
+        assert_eq!(worker_id, rt.worker_id(), "{history:?}");
+    }
+    let completed = history
+        .iter()
+        .position(|e| matches!(e, WorkflowEvent::ActivityCompleted { .. }))
+        .expect("one ActivityCompleted");
+    assert!(
+        starts.iter().all(|(index, _, _)| *index < completed),
+        "each start comes before the terminal event: {history:?}"
+    );
+
+    let report = WorkflowReplayer::new()
+        .register_fn("single_activity", single_activity_info().handler)
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "a history with one start for each attempt replays on the core:\n{report}"
+    );
 }

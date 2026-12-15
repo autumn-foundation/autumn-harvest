@@ -82,7 +82,7 @@ pub struct PreflightReport {
 /// matters most for `scanner_liveness` (issue #797). Pool exhaustion is a
 /// listed cause of a wedged control loop. So the one diagnostic that names the
 /// stalled loop must not be suppressed by the condition it reports on.
-const DB_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const DB_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Build a read-only deployment preflight report.
 ///
@@ -146,6 +146,12 @@ pub async fn build_preflight_report(api_state: &HarvestApiState) -> PreflightRep
     checks.push(history_ceiling_config);
     checks.push(scanner_liveness);
 
+    report_of(checks)
+}
+
+/// The report of `checks`. The worst check status is the overall status,
+/// and an empty list fails. The SQLite plugin builds its report here too.
+pub(crate) fn report_of(checks: Vec<PreflightCheckResult>) -> PreflightReport {
     let overall_status = checks
         .iter()
         .map(|check| check.status)
@@ -189,7 +195,7 @@ fn db_checks_timed_out() -> PreflightCheckResult {
     )
 }
 
-fn check(
+pub(crate) fn check(
     name: impl Into<String>,
     status: PreflightStatus,
     summary: impl Into<String>,
@@ -1609,7 +1615,7 @@ fn check_retention_visibility(api_state: &HarvestApiState) -> PreflightCheckResu
     )
 }
 
-fn check_admin_auth_boundary(api_state: &HarvestApiState) -> PreflightCheckResult {
+pub(crate) fn check_admin_auth_boundary(api_state: &HarvestApiState) -> PreflightCheckResult {
     let profile = api_state.deployment_profile();
     let has_boundary = api_state.admin_auth_boundary();
     let is_dev = profile == "dev";
@@ -1706,7 +1712,7 @@ fn check_admin_auth_boundary(api_state: &HarvestApiState) -> PreflightCheckResul
 ///
 /// Reads the in-process registry directly. It is deliberately **not** gated on
 /// a metrics recorder, so the check works with no telemetry pipeline at all.
-fn check_scanner_liveness() -> PreflightCheckResult {
+pub(crate) fn check_scanner_liveness() -> PreflightCheckResult {
     scanner_liveness_check(&global_scanner_liveness().snapshot())
 }
 

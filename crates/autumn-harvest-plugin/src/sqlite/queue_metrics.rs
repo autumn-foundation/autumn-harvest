@@ -1,0 +1,56 @@
+//! `GET /admin/metrics` on SQLite.
+//!
+//! The route keeps the Postgres path, content type and text. The Postgres
+//! formatter writes the body, so the two backends cannot drift on a line.
+//!
+//! The file has two differences from a Postgres shard:
+//!
+//! - The counts read the activity tasks only. A workflow on this backend
+//!   runs on the driver task, so it has no task row.
+//! - The driver is the one worker of each queue. So `active_workers` is `1`
+//!   for each listed queue while the driver runs.
+
+use autumn_harvest::queue::QueueScalingSignal;
+use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+
+use super::api::{ApiState, map_error};
+
+/// The workers that drain each queue of one file: its driver.
+const DRIVER_WORKERS: i64 = 1;
+
+/// The metrics route. It needs no admin, as on Postgres.
+pub fn routes() -> Router<ApiState> {
+    Router::new().route("/admin/metrics", get(prometheus_metrics))
+}
+
+/// `GET /admin/metrics`: the four queue gauges in the Prometheus text form.
+async fn prometheus_metrics(State(state): State<ApiState>) -> Result<Response, AutumnError> {
+    let now = jiff::Timestamp::now();
+    let counts = state
+        .handle()?
+        .read(move |reader| reader.queue_task_counts(now))
+        .await
+        .map_err(map_error)?;
+    let signals: Vec<QueueScalingSignal> = counts
+        .into_iter()
+        .map(|row| QueueScalingSignal {
+            queue: row.queue,
+            backlog: row.backlog,
+            in_flight: row.in_flight,
+            scheduled: row.scheduled,
+            active_workers: DRIVER_WORKERS,
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        crate::api::format_prometheus_metrics(&signals),
+    )
+        .into_response())
+}

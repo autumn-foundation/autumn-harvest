@@ -3,9 +3,10 @@
 //!
 //! The routes read, set and reset the sampling policy of one agent kind.
 //! [`autumn_harvest_agent::sampling::PostgresSamplingPolicyStore`] on the
-//! default shard holds the policy. The store writes each change and its
-//! `harvest_agent_policy_audit` row with the old and new values in one
-//! transaction.
+//! default shard holds the policy. On SQLite,
+//! `SqliteSamplingPolicyStore` on the control Harvest file holds it. The
+//! store writes each change and its `harvest_agent_policy_audit` row with
+//! the old and new values in one transaction.
 //!
 //! `PUT` and `DELETE` are `Mutating` routes. So a read-only principal gets
 //! 403 before the handler runs, and nothing changes. Each `PUT` and `DELETE`
@@ -15,9 +16,11 @@
 //! A strategy run reads the policy once at its start. So a change reaches
 //! the next run of every process, with no restart.
 
+use std::sync::Arc;
+
 use autumn_harvest::audit::{
-    self, OP_AGENT_SAMPLING_POLICY_RESET, OP_AGENT_SAMPLING_POLICY_SET, STATUS_FAILED,
-    STATUS_SUCCEEDED, TARGET_AGENT_KIND,
+    OP_AGENT_SAMPLING_POLICY_RESET, OP_AGENT_SAMPLING_POLICY_SET, STATUS_FAILED, STATUS_SUCCEEDED,
+    TARGET_AGENT_KIND,
 };
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest_agent::sampling::{
@@ -30,7 +33,7 @@ use axum::extract::{Extension, Json, Path};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{HarvestApiState, acquire_conn, audit_context, map_error};
+use crate::api::{HarvestApiState, audit_context, map_error};
 
 const ROUTE_PUT: &str = "PUT /admin/agents/{kind}/sampling-policy";
 const ROUTE_DELETE: &str = "DELETE /admin/agents/{kind}/sampling-policy";
@@ -86,12 +89,17 @@ pub struct SamplingPolicyPutRequest {
     policy: SamplingPolicy,
 }
 
-/// The store on the default shard.
-fn store(api_state: &HarvestApiState) -> Result<PostgresSamplingPolicyStore, AutumnError> {
+/// The store on the control Harvest file of a SQLite app, else the store
+/// on the default shard.
+fn store(api_state: &HarvestApiState) -> Result<Arc<dyn SamplingPolicyStore>, AutumnError> {
+    #[cfg(feature = "sqlite")]
+    if let Some(store) = api_state.sqlite_sampling_store() {
+        return Ok(store);
+    }
     let pool = api_state.storage_pool().map_err(map_error)?;
-    Ok(PostgresSamplingPolicyStore::new(
+    Ok(Arc::new(PostgresSamplingPolicyStore::new(
         pool.default_pool().clone(),
-    ))
+    )))
 }
 
 /// The HTTP error of a store error.
@@ -140,7 +148,7 @@ struct AuditCall<'a> {
     kind: &'a str,
 }
 
-/// Insert one `harvest_audit_log` row.
+/// Insert one `harvest_audit_log` row in the control store.
 ///
 /// The store holds no connection by then, so a pool of one is enough. A
 /// failed request logs its audit error and keeps its own error. A succeeded
@@ -168,16 +176,8 @@ async fn audit_call(
         shard_id: None,
         source: call.source,
     };
-    let inserted = async {
-        let pool = api_state.storage_pool().map_err(map_error)?;
-        let mut conn = acquire_conn(pool.default_pool()).await?;
-        audit::insert_audit(&mut conn, &record)
-            .await
-            .map_err(map_error)
-    }
-    .await;
-    match inserted {
-        Ok(_) => Ok(()),
+    match crate::auth_store::insert_audit_row(api_state, &record).await {
+        Ok(()) => Ok(()),
         Err(error) if outcome.is_err() => {
             tracing::warn!(
                 error = %error,

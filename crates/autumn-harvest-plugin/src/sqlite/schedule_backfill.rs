@@ -29,6 +29,7 @@ use jiff::Timestamp;
 
 use super::api::{ApiState, map_error};
 use super::ops::{Audit, audit_row, schedule_id};
+use super::reads::IdParams;
 use crate::api::{
     BackfillShardFailure, ScheduleBackfillRequest, ScheduleBackfillResponse, ScheduleKind,
 };
@@ -59,7 +60,7 @@ struct Backfilled {
 /// `POST /admin/schedules/{id}/backfill`, in the Postgres shape.
 async fn backfill(
     State(state): State<ApiState>,
-    Path(id): Path<String>,
+    Path(IdParams { id }): Path<IdParams>,
     headers: HeaderMap,
     Json(request): Json<ScheduleBackfillRequest>,
 ) -> Result<Json<ScheduleBackfillResponse>, AutumnError> {

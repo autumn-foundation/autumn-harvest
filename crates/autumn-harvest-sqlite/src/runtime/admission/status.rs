@@ -90,6 +90,8 @@ pub struct QuotaUsage {
     pub active_executions: i64,
     /// The history bytes of those runs.
     pub history_bytes: i64,
+    /// The stored dead letters of the key.
+    pub dead_letters: i64,
 }
 
 /// Each held debounce start, by type and key.
@@ -192,24 +194,45 @@ pub fn concurrency_usage(conn: &Connection) -> SqliteResult<Vec<ConcurrencyUsage
 /// The stock of each quota key. The filter is the one that a quota check
 /// counts.
 pub fn quota_usage(conn: &Connection) -> SqliteResult<Vec<QuotaUsage>> {
-    conn.prepare_cached(
+    conn.prepare_cached(concat!(
         "WITH active AS ( \
              SELECT exec_id, workflow_name, quota_key FROM harvest_executions \
               WHERE quota_key IS NOT NULL AND state IN ('RUNNING', 'PAUSED') \
                 AND cancel_reason IS NULL \
+         ), \
+         used AS ( \
+             SELECT a.workflow_name, a.quota_key, COUNT(DISTINCT a.exec_id) AS runs, \
+                    COALESCE(SUM(",
+        crate::store::stored_bytes_sql!("e"),
+        "), 0) AS bytes \
+               FROM active a LEFT JOIN harvest_events e ON e.exec_id = a.exec_id \
+              GROUP BY a.workflow_name, a.quota_key \
+         ), \
+         dl AS ( \
+             SELECT workflow_name, quota_key, COUNT(*) AS rows_held \
+               FROM harvest_dead_letters \
+              WHERE quota_key IS NOT NULL AND workflow_name IS NOT NULL \
+              GROUP BY workflow_name, quota_key \
+         ), \
+         keys AS ( \
+             SELECT workflow_name, quota_key FROM used \
+             UNION SELECT workflow_name, quota_key FROM dl \
          ) \
-         SELECT a.workflow_name, a.quota_key, COUNT(DISTINCT a.exec_id), \
-                COALESCE(SUM(length(CAST(e.event_json AS BLOB))), 0) \
-           FROM active a LEFT JOIN harvest_events e ON e.exec_id = a.exec_id \
-          GROUP BY a.workflow_name, a.quota_key \
-          ORDER BY a.workflow_name, a.quota_key",
-    )?
+         SELECT k.workflow_name, k.quota_key, COALESCE(u.runs, 0), \
+                COALESCE(u.bytes, 0), COALESCE(d.rows_held, 0) \
+           FROM keys k \
+           LEFT JOIN used u ON u.workflow_name = k.workflow_name \
+                           AND u.quota_key = k.quota_key \
+           LEFT JOIN dl d ON d.workflow_name = k.workflow_name AND d.quota_key = k.quota_key \
+          ORDER BY k.workflow_name, k.quota_key",
+    ))?
     .query_map([], |row| {
         Ok(QuotaUsage {
             workflow_name: row.get(0)?,
             quota_key: row.get(1)?,
             active_executions: row.get(2)?,
             history_bytes: row.get(3)?,
+            dead_letters: row.get(4)?,
         })
     })?
     .collect::<Result<_, _>>()

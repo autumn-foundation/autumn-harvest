@@ -39,6 +39,20 @@ pub struct ExecutionCount {
     pub count: i64,
 }
 
+/// The activity task counts of one queue, as the Postgres scaling signal
+/// counts them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueTaskCounts {
+    /// The queue name.
+    pub queue: String,
+    /// The `PENDING` tasks that are due now.
+    pub backlog: i64,
+    /// The `RUNNING` tasks.
+    pub in_flight: i64,
+    /// The `PENDING` tasks that are due later.
+    pub scheduled: i64,
+}
+
 /// One child run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildRun {
@@ -173,6 +187,35 @@ pub fn count(conn: &Connection, filter: &CountFilter) -> SqliteResult<Vec<Execut
             })
         },
     )?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The statement of [`queue_task_counts`]. `?1` is the current epoch
+/// millisecond. The `WHERE` clause is the predicate of the partial index
+/// `idx_harvest_tasks_live_queue`, so the planner walks that index.
+const QUEUE_TASK_COUNTS_SQL: &str = "SELECT queue, \
+            sum(state = 'PENDING' AND run_at <= ?1), \
+            sum(state = 'RUNNING'), \
+            sum(state = 'PENDING' AND run_at > ?1) \
+     FROM harvest_tasks \
+     WHERE state IN ('PENDING', 'RUNNING') \
+     GROUP BY queue ORDER BY queue";
+
+/// See [`SqliteReader::queue_task_counts`](crate::SqliteReader::queue_task_counts).
+///
+/// The statement is the Postgres one over `harvest_tasks`. Each count needs
+/// a `PENDING` or `RUNNING` row, so the `WHERE` clause changes no count. A
+/// queue with no such task has no row.
+pub fn queue_task_counts(conn: &Connection, now: Timestamp) -> SqliteResult<Vec<QueueTaskCounts>> {
+    let mut statement = conn.prepare_cached(QUEUE_TASK_COUNTS_SQL)?;
+    let rows = statement.query_map(params![now.as_millisecond()], |row| {
+        Ok(QueueTaskCounts {
+            queue: row.get(0)?,
+            backlog: row.get(1)?,
+            in_flight: row.get(2)?,
+            scheduled: row.get(3)?,
+        })
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -393,4 +436,75 @@ fn buffered_signals(conn: &Connection, id: &str) -> SqliteResult<Vec<BufferedSig
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+    use rusqlite::Connection;
+
+    use super::{QUEUE_TASK_COUNTS_SQL, QueueTaskCounts, queue_task_counts};
+    use crate::schema::SCHEMA;
+
+    /// Add one task of `queue` in `state`, due at `run_at`.
+    fn task(conn: &Connection, id: &str, queue: &str, state: &str, run_at: i64) {
+        conn.execute(
+            "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+             state, attempt, run_at, seq, scheduled_at) \
+             VALUES (?1, 'e1', ?1, 'act', 'null', ?2, ?3, 0, ?4, \
+                     (SELECT coalesce(max(seq), 0) + 1 FROM harvest_tasks), ?4)",
+            rusqlite::params![id, queue, state, run_at],
+        )
+        .unwrap();
+    }
+
+    /// The counts split the live tasks of each queue as Postgres does. A
+    /// `DONE` task counts nowhere, and a queue with no live task has no row.
+    #[test]
+    fn the_counts_split_the_live_tasks_of_each_queue() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let now = Timestamp::from_millisecond(10_000).unwrap();
+        task(&conn, "a1", "a", "PENDING", 10_000);
+        task(&conn, "a2", "a", "PENDING", 20_000);
+        task(&conn, "a3", "a", "RUNNING", 0);
+        task(&conn, "b1", "b", "RUNNING", 0);
+        task(&conn, "c1", "c", "DONE", 0);
+        assert_eq!(
+            queue_task_counts(&conn, now).unwrap(),
+            [
+                QueueTaskCounts {
+                    queue: "a".into(),
+                    backlog: 1,
+                    in_flight: 1,
+                    scheduled: 1,
+                },
+                QueueTaskCounts {
+                    queue: "b".into(),
+                    backlog: 0,
+                    in_flight: 1,
+                    scheduled: 0,
+                },
+            ]
+        );
+    }
+
+    /// The count walks the index of the live tasks. A scan of the table
+    /// would read every `DONE` task that retention has not removed yet.
+    #[test]
+    fn the_counts_read_the_live_index_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {QUEUE_TASK_COUNTS_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = statement
+            .query_map([0], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("idx_harvest_tasks_live_queue"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
 }

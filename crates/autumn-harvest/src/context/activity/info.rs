@@ -601,9 +601,10 @@ impl ActivityContext {
 
     /// Whether the backend stores a run tenant for [`run_tenant`](Self::run_tenant).
     ///
-    /// It is `false` on an embedded backend, such as `autumn-harvest-sqlite`.
-    /// There `run_tenant` always reads `None`, so a caller can use a tenant
-    /// that the input declares.
+    /// It is `false` on an embedded backend that keeps no run tenant. There
+    /// `run_tenant` always reads `None`, so a caller can use a tenant that the
+    /// input declares. `autumn-harvest-sqlite` keeps the tenant, so it is
+    /// `true` for each activity that a claim runs there.
     #[must_use]
     pub const fn keeps_run_tenant(&self) -> bool {
         self.keeps_run_tenant
@@ -614,7 +615,8 @@ impl ActivityContext {
     ///
     /// The value comes from `harvest_workflow_executions.tenant` (issue #1977).
     /// Each call runs one query. History does not record the value, so replay
-    /// never depends on it.
+    /// never depends on it. An embedded backend reads the value at claim, so
+    /// the call sends no query there.
     ///
     /// Returns `Ok(None)` for a run with no tenant. It also returns `Ok(None)`
     /// for a test context and for a build without the `db` feature.
@@ -659,7 +661,7 @@ impl ActivityContext {
                 HarvestError::Database(format!("execution {} is not on this shard", txn.exec_id))
             });
         }
-        Ok(None)
+        Ok(self.embedded_run_tenant.clone())
     }
 }
 

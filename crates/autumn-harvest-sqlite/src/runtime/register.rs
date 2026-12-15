@@ -407,6 +407,31 @@ impl SqliteRuntime {
         self.write_ledger.as_ref()
     }
 
+    /// Set the cost hold of this worker (autumn#1720). `None` turns it off.
+    ///
+    /// While the signal of the hold is high, a claim skips each task of a
+    /// held activity type, as on Postgres. The task stays `PENDING`. It
+    /// spends no attempt and takes no concurrency slot. The next claim after
+    /// the signal falls takes it. Each claim reads the signal once.
+    ///
+    /// The hold does not stop a start or close deadline. A task past one
+    /// times out. A local activity runs inline in its workflow task, so the
+    /// hold never defers it. The plugin build refuses a hold that names one.
+    ///
+    /// Each change of the hold sets the `harvest_cost_hold` gauge on the
+    /// recorder of [`set_metrics`](Self::set_metrics). A held task wakes a
+    /// host at the recheck time of the hold. See
+    /// [`next_wake_at`](Self::next_wake_at).
+    pub fn set_cost_hold(&mut self, hold: Option<autumn_harvest::cost_hold::CostHold>) {
+        self.cost_hold = hold.map(|hold| hold.with_metrics(std::sync::Arc::clone(&self.metrics)));
+    }
+
+    /// The cost hold of this worker, if one is set.
+    #[must_use]
+    pub const fn cost_hold(&self) -> Option<&autumn_harvest::cost_hold::CostHold> {
+        self.cost_hold.as_ref()
+    }
+
     /// Set the time limit for one update handler. The default is 5 seconds.
     /// A deterministic-test seam only, as [`set_clock`](Self::set_clock) is.
     #[doc(hidden)]

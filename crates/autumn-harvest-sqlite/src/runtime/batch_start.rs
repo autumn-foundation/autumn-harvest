@@ -21,18 +21,19 @@
 use autumn_harvest::batch_start::{
     BatchStartItem, BatchStartItemResult, BatchStartItemStatus, DEFAULT_BATCH_START_MAX_ITEMS,
 };
+use autumn_harvest::payload_depth::nests_past_cap;
 use autumn_harvest::{ExecutionId, HarvestError, WorkflowIdReusePolicy};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::batch;
 use crate::error::{SqliteError, SqliteResult};
 use crate::store::RunConfig;
 
 use super::SqliteRuntime;
 use super::admission::Admission;
+use super::checks::too_deep;
 use super::outcome::{StartOptions, StartOutcome};
 use super::run_rows::RunFields;
 use super::spec::WorkflowPolicy;
@@ -148,9 +149,11 @@ fn start_item_in_tx(
             fields: RunFields {
                 memo: None,
                 search_attrs: (!attrs.is_empty()).then_some(attrs),
+                tenant: None,
             },
             input_check: None,
             admission: policy.map(|p| &p.admission),
+            gated: true,
         },
     )?;
     if outcome.created {
@@ -161,7 +164,12 @@ fn start_item_in_tx(
             };
             return Err(SqliteError::InvalidBatch(refusal.to_string()));
         }
-        batch::stamp_batch_source(tx, outcome.exec_id)?;
+        crate::store::stamp_start_source(
+            tx,
+            outcome.exec_id,
+            autumn_harvest::types::StartSource::Batch.as_str(),
+            None,
+        )?;
     }
     Ok(outcome)
 }
@@ -245,6 +253,17 @@ impl SqliteRuntime {
     /// The Postgres pre-validation of one item, in memory. Returns the
     /// reason of a rejection.
     fn pre_validate(&self, item: &BatchStartItem, atomic: bool) -> Option<String> {
+        // The start clones and checks each payload by recursion. So a payload
+        // past the depth cap is refused before any other check.
+        let deep = [
+            ("workflow_input", item.input.as_ref()),
+            ("search_attribute", item.search_attributes.as_ref()),
+        ]
+        .into_iter()
+        .find(|(_, payload)| payload.is_some_and(nests_past_cap));
+        if let Some((kind, _)) = deep {
+            return Some(too_deep(kind).to_string());
+        }
         let name = &item.workflow_name;
         let input = item.input.as_ref().unwrap_or(&Value::Null);
         let admission = self.workflow_policies.get(name).map(|p| &p.admission);
@@ -310,7 +329,12 @@ impl SqliteRuntime {
             return match self.admit_batch_start(name, input.clone(), options)? {
                 Admission::Started(outcome) => {
                     if outcome.created {
-                        batch::stamp_batch_source(&self.conn, outcome.exec_id)?;
+                        crate::store::stamp_start_source(
+                            &self.conn,
+                            outcome.exec_id,
+                            autumn_harvest::types::StartSource::Batch.as_str(),
+                            None,
+                        )?;
                     }
                     Ok(ItemOutcome::Started(outcome))
                 }

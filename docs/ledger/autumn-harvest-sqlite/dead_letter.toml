@@ -1,0 +1,89 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/dead_letter.rs`. See `docs/ledger/README.md`.
+
+["aggregate_rows"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_dead_letters", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["count"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["delete"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["delete_many"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["get"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["id_text_rows"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_dead_letters", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["list"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["redrive_run"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["reopen_failed"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["workflow_names"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
+
+["write_for_run"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_dead_letters", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"

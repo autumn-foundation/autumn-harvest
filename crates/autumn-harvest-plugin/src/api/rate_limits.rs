@@ -137,9 +137,9 @@ fn build_rate_limit_bucket_view(
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct SetRateLimitRequest {
-    refill_rate: f64,
-    burst: f64,
+pub struct SetRateLimitRequest {
+    pub refill_rate: f64,
+    pub burst: f64,
 }
 
 pub(super) async fn set_rate_limit(
@@ -256,7 +256,7 @@ pub(super) async fn set_rate_limit(
 /// durable change. It must not exceed [`queue::MAX_PACING_OVERRIDE_TTL_SECS`].
 /// That server-side ceiling stops a forgotten override from silently outliving
 /// the incident it was meant to mitigate.
-pub(super) fn pacing_override_expiry(ttl_secs: u64) -> Result<jiff::Timestamp, AutumnError> {
+pub fn pacing_override_expiry(ttl_secs: u64) -> Result<jiff::Timestamp, AutumnError> {
     if ttl_secs == 0 {
         return Err(AutumnError::bad_request_msg(
             "ttl_secs must be greater than zero",
@@ -345,7 +345,7 @@ impl PacingOverrideResponse {
 /// This is purely additive on top of the raw `RateLimitBucket` shape; nothing is renamed or
 /// removed.
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct RateLimitBucketView {
+pub struct RateLimitBucketView {
     key: String,
     refill_rate: f64,
     burst: f64,
@@ -497,10 +497,10 @@ pub(super) fn pacing_override_clear_sql() -> String {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RateLimitPacingOverrideRequest {
-    refill_rate: Option<f64>,
-    burst: Option<f64>,
-    ttl_secs: u64,
+pub struct RateLimitPacingOverrideRequest {
+    pub refill_rate: Option<f64>,
+    pub burst: Option<f64>,
+    pub ttl_secs: u64,
 }
 
 /// `POST /admin/rate-limits/{activity_name}/override` — set (or replace) a TTL'd runtime pacing

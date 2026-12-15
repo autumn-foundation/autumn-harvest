@@ -474,7 +474,6 @@ pub mod payload_codec;
 /// #2224, #2225).
 pub mod payload_depth;
 /// Sweep of payload blobs that no execution references (issue #2123).
-#[cfg(feature = "db")]
 pub mod payload_orphans;
 pub mod payload_store;
 /// The connection transport a DSN's `sslmode` selects, with TLS through
@@ -530,6 +529,9 @@ pub mod replay;
 pub mod replay_sample;
 /// Cross-region DR fencing and replication-lag measurement (issue #954).
 pub mod replication;
+/// Pure rules of an operator rerun: the source gates and their texts. Every
+/// backend shares them.
+pub mod rerun_plan;
 #[cfg(feature = "db")]
 pub mod reset;
 /// Pure planners of a workflow reset: the wire types and the boundary rules.
@@ -587,6 +589,8 @@ pub mod tx_retry;
 
 /// The keys of the dynamic rate-limit buckets. Each backend builds them.
 pub mod rate_bucket_key;
+/// The pure pacing rules of a token bucket. Each backend applies them.
+pub mod rate_pacing;
 /// `cfg(shuttle)` async-primitive shim (tokio under normal builds).
 ///
 /// Only the modules that opt into Shuttle model checking use it. See
@@ -631,6 +635,8 @@ pub mod time;
 pub mod timeline;
 #[cfg(any(test, feature = "testing"))]
 pub mod trace_export;
+/// The triage patch and its merge rule (issue #759). Shared by both backends.
+pub mod triage_patch;
 pub mod types;
 pub mod update;
 /// Pre-deploy upgrade verdict for each in-flight run (issue #1995).
@@ -655,6 +661,8 @@ pub mod webhook_trigger;
 #[cfg(feature = "db")]
 #[doc(hidden)]
 pub mod dlq;
+/// The pure dead-letter model that both backends share.
+pub mod dlq_model;
 /// Automatic load shedding driven by backlog age (issue #1794).
 pub mod load_shed;
 #[cfg(feature = "db")]
@@ -810,14 +818,14 @@ pub use execution::{
     ORIGIN_SCHEDULED, PausedWorkflowExecution, RETRY_CHAIN_MAX_DEPTH, RETRY_CHAIN_MAX_REDRIVES,
     ResolvedRun, ResumedWorkflowExecution, ScheduleRunQuery, ScheduleRunRow, ScheduleRunStateCount,
     SignalWithStartOutcome, SignalWithStartParams, StartWorkflowParams, StartedWorkflowExecution,
-    TriageFieldChange, TriageOutcome, TriagePatch, UpdateWithStartOutcome, UpdateWithStartParams,
-    WorkflowCountDimension, WorkflowCountQuery, WorkflowCountRow, WorkflowTypeNonTerminalCount,
-    annotate_workflow_execution, auto_resume_expired_pauses, cancel_live_attempt,
-    cancel_workflow_execution, count_workflow_executions_grouped, list_schedule_runs,
-    non_terminal_counts_by_workflow_name, pause_live_attempt, pause_workflow_execution,
-    redrive_target, resolve_execution_id_by_workflow_id, resolve_live_attempt,
-    resolve_live_attempt_id, resume_live_attempt, resume_workflow_execution,
-    schedule_run_state_summary, select_resolved_run, signal_with_start_workflow_execution,
+    UpdateWithStartOutcome, UpdateWithStartParams, WorkflowCountDimension, WorkflowCountQuery,
+    WorkflowCountRow, WorkflowTypeNonTerminalCount, annotate_workflow_execution,
+    auto_resume_expired_pauses, cancel_live_attempt, cancel_workflow_execution,
+    count_workflow_executions_grouped, list_schedule_runs, non_terminal_counts_by_workflow_name,
+    pause_live_attempt, pause_workflow_execution, redrive_target,
+    resolve_execution_id_by_workflow_id, resolve_live_attempt, resolve_live_attempt_id,
+    resume_live_attempt, resume_workflow_execution, schedule_run_state_summary,
+    select_resolved_run, signal_with_start_workflow_execution,
     signal_with_start_workflow_execution_with_metrics,
     signal_with_start_workflow_execution_with_metrics_and_codecs, start_or_load_workflow_execution,
     start_or_load_workflow_execution_idempotent,
@@ -963,6 +971,7 @@ pub use timeline::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use trace_export::export_chrome_trace;
+pub use triage_patch::{TriageFieldChange, TriageOutcome, TriagePatch};
 pub use types::{
     ActivityExecId, BuildId, DeploymentName, ExecutionId, ExternalActivityToken, ExternalAwaitId,
     ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy, Priority, SessionId,
@@ -1024,8 +1033,7 @@ pub use diesel;
 #[cfg(feature = "db")]
 pub use diesel_async;
 
-#[cfg(feature = "db")]
-pub use dlq::parse_instant;
+pub use dlq_model::parse_instant;
 
 #[cfg(feature = "db")]
 pub use queue::{ConcurrencyKeyStats, QueueScalingSignal, QueueTaskCounts, queue_task_counts};

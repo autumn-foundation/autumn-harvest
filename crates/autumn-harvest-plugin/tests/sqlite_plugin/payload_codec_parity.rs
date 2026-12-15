@@ -1,0 +1,384 @@
+//! Read-path payload decode on the SQLite plugin.
+//!
+//! Each test mirrors a test of the Postgres `read_path_decode_integration.rs`.
+//! The envelopes come from the engine. The identity codec wraps a payload
+//! that has the shape of a codec envelope, so the stored row holds an
+//! identity envelope. Another test reads a file that an embedder wrote with
+//! a codec that the plugin does not have.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
+use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest_plugin::HarvestPlugin;
+use autumn_harvest_plugin::sqlite::HarvestSqlite;
+use autumn_web::test::{TestApp, TestClient};
+use serde_json::{Value, json};
+
+/// Returns its input.
+#[workflow]
+async fn mirror(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// A payload of the app that has the shape of a codec envelope. The
+/// identity codec stores it in an identity envelope.
+fn lookalike() -> Value {
+    json!({
+        "_harvest_codec_envelope": 1,
+        "codec_id": "plain-vendor",
+        "data": "cGxhaW4=",
+    })
+}
+
+const DECODE_OP: &str = "payload.decode_read";
+
+fn plugin(harvest_file: &Path) -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![mirror])
+        .sqlite_path(harvest_file)
+        .api("/harvest")
+}
+
+fn app(dir: &Path, profile: &str, plugin: HarvestPlugin) -> TestClient {
+    TestApp::new()
+        .config(super::config(dir))
+        .profile(profile)
+        .plugin(plugin)
+        .build()
+}
+
+fn harvest_file(dir: &Path) -> std::path::PathBuf {
+    dir.join("harvest.db")
+}
+
+/// One answer: the status and the JSON body.
+#[derive(Debug)]
+struct Answer {
+    status: u16,
+    body: Value,
+}
+
+async fn get(client: &TestClient, path: &str) -> Answer {
+    let response = client.get(&format!("/harvest{path}")).send().await;
+    Answer {
+        status: response.status.as_u16(),
+        body: serde_json::from_slice(&response.body).unwrap_or(Value::Null),
+    }
+}
+
+/// Start `mirror` with `input`, wait for `COMPLETED` and return the id.
+///
+/// The wait reads the handle, not a route, so it writes no audit row.
+async fn completed(client: &TestClient, input: &Value) -> String {
+    let response = client
+        .post("/harvest/workflows/mirror/start")
+        .json(&json!({ "input": input }))
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 201);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    let exec = body["execution_id"].as_str().unwrap().to_owned();
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let described = handle.describe(exec.parse().unwrap()).await.unwrap();
+        if described.summary.state.value().map(String::as_str) == Some("COMPLETED") {
+            return exec;
+        }
+        assert!(Instant::now() < deadline, "timed out: {described:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The `payload.decode_read` audit rows of `exec`, oldest first.
+async fn decode_audit_rows(client: &TestClient, exec: &str) -> Vec<Value> {
+    let rows = get(client, &format!("/admin/audit?operation={DECODE_OP}")).await;
+    assert_eq!(rows.status, 200, "{rows:?}");
+    let mut rows: Vec<Value> = rows
+        .body
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row["target_id"] == exec)
+        .collect();
+    rows.reverse();
+    rows
+}
+
+/// The stored identity envelope of [`lookalike`].
+fn assert_stored_envelope(value: &Value) {
+    let envelope = &value["_harvest_codec_envelope"];
+    assert_eq!(envelope["codec_id"], json!("identity"), "{value}");
+    assert!(envelope["data"].is_string(), "{value}");
+}
+
+async fn assert_replays(client: &TestClient, exec: &str) {
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let events = handle.history(exec.parse().unwrap()).await.unwrap();
+    let report = WorkflowReplayer::new()
+        .register(vec![mirror_info()])
+        .replay_from_events(events)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+/// Run `mirror` to its end in an embedder runtime that writes with
+/// `codecs`. The runtime closes before the plugin opens the file.
+async fn embedder_run(file: &Path, codecs: PayloadCodecs, input: Value) -> String {
+    let mut runtime = autumn_harvest_sqlite::SqliteRuntime::open(file).unwrap();
+    runtime.set_payload_codecs(codecs).unwrap();
+    runtime.register_workflow(&mirror_info());
+    let exec = runtime.start_workflow("mirror", input).unwrap();
+    runtime.run_until_blocked(exec).await.unwrap();
+    exec.to_string()
+}
+
+// ── Flag off ────────────────────────────────────────────────────────────────
+
+/// AC1: with the flag off, each read carries the stored envelope and
+/// writes no audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_carry_the_stored_envelopes_when_the_flag_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev", plugin(&harvest_file(dir.path())));
+    let exec = completed(&client, &lookalike()).await;
+
+    let described = get(&client, &format!("/workflows/{exec}")).await;
+    assert_eq!(described.status, 200, "{described:?}");
+    assert_stored_envelope(&described.body["history"][0]["data"]["input"]);
+    let history = get(&client, &format!("/workflows/{exec}/history")).await;
+    assert_stored_envelope(&history.body["events"][0]["data"]["input"]);
+    let export = get(&client, &format!("/workflows/{exec}/history/export")).await;
+    assert_eq!(export.status, 200, "{export:?}");
+    assert!(
+        !export.body.to_string().contains("plain-vendor"),
+        "{export:?}"
+    );
+    assert_eq!(decode_audit_rows(&client, &exec).await, Vec::<Value>::new());
+    assert_replays(&client, &exec).await;
+}
+
+// ── Flag on ─────────────────────────────────────────────────────────────────
+
+/// AC4: describe and the history page decode for an admin. Each request
+/// that decodes writes one audit row with no payload in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_and_history_pages_emit_decoded_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path())).decode_payloads_on_read(),
+    );
+    let exec = completed(&client, &lookalike()).await;
+
+    let described = get(&client, &format!("/workflows/{exec}")).await;
+    assert_eq!(described.status, 200, "{described:?}");
+    assert_eq!(described.body["history"][0]["data"]["input"], lookalike());
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["route_or_command"], "GET /workflows/{id}");
+
+    let history = get(&client, &format!("/workflows/{exec}/history")).await;
+    assert_eq!(history.status, 200, "{history:?}");
+    assert_eq!(history.body["events"][0]["data"]["input"], lookalike());
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1]["route_or_command"], "GET /workflows/{id}/history");
+    for row in &rows {
+        assert!(!row.to_string().contains("plain-vendor"), "{row}");
+        assert_eq!(row["status"], "succeeded", "{row}");
+    }
+    assert_replays(&client, &exec).await;
+}
+
+/// AC3: the export decodes under `payload_policy=full` and writes one audit
+/// row. A redacted export never decodes and writes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_export_decodes_under_full_and_skips_under_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path())).decode_payloads_on_read(),
+    );
+    let exec = completed(&client, &lookalike()).await;
+
+    let redacted = get(
+        &client,
+        &format!("/workflows/{exec}/history/export?payload_policy=redacted"),
+    )
+    .await;
+    assert_eq!(redacted.status, 200, "{redacted:?}");
+    assert!(!redacted.body.to_string().contains("plain-vendor"));
+    assert_eq!(decode_audit_rows(&client, &exec).await, Vec::<Value>::new());
+
+    let full = get(
+        &client,
+        &format!("/workflows/{exec}/history/export?payload_policy=full"),
+    )
+    .await;
+    assert_eq!(full.status, 200, "{full:?}");
+    assert!(full.body.to_string().contains("plain-vendor"), "{full:?}");
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0]["route_or_command"],
+        "GET /workflows/{id}/history/export"
+    );
+}
+
+/// A read that meets no envelope writes no audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_audit_row_when_no_envelopes_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path())).decode_payloads_on_read(),
+    );
+    let exec = completed(&client, &json!({ "n": 1 })).await;
+    assert_eq!(
+        get(&client, &format!("/workflows/{exec}")).await.status,
+        200
+    );
+    let history = get(&client, &format!("/workflows/{exec}/history")).await;
+    assert_eq!(
+        history.body["events"][0]["data"]["input"],
+        json!({ "n": 1 })
+    );
+    assert_eq!(decode_audit_rows(&client, &exec).await, Vec::<Value>::new());
+}
+
+/// A caller that is not an admin gets the stored envelope on an ungated
+/// route, even with the flag on.
+#[tokio::test(flavor = "multi_thread")]
+async fn non_admin_request_on_ungated_route_receives_encoded_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = harvest_file(dir.path());
+    let exec = embedder_run(&file, PayloadCodecs::default(), lookalike()).await;
+    let client = app(dir.path(), "test", plugin(&file).decode_payloads_on_read());
+    let described = get(&client, &format!("/workflows/{exec}")).await;
+    assert_eq!(described.status, 200, "{described:?}");
+    assert_stored_envelope(&described.body["history"][0]["data"]["input"]);
+    let history = get(&client, &format!("/workflows/{exec}/history")).await;
+    assert_stored_envelope(&history.body["events"][0]["data"]["input"]);
+}
+
+// ── A codec that the plugin does not have ───────────────────────────────────
+
+/// Byte-reversal "encryption", as in the Postgres read-path tests.
+#[derive(Debug)]
+struct ReverseCodec;
+
+impl PayloadCodec for ReverseCodec {
+    fn codec_id(&self) -> &'static str {
+        "reverse"
+    }
+
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = raw.to_vec();
+        bytes.reverse();
+        Ok(bytes)
+    }
+
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = encoded.to_vec();
+        bytes.reverse();
+        Ok(bytes)
+    }
+}
+
+/// A bad envelope degrades to a marker for its field. The read still
+/// answers `200`, and it writes its audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_envelope_degrades_per_field_response_still_200_with_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = harvest_file(dir.path());
+    let mut codecs = PayloadCodecs::default();
+    codecs.set_default(Arc::new(ReverseCodec));
+    let exec = embedder_run(&file, codecs, json!({ "secret": "plain-hunter2" })).await;
+    let client = app(dir.path(), "dev", plugin(&file).decode_payloads_on_read());
+    let described = get(&client, &format!("/workflows/{exec}")).await;
+    assert_eq!(described.status, 200, "{described:?}");
+    let input = &described.body["history"][0]["data"]["input"];
+    assert_eq!(
+        input["_harvest_undecodable"]["codec_id"],
+        json!("reverse"),
+        "{input}"
+    );
+    // The run columns hold plain values on this backend. The history holds
+    // the envelopes.
+    let history = described.body["history"].to_string();
+    assert!(!history.contains("plain-hunter2"), "{history}");
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+}
+
+// ── Replay diagnosis ────────────────────────────────────────────────────────
+
+async fn post_diagnosis(client: &TestClient, exec: &str) -> Answer {
+    let response = client
+        .post(&format!("/harvest/workflows/{exec}/replay-diagnosis"))
+        .send()
+        .await;
+    Answer {
+        status: response.status.as_u16(),
+        body: serde_json::from_slice(&response.body).unwrap_or(Value::Null),
+    }
+}
+
+/// With the flag on, the diagnosis decodes the history as a drive does,
+/// replays it clean and writes one audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diagnosis_with_the_flag_on_decodes_and_writes_an_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(
+        dir.path(),
+        "dev",
+        plugin(&harvest_file(dir.path())).decode_payloads_on_read(),
+    );
+    let exec = completed(&client, &lookalike()).await;
+    let diagnosis = post_diagnosis(&client, &exec).await;
+    assert_eq!(diagnosis.status, 200, "{diagnosis:?}");
+    assert_eq!(diagnosis.body["diagnosis"], "clean", "{diagnosis:?}");
+    let rows = decode_audit_rows(&client, &exec).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0]["route_or_command"],
+        "POST /workflows/{id}/replay-diagnosis"
+    );
+}
+
+/// With the flag off, a history under a codec that the identity codec
+/// cannot read is the Postgres `410`. It writes no audit row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diagnosis_with_the_flag_off_is_an_honest_410_on_an_encoded_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = harvest_file(dir.path());
+    let mut codecs = PayloadCodecs::default();
+    codecs.set_default(Arc::new(ReverseCodec));
+    let exec = embedder_run(&file, codecs, json!({ "secret": "plain-hunter2" })).await;
+    let client = app(dir.path(), "dev", plugin(&file));
+    let diagnosis = post_diagnosis(&client, &exec).await;
+    assert_eq!(diagnosis.status, 410, "{diagnosis:?}");
+    assert!(
+        !diagnosis.body.to_string().contains("plain-hunter2"),
+        "{diagnosis:?}"
+    );
+    assert_eq!(decode_audit_rows(&client, &exec).await, Vec::<Value>::new());
+}

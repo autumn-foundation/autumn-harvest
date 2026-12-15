@@ -15,6 +15,7 @@ use autumn_harvest::executor::{
     QueryReplayOutcome, TerminalQueryDecision, classify_terminal_query, drive_query_replay_async,
     history_reached_terminal_seal,
 };
+use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::{
     ExecutionId, HarvestError, QueryHandlerInfo, WorkflowCommand, WorkflowEvent, WorkflowHandlerFn,
     WorkflowHistoryPolicy,
@@ -48,13 +49,64 @@ pub struct ReplayInput {
 }
 
 impl ReplayInput {
-    /// Read the rows of `exec`.
+    /// Read the rows of `exec`, decoded under the default payload codecs.
+    ///
+    /// The connection needs no codec function, so an embedder can open its
+    /// own. The Postgres `load_history` uses the same default codecs.
     ///
     /// # Errors
     ///
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
-    /// a persistence error if a row cannot be read.
+    /// a persistence error if a row cannot be read or decoded.
     pub fn load(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
+        Self::load_with_codecs(conn, exec, &PayloadCodecs::default())
+    }
+
+    /// Read the rows of `exec`, decoded under `codecs`.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    pub fn load_with_codecs(
+        conn: &Connection,
+        exec: ExecutionId,
+        codecs: &PayloadCodecs,
+    ) -> SqliteResult<Self> {
+        Self::load_with(conn, exec, |conn, exec| {
+            store::load_history_with_codecs(conn, exec, codecs)
+        })
+    }
+
+    /// Read the rows of `exec`, decoded by the codec function of `conn`.
+    ///
+    /// A runtime and a reader put their codecs on their own connection.
+    pub(crate) fn load_installed(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
+        Self::load_with(conn, exec, store::load_history)
+    }
+
+    /// Read the rows of `exec`, with the history as the store holds it.
+    ///
+    /// A codec envelope stays an envelope. A history export reads this
+    /// form, so it decodes a payload only under its own gate.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`](Self::load).
+    pub fn load_stored(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
+        Self::load_with(conn, exec, |conn, exec| {
+            Ok(crate::operator::timed_history(conn, exec)?
+                .into_iter()
+                .map(|timed| timed.event)
+                .collect())
+        })
+    }
+
+    /// Read the rows of `exec`, with the history that `history` reads.
+    fn load_with(
+        conn: &Connection,
+        exec: ExecutionId,
+        history: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Vec<WorkflowEvent>>,
+    ) -> SqliteResult<Self> {
         // The state read goes first. It is the read that rejects an unknown id.
         let state = store::execution_state(conn, exec)?;
         let terminal = autumn_harvest::erase::is_terminal_state(&state);
@@ -67,7 +119,7 @@ impl ReplayInput {
         };
         Ok(Self {
             exec,
-            history: store::load_history(conn, exec)?,
+            history: history(conn, exec)?,
             input: store::execution_input(conn, exec)?,
             workflow_name: store::workflow_name_of(conn, exec)?,
             workflow_id: store::workflow_id_of(conn, exec)?,
@@ -171,7 +223,7 @@ impl QueryReplay {
         shared_state: SharedState,
         exec: ExecutionId,
     ) -> SqliteResult<Self> {
-        let rows = ReplayInput::load(conn, exec)?;
+        let rows = ReplayInput::load_installed(conn, exec)?;
         let handler = *workflows
             .get(&rows.workflow_name)
             .ok_or_else(|| SqliteError::UnknownWorkflow(rows.workflow_name.clone()))?;
@@ -197,6 +249,38 @@ impl QueryReplay {
     /// [`SqliteError::QueryUnavailable`].
     pub async fn run(self, name: String, args: Value, timeout: Duration) -> SqliteResult<Value> {
         let exec = self.rows.exec;
+        let (ctx, name) = self.replay(name, timeout).await?;
+        // The core does not catch a panic in an imperative handler. Catch it
+        // here, so the panic does not reach the caller.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.execute_query_with_args(&name, args)
+        }));
+        handler_result(exec, name, result)
+    }
+
+    /// Replay the run to its frontier, then list the names of its query
+    /// handlers, sorted. The list holds the imperative and the declarative
+    /// handlers, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns the replay refusals of [`run`](Self::run). Each one names the
+    /// query `history replay`, as the Postgres hydrate does.
+    pub async fn names(self, timeout: Duration) -> SqliteResult<Vec<String>> {
+        let (ctx, _) = self.replay("history replay".to_string(), timeout).await?;
+        let mut names = ctx.list_query_names();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Replay the run to its frontier for the query `name`, and refuse a
+    /// replay that cannot serve it.
+    async fn replay(
+        self,
+        name: String,
+        timeout: Duration,
+    ) -> SqliteResult<(WorkflowContext, String)> {
+        let exec = self.rows.exec;
         let terminal = self.rows.terminal;
         let sealed = terminal && history_reached_terminal_seal(&self.rows.history);
         let (ctx, input) = self
@@ -217,13 +301,7 @@ impl QueryReplay {
         if let Some(refusal) = refusal {
             return Err(refusal.into_error(exec, name, timeout));
         }
-
-        // The core does not catch a panic in an imperative handler. Catch it
-        // here, so the panic does not reach the caller.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ctx.execute_query_with_args(&name, args)
-        }));
-        handler_result(exec, name, result)
+        Ok((ctx, name))
     }
 }
 

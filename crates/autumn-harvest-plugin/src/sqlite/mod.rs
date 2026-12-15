@@ -29,16 +29,23 @@
 //! build or the boot, and names the issue that ports it. A silent no-op would
 //! let an app believe a protection or a feature is on.
 
+mod activities;
+mod admin_reads;
 mod admission;
 pub mod agent;
 mod answers;
 mod api;
 mod batch;
 mod calendars;
+mod circuits;
 pub(crate) mod dags;
+mod decode;
 mod driver;
 mod fleet;
+mod fork_rerun;
+mod gates;
 mod handle;
+mod handlers;
 mod ledger;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
@@ -47,22 +54,30 @@ mod outbox;
 #[cfg(test)]
 mod parity;
 mod pause;
+mod payload_scope;
+mod queue_metrics;
+mod rate_limits;
 mod reads;
 mod replica;
 mod reset;
+mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
+mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
 mod ui;
+mod version_reads;
 mod wake;
+mod write_audit;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use autumn_harvest::builder::HarvestBuilder;
+use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_web::AppState;
 use autumn_web::app::AppBuilder;
 use autumn_web::error::AutumnError;
@@ -74,6 +89,7 @@ pub use handle::{HarvestSqlite, HarvestSqliteError};
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
+pub(crate) use run_tenants::RunTenants;
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
@@ -88,16 +104,27 @@ use crate::api::HarvestApiState;
 use crate::config::{HarvestMode, HarvestRuntimeConfig, HarvestSqliteConfig};
 use crate::mcp_unserved::warn_for_builder;
 use driver::{Driver, Registry, Retention};
+use payload_scope::FleetRefScope;
 
 /// The epic that tracks every surface this slice does not port.
 pub(crate) const EPIC_ISSUE: u32 = 2466;
 
 /// The plugin settings the SQLite path reads.
+#[cfg_attr(
+    feature = "metrics",
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "each flag is one plugin option"
+    )
+)]
 pub(crate) struct SqliteParts {
     pub builder: HarvestBuilder,
     pub api_path: Option<String>,
     pub api_middleware: Option<crate::plugin::ApiMiddlewareFn>,
     pub allow_unauthenticated_mutations: bool,
+    /// `HarvestPlugin::decode_payloads_on_read`. It opts the admin reads
+    /// into payload decode, as on Postgres.
+    pub decode_payloads_on_read: bool,
     /// The Harvest file that the app chose with `HarvestPlugin::sqlite_path`.
     pub path: Option<PathBuf>,
     /// One Harvest per open fleet tenant (issue #2472).
@@ -119,8 +146,43 @@ pub(crate) struct SqliteParts {
     /// The OIDC login (issue #2469).
     #[cfg(feature = "oidc")]
     pub oidc: Option<crate::oidc::OidcLogin>,
+    /// `HarvestPlugin::with_metrics_scrape`. The build then serves the
+    /// engine samples on `/actuator/prometheus`, as on Postgres.
+    #[cfg(feature = "metrics")]
+    pub metrics_scrape: bool,
+    /// `HarvestPlugin::cost_deferrable_activities`. The start reads the
+    /// cost signal of the app state for it, as on Postgres.
+    pub cost_deferral: crate::cost::CostDeferral,
+    /// `HarvestPlugin::agent_overlay_store`. The agent profile routes read
+    /// it, as on Postgres.
+    pub agent_overlay_store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
     /// Each option that was set but has no SQLite port: its name and issue.
     pub refused: Vec<(&'static str, u32)>,
+}
+
+/// The engine recorder of `HarvestPlugin::with_metrics_scrape`, or a
+/// no-op one when `scrape` is off.
+///
+/// One scrape recorder backs the engine and `/actuator/prometheus`, as on
+/// Postgres. It goes on the builder before the take, so the payload
+/// offloader records in it too.
+#[cfg(feature = "metrics")]
+fn scrape_recorder(
+    app: AppBuilder,
+    builder: &mut HarvestBuilder,
+    scrape: bool,
+) -> (AppBuilder, Arc<dyn MetricsRecorder>) {
+    if !scrape {
+        return (app, Arc::new(autumn_harvest::telemetry::NoOpMetrics));
+    }
+    let recorder = crate::metrics_scrape::HarvestMetricsRecorder::new();
+    *builder = std::mem::take(builder).telemetry(
+        autumn_harvest::telemetry::TelemetryConfig::builder()
+            .metrics(Arc::new(recorder.clone()))
+            .build(),
+    );
+    let app = app.metrics_source("harvest", Arc::new(recorder.clone()));
+    (app, Arc::new(recorder))
 }
 
 /// The state the startup hook fills and the shutdown hook drains.
@@ -194,11 +256,33 @@ struct StartParts {
     max_workflow_pause_duration: Duration,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
+    /// The worker configuration, for `GET /admin/config`.
+    worker_config: autumn_harvest::builder::WorkerConfig,
+    /// The resolved payload caps and usage limits, for `GET /admin/config`.
+    payload_caps: autumn_harvest::effective_config::PayloadCapsView,
+    /// The payload codecs of the builder.
+    codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// The payload store of the builder, behind its offloader.
+    payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The engine metrics recorder: the scrape recorder, or a no-op one.
+    metrics: Arc<dyn MetricsRecorder>,
+    /// `HarvestPlugin::cost_deferrable_activities`. The start resolves it
+    /// into the cost hold of the worker configuration.
+    cost_deferral: crate::cost::CostDeferral,
 }
 
 impl StartParts {
     /// Take the definitions and worker settings that the start needs.
-    fn take(builder: &mut HarvestBuilder) -> Self {
+    /// `metrics` is the engine recorder of each driver.
+    ///
+    /// Each tenant driver shares the one agent harness. So with a Harvest
+    /// `per_tenant`, its stores take the namespace of each tenant.
+    fn take(
+        builder: &mut HarvestBuilder,
+        metrics: Arc<dyn MetricsRecorder>,
+        cost_deferral: crate::cost::CostDeferral,
+        per_tenant: bool,
+    ) -> Self {
         Self {
             workflows: builder.workflow_infos().to_vec(),
             activities: builder.take_activities(),
@@ -206,7 +290,7 @@ impl StartParts {
             signals: builder.signal_handlers().to_vec(),
             queries: builder.query_handlers().to_vec(),
             log_policy: builder.workflow_log_policy(),
-            state: builder.take_state(),
+            state: fleet::scope_agent_stores(builder.take_state(), per_tenant),
             audit_retention_days: audit_retention_days(builder.retention_config()),
             schedules: builder.workflow_schedules().to_vec(),
             dags: builder.dag_infos().to_vec(),
@@ -214,8 +298,23 @@ impl StartParts {
             max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
             worker_labels: builder.worker_config().labels.clone(),
             max_workflow_pause_duration: builder.worker_config().max_workflow_pause_duration,
+            worker_config: builder.worker_config().clone(),
+            payload_caps: builder.payload_caps_view(),
+            codecs: builder.payload_codecs().clone(),
+            payload_offloader: builder.payload_offloader(),
+            metrics,
             write_ledger: builder.write_ledger_config(),
+            cost_deferral,
         }
+    }
+
+    /// The configuration that `GET /admin/config` reports, for a driver
+    /// that ticks every `tick`.
+    fn effective_config(
+        &self,
+        tick: Duration,
+    ) -> autumn_harvest::effective_config::EffectiveConfigView {
+        admin_reads::capture_config(&self.worker_config, self.payload_caps.clone(), tick)
     }
 }
 
@@ -233,6 +332,24 @@ fn validate_config() {
         .unwrap_or_else(|error| panic!("cannot load the Harvest SQLite configuration: {error}"));
 }
 
+/// Fail the build on a refused option, or on a cost hold that names a
+/// local activity, as `try_build` does on Postgres.
+fn refuse_build(
+    refused: &[(&'static str, u32)],
+    cost_deferral: &crate::cost::CostDeferral,
+    builder: &HarvestBuilder,
+) {
+    if let Some(message) = refusal_message(refused) {
+        panic!("{message}");
+    }
+    if let Err(message) = cost_deferral.check(
+        builder.worker_config().cost_hold.as_ref(),
+        builder.activity_infos(),
+    ) {
+        panic!("{message}");
+    }
+}
+
 /// Build the plugin on the SQLite backend.
 ///
 /// # Panics
@@ -246,6 +363,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         api_path,
         api_middleware,
         allow_unauthenticated_mutations,
+        decode_payloads_on_read,
         path: code_path,
         per_tenant,
         tenant_replica,
@@ -258,12 +376,14 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         connectors,
         #[cfg(feature = "oidc")]
         oidc,
+        #[cfg(feature = "metrics")]
+        metrics_scrape,
+        cost_deferral,
+        agent_overlay_store,
         refused,
     } = parts;
 
-    if let Some(message) = refusal_message(&refused) {
-        panic!("{message}");
-    }
+    refuse_build(&refused, &cost_deferral, &builder);
     validate_config();
 
     #[cfg(feature = "connectors")]
@@ -272,13 +392,22 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let app = app.config_section(crate::config::HARVEST_CONFIG_ROOT);
 
     warn_for_builder("sqlite", &builder, mcp_mounted!(mcp));
-    let start_parts = StartParts::take(&mut builder);
+    #[cfg(feature = "metrics")]
+    let (app, metrics) = scrape_recorder(app, &mut builder, metrics_scrape);
+    #[cfg(not(feature = "metrics"))]
+    let metrics: Arc<dyn MetricsRecorder> = Arc::new(autumn_harvest::telemetry::NoOpMetrics);
+    let start_parts = StartParts::take(&mut builder, metrics, cost_deferral, per_tenant);
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
     let boundary = api_middleware.is_some() || oidc.is_some();
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
+    // The read routes decode with the codecs of the runtime, as on Postgres.
+    // Both are in place before the server binds.
+    api_state.set_payload_codecs(start_parts.codecs.clone());
+    api_state.set_decode_payloads_on_read(decode_payloads_on_read);
+    api_state.set_agent_overlay_store(agent_overlay_store);
     // The roles of a login replace those of `with_roles`, as on Postgres.
     #[cfg(feature = "oidc")]
     let auth = crate::api::AdminAuthLayers {
@@ -289,6 +418,12 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         ..auth
     };
     let handles = Handles::default();
+    // The tenant binding layer reads the run tenant from the file of the
+    // verified tenant (issue #1977).
+    api_state.install_sqlite_run_tenants(RunTenants::new(
+        Arc::clone(&handles.control),
+        Arc::clone(&handles.fleet),
+    ));
 
     // The trigger routes are app-level routes, as on Postgres. Each one
     // reaches the handle through `api_state` (issue #2471).
@@ -341,6 +476,23 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     app.nest(&path, router.with_state(()))
 }
 
+/// Open a reader on `path` that decodes with the codecs of `registry`.
+///
+/// # Errors
+///
+/// Returns the open error, or the error of the codec install, as text.
+pub(crate) fn open_reader(
+    path: &std::path::Path,
+    registry: &Registry,
+) -> Result<autumn_harvest_sqlite::SqliteReader, String> {
+    autumn_harvest_sqlite::SqliteReader::open(path)
+        .and_then(|reader| {
+            reader.set_payload_codecs(registry.codecs.clone())?;
+            Ok(reader)
+        })
+        .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))
+}
+
 fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> HarvestApiState {
     let api_state = HarvestApiState::new();
     // MCP, webhook and connector starts go through the SQLite handle
@@ -348,8 +500,6 @@ fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> Ha
     api_state.set_sqlite_backend();
     api_state.set_allow_unauthenticated_mutations(allow_unauthenticated_mutations);
     api_state.set_admin_auth_boundary(boundary);
-    // The SQLite store keeps no run tenant, so tenant binding fails closed.
-    api_state.set_no_run_tenants();
     api_state
 }
 
@@ -366,7 +516,7 @@ fn lifecycle_hooks(
         let slot = Arc::clone(&startup_slot);
         let handles = startup_handles.clone();
         let api_state = startup_api_state.clone();
-        async move { start(&state, &slot, &handles, &api_state).await }
+        async move { Box::pin(start(&state, &slot, &handles, &api_state)).await }
     })
     .on_shutdown(move || {
         let slot = Arc::clone(&slot);
@@ -509,15 +659,22 @@ impl OptionCheck {
 }
 
 /// The checks of the options that live on the builder.
-pub(crate) fn builder_checks(builder: &HarvestBuilder) -> Vec<OptionCheck> {
-    let mut checks = retention_checks(builder.retention_config());
-    // The SQLite worker reads no cost hold, so a held type would run.
-    checks.push(OptionCheck::new(
-        "WorkerConfig::with_cost_hold",
-        2947,
-        builder.worker_config().cost_hold.is_some(),
-    ));
-    checks
+///
+/// No retention field is refused (issues #2471 and #1977). The driver
+/// honours `max_age_secs`, `overrides`, `tenant_overrides`, `dry_run`,
+/// `summary` and `tick_interval_secs`. The audit store honours
+/// `audit_retention_days`.
+///
+/// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
+/// of the builder after each pass, as the Postgres retention loop does.
+///
+/// The other retention fields tune Postgres machinery, such as partitions
+/// and the task-queue janitor. They change nothing here.
+///
+/// The driver honours `WorkerConfig::with_cost_hold` too (autumn#1720). The
+/// build checks its names, as `try_build` does.
+pub(crate) const fn builder_checks(_builder: &HarvestBuilder) -> Vec<OptionCheck> {
+    Vec::new()
 }
 
 /// The options set on the builder that have no SQLite port.
@@ -535,30 +692,6 @@ pub(crate) fn set_only(checks: Vec<OptionCheck>) -> Vec<(&'static str, u32)> {
         .collect()
 }
 
-/// The check of the one option that a Harvest per fleet tenant cannot
-/// honor.
-///
-/// Each tenant driver shares the one plugin state. The agent keys its
-/// memory, its workspace and its transcript by agent id, with no tenant. So
-/// two tenants with the same agent id would share that data.
-pub(crate) fn tenant_check(builder: &HarvestBuilder, per_tenant: bool) -> OptionCheck {
-    let agent = builder
-        .workflow_infos()
-        .iter()
-        .any(|info| info.name == autumn_harvest_agent::AGENT_WORKFLOW_NAME);
-    OptionCheck::new(
-        "HarvestPlugin::agent with sqlite_per_tenant",
-        2947,
-        per_tenant && agent,
-    )
-}
-
-/// The options that a Harvest per fleet tenant cannot honor.
-#[cfg(test)]
-fn tenant_refusals(builder: &HarvestBuilder, per_tenant: bool) -> Vec<(&'static str, u32)> {
-    set_only(vec![tenant_check(builder, per_tenant)])
-}
-
 /// The days to keep an audit row. A dry run keeps every row.
 const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfig) -> i64 {
     if config.dry_run {
@@ -566,34 +699,6 @@ const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfi
     } else {
         config.audit_retention_days
     }
-}
-
-/// The retention fields that this backend cannot honour (issue #2471).
-///
-/// The driver honours `max_age_secs`, `overrides`, `dry_run` and
-/// `tick_interval_secs`. The audit store honours `audit_retention_days`.
-/// These fields need a store that SQLite does not have:
-///
-/// - `tenant_overrides`: no SQLite run has a tenant.
-/// - `summary`: no summary table, so a purge would lose the run.
-/// - `payload_orphan_grace_secs`: no payload store.
-///
-/// The other fields tune Postgres machinery, such as partitions and the
-/// task-queue janitor. They change nothing here.
-fn retention_checks(config: &autumn_harvest::retention::RetentionConfig) -> Vec<OptionCheck> {
-    vec![
-        OptionCheck::new(
-            "RetentionConfig::tenant_overrides",
-            2947,
-            !config.tenant_overrides.is_empty(),
-        ),
-        OptionCheck::new("RetentionConfig::summary", 2946, config.summary.is_some()),
-        OptionCheck::new(
-            "RetentionConfig::payload_orphan_grace_secs",
-            2945,
-            config.payload_orphan_grace_secs.is_some(),
-        ),
-    ]
 }
 
 /// The panic message for a refused option, or `None` when there is none.
@@ -742,6 +847,25 @@ fn note_role_pin(role: &autumn_web::config::Role) {
     }
 }
 
+/// Refuse a start that this build cannot serve, then note the role pin.
+fn check_start_config(
+    runtime_config: &HarvestRuntimeConfig,
+    state: &AppState,
+) -> autumn_web::AutumnResult<()> {
+    if backend_for(runtime_config.mode) != Backend::Sqlite {
+        // The build read `embedded`. A mode that changed since then would
+        // need the Postgres path, which this build did not mount.
+        return Err(AutumnError::service_unavailable_msg(format!(
+            "harvest.mode changed to {:?} after the build. Restart the app",
+            runtime_config.mode
+        )));
+    }
+    apply_driver_check(runtime_config.worker_enabled, state.role())?;
+    refuse_worker_queues(&runtime_config.worker.queues)?;
+    note_role_pin(state.role());
+    Ok(())
+}
+
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -756,17 +880,7 @@ async fn start(
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
     // The outbound HTTP clients read the TLS policy (issue #2866).
     autumn_harvest::pq_tls::set_config_policy(runtime_config.tls.key_exchange);
-    if backend_for(runtime_config.mode) != Backend::Sqlite {
-        // The build read `embedded`. A mode that changed since then would
-        // need the Postgres path, which this build did not mount.
-        return Err(AutumnError::service_unavailable_msg(format!(
-            "harvest.mode changed to {:?} after the build. Restart the app",
-            runtime_config.mode
-        )));
-    }
-    apply_driver_check(runtime_config.worker_enabled, state.role())?;
-    refuse_worker_queues(&runtime_config.worker.queues)?;
-    note_role_pin(state.role());
+    check_start_config(&runtime_config, state)?;
     let sqlite_config = HarvestSqliteConfig::load()
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
     let app_config = state.config();
@@ -779,10 +893,15 @@ async fn start(
             slot.tenant_replica.take(),
         )
     };
-    let Some(parts) = parts else {
+    let Some(mut parts) = parts else {
         // A second startup in one process keeps the running driver.
         return Ok(());
     };
+    // The plugin hold reads the cost signal of the app state, as on
+    // Postgres. `GET /admin/config` then reports the hold that runs.
+    parts.worker_config.cost_hold = parts
+        .cost_deferral
+        .resolve(parts.worker_config.cost_hold.take(), state);
     let fleet = tenant_fleet(state, per_tenant, tenant_replica.is_some())
         .map_err(AutumnError::service_unavailable_msg)?;
     let path = resolve_path(
@@ -791,6 +910,8 @@ async fn start(
         app_config.database.effective_primary_url(),
     )
     .map_err(AutumnError::service_unavailable_msg)?;
+    let tick = Duration::from_millis(sqlite_config.tick_ms);
+    let effective_config = Arc::new(parts.effective_config(tick));
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,
@@ -806,12 +927,18 @@ async fn start(
         max_sessions: parts.max_sessions,
         worker_labels: parts.worker_labels,
         write_ledger: parts.write_ledger,
+        cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
         worker_id: uuid::Uuid::new_v4().to_string(),
+        effective_config: Some(effective_config),
+        codecs: parts.codecs,
+        payload_offloader: parts.payload_offloader,
+        metrics: parts.metrics,
+        payload_ref_scope: fleet.as_ref().map(|f| FleetRefScope::shared(&path, f)),
+        codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
-    let tick = Duration::from_millis(sqlite_config.tick_ms);
-    let (runtime, auth_store) = open_control(
+    let (runtime, stores) = open_control(
         path.clone(),
         Arc::clone(&registry),
         parts.audit_retention_days,
@@ -819,18 +946,16 @@ async fn start(
     .await?;
     let retention = Arc::new(Retention::new(&registry.retention));
     let driver = Driver::start(runtime, tick, Arc::clone(&retention));
-    let reader = match autumn_harvest_sqlite::SqliteReader::open(&path) {
+    let reader = match open_reader(&path, &registry) {
         Ok(reader) => reader,
         Err(error) => {
             driver.shutdown().await;
-            return Err(AutumnError::service_unavailable_msg(format!(
-                "cannot open a reader on {}: {error}",
-                path.display()
-            )));
+            return Err(AutumnError::service_unavailable_msg(error));
         }
     };
-    let auth_store = Arc::new(auth_store);
+    let auth_store = Arc::new(stores.auth);
     api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
+    api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
     let handle = HarvestSqlite::new(
         driver.sender.clone(),
         reader,
@@ -936,20 +1061,26 @@ fn tenant_fleet(
     Ok(None)
 }
 
+/// The stores that the control file opens beside its runtime.
+struct ControlStores {
+    /// The token and audit store.
+    auth: autumn_harvest_sqlite::SqliteAuthStore,
+    /// The store of the sampling policy routes.
+    sampling: autumn_harvest_agent::sampling::SqliteSamplingPolicyStore,
+}
+
 /// Open the control file on a blocking thread: the runtime with its code
-/// schedules, then the token and audit store.
+/// schedules, then the token and audit store and the sampling policy
+/// store.
 ///
-/// Tokens and audit rows live in the Harvest file (issue #2469). The store
-/// opens before the driver starts, so its schema step never meets a driver
-/// write.
+/// Tokens and audit rows live in the Harvest file (issue #2469). So does
+/// the sampling policy of each agent kind. The stores open before the
+/// driver starts, so their schema steps never meet a driver write.
 async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
     audit_retention_days: i64,
-) -> autumn_web::AutumnResult<(
-    autumn_harvest_sqlite::SqliteRuntime,
-    autumn_harvest_sqlite::SqliteAuthStore,
-)> {
+) -> autumn_web::AutumnResult<(autumn_harvest_sqlite::SqliteRuntime, ControlStores)> {
     tokio::task::spawn_blocking(move || {
         let mut runtime = Driver::open(&path, &registry)?;
         Driver::upsert_code_schedules(&mut runtime, &registry)?;
@@ -961,7 +1092,20 @@ async fn open_control(
                     path.display()
                 )
             })?;
-        Ok::<_, String>((runtime, auth_store))
+        let sampling = autumn_harvest_agent::sampling::SqliteSamplingPolicyStore::open(&path)
+            .map_err(|error| {
+                format!(
+                    "cannot open the sampling policy store on {}: {error}",
+                    path.display()
+                )
+            })?;
+        Ok::<_, String>((
+            runtime,
+            ControlStores {
+                auth: auth_store,
+                sampling,
+            },
+        ))
     })
     .await
     .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
@@ -991,8 +1135,7 @@ fn start_connectors(
     }
     let sink: Arc<dyn crate::connector::DeadLetterSink> =
         Arc::new(crate::connector::SqliteDeadLetterSink::new(store));
-    let metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
-        Arc::new(autumn_harvest::NoOpMetrics);
+    let metrics = Arc::clone(&registry.metrics);
     let loops = crate::plugin::spawn_connectors(
         &registrations,
         api_state,
@@ -1316,13 +1459,27 @@ mod tests {
         use autumn_harvest::ledger_digest::LedgerRoot;
         use autumn_harvest::write_ledger::{LedgerCode, WriteLedgerConfig};
         let mut off = HarvestBuilder::default();
-        assert!(StartParts::take(&mut off).write_ledger.is_none());
+        assert!(
+            StartParts::take(
+                &mut off,
+                Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                crate::cost::CostDeferral::default(),
+                false,
+            )
+            .write_ledger
+            .is_none()
+        );
         let config = WriteLedgerConfig::new(
             LedgerCode::new("root-1").expect("a code"),
             LedgerRoot::generate(),
         );
         let mut on = HarvestBuilder::default().write_ledger(config);
-        let parts = StartParts::take(&mut on);
+        let parts = StartParts::take(
+            &mut on,
+            Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+            crate::cost::CostDeferral::default(),
+            false,
+        );
         let ledger = parts.write_ledger.expect("the switch is on");
         assert_eq!(ledger.root_id().as_str(), "root-1");
     }
@@ -1499,21 +1656,15 @@ mod tests {
         assert!(builder_refusals(&HarvestBuilder::default()).is_empty());
     }
 
-    /// Fleet tenants would share one harness, and so one agent memory. The
-    /// build refuses the agent with a Harvest per tenant.
+    /// Each tenant driver scopes the agent stores to its own tenant. So the
+    /// build takes the agent with a Harvest per tenant.
     #[test]
-    fn the_agent_is_refused_with_a_harvest_per_tenant() {
+    fn the_agent_is_taken_with_a_harvest_per_tenant() {
         let model: Arc<dyn autumn_harvest_agent::AgentModel> = Arc::new(Idle);
-        let agent = autumn_harvest_agent::register(
-            HarvestBuilder::default(),
-            autumn_harvest_agent::AgentHarness::new(model),
-        );
-        assert_eq!(
-            tenant_refusals(&agent, true),
-            [("HarvestPlugin::agent with sqlite_per_tenant", 2947)]
-        );
-        assert_eq!(tenant_refusals(&agent, false), []);
-        assert_eq!(tenant_refusals(&HarvestBuilder::default(), true), []);
+        let plugin = crate::HarvestPlugin::new()
+            .agent(autumn_harvest_agent::AgentHarness::new(model))
+            .sqlite_per_tenant();
+        assert_eq!(set_only(plugin.sqlite_option_checks()), []);
     }
 
     /// Issue #3074: an export with a Harvest per tenant is no refusal. Each
@@ -1538,12 +1689,15 @@ mod tests {
             LedgerRoot::generate(),
         )
         .with_export(export);
-        let streamed = HarvestBuilder::default().write_ledger(config);
-        assert_eq!(tenant_refusals(&streamed, true), []);
+        let streamed = HarvestBuilder::default().write_ledger(config.clone());
         assert_eq!(builder_refusals(&streamed), []);
+        let plugin = crate::HarvestPlugin::new()
+            .write_ledger(config)
+            .sqlite_per_tenant();
+        assert_eq!(set_only(plugin.sqlite_option_checks()), []);
     }
 
-    /// A model that the refusal test never calls.
+    /// A model that the build test never calls.
     #[derive(Debug)]
     struct Idle;
 
@@ -1555,23 +1709,20 @@ mod tests {
             'a,
             Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
         > {
-            panic!("the refusal calls no model")
+            panic!("the build calls no model")
         }
     }
 
-    /// The SQLite worker reads no cost hold, so a hold is refused rather than
-    /// silently ignored (autumn#1720).
+    /// The SQLite driver honours a cost hold (autumn#1720), so the build no
+    /// longer refuses it.
     #[test]
-    fn a_cost_hold_is_refused_with_its_issue() {
+    fn a_cost_hold_is_not_refused() {
         let builder = HarvestBuilder::default().worker(
             autumn_harvest::builder::WorkerConfig::default().with_cost_hold(
                 autumn_harvest::cost_hold::CostHold::new(|| true, ["train_model"]),
             ),
         );
-        assert_eq!(
-            builder_refusals(&builder),
-            [("WorkerConfig::with_cost_hold", 2947)]
-        );
+        assert_eq!(builder_refusals(&builder), []);
     }
 
     /// The SQLite replay serves declarative queries (issue #2468), so the
@@ -1608,10 +1759,10 @@ mod tests {
         assert!(!sqlite_scheduler(Some(false)));
     }
 
-    /// A run purge is honoured now (issue #2471). Only the fields with no
-    /// SQLite store are refused.
+    /// A run purge is honoured (issue #2471). The tenant overrides are
+    /// honoured too, because each SQLite run keeps its tenant (issue #1977).
     #[test]
-    fn a_run_purge_is_honoured_and_its_storeless_fields_are_refused() {
+    fn a_run_purge_and_its_tenant_overrides_are_honoured() {
         use autumn_harvest::retention::{RetentionConfig, SummaryPolicy};
         let config = RetentionConfig {
             max_age_secs: Some(60),
@@ -1622,27 +1773,34 @@ mod tests {
         let builder = HarvestBuilder::default().retention(config.clone());
         assert_eq!(builder_refusals(&builder), []);
 
-        let storeless = RetentionConfig {
-            tenant_overrides: [("acme".to_owned(), 30)].into(),
-            summary: Some(SummaryPolicy::for_days(7)),
+        // The orphan sweep runs on the payload store of the builder.
+        let swept = RetentionConfig {
             payload_orphan_grace_secs: Some(3600),
+            ..config.clone()
+        };
+        let builder = HarvestBuilder::default().retention(swept);
+        assert_eq!(builder_refusals(&builder), []);
+
+        // The summary tier demotes each purged run into a summary row.
+        let summarized = RetentionConfig {
+            summary: Some(SummaryPolicy::for_days(7).with_payload_capture()),
+            ..config.clone()
+        };
+        let builder = HarvestBuilder::default().retention(summarized);
+        assert_eq!(builder_refusals(&builder), []);
+
+        let tenanted = RetentionConfig {
+            tenant_overrides: [("acme".to_owned(), 30)].into(),
             ..config
         };
-        let builder = HarvestBuilder::default().retention(storeless);
-        assert_eq!(
-            builder_refusals(&builder),
-            [
-                ("RetentionConfig::tenant_overrides", 2947),
-                ("RetentionConfig::summary", 2946),
-                ("RetentionConfig::payload_orphan_grace_secs", 2945),
-            ]
-        );
+        let builder = HarvestBuilder::default().retention(tenanted);
+        assert_eq!(builder_refusals(&builder), []);
     }
 
     /// The driver maps the Postgres ages and the dry run (issue #2471).
     #[test]
     fn the_purge_policy_takes_the_postgres_ages() {
-        use autumn_harvest::retention::RetentionConfig;
+        use autumn_harvest::retention::{RetentionConfig, SummaryPolicy};
         assert!(driver::purge_policy(&RetentionConfig::default()).is_none());
         let config = RetentionConfig {
             max_age_secs: Some(60),
@@ -1657,10 +1815,30 @@ mod tests {
             Some(&Duration::from_secs(30))
         );
         assert!(policy.dry_run);
+        assert_eq!(policy.summary, None);
+        let summarized = RetentionConfig {
+            summary: Some(SummaryPolicy::unbounded()),
+            ..config.clone()
+        };
+        assert_eq!(
+            driver::purge_policy(&summarized).unwrap().summary,
+            Some(SummaryPolicy::unbounded())
+        );
         let only = RetentionConfig {
             overrides: [("greet".to_owned(), 30)].into(),
             ..RetentionConfig::default()
         };
         assert_eq!(driver::purge_policy(&only).unwrap().max_age, None);
+        // A tenant override alone turns retention on, as on Postgres.
+        let tenant_only = RetentionConfig {
+            tenant_overrides: [("acme".to_owned(), 45)].into(),
+            ..RetentionConfig::default()
+        };
+        let policy = driver::purge_policy(&tenant_only).expect("a tenant age is set");
+        assert_eq!(
+            policy.tenant_overrides.get("acme"),
+            Some(&Duration::from_secs(45))
+        );
+        assert_eq!(policy.max_age, None);
     }
 }

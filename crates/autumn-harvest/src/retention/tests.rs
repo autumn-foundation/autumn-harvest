@@ -15,8 +15,6 @@ use super::candidate::chain_link_count_sql;
 use super::config::MAX_MAX_AGE;
 use super::config::MIN_MAX_AGE;
 #[cfg(feature = "db")]
-use super::passes::OrphanSweepState;
-#[cfg(feature = "db")]
 use super::passes::run_orphan_blob_pass;
 #[cfg(feature = "db")]
 use super::scan::CandidateExecution;
@@ -29,6 +27,8 @@ use super::scan::ShardTickOutcome;
 #[cfg(feature = "db")]
 use super::skip::release_active_id;
 use super::*;
+#[cfg(feature = "db")]
+use crate::payload_orphans::OrphanSweepState;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(feature = "db")]

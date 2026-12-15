@@ -84,7 +84,7 @@ pub fn nests_past_cap(value: &Value) -> bool {
 /// `Value` drops its children by recursion. A tree of tens of thousands of
 /// levels overflows the stack when it drops, and the worker aborts. This
 /// function moves the children out first, and drops them one at a time.
-fn drop_without_recursion(value: Value) {
+pub(crate) fn drop_without_recursion(value: Value) {
     let mut pending = vec![value];
     while let Some(next) = pending.pop() {
         match next {
@@ -92,6 +92,22 @@ fn drop_without_recursion(value: Value) {
             Value::Object(map) => pending.extend(map.into_iter().map(|(_, child)| child)),
             _ => {}
         }
+    }
+}
+
+/// `Some(value)` when `value` nests at most [`MAX_PAYLOAD_DEPTH`] levels.
+/// Otherwise drop `value` without recursion, and return `None`.
+///
+/// Call it on an owned caller value before any code that clones, checks or
+/// serializes the value. A refused tree of any depth cannot overflow the
+/// stack, also when it drops.
+#[must_use]
+pub fn within_cap(value: Value) -> Option<Value> {
+    if nests_past_cap(&value) {
+        drop_without_recursion(value);
+        None
+    } else {
+        Some(value)
     }
 }
 
@@ -144,7 +160,7 @@ mod tests {
 
     use super::{
         MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE, drop_without_recursion, nests_past_cap,
-        refuse_deep_result, too_deep_failure_payload,
+        refuse_deep_result, too_deep_failure_payload, within_cap,
     };
     use crate::failure::parse_error_payload_full;
 
@@ -168,6 +184,23 @@ mod tests {
 
     // Storage wraps a payload in a few levels, and serde_json reads 128.
     const _: () = assert!(MAX_PAYLOAD_DEPTH + 8 <= 128);
+
+    #[test]
+    fn within_cap_keeps_a_value_at_the_cap() {
+        let value = nested_objects(MAX_PAYLOAD_DEPTH);
+        assert_eq!(within_cap(value.clone()), Some(value));
+    }
+
+    #[test]
+    fn within_cap_refuses_a_value_past_the_cap() {
+        assert_eq!(within_cap(nested_arrays(MAX_PAYLOAD_DEPTH + 1)), None);
+    }
+
+    // A recursive drop overflows the call stack long before this depth.
+    #[test]
+    fn within_cap_drops_a_huge_value_without_recursion() {
+        assert_eq!(within_cap(nested_arrays(1_000_000)), None);
+    }
 
     #[test]
     fn a_scalar_has_no_depth() {

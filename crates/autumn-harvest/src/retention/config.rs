@@ -12,7 +12,7 @@ use super::summary::SummaryPolicy;
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_hours(1);
 const DEFAULT_BATCH_SIZE: usize = 1_000;
 pub(super) const MIN_MAX_AGE: Duration = Duration::from_secs(1);
-pub(super) const MAX_MAX_AGE: Duration = Duration::from_hours(87600);
+pub const MAX_MAX_AGE: Duration = Duration::from_hours(87600);
 const DEFAULT_ARCHIVAL_TIMEOUT_SECS: u64 = 30;
 
 /// Default idle window before an inert per-tenant rate-limit bucket is

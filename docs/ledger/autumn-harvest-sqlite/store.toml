@@ -88,6 +88,14 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["find_admitted_update"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["find_signal_key_in_chain"]
 driver = "per_request"
 backend = ["sqlite"]
@@ -152,6 +160,14 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["load_history_with_codecs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["mark_signal_delivered"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -166,6 +182,14 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_events"]
 measured = "docs/performance-sqlite-runtime-drive.md"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["other_tenant_holds_key"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["parent_link"]
@@ -201,6 +225,14 @@ measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["run_config"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["run_tenant"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
@@ -303,6 +335,29 @@ kind = ["write"]
 tables = ["harvest_signals"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["stored_tail"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["stamp_start_source"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["take_start_pending"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
 
 ["upsert_search_attrs"]
 driver = "per_task"

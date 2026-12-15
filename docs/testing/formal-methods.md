@@ -1003,9 +1003,9 @@ copy matches. Port the change, then run `cargo xtask check verus-proofs`.
 
 | File | Mirrors | Property |
 |---|---|---|
-| `mixers.rs` | `mix64` in `policy.rs` and `dlq.rs`, `splitmix64` in `chaos.rs` | Each mixer is a bijection on `u64`. An explicit inverse undoes it. |
+| `mixers.rs` | `mix64` in `policy.rs` and `dlq_model.rs`, `splitmix64` in `chaos.rs` | Each mixer is a bijection on `u64`. An explicit inverse undoes it. |
 | `jitter.rs` | `uniform_inclusive`, `full_jitter_nanos`, `equal_jitter_nanos` in `policy.rs` | The jitter stays in its range for every input, with the real mixer. |
-| `dlq_spread.rs` | `spread_offset_nanos` in `dlq.rs` | No step overflows. The jitter is exact and below one slot. Row `index` of `count` stays in its slot and in the window. |
+| `dlq_spread.rs` | `spread_offset_nanos` in `dlq_model.rs` | No step overflows. The jitter is exact and below one slot. Row `index` of `count` stays in its slot and in the window. |
 | `owner_fence.rs` | `next_epoch` and `fence_passes` in `decision_owner.rs` | The next epoch is the epoch + 1 and never wraps. The fence passes a commit only at the epoch of the row, so never at an older one. Only an acquisition moves the epoch, so after a takeover the fence refuses every commit of the old tenure (issue #2251). A batch acquisition moves each locked row by one acquisition and leaves each other row (issue #2296). |
 | `group_commit.rs` | `accepts`, `share` and `acknowledges` in `group_commit.rs` | A leader takes between 1 and `max_batch` entries, and below `max_batch` the `width` leaders cover the queue. A group commit batch starts with its leader, holds at most `max_batch` entries, keeps one tenure and holds one entry per execution. An ordinary failure of another stage cannot change one decision's result. A fence error or a failed `COMMIT` fails every decision, and no result goes out before the commit (issue #2256). |
 | `agent_inbox.rs` | `admit` in `agent/inbox.rs` of the agent crate | A control op always applies. Work is never skipped, and runs only when the inbox is open. A tick is never held. Under any sequence of ops, the ops that ran and then the held ops are exactly the work ops received, in arrival order. So an acknowledged op is never lost, and none runs twice (issue #2263). |

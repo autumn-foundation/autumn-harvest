@@ -20,7 +20,7 @@ use jiff::Timestamp;
 use std::sync::Arc;
 
 use autumn_harvest::audit::{
-    self, OP_AGENT_PROFILE_ACTIVATE, OP_AGENT_PROFILE_POLICY_RESET, OP_AGENT_PROFILE_POLICY_SET,
+    OP_AGENT_PROFILE_ACTIVATE, OP_AGENT_PROFILE_POLICY_RESET, OP_AGENT_PROFILE_POLICY_SET,
     OP_AGENT_PROFILE_ROLLBACK, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_AGENT_PROFILE,
 };
 use autumn_harvest::models::NewAuditRecord;
@@ -39,7 +39,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::{HarvestApiState, acquire_conn, audit_context, deserialize_tristate, map_error};
+use crate::api::{HarvestApiState, audit_context, deserialize_tristate};
 use crate::authz::{MAX_AUDITED_SUMMARY_LEN, truncate};
 
 const ACTIVATE_ROUTE: &str = "POST /agents/{kind}/profile/activate";
@@ -353,14 +353,13 @@ impl Write {
     /// [`MAX_AUDITED_SUMMARY_LEN`] bytes.
     ///
     /// It takes its connection after the move, so a store on the same pool
-    /// never waits for it.
+    /// never waits for it. The row goes to the control store, so it lands
+    /// in the Harvest file of a SQLite app.
     async fn audit(&self, outcome: Result<&str, &str>) -> Result<(), AutumnError> {
         let (status, summary) = match outcome {
             Ok(summary) => (STATUS_SUCCEEDED, summary),
             Err(error) => (STATUS_FAILED, error),
         };
-        let pool = self.api_state.storage_pool().map_err(map_error)?;
-        let mut conn = acquire_conn(pool.default_pool()).await?;
         let record = NewAuditRecord {
             actor: &self.actor,
             operation: self.operation,
@@ -374,10 +373,7 @@ impl Write {
             shard_id: None,
             source: &self.source,
         };
-        audit::insert_audit(&mut conn, &record)
-            .await
-            .map(|_| ())
-            .map_err(map_error)
+        crate::auth_store::insert_audit_row(&self.api_state, &record).await
     }
 
     /// Audit the outcome of the request, then answer it.

@@ -43,8 +43,22 @@ fn at(millis: i64) -> Timestamp {
 struct Outcome {
     /// `true` when it created a run.
     created: bool,
+    /// The number of runs that it created. The recorder counts each one.
+    runs: u32,
+    /// The skip reason that the recorder counts, if the fire skipped its slot.
+    skipped: Option<&'static str>,
     /// `true` when it sealed a run, so the caches must drop it.
     sealed: bool,
+}
+
+impl Outcome {
+    /// A fire that skipped its slot for `reason`.
+    fn skipped(reason: &'static str) -> Self {
+        Self {
+            skipped: Some(reason),
+            ..Self::default()
+        }
+    }
 }
 
 /// The runs that a fire starts: the start options and the throttle.
@@ -285,6 +299,19 @@ impl SqliteRuntime {
         let Some(due) = schedule::load_due(&tx, name, now)? else {
             return Ok(Outcome::default());
         };
+        // A matching gate skips the slot before the tick, as on Postgres.
+        // The skip records its decision and moves the schedule to its next
+        // slot after `now`.
+        let owner = admission.and_then(|p| p.owner);
+        if let Some(gate) = admission::gate::blocking_gate(&tx, name, owner)? {
+            let detail = json!({ "gate_id": gate.id.to_string(), "reason": gate.reason });
+            decide(&tx, &due, "skipped", "admission_blocked", detail, now, now);
+            let next = next_fire_after(&due.cfg.schedule, at(now));
+            schedule::set_next(&tx, name, &due.cfg, millis(next))?;
+            tx.commit()?;
+            self.record_fire(name, &Outcome::skipped("admission_blocked"));
+            return Ok(Outcome::default());
+        }
         let calendar = due
             .cfg
             .calendar
@@ -322,7 +349,7 @@ impl SqliteRuntime {
                     next.unwrap_or(now),
                 );
                 schedule::set_next(&tx, name, &due.cfg, next)?;
-                Outcome::default()
+                Outcome::skipped("calendar")
             }
             Begin::AutoPause => {
                 schedule::set_auto_paused(&tx, name, now)?;
@@ -357,7 +384,20 @@ impl SqliteRuntime {
             }
         };
         tx.commit()?;
+        self.record_fire(name, &outcome);
         Ok(outcome)
+    }
+
+    /// Count the runs and the skip of one committed fire or drain, as the
+    /// Postgres tick does.
+    fn record_fire(&self, name: &str, outcome: &Outcome) {
+        for _ in 0..outcome.runs {
+            self.metrics.record_schedule_run("workflow", name);
+        }
+        if let Some(reason) = outcome.skipped {
+            self.metrics
+                .record_schedule_skipped("workflow", name, reason);
+        }
     }
 
     /// Park the schedule `due` of the unregistered DAG `dag`. It records a
@@ -407,6 +447,12 @@ impl SqliteRuntime {
         let Some(due) = schedule::load_buffered(&tx, name)? else {
             return Ok(Outcome::default());
         };
+        // A matching gate keeps the buffer for a later pass, as the Postgres
+        // drain does.
+        let owner = admission.and_then(|p| p.owner);
+        if admission::gate::blocking_gate(&tx, name, owner)?.is_some() {
+            return Ok(Outcome::default());
+        }
         let room = if due.cfg.overlap_policy == OverlapPolicy::AllowAll {
             i64::from(ALLOW_ALL_MAX_STARTS_PER_TICK)
         } else {
@@ -423,6 +469,7 @@ impl SqliteRuntime {
         let mut buffered = due.buffered.clone();
         let mut dispatched: u32 = 0;
         let mut created = false;
+        let mut runs: u32 = 0;
         let mut all_past_end = false;
         while i64::from(dispatched) < room && !buffered.is_empty() {
             let slot = buffered[0];
@@ -451,6 +498,7 @@ impl SqliteRuntime {
             dispatched += 1;
             if let Started::Run(run) = started {
                 created |= run.created;
+                runs += u32::from(run.created);
                 record_fired(&tx, &due, &run, true, now, due.next_run_at.unwrap_or(now));
             }
         }
@@ -458,10 +506,13 @@ impl SqliteRuntime {
         let exhausted = drain_exhaustion(&due, &buffered, runs_started, dispatched, all_past_end);
         schedule::finish_drain(&tx, &due, &buffered, runs_started, exhausted, now)?;
         tx.commit()?;
-        Ok(Outcome {
+        let outcome = Outcome {
             created,
-            sealed: false,
-        })
+            runs,
+            ..Outcome::default()
+        };
+        self.record_fire(name, &outcome);
+        Ok(outcome)
     }
 }
 
@@ -607,6 +658,7 @@ fn fire_run(
         last_fired = Some(original);
         if let Started::Run(slot_run) = started {
             outcome.created |= slot_run.created;
+            outcome.runs += u32::from(slot_run.created);
             let next_slot =
                 next_fire_after(&due.cfg.schedule, original).map_or(now, Timestamp::as_millisecond);
             record_fired(tx, due, &slot_run, false, now, next_slot);

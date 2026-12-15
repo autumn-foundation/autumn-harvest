@@ -32,10 +32,14 @@
 //! rate limiter, and before the read-only layer and the authorizer. The
 //! limiter so bounds the lookups and the audit writes of refusals.
 //!
-//! # Limits
+//! # Backends
 //!
-//! A store that keeps no run tenant, as on SQLite, answers `501` to each
-//! verified tenant on a non-public route (issue #2469).
+//! The SQLite store keeps the run tenant too. Its binding layer reads the
+//! row from the Harvest file of the verified tenant. With
+//! `sqlite_per_tenant`, that is the fleet file of the tenant. See
+//! `sqlite::run_tenants`.
+//!
+//! # Limits
 //!
 //! Harvest does not filter list routes by tenant. A tenant-bound caller
 //! cannot use them. Generated MCP tool routes are outside the management
@@ -174,28 +178,6 @@ fn conflict() -> Response {
         .into_response()
 }
 
-/// The issue that tracks run tenants on a store with none (issue #2469).
-const RUN_TENANTS_ISSUE: u32 = 2466;
-
-/// The answer to a verified tenant on a store with no run tenants.
-///
-/// The store cannot prove which runs the tenant owns, and the engine
-/// cannot refuse a start that meets a run of another tenant. So the layer
-/// refuses each such request. It never runs it unchecked.
-fn run_tenants_unsupported() -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        axum::Json(serde_json::json!({
-            "error": "tenant binding needs a tenant on each run; this backend keeps none",
-            "backend": "sqlite",
-            "issue": format!(
-                "https://github.com/autumn-foundation/autumn-harvest/issues/{RUN_TENANTS_ISSUE}"
-            ),
-        })),
-    )
-        .into_response()
-}
-
 fn unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -229,7 +211,26 @@ fn verified_tenant(request: &Request) -> Result<Option<String>, &'static str> {
     }
 }
 
-/// The stored tenant of the live row of `exec_id`.
+/// The stored tenant of the run `exec_id`, read for the verified `tenant`.
+///
+/// A SQLite app reads the Harvest file of `tenant`. Postgres reads the live
+/// row. `Ok(None)` means no such run. `Ok(Some(None))` means a run with no
+/// tenant. `Err` means the store is unavailable.
+async fn run_owner(
+    api_state: &HarvestApiState,
+    tenant: &str,
+    exec_id: ExecutionId,
+) -> Result<Option<Option<String>>, StoreUnavailable> {
+    #[cfg(feature = "sqlite")]
+    if let Some(reader) = api_state.sqlite_run_tenants() {
+        return reader.stored_tenant(tenant, exec_id).await;
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = tenant;
+    stored_tenant(api_state, exec_id).await
+}
+
+/// The stored tenant of the live Postgres row of `exec_id`.
 ///
 /// `Ok(None)` means no such run. `Ok(Some(None))` means a run with no
 /// tenant. `Err` means the store is unavailable.
@@ -268,7 +269,7 @@ async fn stored_tenant(
 
 /// The run store could not answer. The layer answers `503`.
 #[derive(Clone, Copy, Debug)]
-struct StoreUnavailable;
+pub(crate) struct StoreUnavailable;
 
 /// The audit fields of one request, read before any `await`.
 ///
@@ -417,11 +418,6 @@ pub(crate) async fn enforce_tenant_binding(
     if classify_route(&method, &path) == RouteClass::PublicSafe {
         return next.run(request).await;
     }
-    if !api_state.stores_run_tenants() {
-        let summary = format!("this backend keeps no run tenant (tenant={tenant:?})");
-        audit_refusal(&api_state, &fields, &summary).await;
-        return run_tenants_unsupported();
-    }
     let Some(scope) = route_scope(&method, &path) else {
         let summary = format!("route is not tenant-scoped (tenant={tenant:?})");
         audit_refusal(&api_state, &fields, &summary).await;
@@ -432,7 +428,7 @@ pub(crate) async fn enforce_tenant_binding(
         let Some(exec_id) = execution_id_in_path(&method, &path) else {
             return not_found();
         };
-        match stored_tenant(&api_state, exec_id).await {
+        match run_owner(&api_state, &tenant, exec_id).await {
             Err(StoreUnavailable) => return unavailable(),
             Ok(None) => return not_found(),
             Ok(Some(owner)) if owner.as_deref() != Some(tenant.as_str()) => {
@@ -481,7 +477,7 @@ pub(crate) async fn enforce_tenant_binding(
         tracing::error!(path = %path, "harvest: tenant start answer names no run");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    match stored_tenant(&api_state, exec_id).await {
+    match run_owner(&api_state, &tenant, exec_id).await {
         Ok(Some(Some(owner))) if owner == tenant => Response::from_parts(parts, Body::from(bytes)),
         // A replay names a run that no tenant check covers. A retry of a
         // replay starts no run, so a `503` is safe.

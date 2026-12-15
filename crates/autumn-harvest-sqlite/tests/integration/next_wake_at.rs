@@ -72,6 +72,13 @@ async fn bounded(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Waits for `go` with a two-hour SLA.
+#[workflow(sla = "2h")]
+async fn sla_bound(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// A runtime whose clock reads `clock`, with each test workflow registered.
 fn runtime_at(path: &std::path::Path, clock: &Arc<AtomicI64>) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
@@ -82,6 +89,7 @@ fn runtime_at(path: &std::path::Path, clock: &Arc<AtomicI64>) -> SqliteRuntime {
     rt.register_workflow(&retrier_info());
     rt.register_workflow(&bounded_info());
     rt.register_workflow(&flaky_run_info());
+    rt.register_workflow(&sla_bound_info());
     rt.register_activity(&always_fails_info());
     rt
 }
@@ -206,6 +214,20 @@ async fn an_execution_timeout_is_a_deadline() {
     clock.store(T0 + 30 * SECOND, Ordering::SeqCst);
     rt.poll_once().await.unwrap();
     assert_eq!(rt.next_wake_at().unwrap(), None, "the run timed out");
+}
+
+/// An SLA that has not breached is a deadline. A run breaches strictly
+/// after its SLA deadline, so the wake is one millisecond later.
+#[tokio::test]
+async fn an_unbreached_sla_is_a_deadline() {
+    let (_dir, clock, mut rt) = fixture();
+    rt.start_workflow("sla_bound", json!(0)).unwrap();
+    rt.poll_once().await.unwrap();
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 120 * MINUTE + 1));
+
+    clock.store(T0 + 120 * MINUTE + 1, Ordering::SeqCst);
+    rt.poll_once().await.unwrap();
+    assert_eq!(rt.next_wake_at().unwrap(), None, "the run breached");
 }
 
 /// `next_wake_after` skips each deadline at or before its bound. A stuck

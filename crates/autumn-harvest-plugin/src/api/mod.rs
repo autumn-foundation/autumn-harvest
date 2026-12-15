@@ -93,11 +93,13 @@ mod workflow_read;
 
 #[cfg(feature = "sqlite")]
 pub(crate) use activity_pause::{
-    ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest,
-    activity_pause_audit_context, local_activity_pause_refusal, resolve_activity_pause_reason,
-    resolve_pause_operator_label, summarise_activity_pause_provenance,
-    summarise_activity_resume_provenance,
+    ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest, activity_missing_error,
+    activity_pause_audit_context, local_activity_pause_refusal, merge_activity_catalog_rows,
+    resolve_activity_pause_reason, resolve_pause_operator_label,
+    summarise_activity_pause_provenance, summarise_activity_resume_provenance,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use admin_status::{EffectiveConfigResponse, codec_rotation_report};
 pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
 pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
 #[cfg(feature = "sqlite")]
@@ -173,6 +175,12 @@ pub(crate) use errors::map_error;
 #[cfg(feature = "sqlite")]
 pub(crate) use errors::quota_exceeded_body;
 #[cfg(feature = "sqlite")]
+pub(crate) use external_activities::parse_external_token;
+#[cfg(feature = "sqlite")]
+pub(crate) use external_handoffs::{
+    one_shard_handoff_detail, one_shard_handoff_list, parse_external_handoff_query,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;
 #[cfg(feature = "sqlite")]
 pub(crate) use history_export::parse_history_export_query;
@@ -186,11 +194,14 @@ pub(crate) use list_filters::{CmpOp, KNOWN_WORKFLOW_STATES, SearchAttrPredicate,
 #[cfg(feature = "sqlite")]
 pub(crate) use list_filters::{
     DEFAULT_WORKFLOW_LIMIT, MAX_WORKFLOW_LIMIT, WorkflowChildResponse, WorkflowChildrenResponse,
+    WorkflowSortOrder,
 };
 pub use list_query::explain_workflow_list;
 pub(crate) use list_query::{
     load_workflows, load_workflows_from_shards, resolve_expected_shard_pools,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use metrics::format_prometheus_metrics;
 pub(crate) use parsing::parse_execution_id;
 #[cfg(feature = "sqlite")]
 pub(crate) use parsing::parse_uuid;
@@ -207,7 +218,10 @@ pub(crate) use queue_pause::{
 #[cfg(feature = "sqlite")]
 pub(crate) use quotas::quota_limit_fields;
 #[cfg(feature = "sqlite")]
-pub(crate) use rate_limits::PacingOverrideResponse;
+pub(crate) use rate_limits::{
+    PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,
+    SetRateLimitRequest, pacing_override_expiry,
+};
 pub use reserved_names::{
     AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
     RefusalAudit, ReservedSignal, ReservedWorkflowType, agent_answer_idempotency_key,
@@ -216,7 +230,11 @@ pub use reserved_names::{
     reserved_binding_signal,
 };
 #[cfg(feature = "sqlite")]
+pub(crate) use reset_fork::fork_error_response;
+#[cfg(feature = "sqlite")]
 pub(crate) use reset_fork::reset_error_response;
+#[cfg(feature = "sqlite")]
+pub(crate) use router::agent_routes;
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;
@@ -252,6 +270,8 @@ pub(crate) use schedules::{
 };
 #[cfg(feature = "mcp")]
 pub(crate) use signal_query::signal_workflow;
+#[cfg(feature = "sqlite")]
+pub(crate) use signal_query::{WorkflowTypeHandlers, workflow_type_handlers};
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) use signal_with_start::signal_with_start_workflow;
 #[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]
@@ -264,10 +284,23 @@ pub use state::{ActorExtractorFn, HarvestApiRuntime, HarvestApiState, HarvestRet
 pub(crate) use timeline_logs::{
     WorkflowLogLineResponse, WorkflowLogsResponse, parse_workflow_logs_query,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use triage::{
+    EraseWorkflowPayloadsRequest, SetLegalHoldRequest, TriageWorkflowRequest,
+    TriageWorkflowResponse, triage_diff_summary,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use update_with_start::UPDATE_ID_NAMESPACE;
 pub use updates::poll_update_result;
 #[cfg(feature = "mcp")]
 pub(crate) use updates::{AdmitUpdateQuery, AdmitUpdateRequest, admit_update};
+#[cfg(feature = "sqlite")]
+pub(crate) use updates::{
+    get_terminal_workflow_state, refined_terminal_state, stored_update_response,
+};
 pub(crate) use workers::dedup_workers_by_freshest;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::DagPatchRequest;
 pub(crate) use workflow_bodies::DagRetryResponse;
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::PauseWorkflowRequest;
@@ -279,6 +312,8 @@ pub(crate) use workflow_bodies::StartWorkflowRequest;
 pub(crate) use workflow_bodies::{CancelWorkflowRequest, DagTriggerRequest, SignalQuery};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::{DagRetryRequest, ResetWorkflowQuery, ResetWorkflowResponse};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::{RerunWorkflowRequest, RerunWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail::{
     BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,

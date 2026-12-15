@@ -16,7 +16,6 @@ use crate::telemetry::MetricsRecorder;
 use crate::types::ShardId;
 
 use super::config::MAX_MAX_AGE;
-use super::config::MIN_PAYLOAD_ORPHAN_GRACE;
 use super::config::MIN_TERMINAL_TASK_RETENTION;
 use super::config::RetentionConfig;
 use super::monitor::RetentionMonitor;
@@ -142,101 +141,32 @@ pub(super) async fn run_terminal_task_pass(
     }
 }
 
-/// The most store pages one tick of the orphaned-blob sweep reads (issue
-/// #2123). The cursor carries a larger listing across ticks.
-#[cfg(feature = "db")]
-const PAYLOAD_ORPHAN_PAGES_PER_TICK: usize = 100;
-
-/// State the retention loop keeps for the orphaned-blob sweep (issue #2123).
-#[cfg(feature = "db")]
-#[derive(Debug, Default)]
-pub(super) struct OrphanSweepState {
-    /// Where the previous tick stopped.
-    cursor: Option<String>,
-    /// The sweep cannot run. The loop logged why once and skips it now.
-    pub(super) disabled: bool,
-}
-
 /// One orphaned-blob sweep pass (issue #2123).
 ///
-/// The pass reads at most [`PAYLOAD_ORPHAN_PAGES_PER_TICK`] pages. A store
-/// that cannot list, a missing store and a grace period out of range each
-/// disable the pass. The pass logs the reason once.
+/// The backend-neutral pass is
+/// [`run_orphan_sweep_pass`](crate::payload_orphans::run_orphan_sweep_pass).
+/// This one checks the references on every physical database of `pools`.
 #[cfg(feature = "db")]
 pub(super) async fn run_orphan_blob_pass(
     pools: &ShardedDbPool,
     config: &RetentionConfig,
     offloader: Option<&Arc<crate::payload_store::PayloadOffloader>>,
-    state: &mut OrphanSweepState,
+    state: &mut crate::payload_orphans::OrphanSweepState,
     metrics: &dyn MetricsRecorder,
     shutdown: &CancellationToken,
 ) {
-    use crate::payload_orphans::{OrphanSweep, OrphanSweepOptions, sweep_orphaned_blobs};
-
-    let Some(grace) = config.payload_orphan_grace() else {
-        return;
+    let referenced = |keys: Vec<String>| async move {
+        crate::payload_orphans::referenced_on_any_shard(pools, &keys).await
     };
-    if state.disabled {
-        return;
-    }
-    let Some(offloader) = offloader else {
-        tracing::warn!("harvest orphan blob sweep is off: no payload store is configured");
-        state.disabled = true;
-        return;
-    };
-    if !(MIN_PAYLOAD_ORPHAN_GRACE..=MAX_MAX_AGE).contains(&grace) {
-        tracing::warn!(
-            grace_secs = grace.as_secs(),
-            min_secs = MIN_PAYLOAD_ORPHAN_GRACE.as_secs(),
-            max_secs = MAX_MAX_AGE.as_secs(),
-            "harvest orphan blob sweep is off: the grace period is out of range"
-        );
-        state.disabled = true;
-        return;
-    }
-    let options = OrphanSweepOptions {
-        grace,
-        page_budget: PAYLOAD_ORPHAN_PAGES_PER_TICK,
-        dry_run: config.dry_run,
-        cursor: state.cursor.take(),
-        call_timeout: config.archival_timeout(),
-    };
-    match sweep_orphaned_blobs(offloader.store().as_ref(), pools, &options, shutdown).await {
-        OrphanSweep::Unsupported => {
-            tracing::warn!(
-                store_id = offloader.store_id(),
-                "harvest orphan blob sweep is off: the payload store cannot list"
-            );
-            state.disabled = true;
-        }
-        OrphanSweep::Swept(report) => {
-            // A failed pass restarts from the top. The cursor may be stale.
-            state.cursor = report.next_cursor.filter(|_| report.error.is_none());
-            if !config.dry_run {
-                for (outcome, count) in [
-                    ("found", report.found),
-                    ("deleted", report.deleted),
-                    ("failed", report.failed),
-                ] {
-                    if count > 0 {
-                        metrics.record_payload_orphans(offloader.store_id(), outcome, count);
-                    }
-                }
-            }
-            if let Some(error) = &report.error {
-                tracing::warn!(error = %error, "harvest orphan blob sweep stopped early");
-            }
-            if report.found > 0 {
-                tracing::info!(
-                    found = report.found,
-                    deleted = report.deleted,
-                    failed = report.failed,
-                    dry_run = config.dry_run,
-                    "harvest orphan blob sweep pass"
-                );
-            }
-        }
-    }
+    crate::payload_orphans::run_orphan_sweep_pass(
+        referenced,
+        config,
+        offloader.map(AsRef::as_ref),
+        state,
+        metrics,
+        shutdown,
+    )
+    .await;
 }
 
 /// Open the fence for one partition-maintenance pass, or `None` to skip the

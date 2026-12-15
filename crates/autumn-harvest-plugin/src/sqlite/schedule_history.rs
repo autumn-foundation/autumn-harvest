@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 use super::api::{ApiState, map_error};
 use super::ops::schedule_id;
+use super::reads::IdParams;
 
 /// The decision and run history routes. The run history needs harvest
 /// admin, as on Postgres.
@@ -127,7 +128,7 @@ async fn fleet_decisions(
 /// An unknown id has no decisions, so it lists none, as on Postgres.
 async fn schedule_decisions(
     State(state): State<ApiState>,
-    Path(id): Path<String>,
+    Path(IdParams { id }): Path<IdParams>,
     Query(query): Query<SqliteDecisionsQuery>,
 ) -> Result<Json<Vec<ScheduleDecision>>, AutumnError> {
     let id = crate::api::parse_uuid(&id, "schedule id")?;
@@ -172,7 +173,7 @@ fn run_of(run: autumn_harvest_sqlite::ScheduleRun) -> autumn_harvest::ScheduleRu
 /// an unknown schedule is a `404`. A DAG schedule lists the runs of its DAG.
 async fn schedule_runs(
     State(state): State<ApiState>,
-    Path(id): Path<String>,
+    Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<crate::schedule_runs::ScheduleRunsResponse>, AutumnError> {
     let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;

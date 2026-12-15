@@ -1255,7 +1255,9 @@ the tenant. A retry of it would start a second run. A replayed answer gets
   `tenant` field of the typed start options. Set it only from a verified
   source. With a tenant, the engine refuses to touch a prior run of another
   tenant with `HarvestError::TenantConflict`. It also refuses to return one
-  as an idempotency duplicate.
+  as an idempotency duplicate. A keyed signal-with-start or
+  update-with-start retry gets the same refusal before it replays the run,
+  or the recorded update result, of another tenant.
 - These start paths carry no tenant: transactional starts, the outbox,
   debounce, throttle, event batches, schedules, webhooks, broker connectors
   and the MCP tools. Their runs have no tenant.
@@ -1793,9 +1795,12 @@ errors. A failed encode never fails an external signal for good. The outbox and
 inline delivery leave the request pending, and the next outbox sweep tries
 again.
 
-**Erasure.** Erasure (issue #495) does not reach the task rows or the outbox.
-They stay until task retention or the relay removes them. Their ciphertext is
-not readable without the key. Erasure replaces an encoded cross-shard child
+**Erasure.** Erasure (issue #495) tombstones the input, the heartbeat
+checkpoint and the output of each task row of the run and of each erased
+child. A NULL checkpoint or output stays NULL. A stored-result reference in
+the output takes the tombstone too. Erasure does not reach the outbox. Its
+rows stay until the relay removes them. Their ciphertext is not readable
+without the key. Erasure replaces an encoded cross-shard child
 spec with a tombstone, and it needs no key.
 
 **Behavior change for API clients.** Before column encoding, the output
@@ -1827,9 +1832,9 @@ a `JSONB` column has no row here. Each clear column has a reason.
 | `harvest_workflow_executions.workflow_retry_policy` | Clear | Engine configuration, not payload. |
 | `harvest_workflow_executions.completion_callbacks` | Clear | Callback targets, not payload. |
 | `harvest_workflow_executions.migrated_from_shards` | Clear | Shard bookkeeping, not payload. |
-| `harvest_task_queue.input` | Covered | A workflow task and an activity task both store the input encoded. A finished activity row stays until task retention removes it. |
-| `harvest_task_queue.output` | Covered | The workflow task stores the same form as `harvest_workflow_executions.output`. An activity task stores its result encoded. A stored-result reference holds no payload and stays as it is. |
-| `harvest_task_queue.heartbeat_details` | Covered | The activity checkpoint. The heartbeat flusher encodes it, and a retry decodes it. |
+| `harvest_task_queue.input` | Covered | A workflow task and an activity task both store the input encoded. A finished activity row stays until task retention removes it. PII erasure tombstones it. |
+| `harvest_task_queue.output` | Covered | The workflow task stores the same form as `harvest_workflow_executions.output`. An activity task stores its result encoded. A stored-result reference holds no payload and the codec leaves it as it is. PII erasure tombstones an output that is not NULL. |
+| `harvest_task_queue.heartbeat_details` | Covered | The activity checkpoint. The heartbeat flusher encodes it, and a retry decodes it. PII erasure tombstones a checkpoint that is not NULL. |
 | `harvest_task_queue.retry_policy` | Clear | Engine configuration, not payload. |
 | `harvest_task_queue.trace_context` | Clear | Trace ids, not payload. |
 | `harvest_task_queue.required_capabilities` | Clear | Routing labels, not payload. |

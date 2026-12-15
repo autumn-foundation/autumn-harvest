@@ -131,6 +131,10 @@ A complete, runnable version is in
   start budget of each held task. The rules and result types follow
   Postgres. A run has no queue here, so a queue hold holds activity tasks
   only.
+- **Fork and rerun (issue #2939).** `fork(exec, request)` copies a history
+  prefix of a run to a new run, and leaves the source as it was.
+  `rerun(exec, request)` starts a new run from the recorded start parameters
+  of a finished run. Both take the Postgres rules and texts.
 - **Idempotent starts by default (issue #1068).** `start_workflow_with_id`
   applies the `AllowDuplicate` reuse policy. A duplicate `(workflow_name,
   workflow_id)` **attaches** to the existing, non-sealed run instead of
@@ -143,6 +147,10 @@ A complete, runnable version is in
   running run of a `(workflow_name, workflow_id)` key and refuses a terminal
   one. `signal_with_start` starts a run and signals it, or signals the run
   that exists, in one transaction.
+- **Update-with-start.** `update_with_start` starts a run and admits one
+  update, or admits it to the run that exists. A fresh start and its update
+  commit together, so a refused update starts no run. The handler runs in
+  the call, and the outcome carries its result.
 - **Cancel and terminate (issue #2021).** `cancel(exec, reason)` is
   cooperative. The next drive replays the body with
   `ctx.cancellation_reason()` set, so the body can run cleanup activities. The
@@ -175,10 +183,22 @@ A complete, runnable version is in
   schedule with their origin and slot. `backfill_schedule` starts the runs
   of planned past slots, as the Postgres backfill route does.
   `purge_terminal(older_than)`
-  removes old terminal runs and keeps live ones. Two triggers keep
+  removes old terminal runs and keeps live ones. A `PurgePolicy` with a
+  summary policy demotes each removed run into a summary row, as on
+  Postgres. Two triggers keep
   `harvest_events` append-only, the analog of the Postgres guard of issue
-  #1817. This backend has no sanctioned rewriter, so they refuse every
-  `UPDATE` and an `INSERT OR REPLACE`.
+  #1817. They refuse each `UPDATE` that no sanctioned writer makes, and an
+  `INSERT OR REPLACE`. The guard has two sanctioned writers.
+  `erase_workflow_payloads` tombstones the payloads of a terminal run, as
+  the Postgres erasure does, and refuses a run under an active legal hold.
+  `sweep_codec_reencryption_once` moves each stored codec envelope onto the
+  active key, as the Postgres rotation sweep does. Only the ciphertext
+  changes, and a compare-and-swap makes it lose to an erasure.
+- **Dead letters.** A run that reaches a history cap writes one dead letter,
+  as on Postgres. Each Harvest file holds the dead letters of its own runs.
+  `list_dead_letters`, `aggregate_dead_letters`, `replay_dead_letter`, the
+  discard methods and `redrive_dead_letter` act on them. A redrive reopens
+  the `FAILED` run. The quota check counts the dead letters of a key.
 
 ## Gaps
 
@@ -189,7 +209,7 @@ ships, a gap is rejected by name:
 - Distributed / multi-writer workers; multi-server crash recovery (#2948).
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - The full management API (`HarvestPlugin` serves the core routes, issue
-  #2467; the rest is #2941), sharding (#2949).
+  #2467; the rest is #2941), sharding and the dead-letter routes (#2949).
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local
@@ -201,6 +221,9 @@ Since issue #2607, the backend runs external (task-token) activities. A
 dispatcher reads `list_external_handoffs`, then settles each token with
 `complete_external` or `fail_external`. See
 [§9a of the docs guide](../../docs/sqlite-backend.md#9a-external-activities).
+`HarvestPlugin` serves the external token routes and the handoff reads on
+this backend too. `retry_activity_now` and `fail_activity_now` retry or
+fail one activity task, as the Postgres operator routes do.
 
 Since issue #2026, the backend supports child workflows and signal, cancel and
 await between runs. See

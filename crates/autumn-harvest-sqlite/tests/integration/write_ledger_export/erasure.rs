@@ -2,9 +2,9 @@
 //!
 //! This is the twin of the Postgres suite
 //! `crates/autumn-harvest/tests/integration/write_ledger_export_db_tests/erasure.rs`.
-//! This backend has no erase yet (#2945).
-//! [`SqliteRuntime::destroy_write_ledger_key`] stands in for it, and the later
-//! erase calls it. Each ledger row stays as it is, so the keyed chain still
+//! [`SqliteRuntime::erase_workflow_payloads`] destroys the key of each run
+//! that it erases. [`SqliteRuntime::destroy_write_ledger_key`] gives the same
+//! step on its own. Each ledger row stays as it is, so the keyed chain still
 //! verifies, and nobody can recompute an old digest (R29).
 
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,7 @@ use autumn_harvest::audit_chain::{AuditChainKey, GENESIS};
 use autumn_harvest::audit_export::{SinkAttempt, SinkFuture};
 use autumn_harvest::completion_callback::CallbackSecret;
 use autumn_harvest::ledger_digest::{DigestRole, LedgerKey, LedgerRoot, SealedLedgerKey};
+use autumn_harvest::retention::SummaryPolicy;
 use autumn_harvest::time::Timestamp;
 use autumn_harvest::types::ExecutionId;
 use autumn_harvest::write_ledger::{
@@ -20,8 +21,8 @@ use autumn_harvest::write_ledger::{
     StoredLedgerKey, WriteLedgerBatch, WriteLedgerExport, WriteLedgerRecord, WriteLedgerSink,
     ledger_link, plan_key,
 };
-use autumn_harvest_sqlite::SqliteRuntime;
 use autumn_harvest_sqlite::write_ledger::{entries_of, insert_key, load_key};
+use autumn_harvest_sqlite::{PurgePolicy, SqliteRuntime};
 use rusqlite::Connection;
 use serde_json::json;
 
@@ -265,4 +266,62 @@ async fn retention_deletes_the_write_ledger_key_with_the_run() {
         2,
         "retention changes no ledger row"
     );
+}
+
+/// An erasure destroys the digest key of the run and leaves a marker, as
+/// the Postgres erasure does. No ledger row changes.
+#[tokio::test]
+async fn an_erasure_destroys_the_digest_key_of_the_run() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("wl.sqlite3");
+    let (exec, _) = run(&path, WORKFLOW, Some(config())).await;
+    let conn = Connection::open(&path).expect("connect");
+    let before = entries_of(&conn, exec).expect("read");
+    assert_eq!(sealed_keys(&conn), 1);
+
+    let mut rt = runtime(&path, Some(config()));
+    rt.erase_workflow_payloads(exec, "dsr").expect("erase");
+    assert_eq!(
+        load_key(&conn, exec).expect("load"),
+        Some(StoredLedgerKey::Destroyed),
+        "the erasure destroys the key"
+    );
+    assert_eq!(sealed_keys(&conn), 0, "no key material stays");
+    assert_eq!(key_rows(&conn), 1, "the marker stays");
+    assert_eq!(
+        entries_of(&conn, exec).expect("read"),
+        before,
+        "the erasure changes no ledger row"
+    );
+    rt.erase_workflow_payloads(exec, "dsr")
+        .expect("erase again");
+    assert_eq!(key_rows(&conn), 1, "a second erasure adds no row");
+}
+
+/// A key that outlives the purge of its run is data to erase. The run row
+/// is gone, so no attempt can add a key, and the erasure leaves no marker.
+#[tokio::test]
+async fn a_summary_erasure_deletes_a_stray_key_and_leaves_no_marker() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("wl.sqlite3");
+    let (exec, _) = run(&path, WORKFLOW, Some(config())).await;
+    let mut rt = runtime(&path, Some(config()));
+    let policy = PurgePolicy::new()
+        .max_age(std::time::Duration::from_hours(24))
+        .summary(SummaryPolicy::for_days(30));
+    let later = Timestamp::now() + jiff::SignedDuration::from_hours(48);
+    let report = rt.purge_with_as_of(later, &policy).expect("purge");
+    assert_eq!(report.summarized, 1, "the purge keeps a summary");
+    let conn = Connection::open(&path).expect("connect");
+    assert_eq!(key_rows(&conn), 0, "the purge deletes the key");
+
+    let root = LedgerRoot::from_bytes(&ROOT).expect("a root");
+    let sealed = LedgerKey::generate().seal(&root, exec);
+    let root_id = LedgerCode::new("root-1").expect("a code");
+    assert!(insert_key(&conn, exec, &root_id, &sealed).expect("insert"));
+
+    let outcome = rt.erase_workflow_payloads(exec, "dsr").expect("erase");
+    assert!(outcome.summary_scrubbed);
+    assert_eq!(load_key(&conn, exec).expect("load"), None, "no marker");
+    assert_eq!(key_rows(&conn), 0);
 }

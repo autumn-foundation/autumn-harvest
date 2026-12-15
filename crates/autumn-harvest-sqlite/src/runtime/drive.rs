@@ -315,7 +315,17 @@ impl SqliteRuntime {
                 }
             }
         }
+        self.scan_sla_breaches((self.now_fn)().as_microsecond())?;
         Ok((progress, first_error))
+    }
+
+    /// Flag each run past its SLA deadline, after the runs of a pass.
+    ///
+    /// A run that closes late in the pass is then flagged in the same pass.
+    /// A breach is no progress: it changes no run, so it never keeps an idle
+    /// loop going.
+    fn scan_sla_breaches(&self, now_us: i64) -> SqliteResult<()> {
+        crate::sla::enforce_breaches(&self.conn, now_us, self.metrics.as_ref()).map(drop)
     }
 
     /// Like [`poll_once`](Self::poll_once) but with an injected "as-of" time. A
@@ -329,6 +339,7 @@ impl SqliteRuntime {
     /// this pass from driving the rest of the fleet (issue #1530).
     #[doc(hidden)]
     pub async fn poll_once_as_of(&mut self, now: Timestamp) -> SqliteResult<bool> {
+        let now_us = now.as_microsecond();
         // Millisecond precision — see `run_until_blocked_as_of` (issue #1069).
         let now = now.as_millisecond();
         // `_as_of` simulation: `failure_now() == now` (deterministic, sleep-free).
@@ -352,6 +363,7 @@ impl SqliteRuntime {
                 Err(err) => record_fleet_error(exec, err, &mut first_error),
             }
         }
+        self.scan_sla_breaches(now_us)?;
         first_error.map_or_else(|| Ok(progress), Err)
     }
 

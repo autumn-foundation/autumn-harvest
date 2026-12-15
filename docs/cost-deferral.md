@@ -158,7 +158,12 @@ let pick = best(&reports);
 - **The hold is per worker.** Each worker reads its own copy of the signal.
   Replicas that read one runtime-config key agree within
   `signal_refresh_secs`.
-- **Postgres only.** The `autumn-harvest-sqlite` backend does not use the
-  hold. On the plugin's `sqlite` feature, `cost_deferrable_activities` and
-  `WorkerConfig::with_cost_hold` fail the build and name the SQLite epic
-  (#2466), so a held type never runs unheld by accident.
+- **SQLite.** The `autumn-harvest-sqlite` runtime uses the hold too. Set it
+  with `SqliteRuntime::set_cost_hold`. On the plugin's `sqlite` feature,
+  `cost_deferrable_activities` and `WorkerConfig::with_cost_hold` feed it,
+  and the build checks the names as `try_build` does. Each claim scan reads
+  the signal once and skips a ready task of a held type. The task stays
+  `PENDING` and spends no attempt. Its start and close deadlines still
+  apply. The SQLite driver has no poll loop, so a held task wakes it at
+  the recheck time of the hold. One SQLite writer drains each file, so the
+  backlog cost of a held row is one skip in each claim of its run.

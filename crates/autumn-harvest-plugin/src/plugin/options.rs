@@ -264,6 +264,7 @@ impl HarvestPlugin {
 
     /// Set the time before a held dispatch reference returns to the channel
     /// (autumn#1720). Only a worker with a dispatch channel uses it. The
+    /// SQLite driver also wakes at it while it holds a ready task. The
     /// default is 5 seconds. The minimum is 1 second.
     #[must_use]
     pub const fn cost_hold_recheck(mut self, recheck: std::time::Duration) -> Self {

@@ -30,8 +30,11 @@
 //! appended to the replayable event log. Only the terminal outcome
 //! (`ActivityCompleted`, or `ActivityFailed` after the last attempt) reaches
 //! `harvest_events`. The Postgres engine does the same:
-//! `queue::requeue_for_retry` stores the attempt error on the task row. So each
-//! persisted history is a clean, terminal-only, replay-correct log.
+//! `queue::requeue_for_retry` stores the attempt error on the task row.
+//!
+//! Each attempt whose body runs also appends one `ActivityStarted` before the
+//! body, as on Postgres. See [`record_start`]. Replay steps over it, and the
+//! usage read counts it as one activity execution.
 
 use std::collections::HashMap;
 use std::task::Poll;
@@ -41,6 +44,7 @@ use autumn_harvest::circuit_breaker::{
     AttemptOutcome, CircuitBreakerRegistry, DispatchDecision, DispatchToken,
 };
 use autumn_harvest::context::{ActivityIdentity, SharedState, StampedHeartbeat};
+use autumn_harvest::fan_out::{STORED_RESULT_KEY, StoredResult};
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::write_ledger::StagedWrites;
@@ -140,7 +144,7 @@ pub async fn drain_ready(
         // early. In `_as_of` simulation `failure_now() == now`, so nothing
         // changes. A clock that steps back never reads before `now`.
         let claim_now = failure_now().max(now);
-        let Some((task, spec)) =
+        let Some((task, spec, sync)) =
             claim_ready(conn, exec_id, now, claim_now, activities, owner, claim_sync)?
         else {
             break;
@@ -174,10 +178,12 @@ pub async fn drain_ready(
         }
 
         // Ask the breaker after the deadline checks, as Postgres does. An open
-        // breaker runs no body. See [`breaker_admit`].
-        let ticket = match breaker_admit(conn, exec_id, &task, spec, owner.breakers, claim_now)? {
+        // breaker runs no body. An admitted task and a `FailFast` short
+        // circuit record a start here. No other task does. See
+        // [`breaker_admit`].
+        let ticket = match breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync)? {
             BreakerAdmit::Run(ticket) => ticket,
-            BreakerAdmit::Deferred => continue,
+            BreakerAdmit::Deferred | BreakerAdmit::Lost => continue,
             BreakerAdmit::Failed => {
                 produced = true;
                 if settle_after_first_terminal {
@@ -212,6 +218,7 @@ pub async fn drain_ready(
             }
             continue;
         }
+        record_attempt(owner.metrics, &task.name, elapsed, &result);
 
         // Enforce the start-to-close timeout (#1069) when the scheduling command
         // set one (`start_to_close_override`, stored on the task row). A
@@ -254,14 +261,7 @@ pub async fn drain_ready(
         //
         // The start-to-close check comes first, so an overrun of both records
         // `StartToClose`, as before.
-        let timed_out = if start_to_close_exceeded(elapsed, task.start_to_close_ms) {
-            Some(TimeoutType::StartToClose)
-        } else if schedule_to_close_exceeded(finalize_now, task.schedule_to_close_at) {
-            Some(TimeoutType::ScheduleToClose)
-        } else {
-            None
-        };
-        if let Some(timeout) = timed_out {
+        if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
             ticket.finish(AttemptOutcome::RetryableFailure);
             finalize_activity_timeout(conn, exec_id, &task, timeout)?;
             produced = true;
@@ -272,17 +272,19 @@ pub async fn drain_ready(
         }
 
         ticket.finish(breaker_outcome(&task, &result));
-        if finalize_activity_result_with_writes(
+        if finalize_body_result(
             conn,
             exec_id,
+            owner.result_store,
             &task,
             max_attempts,
-            now,
-            finalize_now,
+            (now, finalize_now, elapsed, failure_now),
             result,
             &llm_calls,
             staged_writes,
-        )? {
+        )
+        .await?
+        {
             produced = true;
             // Under an unsettled race, stop at a terminal event so the workflow
             // cancels the losers before they drain (issue #600). A retryable
@@ -309,6 +311,28 @@ pub async fn drain_ready(
     Ok(produced)
 }
 
+/// Record the duration and the outcome of one attempt that returned.
+///
+/// The Postgres worker records both for each attempt whose handler
+/// returns, before it reads the result. An attempt that breaks its
+/// heartbeat timeout returns nothing, so it records neither.
+fn record_attempt(
+    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
+    activity_name: &str,
+    elapsed: std::time::Duration,
+    result: &Result<Value, String>,
+) {
+    use autumn_harvest::telemetry::ActivityStatus;
+    let status = if result.is_ok() {
+        ActivityStatus::Completed
+    } else {
+        ActivityStatus::Failed
+    };
+    let queue = crate::runtime::METRICS_QUEUE;
+    metrics.record_activity_completed(activity_name, queue, elapsed.as_secs_f64(), status);
+    metrics.record_activity_attempt(activity_name, queue, status);
+}
+
 /// How the commit of a claim reaches the disk.
 ///
 /// The claim of a frozen task writes one value: `state = 'RUNNING'` on its
@@ -322,6 +346,10 @@ pub async fn drain_ready(
 /// file returns to the commit before it, where the row is `PENDING`. The WAL
 /// is one sequence, so the next synced commit also syncs the claim. A
 /// heartbeat or a result is thus never durable without its claim.
+///
+/// The `ActivityStarted` of a deferred claim is not synced either. It is
+/// later in the WAL than the claim, so it is never durable without the
+/// claim. The synced finalize of the attempt makes both durable.
 ///
 /// A claim that also freezes the defaults of a late-registered task stays
 /// synced (issue #1068). A lost freeze would let a changed registration set
@@ -421,6 +449,9 @@ fn session_gate(
 /// `now` is the start of the cycle. It selects the due tasks, so an
 /// immediate retry is due in the same pass. `claim_now` is the clock at the
 /// claim. The gates read it, so a token and a deadline use the real time.
+///
+/// The returned [`ClaimSync`] tells how the claim commit reached the disk.
+/// The start of the attempt uses the same level. See [`record_start`].
 #[allow(clippy::too_many_arguments)]
 fn claim_ready<'a>(
     conn: &mut Connection,
@@ -430,7 +461,8 @@ fn claim_ready<'a>(
     activities: &'a HashMap<String, ActivitySpec>,
     owner: &RunOwner<'_>,
     claim_sync: ClaimSync,
-) -> SqliteResult<Option<(ClaimedTask, Option<&'a ActivitySpec>)>> {
+) -> SqliteResult<Option<(ClaimedTask, Option<&'a ActivitySpec>, ClaimSync)>> {
+    // A cost hold reads its signal once per claim, as on Postgres.
     let scan = ClaimScan {
         exec_id,
         now,
@@ -438,6 +470,7 @@ fn claim_ready<'a>(
         activities,
         labels: owner.labels,
         breakers: owner.breakers,
+        held: owner.cost_hold.filter(|hold| hold.holds()),
     };
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
@@ -446,12 +479,12 @@ fn claim_ready<'a>(
         relaxed.restore()?;
         match claimed? {
             Claimed::Idle => return Ok(None),
-            Claimed::Task(task, spec) => return Ok(Some((*task, spec))),
+            Claimed::Task(task, spec) => return Ok(Some((*task, spec, ClaimSync::Deferred))),
             Claimed::NeedsSync => {}
         }
     }
     match claim_in_tx(conn, &scan, false)? {
-        Claimed::Task(task, spec) => Ok(Some((*task, spec))),
+        Claimed::Task(task, spec) => Ok(Some((*task, spec, ClaimSync::Full))),
         Claimed::Idle | Claimed::NeedsSync => Ok(None),
     }
 }
@@ -468,6 +501,8 @@ struct ClaimScan<'a, 'b> {
     /// The breakers of this worker. A task with a breaker takes its token
     /// at the breaker admission.
     breakers: &'b CircuitBreakerRegistry,
+    /// The cost hold of this worker while its signal is high, else `None`.
+    held: Option<&'b autumn_harvest::cost_hold::CostHold>,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -526,6 +561,7 @@ fn claim_in_tx<'a>(
             labels: scan.labels,
             rate: spec.dispatch.rate_limit.as_ref(),
             take_token: !scan.breakers.has_policy(&task.name),
+            cost_held: scan.held.is_some_and(|hold| hold.is_deferrable(&task.name)),
         };
         match dispatch::gate(&tx, &task, &gates, scan.claim_now)? {
             dispatch::Verdict::Take => {
@@ -584,6 +620,9 @@ pub struct RunOwner<'a> {
     pub workflow_id: &'a str,
     /// The run's workflow type, the `#[workflow]` fn name.
     pub workflow_type: &'a str,
+    /// The verified tenant of the run (issue #1977). `ActivityContext::run_tenant`
+    /// reads it. `None` = no tenant.
+    pub tenant: Option<&'a str>,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
     /// The worker that hosts the sessions of the run.
@@ -599,6 +638,23 @@ pub struct RunOwner<'a> {
     /// The write ledger switch of the runtime (issue #3073). `None` keeps
     /// the ledger off.
     pub write_ledger: Option<&'a std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The cost hold of this worker (autumn#1720). A claim skips a task of a
+    /// held type while its signal is high.
+    pub cost_hold: Option<&'a autumn_harvest::cost_hold::CostHold>,
+    /// The payload store of the fan-out result writer. `None` has no store.
+    pub result_store: Option<ResultStore<'a>>,
+    /// The recorder of the catalogue metrics. Each attempt records its
+    /// duration and its outcome on it.
+    pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
+}
+
+/// The payload store and the codecs of the fan-out result writer.
+#[derive(Clone, Copy)]
+pub struct ResultStore<'a> {
+    /// The store, behind its offloader.
+    pub offloader: &'a autumn_harvest::payload_store::PayloadOffloader,
+    /// The codecs that encode a blob, as the history encodes an event.
+    pub codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
 }
 
 /// The heartbeat channel capacity. The drain empties it on every poll, so a
@@ -641,6 +697,7 @@ fn activity_context(
         tx,
         task.heartbeat_details.clone(),
     )
+    .with_embedded_run_tenant(owner.tenant.map(str::to_owned))
     .with_queue_name(task.queue.clone())
     .with_task_id(task_id)
     .with_deadline(attempt_deadline(
@@ -855,6 +912,9 @@ enum BreakerAdmit<'a> {
     Deferred,
     /// A `FailFast` breaker failed the task with `CircuitOpen`.
     Failed,
+    /// The claim is no longer current, so no body runs. An operator fail-now
+    /// took the task and recorded its terminal event.
+    Lost,
 }
 
 /// The dispatch token of one attempt that a breaker tracks.
@@ -902,20 +962,41 @@ impl Drop for BreakerTicket<'_> {
 /// takes it here, as on Postgres. So a short circuit spends no token. With
 /// no token the task waits for the next one, and the breaker hears that the
 /// call did not start.
+///
+/// A task that runs records its start before this function returns, at the
+/// `sync` level of its claim. See [`record_start`]. A deferred task records
+/// no start, as on Postgres.
+///
+/// A claim that an operator fail-now took returns [`BreakerAdmit::Lost`],
+/// and no body runs, as on Postgres. The breaker hears that the call did not
+/// start, and the rate token of the call goes back to its bucket.
 fn breaker_admit<'a>(
     conn: &mut Connection,
     exec_id: ExecutionId,
     task: &ClaimedTask,
     spec: &ActivitySpec,
-    breakers: &'a CircuitBreakerRegistry,
+    owner: &RunOwner<'a>,
     claim_now: i64,
+    sync: ClaimSync,
 ) -> SqliteResult<BreakerAdmit<'a>> {
+    let breakers = owner.breakers;
     let untracked = BreakerTicket {
         breakers,
         name: String::new(),
         token: None,
     };
     let Some(policy) = breakers.policy(&task.name) else {
+        // The claim took the rate token of this task.
+        if !record_start(
+            conn,
+            exec_id,
+            task,
+            owner.sessions.worker_id,
+            sync,
+            claim_now,
+        )? {
+            return Ok(BreakerAdmit::Lost);
+        }
         return Ok(BreakerAdmit::Run(untracked));
     };
     match breakers.on_dispatch(&task.name, std::time::Instant::now()) {
@@ -933,13 +1014,25 @@ fn breaker_admit<'a>(
                     // Dropping the ticket tells the breaker that the call did
                     // not start.
                     drop(ticket);
-                    queue::defer_task(
+                    queue::postpone_task(
                         conn,
                         &task.task_id,
                         dispatch::capped_by_deadlines(task, at),
                     )?;
                     return Ok(BreakerAdmit::Deferred);
                 }
+            }
+            // An error or a lost claim here drops the ticket, so the breaker
+            // hears that the call did not start.
+            if !record_start(
+                conn,
+                exec_id,
+                task,
+                owner.sessions.worker_id,
+                sync,
+                claim_now,
+            )? {
+                return Ok(BreakerAdmit::Lost);
             }
             Ok(BreakerAdmit::Run(ticket))
         }
@@ -967,20 +1060,89 @@ fn breaker_admit<'a>(
                     retry_after,
                 )
                 .into_error_payload();
-                finalize_activity_result(
-                    conn,
-                    exec_id,
-                    task,
-                    1,
-                    claim_now,
-                    claim_now,
-                    Err(error),
-                    &[],
-                )?;
+                // Postgres records a start before the `CircuitOpen` failure,
+                // although no body runs. Both commit in one transaction here.
+                // A lost claim writes nothing.
+                let tx = conn.transaction()?;
+                if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+                    return Ok(BreakerAdmit::Lost);
+                }
+                append_start(&tx, exec_id, task, owner.sessions.worker_id)?;
+                finalize_within_tx(&tx, exec_id, task, 1, claim_now, claim_now, Err(error), &[])?;
+                tx.commit()?;
                 Ok(BreakerAdmit::Failed)
             }
         },
     }
+}
+
+/// Append `ActivityStarted` for the attempt of `task` whose body runs next.
+///
+/// Postgres appends this event after its dispatch gates, in its own
+/// transaction, and only while the claim is held. This function does the
+/// same.
+///
+/// The return is `false` when an operator fail-now took the claim. Then the
+/// call writes no start, and the body must not run. The rate token that the
+/// call took goes back to its bucket in the same transaction, as on
+/// Postgres.
+///
+/// `sync` is the level of the claim commit. Under [`ClaimSync::Deferred`]
+/// this commit is not synced either. A power loss that drops the start then
+/// also drops the claim. The reopen reclaims the task, and the next attempt
+/// writes a new start.
+fn record_start(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    worker_id: &str,
+    sync: ClaimSync,
+    claim_now: i64,
+) -> SqliteResult<bool> {
+    if sync == ClaimSync::Deferred {
+        let mut relaxed = RelaxedSync::begin(conn)?;
+        let recorded = record_start_tx(relaxed.conn, exec_id, task, worker_id, claim_now);
+        // Restore the sync level first, so an error below cannot skip it.
+        relaxed.restore()?;
+        return recorded;
+    }
+    record_start_tx(conn, exec_id, task, worker_id, claim_now)
+}
+
+/// One transaction of [`record_start`].
+fn record_start_tx(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    worker_id: &str,
+    claim_now: i64,
+) -> SqliteResult<bool> {
+    let tx = conn.transaction()?;
+    let current = queue::claim_is_current(&tx, &task.task_id, task.attempt)?;
+    if current {
+        append_start(&tx, exec_id, task, worker_id)?;
+    } else if let Some(key) = &task.dispatch.rate_limit_key {
+        dispatch::refund_token(&tx, key, claim_now)?;
+    }
+    tx.commit()?;
+    Ok(current)
+}
+
+/// Append `ActivityStarted` for `task` in the caller's transaction.
+fn append_start(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    worker_id: &str,
+) -> SqliteResult<()> {
+    store::append_event(
+        conn,
+        exec_id,
+        &WorkflowEvent::ActivityStarted {
+            activity_id: task.activity_id,
+            worker_id: autumn_harvest::WorkerId::new(worker_id),
+        },
+    )
 }
 
 /// The breaker outcome of a body result, as on Postgres. Only a retryable
@@ -1367,7 +1529,8 @@ enum IngestRow {
 #[must_use]
 pub struct SignalIngest {
     planned: Vec<(WorkflowEvent, IngestRow)>,
-    /// The stored JSON bytes of the planned events.
+    /// The plain JSON bytes of the planned events, an estimate of their
+    /// stored size.
     bytes: u64,
 }
 
@@ -1377,6 +1540,10 @@ pub struct SignalIngest {
 /// once the room is full. It then holds at most one event past the room,
 /// which makes the cap check fail the run. So a signal flood never loads past
 /// the caps into memory.
+///
+/// The byte room is a bound on memory, not a cap decision. The plan counts
+/// the plain JSON of each event. A payload codec can store an event in more
+/// or fewer bytes. The cap check then reads the stored rows and decides.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IngestBudget {
     events: Option<u64>,
@@ -1468,7 +1635,7 @@ impl SignalIngest {
         Ok(plan)
     }
 
-    /// Add one event and count its stored bytes.
+    /// Add one event and count its plain JSON bytes.
     fn push(&mut self, event: WorkflowEvent, row: IngestRow) -> SqliteResult<()> {
         let bytes = serde_json::to_string(&event)?.len() as u64;
         self.bytes = self.bytes.saturating_add(bytes);
@@ -1476,10 +1643,12 @@ impl SignalIngest {
         Ok(())
     }
 
-    /// The stored JSON bytes of the planned events. The byte cap counts them
-    /// as stored history, as Postgres does after its own ingest.
-    pub const fn bytes(&self) -> u64 {
-        self.bytes
+    /// The number of planned events.
+    ///
+    /// The cap check of a cycle counts the stored bytes of this many rows
+    /// after the stored history.
+    pub const fn len(&self) -> usize {
+        self.planned.len()
     }
 
     /// The planned events, in history order.
@@ -1510,41 +1679,19 @@ impl SignalIngest {
 ///
 /// Returns `true` if a terminal event was appended, so the run may progress.
 /// A crash before the commit leaves the task `RUNNING` for orphan reclaim. A
-/// crash after it leaves a clean `DONE` row and a terminal-only history.
+/// crash after it leaves a clean `DONE` row. The history then holds the start
+/// of the attempt and one terminal event.
 ///
 /// A completion also writes `llm_calls` to the cost ledger in the same
-/// transaction (issue #2275). Any other outcome drops them.
+/// transaction (issue #2275). Any other outcome drops them. The staged
+/// write ledger entries of the attempt follow the same rule (issue #3073).
+///
+/// A task that is no longer `RUNNING` at its claimed attempt writes nothing,
+/// and the call returns `false`. An operator fail-now while the body ran has
+/// then recorded the one terminal event. The session steps call
+/// [`finalize_within_tx`] directly, because no body runs before them.
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_activity_result(
-    conn: &mut Connection,
-    exec_id: ExecutionId,
-    task: &ClaimedTask,
-    max_attempts: u32,
-    now: i64,
-    failure_now: i64,
-    result: Result<serde_json::Value, String>,
-    llm_calls: &[LlmCall],
-) -> SqliteResult<bool> {
-    finalize_activity_result_with_writes(
-        conn,
-        exec_id,
-        task,
-        max_attempts,
-        now,
-        failure_now,
-        result,
-        llm_calls,
-        None,
-    )
-}
-
-/// [`finalize_activity_result`], with the staged write ledger entries of
-/// the attempt (issue #3073).
-///
-/// A completion stores them with its event, as on Postgres. Any other
-/// outcome drops them.
-#[allow(clippy::too_many_arguments)]
-fn finalize_activity_result_with_writes(
     conn: &mut Connection,
     exec_id: ExecutionId,
     task: &ClaimedTask,
@@ -1556,6 +1703,11 @@ fn finalize_activity_result_with_writes(
     staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
+    // A result whose claim is lost writes nothing, not even its attempt row.
+    // An operator fail-now has then recorded the one terminal event.
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(false);
+    }
     let produced = finalize_within_tx_with_writes(
         &tx,
         exec_id,
@@ -1564,6 +1716,198 @@ fn finalize_activity_result_with_writes(
         now,
         failure_now,
         result,
+        llm_calls,
+        staged_writes,
+    )?;
+    tx.commit()?;
+    Ok(produced)
+}
+
+/// The clocks of one finalize: the cycle `now`, the finalize time, the real
+/// runtime of the body and the clock seam.
+type BodyClock<'a> = (
+    i64,
+    i64,
+    std::time::Duration,
+    &'a (dyn Fn() -> i64 + Send + Sync),
+);
+
+/// Returns the timeout that an attempt overran, if any.
+///
+/// Start-to-close comes first, so an overrun of both records `StartToClose`.
+fn post_body_timeout(
+    elapsed: std::time::Duration,
+    task: &ClaimedTask,
+    finalize_now: i64,
+) -> Option<TimeoutType> {
+    if start_to_close_exceeded(elapsed, task.start_to_close_ms) {
+        Some(TimeoutType::StartToClose)
+    } else if schedule_to_close_exceeded(finalize_now, task.schedule_to_close_at) {
+        Some(TimeoutType::ScheduleToClose)
+    } else {
+        None
+    }
+}
+
+/// Finalize the body result of `task`, through the result writer when the
+/// task has one. See [`BodyClock`] for `clock`.
+///
+/// The upload of a writer result runs after the post-body deadline checks.
+/// The upload can take any time. So the checks run again after the upload,
+/// with a fresh clock, and the upload time counts toward start-to-close. The
+/// Postgres timeout scanner times out a `RUNNING` row past its deadline,
+/// whatever its result. This backend has no scanner, so it seals the timeout
+/// inline. A timeout writes no reference row. The orphan sweep reclaims the
+/// blob, as it does for a lost claim.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_body_result(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    store: Option<ResultStore<'_>>,
+    task: &ClaimedTask,
+    max_attempts: u32,
+    clock: BodyClock<'_>,
+    result: Result<Value, String>,
+    llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
+) -> SqliteResult<bool> {
+    let (now, mut finalize_now, elapsed, failure_now) = clock;
+    let uploads = store.is_some() && task.result_writer && result.is_ok();
+    let upload_started = std::time::Instant::now();
+    let (result, stored) = store_writer_result(store, task, result).await;
+    if uploads {
+        finalize_now = failure_now();
+        let attempt = elapsed.saturating_add(upload_started.elapsed());
+        if let Some(timeout) = post_body_timeout(attempt, task, finalize_now) {
+            finalize_activity_timeout(conn, exec_id, task, timeout)?;
+            return Ok(true);
+        }
+    }
+    match stored {
+        Some(stored) => finalize_stored_result(
+            conn,
+            exec_id,
+            task,
+            finalize_now,
+            &stored,
+            llm_calls,
+            staged_writes,
+        ),
+        None => finalize_activity_result(
+            conn,
+            exec_id,
+            task,
+            max_attempts,
+            now,
+            finalize_now,
+            result,
+            llm_calls,
+            staged_writes,
+        ),
+    }
+}
+
+/// Store the result of a writer task in the payload store.
+///
+/// This mirrors the Postgres worker. The upload runs once, before the
+/// transaction opens. A task with no writer flag, a failure and a result
+/// nested past the depth cap come back as they are. The finalize then
+/// refuses the deep result.
+///
+/// A writer task on a worker with no store records its value inline. A value
+/// that holds the reserved key would then read as a reference, so it fails
+/// with the Postgres `ReservedResultKey` failure.
+///
+/// A failed upload becomes a retryable failure. The Postgres worker leaves
+/// that claim to its lease. This backend has no lease scanner, so the retry
+/// policy decides.
+async fn store_writer_result(
+    store: Option<ResultStore<'_>>,
+    task: &ClaimedTask,
+    result: Result<Value, String>,
+) -> (Result<Value, String>, Option<StoredResult>) {
+    use autumn_harvest::failure::IntoActivityErrorString as _;
+    let output = match result {
+        Ok(output) if task.result_writer => output,
+        other => return (other, None),
+    };
+    let Some(store) = store else {
+        if output.get(STORED_RESULT_KEY).is_none() {
+            return (Ok(output), None);
+        }
+        let error = autumn_harvest::failure::ActivityFailure::non_retryable(
+            "ReservedResultKey",
+            format!(
+                "activity '{}' result carries the reserved key '{STORED_RESULT_KEY}' and \
+                 this worker has no PayloadStore to write it",
+                task.name
+            ),
+        )
+        .into_error_payload();
+        return (Err(error), None);
+    };
+    if autumn_harvest::payload_depth::nests_past_cap(&output) {
+        return (Ok(output), None);
+    }
+    let written = StoredResult::write(
+        store.offloader.store().as_ref(),
+        store.codecs,
+        task.activity_id,
+        &output,
+    )
+    .await;
+    match written {
+        Ok(stored) => (Ok(output), Some(stored)),
+        Err(error) => (
+            Err(format!(
+                "activity '{}' result was not stored in the PayloadStore: {error}",
+                task.name
+            )),
+            None,
+        ),
+    }
+}
+
+/// Record the stored result of a writer task, as Postgres does.
+///
+/// `ActivityCompleted.output` holds the reference, and the codecs encode it
+/// in history. The reference row commits with the event, so retention can
+/// delete the blob with its last run. A stored result skips the result cap,
+/// because its value is out of line. A lost claim writes nothing and leaves
+/// the blob to the orphan sweep.
+fn finalize_stored_result(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    failure_now: i64,
+    stored: &StoredResult,
+    llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
+) -> SqliteResult<bool> {
+    let tx = conn.transaction()?;
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(false);
+    }
+    let output = stored.to_recorded_value();
+    store::record_attempt(
+        &tx,
+        exec_id,
+        &task.name,
+        task.attempt + 1,
+        &Ok(output.clone()),
+    )?;
+    let blob = autumn_harvest::payload_store::OffloadedRef {
+        blob_key: stored.key.clone(),
+        store_id: stored.store_id.clone(),
+        byte_len: stored.len,
+    };
+    crate::payload_refs::insert_refs(&tx, exec_id, &[blob], failure_now)?;
+    let produced = record_completion(
+        &tx,
+        exec_id,
+        task,
+        output,
+        failure_now,
         llm_calls,
         staged_writes,
     )?;
@@ -1842,6 +2186,9 @@ async fn run_body(
     };
     let elapsed = started.elapsed();
     let llm_calls = crate::llm_ledger::fill_unset_latency(llm_calls, elapsed);
+    // Refuse a deep result at once, as the Postgres worker does. A timeout
+    // branch below drops the result, and a deep tree drops by recursion.
+    let result = autumn_harvest::payload_depth::refuse_deep_result(&task.name, result);
 
     // A closure body sends no heartbeat. So it is silent for its whole
     // run, and the timeout is checked when it returns.
@@ -2022,6 +2369,11 @@ pub fn finalize_activity_timeout(
     timeout_type: TimeoutType,
 ) -> SqliteResult<()> {
     let tx = conn.transaction()?;
+    // A timeout of a lost claim writes nothing, as in
+    // [`finalize_activity_result`].
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(());
+    }
     finalize_timeout_within_tx(&tx, exec_id, task, timeout_type)?;
     tx.commit()?;
     Ok(())
@@ -2080,6 +2432,11 @@ pub fn finalize_heartbeat_timeout(
     failure_now: i64,
 ) -> SqliteResult<bool> {
     let tx = conn.transaction()?;
+    // A silent attempt of a lost claim writes nothing, as in
+    // [`finalize_activity_result`].
+    if !queue::claim_is_current(&tx, &task.task_id, task.attempt)? {
+        return Ok(false);
+    }
     let error = heartbeat_timeout_error(&task.name);
     let attempt_num = task.attempt + 1;
     store::record_attempt(&tx, exec_id, &task.name, attempt_num, &Err(error.clone()))?;
@@ -2224,6 +2581,9 @@ pub async fn run_local_attempt(
             result
         }
     };
+    // Refuse a deep result at once, as the Postgres worker does. The budget
+    // branch below drops the result, and a deep tree drops by recursion.
+    let result = autumn_harvest::payload_depth::refuse_deep_result(&run.name, result);
     let elapsed = started.elapsed();
     if elapsed > budget {
         return (Err(local_timeout_error(run, budget)), Vec::new(), None);
@@ -2575,6 +2935,7 @@ mod tests {
     fn open() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         conn
     }
 
@@ -2595,6 +2956,7 @@ mod tests {
         super::RunOwner {
             workflow_id: "wf-test",
             workflow_type: "test_workflow",
+            tenant: None,
             state: &TEST_STATE,
             sessions: crate::session::SessionHost {
                 worker_id: "worker-test",
@@ -2603,6 +2965,9 @@ mod tests {
             quota: None,
             labels: &TEST_LABELS,
             breakers: &TEST_BREAKERS,
+            cost_hold: None,
+            result_store: None,
+            metrics: &autumn_harvest::telemetry::NoOpMetrics,
             write_ledger: None,
         }
     }
@@ -2655,6 +3020,7 @@ mod tests {
             close_credit_ms: 0,
             dispatch: crate::dispatch::TaskDispatch::default(),
             held: false,
+            result_writer: false,
         }
     }
 
@@ -2770,6 +3136,7 @@ mod tests {
             0,
             Err("boom".into()),
             &[],
+            None,
         )
         .unwrap();
 
@@ -2826,8 +3193,18 @@ mod tests {
 
         let done = Ok(serde_json::json!("done"));
         assert!(
-            super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 7, done, &two_calls())
-                .unwrap()
+            super::finalize_activity_result(
+                &mut conn,
+                exec,
+                &task,
+                1,
+                0,
+                7,
+                done,
+                &two_calls(),
+                None
+            )
+            .unwrap()
         );
         let rows = crate::llm_ledger::rows_of(&conn, exec).unwrap();
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -2858,9 +3235,14 @@ mod tests {
             0,
             Err("boom".into()),
             &two_calls(),
+            None,
         )
         .unwrap();
         assert!(!retried, "the first failure retries");
+        // The retry is claimed again at its next attempt.
+        conn.execute("UPDATE harvest_tasks SET state = 'RUNNING'", [])
+            .unwrap();
+        let task = ClaimedTask { attempt: 1, ..task };
         let terminal = super::finalize_activity_result(
             &mut conn,
             exec,
@@ -2870,6 +3252,7 @@ mod tests {
             0,
             Err("boom".into()),
             &two_calls(),
+            None,
         )
         .unwrap();
         assert!(terminal, "the last failure ends the activity");
@@ -2881,8 +3264,18 @@ mod tests {
         let cap =
             usize::try_from(autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES).unwrap();
         let oversized = Ok(serde_json::json!("x".repeat(cap + 1)));
-        super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 0, oversized, &two_calls())
-            .unwrap();
+        super::finalize_activity_result(
+            &mut conn,
+            exec,
+            &task,
+            1,
+            0,
+            0,
+            oversized,
+            &two_calls(),
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             store::load_history(&conn, exec).unwrap()[..],
             [autumn_harvest::WorkflowEvent::ActivityFailed { .. }]
@@ -3181,7 +3574,7 @@ mod tests {
         let ingest =
             SignalIngest::plan(&conn, exec, 10, IngestBudget::remaining(policy, 1, 0)).unwrap();
         assert_eq!(ingest.events().count(), 2, "the room under the cap");
-        assert!(ingest.bytes() > 0);
+        assert!(ingest.bytes > 0);
     }
 
     // Issue #2020: the budget holds per event, also inside one signal's group
@@ -3406,9 +3799,18 @@ mod tests {
 
         // `max_attempts = 3`, yet the non-retryable failure ends the activity
         // on the FIRST attempt.
-        let produced =
-            super::finalize_activity_result(&mut conn, exec, &task, 3, 0, 0, Ok(oversized), &[])
-                .unwrap();
+        let produced = super::finalize_activity_result(
+            &mut conn,
+            exec,
+            &task,
+            3,
+            0,
+            0,
+            Ok(oversized),
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(
             produced,
             "an oversized result is a terminal event, not a retry"
@@ -3467,6 +3869,7 @@ mod tests {
             0,
             Ok(serde_json::json!({"ok": true})),
             &[],
+            None,
         )
         .unwrap();
         assert!(produced);
@@ -3513,7 +3916,7 @@ mod tests {
         let deep = nested(crate::MAX_PAYLOAD_DEPTH + 1);
 
         let produced =
-            super::finalize_activity_result(&mut conn, exec, &task, 3, 0, 0, Ok(deep), &[])
+            super::finalize_activity_result(&mut conn, exec, &task, 3, 0, 0, Ok(deep), &[], None)
                 .unwrap();
         assert!(produced, "a deep result is a terminal event, not a retry");
 
@@ -3599,7 +4002,8 @@ mod tests {
             value = serde_json::Value::Array(vec![value]);
         }
 
-        super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 0, Ok(value), &[]).unwrap();
+        super::finalize_activity_result(&mut conn, exec, &task, 1, 0, 0, Ok(value), &[], None)
+            .unwrap();
         match &store::load_history(&conn, exec).unwrap()[..] {
             [autumn_harvest::WorkflowEvent::ActivityFailed { error_type, .. }] => {
                 assert_eq!(error_type, crate::PAYLOAD_TOO_DEEP_ERROR_TYPE);
@@ -3694,6 +4098,110 @@ mod tests {
         );
     }
 
+    // An operator fail-now that takes the claim before the start leaves no
+    // start, and the body must not run, as on Postgres.
+    #[test]
+    fn a_claim_lost_before_the_start_runs_no_body() {
+        let mut conn = open();
+        let exec = ExecutionId::new();
+        store::insert_execution(
+            &conn,
+            exec,
+            "wf",
+            &exec.to_string(),
+            &serde_json::json!(null),
+        )
+        .unwrap();
+        seed_pending_activity(&conn, exec, "act");
+        let activities = one_activity();
+        let owner = test_owner();
+        let (task, spec, sync) =
+            super::claim_ready(&mut conn, exec, 0, 0, &activities, &owner, ClaimSync::Full)
+                .unwrap()
+                .expect("the task is claimed");
+
+        // A second writer fails the task while the claim is in flight.
+        conn.execute(
+            "UPDATE harvest_tasks SET state = 'FAILED' WHERE task_id = ?1",
+            [&task.task_id],
+        )
+        .unwrap();
+
+        let admit =
+            super::breaker_admit(&mut conn, exec, &task, spec.unwrap(), &owner, 0, sync).unwrap();
+        assert!(
+            matches!(admit, super::BreakerAdmit::Lost),
+            "a lost claim runs no body"
+        );
+        let history = store::load_history(&conn, exec).unwrap();
+        assert!(
+            !history
+                .iter()
+                .any(|e| matches!(e, autumn_harvest::WorkflowEvent::ActivityStarted { .. })),
+            "a lost claim records no start:\n{history:?}"
+        );
+    }
+
+    // A task past its total deadline at the claim runs no body. So it records
+    // no start, as the Postgres timeout scan records none for a pending row.
+    #[tokio::test]
+    async fn a_task_past_its_deadline_at_claim_appends_no_start() {
+        let mut conn = open();
+        let exec = ExecutionId::new();
+        store::insert_execution(
+            &conn,
+            exec,
+            "wf",
+            &exec.to_string(),
+            &serde_json::json!(null),
+        )
+        .unwrap();
+        seed_pending_activity(&conn, exec, "act");
+
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body_ran = ran.clone();
+        let mut activities = std::collections::HashMap::new();
+        activities.insert(
+            "act".to_string(),
+            spec_with_schedule_to_close(1_000, move |v| {
+                body_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(v)
+            }),
+        );
+
+        // The claim clock 1500 is past the deadline 1000.
+        let failure_now = || 1_500_i64;
+        let produced = drain_ready(
+            &mut conn,
+            exec,
+            &test_owner(),
+            0,
+            &failure_now,
+            &activities,
+            false,
+            ClaimSync::Full,
+        )
+        .await
+        .unwrap();
+        assert!(produced);
+
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "no body ran"
+        );
+        let history = store::load_history(&conn, exec).unwrap();
+        assert!(
+            matches!(
+                history[..],
+                [autumn_harvest::WorkflowEvent::ActivityTimedOut {
+                    timeout_type: autumn_harvest::TimeoutType::ScheduleToClose,
+                    ..
+                }]
+            ),
+            "only the timeout, with no start:\n{history:?}"
+        );
+    }
+
     // Control: a successful body whose finalize clock is still BEFORE the total
     // deadline completes normally. The recheck diverts only a LATE success.
     #[tokio::test]
@@ -3729,12 +4237,16 @@ mod tests {
         .unwrap();
         assert!(produced);
 
+        // The body ran, so its start comes before the one terminal event.
         let history = store::load_history(&conn, exec).unwrap();
-        assert_eq!(history.len(), 1, "exactly one terminal event");
+        assert_eq!(history.len(), 2, "one start and exactly one terminal event");
         assert!(
             matches!(
-                history[0],
-                autumn_harvest::WorkflowEvent::ActivityCompleted { .. }
+                history[..],
+                [
+                    autumn_harvest::WorkflowEvent::ActivityStarted { .. },
+                    autumn_harvest::WorkflowEvent::ActivityCompleted { .. },
+                ]
             ),
             "an under-deadline success completes normally:\n{history:?}"
         );
@@ -4153,6 +4665,7 @@ mod tests {
         conn.execute_batch("PRAGMA busy_timeout = 0;\nPRAGMA journal_mode = WAL;")
             .unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
 
         let exec = ExecutionId::new();
         seed_exec_with_pending_activity(&conn, exec, "act");
@@ -4220,6 +4733,7 @@ mod tests {
         conn.execute_batch("PRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;")
             .unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         let exec = ExecutionId::new();
         seed_exec_with_pending_activity(&conn, exec, "act");
         if frozen {
@@ -4280,6 +4794,7 @@ mod tests {
             activities: &activities,
             labels: &TEST_LABELS,
             breakers: &TEST_BREAKERS,
+            held: None,
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));

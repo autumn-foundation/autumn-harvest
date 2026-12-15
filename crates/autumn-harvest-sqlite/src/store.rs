@@ -54,6 +54,14 @@ pub struct RunConfig {
     /// The epoch-millisecond end of a local-activity retry backoff. A drive
     /// before it waits. A new run has none.
     pub local_retry_at: Option<i64>,
+    /// The soft SLA budget in milliseconds, clamped to the execution
+    /// timeout. `None` = no SLA.
+    pub sla_ms: Option<i64>,
+    /// The epoch-millisecond SLA deadline. `None` = no SLA.
+    pub sla_deadline_at: Option<i64>,
+    /// The verified tenant of the run (issue #1977). `None` = no tenant.
+    /// A successor, a child, a reset, a fork and a rerun copy it.
+    pub tenant: Option<String>,
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -69,8 +77,11 @@ pub fn insert_execution(
     insert_execution_with_config(conn, exec_id, workflow_name, workflow_id, input, &config)
 }
 
-/// Insert a `RUNNING` row with the timeout and retry settings of `config`
-/// (issue #2029).
+/// Insert a `RUNNING` row with the timeout and retry settings and the
+/// tenant of `config` (issues #2029 and #1977).
+///
+/// Each start path of a run reaches this insert, so it sets the start
+/// marker that [`take_start_pending`] reads.
 pub fn insert_execution_with_config(
     conn: &Connection,
     exec_id: ExecutionId,
@@ -82,8 +93,8 @@ pub fn insert_execution_with_config(
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
-           retry_of_exec_id) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10)",
+           retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending) \
+         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -96,6 +107,9 @@ pub fn insert_execution_with_config(
         config.attempt.max(1),
         config.retry_policy_json,
         config.retry_of.map(|e| e.to_string()),
+        config.sla_ms,
+        config.sla_deadline_at,
+        config.tenant,
     ])?;
     Ok(())
 }
@@ -160,6 +174,8 @@ pub struct CycleRow {
     pub workflow_id: String,
     /// The parent run, if this run is a child (issue #2026).
     pub parent: Option<ExecutionId>,
+    /// Whether the start metric of the run is not recorded yet.
+    pub start_pending: bool,
 }
 
 /// Read the [`CycleRow`] of `exec_id`.
@@ -170,7 +186,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         .prepare_cached(
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
-             cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id \
+             cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
+             sla_ms, sla_deadline_at, start_pending, tenant \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -184,6 +201,9 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(14)?,
+                    r.get::<_, Option<i64>>(15)?,
+                    r.get::<_, Option<String>>(17)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -191,12 +211,22 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                 r.get::<_, String>(11)?,
                 r.get::<_, String>(12)?,
                 r.get::<_, Option<String>>(13)?,
+                r.get::<_, bool>(16)?,
             ))
         })
         .optional()?
         .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
-    let (state, config, cancel_reason, cancel_from, input_json, workflow_name, workflow_id, parent) =
-        row;
+    let (
+        state,
+        config,
+        cancel_reason,
+        cancel_from,
+        input_json,
+        workflow_name,
+        workflow_id,
+        parent,
+        start_pending,
+    ) = row;
     let parent = parent
         .map(|id| {
             id.parse()
@@ -211,7 +241,28 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         workflow_name,
         workflow_id,
         parent,
+        start_pending,
     })
+}
+
+/// Clear the start marker of `exec_id`. Returns `true` when this call
+/// cleared it.
+///
+/// Only one call clears the marker of a run, so the start metric of the run
+/// is recorded once. A run of an older file has no marker and returns
+/// `false`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if the update fails.
+pub fn take_start_pending(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<bool> {
+    let changed = conn
+        .prepare_cached(
+            "UPDATE harvest_executions SET start_pending = 0 \
+             WHERE exec_id = ?1 AND start_pending = 1",
+        )?
+        .execute(params![exec_id.to_string()])?;
+    Ok(changed == 1)
 }
 
 /// The history length that a stored `cancel_from_seq` names.
@@ -228,6 +279,9 @@ type RunConfigColumns = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -240,6 +294,9 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         retry_policy_json,
         retry_of,
         local_retry_at,
+        sla_ms,
+        sla_deadline_at,
+        tenant,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -255,6 +312,9 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         retry_policy_json,
         retry_of,
         local_retry_at,
+        sla_ms,
+        sla_deadline_at,
+        tenant,
     })
 }
 
@@ -263,7 +323,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
     let row = conn
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
-             retry_policy_json, retry_of_exec_id, local_retry_at \
+             retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
+             tenant \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -275,11 +336,50 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .optional()?
         .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
     run_config_of(row)
+}
+
+/// The verified tenant of `exec_id` (issue #1977). `None` = no tenant.
+///
+/// An unknown id is [`SqliteError::ExecutionNotFound`].
+pub fn run_tenant(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<String>> {
+    conn.prepare_cached("SELECT tenant FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .ok_or(SqliteError::ExecutionNotFound(exec_id))
+}
+
+/// Whether a live or terminal run of the key `(workflow_name, workflow_id)`
+/// has a tenant other than `tenant` (issue #1977).
+///
+/// A sealed run is out of the reuse set, so it never counts. A run with no
+/// tenant counts as another tenant, as on Postgres.
+pub fn other_tenant_holds_key(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: &str,
+    tenant: &str,
+) -> SqliteResult<bool> {
+    let found = conn
+        .prepare_cached(
+            "SELECT 1 FROM harvest_executions \
+             WHERE workflow_name = ?1 AND workflow_id = ?2 \
+               AND state NOT IN ('CONTINUED_AS_NEW','TERMINATED') \
+               AND (tenant IS NULL OR tenant <> ?3) \
+             LIMIT 1",
+        )?
+        .query_row(params![workflow_name, workflow_id, tenant], |_| Ok(()))
+        .optional()?;
+    Ok(found.is_some())
 }
 
 /// Park `exec_id` until the local-activity backoff ends at `at` (issue
@@ -560,6 +660,27 @@ pub fn seal_execution(
     release_run(conn, exec_id)
 }
 
+/// Record how the run `exec` started, as Postgres records `start_source`
+/// and `start_source_ref`. `source_ref` names the run that `exec` started
+/// from, if any.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn stamp_start_source(
+    conn: &Connection,
+    exec: ExecutionId,
+    source: &str,
+    source_ref: Option<&str>,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET start_source = ?2, start_source_ref = ?3 \
+         WHERE exec_id = ?1",
+    )?
+    .execute(params![exec.to_string(), source, source_ref])?;
+    Ok(())
+}
+
 /// Store a cooperative cancel request on a `RUNNING` row (issue #2021).
 ///
 /// The first request wins. A repeat call changes nothing. The row also keeps
@@ -792,6 +913,74 @@ pub fn upsert_search_attrs(
 
 // ── Event log ────────────────────────────────────────────────────────────────
 
+/// The stored size in bytes of one `harvest_events` row.
+///
+/// The column holds the text that the codec function wrote, so the size is
+/// the size of the encoded event. With no argument the expression names
+/// `event_json`. With an alias `$t` it names `$t.event_json`.
+///
+/// The history cache, the history caps, the quota and the usage report all
+/// sum this one expression. So they cannot disagree about the size of a run.
+macro_rules! stored_bytes_sql {
+    () => {
+        "length(CAST(event_json AS BLOB))"
+    };
+    ($t:literal) => {
+        concat!("length(CAST(", $t, ".event_json AS BLOB))")
+    };
+}
+pub(crate) use stored_bytes_sql;
+
+/// The stored size of a history up to one row.
+///
+/// `next_seq` is one past the last stored `seq`, or zero for an empty
+/// history. `bytes` is the sum of [`stored_bytes_sql`] over the rows below
+/// `next_seq`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredMark {
+    /// One past the last stored `seq`.
+    pub next_seq: i64,
+    /// The stored bytes of the rows below `next_seq`.
+    pub bytes: u64,
+}
+
+/// The stored rows of `exec_id` from `from_seq` on.
+///
+/// It returns one past the last `seq` at or after `from_seq`, or `from_seq`
+/// when there is no such row. It also returns the stored bytes of the rows
+/// in `from_seq..below_seq`. Call it in a transaction to see the rows that
+/// the transaction appended.
+///
+/// The statement reads only the rows at or after `from_seq`, through the
+/// primary key. So a check after a decision reads the new rows, not the
+/// whole history.
+pub fn stored_tail(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    from_seq: i64,
+    below_seq: i64,
+) -> SqliteResult<(i64, u64)> {
+    let (max, bytes): (Option<i64>, i64) = conn
+        .prepare_cached(concat!(
+            "SELECT MAX(seq), COALESCE(SUM(CASE WHEN seq < ?3 THEN ",
+            stored_bytes_sql!(),
+            " END), 0) FROM harvest_events WHERE exec_id = ?1 AND seq >= ?2"
+        ))?
+        .query_row(params![exec_id.to_string(), from_seq, below_seq], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    let next_seq = max.map_or(from_seq, |m| m.saturating_add(1));
+    Ok((next_seq, u64::try_from(bytes).unwrap_or_default()))
+}
+
+/// The [`StoredMark`] of the whole stored history of `exec_id`.
+///
+/// It reads no event as a value, so it costs no decode.
+pub fn stored_mark(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<StoredMark> {
+    let (next_seq, bytes) = stored_tail(conn, exec_id, 0, i64::MAX)?;
+    Ok(StoredMark { next_seq, bytes })
+}
+
 pub fn next_seq(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<i64> {
     let max: Option<i64> = conn
         .prepare_cached("SELECT MAX(seq) FROM harvest_events WHERE exec_id = ?1")?
@@ -816,9 +1005,10 @@ pub fn append_event_seq(
     event: &WorkflowEvent,
 ) -> SqliteResult<i64> {
     let seq = next_seq(conn, exec_id)?;
+    // The codec function encodes each payload field.
     conn.prepare_cached(
         "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
-         VALUES (?1, ?2, ?3, ?4)",
+         VALUES (?1, ?2, harvest_encode_event(?3), ?4)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -835,25 +1025,56 @@ pub fn load_history(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Vec
     Ok(load_history_sized(conn, exec_id)?.0)
 }
 
-/// Load the full ordered history and its stored size in bytes (issue #2023).
+/// Load the full ordered history and its [`StoredMark`].
 ///
-/// The size is the sum of the stored event JSON lengths. The byte cap reads
-/// it, so the load costs no second scan.
+/// The mark sums [`stored_bytes_sql`] over the rows that the load reads.
+/// The byte cap reads it, so the load costs no second scan.
+///
+/// The codec function decodes each payload field. The mark still counts
+/// the stored, encoded text.
 pub fn load_history_sized(
     conn: &Connection,
     exec_id: ExecutionId,
-) -> SqliteResult<(Vec<WorkflowEvent>, u64)> {
+) -> SqliteResult<(Vec<WorkflowEvent>, StoredMark)> {
+    let mut stmt = conn.prepare_cached(concat!(
+        "SELECT seq, harvest_decode_event(event_json), ",
+        stored_bytes_sql!(),
+        " FROM harvest_events WHERE exec_id = ?1 ORDER BY seq"
+    ))?;
+    let rows = stmt.query_map(params![exec_id.to_string()], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    let mut mark = StoredMark::default();
+    for r in rows {
+        let (seq, json, stored) = r?;
+        mark.bytes = mark
+            .bytes
+            .saturating_add(u64::try_from(stored).unwrap_or_default());
+        mark.next_seq = seq.saturating_add(1);
+        out.push(serde_json::from_str(&json)?);
+    }
+    Ok((out, mark))
+}
+
+/// Load the full ordered history, decoded under `codecs`.
+///
+/// The decode runs here, not in a codec function. So the load also serves
+/// a connection that an embedder opens.
+pub fn load_history_with_codecs(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+) -> SqliteResult<Vec<WorkflowEvent>> {
     let mut stmt = conn
         .prepare_cached("SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq")?;
     let rows = stmt.query_map(params![exec_id.to_string()], |row| row.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    let mut bytes = 0_u64;
-    for r in rows {
-        let json = r?;
-        bytes = bytes.saturating_add(json.len() as u64);
-        out.push(serde_json::from_str(&json)?);
-    }
-    Ok((out, bytes))
+    rows.map(|row| crate::codec::decode_stored(codecs, &row?))
+        .collect()
 }
 
 /// The successor that `exec_id` continued as, if any (issue #2023).
@@ -892,7 +1113,8 @@ pub fn retry_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<
 fn last_event(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<WorkflowEvent>> {
     let last: Option<String> = conn
         .prepare_cached(
-            "SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq DESC LIMIT 1",
+            "SELECT harvest_decode_event(event_json) FROM harvest_events \
+             WHERE exec_id = ?1 ORDER BY seq DESC LIMIT 1",
         )?
         .query_row(params![exec_id.to_string()], |row| row.get(0))
         .optional()?;
@@ -1127,6 +1349,44 @@ pub fn resolve_run_by_key(
     .transpose()
 }
 
+/// The run of a `(workflow_name, workflow_id)` key whose history admits
+/// `update_id`, and its state.
+///
+/// A keyed update-with-start reads it before any write. A retry then finds
+/// the first admission, as the Postgres dedupe does. The read is cold: only
+/// a keyed call runs it.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt-row error for a bad id.
+pub fn find_admitted_update(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: &str,
+    update_id: autumn_harvest::UpdateId,
+) -> SqliteResult<Option<(ExecutionId, String)>> {
+    let row = conn
+        .prepare_cached(
+            "SELECT x.exec_id, x.state FROM harvest_events e \
+             JOIN harvest_executions x ON x.exec_id = e.exec_id \
+             WHERE x.workflow_name = ?1 AND x.workflow_id = ?2 \
+               AND json_extract(e.event_json, '$.type') = 'UpdateAdmitted' \
+               AND json_extract(e.event_json, '$.data.update_id') = ?3 \
+             ORDER BY e.seq DESC LIMIT 1",
+        )?
+        .query_row(
+            params![workflow_name, workflow_id, update_id.to_string()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    row.map(|(id, state)| {
+        id.parse()
+            .map(|exec| (exec, state))
+            .map_err(|_| SqliteError::corrupt("exec_id"))
+    })
+    .transpose()
+}
+
 /// A staged signal awaiting delivery.
 pub struct PendingSignal {
     /// `harvest_signals.signal_seq`. Pass it to [`mark_signal_delivered`].
@@ -1254,6 +1514,7 @@ mod tests {
 
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         let parent = ExecutionId::new();
         let child = ExecutionId::new();
         let config = RunConfig {
@@ -1264,6 +1525,9 @@ mod tests {
             retry_policy_json: Some("{}".to_string()),
             retry_of: Some(parent),
             local_retry_at: None,
+            sla_ms: Some(3_000),
+            sla_deadline_at: Some(7_000),
+            tenant: Some("acme".to_string()),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)
@@ -1304,5 +1568,53 @@ mod tests {
             super::cycle_row(&conn, unknown),
             Err(SqliteError::ExecutionNotFound(id)) if id == unknown
         ));
+    }
+
+    /// The stored tail sums the encoded rows of its range. It does not sum
+    /// the plain JSON, and its `next_seq` is the one of the whole history.
+    #[test]
+    fn stored_tail_sums_only_the_encoded_rows_in_its_range() {
+        use autumn_harvest::ExecutionId;
+        use serde_json::json;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::codec::install(&conn, crate::codec::PadCodec::codecs()).unwrap();
+        let exec = ExecutionId::new();
+        super::insert_execution(&conn, exec, "wf", "k", &json!(null)).unwrap();
+        let signal = |n: i64| WorkflowEvent::SignalReceived {
+            signal_name: "go".to_string(),
+            payload: json!({ "n": n }),
+        };
+        for n in 0..4 {
+            super::append_event(&conn, exec, &signal(n)).unwrap();
+        }
+        let stored = |from: i64, below: i64| -> u64 {
+            conn.query_row(
+                "SELECT COALESCE(SUM(length(CAST(event_json AS BLOB))), 0) \
+                   FROM harvest_events WHERE exec_id = ?1 AND seq >= ?2 AND seq < ?3",
+                rusqlite::params![exec.to_string(), from, below],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|bytes| u64::try_from(bytes).unwrap())
+            .unwrap()
+        };
+        let plain = serde_json::to_string(&signal(1)).unwrap().len() as u64;
+        let next = super::next_seq(&conn, exec).unwrap();
+        assert_eq!(next, 4);
+
+        let (tail_next, bytes) = super::stored_tail(&conn, exec, 1, 3).unwrap();
+        assert_eq!(tail_next, next);
+        assert_eq!(bytes, stored(1, 3));
+        let pad = crate::codec::PadCodec::PAD as u64;
+        assert!(bytes > 2 * (plain + pad), "the rows hold the pad");
+
+        let mark = super::stored_mark(&conn, exec).unwrap();
+        assert_eq!(mark.next_seq, next);
+        assert_eq!(mark.bytes, stored(0, i64::MAX));
+        assert_eq!(super::load_history_sized(&conn, exec).unwrap().1, mark);
+
+        let (empty_next, none) = super::stored_tail(&conn, exec, 9, i64::MAX).unwrap();
+        assert_eq!((empty_next, none), (9, 0), "no row at or after the start");
     }
 }

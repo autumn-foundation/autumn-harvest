@@ -96,11 +96,12 @@ pub fn children(events: &[WorkflowEvent]) -> Vec<(ExecutionId, String)> {
         .collect()
 }
 
-/// Rule N1: drop the events that only Postgres writes.
+/// Rule N1: drop the activity start events.
 ///
-/// The Postgres worker records `ActivityStarted` when it claims an activity.
-/// The `SQLite` drive runs the body inline and records no claim. The core
-/// matcher skips the event, so it never changes a replay.
+/// Each backend records `ActivityStarted` before the body of an attempt runs.
+/// The Postgres worker writes it in its own transaction, so its place among
+/// the other events depends on timing. The core matcher skips the event, so
+/// it never changes a replay.
 const BACKEND_ONLY_EVENTS: &[&str] = &["ActivityStarted"];
 
 /// Rule N2: mask the instants in the event schema.

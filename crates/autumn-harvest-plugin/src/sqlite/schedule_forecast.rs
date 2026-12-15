@@ -31,6 +31,13 @@ pub fn routes() -> Router<ApiState> {
         .route("/admin/schedules/{id}/preview", get(preview))
 }
 
+/// The `{id}` segment of the preview route. A malformed id is a `400`, as
+/// on Postgres. A tenant route adds the tenant, which this ignores.
+#[derive(serde::Deserialize)]
+struct SqliteScheduleIdParams {
+    id: uuid::Uuid,
+}
+
 /// A count as the `i32` of a Postgres column.
 fn saturating_i32(count: u32) -> i32 {
     i32::try_from(count).unwrap_or(i32::MAX)
@@ -41,7 +48,8 @@ fn saturating_i32(count: u32) -> i32 {
 ///
 /// This backend keeps no row times and no fire claim, so `created_at` and
 /// `updated_at` hold the epoch and the claim is empty. No projection reads
-/// them.
+/// them. The answer of `PATCH /dags/{dag_name}` is this row, so it shows the
+/// epoch in both times.
 pub(super) fn harvest_row(row: &ScheduleSummary) -> HarvestSchedule {
     let (schedule_expr, timezone) = expr_of(&row.schedule);
     let (catchup_policy, catchup_window_secs) = row
@@ -115,7 +123,7 @@ async fn exclusions(
 /// unknown one a `404`, as on Postgres.
 async fn preview(
     State(state): State<ApiState>,
-    Path(id): Path<uuid::Uuid>,
+    Path(SqliteScheduleIdParams { id }): Path<SqliteScheduleIdParams>,
     Query(params): Query<crate::api::SchedulePreviewQuery>,
 ) -> Result<Response, AutumnError> {
     let count = params.count.clamp(1, 100);

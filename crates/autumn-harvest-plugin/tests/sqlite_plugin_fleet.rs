@@ -14,11 +14,21 @@
 #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
+use autumn_harvest_agent::{
+    AGENT_WORKFLOW_NAME, AgentError, AgentHarness, AgentId, AgentMemory, AgentModel, AgentOp,
+    AgentProfile, ChatMessage, ChatRequest, ChatResponse, ContentPart, InMemoryMemoryStore,
+    InMemoryOverlayStore, StopReason, TokenUsage, agent_info,
+};
 use autumn_harvest_plugin::HarvestPlugin;
-use autumn_harvest_plugin::sqlite::{HarvestFleet, HarvestTenant, StartOptions};
+use autumn_harvest_plugin::sqlite::{
+    ExecutionFilter, ExecutionSummary, HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions,
+    agent,
+};
 use autumn_web::config::{AutumnConfig, DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet::DatabaseFleet;
 use autumn_web::fleet_layout::FleetDbKey;
@@ -441,6 +451,183 @@ async fn tenant_read_routes_and_vantage_read_only_the_tenant_file() {
         .send()
         .await;
     logs.assert_status(401);
+    fx.fleet.close_all().await;
+}
+
+/// The circuit and rate-limit routes serve each tenant from its own file. A
+/// baseline set on one tenant is absent from the list of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rate_limit_routes_serve_each_tenant_file() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    fx.client
+        .post("/harvest/tenants/acme/admin/rate-limits/noisy")
+        .json(&json!({ "refill_rate": 2.0, "burst": 3.0 }))
+        .send()
+        .await
+        .assert_ok();
+    let acme: Value = fx
+        .client
+        .get("/harvest/tenants/acme/admin/rate-limits")
+        .send()
+        .await
+        .json();
+    let keys: Vec<&str> = acme
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    assert_eq!(keys, ["noisy"], "{acme}");
+    let bee: Value = fx
+        .client
+        .get("/harvest/tenants/bee/admin/rate-limits")
+        .send()
+        .await
+        .json();
+    assert_eq!(bee, json!([]), "the baseline stays in the acme file");
+    let circuits: Value = fx
+        .client
+        .get("/harvest/tenants/bee/admin/circuits")
+        .send()
+        .await
+        .json();
+    assert_eq!(circuits, json!([]), "no activity declares a breaker");
+    fx.client
+        .get("/harvest/tenants/bee/admin/circuits/whoami")
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .delete("/harvest/tenants/bee/admin/rate-limits/whoami/override")
+        .send()
+        .await
+        .assert_status(404);
+    fx.fleet.close_all().await;
+}
+
+/// One request, sent to the control route and to the same route of tenant
+/// `acme`. Each tenant route reads its parameters by name, so it answers
+/// as the control route does. Returns the shared status.
+async fn same_on_tenant(fx: &Fixture, method: &str, path: &str, body: Option<Value>) -> u16 {
+    let mut statuses = Vec::new();
+    for prefix in ["/harvest", "/harvest/tenants/acme"] {
+        let uri = format!("{prefix}{path}");
+        let request = match method {
+            "GET" => fx.client.get(&uri),
+            "POST" => fx.client.post(&uri),
+            "PUT" => fx.client.put(&uri),
+            "DELETE" => fx.client.delete(&uri),
+            other => panic!("no test method {other}"),
+        };
+        let request = match &body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        let response = request.send().await;
+        statuses.push((response.status.as_u16(), response.text()));
+    }
+    let (control, tenant) = (&statuses[0], &statuses[1]);
+    assert_eq!(
+        control.0, tenant.0,
+        "{method} {path}: control {control:?}, tenant {tenant:?}"
+    );
+    control.0
+}
+
+/// The activity routes read the activity name and the external token by
+/// name. A tenant route then reaches its handler.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_activity_routes_read_their_path_on_a_tenant() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme"]).await;
+    let token = uuid::Uuid::new_v4();
+    assert_eq!(
+        same_on_tenant(&fx, "GET", "/activities/whoami", None).await,
+        200
+    );
+    let unknown = [
+        (
+            "POST",
+            format!("/activities/external/{token}/complete"),
+            Some(json!({ "output": null })),
+        ),
+        (
+            "POST",
+            format!("/activities/external/{token}/fail"),
+            Some(json!({ "error": "boom" })),
+        ),
+        (
+            "POST",
+            format!("/activities/external/{token}/heartbeat"),
+            Some(json!({})),
+        ),
+        ("GET", format!("/admin/external-handoffs/{token}"), None),
+    ];
+    for (method, path, body) in unknown {
+        assert_eq!(same_on_tenant(&fx, method, &path, body).await, 404);
+    }
+    fx.fleet.close_all().await;
+}
+
+/// The calendar routes read the calendar name by name. A tenant route then
+/// reads, replaces and deletes a calendar of the tenant file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_calendar_routes_read_their_path_on_a_tenant() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme"]).await;
+    let create = json!({ "name": "quiet-days" });
+    assert_eq!(
+        same_on_tenant(&fx, "POST", "/calendars", Some(create)).await,
+        201
+    );
+    assert_eq!(
+        same_on_tenant(&fx, "GET", "/calendars/quiet-days", None).await,
+        200
+    );
+    let dates = json!({ "exclusion_dates": ["2026-12-25"] });
+    assert_eq!(
+        same_on_tenant(&fx, "PUT", "/calendars/quiet-days", Some(dates)).await,
+        204
+    );
+    assert_eq!(
+        same_on_tenant(&fx, "DELETE", "/calendars/quiet-days", None).await,
+        204
+    );
+    fx.fleet.close_all().await;
+}
+
+/// The schedule backfill, preview and history routes read the schedule id
+/// by name. A tenant route then answers an unknown schedule as the control
+/// route does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schedule_routes_read_their_path_on_a_tenant() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme"]).await;
+    let id = uuid::Uuid::new_v4();
+    let window = json!({ "from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z" });
+    let cases = [
+        (
+            "POST",
+            format!("/admin/schedules/{id}/backfill"),
+            Some(window),
+            404,
+        ),
+        ("GET", format!("/admin/schedules/{id}/preview"), None, 404),
+        ("GET", format!("/admin/schedules/{id}/decisions"), None, 200),
+        ("GET", format!("/admin/schedules/{id}/runs"), None, 404),
+    ];
+    for (method, path, body, want) in cases {
+        assert_eq!(
+            same_on_tenant(&fx, method, &path, body).await,
+            want,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        same_on_tenant(&fx, "GET", "/admin/schedules/not-a-uuid/preview", None).await,
+        400
+    );
     fx.fleet.close_all().await;
 }
 
@@ -895,6 +1082,364 @@ async fn a_tenant_dag_triggers_lists_and_shows_its_graph() {
     assert_eq!(graph.json::<Value>()["state"], "COMPLETED");
 }
 
+/// Mint a `mutate` token for `tenant` on the control Harvest. Returns the
+/// `Bearer` header.
+async fn mint_for_tenant(client: &TestClient, tenant: &str) -> String {
+    let minted = client
+        .post("/harvest/admin/tokens")
+        .json(&json!({ "name": tenant, "scope": "mutate", "tenant": tenant }))
+        .send()
+        .await;
+    minted.assert_status(201);
+    let secret = minted.json::<Value>()["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    format!("Bearer {secret}")
+}
+
+/// The history of `exec` in the file of `tenant` replays on the core.
+async fn assert_replays(client: &TestClient, tenant: &str, exec: &str) {
+    let fleet = client
+        .state()
+        .extension::<HarvestFleet>()
+        .expect("the plugin installs HarvestFleet");
+    let harvest = fleet.open_for(tenant).await.expect("open the tenant");
+    let events = harvest
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    let report = WorkflowReplayer::new()
+        .register(vec![tenant_flow_info()])
+        .replay_from_events(events)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+/// A tenant token reaches its own run in the file of its tenant, on the
+/// tenant route and on the control route (issue #1977). A start on either
+/// route puts its run in that file, with the tenant. The route of another
+/// tenant is a `403`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_token_reaches_its_own_runs_in_its_own_file() {
+    let fx = boot_plugin("dev", "tenant", &[], plugin().enable_api_tokens());
+    provision(&fx.fleet, &["acme", "globex"]).await;
+    let acme = mint_for_tenant(&fx.client, "acme").await;
+
+    let started = fx
+        .client
+        .post("/harvest/tenants/acme/workflows/tenant_flow/start")
+        .header("authorization", &acme)
+        .json(&json!({ "input": false }))
+        .send()
+        .await;
+    started.assert_status(201);
+    let exec = started.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let output = completed(&fx.client, "acme", &exec).await;
+    assert_eq!(output["who"], "tenant:acme");
+    for path in [
+        format!("/harvest/tenants/acme/workflows/{exec}"),
+        format!("/harvest/workflows/{exec}"),
+    ] {
+        let read = fx
+            .client
+            .get(&path)
+            .header("authorization", &acme)
+            .send()
+            .await;
+        read.assert_ok();
+        assert_eq!(
+            read.json::<Value>()["execution"]["tenant"],
+            "acme",
+            "{path}"
+        );
+    }
+    let other = fx
+        .client
+        .get(&format!("/harvest/tenants/globex/workflows/{exec}"))
+        .header("authorization", &acme)
+        .send()
+        .await;
+    other.assert_status(403);
+    // The run is in the file of its tenant, not in the control file.
+    fx.client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .assert_status(404);
+
+    let control = fx
+        .client
+        .post("/harvest/workflows/tenant_flow/start")
+        .header("authorization", &acme)
+        .json(&json!({ "input": false }))
+        .send()
+        .await;
+    control.assert_status(201);
+    let placed = control.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let output = completed(&fx.client, "acme", &placed).await;
+    assert_eq!(output["who"], "tenant:acme", "the run is in the acme file");
+    fx.client
+        .get(&format!("/harvest/workflows/{placed}"))
+        .send()
+        .await
+        .assert_status(404);
+    assert_replays(&fx.client, "acme", &exec).await;
+    assert_replays(&fx.client, "acme", &placed).await;
+    fx.fleet.close_all().await;
+}
+
+/// In a slot fleet, two tenants can share one file. The row check keeps the
+/// run of one tenant from the other, as a `404` (issue #1977).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_slot_file_keeps_a_run_from_another_tenant() {
+    let fx = boot_plugin("dev", "slot", &[], plugin().enable_api_tokens());
+    let slot = key(&fx.fleet, "t0");
+    let neighbour = (1..1_000_000)
+        .map(|n| format!("t{n}"))
+        .find(|tenant| key(&fx.fleet, tenant) == slot)
+        .expect("two tenants share a slot");
+    provision(&fx.fleet, &["t0"]).await;
+    let first = mint_for_tenant(&fx.client, "t0").await;
+    let second = mint_for_tenant(&fx.client, &neighbour).await;
+
+    let started = fx
+        .client
+        .post("/harvest/tenants/t0/workflows/tenant_flow/start")
+        .header("authorization", &first)
+        .json(&json!({ "input": true }))
+        .send()
+        .await;
+    started.assert_status(201);
+    let exec = started.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.client
+        .get(&format!("/harvest/tenants/{neighbour}/workflows/{exec}"))
+        .header("authorization", &second)
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .post(&format!(
+            "/harvest/tenants/{neighbour}/workflows/{exec}/cancel"
+        ))
+        .header("authorization", &second)
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .get(&format!("/harvest/tenants/t0/workflows/{exec}"))
+        .header("authorization", &first)
+        .send()
+        .await
+        .assert_ok();
+    fx.client
+        .post(&format!("/harvest/tenants/t0/workflows/{exec}/signal/go"))
+        .header("authorization", &first)
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(202);
+    let output = completed(&fx.client, "t0", &exec).await;
+    assert_eq!(output["who"], slot.name());
+    assert_replays(&fx.client, "t0", &exec).await;
+    fx.fleet.close_all().await;
+}
+
+/// A model with no script. A `remember` message saves its fact in memory.
+/// A tool result gives `noted`. Any other message gives the system prompt
+/// back, so a test reads the memory that the op saw.
+#[derive(Debug)]
+struct EchoMemory;
+
+impl AgentModel for EchoMemory {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let text = |message: &ChatMessage| {
+            message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        let last = request.messages.last().expect("a message");
+        let tool_result = last
+            .content
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+        let content = if tool_result {
+            vec![ContentPart::Text("noted".to_owned())]
+        } else if let Some(fact) = text(last).strip_prefix("remember ") {
+            vec![ContentPart::ToolCall {
+                id: "m1".to_owned(),
+                name: "memory".to_owned(),
+                arguments: json!({ "action": "add", "block": "memory", "text": fact }),
+            }]
+        } else {
+            vec![ContentPart::Text(text(&request.messages[0]))]
+        };
+        let stop_reason = if content
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolCall { .. }))
+        {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        };
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason,
+                usage: TokenUsage::new(1, 0),
+            })
+        })
+    }
+}
+
+fn memory_harness() -> AgentHarness {
+    AgentHarness::new(Arc::new(EchoMemory))
+        .memory(Arc::new(InMemoryMemoryStore::new()))
+        .agent(AgentProfile::new("support").memory(AgentMemory::Store))
+}
+
+/// The state of the agent `id` once its last answer passes `done`.
+async fn answered(harvest: &HarvestSqlite, id: &AgentId, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(Some(state)) = agent::state(harvest, id).await
+            && let Some(answer) = state.last_answer.as_deref()
+            && done(answer)
+        {
+            return answer.to_owned();
+        }
+        assert!(Instant::now() < deadline, "the agent {id} did not answer");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Delete the agent `id`, wait for its run to end, then replay each of its
+/// runs on the core.
+async fn ended_replays(harvest: &HarvestSqlite, id: &AgentId) -> Vec<ReplayReport> {
+    agent::delete(harvest, id, None)
+        .await
+        .expect("the delete is sent");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while agent::current_run(harvest, id)
+        .await
+        .expect("the run reads")
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "the run of {id} did not end");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let filter = ExecutionFilter::new()
+        .workflow_name(AGENT_WORKFLOW_NAME)
+        .workflow_id(id.as_str());
+    let page = harvest.list(filter).await.expect("list");
+    let mut reports = Vec::new();
+    for exec in page
+        .executions
+        .iter()
+        .filter_map(ExecutionSummary::execution_id)
+    {
+        let events = harvest.history(exec).await.expect("history");
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_state(memory_harness())
+            .with_workflow_id(id.as_str())
+            .replay_from_events(events)
+            .await;
+        reports.push(report);
+    }
+    assert!(!reports.is_empty(), "the agent has a run");
+    reports
+}
+
+/// Two tenants run one agent id, each on its own driver. Each tenant keeps
+/// its own memory, and each run replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_tenants_with_one_agent_id_keep_their_own_memory() {
+    let overlays = Arc::new(InMemoryOverlayStore::new(Arc::new(memory_harness())));
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        plugin()
+            .agent(memory_harness())
+            .agent_overlay_store(overlays),
+    );
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let harvest = fx.client.state().extension::<HarvestFleet>().unwrap();
+    let acme = harvest.open_for("acme").await.expect("open acme");
+    let bee = harvest.open_for("bee").await.expect("open bee");
+    let id = AgentId::new("support", "u1").expect("an agent id");
+
+    for (tenant, fact) in [(&acme, "alpha"), (&bee, "beta")] {
+        agent::send(
+            tenant,
+            &id,
+            &AgentOp::message(format!("remember {fact}")),
+            None,
+        )
+        .await
+        .expect("the op is sent");
+        answered(tenant, &id, |answer| answer == "noted").await;
+    }
+    for tenant in [&acme, &bee] {
+        agent::send(tenant, &id, &AgentOp::message("recall"), None)
+            .await
+            .expect("the op is sent");
+    }
+    let acme_prompt = answered(&acme, &id, |answer| answer != "noted").await;
+    let bee_prompt = answered(&bee, &id, |answer| answer != "noted").await;
+    assert!(acme_prompt.contains("alpha"), "{acme_prompt}");
+    assert!(!acme_prompt.contains("beta"), "{acme_prompt}");
+    assert!(bee_prompt.contains("beta"), "{bee_prompt}");
+    assert!(!bee_prompt.contains("alpha"), "{bee_prompt}");
+
+    // A strict replay needs a whole history, so each run ends first.
+    for tenant in [&acme, &bee] {
+        for report in ended_replays(tenant, &id).await {
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+    }
+
+    // The agent routes read global stores, so only the control router has
+    // them.
+    fx.client
+        .get("/harvest/agents/support/profile/versions")
+        .send()
+        .await
+        .assert_ok();
+    let nested = fx
+        .client
+        .get("/harvest/tenants/acme/agents/support/profile/versions")
+        .send()
+        .await;
+    assert_eq!(nested.status, 501, "{}", nested.text());
+    fx.fleet.close_all().await;
+}
+
 /// A sink that keeps each write ledger record it acknowledges.
 #[derive(Default)]
 struct LedgerKeep(std::sync::Mutex<Vec<autumn_harvest::write_ledger::WriteLedgerRecord>>);
@@ -1010,8 +1555,8 @@ async fn each_tenant_streams_its_ledger_under_its_own_stream_id() {
 }
 
 /// Issue #3077: the plugin handle destroys the write ledger digest key of a
-/// run. SQLite has no erase yet (#2945), so this is the step an app takes.
-/// The first destroy deletes the live key. The second finds only the marker.
+/// run on its own. The first destroy deletes the live key. The second finds
+/// only the marker.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_handle_destroys_the_write_ledger_key_of_a_run() {
     use autumn_harvest::ledger_digest::LedgerRoot;

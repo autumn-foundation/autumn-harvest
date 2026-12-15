@@ -121,6 +121,14 @@ pub struct StartOptions {
     pub memo: Option<Value>,
     /// The search attributes at start. Each value is a JSON primitive.
     pub search_attributes: serde_json::Map<String, Value>,
+    /// The verified tenant of a new run. `None` means no tenant.
+    ///
+    /// Set it only from a verified source: a tenant-bound credential, or
+    /// trusted code. Never set it from caller input.
+    /// [`validate_tenant`](autumn_harvest::tenant::validate_tenant) must
+    /// accept it, or the start fails. A start with a tenant never attaches
+    /// to, replaces or seals a run of another tenant.
+    pub tenant: Option<String>,
 }
 
 impl StartOptions {
@@ -158,6 +166,14 @@ impl StartOptions {
         self.search_attributes.insert(key.into(), value);
         self
     }
+
+    /// Set the verified tenant of the new run, as the `tenant` field
+    /// documents it.
+    #[must_use]
+    pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
 }
 
 /// An update that the runtime admitted (issue #2489). See
@@ -169,6 +185,50 @@ pub struct AdmittedUpdate {
     pub update_id: UpdateId,
     /// The handler output, or its error.
     pub result: Result<Value, String>,
+}
+
+/// The request of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
+#[derive(Debug, Clone)]
+pub struct UpdateWithStart<'a> {
+    /// The registered workflow type.
+    pub workflow_name: &'a str,
+    /// The business id. It must not be blank.
+    pub workflow_id: &'a str,
+    /// The input of a fresh run. An attach ignores it.
+    pub input: Value,
+    /// The reuse policy for a prior run of the key.
+    pub reuse_policy: WorkflowIdReusePolicy,
+    /// The update handler name.
+    pub update_name: &'a str,
+    /// The update input.
+    pub update_input: Value,
+    /// The id that `UpdateAdmitted` records. With a key, derive it from the
+    /// key, so that a retry finds the first admission.
+    pub update_id: UpdateId,
+    /// An optional idempotency key. An empty key is no key.
+    pub idempotency_key: Option<&'a str>,
+    /// The verified tenant of a new run, as the `tenant` field of
+    /// [`StartOptions`] documents it. `None` means no tenant.
+    pub tenant: Option<&'a str>,
+}
+
+/// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateWithStartOutcome {
+    /// The run that holds the update.
+    pub exec_id: ExecutionId,
+    /// The state of that run after the call.
+    pub state: String,
+    /// `true` when this call started the run.
+    pub started_fresh: bool,
+    /// The id that `UpdateAdmitted` records.
+    pub update_id: UpdateId,
+    /// `false` when a keyed retry found the first admission.
+    pub update_admitted: bool,
+    /// The handler output, or its error. `None` when history holds the
+    /// admission with no result yet.
+    pub result: Option<Result<Value, String>>,
 }
 
 /// The result of [`SqliteRuntime::send_signal_by_workflow_id`](crate::SqliteRuntime::send_signal_by_workflow_id) (issue #2028).
@@ -198,6 +258,9 @@ pub struct SignalWithStart<'a> {
     pub signal_payload: Value,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<&'a str>,
+    /// The verified tenant of a new run, as the `tenant` field of
+    /// [`StartOptions`] documents it. `None` means no tenant.
+    pub tenant: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).

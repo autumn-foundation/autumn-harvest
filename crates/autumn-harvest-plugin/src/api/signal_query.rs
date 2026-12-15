@@ -931,7 +931,7 @@ pub(super) async fn list_workflow_queries(
 
 /// Response body for `GET /workflows/types/{workflow_name}/handlers`.
 #[derive(Serialize)]
-pub(super) struct WorkflowTypeHandlers {
+pub struct WorkflowTypeHandlers {
     workflow: String,
     queries: Vec<HandlerSummary>,
     updates: Vec<UpdateHandlerSummary>,
@@ -957,10 +957,21 @@ pub(super) async fn list_workflow_type_handlers(
     Path(workflow_name): Path<String>,
 ) -> Result<Json<WorkflowTypeHandlers>, AutumnError> {
     let runtime = api_state.runtime().map_err(map_error)?;
+    Ok(Json(workflow_type_handlers(
+        workflow_name,
+        &runtime.registry.query_handlers,
+        &runtime.registry.update_handlers,
+    )))
+}
 
-    let queries = runtime
-        .registry
-        .query_handlers
+/// The declared query and update handlers of `workflow_name`. An unknown
+/// type lists none. Both backends answer the handlers route with it.
+pub fn workflow_type_handlers(
+    workflow_name: String,
+    queries: &[autumn_harvest::QueryHandlerInfo],
+    updates: &[autumn_harvest::UpdateHandlerInfo],
+) -> WorkflowTypeHandlers {
+    let queries = queries
         .iter()
         .filter(|h| h.workflow == workflow_name)
         .map(|h| HandlerSummary {
@@ -970,9 +981,7 @@ pub(super) async fn list_workflow_type_handlers(
         })
         .collect();
 
-    let updates = runtime
-        .registry
-        .update_handlers
+    let updates = updates
         .iter()
         .filter(|h| h.workflow == workflow_name)
         .map(|h| UpdateHandlerSummary {
@@ -983,9 +992,9 @@ pub(super) async fn list_workflow_type_handlers(
         })
         .collect();
 
-    Ok(Json(WorkflowTypeHandlers {
+    WorkflowTypeHandlers {
         workflow: workflow_name,
         queries,
         updates,
-    }))
+    }
 }

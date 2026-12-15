@@ -129,13 +129,13 @@ pub(super) async fn effective_config(
     }))
 }
 
-/// The body of `GET /admin/config`.
+/// The body of `GET /admin/config`. The SQLite plugin answers with it too.
 #[derive(Serialize)]
-pub(super) struct EffectiveConfigResponse {
+pub struct EffectiveConfigResponse {
     #[serde(flatten)]
-    view: autumn_harvest::effective_config::EffectiveConfigView,
-    overrides: Option<crate::overrides_api::OverrideCounts>,
-    tls: crate::tls_policy_api::TlsPolicyView,
+    pub view: autumn_harvest::effective_config::EffectiveConfigView,
+    pub overrides: Option<crate::overrides_api::OverrideCounts>,
+    pub tls: crate::tls_policy_api::TlsPolicyView,
 }
 
 /// `GET /admin/canary` — synthetic liveness canary freshness report.
@@ -199,6 +199,26 @@ pub(super) async fn codec_rotation_status(
     })
     .await?;
 
+    Ok(Json(codec_rotation_report(
+        &active_key_id,
+        &codecs.registered_key_ids(),
+        observations,
+    )))
+}
+
+/// The body of `GET /admin/codec/rotation` from the observation of each
+/// shard. The SQLite route builds its body here too, so the two backends
+/// cannot drift on a field.
+pub fn codec_rotation_report(
+    active_key_id: &str,
+    registered_key_ids: &[String],
+    observations: Vec<
+        shard_fanout::ShardObservation<(
+            i32,
+            autumn_harvest::codec_rotation::ShardRotationProgress,
+        )>,
+    >,
+) -> Value {
     let collected = shard_fanout::collect_fanout_rows(observations);
     let mut rows_remaining_total: i64 = 0;
     let mut shards: Vec<Value> = Vec::with_capacity(collected.rows.len());
@@ -213,16 +233,16 @@ pub(super) async fn codec_rotation_status(
         }));
     }
 
-    Ok(Json(serde_json::json!({
+    serde_json::json!({
         "active_key_id": active_key_id,
-        "registered_key_ids": codecs.registered_key_ids(),
+        "registered_key_ids": registered_key_ids,
         "shards": shards,
         // Only meaningful when `status == "complete"`: an unread shard's rows
         // are unknown, not zero, so a `partial` total is a floor, not a count.
         "rows_remaining_total": rows_remaining_total,
         "status": collected.status,
         "unavailable_shards": collected.unavailable_shards,
-    })))
+    })
 }
 
 pub(super) async fn version_usage(

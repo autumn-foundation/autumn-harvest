@@ -52,6 +52,10 @@
 //!   expand to every dead-lettered activity/task for the execution.
 //! - The `harvest_entity_state.snapshot` row that the execution wrote last
 //!   (issue #2259). It copies the payload of an entity snapshot event.
+//! - The `input`, `heartbeat_details` and `output` of each
+//!   `harvest_task_queue` row of the execution and of each erased child. A
+//!   NULL checkpoint or output stays NULL. The terminal-task sweep deletes
+//!   these rows later, and never when that sweep is off.
 //! - The write ledger digest key of the execution (issue #3075). It is
 //!   destroyed, not tombstoned, and a marker row with no key material stays.
 //!   Each `harvest_write_ledger` row stays as it is, so the keyed chain still
@@ -255,6 +259,90 @@ pub(crate) fn render_states(template: &str, states: &[&str]) -> String {
 #[must_use]
 pub fn execution_input_is_erased(input: &Value) -> bool {
     is_tombstone(input)
+}
+
+// ── Gate ──────────────────────────────────────────────────────────────────────
+
+/// The state and the legal hold of one run, as an erasure reads them.
+///
+/// Each backend reads these columns inside its erase transaction. This type
+/// then makes the gate decision, so the backends give the same refusal text
+/// and the same skip reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseGate {
+    /// The state of the run.
+    pub state: String,
+    /// When the legal hold was placed. `None` = no hold.
+    pub legal_hold_set_at: Option<jiff::Timestamp>,
+    /// When the legal hold expires. `None` = no expiry.
+    pub legal_hold_until: Option<jiff::Timestamp>,
+    /// The recorded reason of the hold.
+    pub legal_hold_reason: Option<String>,
+}
+
+impl EraseGate {
+    /// The refusal text of an erasure that targets this run, or `None` when
+    /// the erasure can go on.
+    ///
+    /// A run that is not terminal is refused first. A run under a hold that
+    /// is active at `now` is refused next. The text is the text of the
+    /// `Config` error, which the API answers with `409`.
+    #[must_use]
+    pub fn refusal(
+        &self,
+        exec_id: &impl std::fmt::Display,
+        now: jiff::Timestamp,
+    ) -> Option<String> {
+        let state = &self.state;
+        if !is_terminal_state(state) {
+            return Some(format!(
+                "workflow execution {exec_id} is not in a terminal state \
+                 (current state: {state}); payload erasure is only permitted \
+                 for terminal executions"
+            ));
+        }
+        self.hold_reason(now).map(|reason| {
+            format!(
+                "workflow execution {exec_id} is under legal hold \
+                 (reason: {reason}); payload erasure rejected until the hold \
+                 is released"
+            )
+        })
+    }
+
+    /// The skip of this run as a child of a cascade, or `None` when the
+    /// cascade erases it.
+    ///
+    /// A child that is not terminal is a skip with no reason. A child under
+    /// an active hold is a skip that names the hold, not a failure.
+    #[must_use]
+    pub fn child_skip(
+        &self,
+        exec_id: &impl std::fmt::Display,
+        now: jiff::Timestamp,
+    ) -> Option<SkippedChild> {
+        let reason = if is_terminal_state(&self.state) {
+            Some(format!("legal hold ({})", self.hold_reason(now)?))
+        } else {
+            None
+        };
+        Some(SkippedChild {
+            execution_id: exec_id.to_string(),
+            state: self.state.clone(),
+            reason,
+        })
+    }
+
+    /// The reason of a hold that is active at `now`. A hold with no
+    /// recorded reason reads `no reason recorded`.
+    fn hold_reason(&self, now: jiff::Timestamp) -> Option<&str> {
+        crate::retention::legal_hold_active(self.legal_hold_set_at, self.legal_hold_until, now)
+            .then(|| {
+                self.legal_hold_reason
+                    .as_deref()
+                    .unwrap_or("no reason recorded")
+            })
+    }
 }
 
 // ── Outcome types ─────────────────────────────────────────────────────────────
@@ -559,8 +647,8 @@ mod db {
     use crate::types::{ExecutionId, ShardId};
 
     use super::{
-        EraseFailure, EraseOutcome, ErasedResidence, SkippedChild, erasure_tombstone,
-        is_terminal_state, is_tombstone, tombstone_payload_fields,
+        EraseFailure, EraseGate, EraseOutcome, ErasedResidence, SkippedChild, erasure_tombstone,
+        is_tombstone, tombstone_payload_fields,
     };
 
     type EraseFuture<'a> = Pin<Box<dyn Future<Output = HarvestResult<EraseOutcome>> + Send + 'a>>;
@@ -670,21 +758,9 @@ mod db {
         visited.insert(exec_id.as_uuid());
         let now = Timestamp::now();
         match load_erase_gate_row(conn, exec_id).await {
-            Ok((state, set_at, until, reason)) => {
-                if !is_terminal_state(&state) {
-                    return Err(HarvestError::Config(format!(
-                        "workflow execution {exec_id} is not in a terminal state \
-                         (current state: {state}); payload erasure is only permitted \
-                         for terminal executions"
-                    )));
-                }
-                if crate::retention::legal_hold_active(set_at, until, now) {
-                    let reason = reason.as_deref().unwrap_or("no reason recorded");
-                    return Err(HarvestError::Config(format!(
-                        "workflow execution {exec_id} is under legal hold \
-                         (reason: {reason}); payload erasure rejected until the hold \
-                         is released"
-                    )));
+            Ok(gate) => {
+                if let Some(refusal) = gate.refusal(&exec_id, now) {
+                    return Err(HarvestError::Config(refusal));
                 }
                 let mut outcome = scrub_execution_node(conn, exec_id, now, visited, pool).await?;
                 // Scrub the matching summary (if any) in the same tx. A live
@@ -1140,32 +1216,12 @@ mod db {
         // this child after the unlocked list read above must still be caught.
         // The lock here serializes against `set_legal_hold`.
         match load_erase_gate_row(conn, child_exec_id).await {
-            Ok((child_state, set_at, until, reason)) => {
-                if !is_terminal_state(&child_state) {
-                    return (
-                        None,
-                        Some(SkippedChild {
-                            execution_id: child_exec_id.to_string(),
-                            state: child_state,
-                            reason: None,
-                        }),
-                        None,
-                    );
-                }
-                // A held child is a deliberate SKIP, not a failure (issue #747).
-                // Its events stay intact while the parent and other children
-                // erase normally.
-                if crate::retention::legal_hold_active(set_at, until, now) {
-                    let hold_reason = reason.as_deref().unwrap_or("no reason recorded");
-                    return (
-                        None,
-                        Some(SkippedChild {
-                            execution_id: child_exec_id.to_string(),
-                            state: child_state,
-                            reason: Some(format!("legal hold ({hold_reason})")),
-                        }),
-                        None,
-                    );
+            Ok(gate) => {
+                // A child that is not terminal is a skip. A held child is a
+                // deliberate SKIP, not a failure (issue #747). Its events stay
+                // intact while the parent and other children erase normally.
+                if let Some(skip) = gate.child_skip(&child_exec_id, now) {
+                    return (None, Some(skip), None);
                 }
                 match erase_child_execution_node(conn, child_exec_id, now, visited, pool).await {
                     Ok(outcome) => (Some(outcome), None, None),
@@ -1433,14 +1489,6 @@ mod db {
         Ok((children, skipped_children, failures))
     }
 
-    /// The state + legal-hold columns read under the erase gate.
-    type EraseGateRow = (
-        String,
-        Option<jiff::Timestamp>,
-        Option<jiff::Timestamp>,
-        Option<String>,
-    );
-
     /// Load the execution's `state` and legal-hold columns for the erase gates,
     /// acquiring a `FOR UPDATE` row lock.
     ///
@@ -1453,7 +1501,7 @@ mod db {
     async fn load_erase_gate_row(
         conn: &mut AsyncPgConnection,
         exec_id: ExecutionId,
-    ) -> HarvestResult<EraseGateRow> {
+    ) -> HarvestResult<EraseGate> {
         harvest_workflow_executions::table
             .find(exec_id.as_uuid())
             .select((
@@ -1472,13 +1520,11 @@ mod db {
             .await
             .optional()
             .map_err(database_error)?
-            .map(|(state, set_at, until, reason)| {
-                (
-                    state,
-                    set_at.map(crate::time::sql::SqlTimestamp::to_jiff),
-                    until.map(crate::time::sql::SqlTimestamp::to_jiff),
-                    reason,
-                )
+            .map(|(state, set_at, until, reason)| EraseGate {
+                state,
+                legal_hold_set_at: set_at.map(crate::time::sql::SqlTimestamp::to_jiff),
+                legal_hold_until: until.map(crate::time::sql::SqlTimestamp::to_jiff),
+                legal_hold_reason: reason,
             })
             .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))
     }
@@ -1532,6 +1578,44 @@ mod db {
         Ok((completion_deliveries_scrubbed, dead_letters_scrubbed))
     }
 
+    /// Tombstone the input, the heartbeat checkpoint and the output of each
+    /// task row of `exec_id`. Returns the number of rows that changed.
+    ///
+    /// A task row keeps the three columns after the run ends. An activity
+    /// task holds the activity result in `output`. The workflow task holds a
+    /// copy of the run output there. The terminal-task sweep deletes the row
+    /// later, and never when that sweep is off. So the erasure tombstones the
+    /// three columns in its own transaction. A NULL checkpoint or output stays
+    /// NULL. The error text of the task stays, as it does on the execution
+    /// row.
+    ///
+    /// A stored-result reference in `output` takes the tombstone too, as the
+    /// execution output does. The run is terminal, so no reader follows it.
+    ///
+    /// The last filter skips a row that holds the tombstone already. So a
+    /// second erasure writes no row. The keyed index of `workflow_exec_id`
+    /// serves the update, and the run is terminal, so no claim waits on it.
+    async fn scrub_task_rows(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<usize> {
+        diesel::sql_query(
+            "UPDATE harvest_task_queue \
+             SET input = $2, \
+                 heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE $2 END, \
+                 output = CASE WHEN output IS NULL THEN NULL ELSE $2 END \
+             WHERE workflow_exec_id = $1 \
+               AND (input IS DISTINCT FROM $2 \
+                    OR (heartbeat_details IS NOT NULL AND heartbeat_details IS DISTINCT FROM $2) \
+                    OR (output IS NOT NULL AND output IS DISTINCT FROM $2))",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Jsonb, _>(erasure_tombstone())
+        .execute(conn)
+        .await
+        .map_err(database_error)
+    }
+
     /// Destroy the write ledger digest key of the node `exec_id` (issue
     /// #3075). Returns `true` when a live key was deleted.
     ///
@@ -1579,8 +1663,8 @@ mod db {
     }
 
     /// Scrub a single execution node's own data (events, row columns, signals,
-    /// completion deliveries, CALLBACK dead letters) and cascade to its
-    /// children. Does NOT check the terminal/hold gate — the caller
+    /// task rows, completion deliveries, CALLBACK dead letters) and cascade to
+    /// its children. Does NOT check the terminal/hold gate — the caller
     /// (`erase_top_level` for the top node, `cascade_children` for a child) has
     /// already gated. `summary_scrubbed` is left `false`; the caller sets it.
     async fn scrub_execution_node(
@@ -1616,6 +1700,7 @@ mod db {
         .execute(conn)
         .await
         .map_err(database_error)?;
+        scrub_task_rows(conn, exec_id).await?;
         // Issue #2258: send the owner of the run an evict wake after the
         // commit. Its disk cache then purges any copy that a missed purge left.
         crate::notify::notify_owner(conn, exec_id.as_uuid(), true).await?;
@@ -1821,6 +1906,57 @@ mod tests {
     }
 
     // ── is_terminal_state ─────────────────────────────────────────────────────
+
+    fn gate(state: &str, reason: Option<&str>, until: Option<jiff::Timestamp>) -> EraseGate {
+        EraseGate {
+            state: state.to_string(),
+            legal_hold_set_at: reason.map(|_| jiff::Timestamp::UNIX_EPOCH),
+            legal_hold_until: until,
+            legal_hold_reason: reason.filter(|r| !r.is_empty()).map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_gate_refuses_a_live_run_then_a_held_run() {
+        let now = jiff::Timestamp::now();
+        assert_eq!(
+            gate("RUNNING", Some("case"), None)
+                .refusal(&"e1", now)
+                .as_deref(),
+            Some(
+                "workflow execution e1 is not in a terminal state (current state: RUNNING); \
+                 payload erasure is only permitted for terminal executions"
+            )
+        );
+        assert_eq!(
+            gate("COMPLETED", Some(""), None)
+                .refusal(&"e1", now)
+                .as_deref(),
+            Some(
+                "workflow execution e1 is under legal hold (reason: no reason recorded); \
+                 payload erasure rejected until the hold is released"
+            )
+        );
+        assert_eq!(gate("COMPLETED", None, None).refusal(&"e1", now), None);
+        let expired = gate("COMPLETED", Some("case"), Some(jiff::Timestamp::UNIX_EPOCH));
+        assert_eq!(expired.refusal(&"e1", now), None);
+    }
+
+    #[test]
+    fn the_gate_skips_a_live_child_and_a_held_child() {
+        let now = jiff::Timestamp::now();
+        let live = gate("RUNNING", None, None).child_skip(&"c1", now).unwrap();
+        assert_eq!((live.state.as_str(), live.reason), ("RUNNING", None));
+        let held = gate("COMPLETED", Some("subpoena"), None)
+            .child_skip(&"c1", now)
+            .unwrap();
+        assert_eq!(held.reason.as_deref(), Some("legal hold (subpoena)"));
+        assert!(
+            gate("COMPLETED", None, None)
+                .child_skip(&"c1", now)
+                .is_none()
+        );
+    }
 
     #[test]
     fn terminal_states_accepted() {

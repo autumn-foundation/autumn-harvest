@@ -372,10 +372,11 @@ pub async fn complete_externally_with_codecs(
 ) -> HarvestResult<bool> {
     // The HTTP route parses a body of 126 levels, and the event adds two more.
     // A result that deep makes every load of the history fail (issue #2225).
-    if crate::payload_depth::nests_past_cap(&output) {
+    // The refused output drops without recursion.
+    let Some(output) = crate::payload_depth::within_cap(output) else {
         let message = crate::payload_depth::too_deep_message("external activity");
         return fail_externally(conn, token, message, false).await;
-    }
+    };
 
     // The wake below re-pends a parked workflow task, so it raises a dispatch
     // hint (issue #1312). The buffering scope holds the hint until this

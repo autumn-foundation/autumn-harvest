@@ -107,6 +107,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT exec_id, state FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 AND s...` | `harvest_executions`: Search on `idx_harvest_executions_key` |
 
+## `find_admitted_update`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT x.exec_id, x.state FROM harvest_events e JOIN harvest_executions x ON x.exec_id = e.exec_...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1`<br>`harvest_executions`: Search on `idx_harvest_executions_key` |
+
 ## `find_signal_key_in_chain`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -169,6 +177,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
+| 1 | `SELECT seq, harvest_decode_event(event_json), length(CAST(event_json AS BLOB)) FROM harvest_eve...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
+
+## `load_history_with_codecs`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
 | 1 | `SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
 
 ## `mark_signal_delivered`
@@ -194,6 +210,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT MAX(seq) FROM harvest_events WHERE exec_id = ?1` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
+
+## `other_tenant_holds_key`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT 1 FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 AND state NOT IN ...` | `harvest_executions`: Search on `idx_harvest_executions_key` |
 
 ## `parent_link`
 
@@ -234,6 +258,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, retry_of...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `run_tenant`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT tenant FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `running_detached_children`
 
@@ -330,6 +362,22 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `INSERT INTO harvest_signals (exec_id, name, payload_json, delivered, received_at, idempotency_key...` | no table |
+
+## `stamp_start_source`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_executions SET start_source = ?2, start_source_ref = ?3 WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+
+## `stored_tail`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT MAX(seq), COALESCE(SUM(CASE WHEN seq < ?3 THEN length(CAST(event_json AS BLOB)) END), 0) ...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
 
 ## `upsert_search_attrs`
 

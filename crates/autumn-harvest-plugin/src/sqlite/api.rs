@@ -21,7 +21,14 @@
 //! the token and audit tables of the Harvest file. `sqlite::build` wraps
 //! this router in the admin-auth layer stack of `api.rs`, as on Postgres.
 //!
+//! The agent profile, refine policy and sampling policy routes are the
+//! Postgres handlers too. Their audit rows go to the Harvest file, and the
+//! sampling policy lives in it. Only the control router serves them.
+//!
 //! The schedule and retention admin routes are in `ops` (issue #2471).
+//!
+//! The admin read models are in `admin_reads` and `version_reads`. They call
+//! the pure report steps of the Postgres routes.
 //!
 //! With `sqlite_per_tenant`, `/tenants/{key}/..` serves the same routes on
 //! one fleet tenant (issue #2472). `{key}` is the app's routing key. The gate
@@ -31,9 +38,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest_sqlite::{
     Admission, ExecutionDescription, ExecutionFilter, ExecutionSummary, HistoryFilter, ListCursor,
-    SqliteError, StartOptions, Stored,
+    SignalWithStartOutcome, SqliteError, StartOptions, Stored,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -42,13 +50,17 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::write_audit::{
+    Delivered, PlainVerb, Row, SIGNAL_SCHEMA_FAILED, WriteAudit, plain_workflow_refusal,
+    signal_with_start_row, start_row,
+};
 use super::{
     EPIC_ISSUE, HarvestFleet, HarvestSqlite, HarvestSqliteError, SignalWithStartParams, StopAck,
 };
@@ -107,12 +119,17 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     );
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
     // The token and audit routes use the Harvest file of the control
-    // Harvest, so no tenant route serves them (issue #2469).
-    let admin = crate::api::auth_admin_routes(state.flags.clone());
+    // Harvest, so no tenant route serves them (issue #2469). The agent
+    // profile and sampling policy stores are global to the app, so their
+    // routes are on the control router only.
+    let admin = crate::api::auth_admin_routes(state.flags.clone())
+        .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
+    let verified = middleware::from_fn_with_state(state.clone(), verified_tenant_scope);
     let control = auth(
         routes(&state.flags)
+            .layer(verified)
             .with_state(state.clone())
             .merge(admin)
             .layer(gate.clone()),
@@ -194,6 +211,37 @@ async fn tenant_scope(
     }
 }
 
+/// Serve a request of a verified tenant on the file of that tenant (issue
+/// #1977).
+///
+/// With `sqlite_per_tenant`, the runs of a tenant live in its fleet file. So
+/// a control route serves the fleet file of the verified tenant, and a
+/// tenant start places its run there. A public route and a request with no
+/// verified tenant keep the control file. The binding layer runs first, so a
+/// verified tenant here has passed it. A tenant with no file is a `404`,
+/// because the API never creates a tenant.
+async fn verified_tenant_scope(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let tenant = request
+        .extensions()
+        .get::<crate::tenant::VerifiedTenant>()
+        .map(|tenant| tenant.as_str().to_owned());
+    let (Some(fleet), Some(tenant)) = (state.fleet.get(), tenant) else {
+        return next.run(request).await;
+    };
+    let class = crate::api::classify_route(request.method(), request.uri().path());
+    if class == autumn_harvest::audit::RouteClass::PublicSafe {
+        return next.run(request).await;
+    }
+    match fleet.open_existing_for(&tenant).await {
+        Ok(handle) => TENANT.scope(handle, next.run(request)).await,
+        Err(error) => map_error(error).into_response(),
+    }
+}
+
 /// The core routes, on the control Harvest or on one tenant.
 fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     // A route that reads no query parameter refuses one. A Postgres client
@@ -265,16 +313,26 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
         .merge(super::ops::routes(flags))
+        .merge(super::queue_metrics::routes())
         .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
         .merge(super::pause::routes(flags))
+        .merge(super::triage::routes(flags))
+        .merge(super::activities::routes(flags))
         .merge(super::reset::routes())
+        .merge(super::fork_rerun::routes(flags))
         .merge(super::batch::routes(flags))
         .merge(super::calendars::routes(flags))
+        .merge(super::circuits::routes(flags))
+        .merge(super::gates::routes(flags))
+        .merge(super::rate_limits::routes(flags))
         .merge(super::schedule_history::routes(flags))
         .merge(super::schedule_forecast::routes())
         .merge(super::schedule_backfill::routes())
         .merge(super::ui::routes())
+        .merge(super::handlers::routes(flags))
+        .merge(super::admin_reads::routes(flags))
+        .merge(super::version_reads::routes(flags))
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
         .route("/{*rest}", any(not_ported))
@@ -410,7 +468,19 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::UpdateHandlerNotFound { .. }
         | SqliteError::ScheduleNotFound(_)
         | SqliteError::CalendarNotFound(_)
+        | SqliteError::ActivityTaskNotFound { .. }
         | SqliteError::UnknownDag(_) => AutumnError::not_found_msg(message),
+        // The Postgres activity routes answer a state conflict as a `400`
+        // body with status `409`. A tenant conflict names the key that the
+        // caller sent, never a run, as on Postgres (issue #1977).
+        SqliteError::ActivityTaskConflict(_) | SqliteError::TenantConflict { .. } => {
+            AutumnError::bad_request_msg(message).with_status(StatusCode::CONFLICT)
+        }
+        // Postgres answers an erase refusal with the bare `Config` text and
+        // status `409`.
+        SqliteError::EraseRefused(text) => {
+            AutumnError::bad_request_msg(text).with_status(StatusCode::CONFLICT)
+        }
         // A paused DAG schedule or a full run limit is a `409` on Postgres.
         SqliteError::AlreadyExists { .. }
         | SqliteError::WorkflowNotRunning { .. }
@@ -420,6 +490,7 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
+        | SqliteError::InvalidTenant(_)
         | SqliteError::InvalidSignal(_)
         | SqliteError::InvalidSearchAttribute(_)
         | SqliteError::InvalidFilter(_)
@@ -435,7 +506,12 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::InvalidPause(_)
         | SqliteError::InvalidBatch(_)
         | SqliteError::BuiltInCalendar(_)
+        | SqliteError::InvalidGate(_)
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
+        // A full gate cap is `429` on Postgres.
+        SqliteError::GateLimitReached { .. } => {
+            AutumnError::bad_request_msg(message).with_status(StatusCode::TOO_MANY_REQUESTS)
+        }
         // A route with no flat body answers a quota refusal with this 429
         // shape, as Postgres does.
         SqliteError::QuotaExceeded {
@@ -471,8 +547,11 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
             AutumnError::service_unavailable_msg(message).with_status(StatusCode::GATEWAY_TIMEOUT)
         }
         // A panicked query handler is an engine fault, and a storage error
-        // is safe to retry. Postgres answers both with `503`.
+        // is safe to retry. Postgres answers both with `503`. An admission
+        // gate refusal is the Postgres `503` of the manual and the DAG
+        // trigger, with the text of the core error.
         SqliteError::QueryPanicked { .. }
+        | SqliteError::AdmissionBlocked { .. }
         | SqliteError::DatabaseLocked { .. }
         | SqliteError::Sqlite(_)
         | SqliteError::TaskFailed { .. } => AutumnError::service_unavailable_msg(message),
@@ -485,7 +564,9 @@ pub(super) fn parse_exec(raw: &str) -> Result<ExecutionId, AutumnError> {
 }
 
 /// A JSON body that may be empty. An empty body is `T::default()`.
-fn optional_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, AutumnError> {
+pub(super) fn optional_body<T: Default + for<'de> Deserialize<'de>>(
+    body: &Bytes,
+) -> Result<T, AutumnError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
@@ -494,7 +575,7 @@ fn optional_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result
 }
 
 /// Refuse each request field that this backend cannot honour.
-fn refuse_unsupported(fields: &[(&str, bool)]) -> Result<(), AutumnError> {
+pub(super) fn refuse_unsupported(fields: &[(&str, bool)]) -> Result<(), AutumnError> {
     let set: Vec<&str> = fields
         .iter()
         .filter_map(|(name, present)| present.then_some(*name))
@@ -636,8 +717,79 @@ fn execution_json(description: &ExecutionDescription) -> Value {
         fields.insert("input".into(), parse_stored_json(&description.input_json));
         fields.insert("output".into(), parse_stored_json(&description.output_json));
         fields.insert("error".into(), stored_json(&description.error));
+        fields.insert(
+            "start_source".into(),
+            stored_json(&description.start_source),
+        );
+        fields.insert(
+            "start_source_ref".into(),
+            stored_json(&description.start_source_ref),
+        );
+        // The triage tags and the hold, as the Postgres row serializes them.
+        // Only `triage_note` is left out when it is not set.
+        // The verified tenant, as the Postgres row serializes it: only when
+        // it is set (issue #1977).
+        if let Some(tenant) = description.tenant.value() {
+            fields.insert("tenant".into(), Value::from(tenant.clone()));
+        }
+        fields.insert("owner".into(), stored_json(&description.owner));
+        fields.insert("severity".into(), stored_json(&description.severity));
+        if let Some(note) = description.triage_note.value() {
+            fields.insert("triage_note".into(), Value::from(note.clone()));
+        }
+        let hold = [
+            (
+                "legal_hold_set_at",
+                stored_json(&description.legal_hold_set_at),
+            ),
+            (
+                "legal_hold_until",
+                stored_json(&description.legal_hold_until),
+            ),
+            (
+                "legal_hold_reason",
+                stored_json(&description.legal_hold_reason),
+            ),
+            (
+                "legal_hold_actor",
+                stored_json(&description.legal_hold_actor),
+            ),
+        ];
+        for (name, value) in hold {
+            fields.insert(name.into(), value);
+        }
+        // The SLA fields, as the Postgres row serializes them. The budget is
+        // the `[seconds, nanoseconds]` pair, and an older file reads no breach.
+        let sla = description.sla_ms.value().map_or(Value::Null, |ms| {
+            let budget = jiff::SignedDuration::from_millis(*ms);
+            autumn_harvest::time::serde_secs_nanos::serialize(
+                &budget,
+                serde_json::value::Serializer,
+            )
+            .unwrap_or(Value::Null)
+        });
+        let breached = description.sla_breached.value().copied().unwrap_or(false);
+        let fields_of_sla = [
+            ("sla", sla),
+            ("sla_deadline_at", stored_json(&description.sla_deadline_at)),
+            ("sla_breached", Value::Bool(breached)),
+            ("sla_breached_at", stored_json(&description.sla_breached_at)),
+        ];
+        for (name, value) in fields_of_sla {
+            fields.insert(name.into(), value);
+        }
     }
     execution
+}
+
+/// Whether the legal hold of `description` is active now, as the Postgres
+/// describe reports it.
+fn legal_hold_now(description: &ExecutionDescription) -> bool {
+    autumn_harvest::legal_hold_active(
+        description.legal_hold_set_at.value().copied(),
+        description.legal_hold_until.value().copied(),
+        jiff::Timestamp::now(),
+    )
 }
 
 /// Query parameters of `GET /workflows`. Unknown keys are refused.
@@ -648,6 +800,12 @@ struct ListQuery {
     workflow_id_prefix: Option<String>,
     /// One state, or several separated by commas.
     states: Vec<String>,
+    owner: Option<String>,
+    severity: Option<String>,
+    /// Only runs under an active legal hold, as on Postgres.
+    legal_hold: bool,
+    /// Only runs that breached their SLA, as on Postgres.
+    sla_breached: bool,
     limit: Option<i64>,
     page_size: Option<i64>,
     cursor: Option<ListCursor>,
@@ -677,6 +835,10 @@ impl ListQuery {
                 "workflow_name" => query.workflow_name = non_blank(&value),
                 "workflow_id" => query.workflow_id = non_blank(&value),
                 "workflow_id_prefix" => query.workflow_id_prefix = non_blank(&value),
+                "owner" => query.owner = non_blank(&value),
+                "severity" => query.severity = non_blank(&value),
+                "legal_hold" => query.legal_hold = value.trim().eq_ignore_ascii_case("true"),
+                "sla_breached" => query.sla_breached = value.trim().eq_ignore_ascii_case("true"),
                 "state" => {
                     // The check is case sensitive, as on Postgres. A state that
                     // no run can have would otherwise list nothing with a `200`.
@@ -733,6 +895,10 @@ impl ListQuery {
         filter.workflow_id = self.workflow_id;
         filter.workflow_id_prefix = self.workflow_id_prefix;
         filter.states = self.states;
+        filter.owner = self.owner;
+        filter.severity = self.severity;
+        filter.legal_hold_at = self.legal_hold.then(jiff::Timestamp::now);
+        filter.sla_breached = self.sla_breached;
         filter.before = self.cursor;
         filter
     }
@@ -779,8 +945,21 @@ async fn list_registered(State(state): State<ApiState>) -> Result<Json<Value>, A
         .map_err(|error| AutumnError::internal_server_error_msg(error.to_string()))
 }
 
+/// The route template of the describe read, for its decode audit row.
+const DESCRIBE_ROUTE: &str = "GET /workflows/{id}";
+
+/// The route template of the history page, for its decode audit row.
+const HISTORY_ROUTE: &str = "GET /workflows/{id}/history";
+
 /// `GET /workflows/{id}`: the run and its first 100 events, as on Postgres.
-async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Value, AutumnError> {
+///
+/// With `decoder`, the events and the carry-over decode, and the outcome
+/// counts each envelope.
+async fn describe_json(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    decoder: Option<&PayloadCodecs>,
+) -> Result<(Value, LossyDecodeOutcome), AutumnError> {
     let description = handle.describe(exec).await.map_err(map_error)?;
     let page_size = u32::try_from(crate::api::DEFAULT_HISTORY_PAGE).unwrap_or(u32::MAX);
     let page = handle
@@ -788,11 +967,17 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
         .await
         .map_err(map_error)?;
     let parent = handle.parent(exec).await.map_err(map_error)?;
-    let events: Vec<Value> = page
+    let mut outcome = LossyDecodeOutcome::default();
+    let mut events: Vec<Value> = page
         .events
         .iter()
         .filter_map(|paged| serde_json::to_value(&paged.event).ok())
         .collect();
+    if let Some(codecs) = decoder {
+        for event in &mut events {
+            outcome = outcome.merged(codecs.decode_value_lossy(event));
+        }
+    }
     let mut body = json!({
         "parent_id": parent.map(|parent| parent.to_string()),
         "execution": execution_json(&description),
@@ -800,8 +985,7 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
         "external_handoffs": [],
         "history_truncated": page.next.is_some(),
         "history_endpoint": format!("/workflows/{exec}/history"),
-        // This backend has no legal hold.
-        "legal_hold": false,
+        "legal_hold": legal_hold_now(&description),
     });
     // The first event carries the schedule carry-over, as on Postgres.
     if let Some(autumn_harvest::WorkflowEvent::WorkflowStarted {
@@ -812,9 +996,19 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
     }) = page.events.first().map(|paged| &paged.event)
         && let Value::Object(fields) = &mut body
     {
+        let mut carryover = last_completion_result.clone();
+        let mut last_error = last_error.clone();
+        if let Some(codecs) = decoder {
+            if let Some(value) = carryover.as_mut() {
+                outcome = outcome.merged(codecs.decode_value_lossy(value));
+            }
+            if let Some(error) = last_error.as_mut() {
+                outcome = outcome.merged(crate::api::decode_error_field(codecs, error));
+            }
+        }
         let optional = [
-            ("last_completion_result", last_completion_result.clone()),
-            ("last_error", last_error.clone().map(Value::from)),
+            ("last_completion_result", carryover),
+            ("last_error", last_error.map(Value::from)),
             (
                 "scheduled_time",
                 scheduled_time.and_then(|at| serde_json::to_value(at).ok()),
@@ -826,15 +1020,34 @@ async fn describe_json(handle: &HarvestSqlite, exec: ExecutionId) -> Result<Valu
             }
         }
     }
+    Ok((body, outcome))
+}
+
+/// The describe body of `exec`. A decoded read writes its audit row.
+async fn describe_audited(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    headers: &HeaderMap,
+    session: Option<axum::Extension<Session>>,
+) -> Result<Value, AutumnError> {
+    let decoder = super::decode::decoder(state, session).await;
+    let (body, outcome) = describe_json(handle, exec, decoder.as_ref()).await?;
+    super::decode::audit_decoded(state, headers, exec, DESCRIBE_ROUTE, outcome).await;
     Ok(body)
 }
 
 async fn get_workflow(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Json<Value>, AutumnError> {
     let exec = parse_exec(&id)?;
-    Ok(Json(describe_json(&state.handle()?, exec).await?))
+    let handle = state.handle()?;
+    Ok(Json(
+        describe_audited(&state, &handle, exec, &headers, session).await?,
+    ))
 }
 
 /// Set `X-Harvest-Execution-Id` to the run that a by-id route resolved, as
@@ -884,11 +1097,17 @@ async fn get_by_id(
         workflow_name,
         workflow_id,
     }): Path<ByIdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     let exec = resolve_key(&handle, &workflow_name, &workflow_id).await?;
+    // The Postgres by-id route delegates to the describe route, so its
+    // audit row names that route.
     Ok(by_id_response(
-        describe_json(&handle, exec).await.map(Json),
+        describe_audited(&state, &handle, exec, &headers, session)
+            .await
+            .map(Json),
         exec,
     ))
 }
@@ -917,10 +1136,13 @@ async fn get_history(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Json<Value>, AutumnError> {
     let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let (limit, after, event_types) = crate::api::parse_workflow_history_query(&pairs)?;
+    let decoder = super::decode::decoder(&state, session).await;
     let mut filter = HistoryFilter::new()
         .after(after)
         .limit(u32::try_from(limit).unwrap_or(u32::MAX));
@@ -930,17 +1152,23 @@ async fn get_history(
         .history_page(exec, filter)
         .await
         .map_err(map_error)?;
+    let mut outcome = LossyDecodeOutcome::default();
     let events: Vec<Value> = page
         .events
         .iter()
         .map(|paged| {
-            let (event_type, data) = match serde_json::to_value(&paged.event) {
+            let (event_type, mut data) = match serde_json::to_value(&paged.event) {
                 Ok(Value::Object(mut fields)) => (
                     fields.remove("type").unwrap_or(Value::Null),
                     fields.remove("data").unwrap_or_else(|| json!({})),
                 ),
                 _ => (Value::Null, json!({})),
             };
+            // One bad envelope degrades to a marker, and the page still
+            // answers `200`, as on Postgres.
+            if let Some(codecs) = decoder.as_ref() {
+                outcome = outcome.merged(codecs.decode_value_lossy(&mut data));
+            }
             json!({
                 "id": paged.id,
                 "event_id": paged.event_id,
@@ -950,6 +1178,7 @@ async fn get_history(
             })
         })
         .collect();
+    super::decode::audit_decoded(&state, &headers, exec, HISTORY_ROUTE, outcome).await;
     Ok(Json(json!({
         "events": events,
         "next_cursor": page.next.map(|cursor| cursor.to_string()),
@@ -1088,7 +1317,7 @@ impl SqliteStartBody {
 /// A schema violation is the Postgres `400` with `violations`: the
 /// workflow's `input_schema` (issue #373) or a signal's `arg_schema` (issue
 /// #610). Every other error goes through [`map_error`].
-fn write_error(error: HarvestSqliteError) -> Response {
+pub(super) fn write_error(error: HarvestSqliteError) -> Response {
     let (message, violations) = match error {
         HarvestSqliteError::InvalidInput(violations) => ("input validation failed", violations),
         HarvestSqliteError::InvalidSignal(violations) => {
@@ -1135,11 +1364,29 @@ fn write_error(error: HarvestSqliteError) -> Response {
         HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(message)) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response();
         }
+        // An admission gate refusal is the Postgres `503` body of the start
+        // routes.
+        HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason }) => {
+            return admission_blocked(gate_id, &reason);
+        }
         other => return map_error(other).into_response(),
     };
     (
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": message, "violations": violations })),
+    )
+        .into_response()
+}
+
+/// The Postgres `503` body of a start that an admission gate refuses.
+pub(super) fn admission_blocked(gate_id: uuid::Uuid, reason: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "admission blocked",
+            "gate_id": gate_id.to_string(),
+            "reason": reason,
+        })),
     )
         .into_response()
 }
@@ -1175,10 +1422,15 @@ fn signal_error(error: HarvestSqliteError) -> Response {
 /// A reserved workflow type gets `403` first, before the body parses and
 /// before the registry check (issue #2972). Only an engine call starts such
 /// a type.
+///
+/// Each later outcome writes the Postgres `workflow.start` row. An unknown
+/// type, a DAG, an empty id, a bad reuse policy and a refused admission each
+/// write a failed row. Each admission writes a succeeded row.
 pub(super) async fn start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
     session: Option<axum::Extension<Session>>,
+    verified: Option<axum::Extension<crate::tenant::VerifiedTenant>>,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
@@ -1195,7 +1447,25 @@ pub(super) async fn start(
         return Ok(response);
     }
     let request: SqliteStartBody = optional_body(&body)?;
+    let handle = state.handle()?;
+    let audit = WriteAudit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_START,
+        route: START_ROUTE,
+        key: None,
+    };
+    if let Some((summary, error)) =
+        plain_workflow_refusal(&handle, &workflow_name, PlainVerb::Start)
+    {
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
+        return Err(error);
+    }
     if let Err(response) = crate::api::reject_empty_workflow_id(request.workflow_id.as_deref()) {
+        let summary = "empty workflow_id";
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
         return Ok(response);
     }
     request.refuse_unsupported()?;
@@ -1207,28 +1477,57 @@ pub(super) async fn start(
     )])?;
     let session = session.map(|axum::Extension(session)| session);
     require_admin_for_policy(&state, request.reuse_policy.as_deref(), session).await?;
-    let mut options = StartOptions::new().reuse_policy(crate::api::parse_reuse_policy(
-        request.reuse_policy.as_deref(),
-    )?);
+    let reuse_policy = match crate::api::parse_reuse_policy(request.reuse_policy.as_deref()) {
+        Ok(policy) => policy,
+        Err(error) => {
+            let summary = "invalid reuse policy";
+            audit
+                .refuse(&state, &headers, &workflow_name, summary)
+                .await;
+            return Err(error);
+        }
+    };
+    let mut options = StartOptions::new().reuse_policy(reuse_policy);
     options.workflow_id = request.workflow_id;
     options.memo = request.memo;
     options.search_attributes = request.search_attrs.unwrap_or_default();
+    // The binding layer sets the verified tenant, and the new run keeps it.
+    // The body cannot set a tenant (issue #1977).
+    options.tenant = verified.map(|axum::Extension(tenant)| tenant.as_str().to_owned());
     let input = request.input.unwrap_or(Value::Null);
-    Ok(start_reply(&state.handle()?, &workflow_name, input, options).await)
+    let admitted = handle
+        .admit_with_state(&workflow_name, input, options)
+        .await;
+    if let Some(row) = start_row(&workflow_name, &admitted) {
+        audit.write(&state, &headers, &row).await;
+    }
+    Ok(admitted_reply(&workflow_name, admitted))
 }
 
 /// Start a run, or hold it, and answer the Postgres start response.
 ///
-/// The start route and the MCP, webhook and connector triggers share it
-/// (issue #2471), so they answer one shape. A start that a debounce, a
-/// batch or a throttle holds answers `202`, with the Postgres body.
+/// The webhook and connector triggers call it (issue #2471). The start
+/// route shares its answer, so they answer one shape.
+#[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(super) async fn start_reply(
     handle: &HarvestSqlite,
     workflow_name: &str,
     input: Value,
     options: StartOptions,
 ) -> Response {
-    let admitted = match handle.admit_with_state(workflow_name, input, options).await {
+    let admitted = handle.admit_with_state(workflow_name, input, options).await;
+    admitted_reply(workflow_name, admitted)
+}
+
+/// The Postgres start response of one admission.
+///
+/// A start that a debounce, a batch or a throttle holds answers `202`, with
+/// the Postgres body.
+fn admitted_reply(
+    workflow_name: &str,
+    admitted: Result<super::driver::Admitted, HarvestSqliteError>,
+) -> Response {
+    let admitted = match admitted {
         Ok(admitted) => admitted,
         Err(error) => return write_error(error),
     };
@@ -1340,6 +1639,9 @@ struct SignalWithStartBody {
 /// A reserved signal name or workflow type gets `403` first, before any
 /// key check and before any start (issue #2972). The request names its run
 /// by business id, so the refusal names the by-id answer route.
+///
+/// Each later outcome writes the Postgres `workflow.signal_with_start` row,
+/// in the Postgres order of the checks.
 async fn signal_with_start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -1372,8 +1674,29 @@ async fn signal_with_start(
     {
         return Ok(response);
     }
-    if let Err(response) = crate::api::reject_empty_workflow_id(Some(&body.workflow_id)) {
-        return Ok(response);
+    let audit = WriteAudit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_SIGNAL_WITH_START,
+        route: SIGNAL_WITH_START_ROUTE,
+        key: body.idempotency_key.as_deref(),
+    };
+    let session = session.map(|axum::Extension(session)| session);
+    if let Err(error) =
+        require_admin_for_policy(&state, body.id_reuse_policy.as_deref(), session).await
+    {
+        let summary = "unauthorized: terminate_if_running requires admin access";
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
+        return Err(error);
+    }
+    let handle = state.handle()?;
+    if let Some((summary, error)) =
+        plain_workflow_refusal(&handle, &workflow_name, PlainVerb::SignalWithStart)
+    {
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
+        return Err(error);
     }
     if let Some(response) = body
         .idempotency_key
@@ -1391,26 +1714,46 @@ async fn signal_with_start(
             body.execution_timeout_secs.is_some(),
         ),
     ])?;
-    let session = session.map(|axum::Extension(session)| session);
-    require_admin_for_policy(&state, body.id_reuse_policy.as_deref(), session).await?;
-    let reuse_policy = crate::api::parse_reuse_policy(body.id_reuse_policy.as_deref())?;
+    let reuse_policy = match crate::api::parse_reuse_policy(body.id_reuse_policy.as_deref()) {
+        Ok(policy) => policy,
+        Err(error) => {
+            let summary = "invalid id_reuse_policy";
+            audit
+                .refuse(&state, &headers, &workflow_name, summary)
+                .await;
+            return Err(error);
+        }
+    };
+    if let Err(response) = crate::api::reject_empty_workflow_id(Some(&body.workflow_id)) {
+        let summary = "empty workflow_id";
+        audit
+            .refuse(&state, &headers, &workflow_name, summary)
+            .await;
+        return Ok(response);
+    }
+    let workflow_id = body.workflow_id.clone();
     let request = SignalWithStartParams {
-        workflow_name,
+        workflow_name: workflow_name.clone(),
         workflow_id: body.workflow_id,
         input: body.start_input.unwrap_or(Value::Null),
         reuse_policy,
         signal_name: body.signal_name,
         signal_payload: body.signal_payload.unwrap_or(Value::Null),
-        idempotency_key: body.idempotency_key,
+        idempotency_key: body.idempotency_key.clone(),
     };
-    Ok(signal_with_start_reply(&state.handle()?, request).await)
+    let result = handle.signal_with_start_state(request).await;
+    if let Some(row) = signal_with_start_row(&workflow_name, &result) {
+        audit.write(&state, &headers, &row).await;
+    }
+    Ok(signal_with_start_answer(&workflow_name, &workflow_id, result).0)
 }
 
 /// Run a signal-with-start, and answer the Postgres response.
 ///
-/// The route and the webhook and connector triggers share it (issue #2471).
-/// The runtime checks the start input when the call starts a run, and the
-/// signal payload, as Postgres does.
+/// The webhook and connector triggers call it (issue #2471). The route
+/// shares its answer. The runtime checks the start input when the call
+/// starts a run, and the signal payload, as Postgres does.
+#[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(super) async fn signal_with_start_reply(
     handle: &HarvestSqlite,
     request: SignalWithStartParams,
@@ -1427,7 +1770,18 @@ pub(super) async fn signal_with_start_outcome(
 ) -> (Response, Option<String>) {
     let workflow_name = request.workflow_name.clone();
     let workflow_id = request.workflow_id.clone();
-    let started = match handle.signal_with_start_state(request).await {
+    let result = handle.signal_with_start_state(request).await;
+    signal_with_start_answer(&workflow_name, &workflow_id, result)
+}
+
+/// The Postgres response of one signal-with-start, with the text of a
+/// failure.
+fn signal_with_start_answer(
+    workflow_name: &str,
+    workflow_id: &str,
+    result: Result<super::driver::Started<SignalWithStartOutcome>, HarvestSqliteError>,
+) -> (Response, Option<String>) {
+    let started = match result {
         Ok(started) => started,
         Err(error) => {
             let text = error.to_string();
@@ -1593,33 +1947,55 @@ pub(super) async fn signal(
     {
         return Ok(response);
     }
-    let exec = parse_exec(&id)?;
     let key = match idempotency_key(&headers, raw.as_deref()) {
         Ok(key) => key,
         Err(response) => return Ok(*response),
     };
     let payload: Value = optional_body::<Option<Value>>(&body)?.unwrap_or(Value::Null);
-    let (response, _) = deliver_to_exec(&state.handle()?, exec, &signal_name, payload, key).await;
-    Ok(response)
+    let audit = WriteAudit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_SIGNAL,
+        route: SIGNAL_ROUTE,
+        key: key.as_deref(),
+    };
+    let exec = match parse_exec(&id) {
+        Ok(exec) => exec,
+        Err(error) => {
+            audit
+                .refuse(&state, &headers, &id, "malformed execution id")
+                .await;
+            return Err(error);
+        }
+    };
+    let handle = state.handle()?;
+    let delivered = deliver_to_exec(&handle, exec, &signal_name, payload, key.clone()).await;
+    if let Some(row) = delivered.row() {
+        audit.write(&state, &headers, &row).await;
+    }
+    Ok(delivered.response)
 }
 
 /// Deliver one signal to `exec`, and answer the Postgres `SignalAck`.
 ///
 /// The generic signal route and the answer routes share it, so both answer
-/// one shape. The second value is the error text of a refused delivery,
-/// for an audit row. The caller checks the name and the key first.
+/// one shape. The outcome keeps the error text of a refused delivery and
+/// the run that took the signal, for an audit row. The caller checks the
+/// name and the key first.
 pub(super) async fn deliver_to_exec(
     handle: &HarvestSqlite,
     exec: ExecutionId,
     signal_name: &str,
     payload: Value,
     key: Option<String>,
-) -> (Response, Option<String>) {
+) -> Delivered {
     let routed = match handle.signal_routed(exec, signal_name, payload, key).await {
         Ok(routed) => routed,
         Err(error) => {
-            let text = error.to_string();
-            return (signal_error(error), Some(text));
+            let text = delivery_error_text(&error);
+            return Delivered {
+                response: signal_error(error),
+                error: Some(text),
+                run: Some(exec),
+            };
         }
     };
     // The fields of the Postgres `SignalAck`. `routed_execution_id` names the
@@ -1633,7 +2009,20 @@ pub(super) async fn deliver_to_exec(
     {
         fields.insert("routed_execution_id".into(), routed.exec.to_string().into());
     }
-    ((StatusCode::ACCEPTED, Json(ack)).into_response(), None)
+    Delivered {
+        response: (StatusCode::ACCEPTED, Json(ack)).into_response(),
+        error: None,
+        run: Some(routed.exec),
+    }
+}
+
+/// The audit text of a refused delivery. A payload that fails its schema
+/// keeps the Postgres summary.
+fn delivery_error_text(error: &HarvestSqliteError) -> String {
+    if matches!(error, HarvestSqliteError::InvalidSignal(_)) {
+        return SIGNAL_SCHEMA_FAILED.to_owned();
+    }
+    error.to_string()
 }
 
 /// `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}`.
@@ -1685,10 +2074,26 @@ async fn signal_by_id(
         workflow_id: &workflow_id,
         signal_name: &signal_name,
         payload,
-        key,
+        key: key.clone(),
     };
-    let (response, _) = deliver_by_key(&state.handle()?, signal).await;
-    Ok(response)
+    let delivered = deliver_by_key(&state.handle()?, signal).await;
+    // A resolved key delivers through the execution route on Postgres, so
+    // its row names that route. A key with no run names the by-id route.
+    let (route, row) = delivered.row().map_or_else(
+        || {
+            let summary = "business-id resolution failed";
+            let row = Row::failed(Some(target_id), summary, None);
+            (SIGNAL_BY_ID_ROUTE, row)
+        },
+        |row| (SIGNAL_ROUTE, row),
+    );
+    let audit = WriteAudit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_SIGNAL,
+        route,
+        key: key.as_deref(),
+    };
+    audit.write(&state, &headers, &row).await;
+    Ok(delivered.response)
 }
 
 /// One signal to the run of a `(workflow_name, workflow_id)` key.
@@ -1703,12 +2108,10 @@ pub(super) struct ByIdSignal<'a> {
 /// Deliver one signal by business id, and answer the Postgres by-id
 /// `SignalAck`.
 ///
-/// The by-id signal route and the by-id answer routes share it. The second
-/// value is the error text of a refused delivery, for an audit row.
-pub(super) async fn deliver_by_key(
-    handle: &HarvestSqlite,
-    signal: ByIdSignal<'_>,
-) -> (Response, Option<String>) {
+/// The by-id signal route and the by-id answer routes share it. The
+/// outcome keeps the error text of a refused delivery and its run, for an
+/// audit row. A key with no run has no run in the outcome.
+pub(super) async fn deliver_by_key(handle: &HarvestSqlite, signal: ByIdSignal<'_>) -> Delivered {
     // `execution_id` and the header name the run that the key resolves to,
     // as on Postgres (issue #805). The driver resolves it in the command that
     // delivers, so the answer names the run that governed the delivery. The
@@ -1727,18 +2130,30 @@ pub(super) async fn deliver_by_key(
         Ok(keyed) => keyed,
         Err(error) => {
             let text = error.to_string();
-            return (map_error(error).into_response(), Some(text));
+            return Delivered {
+                response: map_error(error).into_response(),
+                error: Some(text),
+                run: None,
+            };
         }
     };
     let delivery = match (HarvestSqlite::lift_reply(keyed.delivery), keyed.resolved) {
         (Ok(delivery), _) => delivery,
         (Err(error), Some(resolved)) => {
-            let text = error.to_string();
-            return (with_execution_id(signal_error(error), resolved), Some(text));
+            let text = delivery_error_text(&error);
+            return Delivered {
+                response: with_execution_id(signal_error(error), resolved),
+                error: Some(text),
+                run: Some(resolved),
+            };
         }
         (Err(error), None) => {
             let text = error.to_string();
-            return (signal_error(error), Some(text));
+            return Delivered {
+                response: signal_error(error),
+                error: Some(text),
+                run: None,
+            };
         }
     };
     let resolved = keyed.resolved.unwrap_or(delivery.exec_id);
@@ -1757,7 +2172,11 @@ pub(super) async fn deliver_by_key(
         );
     }
     let response = with_execution_id((StatusCode::ACCEPTED, Json(ack)).into_response(), resolved);
-    (response, None)
+    Delivered {
+        response,
+        error: None,
+        run: Some(delivery.exec_id),
+    }
 }
 
 /// The body of cancel and terminate. Both take an optional reason.
@@ -1766,25 +2185,105 @@ struct ReasonBody {
     reason: Option<String>,
 }
 
+/// The reason of a cancel or terminate `body`. An empty body has none.
+///
+/// # Errors
+///
+/// Returns `400` for a body that is not the JSON object. No audit row
+/// records it, as the Postgres extractor writes none.
+pub(super) fn stop_reason(body: &Bytes) -> Result<Option<String>, AutumnError> {
+    let ReasonBody { reason } = optional_body(body)?;
+    Ok(reason)
+}
+
+/// The route template of the cancel route. The by-id cancel writes its row
+/// on it too, as on Postgres.
+const CANCEL_ROUTE: &str = "POST /workflows/{id}/cancel";
+
+/// The route template of the terminate route.
+const TERMINATE_ROUTE: &str = "POST /workflows/{id}/terminate";
+
+/// Parse `raw`. A malformed id writes one failed audit row on the raw id,
+/// as the Postgres cancel and terminate routes do.
+async fn audited_exec(
+    state: &ApiState,
+    headers: &HeaderMap,
+    operation: &str,
+    route: &str,
+    raw: &str,
+) -> Result<ExecutionId, AutumnError> {
+    let parsed = parse_exec(raw);
+    if parsed.is_err() {
+        let row = super::ops::Audit {
+            operation,
+            target_type: autumn_harvest::audit::TARGET_WORKFLOW,
+            target_id: Some(raw),
+            route,
+        };
+        let summary = Some("malformed execution id");
+        let failed = autumn_harvest::audit::STATUS_FAILED;
+        super::ops::audit_row(state, headers, &row, failed, summary, None).await;
+    }
+    parsed
+}
+
+/// Write the audit row of one stop of `exec`, as on Postgres.
+///
+/// A stop that succeeded names the run that it stopped. That can be a live
+/// retry of `exec`. A failed stop names `exec` and keeps the error as its
+/// summary.
+async fn audit_stop(
+    state: &ApiState,
+    headers: &HeaderMap,
+    (operation, route): (&str, &str),
+    exec: ExecutionId,
+    result: &Result<StopAck, HarvestSqliteError>,
+) {
+    let target = result
+        .as_ref()
+        .map_or_else(|_| exec.to_string(), |ack| ack.exec.to_string());
+    let row = super::ops::Audit {
+        operation,
+        target_type: autumn_harvest::audit::TARGET_WORKFLOW,
+        target_id: Some(&target),
+        route,
+    };
+    let error = result.as_ref().err().map(ToString::to_string);
+    super::ops::audit(state, headers, &row, error).await;
+}
+
 /// `POST /workflows/{id}/cancel`.
 ///
 /// The cancel is cooperative. The next drive replays the body with the
 /// reason set, so a new request leaves the run `RUNNING` and answers
 /// `deferred: true`. A repeat request and a cancelled run answer as no-ops,
-/// as on Postgres.
+/// as on Postgres. Each call on a well-formed body writes one
+/// `workflow.cancel` audit row.
 async fn cancel(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AutumnError> {
-    let exec = parse_exec(&id)?;
-    let ReasonBody { reason } = optional_body(&body)?;
-    let reason = capped_reason(reason.as_deref());
-    let ack = state
-        .handle()?
-        .cancel(exec, &reason)
-        .await
-        .map_err(map_error)?;
+    let reason = stop_reason(&body)?;
+    let operation = autumn_harvest::audit::OP_WORKFLOW_CANCEL;
+    let exec = audited_exec(&state, &headers, operation, CANCEL_ROUTE, &id).await?;
+    cancel_exec(&state, &headers, exec, reason.as_deref()).await
+}
+
+/// Cancel `exec` with `reason`, write its audit row, and answer the
+/// Postgres body. The by-id cancel route delegates here.
+pub(super) async fn cancel_exec(
+    state: &ApiState,
+    headers: &HeaderMap,
+    exec: ExecutionId,
+    reason: Option<&str>,
+) -> Result<(StatusCode, Json<Value>), AutumnError> {
+    let reason = capped_reason(reason);
+    let result = state.handle()?.cancel(exec, &reason).await;
+    let operation = autumn_harvest::audit::OP_WORKFLOW_CANCEL;
+    audit_stop(state, headers, (operation, CANCEL_ROUTE), exec, &result).await;
+    let ack = result.map_err(map_error)?;
     let deferred = ack.state == "RUNNING";
     Ok((
         StatusCode::ACCEPTED,
@@ -1793,20 +2292,27 @@ async fn cancel(
 }
 
 /// `POST /workflows/{id}/terminate`. A terminal run answers as a no-op, as
-/// on Postgres.
+/// on Postgres. Each call on a well-formed body writes one
+/// `workflow.terminate` audit row.
 async fn terminate(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AutumnError> {
-    let exec = parse_exec(&id)?;
-    let ReasonBody { reason } = optional_body(&body)?;
-    let reason = capped_reason(reason.as_deref());
-    let ack = state
-        .handle()?
-        .terminate(exec, &reason)
-        .await
-        .map_err(map_error)?;
+    let reason = capped_reason(stop_reason(&body)?.as_deref());
+    let operation = autumn_harvest::audit::OP_WORKFLOW_TERMINATE;
+    let exec = audited_exec(&state, &headers, operation, TERMINATE_ROUTE, &id).await?;
+    let result = state.handle()?.terminate(exec, &reason).await;
+    audit_stop(
+        &state,
+        &headers,
+        (operation, TERMINATE_ROUTE),
+        exec,
+        &result,
+    )
+    .await;
+    let ack = result.map_err(map_error)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(stop_json(&ack, "newly_terminated", None)),
@@ -1909,34 +2415,9 @@ pub(super) async fn update(
         .await
     {
         Ok(routed) => routed,
-        Err(HarvestSqliteError::Sqlite(SqliteError::UpdateRejected { reason, .. })) => {
-            return Ok((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": "update rejected by validator", "reason": reason })),
-            )
-                .into_response());
-        }
-        // Postgres admits an update with no handler, and its replay fails it.
-        // This backend writes no event, but the answer is the same.
-        Err(HarvestSqliteError::Sqlite(SqliteError::UpdateHandlerNotFound { name, .. })) => {
-            return Ok((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "update_id": autumn_harvest::UpdateId::new().to_string(),
-                    "error": format!("update handler '{name}' not found"),
-                })),
-            )
-                .into_response());
-        }
-        Err(HarvestSqliteError::Sqlite(error @ SqliteError::UpdateTimedOut { .. })) => {
-            return Ok((
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(json!({
-                    "update_id": autumn_harvest::UpdateId::new().to_string(),
-                    "message": error.to_string(),
-                })),
-            )
-                .into_response());
+        Err(HarvestSqliteError::Sqlite(error)) => {
+            return Ok(update_refusal(error, autumn_harvest::UpdateId::new())
+                .unwrap_or_else(|error| write_error(HarvestSqliteError::Sqlite(error))));
         }
         Err(error) => return Ok(write_error(error)),
     };
@@ -1953,6 +2434,38 @@ pub(super) async fn update(
         )
             .into_response(),
     })
+}
+
+/// The Postgres answer of a refused update, or the error back when it is
+/// not an update refusal. The update and update-with-start routes share it.
+pub(super) fn update_refusal(
+    error: SqliteError,
+    update_id: autumn_harvest::UpdateId,
+) -> Result<Response, SqliteError> {
+    let response = match error {
+        SqliteError::UpdateRejected { reason, .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "update rejected by validator", "reason": reason })),
+        ),
+        // Postgres admits an update with no handler, and its replay fails it.
+        // This backend writes no event, but the answer is the same.
+        SqliteError::UpdateHandlerNotFound { name, .. } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "update_id": update_id.to_string(),
+                "error": format!("update handler '{name}' not found"),
+            })),
+        ),
+        error @ SqliteError::UpdateTimedOut { .. } => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "update_id": update_id.to_string(),
+                "message": error.to_string(),
+            })),
+        ),
+        other => return Err(other),
+    };
+    Ok(response.into_response())
 }
 
 #[cfg(test)]
@@ -2010,7 +2523,9 @@ mod tests {
         assert!(!plain.paginated);
         assert_eq!(plain.workflow_id.as_deref(), Some("123"));
         assert_eq!(plain.workflow_name, None, "a blank name is no filter");
-        assert!(ListQuery::parse(Some("owner=x")).is_err());
+        let triage = ListQuery::parse(Some("owner=ops&severity=high&legal_hold=true")).unwrap();
+        assert_eq!(triage.owner.as_deref(), Some("ops"));
+        assert!(ListQuery::parse(Some("bogus=x")).is_err());
         assert!(ListQuery::parse(Some("limit=x")).is_err());
         // The state check is case sensitive, as on Postgres.
         assert!(ListQuery::parse(Some("state=running")).is_err());

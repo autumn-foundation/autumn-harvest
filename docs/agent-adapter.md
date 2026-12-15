@@ -1878,7 +1878,8 @@ payloads. The probe then reads an offloaded source input, and offloads a
 large probe input.
 
 The default of `RefinePolicy::probe_effects` is `[read_only]`. An empty set
-refuses each tool. SQLite has no fork, so its host returns
+refuses each tool. The SQLite agent host does not run a live probe yet,
+although `SqliteRuntime::fork` serves the fork. So it returns
 `EvalError::Unsupported`. A refused overlay, an erased source or a source
 that is not an `agent_loop` run writes nothing. The design is in
 [`DESIGN-2378.md`](design/DESIGN-2378.md).
@@ -2404,7 +2405,8 @@ answers a wait with the "Answer agent wait" form.
 **Profile overlays (issue #2374).** The `profile` commands use the routes
 of the overlay store. Install the store with
 `HarvestPlugin::agent_overlay_store`. Without it, each route is `404`. The
-SQLite plugin does not serve these routes yet (epic #2466).
+SQLite plugin serves these routes on its control router, and writes their
+audit rows to the Harvest file.
 
 - `list` shows each version with its provenance and created time. The
   active version has `active: true`.
@@ -3378,7 +3380,8 @@ with the non-retryable error `SamplingPolicyInvalid`.
 Only an operator. The routes are `PUT` and `DELETE`
 `/admin/agents/{kind}/sampling-policy`, and both need the operator role.
 Without it, the call returns 403 and nothing changes. `GET` reads the
-policy and its newest audit rows.
+policy and its newest audit rows. On the SQLite plugin, the policy and
+both audit trails live in the control Harvest file.
 
 ```sh
 harvest agents sampling policy researcher show
@@ -3760,8 +3763,8 @@ admits the check. The checks go in this order:
 3. A profile with a tenant belongs to the tenant of the run
    (`other_tenant`). On Postgres, the run tenant that the engine keeps
    applies, not `AgentTask::tenant`. So a run with no tenant cannot use a
-   profile with a tenant. SQLite keeps no run tenant, so there
-   `AgentTask::tenant` applies.
+   profile with a tenant. On SQLite this check does not read the run
+   tenant, so there `AgentTask::tenant` applies.
 4. `retries` is at most `max_answer_retries` (`too_many_answer_retries`).
 5. The policy allows the scorer and its judge model
    (`scorer_not_allowed`, `judge_model_not_allowed`).
@@ -3926,9 +3929,9 @@ On Postgres, install `postgres::Sources::new(pg)` and start the workflow
   re-probe with `probe_effects`. The fork applies the overlay under the
   policy ceilings, as the stages do. The fork id comes from the
   idempotency key of the probe activity. A retry after a crash waits for
-  the fork of the first attempt, and forks nothing. SQLite has no fork,
-  so the probe records `live re-probe skipped: SQLite has no fork` in the
-  stage notes.
+  the fork of the first attempt, and forks nothing. The SQLite agent host
+  does not run a live re-probe yet, so the probe records
+  `live re-probe skipped: SQLite has no fork` in the stage notes.
 - **Compose and select.** An `OverlayComposer` reads the probes under
   opaque ids, with the anonymised pool. The pool redacts
   each route that a probe asked for, with its model id. So a route that a
@@ -4175,8 +4178,8 @@ a tool call, and a call with no recorded outcome gets an error stub
 asks for a live re-probe on a fork. The tool-call activity of that fork
 runs only the `ToolEffect`s of `probe_effects`. By default,
 `probe_effects` holds `read_only` only. So a live re-probe runs no tool
-that declares a write. SQLite has no fork, so a SQLite run skips the
-live re-probe and notes it.
+that declares a write. The SQLite agent host does not run a live re-probe
+yet, so a SQLite run skips it and notes it.
 
 ### Adoption
 
@@ -5717,10 +5720,10 @@ replay write none.
 erasure destroys that key, and changes no ledger row. So the chain still
 verifies. The live store and the root cannot recompute an old digest. A
 backup, replica or WAL copy from before the erasure keeps the sealed key
-until it expires (docs/audit-export.md). SQLite has no erase yet
-(#2945): call `SqliteRuntime::destroy_write_ledger_key`, or
-`HarvestSqlite::destroy_write_ledger_key` under `HarvestPlugin`, for each
-run that you erase.
+until it expires (docs/audit-export.md). SQLite erasure destroys the key
+in the same way. `SqliteRuntime::destroy_write_ledger_key`, or
+`HarvestSqlite::destroy_write_ledger_key` under `HarvestPlugin`, destroys
+the key of one run on its own.
 
 [The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
 section of the audit export guide holds the fields, the OCSF shape, the

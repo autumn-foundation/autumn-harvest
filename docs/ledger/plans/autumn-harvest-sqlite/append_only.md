@@ -18,6 +18,31 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `clear_leaked`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: `harvest_event_rewrite_sanction`.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS (SELECT 1 FROM harvest_event_rewrite_sanction)` | `harvest_event_rewrite_sanction`: no usable index |
+| 2 | `DELETE FROM harvest_event_rewrite_sanction` | `harvest_event_rewrite_sanction`: no usable index |
+
+## `revoke`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_event_rewrite_sanction`.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `DELETE FROM harvest_event_rewrite_sanction` | `harvest_event_rewrite_sanction`: no usable index |
+
+## `sanction`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO harvest_event_rewrite_sanction (rewrite) VALUES (?1)` | no table |
+
 ## `with_guard_off`
 
 Statements: 5. Backend: SQLite. Tables with no usable index: `harvest_events`.

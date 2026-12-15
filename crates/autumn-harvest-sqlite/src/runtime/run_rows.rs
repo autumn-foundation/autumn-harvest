@@ -57,11 +57,14 @@ pub(super) fn insert_fresh_execution(
 }
 
 /// The memo and the search attributes that a new run starts with (issue
-/// #2027).
+/// #2027), and the tenant of a caller start (issue #1977).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RunFields<'a> {
     pub(super) memo: Option<&'a Value>,
     pub(super) search_attrs: Option<&'a serde_json::Map<String, Value>>,
+    /// The verified tenant of a caller start. The start copies it into the
+    /// [`store::RunConfig`] of the run, which stores it.
+    pub(super) tenant: Option<&'a str>,
 }
 
 /// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
@@ -107,9 +110,11 @@ pub(super) fn insert_run(
 /// The [`store::RunConfig`] of a successor of a run with `config` (issue
 /// #2029).
 ///
-/// The successor keeps the timeout and the retry policy. Its deadline counts
-/// from `anchor`, its own start. A continue-as-new starts at attempt 1. A
-/// retry passes the next attempt and the failed run.
+/// The successor keeps the timeout, the SLA budget and the retry policy. Its
+/// deadline and its SLA deadline count from `anchor`, its own start. Its SLA
+/// has not breached. A continue-as-new starts at attempt 1. A
+/// retry passes the next attempt and the failed run. The successor keeps the
+/// tenant (issue #1977).
 pub(super) fn successor_config(
     config: store::RunConfig,
     anchor: i64,
@@ -128,6 +133,9 @@ pub(super) fn successor_config(
         retry_policy_json: config.retry_policy_json,
         retry_of,
         local_retry_at: None,
+        sla_ms: config.sla_ms,
+        sla_deadline_at: config.sla_ms.map(|ms| anchor.saturating_add(ms)),
+        tenant: config.tenant,
     }
 }
 
@@ -218,6 +226,7 @@ pub(super) fn start_retry(
             fields: RunFields::default(),
             input_check: None,
             admission: None,
+            gated: false,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search

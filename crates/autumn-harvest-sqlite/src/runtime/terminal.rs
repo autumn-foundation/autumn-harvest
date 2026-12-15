@@ -410,7 +410,7 @@ pub(super) fn apply_cancel_race_losers(
         }
     }
     for activity_id in activities {
-        if queue::cancel_activity_task(conn, exec, *activity_id)? {
+        if queue::cancel_activity_task(conn, exec, *activity_id, reason.message())? {
             store::append_event(
                 conn,
                 exec,

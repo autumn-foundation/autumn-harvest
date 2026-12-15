@@ -542,3 +542,271 @@ fn registration_refuses_two_rates_for_one_key() {
         "a valid key expression registers"
     );
 }
+
+// ── Operator pacing ─────────────────────────────────────────────────────────
+
+#[activity(
+    rate_limit_rps = 0.001,
+    rate_limit_burst = 1.0,
+    rate_limit_key = "paced"
+)]
+async fn paced(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn paced_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&paced_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A runtime with `paced_wf` at `T0`, whose first run took the one token.
+async fn drained_paced(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf, TestClock) {
+    let (mut rt, path) = file_runtime(dir);
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&paced_wf_info());
+    rt.register_activity(&paced_info());
+    let first = rt.start_workflow("paced_wf", json!(1)).unwrap();
+    assert_completed(&rt.run_until_blocked(first).await.unwrap(), &json!(1), "");
+    (rt, path, clock)
+}
+
+/// The pacing of an override that ends at `expires_at`.
+fn pacing(rate: f64, burst: f64, expires_at: i64) -> autumn_harvest_sqlite::RatePacing {
+    autumn_harvest_sqlite::RatePacing {
+        refill_rate: Some(rate),
+        burst: Some(burst),
+        expires_at: jiff::Timestamp::from_millisecond(expires_at).unwrap(),
+    }
+}
+
+/// An override moves a waiting task to its next token at once, and its TTL
+/// ends it with no operator action. Mirrors the Postgres test
+/// `rate_limit_override_activates_immediately_and_reverts_at_ttl_with_no_restart`.
+#[tokio::test]
+async fn an_override_takes_effect_at_once_and_ends_at_its_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path, clock) = drained_paced(&dir).await;
+    let second = rt.start_workflow("paced_wf", json!(2)).unwrap();
+    assert_waiting(&rt.run_until_blocked(second).await.unwrap(), "no token");
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 1_000_000));
+
+    let baseline = rt
+        .set_rate_limit_override("paced", (0.001, 1.0), pacing(1_000.0, 1_000.0, T0 + 2_000))
+        .unwrap();
+    assert_eq!(baseline, (0.001, 1.0), "the stored baseline");
+    let wake = rt.next_wake_at().unwrap().expect("the waiting task");
+    assert!(
+        wake <= T0 + 1,
+        "the waiting task moves to its next token under the override: {wake}"
+    );
+    clock.advance(1);
+    assert_completed(&rt.run_until_blocked(second).await.unwrap(), &json!(2), "");
+
+    // The override ends at T0 + 2 s. The burst falls back to one token.
+    clock.advance(3_000);
+    let third = rt.start_workflow("paced_wf", json!(3)).unwrap();
+    assert_completed(&rt.run_until_blocked(third).await.unwrap(), &json!(3), "");
+    let fourth = rt.start_workflow("paced_wf", json!(4)).unwrap();
+    assert_waiting(
+        &rt.run_until_blocked(fourth).await.unwrap(),
+        "the declared rate is back",
+    );
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 3_001 + 1_000_000));
+    assert_replays(
+        "paced_wf",
+        paced_wf_info().handler,
+        rt.load_history(second).unwrap(),
+    )
+    .await;
+}
+
+/// A clear ends an override before its TTL. Mirrors the Postgres test
+/// `rate_limit_override_delete_reverts_immediately_before_ttl`.
+#[tokio::test]
+async fn a_clear_ends_an_override_before_its_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path, clock) = drained_paced(&dir).await;
+    rt.set_rate_limit_override(
+        "paced",
+        (0.001, 1.0),
+        pacing(1_000.0, 1_000.0, T0 + 300_000),
+    )
+    .unwrap();
+    clock.advance(1);
+    let second = rt.start_workflow("paced_wf", json!(2)).unwrap();
+    assert_completed(&rt.run_until_blocked(second).await.unwrap(), &json!(2), "");
+
+    let baseline = rt.clear_rate_limit_override("paced").unwrap();
+    assert_eq!(baseline, Some((0.001, 1.0)));
+    let third = rt.start_workflow("paced_wf", json!(3)).unwrap();
+    assert_waiting(
+        &rt.run_until_blocked(third).await.unwrap(),
+        "the clear reverts at once",
+    );
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 1 + 1_000_000));
+    assert_eq!(
+        rt.clear_rate_limit_override("absent").unwrap(),
+        None,
+        "a bucket that does not exist has no baseline"
+    );
+}
+
+#[activity(rate_limit_rps = 0.01, rate_limit_burst = 1.0, rate_limit_key = "drip")]
+async fn drip(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn drip_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&drip_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// An override that ends inside the refill interval accrues each part at its
+/// own rate. The declared rate never covers the time that the override
+/// paused. Mirrors the Postgres tests
+/// `rate_limit_override_expiring_mid_interval_accrues_piecewise_not_the_reverted_baseline_across_the_whole_interval`
+/// and `rate_limit_override_expiring_mid_interval_does_not_phantom_refill_the_dispatch_gate`.
+#[tokio::test]
+async fn an_override_expiring_mid_interval_accrues_piecewise() {
+    const TEN_DAYS: i64 = 864_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    let clock = TestClock::install(&mut rt, T0);
+    rt.register_workflow(&drip_wf_info());
+    rt.register_activity(&drip_info());
+    let first = rt.start_workflow("drip_wf", json!(1)).unwrap();
+    assert_completed(&rt.run_until_blocked(first).await.unwrap(), &json!(1), "");
+
+    rt.set_rate_limit_override("drip", (0.01, 1.0), pacing(0.0, 1_000.0, T0 + TEN_DAYS))
+        .unwrap();
+    clock.advance(TEN_DAYS + 1_000);
+    let second = rt.start_workflow("drip_wf", json!(2)).unwrap();
+    assert_waiting(
+        &rt.run_until_blocked(second).await.unwrap(),
+        "one second at the declared rate is not a token",
+    );
+    assert_eq!(
+        rt.next_wake_at().unwrap(),
+        Some(T0 + TEN_DAYS + 1_000 + 99_000),
+        "0.99 more tokens at 0.01 per second"
+    );
+    clock.advance(99_000);
+    assert_completed(&rt.run_until_blocked(second).await.unwrap(), &json!(2), "");
+    assert_replays(
+        "drip_wf",
+        drip_wf_info().handler,
+        rt.load_history(second).unwrap(),
+    )
+    .await;
+}
+
+/// A permanent baseline changes the rate that the claim uses. An override
+/// then reports that stored baseline, not the declared one. Mirrors the
+/// Postgres test
+/// `rate_limit_override_reports_persisted_baseline_not_registry_after_legacy_permanent_change`.
+#[tokio::test]
+async fn an_override_reports_the_stored_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path, _clock) = drained_paced(&dir).await;
+    let second = rt.start_workflow("paced_wf", json!(2)).unwrap();
+    assert_waiting(&rt.run_until_blocked(second).await.unwrap(), "no token");
+
+    rt.set_rate_limit("paced", 999.0, 999.0).unwrap();
+    let baseline = rt
+        .set_rate_limit_override(
+            "paced",
+            (0.001, 1.0),
+            autumn_harvest_sqlite::RatePacing {
+                refill_rate: Some(42.0),
+                burst: None,
+                expires_at: jiff::Timestamp::from_millisecond(T0 + 300_000).unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(baseline, (999.0, 999.0));
+    assert_eq!(
+        rt.clear_rate_limit_override("paced").unwrap(),
+        Some((999.0, 999.0))
+    );
+
+    let rows = autumn_harvest_sqlite::SqliteReader::open(&path)
+        .unwrap()
+        .rate_limit_buckets()
+        .unwrap();
+    let row = rows.iter().find(|row| row.key == "paced").expect("listed");
+    assert!((row.refill_rate - 999.0).abs() < 1e-9, "{row:?}");
+    assert_eq!(
+        row.baseline_set_at.map(jiff::Timestamp::as_millisecond),
+        Some(T0)
+    );
+    assert_eq!(row.override_expires_at, None, "the clear removed it");
+    assert_eq!(row.created_at.as_millisecond(), T0);
+    assert_eq!(
+        row.last_registered_at.map(jiff::Timestamp::as_millisecond),
+        Some(T0)
+    );
+}
+
+/// A permanent baseline of a new key adds a full bucket.
+#[tokio::test]
+async fn a_permanent_baseline_of_a_new_key_adds_a_full_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    TestClock::install(&mut rt, T0);
+    rt.set_rate_limit("dyn-rate:L9:tenant_id:L4:acme", 50.0, 20.0)
+        .unwrap();
+    let rows = autumn_harvest_sqlite::SqliteReader::open(&path)
+        .unwrap()
+        .rate_limit_buckets()
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.key, "dyn-rate:L9:tenant_id:L4:acme");
+    assert!((row.tokens - 20.0).abs() < 1e-9, "{row:?}");
+    assert!((row.burst - 20.0).abs() < 1e-9, "{row:?}");
+}
+
+/// An old file gains the bucket columns on open. An old bucket reports its
+/// refill time as its create and update time, and no baseline. The list
+/// holds the start throttle buckets too, as the shared Postgres table does.
+#[test]
+fn an_old_file_gets_the_bucket_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE harvest_rate_limit_buckets (bucket_key TEXT PRIMARY KEY, \
+           tokens REAL NOT NULL, refill_rate REAL NOT NULL, burst REAL NOT NULL, \
+           last_refilled_at INTEGER NOT NULL);
+         INSERT INTO harvest_rate_limit_buckets VALUES ('old', 2.0, 5.0, 10.0, 1700000000000);
+         CREATE TABLE harvest_start_throttle_buckets (bucket_key TEXT PRIMARY KEY, \
+           tokens REAL NOT NULL, refill_rate REAL NOT NULL, burst REAL NOT NULL, \
+           last_refilled_at INTEGER NOT NULL, override_refill_rate REAL, \
+           override_burst REAL, override_expires_at INTEGER);
+         INSERT INTO harvest_start_throttle_buckets \
+           VALUES ('start-throttle:wf:', 1.0, 0.5, 3.0, 1700000000000, NULL, NULL, NULL);",
+    )
+    .unwrap();
+    drop(raw);
+
+    drop(SqliteRuntime::open(&path).unwrap());
+    let rows = autumn_harvest_sqlite::SqliteReader::open(&path)
+        .unwrap()
+        .rate_limit_buckets()
+        .unwrap();
+    let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(keys, ["old", "start-throttle:wf:"]);
+    let old = &rows[0];
+    assert_eq!(old.created_at.as_millisecond(), T0);
+    assert_eq!(old.updated_at.as_millisecond(), T0);
+    assert_eq!(old.baseline_set_at, None);
+    assert_eq!(old.last_registered_at, None);
+    assert!((old.tokens - 2.0).abs() < 1e-9, "{old:?}");
+    let throttle = &rows[1];
+    assert!((throttle.refill_rate - 0.5).abs() < 1e-9, "{throttle:?}");
+    assert_eq!(throttle.override_expires_at, None);
+}

@@ -207,7 +207,7 @@ async fn count_groups_the_runs_as_on_postgres() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn summaries_answer_an_empty_page_and_check_the_filters() {
+async fn summaries_answer_a_page_and_check_the_filters() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path(), "dev");
     let body = get(&client, "/workflows/summaries").await;

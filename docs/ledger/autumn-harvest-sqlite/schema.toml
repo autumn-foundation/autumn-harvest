@@ -29,6 +29,13 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
 
+["add_run_config_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["add_schedule_code"]
 driver = "setup"
 backend = ["sqlite"]
@@ -42,6 +49,27 @@ driver = "setup"
 backend = ["sqlite"]
 kind = ["ddl"]
 tables = ["harvest_executions", "harvest_signals"]
+measured = "unmeasured"
+
+["add_sla_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["add_start_marker"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_events", "harvest_executions"]
+measured = "unmeasured"
+
+["add_start_source_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
 measured = "unmeasured"
 
 ["back_fill_promise_keys"]
@@ -73,6 +101,13 @@ kind = ["read", "write"]
 tables = ["harvest_calendar_exclusions", "harvest_calendars"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
+
+["table_exists"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
 
 ["widen_ledger_model_check"]
 driver = "setup"

@@ -156,7 +156,7 @@ Statements: 1. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT wf.id, wf.workflow_name, wf.workflow_id, wf.state FROM harvest_events e JOIN harvest_workf...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page`<br>`harvest_workflow_executions`: Index Scan on `idx_harvest_wfx_workflow_identity` |
+| 1 | `SELECT wf.id, wf.workflow_name, wf.workflow_id, wf.state, wf.tenant FROM harvest_events e JOIN ha...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page`<br>`harvest_workflow_executions`: Index Scan on `idx_harvest_wfx_workflow_identity` |
 
 ## `non_terminal_counts_by_workflow_name`
 

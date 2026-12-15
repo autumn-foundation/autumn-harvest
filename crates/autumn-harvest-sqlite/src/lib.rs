@@ -291,12 +291,30 @@
 //! [`SqliteRuntime::extend_external_deadline`] moves it. When a run ends,
 //! its `PENDING` tokens become `CANCELLED`.
 //!
+//! # Retry or fail one activity task now
+//!
+//! [`SqliteRuntime::retry_activity_now`] makes a backing-off task claimable
+//! now, and keeps its attempt. [`SqliteRuntime::fail_activity_now`] fails a
+//! `RUNNING` task with a non-retryable `OperatorForceFailed` error. Both
+//! follow the Postgres operator rules. A drain finalizes a result only
+//! while its claim is current, so a forced task gets no second result.
+//!
 //! # DAGs
 //!
 //! [`SqliteRuntime::register_dag`] registers a `#[dag]`, and
 //! [`SqliteRuntime::trigger_dag`] starts one run under the Postgres trigger
 //! rules (issue #2934). A unified DAG lowers onto a workflow, so the walker
 //! and the replay are those of Postgres.
+//!
+//! # Admission gates
+//!
+//! [`SqliteRuntime::create_admission_gate`] adds an operator gate, and
+//! [`SqliteRuntime::lift_admission_gate`] ends it, as on Postgres (issue
+//! #377). Each start producer reads the active gates in its start
+//! transaction. A matching gate refuses a new run with
+//! [`SqliteError::AdmissionBlocked`]. An attach to a live run passes. A run
+//! here has the queue `default` and the shard 0.
+//! [`admission_producer_contract`] lists the producers of this backend.
 //!
 //! # Gaps (epic #2019)
 //!
@@ -407,6 +425,21 @@
 //! that budget. Neither call writes to the history. A run has no queue on
 //! this backend, so a queue hold holds activity tasks only.
 //!
+//! ## Fork a run
+//!
+//! [`SqliteRuntime::fork`] copies a history prefix of a run to a new run with
+//! a new workflow id, and never writes the source. It takes the Postgres
+//! request type, with the Postgres texts and caps. A recorded fork serves
+//! each activity from its source record, and never runs an effect again.
+//!
+//! ## Rerun a run
+//!
+//! [`SqliteRuntime::rerun`] starts a new run from the recorded start
+//! parameters of a finished run. The gates and texts come from
+//! [`autumn_harvest::rerun_plan`], so both backends refuse the same sources.
+//! A new run that takes the key of its source seals the source to
+//! `CONTINUED_AS_NEW`.
+//!
 //! ## Batch operations
 //!
 //! [`SqliteRuntime::batch_reset`] resets each run that a filter names.
@@ -464,10 +497,24 @@
 //!   non-retryable classification. Also `start_to_close_override`, above.
 //!   Also `session_id` and `session_worker_id`: a member runs only on a
 //!   session of this worker. Also `schedule_to_start_override`, which wins
-//!   over the declared `default_schedule_to_start`.
-//! - `result_writer` (the fan-out result writer) is REJECTED LOUDLY with
-//!   [`SqliteError::Unsupported`], because it needs a `PayloadStore`. This
-//!   backend has no store, so the core context fails the fan-out first.
+//!   over the declared `default_schedule_to_start`. Also `result_writer`,
+//!   the fan-out result writer. The worker stores each result in the
+//!   `PayloadStore` of [`SqliteRuntime::set_payload_offloader`], and history
+//!   records a reference, as on Postgres. With no store, the core context
+//!   fails the fan-out with the Postgres configuration error.
+//!
+//! The payload store holds writer results only. This backend does not move
+//! an over-threshold payload out of line, so the input caps still apply.
+//! Retention releases the blobs of the runs it purges, and
+//! [`SqliteRuntime::sweep_orphaned_blobs`] deletes a blob that no run
+//! references. A store that several files share needs a
+//! [`PayloadRefScope`] on each runtime. Each delete then checks every file
+//! that the scope names, as Postgres checks every shard.
+//!
+//! [`SqliteRuntime::sweep_codec_reencryption_once`] rotates the codec key of
+//! the stored payloads, as the Postgres sweep does. It moves each envelope
+//! under another key onto the active key. Only the ciphertext changes, so
+//! each history replays as before. See [`codec_rotation`] for the rules.
 //!
 //! ## Long-lived runs (issue #2023)
 //!
@@ -487,6 +534,14 @@
 //! [`HistoryCapReason`] in its error JSON. A continuing run is exempt. See
 //! [`SqliteRuntime::set_history_event_hard_cap`] and
 //! [`SqliteRuntime::set_history_byte_hard_cap`].
+//!
+//! A run that reaches a cap also writes one [`DeadLetter`], in the
+//! transaction that seals it. Each Harvest file holds the dead letters of
+//! its own runs. [`SqliteRuntime::list_dead_letters`] reads them.
+//! [`SqliteRuntime::replay_dead_letter`], the discard methods and
+//! [`SqliteRuntime::redrive_dead_letter`] act on them, as the Postgres
+//! routes do. A redrive appends `WorkflowRedriven` and reopens the
+//! `FAILED` run.
 //!
 //! ## Timers, mutex, local activities, timeout and retry (issue #2029)
 //!
@@ -533,8 +588,8 @@
 //!   The count leaves out each run that the start supersedes. A batch run
 //!   takes its key from its first payload. A
 //!   child over its quota makes its parent wait 500 ms to 3 s, then try
-//!   again. A continue-as-new and a retry keep the key and are exempt. This
-//!   backend has no dead letter queue, so that stock is zero. The LLM caps
+//!   again. A continue-as-new and a retry keep the key and are exempt. The
+//!   dead letter stock counts the stored dead letters of the key. The LLM caps
 //!   bound each activity attempt, from the ledger spend at claim.
 //! - **`max_input_bytes`.** The declared cap raises the global input cap of
 //!   the type. It never lowers it. Each start path, the workflow context and
@@ -559,10 +614,16 @@
 //! admin route does. [`SqliteReader`] gives the operator
 //! views of the held starts and of the concurrency and quota keys.
 //!
-//! Two fields are gaps, because Postgres honors them. This backend accepts
-//! `sla` and runs no scanner, so no `harvest.workflow.sla_breached` metric
-//! comes. Issue #2946 ports the scanner. It drops `chain_execution_timeout`,
-//! so a continue-as-new chain runs with no chain cap.
+//! - **`sla`.** A start stores the budget, clamped to the execution timeout,
+//!   and a deadline from its start. A successor, a child, a retry and a
+//!   reset count a new deadline from their own start. A pause stops the SLA
+//!   clock. Each drive pass flags a run past its deadline and records
+//!   `harvest.workflow.sla_breached` once for it. The flag ends no run and
+//!   appends no event.
+//!
+//! One field is a gap, because Postgres honors it. This backend drops
+//! `chain_execution_timeout`, so a continue-as-new chain runs with no chain
+//! cap.
 //!
 //! The parity guard of the runtime lists each refused or ignored field with
 //! its issue. It fails on a field that it does not list. See "The parity
@@ -619,6 +680,9 @@
 //!       refused, as on Postgres.
 //!     - `requires`: a task waits until the worker labels meet it. Set them
 //!       with [`set_worker_labels`](crate::SqliteRuntime::set_worker_labels).
+//!     - A cost hold (autumn#1720): a task of a held type waits while the
+//!       cost signal is high. Set it with
+//!       [`set_cost_hold`](crate::SqliteRuntime::set_cost_hold).
 //!     - A raised `max_input_bytes` / `max_result_bytes`: the larger of the
 //!       declared and the global cap applies.
 //! - **REJECTED:** only what Postgres refuses.
@@ -726,6 +790,14 @@
 //! and signals it, or signals the run that exists, in one transaction.
 //! `send_signal_by_workflow_id` and `signal_with_start` dedupe a key across
 //! the whole chain of runs of the key.
+//!
+//! **Update-with-start.**
+//! [`update_with_start`](crate::SqliteRuntime::update_with_start) starts a
+//! run and admits one update, or admits it to the run that exists. The reuse
+//! matrix is the one of `signal_with_start`. A fresh start and its update
+//! commit together, so a refused update starts no run. The handler runs in
+//! the call, so the outcome carries its result. A keyed retry answers its
+//! first admission and writes nothing.
 //!
 //! There is deliberately **no import/seed-a-foreign-history API**. The
 //! cross-backend guarantee (a history written here replays on the core engine) is
@@ -853,11 +925,22 @@
 //! that a Postgres override can set, except `queue_name`.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
-//! its window, with all its rows. It keeps every live run.
+//! its window, with all its rows. It keeps every live run, and each run under
+//! an active legal hold. A [`PurgePolicy`] with a summary policy demotes each
+//! removed run into a summary row, as on Postgres.
+//! [`SqliteReader::list_summaries`] lists those rows. [`SqliteRuntime::set_legal_hold`] places a hold, and
+//! [`SqliteRuntime::annotate_workflow`] sets the triage tags of a run. Neither
+//! appends an event.
 //!
 //! Two triggers keep `harvest_events` append-only, as the Postgres trigger of
-//! issue #1817 does. They refuse every `UPDATE`, and an `INSERT OR REPLACE`
-//! of a stored event. `DELETE` stays open for retention.
+//! issue #1817 does. They refuse each `UPDATE` that no sanctioned writer
+//! makes, and an `INSERT OR REPLACE` of a stored event. `DELETE` stays open
+//! for retention.
+//!
+//! [`SqliteRuntime::erase_workflow_payloads`] is the sanctioned writer. It
+//! tombstones the payloads of a terminal run and of its terminal children,
+//! as the Postgres erasure does. It also scrubs the summary of a purged run. A run under an active legal hold is
+//! refused.
 //!
 //! # The agent cost ledger (issue #2275)
 //!
@@ -889,6 +972,7 @@
 //! **never** silently dropped, and a history written here always replays
 //! byte-identically on the core `WorkflowReplayer`.
 
+mod admin_reads;
 mod agent_policy_log;
 mod agent_store;
 #[doc(hidden)]
@@ -896,13 +980,18 @@ pub mod append_only;
 mod auth;
 mod batch;
 mod calendar;
+mod codec;
+pub mod codec_rotation;
 mod composition;
+mod dead_letter;
 mod dispatch;
 mod dispatch_pause;
 mod entity_state;
+mod erase;
 mod error;
 mod external_task;
 pub mod fleet_epoch;
+mod fork;
 mod history_cache;
 mod history_cap;
 mod history_page;
@@ -912,9 +1001,13 @@ mod mutex;
 mod operator;
 mod overlay_log;
 mod pause;
+mod payload_refs;
+mod payload_scope;
 mod query;
 mod queue;
+mod rate_limit_admin;
 mod refusal;
+mod rerun;
 mod reset;
 mod retention;
 mod runtime;
@@ -924,10 +1017,14 @@ mod schedule_runs;
 mod schedule_tick;
 mod schema;
 mod session;
+mod sla;
 pub mod statement_trace;
 mod store;
+mod summaries;
 mod swarm_board;
+mod triage;
 mod update;
+mod version_reads;
 mod visibility;
 mod wake;
 mod worker;
@@ -939,6 +1036,9 @@ pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
 
 #[doc(hidden)]
+pub use crate::admin_reads::{
+    ScheduleOverrideRow, UNATTRIBUTED_GROUP, UsageQuery, UsageRow, schema_tables,
+};
 pub use crate::agent_policy_log::SqlitePolicyLog;
 #[doc(hidden)]
 pub use crate::agent_store::SqliteAgentStoreDb;
@@ -947,6 +1047,7 @@ pub use crate::auth::{
     StoredToken,
 };
 pub use crate::calendar::{CalendarDetail, CalendarRow};
+pub use crate::dead_letter::DeadLetter;
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
@@ -962,23 +1063,26 @@ pub use crate::llm_ledger::LlmLedgerRow;
 pub use crate::lock::FileWriterLock;
 pub use crate::operator::{
     BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingTask, PendingTimer, PendingWork,
-    TimedEvent,
+    QueueTaskCounts, TimedEvent,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
 pub use crate::overlay_log::SqliteOverlayLog;
+pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
-pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
+pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
+pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
     BatchStartRequest, ConcurrencyUsage, ContextActivityBody, ContextFn, DebounceAdmission,
-    ExecutionOutcome, HeldBatch, HeldDebounce, LedgerActivityBody, MAX_PAUSE_REASON_LEN,
-    MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution, PendingKind, PendingStart,
-    QuotaUsage, ResumedWorkflowExecution, RunState, SignalDelivery, SignalWithStart,
-    SignalWithStartOutcome, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
-    ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
-    deliver_write_ledger_claim,
+    ExecutionOutcome, ForceFailActivityOutcome, HeldBatch, HeldDebounce, LedgerActivityBody,
+    MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
+    PendingKind, PendingStart, QuotaUsage, ResumedWorkflowExecution, RetryActivityNowOutcome,
+    RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest,
+    SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
+    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
+    admission_producer_contract, deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
@@ -989,8 +1093,11 @@ pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter}
 pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
+pub use crate::summaries::SummaryRow;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;
+#[doc(hidden)]
+pub use crate::version_reads::{MarkerVersion, OpenRunCount, RunStartRow, VersionMarkerRow};
 pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     ListCursor, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,

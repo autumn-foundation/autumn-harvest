@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/rerun.rs`. See `docs/ledger/README.md`.
+
+["has_retry_successor"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/rerun.md"
+
+["source_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/rerun.md"

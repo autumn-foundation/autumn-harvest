@@ -13,6 +13,7 @@ use autumn_harvest_sqlite::{
     Admission, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
     HistoryFilter, HistoryPage, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
     SignalWithStartOutcome, SqliteError, SqliteReader, StartOptions, StartOutcome,
+    UpdateWithStartOutcome,
 };
 use autumn_web::AppState;
 use autumn_web::error::AutumnError;
@@ -24,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::driver::{
     Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
-    RoutedUpdate, SignalWithStartParams, Started, StopAck,
+    RoutedUpdate, SignalWithStartParams, Started, StopAck, UpdateWithStartParams,
 };
 
 /// Why a [`HarvestSqlite`] call failed.
@@ -450,6 +451,27 @@ impl HarvestSqlite {
         )
     }
 
+    /// Start a run of the key, or attach to its live run, and admit one
+    /// update in the same call.
+    ///
+    /// The handler runs in the call, so the outcome carries its result. A
+    /// fresh start and its update commit together.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`]. A
+    /// start input that fails the schema is
+    /// [`HarvestSqliteError::InvalidInput`].
+    pub(crate) async fn update_with_start(
+        &self,
+        request: UpdateWithStartParams,
+    ) -> Result<UpdateWithStartOutcome, HarvestSqliteError> {
+        Self::lift(
+            self.call(|reply| Command::UpdateWithStart { request, reply })
+                .await?,
+        )
+    }
+
     /// Signal one run. Returns `false` when the idempotency key was already
     /// delivered.
     ///
@@ -600,8 +622,8 @@ impl HarvestSqlite {
 
     /// Destroy the write ledger digest key of `exec` (issue #3075).
     ///
-    /// This backend has no erase yet (#2945), so an app calls this for each
-    /// run that it erases. It runs
+    /// An erasure destroys the key of each run that it erases. This call
+    /// destroys the key of one run on its own. It runs
     /// `SqliteRuntime::destroy_write_ledger_key` on the driver task. No
     /// ledger row changes, so the keyed chain still verifies. The delete
     /// zeroes the freed page, so the live file and the root cannot
@@ -778,6 +800,25 @@ impl HarvestSqlite {
         Ok(replay.await?)
     }
 
+    /// List the query handler names of the live attempt of `exec`, sorted.
+    /// The replay runs on this task, not the driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub(crate) async fn query_names(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<Vec<String>, HarvestSqliteError> {
+        let replay = self
+            .run(move |runtime| {
+                super::driver::live_attempt(runtime, exec)
+                    .map(move |exec| runtime.query_names(exec))
+            })
+            .await??;
+        Ok(replay.await?)
+    }
+
     /// Run an update handler and return its result.
     ///
     /// # Errors
@@ -836,6 +877,20 @@ impl HarvestSqlite {
         exec: ExecutionId,
     ) -> Result<ExecutionDescription, HarvestSqliteError> {
         self.read(move |reader| reader.describe(exec)).await
+    }
+
+    /// The verified tenant of one run, or `None` for a run with no tenant
+    /// (issue #1977).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub async fn run_tenant(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<Option<String>, HarvestSqliteError> {
+        self.read(move |reader| reader.run_tenant(exec)).await
     }
 
     /// One page of runs, newest first.
@@ -993,6 +1048,9 @@ pub struct Catalog {
     /// Each `#[activity]` by name: its default queue and whether it is
     /// local. The activity pause route refuses a local activity.
     pub activities: std::collections::BTreeMap<String, crate::api::ActivityCatalogEntry>,
+    /// The declared rate limit of each `#[activity]` that has one, by name.
+    /// The pacing override routes read it.
+    pub rate_limits: std::collections::BTreeMap<String, DeclaredRateLimit>,
     /// The declarative `#[signal]` handlers.
     pub signals: Vec<autumn_harvest::SignalHandlerInfo>,
     /// The declarative `#[query]` handlers.
@@ -1002,6 +1060,9 @@ pub struct Catalog {
     /// The workflow names of the code schedules (issue #2471). A `PATCH`
     /// of one sets an override. A `PATCH` of another schedule edits it.
     pub code_schedules: std::collections::BTreeSet<String>,
+    /// The configuration that `GET /admin/config` reports.
+    pub effective_config:
+        Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
     /// The app state of a replay.
     ///
     /// The state holds `AppState`, and `AppState` holds this handle. A weak
@@ -1038,6 +1099,20 @@ impl Catalog {
                     (info.name.to_owned(), entry)
                 })
                 .collect(),
+            rate_limits: registry
+                .activities
+                .iter()
+                .filter_map(|info| {
+                    let rps = info.rate_limit_rps?;
+                    let declared = DeclaredRateLimit {
+                        refill_rate: rps,
+                        burst: info.rate_limit_burst.unwrap_or(rps),
+                        key: info.rate_limit_key.unwrap_or(info.name).to_owned(),
+                        key_expr: info.rate_limit_key_expr,
+                    };
+                    Some((info.name.to_owned(), declared))
+                })
+                .collect(),
             signals: registry.signals.clone(),
             queries: registry.queries.clone(),
             updates: registry.updates.clone(),
@@ -1046,6 +1121,7 @@ impl Catalog {
                 .iter()
                 .map(|schedule| schedule.workflow_name.clone())
                 .collect(),
+            effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }
     }
@@ -1063,6 +1139,19 @@ impl Catalog {
             .upgrade()
             .unwrap_or_else(autumn_harvest::context::empty_shared_state)
     }
+}
+
+/// The declared rate limit of one activity, as the Postgres override routes
+/// resolve it from the registry.
+pub struct DeclaredRateLimit {
+    /// The declared refill rate, in tokens per second.
+    pub refill_rate: f64,
+    /// The declared burst. It is the rate when the activity declares none.
+    pub burst: f64,
+    /// The static bucket key: `rate_limit_key`, or the activity name.
+    pub key: String,
+    /// The key expression of a dynamic per-key limit.
+    pub key_expr: Option<&'static str>,
 }
 
 /// The result of a chain walk (issue #2489).

@@ -141,6 +141,7 @@ fn sws<'a>(
         signal_name: "go",
         signal_payload: payload,
         idempotency_key: key,
+        tenant: None,
     }
 }
 
@@ -1135,4 +1136,47 @@ async fn a_replace_seals_every_legacy_active_row() {
         )
         .unwrap();
     assert_eq!(running, 1, "only the fresh run is active");
+}
+
+#[tokio::test]
+async fn a_keyed_signal_with_start_retry_of_another_tenant_is_a_tenant_conflict() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let policy = WorkflowIdReusePolicy::AllowDuplicate;
+    let keyed = |tenant| SignalWithStart {
+        tenant,
+        ..sws("cart-tenant", policy, json!("a"), Some("hook"))
+    };
+
+    let first = rt
+        .signal_with_start(keyed(Some("acme")))
+        .expect("the acme call");
+    assert!(first.started_fresh && first.signal_delivered);
+
+    // The key is shared, but the run belongs to acme.
+    let other = rt.signal_with_start(keyed(Some("globex")));
+    assert!(
+        matches!(
+            &other,
+            Err(SqliteError::TenantConflict { workflow_name, workflow_id })
+                if workflow_name == "inbox" && workflow_id == "cart-tenant"
+        ),
+        "another tenant must not replay the acme signal, got: {other:?}"
+    );
+
+    // The owner and trusted code with no tenant replay the first outcome.
+    for tenant in [Some("acme"), None] {
+        let retry = rt.signal_with_start(keyed(tenant)).expect("the retry");
+        assert_eq!(
+            retry,
+            SignalWithStartOutcome {
+                exec_id: first.exec_id,
+                started_fresh: false,
+                signal_delivered: false,
+            },
+            "{tenant:?}"
+        );
+    }
+    assert_eq!(staged(&path, first.exec_id, "go"), 1);
+    assert_eq!(runs_for_key(&path, "inbox", "cart-tenant"), 1);
 }

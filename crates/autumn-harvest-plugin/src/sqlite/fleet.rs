@@ -78,6 +78,51 @@ impl HarvestTenant {
     }
 }
 
+/// The agent store namespace of the calling run.
+///
+/// The agent keys its stores by agent id, with no tenant. Each tenant
+/// driver shares the one harness. So a tenant run uses the name of its
+/// fleet database as the namespace. A run on the control driver keeps each
+/// key as it is. A call off every driver has no tenant, so it is refused.
+#[derive(Debug)]
+struct FleetStoreScope;
+
+impl autumn_harvest_agent::StoreScope for FleetStoreScope {
+    fn namespace(&self) -> Result<Option<String>, autumn_harvest_agent::AgentError> {
+        if let Some(key) = HarvestTenant::current() {
+            return Ok(Some(key.name()));
+        }
+        if super::driver::on_driver() {
+            return Ok(None);
+        }
+        Err(autumn_harvest_agent::AgentError::new(
+            autumn_harvest_agent::ErrorKind::Config,
+            "an agent store call runs off every Harvest driver, so it has no tenant",
+        ))
+    }
+}
+
+/// `state` with the agent stores in the namespace of each tenant, when the
+/// app runs a Harvest `per_tenant`.
+///
+/// A state with no agent harness does not change.
+pub fn scope_agent_stores(
+    mut state: autumn_harvest::context::SharedStateMap,
+    per_tenant: bool,
+) -> autumn_harvest::context::SharedStateMap {
+    let id = std::any::TypeId::of::<autumn_harvest_agent::AgentHarness>();
+    let Some(entry) = per_tenant.then(|| state.remove(&id)).flatten() else {
+        return state;
+    };
+    let entry: Box<dyn std::any::Any + Send + Sync> =
+        match entry.downcast::<autumn_harvest_agent::AgentHarness>() {
+            Ok(harness) => Box::new(harness.scope_stores(Arc::new(FleetStoreScope))),
+            Err(other) => other,
+        };
+    state.insert(id, entry);
+    state
+}
+
 /// Where the Harvest file of a fleet database goes: `acme.db` gives
 /// `acme.harvest.db`, in the same directory.
 #[must_use]
@@ -531,11 +576,12 @@ impl Shared {
                 .raise_fleet_epoch(epoch)
                 .map_err(|error| format!("cannot record the epoch of {key}: {error}"))?;
         }
-        // Each tenant file has its own retention status (issue #2471).
-        let retention = Arc::new(Retention::new(&registry.retention));
+        // Each tenant file has its own retention status (issue #2471). The
+        // control file sweeps the shared payload store for each tenant.
+        let retention = Arc::new(Retention::for_tenant(&registry.retention));
+        let reader = super::open_reader(&path, &registry);
         drop(registry);
-        let reader = autumn_harvest_sqlite::SqliteReader::open(&path)
-            .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))?;
+        let reader = reader?;
         if let Some(replicas) = &self.replicas {
             super::replica::record_database(&path, db.path())?;
             replicas.attach(&key, &path, epoch);

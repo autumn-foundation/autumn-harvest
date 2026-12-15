@@ -52,11 +52,7 @@ fn sqlite_runtime() -> &'static str {
 ///
 /// Each entry gives the reason. A test fails when an entry is no longer in
 /// the source, so the list cannot go stale.
-const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[(
-    "ScheduleActivity.result_writer",
-    "The context needs a PayloadStore first. Neither runtime has one here. \
-         `fan_out_result_writer_needs_a_store` shows the same failure on both.",
-)];
+const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[];
 
 /// Each command rejection that Postgres does not share, with the issue that
 /// ports it.
@@ -66,7 +62,7 @@ const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[(
 /// shared rule and a gap, so a scenario names the shape. Remove an entry
 /// when its gap closes. Never add one: `cargo xtask audit parity-gaps`
 /// fails such a change.
-const COMMAND_GAPS: &[(&str, u32)] = &[("ScheduleActivity.result_writer", 2945)];
+const COMMAND_GAPS: &[(&str, u32)] = &[];
 
 /// Each command rejection that Postgres makes too, with its evidence.
 const POSTGRES_RULES: &[(&str, &str)] = &[

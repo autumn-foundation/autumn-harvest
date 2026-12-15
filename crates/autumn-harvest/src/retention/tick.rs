@@ -49,6 +49,7 @@ pub(super) async fn run_shard_tick(
     start_cursor: Option<RetentionScanCursor>,
     _metrics: Arc<dyn MetricsRecorder>,
     offloader: Option<Arc<crate::payload_store::PayloadOffloader>>,
+    all_pools: &crate::shard::ShardedDbPool,
 ) -> HarvestResult<ShardTickOutcome> {
     let mut outcome = ShardTickOutcome {
         next_cursor: start_cursor,
@@ -682,6 +683,14 @@ pub(super) async fn run_shard_tick(
             // blob no longer referenced by a surviving execution. A blob still
             // referenced by e.g. a continue-as-new successor is left intact.
             // Issue #524.
+            //
+            // The check reads every database of the pool set, as the orphan
+            // sweep does. A content-addressed store can be shared across
+            // shards, so a key of this run can be live on another shard. The
+            // check takes a connection from each pool, this one included, so
+            // the tick drops its own connection first. A failed check deletes
+            // no blob.
+            drop(conn);
             if let Some(offloader) = &offloader
                 && !candidate_blob_refs.is_empty()
             {
@@ -689,21 +698,16 @@ pub(super) async fn run_shard_tick(
                     .iter()
                     .map(|b| b.blob_key.clone())
                     .collect();
-                match crate::store::batch_blob_keys_still_referenced(&mut conn, &keys).await {
-                    Ok(still_referenced) => {
-                        for blob in &candidate_blob_refs {
-                            if !still_referenced.contains(&blob.blob_key)
-                                && let Err(err) = offloader.store().delete(&blob.blob_key).await
-                            {
-                                // Row is already gone; a failed blob delete only leaks
-                                // storage (never a dangling reference). Log and continue.
-                                tracing::warn!(blob_key = %blob.blob_key, error = %err.0, "failed to delete offloaded blob during retention; leaving for a later sweep");
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to batch-check residual blob references; leaving all blobs intact");
-                    }
+                let released = crate::payload_orphans::release_unreferenced_blobs(
+                    offloader.store().as_ref(),
+                    &keys,
+                    |keys| async move {
+                        crate::payload_orphans::referenced_on_any_shard(all_pools, &keys).await
+                    },
+                )
+                .await;
+                if let Err(err) = released {
+                    tracing::warn!(error = %err, "failed to batch-check residual blob references; leaving all blobs intact");
                 }
             }
 

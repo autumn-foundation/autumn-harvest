@@ -197,11 +197,20 @@ impl HistoryMatcher {
         // consume them. Any other unconsumed signal still flags. That includes a
         // second same-name delivery when a later wait consumed the loser. The
         // exemption travels with the losing event, not the name.
+        //
+        // The start and heartbeats of an open activity are excused too. An
+        // activity in a retry backoff has a start and no terminal event. So
+        // does an activity that ran when the run ended. A settle consumes the
+        // progress events of its activity, so no settled activity leaves one
+        // here. The schedule of an activity comes before its progress events.
+        // So the walk below meets an unconsumed schedule first, and a drifted
+        // activity still flags.
         let mut cursor = self.cursor;
         while cursor < self.events.len() {
             if !self.is_consumed(cursor)
                 && !self.events[cursor].is_terminal_lifecycle()
                 && !Self::is_update_event(&self.events[cursor])
+                && !Self::is_activity_progress(&self.events[cursor])
                 && !self.late_race_signal_events.contains(&cursor)
             {
                 return true;
@@ -231,6 +240,14 @@ impl HistoryMatcher {
         // External awaits drained early that were never consumed by
         // await_external_workflow represent unconsumed history (issue #757).
         !self.external.awaits.is_empty()
+    }
+
+    /// Returns `true` for the start and heartbeat events of an activity.
+    const fn is_activity_progress(event: &WorkflowEvent) -> bool {
+        matches!(
+            event,
+            WorkflowEvent::ActivityStarted { .. } | WorkflowEvent::ActivityHeartbeat { .. }
+        )
     }
 
     /// Returns `true` for the command events that the end-of-cycle drift

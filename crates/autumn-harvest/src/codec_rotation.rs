@@ -531,9 +531,9 @@ pub fn reencrypt_column_cell_under(
 /// ciphertext with plaintext: crypto-shredding in reverse, which nobody asked
 /// for. The sweep refuses and reports zero work instead.
 ///
-/// Only the sweep consults this, and the sweep only exists under `db`.
-#[cfg(feature = "db")]
-fn active_key_would_decrypt(codecs: &PayloadCodecs) -> bool {
+/// Only the sweep consults this. Each backend's sweep calls it.
+#[must_use]
+pub fn active_key_would_decrypt(codecs: &PayloadCodecs) -> bool {
     codecs.active_codec_id().is_none_or(|id| id == "identity")
 }
 
@@ -549,8 +549,7 @@ fn active_key_would_decrypt(codecs: &PayloadCodecs) -> bool {
 ///
 /// Five minutes bounds the scan load to something negligible while keeping the
 /// recovery window far shorter than any rotation an operator is watching.
-#[cfg(feature = "db")]
-const COMPLETED_CURSOR_REVALIDATION_SECS: f64 = 300.0;
+pub const COMPLETED_CURSOR_REVALIDATION_SECS: f64 = 300.0;
 
 /// A bounded category for a per-row sweep failure, safe to put in a log line.
 ///
@@ -563,8 +562,8 @@ const COMPLETED_CURSOR_REVALIDATION_SECS: f64 = 300.0;
 /// becomes a fixed `UNDECODABLE_REASON_*` string, not the codec's own message.
 /// The sweep reads the same rows with the same codecs, so it is no laxer. The
 /// row id and the key ids make the line actionable, and both are bounded.
-#[cfg(feature = "db")]
-pub(crate) const fn sweep_error_kind(error: &HarvestError) -> &'static str {
+#[must_use]
+pub const fn sweep_error_kind(error: &HarvestError) -> &'static str {
     match error {
         HarvestError::UnknownCodecKey { .. } => "unknown_key",
         HarvestError::UnknownPayloadCodec { .. } => "unknown_codec",
@@ -726,12 +725,73 @@ pub fn event_key_ids(event_value: &Value) -> std::collections::BTreeSet<String> 
 /// name the default in a `WorkerConfig`.
 pub const CODEC_ROTATION_DEFAULT_BATCH: i64 = 200;
 
+/// The durable per-shard resume cursor for one rotation pass (issue #948).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CodecRotationCursor {
+    /// The key id this pass is converting ONTO. When it differs from the
+    /// process's current active key the pass is stale and the next sweep
+    /// restarts from the beginning of the shard.
+    pub active_key_id: String,
+    /// Highest `harvest_events.id` this pass has examined.
+    pub last_event_id: i64,
+    /// Rows this pass has actually rewritten.
+    pub rows_reencrypted: i64,
+    /// Rows this pass examined but could not convert — an unregistered key
+    /// id, corrupt ciphertext, or a compare-and-swap lost to a concurrent
+    /// erasure. Non-zero at the end of a pass forces another pass instead
+    /// of a completion stamp, so a transient failure always gets another
+    /// chance.
+    pub unresolved_rows: i64,
+    /// Set only when a pass reached the end of the shard and converted
+    /// everything it saw. It means "this key is safe to gate on", not
+    /// merely "the scan ran off the end".
+    pub completed_at: Option<jiff::Timestamp>,
+    /// Last time this row was written (issue #1258). Cursor liveness, for
+    /// an operator to read — NOT the revalidation deadline. An ordinary
+    /// advancing write updates this on every batch, including on a
+    /// converged shard that is still busy.
+    pub updated_at: jiff::Timestamp,
+    /// Deadline for the next re-census of a completed pass (issue #1258).
+    /// `None` while a pass has not completed. Armed when a pass first
+    /// completes. Rearmed only by the claim that wins each interval —
+    /// never by an ordinary advancing write. So busy traffic on a
+    /// converged shard cannot starve revalidation.
+    pub next_revalidation_at: Option<jiff::Timestamp>,
+}
+
+/// One shard's answer to "how far along is the rotation?" (issue #948, AC7).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ShardRotationProgress {
+    /// The key id this process is currently encoding new writes under.
+    pub active_key_id: String,
+    /// Event rows and codec-column cells carrying each observed key id,
+    /// including the active one (issue #1979). A kid-less (pre-rotation)
+    /// envelope counts under
+    /// [`CODEC_LEGACY_KEY_ID`](crate::payload_codec::CODEC_LEGACY_KEY_ID).
+    pub rows_by_key_id: std::collections::BTreeMap<String, i64>,
+    /// The resume cursor for the active key's pass, when one exists.
+    pub cursor: Option<CodecRotationCursor>,
+}
+
+impl ShardRotationProgress {
+    /// Rows still carrying a **non-active** key id — the number that must
+    /// reach zero before the outgoing key can be retired.
+    #[must_use]
+    pub fn rows_remaining(&self) -> i64 {
+        self.rows_by_key_id
+            .iter()
+            .filter(|(key_id, _)| *key_id != &self.active_key_id)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+}
+
 #[cfg(feature = "db")]
 pub use db::{
-    CodecRotationCursor, FleetWriteFence, ShardRotationProgress, activate_codec_key,
-    compare_and_swap_column, compare_and_swap_event, count_rows_by_key_id,
-    load_shard_rotation_progress, load_shard_rotation_progress_against, refresh_active_codec_key,
-    retire_codec_key, sweep_codec_reencryption, sweep_codec_reencryption_once, write_cursor,
+    FleetWriteFence, activate_codec_key, compare_and_swap_column, compare_and_swap_event,
+    count_rows_by_key_id, load_shard_rotation_progress, load_shard_rotation_progress_against,
+    refresh_active_codec_key, retire_codec_key, sweep_codec_reencryption,
+    sweep_codec_reencryption_once, write_cursor,
 };
 
 #[cfg(feature = "db")]
@@ -745,7 +805,6 @@ mod db {
     use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
     use jiff::Timestamp;
     use jiff_diesel::ToDiesel;
-    use serde::Serialize;
     use serde_json::Value;
 
     use crate::error::{
@@ -757,8 +816,9 @@ mod db {
     use crate::telemetry::MetricsRecorder;
 
     use super::{
-        CODEC_COLUMNS, CellShape, CodecColumn, active_key_would_decrypt, has_non_active_key,
-        reencrypt_column_cell_under, reencrypt_event_payload_fields_under,
+        CODEC_COLUMNS, CellShape, CodecColumn, CodecRotationCursor, ShardRotationProgress,
+        active_key_would_decrypt, has_non_active_key, reencrypt_column_cell_under,
+        reencrypt_event_payload_fields_under,
     };
 
     /// The exact SQL mirror of
@@ -913,67 +973,6 @@ mod db {
     struct Present {
         #[diesel(sql_type = diesel::sql_types::Bool)]
         present: bool,
-    }
-
-    /// The durable per-shard resume cursor for one rotation pass (issue #948).
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-    pub struct CodecRotationCursor {
-        /// The key id this pass is converting ONTO. When it differs from the
-        /// process's current active key the pass is stale and the next sweep
-        /// restarts from the beginning of the shard.
-        pub active_key_id: String,
-        /// Highest `harvest_events.id` this pass has examined.
-        pub last_event_id: i64,
-        /// Rows this pass has actually rewritten.
-        pub rows_reencrypted: i64,
-        /// Rows this pass examined but could not convert — an unregistered key
-        /// id, corrupt ciphertext, or a compare-and-swap lost to a concurrent
-        /// erasure. Non-zero at the end of a pass forces another pass instead
-        /// of a completion stamp, so a transient failure always gets another
-        /// chance.
-        pub unresolved_rows: i64,
-        /// Set only when a pass reached the end of the shard and converted
-        /// everything it saw. It means "this key is safe to gate on", not
-        /// merely "the scan ran off the end".
-        pub completed_at: Option<Timestamp>,
-        /// Last time this row was written (issue #1258). Cursor liveness, for
-        /// an operator to read — NOT the revalidation deadline. An ordinary
-        /// advancing write updates this on every batch, including on a
-        /// converged shard that is still busy.
-        pub updated_at: Timestamp,
-        /// Deadline for the next re-census of a completed pass (issue #1258).
-        /// `None` while a pass has not completed. Armed when a pass first
-        /// completes. Rearmed only by the claim that wins each interval —
-        /// never by an ordinary advancing write. So busy traffic on a
-        /// converged shard cannot starve revalidation.
-        pub next_revalidation_at: Option<Timestamp>,
-    }
-
-    /// One shard's answer to "how far along is the rotation?" (issue #948, AC7).
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-    pub struct ShardRotationProgress {
-        /// The key id this process is currently encoding new writes under.
-        pub active_key_id: String,
-        /// Event rows and codec-column cells carrying each observed key id,
-        /// including the active one (issue #1979). A kid-less (pre-rotation)
-        /// envelope counts under
-        /// [`CODEC_LEGACY_KEY_ID`](crate::payload_codec::CODEC_LEGACY_KEY_ID).
-        pub rows_by_key_id: BTreeMap<String, i64>,
-        /// The resume cursor for the active key's pass, when one exists.
-        pub cursor: Option<CodecRotationCursor>,
-    }
-
-    impl ShardRotationProgress {
-        /// Rows still carrying a **non-active** key id — the number that must
-        /// reach zero before the outgoing key can be retired.
-        #[must_use]
-        pub fn rows_remaining(&self) -> i64 {
-            self.rows_by_key_id
-                .iter()
-                .filter(|(key_id, _)| *key_id != &self.active_key_id)
-                .map(|(_, count)| *count)
-                .sum()
-        }
     }
 
     /// Whether `harvest_codec_rotation_cursor` exists yet.

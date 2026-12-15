@@ -66,6 +66,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT timer_id, fire_at FROM harvest_timers WHERE exec_id = ?1 AND fired = 0 AND timer_id NOT GL...` | `harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
 
+## `queue_task_counts`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT queue, sum(state = 'PENDING' AND run_at <= ?1), sum(state = 'RUNNING'), sum(state = 'PENDI...` | `harvest_tasks`: full scan of partial index `idx_harvest_tasks_live_queue` |
+
 ## `timed_history`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

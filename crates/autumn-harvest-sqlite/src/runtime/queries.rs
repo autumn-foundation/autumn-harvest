@@ -7,6 +7,7 @@ use crate::error::SqliteResult;
 use crate::query::QueryReplay;
 
 use super::SqliteRuntime;
+use super::checks::capped;
 
 impl SqliteRuntime {
     /// Run the query `name` on `exec` with `args`, and return its answer
@@ -42,6 +43,8 @@ impl SqliteRuntime {
     ///
     /// The future resolves to an error in these cases:
     ///
+    /// - [`SqliteError::PayloadTooDeep`](crate::SqliteError::PayloadTooDeep): `args` nests past
+    ///   [`MAX_PAYLOAD_DEPTH`](crate::MAX_PAYLOAD_DEPTH). This check comes first.
     /// - [`SqliteError::ExecutionNotFound`](crate::SqliteError::ExecutionNotFound): the id is unknown.
     /// - [`SqliteError::UnknownWorkflow`](crate::SqliteError::UnknownWorkflow): the workflow is not registered.
     /// - [`SqliteError::QueryNotFound`](crate::SqliteError::QueryNotFound): the replay registers no handler
@@ -61,6 +64,7 @@ impl SqliteRuntime {
         name: &str,
         args: Value,
     ) -> impl std::future::Future<Output = SqliteResult<Value>> + Send + 'static {
+        let args = capped("query_args", args);
         let loaded = QueryReplay::load(
             &self.conn,
             &self.workflows,
@@ -71,7 +75,36 @@ impl SqliteRuntime {
         );
         let name = name.to_string();
         let timeout = self.query_timeout;
-        async move { loaded?.run(name, args, timeout).await }
+        async move {
+            let args = args?;
+            loaded?.run(name, args, timeout).await
+        }
+    }
+
+    /// List the query handler names of `exec`, sorted.
+    ///
+    /// The list replays the run as [`query`](Self::query) does. It holds the
+    /// names that the body registers and the declarative `#[query]`
+    /// handlers of the workflow, as the Postgres route does.
+    ///
+    /// # Errors
+    ///
+    /// The future resolves to the load and replay errors of
+    /// [`query`](Self::query).
+    pub fn query_names(
+        &self,
+        exec: ExecutionId,
+    ) -> impl std::future::Future<Output = SqliteResult<Vec<String>>> + Send + use<> {
+        let loaded = QueryReplay::load(
+            &self.conn,
+            &self.workflows,
+            &self.query_handlers,
+            self.history_policy,
+            self.shared_state.clone(),
+            exec,
+        );
+        let timeout = self.query_timeout;
+        async move { loaded?.names(timeout).await }
     }
 
     /// Set the time limit of a query replay. The default is
@@ -81,6 +114,19 @@ impl SqliteRuntime {
     /// limit. A limit too large to add to the current time means no limit.
     pub const fn set_query_timeout(&mut self, timeout: std::time::Duration) {
         self.query_timeout = timeout;
+    }
+
+    /// The time limit of a query replay.
+    #[must_use]
+    pub const fn query_timeout(&self) -> std::time::Duration {
+        self.query_timeout
+    }
+
+    /// The history policy of each drive. A replay outside a drive uses it,
+    /// so `ctx.should_continue_as_new()` answers as on the drive.
+    #[must_use]
+    pub const fn history_policy(&self) -> autumn_harvest::WorkflowHistoryPolicy {
+        self.history_policy
     }
 
     // ── Drivers ──────────────────────────────────────────────────────────────

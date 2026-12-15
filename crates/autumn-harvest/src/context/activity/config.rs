@@ -57,6 +57,7 @@ impl ActivityContext {
             identity,
             is_local: false,
             keeps_run_tenant: true,
+            embedded_run_tenant: None,
             queue_name: String::new(),
             task_id: None,
             deadline: None,
@@ -118,6 +119,7 @@ impl ActivityContext {
             identity,
             is_local: false,
             keeps_run_tenant: true,
+            embedded_run_tenant: None,
             queue_name: String::new(),
             // The queue-row PK this attempt is running under — the id the
             // operator `retry-now`/`fail-now` routes address (issue #783).
@@ -165,6 +167,7 @@ impl ActivityContext {
             // inline dispatch path, so it can never disagree with reality.
             is_local: true,
             keeps_run_tenant: true,
+            embedded_run_tenant: None,
             queue_name: String::new(),
             task_id: None,
             deadline: None,
@@ -228,6 +231,22 @@ impl ActivityContext {
                 .with_idempotency_key(key);
         ctx.keeps_run_tenant = false;
         ctx
+    }
+
+    /// Seed the verified tenant of the run, as an embedded backend read it
+    /// at claim (issue #1977).
+    ///
+    /// The context then keeps a run tenant, and
+    /// [`run_tenant`](Self::run_tenant) returns `tenant`. History never
+    /// records the value, so replay never depends on it.
+    ///
+    /// Not for activity authors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_embedded_run_tenant(mut self, tenant: Option<String>) -> Self {
+        self.keeps_run_tenant = true;
+        self.embedded_run_tenant = tenant;
+        self
     }
 
     /// Seed the checkpoint of the previous attempt and the auto-heartbeat

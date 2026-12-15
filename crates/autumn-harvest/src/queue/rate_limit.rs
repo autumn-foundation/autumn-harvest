@@ -5,7 +5,6 @@ use crate::error::HarvestResult;
 use diesel::OptionalExtension;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use jiff::Timestamp;
 
 // ---------------------------------------------------------------------------
 // TTL'd rate-limit / start-throttle runtime overrides (issue #945)
@@ -96,90 +95,9 @@ pub fn effective_available_tokens_expr(alias: &str) -> String {
     )
 }
 
-/// The resolved effective rate-limit parameters for one bucket at a point in
-/// time (issue #945).
-///
-/// The *pure* (no-DB) counterpart to [`effective_available_tokens_expr`],
-/// used by the override-management HTTP handlers to report `override_active`
-/// and the effective values without a second query round-trip.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EffectiveRateLimit {
-    /// The refill rate actually in effect: the override's, if active, else
-    /// the declared baseline.
-    pub refill_rate: f64,
-    /// The burst actually in effect: the override's, if active, else the
-    /// declared baseline.
-    pub burst: f64,
-    /// Whether a TTL'd override is currently in effect (`override_expires_at`
-    /// is set and strictly after `now`). An override expiring at exactly
-    /// `now` is NOT active -- matches the SQL `> NOW()` boundary rendered by
-    /// [`effective_refill_rate_expr`]/[`effective_burst_expr`].
-    pub override_active: bool,
-}
-
-/// Resolve the effective refill rate/burst for a bucket, mirroring the SQL
-/// `COALESCE(CASE WHEN override_expires_at > NOW() THEN override_x ELSE NULL
-/// END, x)` formula in pure Rust (issue #945).
-///
-/// Each field falls back to the baseline independently. An override of only
-/// `refill_rate` or only `burst` leaves the other at its baseline.
-#[must_use]
-pub fn resolve_effective_rate_limit(
-    refill_rate: f64,
-    burst: f64,
-    override_refill_rate: Option<f64>,
-    override_burst: Option<f64>,
-    override_expires_at: Option<Timestamp>,
-    now: Timestamp,
-) -> EffectiveRateLimit {
-    let override_active = override_expires_at.is_some_and(|expires| expires > now);
-    EffectiveRateLimit {
-        refill_rate: if override_active {
-            override_refill_rate.unwrap_or(refill_rate)
-        } else {
-            refill_rate
-        },
-        burst: if override_active {
-            override_burst.unwrap_or(burst)
-        } else {
-            burst
-        },
-        override_active,
-    }
-}
-
-/// Detects cross-shard pacing disagreement in resolved
-/// [`EffectiveRateLimit`] snapshots for one key (issue #945).
-///
-/// `true` when shards disagree on whether an override is active. Also `true`
-/// when every reachable shard agrees "active" but the resolved
-/// `refill_rate`/`burst` differ.
-///
-/// The raw `override_refill_rate`/`override_burst` columns are not enough.
-/// A partial fan-out of `POST /admin/rate-limits/{key}` (issue #332) can
-/// leave shards with diverged baselines. Two shards with identical override
-/// columns then enforce different pacing when an omitted override field
-/// falls back to the diverged baseline of each shard. The resolved [`EffectiveRateLimit`] is the
-/// value each shard enforces, so comparing it closes that gap by construction.
-#[must_use]
-pub fn pacing_shards_disagree(effective: &[EffectiveRateLimit]) -> bool {
-    let any_active = effective.iter().any(|e| e.override_active);
-    let any_inactive = effective.iter().any(|e| !e.override_active);
-    if any_active && any_inactive {
-        return true;
-    }
-    let active: Vec<&EffectiveRateLimit> = effective.iter().filter(|e| e.override_active).collect();
-    // Exact f64 comparison. Both sides are copies of persisted DB values with
-    // no arithmetic, so no imprecision exists. An epsilon would hide drift,
-    // and an operator wants every divergence flagged.
-    #[allow(clippy::float_cmp)]
-    let disagrees = |a: &EffectiveRateLimit, b: &EffectiveRateLimit| {
-        a.refill_rate != b.refill_rate || a.burst != b.burst
-    };
-    active
-        .split_first()
-        .is_some_and(|(first, rest)| rest.iter().any(|e| disagrees(first, e)))
-}
+pub use crate::rate_pacing::{
+    EffectiveRateLimit, pacing_shards_disagree, resolve_effective_rate_limit,
+};
 
 /// Check which activities in the specified queues have pending tasks currently
 /// throttled by rate limits.

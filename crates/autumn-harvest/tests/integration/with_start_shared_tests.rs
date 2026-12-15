@@ -678,6 +678,112 @@ async fn a_repeated_idempotency_key_returns_the_first_outcome_on_both_routes() {
     assert_eq!(count_rows(&mut conn, "idem-uws").await, 1);
 }
 
+/// The `harvest_signals` rows of `exec` that carry the idempotency key `key`.
+async fn staged(conn: &mut AsyncPgConnection, exec: ExecutionId, key: &str) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    diesel::sql_query(
+        "SELECT COUNT(*) AS n FROM harvest_signals \
+         WHERE workflow_exec_id = $1 AND idempotency_key = $2",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(key)
+    .get_result::<Count>(conn)
+    .await
+    .expect("count staged signals")
+    .n
+}
+
+/// The `UpdateAdmitted` events of `update_id` over every run of the suite.
+async fn admissions(conn: &mut AsyncPgConnection, update_id: UpdateId) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    diesel::sql_query(format!(
+        "SELECT COUNT(*) AS n FROM harvest_events e \
+         JOIN harvest_workflow_executions wf ON e.workflow_exec_id = wf.id \
+         WHERE wf.workflow_name = '{WORKFLOW}' \
+           AND e.event_data->>'type' = 'UpdateAdmitted' \
+           AND e.event_data->'data'->>'update_id' = $1"
+    ))
+    .bind::<diesel::sql_types::Text, _>(update_id.to_string())
+    .get_result::<Count>(conn)
+    .await
+    .expect("count admissions")
+    .n
+}
+
+#[tokio::test]
+async fn a_keyed_retry_of_another_tenant_is_a_tenant_conflict_on_both_routes() {
+    let _g = TEST_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut conn, _c) = setup().await;
+    let conflict = |error: Option<&HarvestError>, id: &str| {
+        matches!(
+            error,
+            Some(HarvestError::TenantConflict { workflow_name, workflow_id })
+                if workflow_name == WORKFLOW && workflow_id == id
+        )
+    };
+
+    let signal_call = |tenant| {
+        let mut p = sws("tenant-sws", ALLOW);
+        p.idempotency_key = Some("tk".to_string());
+        p.tenant = tenant;
+        p
+    };
+    let first = run_sws(&mut conn, signal_call(Some("acme")))
+        .await
+        .expect("the acme call");
+    assert!(first.started_fresh && first.signal_delivered);
+    // The key is shared, but the run belongs to acme.
+    let other = run_sws(&mut conn, signal_call(Some("globex"))).await;
+    assert!(conflict(other.as_ref().err(), "tenant-sws"), "{other:?}");
+    // The owner and trusted code with no tenant replay the first outcome.
+    for tenant in [Some("acme"), None] {
+        let again = run_sws(&mut conn, signal_call(tenant))
+            .await
+            .expect("the retry");
+        assert_eq!(again.exec_id, first.exec_id, "{tenant:?}");
+        assert!(
+            !again.started_fresh && !again.signal_delivered,
+            "{tenant:?}"
+        );
+    }
+    assert_eq!(staged(&mut conn, first.exec_id, "tk").await, 1);
+    assert_eq!(count_rows(&mut conn, "tenant-sws").await, 1);
+
+    let update_id = UpdateId::new();
+    let update_call = |tenant| {
+        let mut p = uws("tenant-uws", ALLOW);
+        p.idempotency_key = Some("tk".to_string());
+        p.update_id = update_id;
+        p.tenant = tenant;
+        p
+    };
+    let first = run_uws(&mut conn, update_call(Some("acme")))
+        .await
+        .expect("the acme call");
+    assert!(first.started_fresh && first.update_admitted);
+    let other = run_uws(&mut conn, update_call(Some("globex"))).await;
+    assert!(conflict(other.as_ref().err(), "tenant-uws"), "{other:?}");
+    for tenant in [Some("acme"), None] {
+        let again = run_uws(&mut conn, update_call(tenant))
+            .await
+            .expect("the retry");
+        assert_eq!(again.exec_id, first.exec_id, "{tenant:?}");
+        assert!(!again.started_fresh && !again.update_admitted, "{tenant:?}");
+    }
+    assert_eq!(admissions(&mut conn, update_id).await, 1);
+    assert_eq!(count_rows(&mut conn, "tenant-uws").await, 1);
+}
+
 fn input_schema() -> serde_json::Value {
     json!({"type": "object", "required": ["tier"], "properties": {"tier": {"type": "string"}}})
 }

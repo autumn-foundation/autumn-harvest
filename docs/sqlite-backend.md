@@ -197,9 +197,8 @@ rt.register_activity(&reserve_inventory_info());
 
 - **`register_workflow(&WorkflowInfo)`** honors each field that changes
   execution or admission: `execution_timeout` and the workflow-level
-  `retry_policy` (issue #2029), and the admission options. See
-  [Workflow admission options](#workflow-admission-options). It accepts
-  `sla` and runs no scanner, a gap that the parity guard lists.
+  `retry_policy` (issue #2029), `sla`, and the admission options. See
+  [Workflow admission options](#workflow-admission-options).
 - **`register_activity(&ActivityInfo)`** is the default. It runs the
   `#[activity]` body with an `ActivityContext`. It honors the
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
@@ -285,6 +284,7 @@ it. A task that a gate holds back stays `PENDING` and spends no attempt.
 | `rate_limit_*` | A token bucket per key, in `harvest_rate_limit_buckets`. A task with no token waits for the next token. A dynamic key reads the workflow input, as on Postgres. The burst must be at least one token. |
 | `max_concurrent` | A task waits while its `concurrency_key` has a full count of `RUNNING` tasks, across runs and activity names. With no key, the key is the activity name. A key with no `max_concurrent` is refused. |
 | `requires` | A task waits until the worker labels meet it. Set them with `rt.set_worker_labels(..)`. `HarvestPlugin` passes `WorkerConfig::labels`. |
+| A cost hold (autumn#1720) | While the signal of `rt.set_cost_hold(..)` is high, a task of a held type stays `PENDING` and spends no attempt. Its start and close deadlines still apply. The wake is the recheck time of the hold. `HarvestPlugin` passes `cost_deferrable_activities` and `WorkerConfig::with_cost_hold`. |
 | `max_input_bytes`, `max_result_bytes` | The larger of the declared and the global cap applies. A declared cap never lowers the global cap. |
 
 The registration panics on an invalid option, as the Postgres builder
@@ -295,6 +295,35 @@ and two activities that share a key with different limits.
 A drain runs one task at a time, so a cap above one does not add
 parallelism. The cap and the bucket still hold across runs of the file.
 `register_activity_raw` sets no dispatch option.
+
+#### Operator controls of breakers and buckets
+
+An operator can force a breaker and change the pacing of a bucket while the
+runtime runs. The admin routes of `HarvestPlugin` call these methods, as the
+Postgres routes change the breaker registry and the bucket table.
+
+- `rt.circuit_breakers()` returns the registry. A registration can build a
+  new one, so read it for each request.
+- `rt.force_circuit(activity, open)` forces a breaker open, or clears the
+  force and closes it. The next claim of the activity obeys it. An activity
+  with no breaker returns `None`.
+- `rt.set_rate_limit(key, rate, burst)` sets the permanent baseline of a
+  bucket. A new key starts full. A start throttle key writes the throttle
+  bucket. A later registration keeps the baseline.
+- `rt.set_rate_limit_override(key, declared, pacing)` sets a TTL'd override
+  of the rate, the burst or both. `rt.clear_rate_limit_override(key)` ends
+  it early. Each returns the stored baseline.
+
+A pacing write settles the balance at the old rate first, as on Postgres.
+It also moves each task that waits for a token of the bucket to now, so the
+next claim gates it at the new pacing. A retry that the rate limit holds
+wakes too. A task in a retry backoff, a start delay or a breaker cooldown
+keeps its time, as on Postgres. When an override ends inside a refill
+interval, each part accrues at its own rate. The shared
+`autumn_harvest::rate_pacing` module holds these rules for both backends.
+`SqliteReader::rate_limit_buckets` lists each activity and start throttle
+bucket. SQLite has no idle bucket sweep yet, so no read uses
+`baseline_set_at` or `last_registered_at`.
 
 ---
 
@@ -358,6 +387,34 @@ a warning, and the last good checkpoint stays.
 Postgres applies the same cap to activity results, external completions and
 heartbeats (issue #2225).
 
+### The run tenant (issue #1977)
+
+A run can carry a verified tenant, as on Postgres. Set it with
+`StartOptions::tenant`, or with the `tenant` field of `SignalWithStart` and
+`UpdateWithStart`. Set it only from a verified source, such as a
+tenant-bound credential. Never set it from caller input.
+
+- `validate_tenant` must accept the key. Otherwise the start returns
+  `SqliteError::InvalidTenant` with the Postgres text.
+- A start with a tenant refuses a live or terminal run of its key that has
+  another tenant. It returns `SqliteError::TenantConflict` and writes
+  nothing. A run with no tenant counts as another tenant.
+- A keyed `signal_with_start` or `update_with_start` retry with a tenant
+  checks the run that it replays. A run of another tenant returns
+  `SqliteError::TenantConflict`, so the retry never gets that run or its
+  recorded update result.
+- A start with no tenant is trusted code. It attaches to a run of any
+  tenant.
+- A tenant start that a debounce, a batch or a throttle would hold returns
+  `SqliteError::InvalidAdmission`. A held start keeps no tenant.
+- Children, continue-as-new successors, retries, resets, forks and reruns
+  copy the tenant.
+- `ActivityContext::run_tenant` reads the tenant of the run.
+  `SqliteRuntime::run_tenant` reads it too.
+
+History never holds the tenant, so replay does not depend on it. An old
+file gains the column on open, and its rows have no tenant.
+
 ### Workflow admission options
 
 The runtime honors each admission option of `#[workflow(...)]`, as Postgres
@@ -366,7 +423,7 @@ does.
 | Option | Effect on this backend |
 | --- | --- |
 | `concurrency` | A start stores the key on the run. Under `cancel_running`, a new run asks the oldest open runs of its type and key to cancel, until the limit holds. The quota does not count a run that the start supersedes. An attach, a child and a successor never supersede. A `defer` limit always holds, because one workflow task runs at a time. |
-| `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock is zero: this backend has no dead letter queue. The LLM caps bound each activity attempt. A held start that a quota refuses at its fire waits 5 s. A schedule slot that a quota refuses stays due. |
+| `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock counts the stored dead letters of the key. The LLM caps bound each activity attempt. A held start that a quota refuses at its fire waits 5 s. A schedule slot that a quota refuses stays due. |
 | `max_input_bytes` | Raises the input cap of the type. It never lowers the global cap. Each start path, the workflow context and replay use it. |
 | `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. See [Debounced workflow starts](debounce.md). |
 | `batch` | `admit_start` adds the payload to the open batch of its key. The run gets a JSON array of the payloads, and its keys come from the first payload. A full batch starts its run at once. `max_size` must be 1 to 1000, and `max_wait` at most 24 hours. |
@@ -405,6 +462,41 @@ The end of an override is a wake time for a bucket with a held start.
 `SqliteReader` gives the operator views: `held_debounces`, `held_batches`,
 `throttle_backlog`, `throttle_bucket`, `concurrency_usage` and
 `quota_usage`. The plugin serves them on the Postgres admin routes.
+
+### Admission gates
+
+An admission gate stops new runs during an incident, as on Postgres (issue
+#377). `create_admission_gate` adds a gate with a scope, a reason, an
+optional message and an optional expiry. `lift_admission_gate` ends it.
+`admission_gates` lists each gate that is not lifted, expired gates too.
+A lift of an unknown or lifted gate returns `false` and changes nothing.
+
+The gates are rows of the Harvest file, so a gate survives a reopen. Each
+start producer reads the active gates in its start transaction. The match
+is the Postgres `check_admission`. A run on this backend has the queue
+`default` and the shard 0. An `owner` gate matches the `owner` of the
+workflow type, or of the DAG. The expiry uses the wall clock. The cap is
+`MAX_ACTIVE_GATES` active gates, and a blank reason is refused.
+
+A blocked start returns `SqliteError::AdmissionBlocked` and writes no run.
+Each producer follows the Postgres contract:
+
+| Producer | Under a matching gate |
+| --- | --- |
+| `start_workflow`, `admit_start`, rerun, fork | Refused. An attach to a live run creates no run, so it passes. |
+| Signal-with-start, update-with-start | Refused, an attach too, as the Postgres routes check first. A replayed update-with-start passes. |
+| Debounce and event batch | Refused at admission. The later fire is exempt. |
+| Throttle | A fresh admission is refused. The fire holds the row 5 s and drops nothing. |
+| Batch start | The item is `Rejected`. An item that attaches passes. |
+| Schedule tick | The slot is skipped with an `admission_blocked` decision. The schedule moves to its next slot. A buffered drain waits. |
+| Manual trigger, DAG trigger | Refused before the run budget or the run limit. |
+| Backfill | Each slot fails with the gate text. |
+| `start_workflow_undeferred` (the outbox relay) | Exempt: the start was accepted before the gate. |
+
+A continue-as-new, a retry and a child admit no new start, so no gate
+applies. `admission_producer_contract` lists the producers of this
+backend with their Postgres status. The plugin serves the gates on
+`GET`, `POST /admin/gates` and `DELETE /admin/gates/{id}`.
 
 ---
 
@@ -720,6 +812,38 @@ hold is fleet-wide and `scope_shard_id` is `None`. A run has no task queue
 on this backend, so a queue hold holds activity tasks only. The decision
 cycles of a run on that queue keep going.
 
+### Retry or fail one activity task now
+
+`retry_activity_now` and `fail_activity_now` act on one activity task of a
+run, as the Postgres `force_retry_activity_now` and `force_fail_activity`
+do. The task id is the `task_id` of the `harvest_tasks` row.
+
+```rust
+let retried = rt.retry_activity_now(exec, task_id)?;
+assert!(retried.advanced || retried.already_eligible);
+let failed = rt.fail_activity_now(exec, task_id, Some("downstream is dead"))?;
+assert!(failed.forced || failed.already_forced);
+```
+
+**Retry now.** A `PENDING` task in backoff becomes claimable now. It keeps
+its attempt. A claimable task is a no-op. Any other state returns
+`ActivityTaskConflict`. A task of another run returns
+`ActivityTaskNotFound`.
+
+**Fail now.** A `RUNNING` task gets a non-retryable `ActivityFailed` with
+the `OperatorForceFailed` error type, and its row becomes `FAILED`. The
+next drive gives the failure to the body. A repeat is a no-op. A `PENDING`
+task, a task of an ended run and a task with a result in history return
+`ActivityTaskConflict`. The drain finalizes a result only while its claim
+is current. So a body that returns after a fail-now writes no second
+result.
+
+**The difference from Postgres.** One runtime runs one body at a time, and
+the plugin driver runs one command or one body at a time. So a fail-now
+through the plugin waits until a body in flight returns. A drive of a run
+hands a `RUNNING` row with no body back to the claim. So a fail-now finds
+a `RUNNING` task in practice only in a paused run.
+
 ### Reset a run
 
 `reset` forks a run at an event and seals the source. `preview_reset` runs
@@ -773,6 +897,122 @@ refused, and the source is not sealed.
   be walked.
 - A point with an open side effect is `InvalidPoint`, with the unresolved
   side effects and the nearest valid points before and after it.
+
+The new history replays on the core `WorkflowReplayer`.
+
+### Fork a run
+
+`fork` copies a history prefix of a run to a new run with a new workflow
+id. It never writes a source row, so it accepts a source in any state. The
+request, the result and each refusal are the Postgres types from
+`autumn_harvest::fork_plan`, so both backends take the same decisions.
+
+```rust
+use autumn_harvest::event::ForkEffects;
+use autumn_harvest::fork_plan::WorkflowForkRequest;
+
+let result = rt.fork(
+    exec,
+    WorkflowForkRequest {
+        effects: ForkEffects::Recorded,
+        ..WorkflowForkRequest::default()
+    },
+)?;
+rt.run_until_blocked(result.new_exec_id).await?;
+```
+
+**The new run.** It copies the source events up to the fork point with the
+same `seq` values and the same bytes. It then appends `WorkflowForked` and
+one `ForkActivityResultOverridden` for each activity override. A fork at
+point 0 can take a new input. The run keeps the timeout, the memo and the
+search attributes of its source. It starts at attempt 1, with no retry
+policy and no schedule. Its admission keys resolve from its input under the
+current policy of its type. `start_source` is `fork`, and
+`start_source_ref` names the source. The workflow id is the caller's, or an
+id derived from the source.
+
+**Recorded effects.** The default mode never runs an effect again. When the
+fork schedules an activity, the runtime resolves it in the same
+transaction:
+
+- An override answers first, then the source record with the same name,
+  occurrence and input.
+- An activity that the record cannot serve fails with the non-retryable
+  `ForkEffectUnavailable` error.
+- A race loser that the source cancelled stays held, so the same branch
+  wins again.
+- A source that retention removed or that an erasure reached serves no
+  record, so each activity fails closed.
+
+A cycle that asks for an effect that the record cannot serve fails the run
+with the Postgres text. A local activity, a child, an external activity, a
+signal to another run and a continue-as-new are such effects. Under a pending cancel, the run is
+cancelled instead. `live` and `live_quiet` run each activity that has no
+override.
+
+**Retention.** A run stays while an open recorded fork has it in its fork
+lineage. A live fork keeps nothing. Kept runs do not stall a bounded purge:
+the next call starts past them (see the retention section below).
+
+**Refusals.** Each refusal is `SqliteError::Fork` and writes nothing:
+
+- An erased source, or a fork lineage that reaches an erased run or cannot
+  be walked.
+- A workflow type that this runtime does not register.
+- An input that fails the input schema or the input cap, and an override
+  output over the activity result cap.
+- A history with a continue-as-new, and a fork point that is invalid, that
+  holds a mutex grant or that recorded mode cannot serve.
+- An invalid activity override.
+- A workflow id that equals the source id, or that another live run holds.
+- A new history at a history cap. A new history over the history quota of
+  its key is `SqliteError::QuotaExceeded`.
+
+The new history replays on the core `WorkflowReplayer`.
+
+### Rerun a run
+
+`rerun` starts a new run from the recorded start parameters of a finished
+run. The gates, their order and their texts come from
+`autumn_harvest::rerun_plan`, so both backends take the same decisions.
+
+```rust
+use autumn_harvest_sqlite::SqliteRerunRequest;
+
+let outcome = rt.rerun(exec, SqliteRerunRequest::default())?;
+rt.run_until_blocked(outcome.exec_id).await?;
+```
+
+**The new run.** It takes the input of the source, or the override. An
+explicit `null` override is a real input. It takes the timeout, the retry
+policy, the memo and the search attributes of the source. An erased memo
+field and an erased search attribute do not carry over, and neither do the
+divergence attributes. It starts at attempt 1, with no schedule.
+`start_source` is `rerun`, and `start_source_ref` names the source.
+
+**The business key.** With no override, the new run takes the workflow id of
+the source. The rerun then seals the source to `CONTINUED_AS_NEW` and keeps
+its close time. A `TERMINATED` source does not hold its key, so nothing is
+sealed. `workflow_id_override` starts the new run under another key, and
+the source stays as it was.
+
+**Refusals.** Each refusal is `SqliteError::Rerun` with the Postgres text,
+and writes nothing:
+
+- A source that is not `COMPLETED`, `FAILED`, `CANCELLED`, `TIMED_OUT` or
+  `TERMINATED`. A rerun seals its source, so a second rerun of the same
+  source is refused.
+- A `FAILED` source that a retry already continues.
+- A source whose input an erasure removed, unless the call overrides it.
+- A business key that another live run holds.
+- A source that a schedule started, when the rerun would seal it. A
+  `workflow_id_override` is allowed.
+
+A workflow type that this runtime does not register is
+`SqliteError::UnknownWorkflow`. A debounce, throttle or batch policy that
+holds the start is `SqliteError::DeferrableStart`. A start over the input
+cap or over a quota answers as a start does. An override onto a key that
+another run holds is `SqliteError::AlreadyExists`.
 
 The new history replays on the core `WorkflowReplayer`.
 
@@ -901,8 +1141,55 @@ and unkeyed staged signals.
 
 A continuing run is exempt, because its successor starts a new history. The
 event count includes the decision's own appends. The byte count is the stored
-event JSON length when the decision starts. Postgres measures
-`pg_column_size` instead, so the two byte counts can differ.
+size of the event rows. The check reads it with SQL inside the transaction
+of the write, after the appends. So it counts the encoded bytes that a
+payload codec wrote, not the plain JSON:
+
+- A decision counts the stored history before the cycle and the signal and
+  timer rows that the cycle ingested. It does not count its own command
+  events. The Postgres worker measures in the same way when the decision
+  starts.
+- An update, an update-with-start and an external result or extension count
+  every row that they append.
+
+Postgres measures `pg_column_size(event_data)` instead. That size is the
+stored datum of the one column, with its header. It includes no tuple or row
+overhead. Postgres stores the payload as binary jsonb, and TOAST can compress
+a large value. So the two byte counts can differ.
+
+### Dead letters
+
+A run that reaches a history cap also writes one row to
+`harvest_dead_letters`, in the transaction that seals it `FAILED`. Each
+Harvest file holds the dead letters of its own runs. The row has the shape
+of a Postgres dead letter: `task_type` is `workflow`, the queue is
+`default`, and `error` holds the cap reason JSON. Parse it as
+`DeadLetterReason`. The row copies the input, the triage tags, the
+workflow type and the quota key of the run.
+
+| Method | What it does |
+| --- | --- |
+| `list_dead_letters(limit, owner)` | The newest rows first. `owner` filters by the triage owner. |
+| `dead_letter_count()` | The number of stored rows. |
+| `aggregate_dead_letters(params)` | The rows grouped by a dimension, with the shared grouping of the Postgres route. |
+| `replay_dead_letter(id)` | Consumes the row of a `RUNNING` run. A run in any other state returns `WorkflowNotRunning`, as on Postgres. |
+| `bulk_replay_dead_letters(filter)` | Replays each matching row, and reports each refused row in `failures`. |
+| `discard_dead_letters_batch(ids)` and `bulk_discard_dead_letters(filter)` | Delete rows. A missing id is skipped. A dry run of a bulk filter deletes nothing. |
+| `redrive_dead_letter(id, reason)` | Reopens a `FAILED` run, as the Postgres redrive does. |
+| `redrive_dead_letters(filter, reason)` | Redrives each matching row, with the shared row cap and spread. |
+
+A redrive appends `WorkflowRedriven` and moves the run back to `RUNNING`.
+It clears the failure, the output, the close time and the pause record. The
+deadline and the SLA start again from the redrive, and the breach flag
+clears. A row of a `RUNNING` or `PAUSED` run is a skip, and the row goes. A
+run in another state is refused, and so is a run with an erased input. A
+spread redrive holds each run until its slot, through the start time of the
+run. The redriven history replays on the core `WorkflowReplayer`.
+
+The quota check counts the stored dead letters of a key against
+`max_dead_letters`. `purge_terminal` deletes the dead letters of each run
+that it removes. The erasure does not scrub a dead letter input, as the
+Postgres erasure scrubs only callback rows.
 
 ### Timers, mutex, local activities, timeout and retry (issue #2029)
 
@@ -967,6 +1254,49 @@ A drive after the deadline seals the run before it reads new input. A timer
 or a signal that came due before the deadline is then lost, if no drive ran
 in between. Drive a run more often than its timeout to avoid this. Postgres
 has the same race when its worker lags behind the timeout sweeper.
+
+**Workflow SLA.** `#[workflow(sla = "2h")]` is a soft budget. A start
+stores it, clamped to the execution timeout, and a deadline from the
+runtime clock. A zero budget is no SLA. A continue-as-new successor, a
+child, a retry and a reset count a new deadline from their own start, with
+a clear flag. A cross-type successor takes the SLA of its new type. A pause
+stops the SLA clock: a resume, a cancel or a terminate moves a deadline
+that was still ahead at the pause by the pause span.
+
+Each drive pass ends with one breach scan. It flags each run past its
+deadline, records `harvest.workflow.sla_breached{workflow, queue}` once for
+it with the queue `default`, and logs a warning. An open run compares the
+deadline with the runtime clock. A closed run compares it with its close
+time, so a run that closed late is flagged after the fact. A paused run is
+not flagged. The scan ends no run, appends no event, and is no progress of
+a pass. An open run with an SLA that has not breached is due one
+millisecond after its deadline, so `next_wake_at` wakes a closed tenant for
+the scan. Postgres runs the same scan in its timeout sweeper.
+
+**Engine metrics.** `set_metrics` sets the recorder of the engine
+catalogue, as the Postgres worker records it. A run records
+`harvest.workflow.started` once, on its first drive, and its duration and
+terminal status when it ends. Each start path counts: a start, a delayed
+start, a signal-with-start, an update-with-start, a child, a successor, a
+fork, a reset, a rerun, a schedule run and a DAG run. Each start writes a
+marker on the run row, and the first drive clears it before the body runs.
+So a reopen of the file does not count the run again. A cancel in the
+retry backoff and a passed deadline can end a run before its first drive.
+That end clears the marker and records the start, so each terminal has its
+start. A canary run clears its marker and records nothing. Each activity
+attempt records its duration and its attempt. Each new timer records
+`harvest.timer.started`. A schedule records each run that it creates, and
+each skip for a gate or a calendar. Each label `queue` is `default`. Set
+the recorder before the first drive, so that no start goes to the default
+recorder.
+
+Two records differ from Postgres. A run records its duration once, when it
+ends, and Postgres records one sample for each executor cycle. A fork or a
+reset whose carried history holds scheduled work records its start here.
+The Postgres worker skips the start of a run whose first claim reads
+scheduled work, so it does not count that fork or reset. The upgrade of a
+file from before the marker sets it on each open run whose history holds
+one event. So a run that the old runtime never drove counts its start once.
 
 **Workflow retry.** `#[workflow(retry = ..)]` freezes the policy at start.
 A run that returns a retryable error ends `FAILED`. The same transaction then
@@ -1093,22 +1423,96 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
   `ExecutionNotFound`, and a keyed signal that it received no longer
   dedupes a retry.
 - A run closed before issue #2027 has no close time, so it stays.
+- A run under an active legal hold stays, as on Postgres. A hold is active
+  when it is set and its end, if any, is after the purge time.
 - The window counts on the real clock, because a terminal write stamps
   `closed_at` from the real clock.
 - A purged id is gone. A later start with its `workflow_id` creates a fresh
   run, as after a Postgres retention sweep.
 - The purge frees pages for reuse, so the file stops growing. It does not
   shrink. Run `VACUUM` to shrink it.
+- `PurgePolicy::batch_limit` bounds the batches of one `purge_with` call.
+  A call that stops early names its position in `PurgeReport::next_cursor`.
+  `PurgePolicy::resume_from` starts the next call there, as the Postgres
+  tick starts at its scan cursor. A kept run moves the cursor too, so runs
+  that open recorded forks read cannot fill each call. A complete call
+  clears the cursor, and the next pass starts at the oldest run.
+- `PurgePolicy::tenant_age` sets the age of each run of one tenant, as
+  `RetentionConfig::tenant_overrides` does on Postgres. A tenant age wins
+  over `override_age` and `max_age`. Each tenant age runs its own pass
+  first. A run with no tenant takes the type and global ages.
+
+**The summary tier.** `PurgePolicy::summary` takes the core
+`SummaryPolicy`. A purge with it demotes each removed run into a row of
+`harvest_execution_summaries`, as on Postgres. The transaction of the
+delete writes the row, so a run never goes without its summary. The row
+keeps the identity, the state, the start and close times, the duration, the
+search attributes and the parent of the run. A policy that captures the
+payload also keeps the result and the error, under the core byte caps. An
+offloaded result becomes the `offloaded` marker. A dry run writes no row.
+`PurgeReport::summarized` counts the rows.
+
+- `purge_expired_summaries` removes the rows that closed before the summary
+  age, and records `harvest.retention.summary_deleted` for each type. An
+  unbounded policy keeps every row.
+- `SqliteReader::list_summaries` lists the rows with the Postgres
+  `SummaryQuery`: the filters, the order and the keyset cursor.
+- A file has one residence, so a row has no residence history. Postgres
+  keeps one for a run that a shard rebalance moved.
+- The row copies the run row, which holds plain values on this backend. So
+  a captured result is plain too. The Postgres row copies the encoded
+  column of its run.
+
+**Triage tags and legal holds.** `annotate_workflow` sets, changes or
+clears the `owner`, `severity` and note of a run. It takes the shared
+`TriagePatch` and its merge rule, so the outcome names the same changed
+fields as on Postgres. `set_legal_hold` and `release_legal_hold` follow the
+Postgres rules. A set over an active hold keeps its provenance, and a release
+reports whether a hold was set. Each write changes the run row only. None
+appends an event, so a history replays as before. `describe` reads the
+tags and the hold, and a listing filters on `owner`, `severity` and an
+active hold.
 
 **The append-only guard.** Two triggers keep `harvest_events` append-only, as
-the Postgres trigger of issue #1817 does. One refuses every `UPDATE`. The
-other refuses an `INSERT` over a stored `(exec_id, seq)`, so
-`INSERT OR REPLACE` cannot rewrite an event. `DELETE` stays open for
-retention. This backend has no erase and no codec rotation, so no writer has a
-sanction. The schema creates both triggers on every open, so an older file
-gains the guard. A test fixture that must damage an event calls
+the Postgres trigger of issue #1817 does. The first keeps the Postgres rules
+for each `UPDATE`. Only `event_json` changes, and only while a sanctioned
+writer holds a row in `harvest_event_rewrite_sanction`. The `type` key never
+changes, and no other column changes. The erasure is the one writer that
+holds a sanction. The second trigger refuses an `INSERT` over a stored
+`(exec_id, seq)`, so `INSERT OR REPLACE` cannot rewrite an event. `DELETE`
+stays open for retention. A writer adds its sanction row in its transaction
+and deletes it before the commit. Each open deletes a row that a crash left.
+The schema creates both triggers on every open, so an older file gains the
+guard. A test fixture that must damage an event calls
 `autumn_harvest_sqlite::append_only::with_guard_off`. Production code must
 not call it.
+
+**PII erasure.** `SqliteRuntime::erase_workflow_payloads` erases a terminal
+run, as the Postgres `erase_workflow_payloads` does. It tombstones each
+payload field of the stored events, and keeps the event type, the order and
+the count. It tombstones the payload columns of the run row, the signals and
+the entity state snapshot that the run wrote last. It deletes the log lines
+and the cost ledger rows. It also tombstones the activity input and the last
+heartbeat checkpoint of each task row, and the output of each successful
+attempt row. A task that sent no heartbeat keeps its empty checkpoint. This
+backend keeps a finished task row until the run is purged. A second
+erasure writes no task row or attempt row again. The Postgres erasure
+tombstones the input, the checkpoint and the output of each task queue row
+of the run and of each erased child. That output holds the activity result,
+and the workflow task holds a copy of the run output. The erasure also
+tombstones the input of each external activity handoff, in every state. It
+destroys the write ledger digest key of each erased run and leaves a marker.
+A summarized run keeps no marker, as on Postgres. `list_external_handoffs` then serves the tombstone.
+The Postgres handoff row holds no input, so its event scrub covers it. A run
+that is not terminal, or that is under an active legal hold, is refused with
+the Postgres text. The cascade erases each terminal child. A child that is not
+terminal, or under an active hold, is a skip, not a failure. A run that only
+a summary keeps is erased too, as on Postgres. The erasure tombstones the
+result and the search attributes of the summary, and keeps the error. The
+cascade reaches a summarized child. One transaction
+holds every gate read and every scrub. `POST /workflows/{id}/erase-payloads`
+serves it on the plugin. The erasure hooks of the core take a Postgres
+connection, so this backend runs none.
 
 **The write ledger tables (issue #3072).** Each open adds
 `harvest_write_ledger`, `harvest_write_ledger_keys` and
@@ -1118,7 +1522,7 @@ match Postgres. A guard refuses each `UPDATE` of a ledger row but the one
 stamp of the export claim, each `UPDATE` of a key row, and a cursor that
 moves back. Guards also refuse `INSERT OR REPLACE` over a stored row.
 `autumn_harvest_sqlite::write_ledger` holds the store, with the functions of
-its Postgres twin. `destroy_key` is the call that an erase (#2945) makes.
+its Postgres twin. `destroy_key` is the call that an erase makes.
 
 **The write ledger writer (issue #3073).** `SqliteRuntime::set_write_ledger`
 is the opt-in switch, the twin of `HarvestBuilder::write_ledger`. The
@@ -1127,17 +1531,15 @@ transaction of an attempt and of a local activity stores the entries that
 the attempt staged, with keyed digests. A run that does not opt in writes
 no row. A terminal timeout or a cancel records no row yet, as on Postgres.
 
-**The write ledger key destroy (issue #3075).** Postgres erasure destroys
-the digest key of each erased run. This backend has no erase yet (#2945),
-so `SqliteRuntime::destroy_write_ledger_key` gives the same step on its own.
-It deletes the sealed key and leaves a marker with no key material, so a
+**The write ledger key destroy (issue #3075).** An erasure destroys the
+digest key of each run that it erases, each child run included, as the
+Postgres erasure does. `SqliteRuntime::destroy_write_ledger_key` gives the
+same step on its own. It deletes the sealed key and leaves a marker with no key material, so a
 later attempt of the run records no digest. No ledger row changes, so the
 keyed chain still verifies. The delete runs with `secure_delete` on, so the
 live file and the root cannot recompute an old digest. A WAL frame, a fleet
 replica or a backup from before the call keeps the sealed key until that
 copy expires, and a fleet restore to an earlier time brings the key back.
-The
-later erase calls it for each run that it erases, each child run included.
 Under `HarvestPlugin`, `HarvestSqlite::destroy_write_ledger_key` runs it on
 the driver task. A retention purge deletes the key with the run, as
 Postgres retention does. A fleet delete removes the file, so the key goes
@@ -1312,6 +1714,25 @@ Both `send_signal_by_workflow_id` and `signal_with_start` dedupe a key
 across every run of the key, in any state. A retry after a continue-as-new,
 or after the first run ends, stages nothing and starts nothing. A promise key
 dedupes per run only, as on Postgres.
+
+### Update-with-start
+
+`update_with_start` starts a run and admits one update, or admits it to the
+run that exists. The reuse matrix is the signal-with-start matrix above. A
+`PAUSED` prior refuses the update with `WorkflowPaused`, as on Postgres. A
+replace cancels a `RUNNING` prior with the plain-start reason, as the
+Postgres update-with-start does.
+
+- The handler runs in the call, as `update` does. The outcome carries its
+  result.
+- A fresh start and its update commit in one transaction. A refused update,
+  such as a validator rejection or an unknown handler, rolls the start back.
+- With an idempotency key, a retry finds the first admission of the update
+  id in the runs of the key. It answers that admission and its result, and
+  writes nothing. Derive the update id from the key, as the HTTP route does.
+- A fresh start of a workflow with a debounce, a throttle or a batch is
+  refused with `DeferrableStart`. The Postgres HTTP route refuses only a
+  debounce. An attach creates no run, so it passes.
 
 ### Queries (issue #2022)
 
@@ -1521,7 +1942,8 @@ Limits:
 - A start does not check search-attribute keys against the
   `upsert_search_attrs` rules, as on Postgres. Search attributes have no
   size cap of their own.
-- The memo is stored as plain JSON. This backend has no payload codec.
+- The memo is stored as plain JSON. The payload codecs encode the event
+  payloads only. See [Payload codecs](#payload-codecs-issue-2945).
 
 ### Operator reads (issue #2468)
 
@@ -1538,6 +1960,153 @@ Limits:
 
 These reads expect the current schema. Open the file with a runtime first,
 so that the runtime migrates it.
+
+### Payload codecs (issue #2945)
+
+`SqliteRuntime::set_payload_codecs` installs the `PayloadCodecs` of the
+app. Each append encodes the payload fields of its event, as on Postgres.
+These are `input`, `output`, `payload`, `details`, `value` and
+`last_completion_result`. Each replay decodes them. The default is the
+identity codec. It stores a plain payload as it is. It wraps a payload that
+has the shape of a codec envelope, as on Postgres, so a read never takes
+data for an envelope.
+
+```rust,ignore
+let mut codecs = PayloadCodecs::default();
+codecs.set_default(Arc::new(MyCodec));
+let mut runtime = SqliteRuntime::open("harvest.db")?;
+runtime.set_payload_codecs(codecs)?;
+```
+
+The history caps, the history-bytes quota, the quota usage report and the
+history cache count the stored, encoded bytes of each event. A codec that
+grows or shrinks a payload changes those counts, as on Postgres.
+
+Open a file with the codecs that wrote it. A runtime that has no codec for
+an envelope refuses the history and names the codec. It never replays
+ciphertext. A fork with a new input encodes that input under the active
+codec. A copied event keeps its stored bytes.
+
+`SqliteReader::set_payload_codecs` installs codecs on a reader.
+`load_history` and `replay_input` then decode. `history_page`,
+`timed_history` and `stored_replay_input` return each envelope as the file
+holds it, as the Postgres operator reads do.
+
+An embedder can read a run on its own connection. That connection has no
+codec function. `ReplayInput::load` decodes under the default codecs, as the
+Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
+codecs of the app.
+
+The run columns hold plain values. `encode_payload_columns` is not ported
+yet. An erasure replaces an envelope with the tombstone as a whole, so it
+needs no key. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
+
+### Codec key rotation
+
+`SqliteRuntime::sweep_codec_reencryption_once` runs one batch of the lazy
+re-encryption sweep, as the Postgres `sweep_codec_reencryption_once` does.
+Register the new key, make it the active key, and the sweep moves each
+stored envelope under another key onto it. Only the ciphertext inside the
+payload fields changes. The event type, `seq`, order and append time stay,
+so each history decodes and replays as before.
+
+The sweep keeps the Postgres rules:
+
+- It writes each row with a compare-and-swap under the `codec_rotation`
+  sanction of the append-only guard. So it loses to an erasure, and never
+  writes ciphertext over a tombstone.
+- `harvest_codec_rotation_cursor` holds the progress of the pass. A pass
+  under another key is stale, so a rotation, a second rotation and a
+  rollback each start from the first row.
+- A pass that reaches the end confirms its completion with a census. A
+  completed pass runs the census again every
+  `COMPLETED_CURSOR_REVALIDATION_SECS`, on the clock of the runtime.
+- A row that does not decode stays as it is. The pass then does not
+  complete, and the next batch tries the row again.
+- With no keyed codec, or with the identity codec as the active key, a
+  batch sends no statement. A batch of `0` or less turns the sweep off.
+
+The codec columns outside the event log hold the entity snapshot only, as
+the entity state trigger copies an encoded value. The run columns hold
+plain values, so they have nothing to rotate. The census and the sweep read
+each envelope in Rust, so the two agree on what an envelope is.
+
+`SqliteRuntime::codec_rotation_progress` and
+`SqliteReader::codec_rotation_progress_against` report the rows under each
+key id and the cursor, as `load_shard_rotation_progress` does. The plugin
+driver runs one batch per tick with
+`WorkerConfig::codec_rotation_batch_size`, and serves
+`GET /admin/codec/rotation`.
+
+Key activation and retirement with the key state table are not ported.
+Retire a key only when the progress report shows no row under it.
+
+### Payload store and the fan-out result writer
+
+`SqliteRuntime::set_payload_offloader` installs the `PayloadStore` of the
+app, behind its `PayloadOffloader`. A fan-out with
+`FanOutOptions::with_result_writer(true)` then stores each result in the
+store, as on Postgres. The blob holds the result under the payload codecs.
+`ActivityCompleted.output` records a small reference, and one
+`harvest_payload_refs` row commits with that event. So each item adds the
+same few bytes to the history, whatever its result size. A stored result
+skips the result cap.
+
+- A fan-out with the writer and no store fails the run with the Postgres
+  configuration error.
+- A writer task on a runtime with no store records its value inline. A
+  value that holds the reserved key `_harvest_stored_result` then fails
+  with `ReservedResultKey`, as on Postgres.
+- A failed upload is a retryable failure of the attempt. Postgres leaves
+  that claim to its lease. This backend has no lease scanner.
+- The worker checks the start-to-close and schedule-to-close deadlines
+  again after the upload, and the upload time counts toward start-to-close.
+  A deadline that passes during the upload ends the activity
+  `ActivityTimedOut`, as the Postgres timeout scanner ends a `RUNNING` row.
+  The blob then has no reference row, so it is left for the orphan sweep.
+- A purge removes the reference rows of its runs. `PurgeReport::released_blobs`
+  names each blob that no run references after it, and
+  `SqliteRuntime::release_blobs` deletes them. `purge_terminal` keeps them
+  for the orphan sweep.
+- A fork and a reset take their own reference to each stored result that
+  they copy, as on Postgres.
+- A recorded fork also takes its own reference to each stored result that
+  its record serves later, in the transaction that appends the outcome. So
+  a purge of the source cannot release a blob that the fork names. A blob
+  that no run references any more is not served. The activity then fails
+  with the non-retryable `ForkEffectUnavailable` failure of Postgres.
+- `SqliteRuntime::sweep_orphaned_blobs` deletes a blob that no run
+  references, after the grace period. It needs a store that lists.
+  `run_orphan_sweep_pass` is the pass of a retention loop, with the grace of
+  `RetentionConfig::payload_orphan_grace_secs`.
+
+#### A store that several files share
+
+Postgres deletes a blob only when no shard references it. This backend
+applies the same rule to the files that share one store. A host that gives
+one store to several Harvest files sets a `PayloadRefScope` on each runtime
+with `SqliteRuntime::set_payload_ref_scope`. The scope names every file
+that shares the store, open or closed.
+
+- The orphan sweep and `release_blobs` delete a blob only when no run of
+  any named file references it. A missing file references no blob.
+- A named file that cannot be read stops the sweep before any delete, and
+  `release_blobs` returns `SqliteError::PayloadScope`. Neither deletes a
+  blob on a guess.
+- A scope that can never name every file returns
+  `PayloadScopeError::Incomplete`. The sweep and the release delete then
+  stay off, and the runtime logs it once. The leaked blobs wait for a
+  complete scope. The plugin fleet scope is incomplete with ownership, and
+  with `restore_missing` replication. A tenant file can then be on another
+  host, or only in its replica.
+- With no scope, a runtime checks its own file only. So give a store to
+  one file only, or set a scope that names every file. A reference in a
+  file that the scope does not name is invisible, and the sweep deletes
+  that blob.
+
+The store holds writer results only. This backend does not move an
+over-threshold payload out of line, so the offload threshold has no effect
+and the input caps still apply. That gap is #2945.
 
 ---
 
@@ -1698,8 +2267,12 @@ When a run ends, its `PENDING` tokens become `CANCELLED`. A dispatcher then
 never reads a handoff that no run waits on. This differs from Postgres,
 which leaves such a token `PENDING`.
 
-`HarvestPlugin` on SQLite does not serve the external activity routes.
-Call the runtime methods.
+`HarvestPlugin` on SQLite serves the external activity routes and the
+handoff reads, with the Postgres bodies. `external_task_state` reads the
+state of a token. `external_schedule_to_close` reads the window that a
+heartbeat with no `extend_by_secs` uses. The filter also takes
+several states, a `workflow_name`, `due_before` and `updated_before`, as
+the Postgres operator read does.
 
 ---
 
@@ -1749,8 +2322,17 @@ The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
 
 The plugin serves a retry from a node,
 `POST /dags/{dag_name}/runs/{run_exec_id}/retry`. It forks the failed run
-through the reset above, with the Postgres plan and texts. The DAG schedule
-override (`PATCH /dags/{dag_name}`) is still missing (#2940).
+through the reset above, with the Postgres plan and texts.
+
+`SqliteRuntime::set_dag_override` sets the operator override of a DAG
+schedule, and `clear_dag_override` deletes it. The merge is the shared
+`ScheduleOverridePatch::merge` of Postgres. An absent field keeps its value,
+an explicit `null` returns it to the code value, and a value sets it. The
+checks run on the merged value before any write, so a bad value writes
+nothing. A trigger and a restart keep the override. `set_dag_paused` pauses
+or resumes the DAG schedule. The plugin serves all three as
+`PATCH /dags/{dag_name}`, with the Postgres body, answers and audit rows. A
+DAG schedule lists with `kind: "dag"` and the DAG name, as on Postgres.
 
 ---
 
@@ -2006,28 +2588,33 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- The circuit breaker and rate limit admin routes, which answer `501`:
-  #2937.
-- The fork and rerun routes, which answer `501`: #2939.
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
 - The management routes that answer `501`: #2941.
-- A payload store, the codec envelope, the fan-out result writer, erasure
-  and key rotation: #2945.
-- The SLA scanner and the observability options: #2946.
-- Tenants, workflow audit rows and the agent options: #2947.
+- The offload of an over-threshold payload to the payload store, the codec
+  column encoding, and the activation and retirement of a codec key with
+  the key state table: #2945.
+- The synthetic canary and its routes: #2946.
+- The audit export routes, and the audit row of a webhook or connector
+  start: #2947. The runtime keeps the run tenant, the management API binds
+  it, and retention honours the tenant ages. The cost hold runs, and each
+  workflow write route writes its Postgres audit rows. Each agent option
+  runs, also with a Harvest per tenant.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
-- Sharding, the Vantage write pages and dead letters: #2949.
+- Sharding, the Vantage write pages and the dead-letter routes of the
+  plugin: #2949. The runtime stores, replays and redrives dead letters.
 
-The silent gaps have issues too. `#[workflow(sla)]` (#2946) and an
-activity's `default_queue` routing (#2948) are accepted and ignored. So
-are the `audit_export_*` options of the plugin builder, until #2947. A
-workflow's `chain_execution_timeout` is
+The silent gaps have issues too. An activity's `default_queue` routing
+(#2948) is accepted and ignored. So are the `audit_export_*` options of the
+plugin builder, until #2947. A workflow's `chain_execution_timeout` is
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the
-base delay. These three have no child issue yet, so they cite the epic.
+base delay. `GET /admin/preflight` runs
+a subset of the Postgres checks. These gaps have no child issue yet, so they
+cite the epic. The offload threshold of a payload store is accepted and
+ignored too. The store holds fan-out writer results only (#2945).
 
 ### The parity guard (issue #2942)
 

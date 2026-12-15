@@ -1,0 +1,256 @@
+//! Operator rerun of a finished run.
+//!
+//! The rules follow the Postgres `rerun_workflow_execution`:
+//!
+//! - A rerun starts a new run from the recorded start parameters of a
+//!   finished run. It replays nothing.
+//! - Only a run in [`RERUNNABLE_SOURCE_STATES`] can rerun. A failed run with
+//!   a retry successor cannot, because the chain moved on.
+//! - A rerun under the key of its source seals the source to
+//!   `CONTINUED_AS_NEW`, so the new run takes the key. The seal keeps the
+//!   first close time, so the source needs no repair.
+//! - A rerun under another key never seals its source.
+//!
+//! The texts of the refusals come from [`autumn_harvest::rerun_plan`], so
+//! both backends refuse a source with the same text.
+//!
+//! [`RERUNNABLE_SOURCE_STATES`]: autumn_harvest::rerun_plan::RERUNNABLE_SOURCE_STATES
+
+use autumn_harvest::rerun_plan::{
+    DIVERGENCE_SEARCH_ATTRS, RerunOutcome, erased_input_refusal, key_holder_refusal,
+    retry_successor_refusal, schedule_seal_refusal, state_refusal,
+};
+use autumn_harvest::types::StartSource;
+use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::rerun::{self as stored, RerunSource};
+use crate::store;
+
+use super::SqliteRuntime;
+use super::admission::AdmissionPolicy;
+use super::checks::{capped, check_input_cap};
+use super::run_rows::{RunFields, successor_config};
+use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+
+/// The caller options of [`SqliteRuntime::rerun`].
+///
+/// Postgres also stamps the caller on `started_by`. This backend has no such
+/// column.
+#[derive(Debug, Clone, Default)]
+pub struct SqliteRerunRequest {
+    /// The input of the new run. `None` clones the stored input of the
+    /// source. `Some(Value::Null)` is a real override.
+    pub input_override: Option<Value>,
+    /// The business key of the new run. `None` reuses the key of the source.
+    pub workflow_id_override: Option<String>,
+}
+
+/// The refusal of a source that cannot rerun, in the Postgres order: the
+/// state, a retry successor, then an erased input. `None` when the source
+/// passes.
+fn source_refusal(
+    conn: &rusqlite::Connection,
+    exec: ExecutionId,
+    source: &RerunSource,
+    input_override: Option<&Value>,
+) -> SqliteResult<Option<String>> {
+    if let Some(refusal) = state_refusal(exec, &source.state) {
+        return Ok(Some(refusal));
+    }
+    // Only a failed run can have a workflow retry successor.
+    if source.state == "FAILED" && stored::has_retry_successor(conn, exec)? {
+        return Ok(Some(retry_successor_refusal(exec)));
+    }
+    if input_override.is_none() && autumn_harvest::erase::execution_input_is_erased(&source.input) {
+        return Ok(Some(erased_input_refusal(exec)));
+    }
+    Ok(None)
+}
+
+/// The reuse policy of the new run under `target`, and whether it seals the
+/// source.
+///
+/// The source key keeps its source while the source holds it, so the start
+/// replaces the source. A run that is not the source and holds the key
+/// refuses the rerun. A free key and an override key take a plain insert.
+fn reuse_of(
+    conn: &rusqlite::Connection,
+    exec: ExecutionId,
+    source: &RerunSource,
+    target: &str,
+) -> SqliteResult<(WorkflowIdReusePolicy, bool)> {
+    if target != source.workflow_id {
+        return Ok((WorkflowIdReusePolicy::RejectDuplicate, false));
+    }
+    match store::find_active_execution_by_key(conn, &source.workflow_name, target)? {
+        Some((holder, _)) if holder == exec => {
+            Ok((WorkflowIdReusePolicy::TerminateIfRunning, true))
+        }
+        Some((holder, state)) => Err(SqliteError::Rerun(key_holder_refusal(
+            target, holder, &state,
+        ))),
+        None => Ok((WorkflowIdReusePolicy::RejectDuplicate, false)),
+    }
+}
+
+/// The refusal of a seal of a schedule run. A seal would move the slot out
+/// of the states that the schedule reads, so an override key must serve it.
+fn schedule_refusal(exec: ExecutionId, source: &RerunSource) -> Option<String> {
+    let schedule = source.schedule_name.as_deref()?;
+    let slot = source.scheduled_for.map_or_else(
+        || "?".to_string(),
+        |us| autumn_harvest::time::rfc3339(autumn_harvest::time::from_microsecond_clamped(us)),
+    );
+    Some(schedule_seal_refusal(exec, schedule, &slot))
+}
+
+/// The search attributes of the new run. A rerun has never diverged, so the
+/// divergence diagnostic does not carry over. An erased value reads as none.
+fn cloned_search_attrs(source: &RerunSource) -> Option<serde_json::Map<String, Value>> {
+    let mut attrs = source.search_attrs.clone()?;
+    if autumn_harvest::erase::is_erasure_tombstone(&Value::Object(attrs.clone())) {
+        return None;
+    }
+    for key in DIVERGENCE_SEARCH_ATTRS {
+        attrs.remove(key);
+    }
+    Some(attrs)
+}
+
+impl SqliteRuntime {
+    /// Start a new run from the recorded start parameters of `exec`.
+    ///
+    /// One transaction does each step, so a refused rerun writes nothing:
+    ///
+    /// 1. It checks that the type is registered and that no debounce,
+    ///    throttle or batch would hold the start. A held start returns no
+    ///    run.
+    /// 2. It checks the source, in the Postgres order: its state, a retry
+    ///    successor and an erased input.
+    /// 3. It resolves the key. A rerun under the source key seals the
+    ///    source, unless another run holds the key or a schedule started the
+    ///    source.
+    /// 4. It starts the new run with the input, the memo, the search
+    ///    attributes, the timeout and the retry policy of the source. The run
+    ///    starts at attempt 1 with no schedule. Its admission keys resolve
+    ///    from its input under the current policy of its type.
+    /// 5. It records the provenance `rerun` with the source id.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteError::ExecutionNotFound`] for an unknown id.
+    /// - [`SqliteError::UnknownWorkflow`] for a type with no handler.
+    /// - [`SqliteError::DeferrableStart`] for a start that a policy holds.
+    /// - [`SqliteError::BlankWorkflowId`] for a blank override key.
+    /// - [`SqliteError::Rerun`] for a refused source, with the Postgres text.
+    /// - [`SqliteError::AlreadyExists`] when a run holds the override key.
+    /// - [`SqliteError::PayloadTooDeep`] for an input past the depth cap.
+    /// - [`SqliteError::PayloadTooLarge`] for an input over the cap.
+    /// - [`SqliteError::QuotaExceeded`] when the tenant quota refuses it.
+    /// - A persistence error if a step fails.
+    pub fn rerun(
+        &mut self,
+        exec: ExecutionId,
+        request: SqliteRerunRequest,
+    ) -> SqliteResult<RerunOutcome> {
+        let SqliteRerunRequest {
+            input_override,
+            workflow_id_override,
+        } = request;
+        // The clone and the checks below recurse over the input. So a deep
+        // override is refused first, and it drops without recursion.
+        let input_override = input_override
+            .map(|input| capped("workflow_input", input))
+            .transpose()?;
+        if workflow_id_override
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(SqliteError::BlankWorkflowId);
+        }
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let source = stored::source_row(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
+        if !self.workflows.contains_key(&source.workflow_name) {
+            return Err(SqliteError::UnknownWorkflow(source.workflow_name));
+        }
+        let admission = self
+            .workflow_policies
+            .get(&source.workflow_name)
+            .map(|policy| &policy.admission);
+        let input = input_override
+            .clone()
+            .unwrap_or_else(|| source.input.clone());
+        if let Some(feature) = admission.and_then(|policy| policy.deferring_feature(&input)) {
+            return Err(SqliteError::DeferrableStart {
+                workflow: source.workflow_name,
+                feature,
+            });
+        }
+        if let Some(refusal) = source_refusal(&tx, exec, &source, input_override.as_ref())? {
+            return Err(SqliteError::Rerun(refusal));
+        }
+        let target = workflow_id_override.unwrap_or_else(|| source.workflow_id.clone());
+        let (policy, will_seal) = reuse_of(&tx, exec, &source, &target)?;
+        if will_seal && let Some(refusal) = schedule_refusal(exec, &source) {
+            return Err(SqliteError::Rerun(refusal));
+        }
+        check_input_cap(
+            &input,
+            admission.map_or_else(
+                || AdmissionPolicy::default().input_cap(),
+                AdmissionPolicy::input_cap,
+            ),
+        )?;
+
+        let memo = source
+            .memo
+            .clone()
+            .filter(|memo| !autumn_harvest::erase::is_erasure_tombstone(memo));
+        let search_attrs = cloned_search_attrs(&source);
+        // A rerun is a fresh chain origin. It keeps the timeout and the retry
+        // policy of its source, and its deadline counts from now.
+        let config = successor_config(store::run_config(&tx, exec)?, now, None, 1, None);
+        let started = start_in_tx(
+            &tx,
+            &source.workflow_name,
+            Some(&target),
+            input,
+            policy,
+            StartMatrix::Plain,
+            FreshRun {
+                config: &config,
+                started_at: now,
+                fields: RunFields {
+                    memo: memo.as_ref(),
+                    search_attrs: search_attrs.as_ref(),
+                    tenant: None,
+                },
+                input_check: None,
+                admission,
+                gated: true,
+            },
+        )?;
+        let source_ref = exec.to_string();
+        store::stamp_start_source(
+            &tx,
+            started.exec_id,
+            StartSource::Rerun.as_str(),
+            Some(&source_ref),
+        )?;
+        tx.commit()?;
+        // The seal of the source ends its cache entry.
+        self.forget_sealed_strikes()?;
+        Ok(RerunOutcome {
+            exec_id: started.exec_id,
+            workflow_name: source.workflow_name,
+            workflow_id: target,
+            state: "RUNNING".to_string(),
+            reran_from: exec,
+            source_prior_state: source.state,
+            source_sealed: will_seal,
+        })
+    }
+}

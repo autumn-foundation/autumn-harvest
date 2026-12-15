@@ -149,6 +149,9 @@ pub struct ClaimedTask {
     /// Whether an operator hold covers the task. The claim takes a held task
     /// only at its close deadline. See [`dispatch_pause`](crate::dispatch_pause).
     pub held: bool,
+    /// Whether a fan-out with the result writer scheduled the task. The
+    /// worker then stores the result in the `PayloadStore`.
+    pub result_writer: bool,
 }
 
 fn next_task_seq(conn: &Connection) -> SqliteResult<i64> {
@@ -328,6 +331,18 @@ pub fn set_session_fields(
     Ok(())
 }
 
+/// Mark the task `task_id` as a task of a fan-out with the result writer.
+/// The worker then stores its result in the `PayloadStore`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if the update fails.
+pub fn set_result_writer(conn: &Connection, task_id: &str) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET result_writer = 1 WHERE task_id = ?1")?
+        .execute(params![task_id])?;
+    Ok(())
+}
+
 /// Store the dispatch fields and the start deadline of a task.
 ///
 /// A schedule calls it after [`enqueue_activity`] only for a task with a
@@ -373,13 +388,24 @@ pub fn unpark_all(conn: &Connection) -> SqliteResult<usize> {
         .execute([])?)
 }
 
-/// Move a ready task to `run_at` and spend no attempt.
+/// Move a task with no rate limit token to `run_at`, its next token, and
+/// spend no attempt.
 ///
-/// A rate limit wait calls it. The start deadline does not move, as on
-/// Postgres, where a claim-time wait keeps `scheduled_at`.
+/// The claim gate and the breaker admission call it. The start deadline does
+/// not move, as on Postgres, where a claim-time wait keeps `scheduled_at`.
+/// The task becomes `PENDING`, so a task that the admission claimed goes
+/// back.
+///
+/// It marks the row `rate_deferred`. The gate only meets a due row, so the
+/// row has no backoff left. A pacing change then wakes it, as a Postgres
+/// claim checks the bucket again at each poll. See
+/// [`wake_waiting`](crate::rate_limit_admin::wake_waiting).
 pub fn postpone_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
-    conn.prepare_cached("UPDATE harvest_tasks SET run_at = ?2 WHERE task_id = ?1")?
-        .execute(params![task_id, run_at])?;
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, rate_deferred = 1 \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, run_at])?;
     Ok(())
 }
 
@@ -396,8 +422,8 @@ pub fn defer_task_to_new_start(
     schedule_to_start_at: Option<i64>,
 ) -> SqliteResult<()> {
     conn.prepare_cached(&format!(
-        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, {RESTART_START_BUDGET} \
-         WHERE task_id = ?1"
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, rate_deferred = 0, \
+         {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
     .execute(params![task_id, run_at, schedule_to_start_at])?;
     Ok(())
@@ -413,7 +439,8 @@ const RESTART_START_BUDGET: &str = "schedule_to_start_at = COALESCE(?3, schedule
 /// member wait this way. The task keeps its `seq`.
 pub fn defer_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2 WHERE task_id = ?1",
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, rate_deferred = 0 \
+         WHERE task_id = ?1",
     )?
     .execute(params![task_id, run_at])?;
     Ok(())
@@ -479,7 +506,7 @@ const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
      schedule_to_start_at, reclaims, seq, heartbeat_timeout_ms, schedule_to_start_ms, \
      concurrency_key, concurrency_cap, rate_limit_key, required_capabilities, ",
     crate::dispatch_pause::held_task_sql!("harvest_tasks"),
-    ", start_credit_ms, close_credit_ms FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
+    ", start_credit_ms, close_credit_ms, result_writer FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
      AND run_at <= ?2 \
      AND (parked = 0 OR schedule_to_start_at <= ?2 OR schedule_to_close_at <= ?2) \
      AND (schedule_to_close_at <= ?2 OR NOT ",
@@ -494,6 +521,13 @@ const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
 /// for why this replaces `SKIP LOCKED`.
 pub fn begin_claim(conn: &mut Connection) -> SqliteResult<Transaction<'_>> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+/// Parse a nullable JSON column of a task row.
+fn parse_json_column<T: serde::de::DeserializeOwned>(
+    text: Option<&str>,
+) -> SqliteResult<Option<T>> {
+    Ok(text.map(serde_json::from_str).transpose()?)
 }
 
 /// Read the first ready task of `exec_id` after `after_seq`, with its `seq`.
@@ -540,6 +574,7 @@ pub fn next_ready_task(
                     row.get::<_, bool>(25)?,
                     row.get::<_, i64>(26)?,
                     row.get::<_, i64>(27)?,
+                    row.get::<_, bool>(28)?,
                 ),
             ))
         })
@@ -562,7 +597,7 @@ pub fn next_ready_task(
         (queue, heartbeat_json, last_error, reclaims, seq),
         (session_s, session_worker_id, schedule_to_start_at),
         dispatch,
-        (held, start_credit_ms, close_credit_ms),
+        (held, start_credit_ms, close_credit_ms, result_writer),
     )) = row
     else {
         return Ok(None);
@@ -574,14 +609,8 @@ pub fn next_ready_task(
         .parse()
         .map_err(|_| SqliteError::corrupt("activity_id"))?;
     let input: Value = serde_json::from_str(&input_s)?;
-    let retry_policy = retry_policy_json
-        .as_deref()
-        .map(serde_json::from_str::<RetryPolicy>)
-        .transpose()?;
-    let heartbeat_details = heartbeat_json
-        .as_deref()
-        .map(serde_json::from_str::<Value>)
-        .transpose()?;
+    let retry_policy = parse_json_column::<RetryPolicy>(retry_policy_json.as_deref())?;
+    let heartbeat_details = parse_json_column::<Value>(heartbeat_json.as_deref())?;
     let session_id = session_s
         .map(|s| s.parse().map_err(|_| SqliteError::corrupt("session_id")))
         .transpose()?;
@@ -611,6 +640,7 @@ pub fn next_ready_task(
         held,
         start_credit_ms,
         close_credit_ms,
+        result_writer,
     };
     Ok(Some((seq, task)))
 }
@@ -664,8 +694,10 @@ fn task_dispatch(columns: DispatchColumns) -> SqliteResult<TaskDispatch> {
 /// Flip a task that [`next_ready_task`] read to `RUNNING`, in the claim
 /// transaction. The caller commits.
 pub fn mark_running(tx: &Connection, task_id: &str) -> SqliteResult<()> {
-    tx.prepare_cached("UPDATE harvest_tasks SET state = 'RUNNING' WHERE task_id = ?1")?
-        .execute(params![task_id])?;
+    tx.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'RUNNING', rate_deferred = 0 WHERE task_id = ?1",
+    )?
+    .execute(params![task_id])?;
     Ok(())
 }
 
@@ -698,6 +730,20 @@ pub fn finish_task(conn: &Connection, task_id: &str) -> SqliteResult<()> {
     conn.prepare_cached("UPDATE harvest_tasks SET state = 'DONE' WHERE task_id = ?1")?
         .execute(params![task_id])?;
     Ok(())
+}
+
+/// Whether `task_id` is still `RUNNING` at the claimed `attempt`.
+///
+/// A finalize reads it first. An operator fail-now moves a running task to
+/// `FAILED` while its body runs. The late result of that body then writes
+/// nothing, as a late result on Postgres finds its claim lost.
+pub fn claim_is_current(conn: &Connection, task_id: &str, attempt: u32) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM harvest_tasks \
+             WHERE task_id = ?1 AND state = 'RUNNING' AND attempt = ?2)",
+        )?
+        .query_row(params![task_id, attempt], |row| row.get(0))?)
 }
 
 /// The stored `state` of a task by id (used by the atomicity tests).
@@ -784,7 +830,7 @@ pub fn requeue_task(
 ) -> SqliteResult<()> {
     conn.prepare_cached(&format!(
         "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?4, run_at = ?2, last_error = ?5, \
-         {RESTART_START_BUDGET} WHERE task_id = ?1"
+         rate_deferred = 0, {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
     .execute(params![
         task_id,
@@ -826,7 +872,7 @@ pub fn requeue_task_to_back(
     let seq = next_task_seq(conn)?;
     conn.prepare_cached(&format!(
         "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?4, run_at = ?2, seq = ?5, \
-         last_error = ?6, {RESTART_START_BUDGET} WHERE task_id = ?1"
+         last_error = ?6, rate_deferred = 0, {RESTART_START_BUDGET} WHERE task_id = ?1"
     ))?
     .execute(params![
         task_id,
@@ -860,22 +906,61 @@ pub fn record_heartbeat(conn: &Connection, task_id: &str, details: &Value) -> Sq
 /// terminal event. A `CANCELLED` row is terminal for this queue:
 /// [`next_ready_task`] only selects `state = 'PENDING'`, so a cancelled
 /// loser never runs again.
+///
+/// A race loser that a recorded fork holds is `CANCELLED` with the mark
+/// [`FORK_HOLD_ERROR`](autumn_harvest::fork_plan::FORK_HOLD_ERROR). The
+/// cancel matches it too, so the fork gets the loser terminal of its race.
+/// The row then stores `reason` as its error, as on Postgres. That clears the
+/// mark, so a second cancel of the same loser matches nothing.
 pub fn cancel_activity_task(
     conn: &Connection,
     exec_id: ExecutionId,
     activity_id: ActivityExecId,
+    reason: &str,
 ) -> SqliteResult<bool> {
     let n = conn
         .prepare_cached(CANCEL_ACTIVITY_TASK_SQL)?
-        .execute(params![exec_id.to_string(), activity_id.to_string()])?;
+        .execute(params![
+            exec_id.to_string(),
+            activity_id.to_string(),
+            autumn_harvest::fork_plan::FORK_HOLD_ERROR,
+            reason
+        ])?;
     Ok(n > 0)
 }
 
 /// The run's own id lets `idx_harvest_tasks_exec_state_seq` find the task (issue
 /// #2429).
 /// The task table keeps finished rows, so an `activity_id` match alone scans it.
-const CANCEL_ACTIVITY_TASK_SQL: &str = "UPDATE harvest_tasks SET state = 'CANCELLED' \
-     WHERE exec_id = ?1 AND activity_id = ?2 AND state IN ('PENDING', 'RUNNING')";
+const CANCEL_ACTIVITY_TASK_SQL: &str = "UPDATE harvest_tasks SET state = 'CANCELLED', \
+       last_error = ?4 \
+     WHERE exec_id = ?1 AND activity_id = ?2 \
+       AND (state IN ('PENDING', 'RUNNING') OR (state = 'CANCELLED' AND last_error = ?3))";
+
+/// Cancel the open task of an activity that the fork record settles, and
+/// store `mark` as its error. Returns `true` iff a row was cancelled.
+///
+/// A served activity gets its outcome from the record, so no worker runs
+/// it. A held race loser keeps the mark, so its race still finds it. This
+/// mirrors the cancel in the Postgres `serve_recorded_activities`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn settle_fork_task(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+    mark: &str,
+) -> SqliteResult<bool> {
+    let n = conn
+        .prepare_cached(
+            "UPDATE harvest_tasks SET state = 'CANCELLED', last_error = ?3 \
+             WHERE exec_id = ?1 AND activity_id = ?2 AND state IN ('PENDING', 'RUNNING')",
+        )?
+        .execute(params![exec_id.to_string(), activity_id.to_string(), mark])?;
+    Ok(n > 0)
+}
 
 // ── Durable timers ───────────────────────────────────────────────────────────
 
@@ -1161,12 +1246,17 @@ mod tests {
         let conn = open();
         let exec = ExecutionId::new();
         let activity = autumn_harvest::ActivityExecId::new();
-        cancel_activity_task(&conn, exec, activity).unwrap();
+        cancel_activity_task(&conn, exec, activity, "lost").unwrap();
 
         let plan: String = conn
             .query_row(
                 &format!("EXPLAIN QUERY PLAN {CANCEL_ACTIVITY_TASK_SQL}"),
-                params![exec.to_string(), activity.to_string()],
+                params![
+                    exec.to_string(),
+                    activity.to_string(),
+                    autumn_harvest::fork_plan::FORK_HOLD_ERROR,
+                    "lost"
+                ],
                 |row| row.get::<_, String>(3),
             )
             .unwrap();
@@ -1468,7 +1558,7 @@ mod tests {
             .unwrap();
         }
 
-        assert!(cancel_activity_task(&conn, exec, activity).unwrap());
+        assert!(cancel_activity_task(&conn, exec, activity, "lost").unwrap());
         assert_eq!(
             super::task_state(&conn, "open").unwrap().as_deref(),
             Some("CANCELLED")
@@ -1481,7 +1571,7 @@ mod tests {
             super::task_state(&conn, "other").unwrap().as_deref(),
             Some("PENDING")
         );
-        assert!(!cancel_activity_task(&conn, exec, activity).unwrap());
+        assert!(!cancel_activity_task(&conn, exec, activity, "lost").unwrap());
     }
 
     // Issue #2028: a seal deletes the unkeyed undelivered rows. A keyed row

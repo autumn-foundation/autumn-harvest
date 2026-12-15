@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/runtime/activity_ops.rs`. See `docs/ledger/README.md`.
+
+["advance_task"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/runtime/activity_ops.md"
+
+["fail_task"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/runtime/activity_ops.md"
+
+["load_task"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/runtime/activity_ops.md"

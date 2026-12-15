@@ -28,7 +28,6 @@ use super::config::RetentionConfig;
 use super::monitor::RateLimitBucketGcOutcome;
 use super::monitor::RetentionMonitor;
 use super::monitor::RetentionTickResult;
-use super::passes::OrphanSweepState;
 use super::passes::PartitionSweepCursor;
 use super::passes::run_orphan_blob_pass;
 use super::passes::run_partition_maintenance_pass;
@@ -37,6 +36,7 @@ use super::scan::RetentionScanCursor;
 use super::summaries::purge_expired_summaries;
 use super::summaries::purge_expired_trigger_fires;
 use super::tick::run_shard_tick;
+use crate::payload_orphans::OrphanSweepState;
 
 /// Represents the running background task that processes retention policies.
 ///
@@ -406,6 +406,9 @@ impl RetentionRuntime {
                         // A single pool names its shard through the default pin,
                         // as `begin_fenced_tick` does (issue #1823).
                         let single_pool = pools.len() == 1;
+                        // Each shard tick checks a released blob against
+                        // every shard, so it borrows the whole pool set.
+                        let all_pools = &pools;
                         let tick_futures = pools.iter_shards().map(|(shard, pool)| {
                             let pool = pool.clone();
                             let config = config.clone();
@@ -430,6 +433,7 @@ impl RetentionRuntime {
                                     cursor,
                                     Arc::clone(&metrics),
                                     offloader,
+                                    all_pools,
                                 )
                                 .await;
                                 (shard, started, tick)

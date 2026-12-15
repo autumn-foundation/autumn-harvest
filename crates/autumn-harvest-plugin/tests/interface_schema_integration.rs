@@ -1776,6 +1776,66 @@ async fn uws_committed_keyed_replay_validator_not_rerun() {
     );
 }
 
+// An empty idempotency key is a key. The route derives the update id from it,
+// and a retry replays the first admission. The SQLite twin is
+// `an_empty_key_update_with_start_retry_answers_the_first_admission` in
+// `sqlite_plugin/handler_parity.rs`.
+#[tokio::test]
+async fn uws_empty_idempotency_key_replays_the_first_admission() {
+    let (url, _guard) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+    let keyed = |priority: i64, policy: &str| {
+        json!({
+            "workflow_id": "uws-empty-key",
+            "update_name": "set_priority",
+            "update_args": { "priority": priority },
+            "idempotency_key": "",
+            "id_reuse_policy": policy,
+            "wait_for_stage": "admitted"
+        })
+    };
+    let update_id = derive_uws_update_id("");
+
+    let (status, first) = post_json(
+        &app,
+        "/workflows/iface_wf/update-with-start",
+        keyed(1, "allow_duplicate"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["update_id"], json!(update_id.to_string()), "{first}");
+    let exec_id: ExecutionId = first["execution_id"]
+        .as_str()
+        .expect("an execution id")
+        .parse()
+        .expect("a valid execution id");
+
+    // A retry with other args answers the first admission and admits nothing.
+    let (status, retry) = post_json(
+        &app,
+        "/workflows/iface_wf/update-with-start",
+        keyed(2, "allow_duplicate"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["execution_id"], first["execution_id"], "{retry}");
+    assert_eq!(retry["update_id"], first["update_id"], "{retry}");
+    assert_eq!(retry["started_fresh"], json!(false), "{retry}");
+
+    // The replay comes before the reuse check.
+    let (status, rejected) = post_json(
+        &app,
+        "/workflows/iface_wf/update-with-start",
+        keyed(1, "reject_duplicate"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    assert_eq!(rejected["update_id"], first["update_id"], "{rejected}");
+
+    assert_eq!(count_update_admitted_events(&pool, exec_id).await, 1);
+}
+
 // AC5a: a FRESH keyed signal-with-start with a malformed payload (key never
 // seen) is still validated at the edge → 400. The probe misses, so the #610
 // schema gate runs as before.

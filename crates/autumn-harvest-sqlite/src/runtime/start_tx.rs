@@ -80,6 +80,10 @@ pub(super) enum StartMatrix {
     /// Signal-with-start replaces a terminal prior instead, so the signal can
     /// land.
     SignalWithStart,
+    /// Update-with-start replaces a terminal prior too, so the update can
+    /// land. A replace cancels with the reason of a plain start, as the
+    /// Postgres update-with-start does.
+    UpdateWithStart,
 }
 
 impl StartMatrix {
@@ -87,12 +91,14 @@ impl StartMatrix {
     /// cancels. Signal-with-start uses the Postgres text.
     const fn cancel_reason(self) -> &'static str {
         match self {
-            Self::Plain => "superseded by a TerminateIfRunning start (#1068)",
+            Self::Plain | Self::UpdateWithStart => {
+                "superseded by a TerminateIfRunning start (#1068)"
+            }
             Self::SignalWithStart => "terminated by signal-with-start",
         }
     }
 
-    /// Insert a fresh run of the key. Signal-with-start checks the input cap
+    /// Insert a fresh run of the key. A with-start call checks the input cap
     /// here, because an attach ignores the input. A plain start checks it
     /// before its transaction.
     fn insert_fresh(
@@ -103,7 +109,14 @@ impl StartMatrix {
         input: Value,
         fresh: FreshRun<'_>,
     ) -> SqliteResult<StartOutcome> {
-        if self == Self::SignalWithStart {
+        // An attach returns before this point, so only a new run meets the
+        // gate. A replace meets it after the seal of its prior. The caller
+        // then drops the transaction, so the prior stays live.
+        if fresh.gated {
+            let owner = fresh.admission.and_then(|policy| policy.owner);
+            super::admission::gate::check(conn, workflow_name, owner)?;
+        }
+        if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
                 || AdmissionPolicy::default().input_cap(),
                 AdmissionPolicy::input_cap,
@@ -149,6 +162,10 @@ pub(super) struct FreshRun<'a> {
     /// The admission options of the type. The new run gets its keys, its
     /// quota check and its input cap from them.
     pub(super) admission: Option<&'a AdmissionPolicy>,
+    /// `true` when an admission gate can refuse the run. A producer that
+    /// checks the gate itself, or that relays a start admitted before,
+    /// sets `false`.
+    pub(super) gated: bool,
 }
 
 /// The run of one schedule slot.
@@ -182,6 +199,7 @@ pub(super) fn start_slot(
         fields: RunFields::default(),
         input_check: None,
         admission,
+        gated: false,
     };
     match start_in_tx(
         conn,
@@ -237,6 +255,17 @@ pub(super) fn start_in_tx(
         // (issue #698).
         return matrix.insert_fresh(conn, workflow_name, None, input, fresh);
     };
+    // Issue #1977: a start with a tenant must not attach to, cancel, replace
+    // or seal a run of another tenant. The check runs before any write. A
+    // start with no tenant is trusted code, so it passes.
+    if let Some(tenant) = fresh.config.tenant.as_deref()
+        && store::other_tenant_holds_key(conn, workflow_name, id, tenant)?
+    {
+        return Err(SqliteError::TenantConflict {
+            workflow_name: workflow_name.to_string(),
+            workflow_id: id.to_string(),
+        });
+    }
     let Some((prior_exec, prior_state)) =
         store::find_active_execution_by_key(conn, workflow_name, id)?
     else {
@@ -252,7 +281,7 @@ pub(super) fn start_in_tx(
     // terminal too (issue #2021). The next drive ends it CANCELLED, so the
     // signal would never act. Postgres sets CANCELLED at once, so its matrix
     // replaces such a run.
-    let replace_terminal = matrix == StartMatrix::SignalWithStart
+    let replace_terminal = matrix != StartMatrix::Plain
         && (autumn_harvest::erase::is_terminal_state(&prior_state)
             || store::cancel_request(conn, prior_exec)?.is_some());
     match policy {

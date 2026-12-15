@@ -36,12 +36,14 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::context::SharedState;
 use autumn_harvest::info::{ActivityInfo, WorkflowInfo};
+use autumn_harvest::payload_orphans::OrphanSweepState;
 use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart,
+    Admission, AdmittedUpdate, PurgeCursor, PurgePolicy, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
+    UpdateWithStart, UpdateWithStartOutcome,
 };
 use autumn_web::fleet_layout::FleetDbKey;
 use serde_json::Value;
@@ -179,6 +181,10 @@ pub struct Registry {
     /// `HarvestBuilder::write_ledger` (issue #3073). Each driver passes it to
     /// its runtime, as the Postgres worker passes it to each attempt.
     pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The cost hold of the worker configuration, or of
+    /// `HarvestPlugin::cost_deferrable_activities` (autumn#1720). Each
+    /// driver shares it, so one signal holds every file.
+    pub cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
     /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
     /// itself, as on Postgres.
     pub max_workflow_pause_duration: Duration,
@@ -189,6 +195,25 @@ pub struct Registry {
     pub worker_id: String,
     /// `HarvestPlugin::retention`. Each driver runs it on its own file.
     pub retention: RetentionConfig,
+    /// The configuration that `GET /admin/config` reports. A test registry
+    /// has none, and the route then answers `503`.
+    pub effective_config: Option<Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
+    /// The payload codecs of the builder. Each runtime encodes with them on
+    /// append, and each reader decodes with them on replay, as on Postgres.
+    pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// The payload store of the builder, behind its offloader. The fan-out
+    /// result writer stores each result in it, as on Postgres.
+    pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The Harvest files that share the payload store. A fleet app sets it,
+    /// because each file of the fleet gets the same store.
+    pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
+    /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
+    /// file with it. `0` or less turns the sweep off, as on Postgres.
+    pub codec_rotation_batch_size: i64,
+    /// The engine metrics recorder. It is the scrape recorder of
+    /// `HarvestPlugin::with_metrics_scrape`, or else one that drops every
+    /// sample. Each driver records its runs, schedules and retention in it.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
 }
 
 impl Registry {
@@ -209,10 +234,17 @@ impl Registry {
             max_sessions: 0,
             worker_labels: std::collections::HashMap::new(),
             write_ledger: None,
+            cost_hold: None,
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
+            effective_config: None,
+            codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
+            payload_offloader: None,
+            payload_ref_scope: None,
+            codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
+            metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         }
     }
 }
@@ -239,12 +271,34 @@ pub struct Retention {
     status: Mutex<RetentionStatus>,
     /// The pass in progress, if any.
     pass: Mutex<Option<(Instant, RetentionTickResult)>>,
+    /// Where the next purge step starts, as the Postgres scan cursor of a
+    /// shard. A pass that reaches its end clears it.
+    cursor: Mutex<Option<PurgeCursor>>,
     /// Set by run-now. The driver takes it on its next turn.
     requested: AtomicBool,
+    /// Where the orphan sweep stopped, and whether it is off.
+    orphans: Mutex<OrphanSweepState>,
+    /// Whether this file runs the orphan sweep of the payload store.
+    sweeps_orphans: bool,
 }
 
 impl Retention {
     pub fn new(config: &RetentionConfig) -> Self {
+        Self::with_sweep(config, true)
+    }
+
+    /// The retention of a tenant file of a fleet app.
+    ///
+    /// Every file of the fleet shares one payload store, and the sweep lists
+    /// the whole store. The control file sweeps it for every file, so a
+    /// tenant file runs no sweep. One sweep per pass then reads each tenant
+    /// file once, not once for each tenant. A purge release of a tenant
+    /// still runs, with the check of every sharing file.
+    pub fn for_tenant(config: &RetentionConfig) -> Self {
+        Self::with_sweep(config, false)
+    }
+
+    fn with_sweep(config: &RetentionConfig, sweeps_orphans: bool) -> Self {
         Self {
             config: config.clone(),
             policy: purge_policy(config).map(|policy| policy.batch_limit(RETENTION_STEP_BATCHES)),
@@ -255,7 +309,10 @@ impl Retention {
                 per_shard: vec![RetentionTickResult::default()],
             }),
             pass: Mutex::new(None),
+            cursor: Mutex::new(None),
             requested: AtomicBool::new(false),
+            orphans: Mutex::new(OrphanSweepState::default()),
+            sweeps_orphans,
         }
     }
 
@@ -286,8 +343,32 @@ impl Retention {
     }
 
     /// Whether the driver runs a pass on its own.
-    const fn periodic(&self) -> bool {
+    ///
+    /// An orphan grace alone makes it periodic. So does a summary GC. The
+    /// Postgres loop runs each of them on each tick, with or without a
+    /// history age.
+    fn periodic(&self) -> bool {
         self.policy.is_some()
+            || (self.sweeps_orphans && self.config.payload_orphan_sweep_active())
+            || self.collects_summaries()
+    }
+
+    /// Whether a pass runs the summary GC. A dry run removes nothing, so it
+    /// runs no GC, as on Postgres. An unbounded summary age keeps each row.
+    fn collects_summaries(&self) -> bool {
+        self.config.summary_gc_active() && !self.config.dry_run
+    }
+
+    /// Remove the summaries past the summary age, as the Postgres loop does
+    /// once per tick. A failure is logged and changes no tick count, as on
+    /// Postgres. The runtime records the deletion counter.
+    fn collect_summaries(&self, runtime: &mut SqliteRuntime) {
+        let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
+            return;
+        };
+        if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
+            tracing::warn!(%error, "harvest-sqlite execution-summary GC failed");
+        }
     }
 
     /// Run one step of the pass. Returns `true` while more remains.
@@ -295,7 +376,17 @@ impl Retention {
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
     /// step only, so its count is a lower bound on a large backlog.
-    fn step(&self, runtime: &mut SqliteRuntime) -> bool {
+    /// The next dry pass starts where that step stopped, as the next Postgres
+    /// tick does.
+    ///
+    /// Each step starts where the step before stopped. Runs that an open
+    /// recorded fork reads can fill a whole step. A step that started at
+    /// the oldest run each time could then read them forever.
+    ///
+    /// Each step deletes the blobs that its purge released, as the Postgres
+    /// pass does after each delete. The last step of a pass then runs the
+    /// orphan sweep. `stop` ends the sweep between pages.
+    async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> bool {
         let (started, mut tick) = self
             .pass
             .lock()
@@ -312,11 +403,18 @@ impl Retention {
             });
         let more = match &self.policy {
             None => false,
-            Some(policy) => match runtime.purge_with(policy) {
-                Ok(report) => {
+            Some(policy) => match runtime.purge_with(&self.resumed(policy)) {
+                Ok(mut report) => {
+                    // A failed step keeps the cursor, as a failed Postgres
+                    // tick does.
+                    *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
+                        report.next_cursor.take();
+                    release(runtime, &report.released_blobs).await;
                     let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
                     tick.candidate_count = tick.candidate_count.saturating_add(removed);
                     tick.deleted_count = tick.deleted_count.saturating_add(removed);
+                    let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
+                    tick.summarized_count = tick.summarized_count.saturating_add(summarized);
                     for (workflow, count) in report.by_workflow {
                         *tick.deleted_by_workflow.entry(workflow).or_default() += count;
                     }
@@ -329,6 +427,10 @@ impl Retention {
                 }
             },
         };
+        if !more {
+            self.collect_summaries(runtime);
+            self.sweep_orphans(runtime, stop).await;
+        }
         tick.duration_ms = started.elapsed().as_millis();
         if more {
             *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
@@ -342,20 +444,99 @@ impl Retention {
     }
 }
 
+impl Retention {
+    /// `policy` from the cursor of the step before.
+    fn resumed(&self, policy: &PurgePolicy) -> PurgePolicy {
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        policy.clone().resume_from(cursor)
+    }
+
+    /// Record the last finished pass as the Postgres retention loop does.
+    ///
+    /// A failed pass records nothing. A dry run records its tick but no
+    /// deletion, because the deletion counter confirms real deletes only.
+    fn record(&self, runtime: &SqliteRuntime) {
+        let status = self.status();
+        let Some(tick) = status.per_shard.first() else {
+            return;
+        };
+        if tick.last_error.is_some() {
+            return;
+        }
+        let metrics = runtime.metrics();
+        #[allow(clippy::cast_precision_loss)] // a pass of 2^53 ms is not a real case
+        metrics.record_retention_tick(
+            0,
+            tick.candidate_count as u64,
+            tick.deleted_count as u64,
+            tick.duration_ms as f64 / 1000.0,
+        );
+        if !self.config.dry_run {
+            for (name, count) in &tick.deleted_by_workflow {
+                metrics.record_retention_deleted(name, *count);
+            }
+        }
+    }
+
+    /// Run one pass of the orphan sweep with the grace of the config.
+    ///
+    /// The state leaves its lock for the pass, so no guard lives across an
+    /// await. Only the driver task runs a step, so no other pass reads it.
+    async fn sweep_orphans(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) {
+        if !self.sweeps_orphans {
+            return;
+        }
+        let mut state =
+            std::mem::take(&mut *self.orphans.lock().unwrap_or_else(PoisonError::into_inner));
+        runtime
+            .run_orphan_sweep_pass(&self.config, &mut state, stop)
+            .await;
+        *self.orphans.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+}
+
+/// Delete the blobs that a purge step released from the store.
+///
+/// A failed read only leaks storage, as a failed delete does. The orphan
+/// sweep deletes those blobs later.
+async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
+    if blobs.is_empty() {
+        return;
+    }
+    if let Err(error) = runtime.release_blobs(blobs).await {
+        tracing::warn!(%error, "harvest-sqlite retention left its released blobs in the store");
+    }
+}
+
 /// The purge policy of `config`, or `None` when it sets no age.
 ///
-/// The ages are the Postgres ones: `max_age_secs` and the per-type
-/// `overrides`. The build refuses the fields that SQLite cannot honour.
+/// The ages are the Postgres ones: `max_age_secs`, the per-type `overrides`
+/// and the per-tenant `tenant_overrides`. A tenant age alone turns the purge
+/// on, as on Postgres. A summary policy demotes each purged run into a
+/// summary row.
 pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
-    if config.max_age_secs.is_none() && config.overrides.is_empty() {
+    if config.max_age_secs.is_none()
+        && config.overrides.is_empty()
+        && config.tenant_overrides.is_empty()
+    {
         return None;
     }
     let mut policy = PurgePolicy::new().dry_run(config.dry_run);
+    if let Some(summary) = config.summary {
+        policy = policy.summary(summary);
+    }
     if let Some(secs) = config.max_age_secs {
         policy = policy.max_age(Duration::from_secs(secs));
     }
     for (workflow, secs) in &config.overrides {
         policy = policy.override_age(workflow.clone(), Duration::from_secs(*secs));
+    }
+    for (tenant, secs) in &config.tenant_overrides {
+        policy = policy.tenant_age(tenant.clone(), Duration::from_secs(*secs));
     }
     Some(policy)
 }
@@ -375,6 +556,27 @@ pub struct SignalWithStartParams {
     pub signal_name: String,
     /// The signal payload.
     pub signal_payload: Value,
+    /// An optional idempotency key. An empty key is no key.
+    pub idempotency_key: Option<String>,
+}
+
+/// An owned update-with-start request. See [`UpdateWithStart`].
+#[derive(Debug, Clone)]
+pub struct UpdateWithStartParams {
+    /// The registered workflow type.
+    pub workflow_name: String,
+    /// The business id. It must not be blank.
+    pub workflow_id: String,
+    /// The input of a fresh run. An attach ignores it.
+    pub input: Value,
+    /// The reuse policy for a prior run of the key.
+    pub reuse_policy: autumn_harvest::WorkflowIdReusePolicy,
+    /// The update name.
+    pub update_name: String,
+    /// The update input.
+    pub update_input: Value,
+    /// The id that `UpdateAdmitted` records.
+    pub update_id: autumn_harvest::UpdateId,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<String>,
 }
@@ -521,6 +723,10 @@ pub enum Command {
         request: SignalWithStartParams,
         reply: oneshot::Sender<SqliteResult<Started<SignalWithStartOutcome>>>,
     },
+    UpdateWithStart {
+        request: UpdateWithStartParams,
+        reply: oneshot::Sender<SqliteResult<UpdateWithStartOutcome>>,
+    },
     Signal {
         exec: ExecutionId,
         name: String,
@@ -611,6 +817,9 @@ impl Driver {
                 path.display()
             )
         })?;
+        // The recorder goes in before the first drive, so that no start
+        // goes to the default recorder.
+        runtime.set_metrics(Arc::clone(&registry.metrics));
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             register(&mut runtime, registry);
         }))
@@ -620,9 +829,16 @@ impl Driver {
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
+        runtime.set_cost_hold(registry.cost_hold.clone());
         runtime.set_worker_id(registry.worker_id.clone());
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
+        runtime
+            .set_payload_codecs(registry.codecs.clone())
+            .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
+        runtime.set_payload_offloader(registry.payload_offloader.clone());
+        runtime.set_payload_ref_scope(registry.payload_ref_scope.clone());
+        runtime.set_codec_rotation_batch_size(registry.codec_rotation_batch_size);
         Ok(runtime)
     }
 
@@ -798,11 +1014,13 @@ async fn drive_loop(
     let mut last_error: Option<String> = None;
     let mut next_purge = retention.periodic().then(Instant::now);
     let mut purging = false;
+    let mut next_rotation = Instant::now();
     loop {
         if purging || next_purge.is_some_and(|at| Instant::now() >= at) || retention.take_request()
         {
-            purging = retention.step(runtime);
+            purging = retention.step(runtime, stop).await;
             if !purging {
+                retention.record(runtime);
                 next_purge = retention
                     .periodic()
                     .then(|| Instant::now() + retention.every);
@@ -822,6 +1040,10 @@ async fn drive_loop(
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
             }
+        }
+        if Instant::now() >= next_rotation {
+            rotate_codec_keys(runtime);
+            next_rotation = Instant::now() + tick;
         }
         let pass_started = jiff::Timestamp::now().as_millisecond();
         // A pass can move a healthy run while another run fails. The
@@ -880,6 +1102,18 @@ async fn drive_loop(
             },
             () = tokio::time::sleep(wait) => {}
         }
+    }
+}
+
+/// Run one batch of the codec re-encryption sweep, as the Postgres timeout
+/// scanner does on each of its ticks.
+///
+/// The batch runs on its own cadence, so a busy file still converges. With
+/// no keyed codec, the batch sends no statement. A failed batch logs a
+/// warning, and the next tick tries again from the stored cursor.
+fn rotate_codec_keys(runtime: &mut SqliteRuntime) {
+    if let Err(error) = runtime.sweep_codec_reencryption() {
+        tracing::warn!(error = %error, "harvest-sqlite codec re-encryption batch failed");
     }
 }
 
@@ -970,6 +1204,22 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                 Err(error) => Err(error),
             };
             let _ = reply.send(routed);
+        }
+        Command::UpdateWithStart { request, reply } => {
+            let outcome = runtime
+                .update_with_start(UpdateWithStart {
+                    workflow_name: &request.workflow_name,
+                    workflow_id: &request.workflow_id,
+                    input: request.input,
+                    reuse_policy: request.reuse_policy,
+                    update_name: &request.update_name,
+                    update_input: request.update_input,
+                    update_id: request.update_id,
+                    idempotency_key: request.idempotency_key.as_deref(),
+                    tenant: None,
+                })
+                .await;
+            let _ = reply.send(outcome);
         }
         Command::Run(job) => run_job(runtime, job),
         // `drive_loop` takes a shutdown and a settle before it calls
@@ -1137,6 +1387,7 @@ fn signal_with_start(
         signal_name: &request.signal_name,
         signal_payload: request.signal_payload,
         idempotency_key: request.idempotency_key.as_deref(),
+        tenant: None,
     })?;
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }
@@ -1475,6 +1726,229 @@ mod tests {
         );
     }
 
+    /// A store that lists, with blobs of a fixed age.
+    #[derive(Default)]
+    struct AgedStore {
+        blobs: std::sync::Mutex<std::collections::BTreeMap<String, jiff::Timestamp>>,
+    }
+
+    impl AgedStore {
+        fn add(&self, key: &str, age: Duration) {
+            let at = jiff::Timestamp::now() - jiff::SignedDuration::try_from(age).expect("age");
+            self.blobs.lock().expect("blobs").insert(key.to_owned(), at);
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.blobs.lock().expect("blobs").keys().cloned().collect()
+        }
+    }
+
+    impl autumn_harvest::payload_store::PayloadStore for AgedStore {
+        fn put(
+            &self,
+            bytes: &[u8],
+        ) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, String> {
+            let key = format!("blob-{}", bytes.len());
+            self.blobs
+                .lock()
+                .expect("blobs")
+                .insert(key.clone(), jiff::Timestamp::now());
+            Box::pin(async move { Ok(key) })
+        }
+
+        fn get(&self, key: &str) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, Vec<u8>> {
+            let key = key.to_owned();
+            Box::pin(async move {
+                Err(autumn_harvest::payload_store::PayloadStoreError(format!(
+                    "no bytes for {key}"
+                )))
+            })
+        }
+
+        fn delete(&self, key: &str) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, ()> {
+            self.blobs.lock().expect("blobs").remove(key);
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn list(
+            &self,
+            prefix: &str,
+            created_before: jiff::Timestamp,
+            _cursor: Option<&str>,
+        ) -> Option<
+            autumn_harvest::payload_store::PayloadStoreFuture<
+                '_,
+                autumn_harvest::payload_store::BlobPage,
+            >,
+        > {
+            let blobs = self
+                .blobs
+                .lock()
+                .expect("blobs")
+                .iter()
+                .filter(|(key, at)| key.starts_with(prefix) && **at < created_before)
+                .map(|(key, at)| autumn_harvest::payload_store::StoredBlob {
+                    key: key.clone(),
+                    created_at: *at,
+                })
+                .collect();
+            Some(Box::pin(async move {
+                Ok(autumn_harvest::payload_store::BlobPage { blobs, next: None })
+            }))
+        }
+    }
+
+    /// A registry whose builder has `store`.
+    fn with_store(store: &Arc<AgedStore>, retention: RetentionConfig) -> Registry {
+        let store: Arc<dyn autumn_harvest::payload_store::PayloadStore> = store.clone();
+        Registry {
+            retention,
+            payload_offloader: Some(Arc::new(
+                autumn_harvest::payload_store::PayloadOffloader::new(
+                    store,
+                    1024,
+                    Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                ),
+            )),
+            ..Registry::empty()
+        }
+    }
+
+    /// The open passes the payload store of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_payload_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        let registry = with_store(&store, RetentionConfig::default());
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert!(runtime.payload_offloader().is_some());
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert!(runtime.payload_offloader().is_none(), "the default is none");
+    }
+
+    /// A retention pass sweeps the orphaned blobs of the store, as the
+    /// Postgres retention loop does. The grace alone makes it periodic.
+    #[tokio::test]
+    async fn a_retention_pass_sweeps_orphaned_blobs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        store.add("old", Duration::from_secs(7200));
+        store.add("young", Duration::ZERO);
+        let config = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..RetentionConfig::default()
+        };
+        let registry = with_store(&store, config);
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::new(&registry.retention);
+        assert!(retention.periodic(), "the sweep runs on the interval");
+        assert!(
+            !retention
+                .step(&mut runtime, &CancellationToken::new())
+                .await,
+            "one step ends the pass"
+        );
+        assert_eq!(store.keys(), ["young"]);
+    }
+
+    /// Ends at once.
+    #[workflow]
+    async fn done(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        let _ = ctx;
+        Ok(n)
+    }
+
+    /// A completed run of `done` that an open recorded fork reads.
+    async fn pinned_run(runtime: &mut SqliteRuntime, n: i64) -> ExecutionId {
+        let source = runtime
+            .start_workflow("done", serde_json::json!(n))
+            .unwrap();
+        runtime.run_until_blocked(source).await.unwrap();
+        let request = autumn_harvest::fork_plan::WorkflowForkRequest {
+            reason: "what-if".to_owned(),
+            operator_id: "tester".to_owned(),
+            ..autumn_harvest::fork_plan::WorkflowForkRequest::default()
+        };
+        runtime.fork(source, request).unwrap();
+        source
+    }
+
+    /// Runs steps until a pass ends. Returns the number of steps.
+    async fn steps_of_one_pass(retention: &Retention, runtime: &mut SqliteRuntime) -> u32 {
+        let mut steps = 1;
+        while retention.step(runtime, &CancellationToken::new()).await {
+            steps += 1;
+            assert!(steps <= 4, "the pass ends past the pinned runs");
+        }
+        steps
+    }
+
+    /// More pinned runs than one step reads do not hold the driver in its
+    /// purge loop. Each step starts where the step before stopped.
+    #[tokio::test]
+    async fn a_retention_pass_moves_past_pinned_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![done_info()],
+            retention: RetentionConfig {
+                max_age_secs: Some(0),
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let mut retention = Retention::new(&registry.retention);
+        retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
+        let total = i64::from(autumn_harvest_sqlite::PURGE_BATCH) + 1;
+        for n in 0..total {
+            pinned_run(&mut runtime, n).await;
+        }
+        let free = runtime
+            .start_workflow("done", serde_json::json!(-1))
+            .unwrap();
+        runtime.run_until_blocked(free).await.unwrap();
+
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 1);
+        assert!(matches!(
+            runtime.describe(free),
+            Err(SqliteError::ExecutionNotFound(_))
+        ));
+
+        // Only pinned runs are left. A new pass still ends.
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 0);
+    }
+
+    /// A tenant file of a fleet app runs no orphan sweep. The control file
+    /// sweeps the shared store for every file, so an orphan grace alone does
+    /// not make a tenant pass periodic.
+    #[tokio::test]
+    async fn a_tenant_retention_runs_no_orphan_sweep() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        store.add("old", Duration::from_secs(7200));
+        let config = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..RetentionConfig::default()
+        };
+        let registry = with_store(&store, config);
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::for_tenant(&registry.retention);
+        assert!(!retention.periodic(), "a grace alone starts no tenant pass");
+        assert!(
+            !retention
+                .step(&mut runtime, &CancellationToken::new())
+                .await
+        );
+        assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
+    }
+
     /// Each open of one registry hosts its sessions under one worker id.
     /// So a reopen in the same process keeps each live session.
     #[test]
@@ -1673,6 +2147,109 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        driver.shutdown().await;
+    }
+
+    /// The codecs of a driver: AES-256-GCM keys `k1` and `k2`, `k1` active.
+    fn two_key_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+        let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        for (key_id, byte) in [("k1", 0x11), ("k2", 0x22)] {
+            let key = DataKey::from_bytes(&[byte; 32]).expect("key");
+            AeadCodec::new(key_id, &key)
+                .expect("codec")
+                .register_with(&codecs)
+                .expect("register");
+        }
+        codecs.set_active_key("k1").expect("activate k1");
+        codecs
+    }
+
+    /// The key id of the stored `WorkflowStarted` input of `exec`.
+    fn stored_input_key_id(path: &std::path::Path, exec: autumn_harvest::ExecutionId) -> String {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        let text: String = conn
+            .query_row(
+                "SELECT event_json FROM harvest_events WHERE exec_id = ?1 AND seq = 0",
+                [exec.to_string()],
+                |row| row.get(0),
+            )
+            .expect("the started event");
+        let event: serde_json::Value = serde_json::from_str(&text).expect("json");
+        autumn_harvest::payload_codec::codec_envelope_key_id(&event["data"]["input"])
+            .expect("an envelope")
+            .to_owned()
+    }
+
+    /// Start a `parked` run on `driver` and return its id.
+    async fn start_parked(driver: &Driver) -> autumn_harvest::ExecutionId {
+        let (reply, started) = oneshot::channel();
+        driver
+            .sender
+            .send(Command::Start {
+                workflow_name: "parked".to_owned(),
+                input: serde_json::json!(7),
+                options: StartOptions::new(),
+                reply,
+            })
+            .await
+            .expect("send");
+        started
+            .await
+            .expect("reply")
+            .expect("start")
+            .outcome
+            .exec_id
+    }
+
+    /// The driver runs the codec re-encryption sweep on its tick, as the
+    /// Postgres timeout scanner does. A flip of the active key moves each
+    /// stored envelope onto the new key with no admin call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_driver_sweeps_stored_envelopes_onto_the_active_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let codecs = two_key_codecs();
+        let registry = Registry {
+            workflows: vec![parked_info()],
+            codecs: codecs.clone(),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let exec = start_parked(&driver).await;
+        assert_eq!(stored_input_key_id(&path, exec), "k1");
+
+        codecs.set_active_key("k2").expect("flip");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stored_input_key_id(&path, exec) != "k2" {
+            assert!(Instant::now() < deadline, "the driver did not sweep");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        driver.shutdown().await;
+    }
+
+    /// A batch size of `0` turns the sweep of the driver off, as on Postgres.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_batch_size_turns_the_driver_sweep_off() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let codecs = two_key_codecs();
+        let registry = Registry {
+            workflows: vec![parked_info()],
+            codecs: codecs.clone(),
+            codec_rotation_batch_size: 0,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let exec = start_parked(&driver).await;
+
+        codecs.set_active_key("k2").expect("flip");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(stored_input_key_id(&path, exec), "k1");
         driver.shutdown().await;
     }
 

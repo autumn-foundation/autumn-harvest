@@ -371,8 +371,15 @@ pub struct HarvestApiState {
     /// the Postgres start path.
     #[cfg(feature = "sqlite")]
     sqlite_backend: Arc<SqliteBackendSlot>,
-    /// Set on a SQLite app, whose store keeps no run tenant.
-    no_run_tenants: Arc<std::sync::atomic::AtomicBool>,
+    /// The run tenant reader of a SQLite app. The tenant binding layer
+    /// reads the run tenant through it, not through the storage pool.
+    #[cfg(feature = "sqlite")]
+    sqlite_run_tenants: Arc<std::sync::OnceLock<crate::sqlite::RunTenants>>,
+    /// The sampling policy store of a SQLite app, on the control Harvest
+    /// file. The sampling policy routes read it, not the storage pool.
+    #[cfg(feature = "sqlite")]
+    sqlite_sampling_store:
+        Arc<std::sync::OnceLock<Arc<autumn_harvest_agent::sampling::SqliteSamplingPolicyStore>>>,
 }
 
 /// The SQLite handle of a [`HarvestApiState`].
@@ -451,7 +458,10 @@ impl Default for HarvestApiState {
             sqlite_auth_store: Arc::new(Mutex::new(None)),
             #[cfg(feature = "sqlite")]
             sqlite_backend: Arc::default(),
-            no_run_tenants: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "sqlite")]
+            sqlite_run_tenants: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            sqlite_sampling_store: Arc::default(),
         }
     }
 }
@@ -1376,25 +1386,34 @@ impl HarvestApiState {
         }))
     }
 
-    /// Mark a store that keeps no run tenant, as on SQLite.
-    ///
-    /// The tenant binding layer then refuses each verified tenant. It cannot
-    /// prove which runs that tenant owns.
+    /// Install the run tenant reader of a SQLite app (issue #1977).
     #[cfg(feature = "sqlite")]
-    pub(crate) fn set_no_run_tenants(&self) {
-        std::sync::atomic::AtomicBool::store(
-            &self.no_run_tenants,
-            true,
-            std::sync::atomic::Ordering::Release,
-        );
+    pub(crate) fn install_sqlite_run_tenants(&self, reader: crate::sqlite::RunTenants) {
+        let _ = self.sqlite_run_tenants.set(reader);
     }
 
-    /// Whether the store keeps a tenant on each run.
-    pub(crate) fn stores_run_tenants(&self) -> bool {
-        !std::sync::atomic::AtomicBool::load(
-            &self.no_run_tenants,
-            std::sync::atomic::Ordering::Acquire,
-        )
+    /// The run tenant reader of a SQLite app, or `None` on Postgres.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_run_tenants(&self) -> Option<&crate::sqlite::RunTenants> {
+        self.sqlite_run_tenants.get()
+    }
+
+    /// Install the sampling policy store of a SQLite app.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn install_sqlite_sampling_store(
+        &self,
+        store: Arc<autumn_harvest_agent::sampling::SqliteSamplingPolicyStore>,
+    ) {
+        let _ = self.sqlite_sampling_store.set(store);
+    }
+
+    /// The sampling policy store of a SQLite app, or `None` on Postgres and
+    /// before startup.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_sampling_store(
+        &self,
+    ) -> Option<Arc<autumn_harvest_agent::sampling::SqliteSamplingPolicyStore>> {
+        self.sqlite_sampling_store.get().cloned()
     }
 
     pub(crate) fn storage_pool(&self) -> HarvestResult<HarvestDbPool> {

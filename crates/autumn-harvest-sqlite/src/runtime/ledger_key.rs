@@ -1,8 +1,7 @@
 //! The destruction of a write ledger digest key (issue #3075).
 //!
-//! Postgres erasure destroys the key of each erased execution. This backend
-//! has no erase yet (#2945). So the runtime gives the same operation on its
-//! own, and the later erase calls it for each execution that it erases.
+//! Erasure destroys the key of each erased execution, on both backends. The
+//! runtime also gives the same operation on its own, for one execution.
 
 use autumn_harvest::types::ExecutionId;
 

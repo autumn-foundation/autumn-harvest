@@ -16,6 +16,7 @@
 //! point, so both backends accept the same points.
 
 use autumn_harvest::event::ForkEffects;
+use autumn_harvest::fork_plan::WorkflowForkError;
 use autumn_harvest::reset_plan::{
     ResetPlan, ResetPoint, ResetResult, ResetSignalReapplyPolicy, ResetSkipReason,
     WorkflowResetError, WorkflowResetRequest, batch_skip_reason, resolve_reset_point,
@@ -29,10 +30,8 @@ use crate::reset::{self as stored, ResetSource};
 use crate::{composition, history_cap, queue, store};
 
 use super::SqliteRuntime;
+use super::fork::{is_fork, lineage_refusal};
 use super::run_rows::successor_config;
-
-/// The most fork ancestors that a reset reads, as on Postgres.
-const MAX_FORK_LINEAGE: usize = 64;
 
 /// The states that a reset seals without the terminal opt-in.
 const LIVE_STATES: &[&str] = &["RUNNING", "PAUSED"];
@@ -81,70 +80,27 @@ fn gate_source(
     Ok(())
 }
 
-/// Whether a row with `start_source` is a fork. A reset of a fork keeps the
-/// `fork` provenance, so it stays a fork.
-fn is_fork(start_source: Option<&str>) -> bool {
-    start_source == Some(StartSource::Fork.as_str())
-}
-
-/// Refuse a fork whose lineage reaches an erased run, or cannot be walked.
+/// Refuse a reset whose fork lineage reaches an erased run, or cannot be
+/// walked.
 ///
-/// The walk follows `start_source_ref` while the row is a fork. A missing or
-/// malformed link, or a lineage past [`MAX_FORK_LINEAGE`] links, cannot
-/// prove the lineage clean. So the walk fails closed, as on Postgres. The
-/// texts of the refusals are the Postgres texts.
+/// [`lineage_refusal`] walks the lineage, as a fork does. The texts of the
+/// refusals are the Postgres texts.
 fn check_fork_lineage(
     conn: &rusqlite::Connection,
     exec: ExecutionId,
     source: &ResetSource,
 ) -> SqliteResult<()> {
-    let lineage = |reason: String| {
-        SqliteError::Reset(WorkflowResetError::ForkLineage {
-            exec_id: exec,
-            reason,
-        })
-    };
-    let malformed = |child: ExecutionId| {
-        lineage(format!(
-            "the fork lineage of workflow execution {child} has a malformed source reference, \
-             so its erasure cannot be ruled out"
-        ))
-    };
-    let mut current = (
-        is_fork(source.start_source.as_deref()),
-        source.start_source_ref.clone(),
-    );
-    let mut child = exec;
-    for _ in 0..MAX_FORK_LINEAGE {
-        let (true, reference) = current else {
-            return Ok(());
-        };
-        let Some(parent) = reference.and_then(|r| r.parse::<ExecutionId>().ok()) else {
-            return Err(malformed(child));
-        };
-        let Some((input, start_source, start_source_ref)) =
-            stored::lineage_link(conn, &parent.to_string())?
-        else {
-            return Err(lineage(format!(
-                "fork lineage ancestor {parent} no longer exists on this shard, so its erasure \
-                 cannot be ruled out"
-            )));
-        };
-        if autumn_harvest::erase::execution_input_is_erased(&input) {
-            return Err(SqliteError::Reset(WorkflowResetError::ErasedSource {
-                exec_id: parent,
-            }));
+    match lineage_refusal(conn, exec, source)? {
+        None => Ok(()),
+        Some(WorkflowForkError::ErasedSource { exec_id }) => {
+            Err(SqliteError::Reset(WorkflowResetError::ErasedSource {
+                exec_id,
+            }))
         }
-        child = parent;
-        current = (is_fork(start_source.as_deref()), start_source_ref);
-    }
-    match current {
-        (true, Some(_)) => Err(lineage(format!(
-            "the fork lineage is deeper than {MAX_FORK_LINEAGE} links, so no erased ancestor \
-             can be ruled out"
-        ))),
-        (true, None) => Err(malformed(child)),
-        (false, _) => Ok(()),
+        Some(refusal) => Err(SqliteError::Reset(WorkflowResetError::ForkLineage {
+            exec_id: exec,
+            reason: refusal.to_string(),
+        })),
     }
 }
 
@@ -276,6 +232,11 @@ impl SqliteRuntime {
         )?;
         let recorded_at = jiff::Timestamp::now().as_microsecond();
         stored::copy_prefix(&tx, exec, new_exec, reset_to, recorded_at)?;
+        // The new run takes its own reference to each stored result that it
+        // copies, as the Postgres reset does. Retention of the sealed source
+        // then keeps those blobs.
+        let carried = events.get(..plan.events_carried_over).unwrap_or(&events);
+        crate::payload_refs::share_named_refs(&tx, exec, new_exec, carried, now.as_millisecond())?;
         store::append_event(
             &tx,
             new_exec,
@@ -288,11 +249,14 @@ impl SqliteRuntime {
         )?;
         if fork {
             append_fork_tail(&tx, exec, new_exec, &request, &rows, &events)?;
-            let (_, bytes) = store::load_history_sized(&tx, new_exec)?;
-            let count = u64::try_from(store::next_seq(&tx, new_exec)?).unwrap_or(u64::MAX);
-            if let Some(refusal) =
-                cap_refusal(self.history_policy, count, bytes, &source.workflow_name)
-            {
+            let mark = store::stored_mark(&tx, new_exec)?;
+            let count = u64::try_from(mark.next_seq).unwrap_or(u64::MAX);
+            if let Some(refusal) = cap_refusal(
+                self.history_policy,
+                count,
+                mark.bytes,
+                &source.workflow_name,
+            ) {
                 return Err(SqliteError::Reset(refusal));
             }
         }
@@ -397,10 +361,8 @@ fn check_reset(
         refuse_held_mutex(conn, exec)?;
     }
     let rows = stored::event_rows(conn, exec)?;
-    let events = rows
-        .iter()
-        .map(|(_, json)| serde_json::from_str(json))
-        .collect::<Result<Vec<WorkflowEvent>, _>>()?;
+    // The decoded history, as the Postgres reset reads it.
+    let events = store::load_history(conn, exec)?;
     if let Some(point) = request.reset_point.clone() {
         let resolved = resolve_reset_point(&events, &point)
             .map_err(|reason| SqliteError::Reset(skip_reason_to_error(exec, reason)))?;
@@ -498,10 +460,7 @@ pub(super) fn resolve_batch_one(
         Err(SqliteError::Reset(refusal)) => return Ok(Err(batch_skip_reason(&refusal))),
         Err(error) => return Err(error),
     }
-    let events = stored::event_rows(conn, exec)?
-        .iter()
-        .map(|(_, json)| serde_json::from_str(json))
-        .collect::<Result<Vec<WorkflowEvent>, _>>()?;
+    let events = store::load_history(conn, exec)?;
     let resolved = match resolve_reset_point(&events, point) {
         Ok(resolved) => resolved,
         Err(reason) => return Ok(Err(reason)),
