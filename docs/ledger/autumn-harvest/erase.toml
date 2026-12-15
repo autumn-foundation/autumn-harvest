@@ -63,3 +63,10 @@ kind = ["write"]
 tables = ["harvest_signals", "harvest_workflow_executions"]
 measured = "docs/performance-signals-exec-index.md"
 plan = "docs/ledger/plans/autumn-harvest/erase.md"
+
+["db::scrub_task_rows"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"

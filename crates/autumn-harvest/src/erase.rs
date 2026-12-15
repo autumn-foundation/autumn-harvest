@@ -52,6 +52,10 @@
 //!   expand to every dead-lettered activity/task for the execution.
 //! - The `harvest_entity_state.snapshot` row that the execution wrote last
 //!   (issue #2259). It copies the payload of an entity snapshot event.
+//! - The `input` and `heartbeat_details` of each `harvest_task_queue` row of
+//!   the execution and of each erased child. A NULL checkpoint stays NULL.
+//!   The terminal-task sweep deletes these rows later, and never when that
+//!   sweep is off.
 //!
 //! Non-terminal child executions are skipped and reported in
 //! [`EraseOutcome::skipped_children`]; they must be erased separately once
@@ -1561,6 +1565,37 @@ mod db {
         Ok((completion_deliveries_scrubbed, dead_letters_scrubbed))
     }
 
+    /// Tombstone the activity input and the heartbeat checkpoint of each task
+    /// row of `exec_id`. Returns the number of rows that changed.
+    ///
+    /// A task row keeps both columns after the run ends. The terminal-task
+    /// sweep deletes the row later, and never when that sweep is off. So the
+    /// erasure tombstones both columns in its own transaction. A NULL
+    /// checkpoint stays NULL. The error text of the task stays, as it does on
+    /// the execution row.
+    ///
+    /// The last filter skips a row that holds the tombstone already. So a
+    /// second erasure writes no row. The keyed index of `workflow_exec_id`
+    /// serves the update, and the run is terminal, so no claim waits on it.
+    async fn scrub_task_rows(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<usize> {
+        diesel::sql_query(
+            "UPDATE harvest_task_queue \
+             SET input = $2, \
+                 heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE $2 END \
+             WHERE workflow_exec_id = $1 \
+               AND (input IS DISTINCT FROM $2 \
+                    OR (heartbeat_details IS NOT NULL AND heartbeat_details IS DISTINCT FROM $2))",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Jsonb, _>(erasure_tombstone())
+        .execute(conn)
+        .await
+        .map_err(database_error)
+    }
+
     /// The failures of each erasure hook on the node `exec_id`, as erase
     /// failures of that node (issue #3047).
     async fn hook_failures(
@@ -1578,8 +1613,8 @@ mod db {
     }
 
     /// Scrub a single execution node's own data (events, row columns, signals,
-    /// completion deliveries, CALLBACK dead letters) and cascade to its
-    /// children. Does NOT check the terminal/hold gate — the caller
+    /// task rows, completion deliveries, CALLBACK dead letters) and cascade to
+    /// its children. Does NOT check the terminal/hold gate — the caller
     /// (`erase_top_level` for the top node, `cascade_children` for a child) has
     /// already gated. `summary_scrubbed` is left `false`; the caller sets it.
     async fn scrub_execution_node(
@@ -1615,6 +1650,7 @@ mod db {
         .execute(conn)
         .await
         .map_err(database_error)?;
+        scrub_task_rows(conn, exec_id).await?;
         // Issue #2258: send the owner of the run an evict wake after the
         // commit. Its disk cache then purges any copy that a missed purge left.
         crate::notify::notify_owner(conn, exec_id.as_uuid(), true).await?;

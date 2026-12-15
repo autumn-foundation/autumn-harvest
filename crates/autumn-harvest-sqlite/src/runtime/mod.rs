@@ -191,9 +191,6 @@ pub struct SqliteRuntime {
     /// The metrics recorder of workflow code (issue #3009). The default
     /// drops every sample.
     metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
-    /// The runs whose start the metrics counted, while their history holds
-    /// only `WorkflowStarted`. See `record_first_cycle`.
-    counted_starts: HashSet<ExecutionId>,
     /// The worker id that hosts the sessions of this runtime. The open
     /// sets a random one.
     worker_id: String,

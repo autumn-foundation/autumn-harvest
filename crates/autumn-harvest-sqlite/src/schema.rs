@@ -227,8 +227,12 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     sla_breached INTEGER NOT NULL DEFAULT 0, -- 1 once a drive pass saw the run
                                            -- pass its SLA deadline. Each run
                                            -- breaches at most once.
-    sla_breached_at INTEGER                -- the time of the breach scan in epoch
+    sla_breached_at INTEGER,               -- the time of the breach scan in epoch
                                            -- microseconds. NULL = no breach.
+    start_pending INTEGER NOT NULL DEFAULT 0 -- 1 until the start metric of the
+                                           -- run is recorded. Each start writes 1.
+                                           -- The first cycle sets it to 0, so a
+                                           -- reopen does not count the run again.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1051,6 +1055,9 @@ use crate::error::SqliteResult;
 ///   `sla_breached` and `sla_breached_at`. Each is nullable or defaults to
 ///   0, so an old row has no SLA and no breach. The partial index of the
 ///   breach scan is built here, after the columns.
+/// - **start marker** — `harvest_executions.start_pending`. It defaults to
+///   0, so an open run of an older file records no second start. A run that
+///   was open and never driven at the upgrade records no start at all.
 ///
 /// # Errors
 ///
@@ -1152,6 +1159,14 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_schedule_origin_columns(conn)?;
     add_triage_hold_columns(conn)?;
     add_sla_columns(conn)?;
+    // The start marker of the start metric. An old row reads 0, so an open
+    // run of an older file records no second start.
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "start_pending",
+        "ALTER TABLE harvest_executions ADD COLUMN start_pending INTEGER NOT NULL DEFAULT 0",
+    )?;
     widen_ledger_model_check(conn)
 }
 

@@ -76,6 +76,9 @@ pub fn insert_execution(
 
 /// Insert a `RUNNING` row with the timeout and retry settings of `config`
 /// (issue #2029).
+///
+/// Each start path of a run reaches this insert, so it sets the start
+/// marker that [`take_start_pending`] reads.
 pub fn insert_execution_with_config(
     conn: &Connection,
     exec_id: ExecutionId,
@@ -87,8 +90,8 @@ pub fn insert_execution_with_config(
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
-           retry_of_exec_id, sla_ms, sla_deadline_at) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+           retry_of_exec_id, sla_ms, sla_deadline_at, start_pending) \
+         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -167,6 +170,8 @@ pub struct CycleRow {
     pub workflow_id: String,
     /// The parent run, if this run is a child (issue #2026).
     pub parent: Option<ExecutionId>,
+    /// Whether the start metric of the run is not recorded yet.
+    pub start_pending: bool,
 }
 
 /// Read the [`CycleRow`] of `exec_id`.
@@ -178,7 +183,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
              cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
-             sla_ms, sla_deadline_at \
+             sla_ms, sla_deadline_at, start_pending \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -201,12 +206,22 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                 r.get::<_, String>(11)?,
                 r.get::<_, String>(12)?,
                 r.get::<_, Option<String>>(13)?,
+                r.get::<_, bool>(16)?,
             ))
         })
         .optional()?
         .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
-    let (state, config, cancel_reason, cancel_from, input_json, workflow_name, workflow_id, parent) =
-        row;
+    let (
+        state,
+        config,
+        cancel_reason,
+        cancel_from,
+        input_json,
+        workflow_name,
+        workflow_id,
+        parent,
+        start_pending,
+    ) = row;
     let parent = parent
         .map(|id| {
             id.parse()
@@ -221,7 +236,28 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         workflow_name,
         workflow_id,
         parent,
+        start_pending,
     })
+}
+
+/// Clear the start marker of `exec_id`. Returns `true` when this call
+/// cleared it.
+///
+/// Only one call clears the marker of a run, so the start metric of the run
+/// is recorded once. A run of an older file has no marker and returns
+/// `false`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if the update fails.
+pub fn take_start_pending(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<bool> {
+    let changed = conn
+        .prepare_cached(
+            "UPDATE harvest_executions SET start_pending = 0 \
+             WHERE exec_id = ?1 AND start_pending = 1",
+        )?
+        .execute(params![exec_id.to_string()])?;
+    Ok(changed == 1)
 }
 
 /// The history length that a stored `cancel_from_seq` names.

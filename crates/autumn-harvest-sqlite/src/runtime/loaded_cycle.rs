@@ -92,7 +92,6 @@ impl SqliteRuntime {
             // A cancel, a terminate or a cascade can end a warm run outside
             // its own cycle. No drive reads its history again.
             self.history_cache.forget(exec);
-            self.counted_starts.remove(&exec);
             return match state.as_str() {
                 "COMPLETED" => Ok(RunState::Completed(
                     store::execution_output(&self.conn, exec)?.unwrap_or(Value::Null),
@@ -125,7 +124,7 @@ impl SqliteRuntime {
         let workflow_name = row.workflow_name.clone();
         let began = std::time::Instant::now();
         let result = self.drive_open_cycle(exec, now, failure_now, row).await;
-        self.record_cycle_end(exec, &workflow_name, began.elapsed(), &result);
+        self.record_cycle_end(&workflow_name, began.elapsed(), &result);
         result
     }
 
@@ -171,7 +170,7 @@ impl SqliteRuntime {
         // A cached event always came from a committed row, so the cache stays
         // right after a failed or a discarded cycle too.
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
-        self.record_first_cycle(exec, &row.workflow_name, loaded.events.len());
+        self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
         // The cycle sets the residence again only when its suspension
         // commits. Every other outcome keeps the history alone.
         let residence = loaded.residence.take();

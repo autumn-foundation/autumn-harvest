@@ -14,6 +14,7 @@ use autumn_harvest::canary::is_canary_workflow;
 use autumn_harvest::telemetry::{WorkflowStatus, emit_workflow_terminal};
 
 use crate::error::SqliteResult;
+use crate::store;
 
 use super::SqliteRuntime;
 use super::outcome::RunState;
@@ -37,27 +38,34 @@ const fn terminal_status(state: &RunState) -> Option<WorkflowStatus> {
 impl SqliteRuntime {
     /// Record `harvest.workflow.started` at the first cycle of a run.
     ///
-    /// The stored history of a run holds only its `WorkflowStarted` until a
-    /// cycle writes to it. A run that waits for a signal keeps that history
-    /// over many cycles. So the runtime keeps the runs that it counted, and
-    /// counts each one once. It forgets a run when its history grows or the
-    /// run ends.
+    /// Each start path writes the start marker on the run row. A fork, a
+    /// reset and an update-with-start write more than one event before the
+    /// first cycle. So the history length does not show a first cycle, and
+    /// the marker does.
     ///
-    /// Postgres counts the first dispatch of a run in the same way. A canary
-    /// probe counts nothing, as on Postgres.
+    /// The first cycle clears the marker in its own write, before the body
+    /// runs. So a cycle that rolls back, and a reopen of the file, do not
+    /// count the run again. Postgres commits the attempt of its first claim
+    /// before it records the start, for the same reason.
+    ///
+    /// A canary probe clears its marker and counts nothing, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write of the marker fails.
     pub(super) fn record_first_cycle(
-        &mut self,
+        &self,
         exec: ExecutionId,
         workflow_name: &str,
-        stored_events: usize,
-    ) {
-        if stored_events > 1 {
-            self.counted_starts.remove(&exec);
-            return;
-        }
-        if self.counted_starts.insert(exec) && !is_canary_workflow(workflow_name) {
+        start_pending: bool,
+    ) -> SqliteResult<()> {
+        if start_pending
+            && store::take_start_pending(&self.conn, exec)?
+            && !is_canary_workflow(workflow_name)
+        {
             self.metrics.record_workflow_started(workflow_name, QUEUE);
         }
+        Ok(())
     }
 
     /// Record the end of a run, when the cycle of an open run ends it.
@@ -67,8 +75,7 @@ impl SqliteRuntime {
     /// duration of each cycle. This runtime drives a waiting run on each
     /// pass, so it records only the cycle that ends the run.
     pub(super) fn record_cycle_end(
-        &mut self,
-        exec: ExecutionId,
+        &self,
         workflow_name: &str,
         elapsed: Duration,
         result: &SqliteResult<RunState>,
@@ -76,7 +83,6 @@ impl SqliteRuntime {
         let Some(status) = result.as_ref().ok().and_then(terminal_status) else {
             return;
         };
-        self.counted_starts.remove(&exec);
         if is_canary_workflow(workflow_name) {
             return;
         }
