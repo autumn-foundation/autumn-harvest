@@ -4,8 +4,8 @@
 //! Each test mirrors a Postgres test of `version_usage_integration.rs`,
 //! `retirement_check_integration.rs`, `workflow_reachability_integration.rs`
 //! or `replay_diagnosis_integration.rs`. The runs come from real workflows.
-//! A run that the backend cannot make, such as a run of an unregistered type
-//! or a run with an old history, is a copy of a real run in the file.
+//! The backend cannot make some runs, such as a run of an unregistered type.
+//! Such a run is a copy of a real run in the file.
 
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -29,8 +29,8 @@ async fn double(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
 /// Records version 1 of `pricing`, runs one activity, then waits for `go`.
 ///
 /// The activity keeps the marker off the end of the history at the wait.
-/// A marker that ends the history at a signal wait is recorded a second
-/// time on the next cycle, and the run never takes the signal.
+/// Without it, the marker ends the history at the signal wait. The next
+/// cycle then records the marker again, and the run never takes the signal.
 #[workflow]
 async fn checkout(ctx: &WorkflowContext, n: i64) -> Result<u32, String> {
     let version = ctx.version("pricing", 1, 1);
