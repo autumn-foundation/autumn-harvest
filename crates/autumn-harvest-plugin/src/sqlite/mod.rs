@@ -1651,10 +1651,10 @@ mod tests {
         assert!(!sqlite_scheduler(Some(false)));
     }
 
-    /// A run purge is honoured now (issue #2471). Only the fields with no
-    /// SQLite store are refused.
+    /// A run purge is honoured (issue #2471). The tenant overrides are
+    /// honoured too, because each SQLite run keeps its tenant (issue #1977).
     #[test]
-    fn a_run_purge_is_honoured_and_its_storeless_fields_are_refused() {
+    fn a_run_purge_and_its_tenant_overrides_are_honoured() {
         use autumn_harvest::retention::{RetentionConfig, SummaryPolicy};
         let config = RetentionConfig {
             max_age_secs: Some(60),
@@ -1681,15 +1681,12 @@ mod tests {
         let builder = HarvestBuilder::default().retention(summarized);
         assert_eq!(builder_refusals(&builder), []);
 
-        let storeless = RetentionConfig {
+        let tenanted = RetentionConfig {
             tenant_overrides: [("acme".to_owned(), 30)].into(),
             ..config
         };
-        let builder = HarvestBuilder::default().retention(storeless);
-        assert_eq!(
-            builder_refusals(&builder),
-            [("RetentionConfig::tenant_overrides", 2947)]
-        );
+        let builder = HarvestBuilder::default().retention(tenanted);
+        assert_eq!(builder_refusals(&builder), []);
     }
 
     /// The driver maps the Postgres ages and the dry run (issue #2471).
@@ -1724,5 +1721,16 @@ mod tests {
             ..RetentionConfig::default()
         };
         assert_eq!(driver::purge_policy(&only).unwrap().max_age, None);
+        // A tenant override alone turns retention on, as on Postgres.
+        let tenant_only = RetentionConfig {
+            tenant_overrides: [("acme".to_owned(), 45)].into(),
+            ..RetentionConfig::default()
+        };
+        let policy = driver::purge_policy(&tenant_only).expect("a tenant age is set");
+        assert_eq!(
+            policy.tenant_overrides.get("acme"),
+            Some(&Duration::from_secs(45))
+        );
+        assert_eq!(policy.max_age, None);
     }
 }

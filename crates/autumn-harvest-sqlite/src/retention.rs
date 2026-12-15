@@ -119,6 +119,9 @@ pub struct PurgePolicy {
     pub max_age: Option<Duration>,
     /// The age of each named workflow type.
     pub overrides: BTreeMap<String, Duration>,
+    /// The age of each run of a named tenant (issue #1977). It wins over a
+    /// type override and over `max_age`.
+    pub tenant_overrides: BTreeMap<String, Duration>,
     /// `true` counts the runs and removes none.
     pub dry_run: bool,
     /// The most batches of one call. `None` has no bound. A bound keeps one
@@ -149,6 +152,13 @@ impl PurgePolicy {
     #[must_use]
     pub fn override_age(mut self, workflow_name: impl Into<String>, age: Duration) -> Self {
         self.overrides.insert(workflow_name.into(), age);
+        self
+    }
+
+    /// Set the age of each run of the tenant `tenant`.
+    #[must_use]
+    pub fn tenant_age(mut self, tenant: impl Into<String>, age: Duration) -> Self {
+        self.tenant_overrides.insert(tenant.into(), age);
         self
     }
 
