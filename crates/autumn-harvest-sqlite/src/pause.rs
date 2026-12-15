@@ -180,10 +180,10 @@ pub fn shift_open_work(
 /// write.
 ///
 /// The terminal write stores `closed_at` first. The SLA deadline then moves
-/// by the span from the pause to the close, rounded up to the millisecond and
-/// bounded to 100 years, as a resume moves it. Without the move, the scan
-/// would read the paused time as a breach. Postgres does the same in cancel
-/// and terminate.
+/// by the span from the pause to the close. The span rounds up to the
+/// millisecond and stops at 100 years, as the span of a resume does. Without
+/// the move, the scan would read the paused time as a breach. Postgres does
+/// the same in cancel and terminate.
 pub fn clear(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions \

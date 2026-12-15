@@ -4,7 +4,7 @@
 ["enforce_breaches"]
 driver = "per_tick"
 backend = ["sqlite"]
-kind = ["write"]
+kind = ["read", "write"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/sla.md"
