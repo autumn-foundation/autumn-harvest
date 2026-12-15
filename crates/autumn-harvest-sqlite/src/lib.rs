@@ -1045,7 +1045,7 @@ pub use crate::llm_ledger::LlmLedgerRow;
 pub use crate::lock::FileWriterLock;
 pub use crate::operator::{
     BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingTask, PendingTimer, PendingWork,
-    TimedEvent,
+    QueueTaskCounts, TimedEvent,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

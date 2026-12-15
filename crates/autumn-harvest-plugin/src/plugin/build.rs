@@ -52,11 +52,6 @@ impl HarvestPlugin {
                 self.connector_coordinates_starts(),
             ),
             Check::new(
-                "HarvestPlugin::with_metrics_scrape",
-                2946,
-                self.metrics_scrape_set(),
-            ),
-            Check::new(
                 "HarvestPlugin::synthetic_canary",
                 2946,
                 self.canary_config.is_some(),
@@ -111,17 +106,6 @@ impl HarvestPlugin {
         false
     }
 
-    #[cfg(all(feature = "sqlite", feature = "metrics"))]
-    const fn metrics_scrape_set(&self) -> bool {
-        self.metrics_scrape_enabled
-    }
-
-    #[cfg(all(feature = "sqlite", not(feature = "metrics")))]
-    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
-    const fn metrics_scrape_set(&self) -> bool {
-        false
-    }
-
     /// Build on the SQLite backend (issue #2467).
     ///
     /// Each option that this backend cannot honour yet is collected with
@@ -161,7 +145,7 @@ impl HarvestPlugin {
             agent_overlay_store: _,
             cost_deferral: _,
             #[cfg(feature = "metrics")]
-                metrics_scrape_enabled: _,
+            metrics_scrape_enabled,
             #[cfg(feature = "webhooks")]
             webhook_triggers,
             #[cfg(feature = "connectors")]
@@ -217,6 +201,8 @@ impl HarvestPlugin {
                 connectors,
                 #[cfg(feature = "oidc")]
                 oidc,
+                #[cfg(feature = "metrics")]
+                metrics_scrape: metrics_scrape_enabled,
                 refused,
             },
         )

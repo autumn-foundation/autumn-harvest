@@ -1209,6 +1209,20 @@ a pass. An open run with an SLA that has not breached is due one
 millisecond after its deadline, so `next_wake_at` wakes a closed tenant for
 the scan. Postgres runs the same scan in its timeout sweeper.
 
+**Engine metrics.** `set_metrics` sets the recorder of the engine
+catalogue, as the Postgres worker records it. A run records
+`harvest.workflow.started` on its first drive, and its duration and
+terminal status when it ends. A canary run records neither. Each activity
+attempt records its duration and its attempt. Each new timer records
+`harvest.timer.started`. A schedule records each run that it creates, and
+each skip for a gate or a calendar. Each label `queue` is `default`. Set
+the recorder before the first drive, so that no start goes to the default
+recorder.
+
+Two records differ from Postgres. A run records its duration once, when it
+ends, and Postgres records one sample for each executor cycle. A run that
+has only its start event counts its start again after a restart.
+
 **Workflow retry.** `#[workflow(retry = ..)]` freezes the policy at start.
 A run that returns a retryable error ends `FAILED`. The same transaction then
 starts a retry with the same input and the next attempt, and appends
@@ -2405,7 +2419,7 @@ implementation does not ship. The silent gaps follow the list.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
-- The observability options: #2946.
+- The synthetic canary, its routes and the summary tier: #2946.
 - Tenants, workflow audit rows and the agent options: #2947.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.

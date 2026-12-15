@@ -92,6 +92,7 @@ impl SqliteRuntime {
             // A cancel, a terminate or a cascade can end a warm run outside
             // its own cycle. No drive reads its history again.
             self.history_cache.forget(exec);
+            self.counted_starts.remove(&exec);
             return match state.as_str() {
                 "COMPLETED" => Ok(RunState::Completed(
                     store::execution_output(&self.conn, exec)?.unwrap_or(Value::Null),
@@ -121,7 +122,24 @@ impl SqliteRuntime {
                 ))),
             };
         }
+        let workflow_name = row.workflow_name.clone();
+        let began = std::time::Instant::now();
+        let result = self.drive_open_cycle(exec, now, failure_now, row).await;
+        self.record_cycle_end(exec, &workflow_name, began.elapsed(), &result);
+        result
+    }
 
+    /// The cycle of a run that was not terminal when the cycle began.
+    ///
+    /// A terminal result here is the end of the run, so the caller records
+    /// its catalogue metrics.
+    async fn drive_open_cycle(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+        row: store::CycleRow,
+    ) -> SqliteResult<RunState> {
         // A drive dropped mid-body leaves its task `RUNNING` (issue #2024).
         // Nothing else owns it now, so hand it back to the claim. A seal below
         // then deletes it as a pending task.
@@ -153,6 +171,7 @@ impl SqliteRuntime {
         // A cached event always came from a committed row, so the cache stays
         // right after a failed or a discarded cycle too.
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        self.record_first_cycle(exec, &row.workflow_name, loaded.events.len());
         // The cycle sets the residence again only when its suspension
         // commits. Every other outcome keeps the history alone.
         let residence = loaded.residence.take();
@@ -702,6 +721,7 @@ impl SqliteRuntime {
                 // Clones of the store and the codecs, for the same reason.
                 let offloader = self.payload_offloader.clone();
                 let codecs = self.payload_codecs.clone();
+                let metrics = std::sync::Arc::clone(&self.metrics);
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -720,6 +740,7 @@ impl SqliteRuntime {
                         offloader,
                         codecs: &codecs,
                     }),
+                    metrics: metrics.as_ref(),
                 };
                 let mut kept = None;
                 let parking = Parking {

@@ -326,3 +326,19 @@ Postgres purge and the SQLite release share one release rule,
 `a_purge_release_keeps_a_key_that_another_shard_references` and
 `a_failed_shard_check_releases_no_blob_of_a_purge` in
 `payload_orphan_sweep_tests`, and the two `payload_orphans` unit tests.
+
+**Engine metrics, the metrics scrape and `GET /admin/metrics` on SQLite
+(issue #2946).** The SQLite runtime records the engine catalogue on its
+metrics recorder, as Postgres does. A run records its start once, its
+duration and its terminal status. Each activity attempt, each timer, each
+schedule run and each retention pass records too. The plugin used to drop
+every engine sample. Now `HarvestPlugin::with_metrics_scrape()` works on
+SQLite, and `/actuator/prometheus` renders the samples of the driver. The
+scrape recorder now also renders `harvest_workflow_sla_breached_total` on
+both backends. `GET /admin/metrics` serves the four queue gauges with the
+Postgres formatter. Describe returns `sla`, `sla_deadline_at`,
+`sla_breached` and `sla_breached_at`, and the list takes
+`?sla_breached=true`. A new partial index holds the live tasks of each
+queue, so a scrape never reads the finished tasks. Tests: `engine_metrics`
+in the SQLite suite, and `observability_parity` in the SQLite plugin
+suite.

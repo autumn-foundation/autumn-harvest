@@ -197,6 +197,9 @@ pub async fn drain_ready(
         let max_attempts = resolved_max_attempts(&task, spec);
 
         let body = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
+        if !body.silent {
+            record_attempt(owner.metrics, &task.name, body.elapsed, &body.result);
+        }
         // A silent attempt times out with `Heartbeat`, as on Postgres. That
         // timeout retries per the retry policy. See
         // [`finalize_heartbeat_timeout`].
@@ -306,6 +309,28 @@ pub async fn drain_ready(
     }
 
     Ok(produced)
+}
+
+/// Record the duration and the outcome of one attempt that returned.
+///
+/// The Postgres worker records both for each attempt whose handler
+/// returns, before it reads the result. An attempt that breaks its
+/// heartbeat timeout returns nothing, so it records neither.
+fn record_attempt(
+    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
+    activity_name: &str,
+    elapsed: std::time::Duration,
+    result: &Result<Value, String>,
+) {
+    use autumn_harvest::telemetry::ActivityStatus;
+    let status = if result.is_ok() {
+        ActivityStatus::Completed
+    } else {
+        ActivityStatus::Failed
+    };
+    let queue = crate::runtime::METRICS_QUEUE;
+    metrics.record_activity_completed(activity_name, queue, elapsed.as_secs_f64(), status);
+    metrics.record_activity_attempt(activity_name, queue, status);
 }
 
 /// How the commit of a claim reaches the disk.
@@ -604,6 +629,9 @@ pub struct RunOwner<'a> {
     pub breakers: &'a CircuitBreakerRegistry,
     /// The payload store of the fan-out result writer. `None` has no store.
     pub result_store: Option<ResultStore<'a>>,
+    /// The recorder of the catalogue metrics. Each attempt records its
+    /// duration and its outcome on it.
+    pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
 }
 
 /// The payload store and the codecs of the fan-out result writer.
@@ -2793,6 +2821,7 @@ mod tests {
             labels: &TEST_LABELS,
             breakers: &TEST_BREAKERS,
             result_store: None,
+            metrics: &autumn_harvest::telemetry::NoOpMetrics,
         }
     }
 

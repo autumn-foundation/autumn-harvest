@@ -2347,6 +2347,12 @@ jobs:
         run: "cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib -- sqlite:: sqlite_split_tests state::tests"
       - name: SQLite plugin end-to-end suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin
+      # The metrics scrape tests need the `metrics` feature, which the
+      # suite above leaves off.
+      - name: SQLite plugin metrics scrape tests
+        run: cargo test -p autumn-harvest-plugin --features sqlite,metrics --test sqlite_plugin -- observability_parity
+      - name: Clippy autumn-harvest-plugin (sqlite and metrics features)
+        run: cargo clippy -p autumn-harvest-plugin --features sqlite,metrics --lib --test sqlite_plugin -- -D warnings
       # Per-tenant Harvest in a SQLite fleet (issue #2472). No Docker.
       - name: SQLite plugin fleet suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin_fleet

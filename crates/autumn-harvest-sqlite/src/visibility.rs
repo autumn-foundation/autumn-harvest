@@ -31,7 +31,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 17] = [
+const OPTIONAL_COLUMNS: [&str; 21] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -49,11 +49,15 @@ const OPTIONAL_COLUMNS: [&str; 17] = [
     "legal_hold_until",
     "legal_hold_reason",
     "legal_hold_actor",
+    "sla_ms",
+    "sla_deadline_at",
+    "sla_breached",
+    "sla_breached_at",
 ];
 
 /// The columns that a describe reads after the columns of a summary, in
 /// the order that `description` reads them.
-const PAYLOAD_COLUMNS: [&str; 12] = [
+const PAYLOAD_COLUMNS: [&str; 16] = [
     "input_json",
     "output_json",
     "error",
@@ -66,6 +70,10 @@ const PAYLOAD_COLUMNS: [&str; 12] = [
     "legal_hold_until",
     "legal_hold_reason",
     "legal_hold_actor",
+    "sla_ms",
+    "sla_deadline_at",
+    "sla_breached",
+    "sla_breached_at",
 ];
 
 /// One stored field, read without failing its row.
@@ -158,6 +166,8 @@ pub struct ExecutionFilter {
     pub severity: Option<String>,
     /// Only runs under a legal hold that is active at this time.
     pub legal_hold_at: Option<Timestamp>,
+    /// Only runs that breached their SLA. `false` matches every run.
+    pub sla_breached: bool,
     /// Only rows before this cursor. `None` reads from the newest row.
     pub before: Option<ListCursor>,
     /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
@@ -249,6 +259,14 @@ impl ExecutionFilter {
         self
     }
 
+    /// Only runs that breached their SLA, as the Postgres list filter
+    /// `sla_breached=true` keeps them.
+    #[must_use]
+    pub const fn sla_breached(mut self) -> Self {
+        self.sla_breached = true;
+        self
+    }
+
     /// Only rows before `cursor`.
     #[must_use]
     pub const fn before(mut self, cursor: ListCursor) -> Self {
@@ -327,6 +345,14 @@ pub struct ExecutionDescription {
     pub legal_hold_reason: Stored<String>,
     /// Who placed the legal hold.
     pub legal_hold_actor: Stored<String>,
+    /// The soft SLA budget in milliseconds. A run with no SLA has none.
+    pub sla_ms: Stored<i64>,
+    /// The SLA deadline. A run with no SLA has none.
+    pub sla_deadline_at: Stored<Timestamp>,
+    /// Whether a drive pass saw the run pass its SLA deadline.
+    pub sla_breached: Stored<bool>,
+    /// When the breach scan flagged the run. A run with no breach has none.
+    pub sla_breached_at: Stored<Timestamp>,
 }
 
 /// One page of a listing, newest first.
@@ -840,6 +866,16 @@ impl SqliteReader {
         crate::operator::count(&self.conn, filter)
     }
 
+    /// The activity task counts of each queue that has a live task, by
+    /// queue name. A task is due when its run time is at or before `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn queue_task_counts(&self, now: Timestamp) -> SqliteResult<Vec<crate::QueueTaskCounts>> {
+        crate::operator::queue_task_counts(&self.conn, now)
+    }
+
     /// The child runs of each of `parents`, oldest start first, as on
     /// Postgres. `limit` caps the rows over all parents.
     ///
@@ -1211,6 +1247,9 @@ fn triage_terms(
             "{set_at} IS NOT NULL AND ({until} IS NULL OR {until} > {p})"
         ));
     }
+    if filter.sla_breached {
+        terms.push(format!("{} = 1", column("sla_breached")));
+    }
 }
 
 /// The term that matches rows whose search attribute `key` equals `value`.
@@ -1308,7 +1347,33 @@ fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
         legal_hold_until: time(row.get_ref(18)?),
         legal_hold_reason: text(row.get_ref(19)?),
         legal_hold_actor: text(row.get_ref(20)?),
+        sla_ms: integer(row.get_ref(21)?),
+        sla_deadline_at: millis_time(row.get_ref(22)?),
+        sla_breached: match integer(row.get_ref(23)?) {
+            Stored::Value(flag) => Stored::Value(flag != 0),
+            Stored::Null => Stored::Null,
+            Stored::Unreadable => Stored::Unreadable,
+        },
+        sla_breached_at: time(row.get_ref(24)?),
     })
+}
+
+/// An integer field.
+const fn integer(value: ValueRef<'_>) -> Stored<i64> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(int) => Stored::Value(int),
+        ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
+}
+
+/// An epoch-millisecond field.
+fn millis_time(value: ValueRef<'_>) -> Stored<Timestamp> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(ms) => Stored::Value(autumn_harvest::time::from_millisecond_clamped(ms)),
+        ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
 }
 
 /// A text field. A value of another class, or bytes that are not UTF-8, is
