@@ -203,6 +203,10 @@ pub struct Registry {
     /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
     /// file with it. `0` or less turns the sweep off, as on Postgres.
     pub codec_rotation_batch_size: i64,
+    /// The engine metrics recorder. It is the scrape recorder of
+    /// `HarvestPlugin::with_metrics_scrape`, or else one that drops every
+    /// sample. Each driver records its runs, schedules and retention in it.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
 }
 
 impl Registry {
@@ -231,6 +235,7 @@ impl Registry {
             payload_offloader: None,
             payload_ref_scope: None,
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
+            metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         }
     }
 }
@@ -393,6 +398,33 @@ impl Retention {
 }
 
 impl Retention {
+    /// Record the last finished pass as the Postgres retention loop does.
+    ///
+    /// A failed pass records nothing. A dry run records its tick but no
+    /// deletion, because the deletion counter confirms real deletes only.
+    fn record(&self, runtime: &SqliteRuntime) {
+        let status = self.status();
+        let Some(tick) = status.per_shard.first() else {
+            return;
+        };
+        if tick.last_error.is_some() {
+            return;
+        }
+        let metrics = runtime.metrics();
+        #[allow(clippy::cast_precision_loss)] // a pass of 2^53 ms is not a real case
+        metrics.record_retention_tick(
+            0,
+            tick.candidate_count as u64,
+            tick.deleted_count as u64,
+            tick.duration_ms as f64 / 1000.0,
+        );
+        if !self.config.dry_run {
+            for (name, count) in &tick.deleted_by_workflow {
+                metrics.record_retention_deleted(name, *count);
+            }
+        }
+    }
+
     /// Run one pass of the orphan sweep with the grace of the config.
     ///
     /// The state leaves its lock for the pass, so no guard lives across an
@@ -717,6 +749,9 @@ impl Driver {
                 path.display()
             )
         })?;
+        // The recorder goes in before the first drive, so that no start
+        // goes to the default recorder.
+        runtime.set_metrics(Arc::clone(&registry.metrics));
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             register(&mut runtime, registry);
         }))
@@ -915,6 +950,7 @@ async fn drive_loop(
         {
             purging = retention.step(runtime, stop).await;
             if !purging {
+                retention.record(runtime);
                 next_purge = retention
                     .periodic()
                     .then(|| Instant::now() + retention.every);

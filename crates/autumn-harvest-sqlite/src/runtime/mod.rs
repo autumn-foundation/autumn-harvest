@@ -18,6 +18,7 @@ mod cycle;
 mod dags;
 mod dispatch_pause;
 mod drive;
+mod engine_metrics;
 mod erase;
 mod external;
 mod features;
@@ -72,6 +73,7 @@ pub use admission::{
 pub use admission::{admit_child, llm_budget};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
+pub use engine_metrics::QUEUE as METRICS_QUEUE;
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
@@ -189,6 +191,9 @@ pub struct SqliteRuntime {
     /// The metrics recorder of workflow code (issue #3009). The default
     /// drops every sample.
     metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    /// The runs whose start the metrics counted, while their history holds
+    /// only `WorkflowStarted`. See `record_first_cycle`.
+    counted_starts: HashSet<ExecutionId>,
     /// The worker id that hosts the sessions of this runtime. The open
     /// sets a random one.
     worker_id: String,

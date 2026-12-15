@@ -269,6 +269,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
         .merge(super::ops::routes(flags))
+        .merge(super::queue_metrics::routes())
         .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
         .merge(super::pause::routes(flags))
@@ -706,6 +707,26 @@ fn execution_json(description: &ExecutionDescription) -> Value {
         for (name, value) in hold {
             fields.insert(name.into(), value);
         }
+        // The SLA fields, as the Postgres row serializes them. The budget is
+        // the `[seconds, nanoseconds]` pair, and an older file reads no breach.
+        let sla = description.sla_ms.value().map_or(Value::Null, |ms| {
+            let budget = jiff::SignedDuration::from_millis(*ms);
+            autumn_harvest::time::serde_secs_nanos::serialize(
+                &budget,
+                serde_json::value::Serializer,
+            )
+            .unwrap_or(Value::Null)
+        });
+        let breached = description.sla_breached.value().copied().unwrap_or(false);
+        let fields_of_sla = [
+            ("sla", sla),
+            ("sla_deadline_at", stored_json(&description.sla_deadline_at)),
+            ("sla_breached", Value::Bool(breached)),
+            ("sla_breached_at", stored_json(&description.sla_breached_at)),
+        ];
+        for (name, value) in fields_of_sla {
+            fields.insert(name.into(), value);
+        }
     }
     execution
 }
@@ -732,6 +753,8 @@ struct ListQuery {
     severity: Option<String>,
     /// Only runs under an active legal hold, as on Postgres.
     legal_hold: bool,
+    /// Only runs that breached their SLA, as on Postgres.
+    sla_breached: bool,
     limit: Option<i64>,
     page_size: Option<i64>,
     cursor: Option<ListCursor>,
@@ -764,6 +787,7 @@ impl ListQuery {
                 "owner" => query.owner = non_blank(&value),
                 "severity" => query.severity = non_blank(&value),
                 "legal_hold" => query.legal_hold = value.trim().eq_ignore_ascii_case("true"),
+                "sla_breached" => query.sla_breached = value.trim().eq_ignore_ascii_case("true"),
                 "state" => {
                     // The check is case sensitive, as on Postgres. A state that
                     // no run can have would otherwise list nothing with a `200`.
@@ -823,6 +847,7 @@ impl ListQuery {
         filter.owner = self.owner;
         filter.severity = self.severity;
         filter.legal_hold_at = self.legal_hold.then(jiff::Timestamp::now);
+        filter.sla_breached = self.sla_breached;
         filter.before = self.cursor;
         filter
     }

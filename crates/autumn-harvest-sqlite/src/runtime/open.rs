@@ -234,6 +234,7 @@ impl SqliteRuntime {
             history_cache: HistoryCache::new(DEFAULT_HISTORY_CACHE_BYTES),
             resident_workflows: true,
             metrics: std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+            counted_starts: HashSet::new(),
             worker_id: uuid::Uuid::new_v4().to_string(),
             max_sessions: u32::MAX,
             worker_labels: std::sync::Arc::default(),
@@ -385,7 +386,12 @@ impl SqliteRuntime {
     /// `ctx.metrics()` in a workflow and the engine counters that workflow
     /// code emits, such as `harvest.agent.reversibility.*`, go to it. Both
     /// skip a replayed cycle. The default recorder drops every sample.
-    /// Activities, queries and update replays still record nothing.
+    /// Queries and update replays still record nothing.
+    ///
+    /// The engine lifecycle counters go to it too, as on Postgres. A run
+    /// records its start, its end, each activity attempt and each timer.
+    /// A schedule records each run that it creates. Call it before the
+    /// first drive, so that no start goes to the old recorder.
     pub fn set_metrics(
         &mut self,
         metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
@@ -393,6 +399,13 @@ impl SqliteRuntime {
         // A parked context holds the old recorder.
         self.history_cache.drop_residents();
         self.metrics = metrics;
+    }
+
+    /// The metrics recorder of this runtime. A host that runs a pass beside
+    /// the runtime, such as retention, records through it.
+    #[must_use]
+    pub fn metrics(&self) -> std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder> {
+        std::sync::Arc::clone(&self.metrics)
     }
 
     /// Add `value` to the app state that `ctx.state::<T>()` returns (issue

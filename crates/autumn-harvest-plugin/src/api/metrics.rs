@@ -30,7 +30,7 @@ pub(super) async fn prometheus_metrics(
 }
 
 #[expect(clippy::unwrap_used, reason = "`fmt::Write` for `String` never fails")]
-pub(super) fn format_prometheus_metrics(
+pub fn format_prometheus_metrics(
     signals: &[::autumn_harvest::queue::QueueScalingSignal],
 ) -> String {
     let mut out = String::new();

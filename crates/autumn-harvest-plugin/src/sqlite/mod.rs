@@ -54,6 +54,7 @@ mod outbox;
 mod parity;
 mod pause;
 mod payload_scope;
+mod queue_metrics;
 mod rate_limits;
 mod reads;
 mod replica;
@@ -73,6 +74,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use autumn_harvest::builder::HarvestBuilder;
+use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_web::AppState;
 use autumn_web::app::AppBuilder;
 use autumn_web::error::AutumnError;
@@ -104,6 +106,13 @@ use payload_scope::FleetRefScope;
 pub(crate) const EPIC_ISSUE: u32 = 2466;
 
 /// The plugin settings the SQLite path reads.
+#[cfg_attr(
+    feature = "metrics",
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "each flag is one plugin option"
+    )
+)]
 pub(crate) struct SqliteParts {
     pub builder: HarvestBuilder,
     pub api_path: Option<String>,
@@ -133,8 +142,37 @@ pub(crate) struct SqliteParts {
     /// The OIDC login (issue #2469).
     #[cfg(feature = "oidc")]
     pub oidc: Option<crate::oidc::OidcLogin>,
+    /// `HarvestPlugin::with_metrics_scrape`. The build then serves the
+    /// engine samples on `/actuator/prometheus`, as on Postgres.
+    #[cfg(feature = "metrics")]
+    pub metrics_scrape: bool,
     /// Each option that was set but has no SQLite port: its name and issue.
     pub refused: Vec<(&'static str, u32)>,
+}
+
+/// The engine recorder of `HarvestPlugin::with_metrics_scrape`, or a
+/// no-op one when `scrape` is off.
+///
+/// One scrape recorder backs the engine and `/actuator/prometheus`, as on
+/// Postgres. It goes on the builder before the take, so the payload
+/// offloader records in it too.
+#[cfg(feature = "metrics")]
+fn scrape_recorder(
+    app: AppBuilder,
+    builder: &mut HarvestBuilder,
+    scrape: bool,
+) -> (AppBuilder, Arc<dyn MetricsRecorder>) {
+    if !scrape {
+        return (app, Arc::new(autumn_harvest::telemetry::NoOpMetrics));
+    }
+    let recorder = crate::metrics_scrape::HarvestMetricsRecorder::new();
+    *builder = std::mem::take(builder).telemetry(
+        autumn_harvest::telemetry::TelemetryConfig::builder()
+            .metrics(Arc::new(recorder.clone()))
+            .build(),
+    );
+    let app = app.metrics_source("harvest", Arc::new(recorder.clone()));
+    (app, Arc::new(recorder))
 }
 
 /// The state the startup hook fills and the shutdown hook drains.
@@ -211,11 +249,14 @@ struct StartParts {
     codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The payload store of the builder, behind its offloader.
     payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The engine metrics recorder: the scrape recorder, or a no-op one.
+    metrics: Arc<dyn MetricsRecorder>,
 }
 
 impl StartParts {
     /// Take the definitions and worker settings that the start needs.
-    fn take(builder: &mut HarvestBuilder) -> Self {
+    /// `metrics` is the engine recorder of each driver.
+    fn take(builder: &mut HarvestBuilder, metrics: Arc<dyn MetricsRecorder>) -> Self {
         Self {
             workflows: builder.workflow_infos().to_vec(),
             activities: builder.take_activities(),
@@ -235,6 +276,7 @@ impl StartParts {
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
             payload_offloader: builder.payload_offloader(),
+            metrics,
         }
     }
 
@@ -288,6 +330,8 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         connectors,
         #[cfg(feature = "oidc")]
         oidc,
+        #[cfg(feature = "metrics")]
+        metrics_scrape,
         refused,
     } = parts;
 
@@ -302,7 +346,11 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let app = app.config_section(crate::config::HARVEST_CONFIG_ROOT);
 
     warn_for_builder("sqlite", &builder, mcp_mounted!(mcp));
-    let start_parts = StartParts::take(&mut builder);
+    #[cfg(feature = "metrics")]
+    let (app, metrics) = scrape_recorder(app, &mut builder, metrics_scrape);
+    #[cfg(not(feature = "metrics"))]
+    let metrics: Arc<dyn MetricsRecorder> = Arc::new(autumn_harvest::telemetry::NoOpMetrics);
+    let start_parts = StartParts::take(&mut builder, metrics);
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
     let boundary = api_middleware.is_some() || oidc.is_some();
@@ -861,6 +909,7 @@ async fn start(
         effective_config: Some(effective_config),
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
+        metrics: parts.metrics,
         payload_ref_scope: fleet.as_ref().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
@@ -1042,8 +1091,7 @@ fn start_connectors(
     }
     let sink: Arc<dyn crate::connector::DeadLetterSink> =
         Arc::new(crate::connector::SqliteDeadLetterSink::new(store));
-    let metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
-        Arc::new(autumn_harvest::NoOpMetrics);
+    let metrics = Arc::clone(&registry.metrics);
     let loops = crate::plugin::spawn_connectors(
         &registrations,
         api_state,

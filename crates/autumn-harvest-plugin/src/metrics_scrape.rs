@@ -31,7 +31,9 @@
 //! aggregates `harvest.api.rate_limited` from the plugin's API rate limiter
 //! (issue #1827). It also aggregates `harvest.build.ramp_aborted` from the
 //! build ramp guard (issue #1814), and `harvest.tls.key_exchange` from the
-//! dispatch sampler (issue #2920).
+//! dispatch sampler (issue #2920). It also aggregates
+//! `harvest.workflow.sla_breached`, which the SLA breach scanner records once
+//! per breached run.
 //!
 //! Every other `MetricsRecorder` method keeps the trait's no-op default. This
 //! endpoint does **not** back the full starter alert pack in `docs/alerts/`.
@@ -156,6 +158,7 @@ impl Histogram {
 #[derive(Default)]
 struct Inner {
     workflow_started: Counter,
+    workflow_sla_breached: Counter,
     workflow_duration: Histogram,
     activity_duration: Histogram,
     timer_started: Counter,
@@ -347,6 +350,12 @@ impl MetricsRecorder for HarvestMetricsRecorder {
     /// Clones share one `Inner`, so they feed one sink (issue #1815).
     fn sink_key(&self) -> Option<usize> {
         Some(Arc::as_ptr(&self.0) as usize)
+    }
+
+    fn record_workflow_sla_breach(&self, workflow_name: &str, queue: &str) {
+        self.0
+            .workflow_sla_breached
+            .incr(vec![workflow_name.to_owned(), queue.to_owned()], 1);
     }
 
     fn record_workflow_started(&self, workflow_name: &str, queue: &str) {
@@ -784,6 +793,13 @@ fn push_catalogue_metrics(families: &mut Vec<MetricFamily>, inner: &Inner) {
         "Total number of workflow executions started",
         &[METRIC_LABEL_WORKFLOW, METRIC_LABEL_QUEUE],
         inner.workflow_started.snapshot(),
+    );
+    push_counter(
+        families,
+        "harvest_workflow_sla_breached_total",
+        "Total number of workflow executions that breached their SLA",
+        &[METRIC_LABEL_WORKFLOW, METRIC_LABEL_QUEUE],
+        inner.workflow_sla_breached.snapshot(),
     );
     push_histogram(
         families,
@@ -1319,6 +1335,21 @@ mod tests {
                 ]
             ),
             5.0
+        );
+    }
+
+    #[test]
+    fn sla_breached_is_a_counter_with_workflow_and_queue_labels() {
+        let recorder = HarvestMetricsRecorder::new();
+        recorder.record_workflow_sla_breach("onboarding", "default");
+        recorder.record_workflow_sla_breach("onboarding", "default");
+
+        let families = recorder.collect();
+        let f = family(&families, "harvest_workflow_sla_breached_total");
+        assert_eq!(f.kind, MetricKind::Counter);
+        assert_eq!(
+            sample_value(f, &[("workflow", "onboarding"), ("queue", "default")]),
+            2.0
         );
     }
 

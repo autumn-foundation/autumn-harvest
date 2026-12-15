@@ -66,6 +66,9 @@ impl SqliteRuntime {
         // The activities that this batch schedules. A fork serves them from
         // its record after the loop.
         let mut scheduled = Vec::new();
+        // The durations of the timers that this batch arms. The recorder
+        // reads them after the commit, so a rolled-back cycle counts none.
+        let mut armed_secs = Vec::new();
         for cmd in commands {
             if dedicated && session::is_drop_release_command(cmd) {
                 continue;
@@ -124,6 +127,7 @@ impl SqliteRuntime {
                         // panicking or overflowing.
                         let fire_at = fire_at(now, *duration_secs);
                         persist_started_timer(&tx, exec, timer_id, *duration_secs, fire_at)?;
+                        armed_secs.push(*duration_secs);
                         produced = true;
                     }
                 }
@@ -311,6 +315,10 @@ impl SqliteRuntime {
             return Ok(Applied::CapReached(reason));
         }
         tx.commit()?;
+        for secs in armed_secs {
+            #[allow(clippy::cast_precision_loss)] // a timer of 2^53 seconds is not a real case
+            self.metrics.record_timer_started(secs as f64);
+        }
         Ok(Applied::Committed { produced, local })
     }
 }

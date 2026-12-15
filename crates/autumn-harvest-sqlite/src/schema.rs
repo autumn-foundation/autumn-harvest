@@ -806,6 +806,11 @@ CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_name
     ON harvest_tasks (name) WHERE state = 'PENDING';
 CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_queue
     ON harvest_tasks (queue) WHERE state = 'PENDING';
+-- The queue gauges of `GET /admin/metrics` count the live tasks of each
+-- queue. This partial index holds only those rows, as the Postgres live
+-- index does, so a scrape never reads the `DONE` history.
+CREATE INDEX IF NOT EXISTS idx_harvest_tasks_live_queue
+    ON harvest_tasks (queue) WHERE state IN ('PENDING', 'RUNNING');
 
 -- A batch operation, as on Postgres. The row is the durable job state, so a
 -- job goes on after a reopen. Each drive pass dispatches one chunk of each
@@ -2504,7 +2509,8 @@ mod tests {
     /// An older file has the task index on `exec_id` alone. An open replaces
     /// it with the claim index and keeps each stored task. The migration also
     /// adds the index of the `RUNNING` rows of a concurrency key. The schema
-    /// adds the indexes of the `PENDING` rows of a name and of a queue.
+    /// adds the indexes of the `PENDING` rows of a name and of a queue, and
+    /// the index of the live rows of a queue.
     #[test]
     fn the_schema_replaces_the_task_index_of_an_older_file() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2529,6 +2535,7 @@ mod tests {
             task_indexes(&conn),
             [
                 "idx_harvest_tasks_exec_state_seq",
+                "idx_harvest_tasks_live_queue",
                 "idx_harvest_tasks_parked",
                 "idx_harvest_tasks_pending_name",
                 "idx_harvest_tasks_pending_queue",

@@ -752,6 +752,36 @@ steps. One file is one shard, so each body names shard `0`.
 - `POST /workflows/{id}/replay-diagnosis` replays the stored history with
   the history policy and the app state of the drive. It writes nothing.
 
+### Metrics
+
+`with_metrics_scrape()` works as on Postgres. One `HarvestMetricsRecorder`
+backs the engine of each driver and `/actuator/prometheus`. The runtime
+records the starts, the run durations and terminal statuses, the activity
+attempts, the timers, the schedule runs and skips, the retention passes and
+the SLA breaches. A plugin with no scrape records on a no-op recorder.
+
+The engine records differ from Postgres in three ways:
+
+- A run records its duration once, when it ends. Postgres records one
+  sample for each executor cycle, a suspended cycle included.
+- A run records its start on its first drive. A restart before the second
+  event of the run can count that start again.
+- Each label `queue` is `default`, because the driver drains every queue.
+
+`GET /admin/metrics` serves the four queue gauges in the Postgres text,
+built by the Postgres formatter. It needs no admin, as on Postgres. Two
+values differ:
+
+- The counts read the activity tasks only. A workflow runs on the driver,
+  so it has no task row.
+- `harvest_queue_active_workers` is `1` for each listed queue, because the
+  driver is the one worker.
+
+Describe returns the SLA fields of the Postgres row: `sla` as
+`[seconds, nanoseconds]`, `sla_deadline_at`, `sla_breached` and
+`sla_breached_at`. `GET /workflows?sla_breached=true` lists the breached
+runs only.
+
 ### Payload decode on read
 
 The history stores codec envelopes, as on Postgres. The runtime and the
@@ -1357,7 +1387,6 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
 | `harvest.worker_enabled = false` | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
-| `with_metrics_scrape` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the

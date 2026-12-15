@@ -199,6 +199,8 @@ pub use list_query::explain_workflow_list;
 pub(crate) use list_query::{
     load_workflows, load_workflows_from_shards, resolve_expected_shard_pools,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use metrics::format_prometheus_metrics;
 pub(crate) use parsing::parse_execution_id;
 #[cfg(feature = "sqlite")]
 pub(crate) use parsing::parse_uuid;
