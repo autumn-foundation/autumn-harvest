@@ -53,6 +53,7 @@ impl Default for HarvestBuilder {
             completion_callback_config:
                 crate::completion_callback::CompletionCallbackBuilderConfig::default(),
             audit_export_config: crate::audit_export::AuditExportBuilderConfig::default(),
+            write_ledger: None,
             start_idempotency_window: None,
             #[cfg(feature = "wasm-activities")]
             wasm_bindings: std::collections::HashMap::new(),
@@ -121,6 +122,7 @@ impl std::fmt::Debug for HarvestBuilder {
                 "audit_export_enabled",
                 &self.audit_export_config.is_enabled(),
             )
+            .field("write_ledger_enabled", &self.write_ledger.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -178,6 +180,7 @@ impl std::fmt::Debug for BuiltHarvest {
                 "audit_export_enabled",
                 &self.audit_export_config.is_enabled(),
             )
+            .field("write_ledger_enabled", &self.write_ledger.is_some())
             .finish_non_exhaustive()
     }
 }

@@ -39,6 +39,8 @@ A waiting `ACCESS EXCLUSIVE` lock on any of them stalls the fleet.
   #2252).
 - `harvest_workflow_outbox`: the application writes it in its own
   transactions, in the application database.
+- `harvest_write_ledger` and `harvest_write_ledger_keys`: with the write
+  ledger on, the completion of an agent write writes both (issue #3072).
 
 A table that the same migration creates is not hot after its `CREATE TABLE`.
 That holds only for statements that run in the migration. A routine body runs

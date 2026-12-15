@@ -51,7 +51,7 @@ impl SqliteRuntime {
                 )),
                 None => None,
             };
-            let (result, llm_calls) = worker::run_local_attempt(
+            let (result, llm_calls, staged_writes) = worker::run_local_attempt(
                 exec,
                 owner,
                 spec,
@@ -79,7 +79,15 @@ impl SqliteRuntime {
             // A completion writes its LLM calls in this transaction (issue
             // #2275).
             let tx = self.conn.transaction()?;
-            worker::append_local_events(&tx, exec, &events, &run.name, &llm_calls, failure_now())?;
+            worker::append_local_events(
+                &tx,
+                exec,
+                &events,
+                &run.name,
+                &llm_calls,
+                staged_writes.as_ref(),
+                failure_now(),
+            )?;
             if let Some(at) = retry_at {
                 store::set_local_retry_at(&tx, exec, at)?;
             }
@@ -96,6 +104,7 @@ impl SqliteRuntime {
                         std::slice::from_ref(first),
                         &run.name,
                         &llm_calls,
+                        staged_writes.as_ref(),
                         failure_now(),
                     )?;
                     tx.commit()?;

@@ -664,6 +664,8 @@ impl SqliteRuntime {
                 // Clones of the `Arc`s, so the drive can borrow `self` mutably.
                 let labels = std::sync::Arc::clone(&self.worker_labels);
                 let breakers = std::sync::Arc::clone(&self.breakers);
+                // A clone of the `Arc`, so the drive can borrow `self` mutably.
+                let write_ledger = self.write_ledger.clone();
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -678,6 +680,7 @@ impl SqliteRuntime {
                         .and_then(|p| p.admission.quota),
                     labels: &labels,
                     breakers: &breakers,
+                    write_ledger: write_ledger.as_ref(),
                 };
                 let mut kept = None;
                 let parking = Parking {

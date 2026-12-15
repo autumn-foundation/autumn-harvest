@@ -136,6 +136,17 @@ impl HarvestPlugin {
         self
     }
 
+    /// Turn on the opt-in write ledger of agent writes (issue #3073).
+    ///
+    /// It calls `HarvestBuilder::write_ledger`, so it works on both
+    /// backends. On SQLite the driver passes the config to each runtime, a
+    /// tenant runtime included. The ledger is off by default.
+    #[must_use]
+    pub fn write_ledger(mut self, config: autumn_harvest::write_ledger::WriteLedgerConfig) -> Self {
+        self.builder = self.builder.write_ledger(config);
+        self
+    }
+
     /// Configure the background retention job (history/audit pruning).
     #[must_use]
     pub fn retention(mut self, config: autumn_harvest::retention::RetentionConfig) -> Self {

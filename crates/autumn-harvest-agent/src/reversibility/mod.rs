@@ -175,6 +175,9 @@ mod fence;
 pub mod kernel;
 mod key;
 pub(crate) mod landing;
+pub mod ledger;
+#[cfg(test)]
+mod ledger_tests;
 mod lint;
 pub(crate) mod made;
 mod marker;

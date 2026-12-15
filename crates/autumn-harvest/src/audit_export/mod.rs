@@ -139,6 +139,8 @@ pub(crate) use builder_config::redact_webhook_url;
 #[cfg(feature = "db")]
 pub use checker::spawn_audit_export_checker_for_shard;
 #[cfg(feature = "db")]
+pub use checker::spawn_audit_export_checker_for_shard_with_ledger;
+#[cfg(feature = "db")]
 pub use claim::ClaimedBatch;
 #[cfg(feature = "db")]
 pub use claim::claim_shard;
@@ -194,6 +196,8 @@ pub use runtime_config::install_global_audit_export_config_for_direct_worker;
 pub use runtime_config::is_configured;
 pub use runtime_config::runtime_chain_key;
 pub use runtime_config::set_global_audit_export_config;
+#[cfg(feature = "db")]
+pub(crate) use runtime_config::split_reserve;
 #[cfg(feature = "db")]
 pub use scanner::fire_due_audit_exports;
 pub use sink::AuditBatch;

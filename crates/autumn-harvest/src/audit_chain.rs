@@ -143,6 +143,14 @@ impl AuditChainKey {
             .chain(&self.accepted)
             .any(|key| checkpoint.mac(key, shard) == *mac)
     }
+
+    /// The active key, then each accepted key.
+    ///
+    /// The write ledger chain (issue #3074) checks its own checkpoint under
+    /// these keys, with its own domain.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &CallbackSecret> {
+        std::iter::once(&self.active).chain(&self.accepted)
+    }
 }
 
 impl std::fmt::Debug for AuditChainKey {
@@ -265,7 +273,7 @@ pub fn link(
 ///
 /// Clone it per link. The clone skips the two key-block compressions that
 /// `Hmac::new_from_slice` runs on every call.
-fn keyed_mac(key: &CallbackSecret) -> Hmac<Sha256> {
+pub(crate) fn keyed_mac(key: &CallbackSecret) -> Hmac<Sha256> {
     #[expect(clippy::expect_used, reason = "HMAC accepts a key of any length")]
     Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length")
 }
