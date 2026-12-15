@@ -3,8 +3,8 @@
 //! Each file records the blobs that its own runs reference. A store that
 //! several files share holds the blobs of each of them. So a delete of a
 //! blob is safe only when no sharing file references it. A host that shares
-//! one store across files sets a [`PayloadRefScope`] on each runtime, and
-//! the orphan sweep and the purge release then read each of those files.
+//! one store across files sets a [`PayloadRefScope`] on each runtime. The
+//! orphan sweep and the purge release then read each of those files.
 
 use std::future::Future;
 use std::path::PathBuf;

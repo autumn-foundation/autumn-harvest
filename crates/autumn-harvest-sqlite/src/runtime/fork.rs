@@ -19,11 +19,12 @@ use autumn_harvest::event::ForkEffects;
 use autumn_harvest::fork_plan::{
     ForkActivityOverride, ForkResolution, ForkResult, WorkflowForkError, WorkflowForkRequest,
     check_history_caps, check_workflow_id, derived_workflow_id, fork_marker, fork_tail,
-    recorded_outcome_refusal, resolve_activity, settle_holds, skip_reason_to_error, validate_fork,
+    recorded_outcome_refusal, resolve_activity, served_blob_unavailable, settle_holds,
+    skip_reason_to_error, stored_result_key, validate_fork,
 };
 use autumn_harvest::reset_plan::resolve_reset_point;
 use autumn_harvest::types::StartSource;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::{
     ActivityExecId, ExecutionId, ShardId, WorkflowCommand, WorkflowEvent, WorkflowInfo,
@@ -34,7 +35,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::reset::{self as stored, ResetSource};
-use crate::{fork as fork_rows, queue, store};
+use crate::{fork as fork_rows, payload_refs, queue, store};
 
 use super::admission::{AdmissionPolicy, admit_run, enforce_history_bytes, record_keys};
 use super::run_rows::successor_config;
@@ -392,6 +393,12 @@ fn with_start_input(events: &[WorkflowEvent], input: &Value) -> SqliteResult<Wor
 /// record. Recorded mode then fails closed. A live fork never reads its
 /// source.
 ///
+/// A served stored result names a blob of the source. The fork takes its
+/// own reference to that blob in the same transaction, as on Postgres. So a
+/// purge of the source cannot release a blob that the fork still names. A
+/// blob that no run references can already be gone. The fork then gets the
+/// shared non-retryable `ForkEffectUnavailable` failure instead.
+///
 /// # Errors
 ///
 /// Returns a persistence error.
@@ -399,11 +406,13 @@ pub(super) fn serve_recorded_activities(
     conn: &Connection,
     exec: ExecutionId,
     scheduled: &[ActivityExecId],
+    now_ms: i64,
 ) -> SqliteResult<bool> {
     if scheduled.is_empty() {
         return Ok(false);
     }
     let fork_events = store::load_history(conn, exec)?;
+    let record_source = fork_marker(&fork_events).map(|(source, _)| source);
     let source_events = match fork_marker(&fork_events) {
         Some((source, ForkEffects::Recorded)) if fork_rows::record_is_readable(conn, source)? => {
             store::load_history(conn, source)?
@@ -430,8 +439,16 @@ pub(super) fn serve_recorded_activities(
         if !queue::settle_fork_task(conn, exec, activity_id, mark)? {
             continue;
         }
-        if let Some(outcome) = outcome {
+        if let Some(mut outcome) = outcome {
+            let mut refs = Vec::new();
+            if let (Some(key), Some(source)) = (stored_result_key(&outcome), record_source) {
+                refs = payload_refs::refs_for_keys(conn, source, &HashSet::from([key.clone()]))?;
+                if refs.is_empty() {
+                    outcome = served_blob_unavailable(activity_id, &key);
+                }
+            }
             store::append_event(conn, exec, &outcome)?;
+            payload_refs::insert_refs(conn, exec, &refs, now_ms)?;
             served = true;
         }
     }

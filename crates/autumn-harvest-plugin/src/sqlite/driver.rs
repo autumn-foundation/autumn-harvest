@@ -257,10 +257,27 @@ pub struct Retention {
     requested: AtomicBool,
     /// Where the orphan sweep stopped, and whether it is off.
     orphans: Mutex<OrphanSweepState>,
+    /// Whether this file runs the orphan sweep of the payload store.
+    sweeps_orphans: bool,
 }
 
 impl Retention {
     pub fn new(config: &RetentionConfig) -> Self {
+        Self::with_sweep(config, true)
+    }
+
+    /// The retention of a tenant file of a fleet app.
+    ///
+    /// Every file of the fleet shares one payload store, and the sweep lists
+    /// the whole store. The control file sweeps it for every file, so a
+    /// tenant file runs no sweep. One sweep per pass then reads each tenant
+    /// file once, not once for each tenant. A purge release of a tenant
+    /// still runs, with the check of every sharing file.
+    pub fn for_tenant(config: &RetentionConfig) -> Self {
+        Self::with_sweep(config, false)
+    }
+
+    fn with_sweep(config: &RetentionConfig, sweeps_orphans: bool) -> Self {
         Self {
             config: config.clone(),
             policy: purge_policy(config).map(|policy| policy.batch_limit(RETENTION_STEP_BATCHES)),
@@ -273,6 +290,7 @@ impl Retention {
             pass: Mutex::new(None),
             requested: AtomicBool::new(false),
             orphans: Mutex::new(OrphanSweepState::default()),
+            sweeps_orphans,
         }
     }
 
@@ -307,7 +325,7 @@ impl Retention {
     /// An orphan grace alone makes it periodic. The Postgres loop sweeps the
     /// orphaned blobs on each tick, with or without a history age.
     const fn periodic(&self) -> bool {
-        self.policy.is_some() || self.config.payload_orphan_sweep_active()
+        self.policy.is_some() || (self.sweeps_orphans && self.config.payload_orphan_sweep_active())
     }
 
     /// Run one step of the pass. Returns `true` while more remains.
@@ -376,6 +394,9 @@ impl Retention {
     /// The state leaves its lock for the pass, so no guard lives across an
     /// await. Only the driver task runs a step, so no other pass reads it.
     async fn sweep_orphans(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) {
+        if !self.sweeps_orphans {
+            return;
+        }
         let mut state =
             std::mem::take(&mut *self.orphans.lock().unwrap_or_else(PoisonError::into_inner));
         runtime
@@ -707,6 +728,7 @@ impl Driver {
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
         runtime.set_payload_offloader(registry.payload_offloader.clone());
+        runtime.set_payload_ref_scope(registry.payload_ref_scope.clone());
         Ok(runtime)
     }
 
@@ -1700,6 +1722,31 @@ mod tests {
             "one step ends the pass"
         );
         assert_eq!(store.keys(), ["young"]);
+    }
+
+    /// A tenant file of a fleet app runs no orphan sweep. The control file
+    /// sweeps the shared store for every file, so an orphan grace alone does
+    /// not make a tenant pass periodic.
+    #[tokio::test]
+    async fn a_tenant_retention_runs_no_orphan_sweep() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        store.add("old", Duration::from_secs(7200));
+        let config = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..RetentionConfig::default()
+        };
+        let registry = with_store(&store, config);
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::for_tenant(&registry.retention);
+        assert!(!retention.periodic(), "a grace alone starts no tenant pass");
+        assert!(
+            !retention
+                .step(&mut runtime, &CancellationToken::new())
+                .await
+        );
+        assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
     }
 
     /// Each open of one registry hosts its sessions under one worker id.

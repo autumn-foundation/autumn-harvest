@@ -11,11 +11,11 @@
 //! leaves a blob with no row, and the orphan sweep deletes it.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use autumn_harvest::WorkflowEvent;
-use autumn_harvest::fan_out::StoredResult;
 use autumn_harvest::payload_store::OffloadedRef;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::ExecutionId;
 use crate::error::{SqliteError, SqliteResult};
@@ -114,6 +114,49 @@ pub fn referenced_keys(conn: &Connection, keys: &[String]) -> SqliteResult<HashS
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The subset of `keys` that a reference row of the file at `path` names.
+///
+/// The orphan sweep and the purge release call it for each other file that
+/// shares the payload store. A missing file and a file with no reference
+/// table reference no blob. The open is read-only, so it never creates the
+/// file and never checkpoints a replicated file.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Io`] if the existence check fails, and
+/// [`SqliteError::Sqlite`] if the open or the read fails. A caller treats
+/// either one as a reference to each key, so it deletes nothing.
+pub fn referenced_keys_in_file(path: &Path, keys: &[String]) -> SqliteResult<HashSet<String>> {
+    if keys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let exists = path.try_exists().map_err(|source| SqliteError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !exists {
+        return Ok(HashSet::new());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let present: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'harvest_payload_refs'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if present.is_none() {
+        // The table arrived with the result writer, so an older file holds
+        // no stored result.
+        return Ok(HashSet::new());
+    }
+    referenced_keys(&conn, keys)
+}
+
 fn offloaded_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<OffloadedRef> {
     Ok(OffloadedRef {
         blob_key: row.get(0)?,
@@ -129,13 +172,37 @@ fn offloaded_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<OffloadedRef> {
 pub fn stored_result_keys(events: &[WorkflowEvent]) -> HashSet<String> {
     events
         .iter()
-        .filter_map(|event| match event {
-            WorkflowEvent::ActivityCompleted { output, .. } => {
-                StoredResult::from_recorded_value(output).map(|stored| stored.key)
-            }
-            _ => None,
-        })
+        .filter_map(autumn_harvest::fork_plan::stored_result_key)
         .collect()
+}
+
+/// One reference to each of `keys` that a run holds, for a copy from
+/// `source`.
+///
+/// A reference of `source` comes first. A key that only another run
+/// references takes that reference. A key that no run references is left
+/// out, so the caller sees what it cannot copy. This mirrors the Postgres
+/// `refs_for_keys` of a fork.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if a read fails.
+pub fn refs_for_keys(
+    conn: &Connection,
+    source: ExecutionId,
+    keys: &HashSet<String>,
+) -> SqliteResult<Vec<OffloadedRef>> {
+    let mut found: Vec<OffloadedRef> = load_refs(conn, source)?
+        .into_iter()
+        .filter(|blob| keys.contains(&blob.blob_key))
+        .collect();
+    let missing: Vec<String> = keys
+        .iter()
+        .filter(|key| !found.iter().any(|blob| &blob.blob_key == *key))
+        .cloned()
+        .collect();
+    found.extend(load_refs_for_keys(conn, &missing)?);
+    Ok(found)
 }
 
 /// Give `new_exec` its own reference to each blob that `copied` names.
@@ -162,16 +229,7 @@ pub fn share_named_refs(
     if keys.is_empty() {
         return Ok(());
     }
-    let mut shared: Vec<OffloadedRef> = load_refs(conn, source)?
-        .into_iter()
-        .filter(|blob| keys.contains(&blob.blob_key))
-        .collect();
-    let missing: Vec<String> = keys
-        .iter()
-        .filter(|key| !shared.iter().any(|blob| &blob.blob_key == *key))
-        .cloned()
-        .collect();
-    shared.extend(load_refs_for_keys(conn, &missing)?);
+    let shared = refs_for_keys(conn, source, &keys)?;
     if let Some(key) = keys
         .iter()
         .find(|key| !shared.iter().any(|blob| &blob.blob_key == *key))

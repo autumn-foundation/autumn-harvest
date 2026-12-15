@@ -98,6 +98,7 @@ use crate::api::HarvestApiState;
 use crate::config::{HarvestMode, HarvestRuntimeConfig, HarvestSqliteConfig};
 use crate::mcp_unserved::warn_for_builder;
 use driver::{Driver, Registry, Retention};
+use payload_scope::FleetRefScope;
 
 /// The epic that tracks every surface this slice does not port.
 pub(crate) const EPIC_ISSUE: u32 = 2466;
@@ -851,7 +852,7 @@ async fn start(
         effective_config: Some(effective_config),
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
-        payload_ref_scope: None,
+        payload_ref_scope: fleet.as_ref().map(|f| FleetRefScope::shared(&path, f)),
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let (runtime, auth_store) = open_control(

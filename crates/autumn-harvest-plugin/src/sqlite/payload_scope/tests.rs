@@ -315,7 +315,7 @@ async fn a_purge_release_keeps_a_content_addressed_key_of_another_tenant() {
         .purge_with_as_of(later, &policy)
         .expect("purge")
         .released_blobs;
-    assert_eq!(released, [shared.clone()]);
+    assert_eq!(released, std::slice::from_ref(&shared));
     let deleted = acme.release_blobs(&released).await.expect("release");
     assert_eq!(deleted, 0, "bee still references the key");
     assert!(fx.store.has(&shared));

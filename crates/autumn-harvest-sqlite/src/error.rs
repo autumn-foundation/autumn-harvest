@@ -36,6 +36,11 @@ pub enum SqliteError {
         source: std::io::Error,
     },
 
+    /// The files that share the payload store cannot all be read. The orphan
+    /// sweep and the purge release then delete nothing.
+    #[error(transparent)]
+    PayloadScope(#[from] crate::PayloadScopeError),
+
     /// A JSON (de)serialization error while reading or writing a payload.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),

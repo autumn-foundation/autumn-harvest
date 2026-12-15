@@ -407,8 +407,8 @@ impl PayloadRefScope for StaticScope {
     }
 }
 
-fn scope(answer: Result<Vec<PathBuf>, PayloadScopeError>) -> Option<Arc<dyn PayloadRefScope>> {
-    Some(Arc::new(StaticScope(answer)))
+fn scope(answer: Result<Vec<PathBuf>, PayloadScopeError>) -> Arc<dyn PayloadRefScope> {
+    Arc::new(StaticScope(answer))
 }
 
 /// Record that `exec` of the file at `path` references `key` too. A
@@ -455,9 +455,9 @@ async fn a_sweep_keeps_a_blob_that_a_sharing_file_references() {
     let store = ListingStore::listing();
     let files = vec![a_path.clone(), b_path.clone()];
     let mut a = runtime(&a_path, &store);
-    a.set_payload_ref_scope(scope(Ok(files.clone())));
+    a.set_payload_ref_scope(Some(scope(Ok(files.clone()))));
     let mut b = runtime(&b_path, &store);
-    b.set_payload_ref_scope(scope(Ok(files)));
+    b.set_payload_ref_scope(Some(scope(Ok(files))));
     let (_, b_keys) = keyed_run(&mut b, 2).await;
     assert_eq!(b_keys.len(), 2);
     store.age_all(GRACE * 2);
@@ -477,16 +477,16 @@ async fn a_release_keeps_a_key_that_a_sharing_file_references() {
     let store = ListingStore::listing();
     let files = vec![a_path.clone(), b_path.clone()];
     let mut a = runtime(&a_path, &store);
-    a.set_payload_ref_scope(scope(Ok(files.clone())));
+    a.set_payload_ref_scope(Some(scope(Ok(files.clone()))));
     let mut b = runtime(&b_path, &store);
-    b.set_payload_ref_scope(scope(Ok(files)));
+    b.set_payload_ref_scope(Some(scope(Ok(files))));
     let (_, a_keys) = keyed_run(&mut a, 1).await;
     let (b_exec, b_keys) = keyed_run(&mut b, 1).await;
     let shared = a_keys[0].clone();
     share_key(&b_path, b_exec, &shared);
 
     let released = purge_all(&mut a);
-    assert_eq!(released, [shared.clone()]);
+    assert_eq!(released, std::slice::from_ref(&shared));
     let deleted = a.release_blobs(&released).await.unwrap();
     assert_eq!(deleted, 0, "the other file still references the key");
     assert!(store.keys().contains(&shared));
@@ -510,9 +510,9 @@ async fn a_scope_error_deletes_nothing_and_an_incomplete_scope_turns_the_sweep_o
     store.add_aged("orphan", GRACE * 2);
     let orphan = vec!["orphan".to_string()];
 
-    rt.set_payload_ref_scope(scope(Err(PayloadScopeError::Unreadable(
+    rt.set_payload_ref_scope(Some(scope(Err(PayloadScopeError::Unreadable(
         "listing failed".to_string(),
-    ))));
+    )))));
     let swept = report(sweep(&mut rt, &options()).await);
     assert!(swept.error.is_some(), "{swept:?}");
     assert_eq!(swept.deleted, 0);
@@ -520,9 +520,9 @@ async fn a_scope_error_deletes_nothing_and_an_incomplete_scope_turns_the_sweep_o
     assert!(rt.release_blobs(&orphan).await.is_err());
     assert_eq!(store.keys(), orphan);
 
-    rt.set_payload_ref_scope(scope(Err(PayloadScopeError::Incomplete(
+    rt.set_payload_ref_scope(Some(scope(Err(PayloadScopeError::Incomplete(
         "other hosts own files".to_string(),
-    ))));
+    )))));
     let mut state = OrphanSweepState::default();
     let config = grace_config(Some(GRACE.as_secs()));
     rt.run_orphan_sweep_pass(&config, &mut state, &CancellationToken::new())
@@ -541,7 +541,7 @@ async fn a_scoped_sweep_still_deletes_a_true_orphan() {
     let store = ListingStore::listing();
     let mut rt = runtime(&path, &store);
     let missing = dir.path().join("gone.harvest.db");
-    rt.set_payload_ref_scope(scope(Ok(vec![path.clone(), missing])));
+    rt.set_payload_ref_scope(Some(scope(Ok(vec![path.clone(), missing]))));
     let referenced = referenced_run(&mut rt, 2).await;
     store.age_all(GRACE * 2);
     store.add_aged("orphan", GRACE * 2);

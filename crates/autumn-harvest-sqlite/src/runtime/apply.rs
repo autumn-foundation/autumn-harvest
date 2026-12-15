@@ -300,7 +300,7 @@ impl SqliteRuntime {
         // It runs after the race-loser cancels, as on Postgres. A run with no
         // fork marker reads nothing here.
         if autumn_harvest::fork_plan::fork_marker(history).is_some()
-            && serve_recorded_activities(&tx, exec, &scheduled)?
+            && serve_recorded_activities(&tx, exec, &scheduled, now)?
         {
             produced = true;
         }

@@ -794,21 +794,35 @@ fn unavailable(activity_id: ActivityExecId, name: &str, occurrence: u32) -> Work
 }
 
 /// The blob key of the stored result that `event` records, or `None`.
+///
+/// A result writer records a reference in `ActivityCompleted.output`. A
+/// codec can hide it in the stored row, so the caller passes a decoded event.
 #[must_use]
-pub const fn stored_result_key(_event: &WorkflowEvent) -> Option<String> {
-    None
+pub fn stored_result_key(event: &WorkflowEvent) -> Option<String> {
+    match event {
+        WorkflowEvent::ActivityCompleted { output, .. } => {
+            crate::fan_out::StoredResult::from_recorded_value(output).map(|stored| stored.key)
+        }
+        _ => None,
+    }
 }
 
 /// The failure that a recorded fork serves for a stored result whose blob
 /// no run references any more.
+///
+/// Retention can delete such a blob at any time, so the record cannot serve
+/// it. Both backends serve this event, so a fork fails in the same way.
 #[must_use]
-pub fn served_blob_unavailable(activity_id: ActivityExecId, _key: &str) -> WorkflowEvent {
+pub fn served_blob_unavailable(activity_id: ActivityExecId, key: &str) -> WorkflowEvent {
     WorkflowEvent::ActivityFailed {
         activity_id,
-        error: String::new(),
-        attempt: 0,
-        error_type: String::new(),
-        non_retryable: false,
+        error: format!(
+            "fork record names payload blob {key}, which no run references any more; set an \
+             activity override, or fork with effects = live to run it"
+        ),
+        attempt: 1,
+        error_type: ERROR_TYPE_FORK_EFFECT_UNAVAILABLE.to_string(),
+        non_retryable: true,
         details: None,
     }
 }

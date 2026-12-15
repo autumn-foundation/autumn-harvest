@@ -507,7 +507,9 @@
 //! an over-threshold payload out of line, so the input caps still apply.
 //! Retention releases the blobs of the runs it purges, and
 //! [`SqliteRuntime::sweep_orphaned_blobs`] deletes a blob that no run
-//! references.
+//! references. A store that several files share needs a
+//! [`PayloadRefScope`] on each runtime. Each delete then checks every file
+//! that the scope names, as Postgres checks every shard.
 //!
 //! ## Long-lived runs (issue #2023)
 //!
