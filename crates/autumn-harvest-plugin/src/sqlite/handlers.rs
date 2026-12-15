@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use super::HarvestSqliteError;
 use super::api::{
     ApiState, Caller, audit_route, by_id_response, cancel_exec, map_error, optional_body,
-    parse_exec, refuse_unsupported, resolve_key, write_error,
+    parse_exec, refuse_unsupported, resolve_key, update_refusal, write_error,
 };
 use super::driver::{MAX_RETRY_HOPS, UpdateWithStartParams};
 use super::pause::resolve_audited;
@@ -127,7 +127,7 @@ async fn query_by_id_get(
     State(state): State<ApiState>,
     Path(params): Path<ByIdQueryParams>,
 ) -> Result<Response, AutumnError> {
-    query_by_id(&state, params, Value::Null).await
+    query_by_id(&state, params, Ok(Value::Null)).await
 }
 
 /// `POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}`,
@@ -137,23 +137,23 @@ async fn query_by_id_post(
     Path(params): Path<ByIdQueryParams>,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
-    let handle = state.handle()?;
-    let exec = resolve_key(&handle, &params.workflow_name, &params.workflow_id).await?;
-    let out = match optional_body::<QueryArgs>(&body) {
-        Ok(QueryArgs { args }) => query_answer(&state, exec, &params.query_name, args).await,
-        Err(error) => Err(error),
-    };
-    Ok(by_id_response(out, exec))
+    let args = optional_body::<QueryArgs>(&body).map(|QueryArgs { args }| args);
+    query_by_id(&state, params, args).await
 }
 
+/// Resolve the key, then answer the query. A bad body is refused after the
+/// resolution, so its answer names the run too, as on Postgres.
 async fn query_by_id(
     state: &ApiState,
     params: ByIdQueryParams,
-    args: Value,
+    args: Result<Value, AutumnError>,
 ) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     let exec = resolve_key(&handle, &params.workflow_name, &params.workflow_id).await?;
-    let out = query_answer(state, exec, &params.query_name, args).await;
+    let out = match args {
+        Ok(args) => query_answer(state, exec, &params.query_name, args).await,
+        Err(error) => Err(error),
+    };
     Ok(by_id_response(out, exec))
 }
 
@@ -501,35 +501,16 @@ fn update_with_start_error(
     let HarvestSqliteError::Sqlite(error) = error else {
         return write_error(error);
     };
+    let error = match update_refusal(error, update_id) {
+        Ok(response) => return response,
+        Err(error) => error,
+    };
     match error {
         SqliteError::WorkflowPaused { execution_id } => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": "workflow is paused",
                 "execution_id": execution_id.to_string(),
-            })),
-        )
-            .into_response(),
-        SqliteError::UpdateRejected { reason, .. } => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "update rejected by validator", "reason": reason })),
-        )
-            .into_response(),
-        // Postgres admits an update with no handler, and its replay fails
-        // it. This backend writes nothing, but the answer is the same.
-        SqliteError::UpdateHandlerNotFound { name, .. } => (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "update_id": update_id.to_string(),
-                "error": format!("update handler '{name}' not found"),
-            })),
-        )
-            .into_response(),
-        error @ SqliteError::UpdateTimedOut { .. } => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(json!({
-                "update_id": update_id.to_string(),
-                "message": error.to_string(),
             })),
         )
             .into_response(),
