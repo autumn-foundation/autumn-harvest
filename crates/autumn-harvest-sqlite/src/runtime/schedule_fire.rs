@@ -288,16 +288,14 @@ impl SqliteRuntime {
         // A matching gate skips the slot before the tick, as on Postgres.
         // The skip records its decision and moves the schedule to its next
         // slot after `now`.
-        match admission::gate::check(&tx, name, admission.and_then(|p| p.owner)) {
-            Err(SqliteError::AdmissionBlocked { gate_id, reason }) => {
-                let detail = json!({ "gate_id": gate_id.to_string(), "reason": reason });
-                decide(&tx, &due, "skipped", "admission_blocked", detail, now, now);
-                let next = next_fire_after(&due.cfg.schedule, at(now));
-                schedule::set_next(&tx, name, &due.cfg, millis(next))?;
-                tx.commit()?;
-                return Ok(Outcome::default());
-            }
-            checked => checked?,
+        let owner = admission.and_then(|p| p.owner);
+        if let Some(gate) = admission::gate::blocking_gate(&tx, name, owner)? {
+            let detail = json!({ "gate_id": gate.id.to_string(), "reason": gate.reason });
+            decide(&tx, &due, "skipped", "admission_blocked", detail, now, now);
+            let next = next_fire_after(&due.cfg.schedule, at(now));
+            schedule::set_next(&tx, name, &due.cfg, millis(next))?;
+            tx.commit()?;
+            return Ok(Outcome::default());
         }
         let calendar = due
             .cfg
@@ -423,9 +421,9 @@ impl SqliteRuntime {
         };
         // A matching gate keeps the buffer for a later pass, as the Postgres
         // drain does.
-        match admission::gate::check(&tx, name, admission.and_then(|p| p.owner)) {
-            Err(SqliteError::AdmissionBlocked { .. }) => return Ok(Outcome::default()),
-            checked => checked?,
+        let owner = admission.and_then(|p| p.owner);
+        if admission::gate::blocking_gate(&tx, name, owner)?.is_some() {
+            return Ok(Outcome::default());
         }
         let room = if due.cfg.overlap_policy == OverlapPolicy::AllowAll {
             i64::from(ALLOW_ALL_MAX_STARTS_PER_TICK)

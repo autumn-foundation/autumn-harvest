@@ -109,6 +109,22 @@ fn read_gates(conn: &Connection, active_at: Option<i64>) -> SqliteResult<Vec<Adm
     Ok(gates)
 }
 
+/// The first active gate that matches a new run of `workflow_name`, or
+/// `None`. A producer that answers a block with no error, such as the
+/// schedule tick, reads the gate here.
+///
+/// # Errors
+///
+/// Returns a persistence error if the gates cannot be read.
+pub(in crate::runtime) fn blocking_gate(
+    conn: &Connection,
+    workflow_name: &str,
+    owner: Option<&str>,
+) -> SqliteResult<Option<AdmissionGate>> {
+    let gates = read_gates(conn, Some(Timestamp::now().as_microsecond()))?;
+    Ok(check_admission(&gates, workflow_name, QUEUE, SHARD, owner).cloned())
+}
+
 /// Refuse a new run of `workflow_name` that an active gate matches.
 ///
 /// Each start producer calls this inside its start transaction, before it
@@ -124,11 +140,10 @@ pub(in crate::runtime) fn check(
     workflow_name: &str,
     owner: Option<&str>,
 ) -> SqliteResult<()> {
-    let gates = read_gates(conn, Some(Timestamp::now().as_microsecond()))?;
-    check_admission(&gates, workflow_name, QUEUE, SHARD, owner).map_or(Ok(()), |gate| {
+    blocking_gate(conn, workflow_name, owner)?.map_or(Ok(()), |gate| {
         Err(SqliteError::AdmissionBlocked {
             gate_id: gate.id.0,
-            reason: gate.reason.clone(),
+            reason: gate.reason,
         })
     })
 }

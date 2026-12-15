@@ -460,11 +460,7 @@ impl SqliteRuntime {
         // A fresh admission meets the gate before it takes a token or holds
         // a row. A retry of a held start finds its row above. The fire
         // checks the gate again.
-        let owner = self
-            .workflow_policies
-            .get(workflow_name)
-            .and_then(|p| p.admission.owner);
-        super::gate::check(&self.conn, workflow_name, owner)?;
+        super::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
         if key.len() > THROTTLE_KEY_MAX_BYTES {
             return Err(key_too_long("throttle", key, THROTTLE_KEY_MAX_BYTES));
         }
@@ -662,14 +658,11 @@ impl SqliteRuntime {
             .workflow_policies
             .get(&row.workflow_name)
             .and_then(|p| p.admission.owner);
-        match super::gate::check(&tx, &row.workflow_name, owner) {
-            Err(SqliteError::AdmissionBlocked { .. }) => {
-                let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
-                throttle::hold_until(&tx, row.id, at)?;
-                tx.commit()?;
-                return Ok(Some(false));
-            }
-            checked => checked?,
+        if super::gate::blocking_gate(&tx, &row.workflow_name, owner)?.is_some() {
+            let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
+            throttle::hold_until(&tx, row.id, at)?;
+            tx.commit()?;
+            return Ok(Some(false));
         }
         if !throttle::try_take(&tx, &row.bucket, now)? {
             return Ok(None);
