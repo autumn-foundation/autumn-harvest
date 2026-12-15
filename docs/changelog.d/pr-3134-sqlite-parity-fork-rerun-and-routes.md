@@ -257,3 +257,19 @@ child. The shared `EraseGate` in the core holds the gate decision. The
 SQLite plugin serves `POST /workflows/{id}/erase-payloads`. Tests:
 `append_only_guard` and `erasure` in the SQLite suite, and `erase_parity`
 in the SQLite plugin suite.
+
+**Codec key rotation on SQLite (issue #2945).**
+`SqliteRuntime::sweep_codec_reencryption_once` runs the lazy re-encryption
+sweep with the Postgres rules. It moves each stored envelope under another
+key onto the active key, under the `codec_rotation` sanction of the guard.
+A compare-and-swap makes it lose to an erasure. The new
+`harvest_codec_rotation_cursor` table holds the progress of a pass, and a
+census confirms its completion. The sweep also converts the entity
+snapshot column. `codec_rotation_progress` reports the rows under each key
+id. The SQLite plugin driver runs one batch per tick with
+`WorkerConfig::codec_rotation_batch_size`, and the plugin serves
+`GET /admin/codec/rotation` with the Postgres body. Both routes build that
+body with one shared function. Key activation and retirement with the key
+state table stay a gap. Tests: `codec_rotation` in the SQLite suite,
+`codec_rotation_parity` in the SQLite plugin suite, and the two driver
+sweep tests.

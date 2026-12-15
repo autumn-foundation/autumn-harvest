@@ -1790,10 +1790,49 @@ codec function. `ReplayInput::load` decodes under the default codecs, as the
 Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
 codecs of the app.
 
-The run columns hold plain values. `encode_payload_columns` and key
-rotation are not ported yet. An erasure replaces an envelope with the
-tombstone as a whole, so it needs no key. See
-[Gaps and follow-ups](#12-gaps-and-follow-ups).
+The run columns hold plain values. `encode_payload_columns` is not ported
+yet. An erasure replaces an envelope with the tombstone as a whole, so it
+needs no key. See [Gaps and follow-ups](#12-gaps-and-follow-ups).
+
+### Codec key rotation
+
+`SqliteRuntime::sweep_codec_reencryption_once` runs one batch of the lazy
+re-encryption sweep, as the Postgres `sweep_codec_reencryption_once` does.
+Register the new key, make it the active key, and the sweep moves each
+stored envelope under another key onto it. Only the ciphertext inside the
+payload fields changes. The event type, `seq`, order and append time stay,
+so each history decodes and replays as before.
+
+The sweep keeps the Postgres rules:
+
+- It writes each row with a compare-and-swap under the `codec_rotation`
+  sanction of the append-only guard. So it loses to an erasure, and never
+  writes ciphertext over a tombstone.
+- `harvest_codec_rotation_cursor` holds the progress of the pass. A pass
+  under another key is stale, so a rotation, a second rotation and a
+  rollback each start from the first row.
+- A pass that reaches the end confirms its completion with a census. A
+  completed pass runs the census again every
+  `COMPLETED_CURSOR_REVALIDATION_SECS`, on the clock of the runtime.
+- A row that does not decode stays as it is. The pass then does not
+  complete, and the next batch tries the row again.
+- With no keyed codec, or with the identity codec as the active key, a
+  batch sends no statement. A batch of `0` or less turns the sweep off.
+
+The codec columns outside the event log hold the entity snapshot only, as
+the entity state trigger copies an encoded value. The run columns hold
+plain values, so they have nothing to rotate. The census and the sweep read
+each envelope in Rust, so the two agree on what an envelope is.
+
+`SqliteRuntime::codec_rotation_progress` and
+`SqliteReader::codec_rotation_progress_against` report the rows under each
+key id and the cursor, as `load_shard_rotation_progress` does. The plugin
+driver runs one batch per tick with
+`WorkerConfig::codec_rotation_batch_size`, and serves
+`GET /admin/codec/rotation`.
+
+Key activation and retirement with the key state table are not ported.
+Retire a key only when the progress report shows no row under it.
 
 ### Payload store and the fan-out result writer
 
@@ -2312,7 +2351,8 @@ implementation does not ship. The silent gaps follow the list.
   #2949.
 - The management routes that answer `501`: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
-  column encoding and key rotation: #2945.
+  column encoding, and the activation and retirement of a codec key with
+  the key state table: #2945.
 - The SLA scanner and the observability options: #2946.
 - Tenants, workflow audit rows and the agent options: #2947.
 - Queues, several workers and several processes on one database,
