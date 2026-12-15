@@ -56,6 +56,7 @@ mod resident_tests;
 mod tests;
 
 pub use activity_ops::{ForceFailActivityOutcome, RetryActivityNowOutcome};
+pub use admission::producer_contract as admission_producer_contract;
 pub use admission::status as admission_status;
 pub use admission::{
     Admission, BatchAdmission, DebounceAdmission, PendingKind, PendingStart, ThrottleAdmission,

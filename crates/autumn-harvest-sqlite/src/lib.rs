@@ -1012,6 +1012,7 @@ pub use crate::runtime::{
     RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest,
     SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
     ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
+    admission_producer_contract,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,

@@ -10,6 +10,7 @@
 
 mod admit;
 mod deferred;
+mod gate;
 mod quota;
 pub mod status;
 mod throttle;
@@ -33,6 +34,7 @@ use super::outcome::StartOutcome;
 pub(in crate::runtime) use admit::{
     SlotGate, SlotRun, gate_slot, give_back_slot, is_throttled, slot_is_held,
 };
+pub use gate::producer_contract;
 pub(in crate::runtime) use quota::enforce_history_bytes;
 pub use quota::llm_budget;
 pub use status::{
