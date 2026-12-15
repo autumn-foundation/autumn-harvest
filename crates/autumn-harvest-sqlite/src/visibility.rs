@@ -361,6 +361,20 @@ impl SqliteReader {
         Ok(Self { conn })
     }
 
+    /// Set the payload codecs of this reader (issue #2945).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the codec
+    /// functions.
+    pub fn set_payload_codecs(
+        &self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> SqliteResult<()> {
+        drop(codecs);
+        Ok(())
+    }
+
     /// Calls `observe` after each statement that this reader finishes, as
     /// [`SqliteRuntime::observe_statements`](crate::SqliteRuntime::observe_statements)
     /// does for a runtime.

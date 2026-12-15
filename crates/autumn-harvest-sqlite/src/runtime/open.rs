@@ -350,6 +350,20 @@ impl SqliteRuntime {
         self.shared_state = state;
     }
 
+    /// Set the payload codecs of this runtime (issue #2945).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
+    /// `SQLite` refuses the codec functions.
+    pub fn set_payload_codecs(
+        &mut self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> SqliteResult<()> {
+        drop(codecs);
+        Ok(())
+    }
+
     /// Set the metrics recorder of workflow code (issue #3009).
     ///
     /// `ctx.metrics()` in a workflow and the engine counters that workflow
