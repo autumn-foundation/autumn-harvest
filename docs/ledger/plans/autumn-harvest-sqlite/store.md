@@ -179,6 +179,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
 
+## `load_history_with_codecs`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
+
 ## `mark_signal_delivered`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

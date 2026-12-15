@@ -160,6 +160,14 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["load_history_with_codecs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["mark_signal_delivered"]
 driver = "per_task"
 backend = ["sqlite"]

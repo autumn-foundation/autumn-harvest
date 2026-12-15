@@ -49,14 +49,17 @@ pub struct ReplayInput {
 }
 
 impl ReplayInput {
-    /// Read the rows of `exec`.
+    /// Read the rows of `exec`, decoded under the default payload codecs.
+    ///
+    /// The connection needs no codec function, so an embedder can open its
+    /// own. The Postgres `load_history` uses the same default codecs.
     ///
     /// # Errors
     ///
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
-    /// a persistence error if a row cannot be read.
+    /// a persistence error if a row cannot be read or decoded.
     pub fn load(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, store::load_history)
+        Self::load_with_codecs(conn, exec, &PayloadCodecs::default())
     }
 
     /// Read the rows of `exec`, decoded under `codecs`.
@@ -67,9 +70,18 @@ impl ReplayInput {
     pub fn load_with_codecs(
         conn: &Connection,
         exec: ExecutionId,
-        _codecs: &PayloadCodecs,
+        codecs: &PayloadCodecs,
     ) -> SqliteResult<Self> {
-        Self::load(conn, exec)
+        Self::load_with(conn, exec, |conn, exec| {
+            store::load_history_with_codecs(conn, exec, codecs)
+        })
+    }
+
+    /// Read the rows of `exec`, decoded by the codec function of `conn`.
+    ///
+    /// A runtime and a reader put their codecs on their own connection.
+    pub(crate) fn load_installed(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
+        Self::load_with(conn, exec, store::load_history)
     }
 
     /// Read the rows of `exec`, with the history as the store holds it.
@@ -211,7 +223,7 @@ impl QueryReplay {
         shared_state: SharedState,
         exec: ExecutionId,
     ) -> SqliteResult<Self> {
-        let rows = ReplayInput::load(conn, exec)?;
+        let rows = ReplayInput::load_installed(conn, exec)?;
         let handler = *workflows
             .get(&rows.workflow_name)
             .ok_or_else(|| SqliteError::UnknownWorkflow(rows.workflow_name.clone()))?;

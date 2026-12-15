@@ -1750,6 +1750,11 @@ codec. A copied event keeps its stored bytes.
 `timed_history` and `stored_replay_input` return each envelope as the file
 holds it, as the Postgres operator reads do.
 
+An embedder can read a run on its own connection. That connection has no
+codec function. `ReplayInput::load` decodes under the default codecs, as the
+Postgres `load_history` does. `ReplayInput::load_with_codecs` takes the
+codecs of the app.
+
 The run columns hold plain values. `encode_payload_columns`, a payload
 store, erasure and key rotation are not ported yet. See
 [Gaps and follow-ups](#12-gaps-and-follow-ups).

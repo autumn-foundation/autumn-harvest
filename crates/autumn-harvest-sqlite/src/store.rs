@@ -885,6 +885,22 @@ pub fn load_history_sized(
     Ok((out, bytes))
 }
 
+/// Load the full ordered history, decoded under `codecs`.
+///
+/// The decode runs here, not in a codec function. So the load also serves
+/// a connection that an embedder opens.
+pub fn load_history_with_codecs(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+) -> SqliteResult<Vec<WorkflowEvent>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq")?;
+    let rows = stmt.query_map(params![exec_id.to_string()], |row| row.get::<_, String>(0))?;
+    rows.map(|row| crate::codec::decode_stored(codecs, &row?))
+        .collect()
+}
+
 /// The successor that `exec_id` continued as, if any (issue #2023).
 ///
 /// Only a run that ends with `WorkflowContinuedAsNew` has one. A reuse-policy

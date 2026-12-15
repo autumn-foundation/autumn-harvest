@@ -946,7 +946,7 @@ impl SqliteReader {
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
     /// read error.
     pub fn replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
-        crate::query::ReplayInput::load(&self.conn, exec)
+        crate::query::ReplayInput::load_installed(&self.conn, exec)
     }
 
     /// As [`replay_input`](Self::replay_input), with the history as the store

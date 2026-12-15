@@ -137,6 +137,22 @@ fn decode(
     Ok(Some(serde_json::to_string(&event)?))
 }
 
+/// Decode the stored event `text` under `codecs`, with no codec function.
+///
+/// An embedder connection has no codec function. Its replay load decodes
+/// each row here.
+///
+/// # Errors
+///
+/// Returns the error of the codec function when a codec cannot decode a
+/// field. Returns a JSON error when the text is not an event.
+pub fn decode_stored(codecs: &PayloadCodecs, text: &str) -> SqliteResult<WorkflowEvent> {
+    Ok(match decode(codecs, text).map_err(user_error)? {
+        Some(decoded) => serde_json::from_str(&decoded)?,
+        None => serde_json::from_str(text)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
