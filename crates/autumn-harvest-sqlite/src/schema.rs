@@ -217,7 +217,18 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     legal_hold_until INTEGER,              -- the hold end in epoch microseconds.
                                            -- NULL = the hold has no end.
     legal_hold_reason TEXT,                -- the reason of the hold, if any.
-    legal_hold_actor TEXT                  -- who set the hold.
+    legal_hold_actor TEXT,                 -- who set the hold.
+    sla_ms INTEGER,                        -- the soft SLA budget in milliseconds,
+                                           -- clamped to the execution timeout.
+                                           -- NULL = no SLA. A successor re-anchors
+                                           -- its SLA deadline with it.
+    sla_deadline_at INTEGER,               -- the epoch-millisecond SLA deadline.
+                                           -- NULL = no SLA. A pause moves it.
+    sla_breached INTEGER NOT NULL DEFAULT 0, -- 1 once a drive pass saw the run
+                                           -- pass its SLA deadline. Each run
+                                           -- breaches at most once.
+    sla_breached_at INTEGER                -- the time of the breach scan in epoch
+                                           -- microseconds. NULL = no breach.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1031,6 +1042,10 @@ use crate::error::SqliteResult;
 /// - **payload store** — `harvest_tasks.result_writer`. It defaults to 0, so
 ///   an old row writes its result inline. The `harvest_payload_refs` table
 ///   is new, so the base [`SCHEMA`] adds it.
+/// - **workflow SLA** — `harvest_executions.sla_ms`, `sla_deadline_at`,
+///   `sla_breached` and `sla_breached_at`. Each is nullable or defaults to
+///   0, so an old row has no SLA and no breach. The partial index of the
+///   breach scan is built here, after the columns.
 ///
 /// # Errors
 ///
@@ -1131,7 +1146,30 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_start_source_columns(conn)?;
     add_schedule_origin_columns(conn)?;
     add_triage_hold_columns(conn)?;
+    add_sla_columns(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the soft SLA of a run to an older file, and the index that the
+/// breach scan reads. An old row has no budget, no deadline and no breach.
+/// The index is built here, because the base [`SCHEMA`] runs before an old
+/// table has the columns.
+fn add_sla_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("sla_ms", "INTEGER"),
+        ("sla_deadline_at", "INTEGER"),
+        ("sla_breached", "INTEGER NOT NULL DEFAULT 0"),
+        ("sla_breached_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    conn.execute_batch(crate::sla::SLA_INDEX)?;
+    Ok(())
 }
 
 /// Add the execution timeout and the workflow retry of issue #2029 to an
@@ -2010,6 +2048,42 @@ mod tests {
         let fresh = Connection::open_in_memory().unwrap();
         fresh.execute_batch(SCHEMA).unwrap();
         for column in ["paused_at", "pause_reason", "pause_actor"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // An old `harvest_executions` gets the four SLA columns. The old row has
+    // no SLA and no breach.
+    #[test]
+    fn migrate_adds_the_sla_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<i64>, Option<i64>, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT sla_ms, sla_deadline_at, sla_breached, sla_breached_at \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, 0, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in [
+            "sla_ms",
+            "sla_deadline_at",
+            "sla_breached",
+            "sla_breached_at",
+        ] {
             assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
         }
     }

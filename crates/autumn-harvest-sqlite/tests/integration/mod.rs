@@ -90,6 +90,7 @@ mod signal_ingest;
 mod signal_timeout;
 mod signal_with_start;
 mod single_writer_lock;
+mod sla_breach;
 mod statement_reuse;
 mod subsecond_timer;
 mod terminal_drain;
