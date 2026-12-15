@@ -733,6 +733,38 @@ impl SqliteReader {
 
 /// The operator reads of the management API (issue #2468).
 impl SqliteReader {
+    /// Every stored schedule override, by workflow name.
+    ///
+    /// A DAG schedule names its DAG. A row whose fields do not parse is
+    /// listed with its text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_overrides(&self) -> SqliteResult<Vec<crate::ScheduleOverrideRow>> {
+        crate::admin_reads::schedule_overrides(&self.conn)
+    }
+
+    /// Each table of the current schema that the file lacks.
+    /// A file that the runtime migrated lacks none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn missing_schema_tables(&self) -> SqliteResult<Vec<String>> {
+        crate::admin_reads::missing_schema_tables(&self.conn)
+    }
+
+    /// The usage of each group in the window of `query`, by group name.
+    /// It has the metrics of the Postgres usage report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if a query fails.
+    pub fn usage(&self, query: &crate::UsageQuery) -> SqliteResult<Vec<crate::UsageRow>> {
+        crate::admin_reads::usage(&self.conn, query)
+    }
+
     /// The number of runs per `(state, workflow_name)` group.
     ///
     /// # Errors

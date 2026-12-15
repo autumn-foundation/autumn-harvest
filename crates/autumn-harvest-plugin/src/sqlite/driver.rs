@@ -187,6 +187,9 @@ pub struct Registry {
     pub worker_id: String,
     /// `HarvestPlugin::retention`. Each driver runs it on its own file.
     pub retention: RetentionConfig,
+    /// The configuration that `GET /admin/config` reports. A test registry
+    /// has none, and the route then answers `503`.
+    pub effective_config: Option<Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
 }
 
 impl Registry {
@@ -210,6 +213,7 @@ impl Registry {
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
+            effective_config: None,
         }
     }
 }

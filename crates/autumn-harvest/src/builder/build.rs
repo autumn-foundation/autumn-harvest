@@ -220,6 +220,8 @@ impl HarvestBuilder {
             self.worker_config.default_activity_start_to_close,
         );
 
+        let usage_window_ceiling = self.resolved_usage_window_ceiling();
+        let usage_max_groups = self.resolved_usage_max_groups();
         let mut worker_config = self.worker_config;
         let max_workflow_start_delay = self
             .max_workflow_start_delay
@@ -230,13 +232,6 @@ impl HarvestBuilder {
             .unknown_target_grace_window
             .unwrap_or(worker_config.unknown_target_grace_window);
         worker_config.unknown_target_grace_window = unknown_target_grace_window;
-
-        let usage_window_ceiling = self
-            .usage_window_ceiling
-            .unwrap_or_else(crate::usage::default_usage_window_ceiling);
-        let usage_max_groups = self
-            .usage_max_groups
-            .unwrap_or_else(crate::usage::default_usage_max_groups);
 
         let telemetry_arc = Arc::new(self.telemetry.unwrap_or_default());
         let payload_offloader = self.payload_store.clone().map(|store| {

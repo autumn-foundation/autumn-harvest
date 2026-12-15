@@ -1022,6 +1022,9 @@ pub struct Catalog {
     /// The workflow names of the code schedules (issue #2471). A `PATCH`
     /// of one sets an override. A `PATCH` of another schedule edits it.
     pub code_schedules: std::collections::BTreeSet<String>,
+    /// The configuration that `GET /admin/config` reports.
+    pub effective_config:
+        Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
     /// The app state of a replay.
     ///
     /// The state holds `AppState`, and `AppState` holds this handle. A weak
@@ -1080,6 +1083,7 @@ impl Catalog {
                 .iter()
                 .map(|schedule| schedule.workflow_name.clone())
                 .collect(),
+            effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }
     }

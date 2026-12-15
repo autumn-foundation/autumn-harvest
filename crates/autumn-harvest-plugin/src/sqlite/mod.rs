@@ -30,6 +30,7 @@
 //! let an app believe a protection or a feature is on.
 
 mod activities;
+mod admin_reads;
 mod admission;
 pub mod agent;
 mod answers;
@@ -195,6 +196,10 @@ struct StartParts {
     max_workflow_pause_duration: Duration,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
+    /// The worker configuration, for `GET /admin/config`.
+    worker_config: autumn_harvest::builder::WorkerConfig,
+    /// The resolved payload caps and usage limits, for `GET /admin/config`.
+    payload_caps: autumn_harvest::effective_config::PayloadCapsView,
 }
 
 impl StartParts {
@@ -215,7 +220,18 @@ impl StartParts {
             max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
             worker_labels: builder.worker_config().labels.clone(),
             max_workflow_pause_duration: builder.worker_config().max_workflow_pause_duration,
+            worker_config: builder.worker_config().clone(),
+            payload_caps: builder.payload_caps_view(),
         }
+    }
+
+    /// The configuration that `GET /admin/config` reports, for a driver
+    /// that ticks every `tick`.
+    fn effective_config(
+        &self,
+        tick: Duration,
+    ) -> autumn_harvest::effective_config::EffectiveConfigView {
+        admin_reads::capture_config(&self.worker_config, self.payload_caps.clone(), tick)
     }
 }
 
@@ -366,7 +382,7 @@ fn lifecycle_hooks(
         let slot = Arc::clone(&startup_slot);
         let handles = startup_handles.clone();
         let api_state = startup_api_state.clone();
-        async move { start(&state, &slot, &handles, &api_state).await }
+        async move { Box::pin(start(&state, &slot, &handles, &api_state)).await }
     })
     .on_shutdown(move || {
         let slot = Arc::clone(&slot);
@@ -783,6 +799,8 @@ async fn start(
         app_config.database.effective_primary_url(),
     )
     .map_err(AutumnError::service_unavailable_msg)?;
+    let tick = Duration::from_millis(sqlite_config.tick_ms);
+    let effective_config = Arc::new(parts.effective_config(tick));
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,
@@ -799,9 +817,9 @@ async fn start(
         worker_labels: parts.worker_labels,
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
         worker_id: uuid::Uuid::new_v4().to_string(),
+        effective_config: Some(effective_config),
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
-    let tick = Duration::from_millis(sqlite_config.tick_ms);
     let (runtime, auth_store) = open_control(
         path.clone(),
         Arc::clone(&registry),

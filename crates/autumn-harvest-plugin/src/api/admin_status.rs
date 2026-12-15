@@ -129,13 +129,13 @@ pub(super) async fn effective_config(
     }))
 }
 
-/// The body of `GET /admin/config`.
+/// The body of `GET /admin/config`. The SQLite plugin answers with it too.
 #[derive(Serialize)]
-pub(super) struct EffectiveConfigResponse {
+pub struct EffectiveConfigResponse {
     #[serde(flatten)]
-    view: autumn_harvest::effective_config::EffectiveConfigView,
-    overrides: Option<crate::overrides_api::OverrideCounts>,
-    tls: crate::tls_policy_api::TlsPolicyView,
+    pub view: autumn_harvest::effective_config::EffectiveConfigView,
+    pub overrides: Option<crate::overrides_api::OverrideCounts>,
+    pub tls: crate::tls_policy_api::TlsPolicyView,
 }
 
 /// `GET /admin/canary` — synthetic liveness canary freshness report.

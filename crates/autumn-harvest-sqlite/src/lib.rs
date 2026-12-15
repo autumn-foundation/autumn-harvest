@@ -933,6 +933,7 @@
 //! **never** silently dropped, and a history written here always replays
 //! byte-identically on the core `WorkflowReplayer`.
 
+mod admin_reads;
 mod agent_policy_log;
 mod agent_store;
 #[doc(hidden)]
@@ -985,6 +986,9 @@ pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
 
 #[doc(hidden)]
+pub use crate::admin_reads::{
+    ScheduleOverrideRow, UNATTRIBUTED_GROUP, UsageQuery, UsageRow, schema_tables,
+};
 pub use crate::agent_policy_log::SqlitePolicyLog;
 #[doc(hidden)]
 pub use crate::agent_store::SqliteAgentStoreDb;
