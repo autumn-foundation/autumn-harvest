@@ -9,6 +9,10 @@
 //! that reaches the handler also writes one `harvest_audit_log` row, a
 //! refused request included.
 //!
+//! A change and its success audit row commit in one transaction. So a
+//! change never lands without its audit row. The process applies the new
+//! policy only after the commit.
+//!
 //! The process that serves a change applies it at once. Each other process
 //! reads the row within one
 //! [`REFRESH_TTL`](autumn_harvest::pq_tls::store::REFRESH_TTL), with no
@@ -29,8 +33,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{HarvestApiState, acquire_conn, audit_context, map_error};
 
-const ROUTE_PUT: &str = "PUT /admin/tls/key-exchange-policy";
-const ROUTE_DELETE: &str = "DELETE /admin/tls/key-exchange-policy";
+/// The `route_or_command` of the audit row of a `PUT`.
+pub const ROUTE_PUT: &str = "PUT /admin/tls/key-exchange-policy";
+/// The `route_or_command` of the audit row of a `DELETE`.
+pub const ROUTE_DELETE: &str = "DELETE /admin/tls/key-exchange-policy";
 
 /// The TLS state of this process.
 ///
@@ -82,6 +88,32 @@ pub struct TlsPolicyPutRequest {
     key_exchange: KxPolicy,
 }
 
+impl TlsPolicyPutRequest {
+    /// The policy to store.
+    #[must_use]
+    pub const fn key_exchange(&self) -> KxPolicy {
+        self.key_exchange
+    }
+}
+
+/// The `error_summary` of a body that does not decode. Both backends audit
+/// it.
+pub fn invalid_body_summary(rejection: &axum::extract::rejection::JsonRejection) -> String {
+    format!("invalid request body: {}", rejection.body_text())
+}
+
+impl TlsPolicyChangeView {
+    /// The body of `change`, which this process applies now.
+    pub(crate) fn applied(change: &KxPolicyChange) -> Self {
+        Self {
+            old: change.old,
+            new: change.new,
+            revision: change.revision,
+            key_exchange: change.new.unwrap_or_else(pq_tls::config_policy),
+        }
+    }
+}
+
 /// Read the stored row on the default shard.
 pub async fn read_stored(
     api_state: &HarvestApiState,
@@ -124,33 +156,30 @@ impl<'a> AuditCall<'a> {
     }
 }
 
-/// Insert one `harvest_audit_log` row.
+impl AuditCall<'_> {
+    /// The audit row of this request with `status` and `summary`.
+    const fn record<'a>(&'a self, status: &'a str, summary: &'a str) -> NewAuditRecord<'a> {
+        NewAuditRecord {
+            actor: self.actor,
+            operation: self.operation,
+            target_type: TARGET_TLS_POLICY,
+            target_id: None,
+            route_or_command: self.route,
+            request_id: self.request_id,
+            idempotency_key: None,
+            status,
+            error_summary: Some(summary),
+            shard_id: None,
+            source: self.source,
+        }
+    }
+}
+
+/// Insert the audit row of a refused request.
 ///
-/// A failed request logs its audit error and keeps its own error. A
-/// succeeded request returns the audit error, because an unaudited change
-/// must not report success.
-async fn audit_call(
-    api_state: &HarvestApiState,
-    call: &AuditCall<'_>,
-    outcome: Result<&str, &str>,
-) -> Result<(), AutumnError> {
-    let (status, error_summary) = match outcome {
-        Ok(summary) => (STATUS_SUCCEEDED, summary),
-        Err(summary) => (STATUS_FAILED, summary),
-    };
-    let record = NewAuditRecord {
-        actor: call.actor,
-        operation: call.operation,
-        target_type: TARGET_TLS_POLICY,
-        target_id: None,
-        route_or_command: call.route,
-        request_id: call.request_id,
-        idempotency_key: None,
-        status,
-        error_summary: Some(error_summary),
-        shard_id: None,
-        source: call.source,
-    };
+/// The request keeps its own error. An audit error is logged only.
+async fn audit_refusal(api_state: &HarvestApiState, call: &AuditCall<'_>, summary: &str) {
+    let record = call.record(STATUS_FAILED, summary);
     let inserted = async {
         let pool = api_state.storage_pool().map_err(map_error)?;
         let mut conn = acquire_conn(pool.default_pool()).await?;
@@ -159,58 +188,51 @@ async fn audit_call(
             .map_err(map_error)
     }
     .await;
-    match inserted {
-        Ok(_) => Ok(()),
-        Err(error) if outcome.is_err() => {
-            tracing::warn!(
-                error = %error,
-                "audit insert failed for a TLS key exchange policy change"
-            );
-            Ok(())
-        }
-        Err(error) => Err(error),
+    if let Err(error) = inserted {
+        tracing::warn!(
+            error = %error,
+            "audit insert failed for a TLS key exchange policy change"
+        );
     }
 }
 
-/// The name of a stored policy in an audit summary.
-fn stored_name(policy: Option<KxPolicy>) -> &'static str {
-    policy.map_or("config", KxPolicy::as_str)
+/// Store `policy` and insert its success audit row in one transaction.
+///
+/// So a change never lands without its audit row. A failed audit insert
+/// rolls the change back.
+async fn commit_change(
+    api_state: &HarvestApiState,
+    call: &AuditCall<'_>,
+    policy: Option<KxPolicy>,
+) -> Result<KxPolicyChange, AutumnError> {
+    use diesel_async::AsyncConnection;
+
+    let pool = api_state.storage_pool().map_err(map_error)?;
+    let mut conn = acquire_conn(pool.default_pool()).await?;
+    Box::pin(conn.transaction(async |conn| {
+        let change = store::store(conn, policy, call.actor).await?;
+        let summary = change.audit_summary();
+        audit::insert_audit(conn, &call.record(STATUS_SUCCEEDED, &summary)).await?;
+        Ok::<_, HarvestError>(change)
+    }))
+    .await
+    .map_err(map_error)
 }
 
-/// Store `policy`, apply it to this process, and audit the outcome.
+/// Store `policy`, audit the outcome, and apply the change to this process.
 async fn change(
     api_state: &HarvestApiState,
     call: &AuditCall<'_>,
     policy: Option<KxPolicy>,
 ) -> Result<Json<TlsPolicyChangeView>, AutumnError> {
-    let result: Result<KxPolicyChange, AutumnError> = async {
-        let pool = api_state.storage_pool().map_err(map_error)?;
-        let mut conn = acquire_conn(pool.default_pool()).await?;
-        store::store(&mut conn, policy, call.actor)
-            .await
-            .map_err(map_error)
-    }
-    .await;
-    match result {
+    match commit_change(api_state, call, policy).await {
         Ok(change) => {
-            let summary = format!(
-                "from {} to {}, revision {}",
-                stored_name(change.old),
-                stored_name(change.new),
-                change.revision
-            );
-            audit_call(api_state, call, Ok(&summary)).await?;
-            let key_exchange = change.new.unwrap_or_else(pq_tls::config_policy);
-            pq_tls::set_policy(key_exchange);
-            Ok(Json(TlsPolicyChangeView {
-                old: change.old,
-                new: change.new,
-                revision: change.revision,
-                key_exchange,
-            }))
+            let view = TlsPolicyChangeView::applied(&change);
+            pq_tls::set_policy(view.key_exchange);
+            Ok(Json(view))
         }
         Err(error) => {
-            audit_call(api_state, call, Err(&error.to_string())).await?;
+            audit_refusal(api_state, call, &error.to_string()).await;
             Err(error)
         }
     }
@@ -229,12 +251,12 @@ pub async fn put_tls_policy(
     let request = match request {
         Ok(Json(request)) => request,
         Err(rejection) => {
-            let summary = format!("invalid request body: {}", rejection.body_text());
-            audit_call(&api_state, &call, Err(&summary)).await?;
+            let summary = invalid_body_summary(&rejection);
+            audit_refusal(&api_state, &call, &summary).await;
             return Err(map_error(HarvestError::Config(summary)));
         }
     };
-    change(&api_state, &call, Some(request.key_exchange)).await
+    change(&api_state, &call, Some(request.key_exchange())).await
 }
 
 /// `DELETE /admin/tls/key-exchange-policy`.
@@ -264,11 +286,5 @@ mod tests {
         )
         .expect_err("an unknown key fails");
         assert!(error.to_string().contains("reason"), "{error}");
-    }
-
-    #[test]
-    fn an_audit_summary_names_a_reset_as_the_config() {
-        assert_eq!(stored_name(None), "config");
-        assert_eq!(stored_name(Some(KxPolicy::RequirePq)), "require-pq");
     }
 }

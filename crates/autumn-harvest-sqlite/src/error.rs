@@ -658,6 +658,11 @@ pub enum SqliteError {
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
 
+    /// A change of the stored TLS key exchange policy breaks a rule of the
+    /// change, such as a blank actor. It holds the Postgres text.
+    #[error("{0}")]
+    InvalidTlsPolicy(String),
+
     /// A write ledger entry, or a stored ledger row, breaks a ledger rule
     /// (issue #3072). A refused batch writes no row.
     #[error(transparent)]

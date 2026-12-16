@@ -705,6 +705,16 @@ impl SqliteAuthStore {
         })
     }
 
+    /// The stored TLS key exchange policy of the file, on the read
+    /// connection. `None` when no operator ever stored a policy.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::tls_policy::read`].
+    pub fn tls_policy(&self) -> SqliteResult<Option<crate::tls_policy::StoredTlsPolicy>> {
+        self.with_reader(crate::tls_policy::read)
+    }
+
     /// The audit rows that match `filter`, newest first.
     ///
     /// The order is `(occurred_at, id)`, descending. `before` with

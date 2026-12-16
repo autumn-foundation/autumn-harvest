@@ -11,46 +11,18 @@
 //! A refresh that cannot read the row keeps the policy that the process has.
 //! A database outage then never turns `require-pq` off.
 
-use std::time::Duration;
-
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use jiff::Timestamp;
 use jiff_diesel::ToDiesel;
-use serde::Serialize;
 
 use super::KxPolicy;
 #[cfg(feature = "testing")]
 use super::policy::PolicyCell;
-use crate::error::{HarvestError, HarvestResult, database_error};
+pub use super::stored::{KxPolicyChange, REFRESH_TTL, StoredKxPolicy, effective};
+use crate::error::{HarvestResult, database_error};
 use crate::schema::harvest_tls_policy::dsl;
-
-/// How often each process reads the stored policy.
-pub const REFRESH_TTL: Duration = Duration::from_secs(5);
-
-/// The stored row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StoredKxPolicy {
-    /// The stored policy. `None` after a reset: the config decides.
-    pub policy: Option<KxPolicy>,
-    /// The number of sets and resets so far.
-    pub revision: u64,
-    /// The actor of the last change.
-    pub updated_by: String,
-    /// The time of the last change.
-    pub updated_at: Timestamp,
-}
-
-/// One set or reset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct KxPolicyChange {
-    /// The stored policy before the change.
-    pub old: Option<KxPolicy>,
-    /// The stored policy after the change. `None` after a reset.
-    pub new: Option<KxPolicy>,
-    /// The revision after the change.
-    pub revision: u64,
-}
+use crate::tls_policy_rules::{check_actor, decode_revision, next_revision, revision_column};
 
 #[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = crate::schema::harvest_tls_policy)]
@@ -66,23 +38,12 @@ struct Row {
 impl Row {
     /// Decode a stored row. An unknown value is an error, never a default.
     fn decode(self) -> HarvestResult<StoredKxPolicy> {
-        let policy = self
-            .key_exchange
-            .map(|value| value.parse::<KxPolicy>())
-            .transpose()
-            .map_err(|error| HarvestError::Config(format!("harvest_tls_policy: {error}")))?;
-        let revision = u64::try_from(self.revision).map_err(|_| {
-            HarvestError::Config(format!(
-                "harvest_tls_policy holds an unreadable revision ({})",
-                self.revision
-            ))
-        })?;
-        Ok(StoredKxPolicy {
-            policy,
-            revision,
-            updated_by: self.updated_by,
-            updated_at: self.updated_at,
-        })
+        StoredKxPolicy::decode(
+            self.key_exchange.as_deref(),
+            decode_revision(self.revision)?,
+            self.updated_by,
+            self.updated_at,
+        )
     }
 }
 
@@ -92,6 +53,9 @@ impl Row {
 ///
 /// [`HarvestError::Database`] when the read fails, and
 /// [`HarvestError::Config`] for a row that does not decode.
+///
+/// [`HarvestError::Database`]: crate::error::HarvestError::Database
+/// [`HarvestError::Config`]: crate::error::HarvestError::Config
 pub async fn read(conn: &mut AsyncPgConnection) -> HarvestResult<Option<StoredKxPolicy>> {
     select_row(conn, false).await
 }
@@ -117,16 +81,15 @@ async fn select_row(
 ///
 /// [`HarvestError::Config`] for an empty actor or a corrupt row, and
 /// [`HarvestError::Database`] when a read or write fails.
+///
+/// [`HarvestError::Database`]: crate::error::HarvestError::Database
+/// [`HarvestError::Config`]: crate::error::HarvestError::Config
 pub async fn store(
     conn: &mut AsyncPgConnection,
     policy: Option<KxPolicy>,
     actor: &str,
 ) -> HarvestResult<KxPolicyChange> {
-    if actor.trim().is_empty() {
-        return Err(HarvestError::Config(
-            "a TLS key exchange policy change needs an actor".to_owned(),
-        ));
-    }
+    check_actor(actor)?;
     Box::pin(conn.transaction(async |conn| {
         // A first change has no row for FOR UPDATE to lock. The advisory
         // lock serializes two first changes, so each one reads the other.
@@ -136,10 +99,8 @@ pub async fn store(
             .map_err(database_error)?;
         let stored = select_row(conn, true).await?;
         let old = stored.as_ref().and_then(|row| row.policy);
-        let revision = stored.map_or(0, |row| row.revision) + 1;
-        let revision_sql = i64::try_from(revision).map_err(|_| {
-            HarvestError::Config("the TLS key exchange policy revision is full".to_owned())
-        })?;
+        let revision = next_revision(stored.map(|row| row.revision))?;
+        let revision_sql = revision_column(revision)?;
         let values = (
             dsl::singleton.eq(true),
             dsl::key_exchange.eq(policy.map(KxPolicy::as_str)),
@@ -162,12 +123,6 @@ pub async fn store(
         })
     }))
     .await
-}
-
-/// The policy that a process applies: the stored one, else `config`.
-#[must_use]
-pub fn effective(config: KxPolicy, stored: Option<&StoredKxPolicy>) -> KxPolicy {
-    stored.and_then(|row| row.policy).unwrap_or(config)
 }
 
 /// Read the stored row and apply it to the process.
@@ -195,45 +150,4 @@ pub(crate) async fn refresh_cell(
     let policy = effective(config, stored.as_ref());
     cell.set_policy(policy);
     Ok(policy)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{KxPolicy, StoredKxPolicy, effective};
-
-    fn stored(policy: Option<KxPolicy>) -> StoredKxPolicy {
-        StoredKxPolicy {
-            policy,
-            revision: 1,
-            updated_by: "ops".to_owned(),
-            updated_at: jiff::Timestamp::UNIX_EPOCH,
-        }
-    }
-
-    #[test]
-    fn a_stored_policy_beats_the_config() {
-        let row = stored(Some(KxPolicy::RequirePq));
-        assert_eq!(
-            effective(KxPolicy::PreferHybrid, Some(&row)),
-            KxPolicy::RequirePq
-        );
-        let row = stored(Some(KxPolicy::PreferHybrid));
-        assert_eq!(
-            effective(KxPolicy::RequirePq, Some(&row)),
-            KxPolicy::PreferHybrid
-        );
-    }
-
-    #[test]
-    fn a_reset_or_a_missing_row_leaves_the_config() {
-        let row = stored(None);
-        assert_eq!(
-            effective(KxPolicy::RequirePq, Some(&row)),
-            KxPolicy::RequirePq
-        );
-        assert_eq!(
-            effective(KxPolicy::PreferHybrid, None),
-            KxPolicy::PreferHybrid
-        );
-    }
 }

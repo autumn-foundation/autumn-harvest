@@ -101,6 +101,7 @@ mod sla_breach;
 mod statement_reuse;
 mod subsecond_timer;
 mod terminal_drain;
+mod tls_policy;
 mod unknown_execution_id;
 mod unsupported_terminal;
 mod update_with_start;

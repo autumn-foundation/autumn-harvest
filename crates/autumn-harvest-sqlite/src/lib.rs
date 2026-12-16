@@ -332,7 +332,8 @@
 //!
 //! Schedules, retention and worker sessions run here. See
 //! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See
-//! [`audit_export`].
+//! [`audit_export`]. The stored TLS key exchange policy runs here. See
+//! [`tls_policy`].
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!
@@ -1031,6 +1032,7 @@ pub mod statement_trace;
 mod store;
 mod summaries;
 mod swarm_board;
+pub mod tls_policy;
 mod triage;
 mod update;
 mod version_reads;

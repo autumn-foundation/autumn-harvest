@@ -118,12 +118,14 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
         crate::api::require_mutation_auth_by_method,
     );
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
-    // The token, audit and audit export routes use the Harvest file of the
-    // control Harvest, so no tenant route serves them (issue #2469). The
+    // The token, audit, audit export and TLS policy routes use the Harvest
+    // file of the control Harvest, so no tenant route serves them (issue
+    // #2469). The
     // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.
     let admin = crate::api::auth_admin_routes(state.flags.clone())
         .merge(super::audit_export::routes(&state.flags))
+        .merge(super::tls_policy::routes(&state.flags))
         .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.

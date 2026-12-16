@@ -131,8 +131,9 @@ pub(super) fn capture_config(
 
 /// `GET /admin/config`, as on Postgres.
 ///
-/// The `tls.stored` policy is `null`, because this backend stores none.
-/// A failed override read gives `overrides: null`, as on Postgres.
+/// The `tls.stored` policy is the row of the control file. A failed read
+/// gives `null`, and a failed override read gives `overrides: null`, as on
+/// Postgres.
 async fn config(
     State(state): State<ApiState>,
 ) -> Result<Json<EffectiveConfigResponse>, AutumnError> {
@@ -144,10 +145,16 @@ async fn config(
         .await
         .ok()
         .map(|view| view.counts());
+    let stored = super::tls_policy::read_stored(&state.flags)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "the stored TLS key exchange policy is unreadable");
+            None
+        });
     Ok(Json(EffectiveConfigResponse {
         view: (*view).clone(),
         overrides,
-        tls: crate::tls_policy_api::TlsPolicyView::current(None),
+        tls: crate::tls_policy_api::TlsPolicyView::current(stored),
     }))
 }
 
