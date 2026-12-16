@@ -993,6 +993,7 @@ mod entity_state;
 mod erase;
 mod error;
 mod external_task;
+pub mod fence;
 pub mod fleet_epoch;
 mod fork;
 mod history_cache;

@@ -26,8 +26,8 @@ use autumn_harvest_agent::{
 };
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::{
-    ExecutionFilter, ExecutionSummary, HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions,
-    agent,
+    ExecutionFilter, ExecutionSummary, HarvestFleet, HarvestSqlite, HarvestSqliteError,
+    HarvestTenant, SqliteError, StartOptions, agent,
 };
 use autumn_web::config::{AutumnConfig, DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet::DatabaseFleet;
@@ -1699,4 +1699,263 @@ async fn the_handle_destroys_the_write_ledger_key_of_a_run() {
         !control.destroy_write_ledger_key(exec).await.unwrap(),
         "a second destroy finds only the marker"
     );
+}
+
+/// A fleet app whose fleet owns every slot through a slot ownership store,
+/// with no replication.
+struct Owned {
+    fx: Fixture,
+    ownership: Arc<autumn_web::db::fleet_ownership::FleetOwnership>,
+}
+
+impl Owned {
+    fn harvest(&self) -> HarvestFleet {
+        (*self
+            .fx
+            .client
+            .state()
+            .extension::<HarvestFleet>()
+            .expect("the plugin installs HarvestFleet"))
+        .clone()
+    }
+
+    fn slot(&self) -> u16 {
+        key(&self.fx.fleet, "acme").routing_slot()
+    }
+
+    /// The epoch that this host holds the slot of `acme` under.
+    fn held(&self) -> Option<u64> {
+        self.ownership
+            .epoch_for(self.slot())
+            .map(autumn_web::lock::FencingToken::get)
+    }
+
+    /// A replicator saw a newer epoch of the slot of `acme`. The host drops
+    /// the range at once, as it does after a takeover.
+    fn lose_slot(&self) -> u64 {
+        let held = self.held().expect("the slot is held");
+        let newer = autumn_web::lock::FencingToken::try_from(i64::try_from(held + 1).unwrap())
+            .expect("a token");
+        assert!(self.ownership.lose(self.slot(), newer), "the range drops");
+        assert_eq!(self.held(), None);
+        held
+    }
+
+    fn stamp(&self) -> u64 {
+        autumn_harvest_sqlite::fleet_epoch::read(&harvest_file(&self.fx.fleet, "acme"))
+            .expect("read the epoch")
+    }
+}
+
+/// Boot an app on a tenant fleet that owns every slot. The ownership store
+/// is a SQLite file beside the control database.
+async fn boot_owned() -> Owned {
+    use autumn_web::db::fleet_ownership::{FleetOwnership, OwnerId, SlotRange, SqlSlotOwnership};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = |name: &str| {
+        autumn_web::db::create_pool(&DatabaseConfig {
+            url: Some(format!("sqlite://{}", dir.path().join(name).display())),
+            ..DatabaseConfig::default()
+        })
+        .expect("pool")
+        .expect("a url gives a pool")
+    };
+    let fleet = fleet(&dir.path().join("fleet"), "tenant");
+    let store = SqlSlotOwnership::new(
+        pool("ownership.db"),
+        Arc::new(autumn_web::time::SystemClock),
+    );
+    store.ensure_schema().await.expect("ownership schema");
+    let ownership = Arc::new(
+        FleetOwnership::new(
+            Arc::new(store),
+            OwnerId::new("host-a").expect("owner"),
+            vec![SlotRange::ALL],
+            Duration::from_secs(30),
+        )
+        .expect("ownership"),
+    );
+    fleet
+        .start_ownership(Arc::clone(&ownership))
+        .await
+        .expect("start ownership");
+    provision(&fleet, &["acme"]).await;
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!(
+        "sqlite://{}",
+        dir.path().join("control.db").display()
+    ));
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(pool("control.db"))
+        .with_fleet(fleet.clone())
+        .plugin(plugin())
+        .build();
+    Owned {
+        fx: Fixture { dir, fleet, client },
+        ownership,
+    }
+}
+
+/// Wait until the run waits on its signal.
+async fn waiting_on_go(client: &TestClient, exec: &str) {
+    wait_for(
+        client,
+        &format!("/harvest/tenants/acme/workflows/{exec}/history"),
+        |body| {
+            body["events"]
+                .as_array()
+                .is_some_and(|events| events.iter().any(|e| e["type"] == "ActivityCompleted"))
+        },
+    )
+    .await;
+}
+
+/// The stored events of `exec` in the Harvest file of `acme`, by type.
+fn stored_events(fleet: &DatabaseFleet, exec: &str) -> Vec<String> {
+    let raw = rusqlite::Connection::open_with_flags(
+        harvest_file(fleet, "acme"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("read the file");
+    let mut statement = raw
+        .prepare("SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq")
+        .expect("prepare");
+    statement
+        .query_map([exec], |row| row.get::<_, String>(0))
+        .expect("query")
+        .map(|row| {
+            let event: Value = serde_json::from_str(&row.expect("row")).expect("json");
+            event["type"].as_str().unwrap_or_default().to_owned()
+        })
+        .collect()
+}
+
+/// Wait until the plugin has no driver of `acme` and the fleet closed it.
+async fn fenced_out(owned: &Owned) {
+    let key = key(&owned.fx.fleet, "acme");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while owned.harvest().open_tenants().contains(&key) || owned.fx.fleet.get_open(&key).is_some() {
+        assert!(Instant::now() < deadline, "the fenced driver did not leave");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn signal_go(client: &TestClient, exec: &str) -> u16 {
+    client
+        .post(&format!("/harvest/tenants/acme/workflows/{exec}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await
+        .status
+        .as_u16()
+}
+
+/// A host that lost the slot of a tenant commits nothing more to its
+/// Harvest file. The next write of the driver meets the commit hook. It
+/// answers `421`, as the fleet does for a slot that another host owns, and
+/// the driver exits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_slot_fences_the_tenant_driver_before_its_next_commit() {
+    let owned = boot_owned().await;
+    let client = &owned.fx.client;
+    let exec = start(client, "acme", true).await;
+    waiting_on_go(client, &exec).await;
+    let before = stored_events(&owned.fx.fleet, &exec);
+    // A caller that holds the tenant handle reaches the driver after the
+    // loss. The fleet cannot refuse that call, so only the hook stops it.
+    let harvest = owned
+        .harvest()
+        .open(&key(&owned.fx.fleet, "acme"))
+        .await
+        .expect("open the tenant");
+
+    owned.lose_slot();
+    let refused = harvest
+        .signal(exec.parse().expect("an id"), "go", json!({}), None)
+        .await
+        .expect_err("the fence refuses the signal");
+    assert!(
+        matches!(
+            refused,
+            HarvestSqliteError::Sqlite(SqliteError::Fenced { .. })
+        ),
+        "{refused}"
+    );
+    let again = harvest
+        .signal(exec.parse().expect("an id"), "go", json!({}), None)
+        .await
+        .expect_err("a fenced driver serves no call");
+    assert!(
+        matches!(
+            again,
+            HarvestSqliteError::Sqlite(SqliteError::Fenced { .. })
+        ),
+        "{again}"
+    );
+    assert_eq!(signal_go(client, &exec).await, 421);
+    assert_eq!(
+        stored_events(&owned.fx.fleet, &exec),
+        before,
+        "the signal never lands"
+    );
+    drop(harvest);
+    fenced_out(&owned).await;
+}
+
+/// Each open under an epoch records it in the Harvest file, with no
+/// replication too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_epoch_is_stamped_without_replication() {
+    let owned = boot_owned().await;
+    assert!(!owned.harvest().replicates());
+    let exec = start(&owned.fx.client, "acme", false).await;
+    completed(&owned.fx.client, "acme", &exec).await;
+    let held = owned.held().expect("the slot is held");
+    assert_eq!(owned.stamp(), held);
+}
+
+/// A fenced driver clears its registry slot, and the plugin closes the
+/// tenant. No driver serves it again until this host holds the slot at a
+/// new epoch. That open records the new epoch, and the run finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_driver_leaves_the_registry_and_the_next_open_needs_a_held_epoch() {
+    let owned = boot_owned().await;
+    let client = &owned.fx.client;
+    let exec = start(client, "acme", true).await;
+    waiting_on_go(client, &exec).await;
+    let harvest = owned
+        .harvest()
+        .open(&key(&owned.fx.fleet, "acme"))
+        .await
+        .expect("open the tenant");
+    let old = owned.lose_slot();
+    harvest
+        .signal(exec.parse().expect("an id"), "go", json!({}), None)
+        .await
+        .expect_err("the fence refuses the signal");
+    drop(harvest);
+    // Nothing else closes the tenant: this app runs no ownership loop.
+    fenced_out(&owned).await;
+
+    // The slot is not held, so neither a read nor a write opens it.
+    client
+        .get(&format!("/harvest/tenants/acme/workflows/{exec}"))
+        .send()
+        .await
+        .assert_status(421);
+    assert_eq!(signal_go(client, &exec).await, 421);
+    assert_eq!(owned.harvest().open_tenants(), Vec::<FleetDbKey>::new());
+
+    // The host claims the slot again, at a newer epoch.
+    let _ = owned.ownership.refresh().await;
+    let new = owned.held().expect("the slot is held again");
+    assert!(new > old, "{new} > {old}");
+    assert_eq!(signal_go(client, &exec).await, 202);
+    let output = completed(client, "acme", &exec).await;
+    assert_eq!(output["who"], json!(key(&owned.fx.fleet, "acme").name()));
+    assert_eq!(owned.stamp(), new, "the new open records its epoch");
+    assert_replays(client, "acme", &exec).await;
 }

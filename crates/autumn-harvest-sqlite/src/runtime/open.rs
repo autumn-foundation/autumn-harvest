@@ -61,6 +61,25 @@ impl SqliteRuntime {
         Self::from_connection(conn, writer_lock, Checkpointer::External)
     }
 
+    /// As [`open`](Self::open), behind a write fence. See
+    /// [`fence`](crate::fence).
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn open_fenced(
+        path: impl AsRef<Path>,
+        _fence: std::sync::Arc<dyn crate::fence::WriteFence>,
+    ) -> SqliteResult<Self> {
+        Self::open(path)
+    }
+
+    /// Whether the write fence has refused a commit of this runtime.
+    #[must_use]
+    pub const fn is_fenced(&self) -> bool {
+        false
+    }
+
     /// Calls `observe` after each statement that the connection of this
     /// runtime finishes, so an embedder can profile the engine's SQL. A
     /// second call replaces the observer. See

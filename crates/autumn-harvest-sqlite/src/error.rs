@@ -25,6 +25,18 @@ pub enum SqliteError {
         path: std::path::PathBuf,
     },
 
+    /// The write fence of this file refused a commit, or a fenced open.
+    ///
+    /// Another host may own the slot of the file now. The commit rolled
+    /// back, so it changed nothing. A fenced runtime refuses each later
+    /// commit too. Open the file again under a held epoch. See
+    /// [`fence`](crate::fence).
+    #[error("the write fence refused the write: {detail}")]
+    Fenced {
+        /// Why the fence refused.
+        detail: String,
+    },
+
     /// A file-system error on a path this backend manages, such as the
     /// single-writer lock file (issue #1834).
     #[error("i/o error on {}: {source}", path.display())]

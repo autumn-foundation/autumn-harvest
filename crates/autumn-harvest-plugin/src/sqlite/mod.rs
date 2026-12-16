@@ -1054,6 +1054,17 @@ async fn start_tenants(
     let replicas = tenant_replicas(state, &fleet, tenant_replica)
         .await
         .map_err(AutumnError::service_unavailable_msg)?;
+    // The ownership can start after the plugin, so the config counts too.
+    let owned = fleet.ownership().is_some()
+        || state
+            .config()
+            .database
+            .fleet
+            .as_ref()
+            .is_some_and(|config| config.ownership.is_some());
+    if let Some(warning) = fleet::ownership_warning(owned, replicas.is_some()) {
+        tracing::warn!("{warning}");
+    }
     let tenants = HarvestFleet::new(fleet, registry, tick, replicas, wakes.clone());
     tenants.install().await;
     state.insert_extension(tenants.clone());

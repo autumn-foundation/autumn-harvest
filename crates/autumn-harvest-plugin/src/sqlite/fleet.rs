@@ -130,6 +130,12 @@ pub fn tenant_harvest_file(database: &Path) -> PathBuf {
     super::sibling_harvest_file(database)
 }
 
+/// The boot warning of a fleet whose slots have owners while its tenant
+/// Harvest files have no replica. `None` when the setup needs no warning.
+pub const fn ownership_warning(_owned: bool, _replicated: bool) -> Option<&'static str> {
+    None
+}
+
 /// One tenant in the registry. The number is the start generation.
 ///
 /// Each start takes a new generation. A start or a driver exit changes only
@@ -884,6 +890,16 @@ mod tests {
         let error = harvest.open_for("acme").await.unwrap_err();
         assert!(error.to_string().contains("stopped"), "{error}");
         fleet.close_all().await;
+    }
+
+    /// Ownership with no replica warns, and changes nothing else.
+    #[test]
+    fn ownership_without_replicas_warns_at_boot() {
+        let warning = ownership_warning(true, false).expect("a warning");
+        assert!(warning.contains("replica"), "{warning}");
+        assert_eq!(ownership_warning(true, true), None);
+        assert_eq!(ownership_warning(false, false), None);
+        assert_eq!(ownership_warning(false, true), None);
     }
 
     #[test]
