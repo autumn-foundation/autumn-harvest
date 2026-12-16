@@ -997,17 +997,14 @@ impl ShardRouter {
 #[cfg(feature = "db")]
 #[must_use]
 pub fn external_target_owning_shard(target: &ExternalTarget) -> Option<ShardId> {
-    match target {
-        ExternalTarget::ExecutionId(id) => Some(id.shard()),
-        ExternalTarget::WorkflowId {
-            workflow_name,
-            workflow_id,
-        } => GLOBAL_SHARD_ROUTER
+    let router = match target {
+        ExternalTarget::ExecutionId(_) => None,
+        ExternalTarget::WorkflowId { .. } => GLOBAL_SHARD_ROUTER
             .read()
             .ok()
-            .and_then(|guard| guard.as_ref().cloned())
-            .map(|router| router.pick_for_new_workflow(workflow_name, workflow_id)),
-    }
+            .and_then(|guard| guard.as_ref().cloned()),
+    };
+    crate::shard_rules::external_target_owning_shard(target, router.as_ref())
 }
 
 impl Default for ShardRouter {

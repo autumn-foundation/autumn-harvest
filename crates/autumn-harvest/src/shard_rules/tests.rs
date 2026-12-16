@@ -355,3 +355,24 @@ fn scheduled_fire_exec_id_encodes_when_the_backend_asks() {
     assert!(scheduled_fire_encodes_shard("etl", true));
     assert!(!scheduled_fire_encodes_shard("nightly", false));
 }
+
+#[test]
+fn the_owning_shard_of_a_target_reads_the_id_or_hashes_the_key() {
+    use crate::types::{ExecutionId, ExternalTarget};
+    let router = router();
+    let by_id = ExternalTarget::ExecutionId(ExecutionId::new_for_shard(s(3)));
+    assert_eq!(external_target_owning_shard(&by_id, None), Some(s(3)));
+    assert_eq!(
+        external_target_owning_shard(&by_id, Some(&router)),
+        Some(s(3))
+    );
+    let by_key = ExternalTarget::WorkflowId {
+        workflow_name: "orders".to_string(),
+        workflow_id: "order-7".to_string(),
+    };
+    assert_eq!(external_target_owning_shard(&by_key, None), None);
+    assert_eq!(
+        external_target_owning_shard(&by_key, Some(&router)),
+        Some(router.pick_for_new_workflow("orders", "order-7"))
+    );
+}
