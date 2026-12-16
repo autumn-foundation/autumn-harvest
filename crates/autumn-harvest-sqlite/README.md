@@ -95,6 +95,11 @@ A complete, runnable version is in
   (issue #1834): it locks `<database>.lock`, and a second runtime on the same
   file fails fast with `SqliteError::DatabaseLocked`. The lock dies with its
   process, so a crash leaves no stale lock.
+- **Write fence of a fleet file.** `SqliteRuntime::open_fenced(path, fence)`
+  installs a commit hook before the first write, migration included. A closed
+  `WriteFence` rolls each commit back with `SqliteError::Fenced`, and the first
+  refusal is final. A fenced open records its epoch, and refuses a file that
+  records a newer one. See ADR 0025 in the repository docs.
 - **Polling drive model.** SQLite has no push notification, so instead of
   `LISTEN`/`NOTIFY` you *drive* the runtime: `poll_once` / `run_until_blocked` /
   `run_until_idle` drain all ready work and re-run the workflow until every run

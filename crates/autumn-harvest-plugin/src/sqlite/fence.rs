@@ -27,7 +27,7 @@ use autumn_web::lock::FencingToken;
 use tokio_util::sync::CancellationToken;
 
 /// Admits a commit while this host holds the slot of the tenant at the
-/// epoch of its open, and the fleet has not begun to close the tenant.
+/// epoch of its open. A tenant that the fleet closes admits no commit.
 pub struct FleetWriteFence {
     /// The ownership of the fleet. `None` with no ownership.
     ownership: Option<Arc<FleetOwnership>>,

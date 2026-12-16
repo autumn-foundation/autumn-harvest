@@ -382,6 +382,15 @@ sequenceDiagram
   ownership epoch. A close also reads the epochs at the destination. A
   restore takes the newest epoch first, so a later file of an old owner
   never wins.
+- **A host that lost the range commits nothing.** Each tenant file opens
+  behind a write fence. A commit hook checks the ownership epoch inside
+  each `COMMIT`. A refused commit rolls back and answers `421`. The driver
+  stops, and the plugin closes the tenant. The open records the epoch with
+  or without a replica, and refuses a file that records a newer one. See
+  [the write fence](sqlite-backend.md#the-write-fence-of-a-fleet-file).
+- **A takeover loses up to `rpo_secs` of acknowledged writes.** The new
+  owner restores the last shipped generation. Postgres loses none. With
+  ownership on and no tenant replica, the boot logs a warning.
 - **A delete covers both files.** The tombstone marker sits under the
   tenant prefix, and the purge removes both replicas. A re-created tenant
   gets no deleted run back.

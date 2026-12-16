@@ -2555,6 +2555,51 @@ is recovered (re-running the body, at-least-once) by the orphan reclaim on the
 next `open`. A single-process design has no heartbeat-timeout reclaimer for a
 *live* peer, by design; multi-writer / multi-server recovery is out of scope.
 
+### The write fence of a fleet file
+
+A fleet host serves a Harvest file only while it owns the slot of the file
+at the epoch of its open. `SqliteRuntime::open_fenced(path, fence)` opens a
+file behind a [`WriteFence`](../crates/autumn-harvest-sqlite/src/fence.rs).
+[ADR 0025](adr/0025-sqlite-shards-on-the-fleet.md) records the design.
+
+```rust,ignore
+struct Lease(AtomicBool);
+
+impl WriteFence for Lease {
+    fn admits(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+let mut rt = SqliteRuntime::open_fenced(&path, Arc::new(Lease(true.into())))?;
+```
+
+- A commit hook asks `admits()` inside each `COMMIT`. A `false` answer turns
+  the `COMMIT` into a `ROLLBACK`, so a decision leaves no partial effect. The
+  call answers `SqliteError::Fenced`.
+- The hook goes in before the first write of the open. The schema step, the
+  migration and the open reclaim pass through it.
+- The first refusal is final. The runtime refuses each later write, even when
+  the fence opens again. `is_fenced()` reports it. Reads still serve. Open
+  the file again to drive it.
+- A fence that names an epoch records it in the file at each open, with or
+  without a replica. An open refuses a file that records a newer epoch,
+  before any write.
+- `admits()` runs inside the `SQLite` call of the commit. It must read memory
+  only, and it must not send SQL.
+
+The SQLite plugin opens each tenant Harvest file behind the fleet ownership.
+A commit lands while the host holds the slot at the epoch of the open, and
+while the fleet does not close the tenant. A fenced tenant answers `421`, as
+the fleet does for a slot that another host owns. Its driver stops, and the
+plugin closes the tenant. The next open needs a held epoch.
+
+A takeover across hosts can lose up to `rpo_secs` of acknowledged writes:
+the new owner restores the last shipped generation. Postgres loses none.
+Without a tenant replica, the new owner starts from its own copy of each
+file, or from none. The plugin warns at boot when ownership is on and the
+tenant Harvest files have no replica.
+
 ---
 
 ## 12. Gaps and follow-ups

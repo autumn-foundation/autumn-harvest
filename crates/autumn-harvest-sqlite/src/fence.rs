@@ -10,7 +10,7 @@
 //! the open reclaim pass through it too. The hook asks the fence inside each
 //! `COMMIT`. A closed fence turns the `COMMIT` into a `ROLLBACK`, so a
 //! decision transaction leaves no partial effect. The runtime then answers
-//! [`SqliteError::Fenced`](crate::SqliteError::Fenced).
+//! [`SqliteError::Fenced`].
 //!
 //! A refusal is final. The hook remembers it and refuses each later commit,
 //! even when the fence opens again. So a fenced runtime never retries at a

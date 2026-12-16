@@ -523,6 +523,20 @@ a `FAILED` recorded fork with a dead letter, as on Postgres. Tests:
 suite, and `admission_parity`, `dlq_parity` and
 `preflight_reports_the_dead_letter_check` in the SQLite plugin suite.
 
+**A fleet Harvest file fences each commit (issue #2949).** ADR 0025 records
+how SQLite shards run on the fleet. A host that lost the slot of a tenant
+could still commit to its Harvest file until the fleet closed the tenant.
+Now `SqliteRuntime::open_fenced` installs a commit hook before the first
+write, so the schema step, the migration and the open reclaim pass through
+it. A closed fence rolls the whole transaction back and answers
+`SqliteError::Fenced`. The first refusal is final. A fenced open refuses a
+file that records a newer epoch, and records its own epoch, with or without
+a replica. The plugin opens each tenant file behind the fleet ownership. A
+fenced driver stops, its callers get `421`, and the plugin closes the
+tenant. The boot warns when ownership is on and the tenant files have no
+replica. Tests: `write_fence` in the SQLite suite, the writer census in
+`fence.rs`, and the fence tests of `sqlite_plugin_fleet`.
+
 **An activity deadline that passes during the result upload times out on
 SQLite.** The SQLite worker checked the start-to-close and schedule-to-close
 deadlines after the body. The upload of a result-writer output came after
