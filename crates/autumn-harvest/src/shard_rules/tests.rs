@@ -130,7 +130,6 @@ fn a_keyed_start_with_no_id_routes_by_the_key() {
         "the minted id hashes to the key shard"
     );
     assert!(plan.pin_is_writable);
-    assert!(!plan.mint_exhausted);
 }
 
 #[test]
@@ -174,7 +173,6 @@ fn place_start_with_no_id_mints_an_id_that_hashes_to_its_own_shard() {
                 plan.shard,
                 "a minted id of {placement:?} with key {key:?} hashes to its shard"
             );
-            assert!(!plan.mint_exhausted);
         }
     }
 }
@@ -242,7 +240,7 @@ fn an_unresolvable_pin_is_an_error_and_never_a_rehash() {
 }
 
 #[test]
-fn the_mint_stops_at_the_cap_and_keeps_the_last_candidate() {
+fn the_mint_stops_at_the_cap_and_refuses_the_start() {
     let router = router();
     let target = router.pick_for_idempotency_key("orders", "key-a");
     let elsewhere = (0..1_000)
@@ -256,19 +254,100 @@ fn the_mint_stops_at_the_cap_and_keeps_the_last_candidate() {
         placement: &ShardPlacement::Auto,
     };
     let mut mints = 0_u32;
-    let plan = plan_start_shard_with(&router, &input, || {
+    let error = plan_start_shard_with(&router, &input, || {
         mints += 1;
         elsewhere.clone()
     })
-    .expect("an unpinned start resolves");
-    assert_eq!(plan.shard, target);
-    assert_eq!(plan.workflow_id, elsewhere);
-    assert!(plan.mint_exhausted);
+    .expect_err("an id of another shard is never kept");
+    assert_eq!(
+        error,
+        ShardPlacementError::MintExhausted {
+            shard: target,
+            attempts: MINT_CAP,
+        }
+    );
+    assert!(error.is_retryable());
     assert_eq!(
         mints,
         MINT_CAP + 1,
         "the first id and one id for each retry"
     );
+}
+
+#[test]
+fn the_mint_cap_grows_with_the_shard_count() {
+    assert_eq!(
+        mint_cap(&router()),
+        MINT_CAP,
+        "a small router keeps the floor"
+    );
+    let slots = fleet_slot_shards(FLEET_SLOT_COUNT).expect("the full slot set");
+    let wide = ShardRouter::new(slots.clone(), slots, s(0));
+    assert_eq!(
+        mint_cap(&wide),
+        FLEET_SLOT_COUNT * MINT_TRIES_PER_SHARD,
+        "the cap scales with the writable shards"
+    );
+}
+
+/// A fixed cap of 10000 mints failed for about half of the pinned starts on
+/// the full slot set.
+#[test]
+fn a_pinned_start_on_the_full_slot_set_mints_an_id_of_its_slot() {
+    let slots = fleet_slot_shards(FLEET_SLOT_COUNT).expect("the full slot set");
+    let router = ShardRouter::new(slots.clone(), slots, s(0));
+    for slot in [0, 1, 8_191, 16_383] {
+        let pin = ShardPlacement::Shard(s(slot));
+        let input = StartPlacementInput {
+            workflow_name: "orders",
+            workflow_id: None,
+            idempotency_key: None,
+            placement: &pin,
+        };
+        let plan = plan_start_shard(&router, &input).expect("a mint lands on the slot");
+        assert_eq!(plan.shard, s(slot));
+        assert_eq!(
+            router.pick_for_new_workflow("orders", &plan.workflow_id),
+            s(slot),
+            "{}",
+            plan.workflow_id
+        );
+    }
+}
+
+/// The fast check of a mint must agree with the full pick for each router
+/// shape: plain, drained, reserved and with a repeated shard.
+#[test]
+fn the_new_workflow_target_agrees_with_the_full_pick() {
+    let routers = [
+        ShardRouter::new(
+            vec![s(0), s(1), s(2), s(3)],
+            vec![s(0), s(1), s(2), s(3)],
+            s(0),
+        ),
+        ShardRouter::new(vec![s(0), s(1), s(2), s(3)], vec![s(0), s(1), s(2)], s(0)),
+        router(),
+        ShardRouter::new(
+            vec![s(0), s(1), s(1), s(2)],
+            vec![s(0), s(1), s(1), s(2)],
+            s(0),
+        ),
+        ShardRouter::new(vec![s(5)], vec![s(5)], s(5)),
+    ];
+    let mut ids = counter();
+    for router in &routers {
+        for shard in router.readable_shards().iter().copied().chain([s(9)]) {
+            let target = router.new_workflow_target(shard);
+            for _ in 0..256 {
+                let id = ids();
+                assert_eq!(
+                    target.is_picked("orders", &id),
+                    router.pick_for_new_workflow("orders", &id) == shard,
+                    "{router:?} {shard:?} {id}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

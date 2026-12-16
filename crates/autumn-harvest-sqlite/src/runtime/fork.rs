@@ -137,6 +137,26 @@ impl SqliteRuntime {
         exec: ExecutionId,
         request: WorkflowForkRequest,
     ) -> SqliteResult<ForkResult> {
+        self.fork_in_fleet(exec, request, None)
+    }
+
+    /// [`Self::fork`] in a fleet of files, with the refusal of a
+    /// caller-chosen key that a check of the other files found.
+    ///
+    /// The fork raises `other_files` after its checks of the key in this
+    /// file, where Postgres runs its fan-out over the other shards. A derived
+    /// key ignores it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::fork`], and `other_files` for a
+    /// caller-chosen key.
+    pub fn fork_in_fleet(
+        &mut self,
+        exec: ExecutionId,
+        request: WorkflowForkRequest,
+        other_files: Option<WorkflowForkError>,
+    ) -> SqliteResult<ForkResult> {
         let request = autumn_harvest::fork_plan::refuse_deep_payloads(request.normalized())?;
         let now = (self.now_fn)();
         // The new run keeps the slot of the file, as a Postgres fork keeps
@@ -179,7 +199,7 @@ impl SqliteRuntime {
         };
         let plan = validate_fork(&events, fork_event_id, &request)?;
         let mint = IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref());
-        let workflow_id = fork_workflow_id(&tx, &source, &request, mint)?;
+        let workflow_id = fork_workflow_id(&tx, &source, &request, mint, other_files)?;
 
         let input = request
             .input
@@ -356,16 +376,18 @@ fn fork_workflow_id(
     source: &ResetSource,
     request: &WorkflowForkRequest,
     mint: IdMint<'_>,
+    other_files: Option<WorkflowForkError>,
 ) -> SqliteResult<String> {
     check_workflow_id(request.workflow_id.as_deref())?;
-    let workflow_id = request.workflow_id.clone().unwrap_or_else(|| {
-        derived_workflow_id(
+    let workflow_id = match request.workflow_id.clone() {
+        Some(workflow_id) => workflow_id,
+        None => derived_workflow_id(
             &source.workflow_name,
             &source.workflow_id,
             mint.slot.unwrap_or_else(|| ShardId::new(0)),
             mint.slot.and(mint.router),
-        )
-    });
+        )?,
+    };
     if workflow_id == source.workflow_id {
         return Err(WorkflowForkError::InvalidOverride {
             message: "a fork needs a workflow id other than the source id".to_string(),
@@ -374,6 +396,12 @@ fn fork_workflow_id(
     }
     if store::find_active_execution_by_key(conn, &source.workflow_name, &workflow_id)?.is_some() {
         return Err(WorkflowForkError::WorkflowIdInUse { workflow_id }.into());
+    }
+    // Postgres checks the other shards after this file, for a caller key only.
+    if request.workflow_id.is_some()
+        && let Some(refusal) = other_files
+    {
+        return Err(refusal.into());
     }
     Ok(workflow_id)
 }

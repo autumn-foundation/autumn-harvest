@@ -5,7 +5,7 @@
 //! Postgres `execution::rerun` and the SQLite runtime both call them, so the
 //! two backends refuse the same sources with the same texts.
 
-use crate::types::ExecutionId;
+use crate::types::{ExecutionId, ShardId};
 
 /// The execution states a re-run SOURCE may be in (issue #777, AC2).
 ///
@@ -111,6 +111,36 @@ pub fn key_holder_refusal(target_wf_id: &str, other: ExecutionId, other_state: &
         "workflow_id '{target_wf_id}' is now held by a different execution \
                              {other} (state {other_state}); re-run that execution instead, or supply a \
                              workflow_id override"
+    )
+}
+
+/// The refusal of a rerun override key that a live run on `shard` holds.
+///
+/// The new run lands on the shard of its source. A run of the key on
+/// another shard would then share the key.
+#[must_use]
+pub fn override_held_refusal(target_wf_id: &str, shard: ShardId) -> String {
+    format!(
+        "workflow_id override '{target_wf_id}' is already held by a \
+         live run on shard {shard}; re-run without an override, or \
+         start a fresh execution directly under the target \
+         workflow_id"
+    )
+}
+
+/// The refusal of a rerun override key that the fan-out could not check on
+/// each shard. `uninspected` names the shards that it could not read.
+#[must_use]
+pub fn override_unchecked_refusal(
+    target_wf_id: &str,
+    expected: ShardId,
+    uninspected: &str,
+) -> String {
+    format!(
+        "workflow_id override '{target_wf_id}' routes to shard \
+         {expected}, but the fan-out could not check every expected \
+         shard for a live run of the key: {uninspected}. Refusing to \
+         risk two live runs sharing one business key — retry the re-run"
     )
 }
 

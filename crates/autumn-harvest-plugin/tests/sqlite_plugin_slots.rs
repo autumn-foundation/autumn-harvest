@@ -776,6 +776,130 @@ fn a_boot_that_narrows_shard_count_or_changes_mode_is_refused() {
     assert!(changed.contains("mode"), "{changed}");
 }
 
+/// A fork or a rerun lands on the file of its source. A caller-chosen key
+/// that a run in another slot file holds is refused, as the Postgres fan-out
+/// over the shards refuses it. A free key still forks. Twin of the Postgres
+/// cross-shard occupancy checks of the fork and the rerun.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_key_held_in_another_slot_refuses_a_fork_and_a_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let held = id_on(4, "slot_flow", slot(4096), "held");
+    let holder = start(&host.client, "slot_flow", &held, json!(true)).await;
+    let source_id = id_on(4, "slot_flow", slot(8192), "source");
+    let source = start(&host.client, "slot_flow", &source_id, json!(false)).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{source}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+
+    let body = json!({ "workflow_id": held });
+    let fork = post(
+        &host.client,
+        &format!("/harvest/workflows/{source}/fork"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        fork.0, 409,
+        "a fork may not take a key of another slot: {:?}",
+        fork.1
+    );
+    let rerun = post(
+        &host.client,
+        &format!("/harvest/workflows/{source}/rerun"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        rerun.0, 409,
+        "a rerun may not take a key of another slot: {:?}",
+        rerun.1
+    );
+    assert_eq!(
+        host.every_run(4, "slot_flow").len(),
+        2,
+        "the refused calls created no run"
+    );
+
+    let free = json!({ "workflow_id": "a-free-key" });
+    let fork = post(
+        &host.client,
+        &format!("/harvest/workflows/{source}/fork"),
+        &free,
+    )
+    .await;
+    assert_eq!(fork.0, 201, "a free key forks: {:?}", fork.1);
+    let forked: ExecutionId = fork.1["new_exec_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        forked.shard(),
+        slot(8192),
+        "the fork lands on the source slot"
+    );
+
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    for exec in [holder, forked.to_string()] {
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+    }
+    host.close_all().await;
+}
+
+/// A boot that refuses its own setup records no layout. So a fixed setup
+/// boots next, with no repair of the control database.
+#[test]
+fn a_refused_setup_records_no_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = |file: &str| {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow])
+            .activities(activities![whereami])
+            .sqlite_path(dir.path().join(file))
+    };
+    // Three is not a power of two, so slot mode refuses it.
+    let bad = boot_refusal(dir.path(), plugin("one.harvest.db").sqlite_slots(3), false)
+        .expect("a bad slot count is refused");
+    assert!(bad.contains("slots"), "{bad}");
+    assert_eq!(
+        boot_refusal(dir.path(), plugin("two.harvest.db").sqlite_slots(2), false),
+        None,
+        "a fixed slot count boots"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = |file: &str| {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow])
+            .activities(activities![whereami])
+            .sqlite_path(dir.path().join(file))
+    };
+    // Tenant mode needs an app fleet.
+    let bad = boot_refusal(
+        dir.path(),
+        plugin("one.harvest.db").sqlite_per_tenant(),
+        false,
+    )
+    .expect("tenant mode with no app fleet is refused");
+    assert!(!bad.contains("mode"), "{bad}");
+    assert_eq!(
+        boot_refusal(dir.path(), plugin("two.harvest.db"), false),
+        None,
+        "a single file boots after the refused tenant mode"
+    );
+}
+
 /// A read of a run on a slot with no file answers `404` and creates no
 /// file. Only a start creates a slot file.
 #[tokio::test(flavor = "multi_thread")]

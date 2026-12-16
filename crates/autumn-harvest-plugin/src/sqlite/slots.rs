@@ -398,6 +398,73 @@ async fn find_run(
     }))
 }
 
+/// What the other files of slot mode hold for a caller-chosen key.
+#[derive(Debug)]
+pub enum OtherHolder {
+    /// No other file holds a run of the key, and every file answered.
+    Free,
+    /// A run in another file holds the key.
+    Held(ExecutionId),
+    /// Some files could not be read. The text names them.
+    Unchecked(String),
+}
+
+/// Check a caller-chosen key of a new run on each file except the file of
+/// `source`.
+///
+/// A fork or a rerun lands on the file of its source. The runtime checks
+/// that file under its write lock. A run of the key in another file would
+/// then share the key, so this reads the control file and each other slot
+/// file. A slot with no file holds no run. A file that cannot be read
+/// leaves the answer open, and the caller refuses, as the Postgres fan-out
+/// does. The check is a read, not a lock, as on Postgres.
+///
+/// # Errors
+///
+/// Returns no error. A failed read is [`OtherHolder::Unchecked`].
+pub async fn other_holder(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    source: ExecutionId,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> OtherHolder {
+    let Some((_, slots)) = fleet.slot_placement() else {
+        return OtherHolder::Free;
+    };
+    let own = exec_target(slots, source);
+    let mut unchecked: Vec<String> = Vec::new();
+    if !matches!(own, ExecTarget::Control) {
+        match control.key_holder(workflow_name, workflow_id).await {
+            Ok(Some((holder, _))) => return OtherHolder::Held(holder),
+            Ok(None) => {}
+            Err(error) => unchecked.push(format!("control: {error}")),
+        }
+    }
+    for shard in slots {
+        let Some(key) = key_of(slots, *shard) else {
+            continue;
+        };
+        if matches!(&own, ExecTarget::Slot(own) if *own == key) {
+            continue;
+        }
+        match fleet.open_existing(&key).await {
+            Ok(handle) => match handle.key_holder(workflow_name, workflow_id).await {
+                Ok(Some((holder, _))) => return OtherHolder::Held(holder),
+                Ok(None) => {}
+                Err(error) => unchecked.push(format!("{key}: {error}")),
+            },
+            Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => {}
+            Err(error) => unchecked.push(format!("{key}: {error}")),
+        }
+    }
+    if unchecked.is_empty() {
+        OtherHolder::Free
+    } else {
+        OtherHolder::Unchecked(unchecked.join("; "))
+    }
+}
+
 /// The key that routes a start of `info` with `input`, when the start
 /// defers.
 ///

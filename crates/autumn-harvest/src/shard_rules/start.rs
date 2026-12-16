@@ -7,11 +7,27 @@
 use crate::shard::{ShardPlacement, ShardPlacementError, ShardRouter};
 use crate::types::ShardId;
 
-/// The most ids a start mints to find one that hashes to its target shard.
+/// The least number of ids a start mints to find one that hashes to its
+/// target shard.
 ///
 /// The cap is a safety backstop only. See the mint comment in
-/// [`plan_start_shard_with`].
+/// [`plan_start_shard_with`] and [`mint_cap`].
 pub const MINT_CAP: u32 = 10_000;
+
+/// The ids that a mint tries for each writable shard, above [`MINT_CAP`].
+pub const MINT_TRIES_PER_SHARD: u32 = 64;
+
+/// The most ids that a mint on `router` tries.
+///
+/// A random id lands on one shard of `n` with odds `1/n`. So a fixed cap
+/// fails often for a large `n`: at 16384 slots a cap of 10000 fails for
+/// about half of the mints. The cap grows with `n`. The odds that a mint
+/// fails then stay below `e^-64` for each shard count.
+#[must_use]
+pub fn mint_cap(router: &ShardRouter) -> u32 {
+    let shards = u32::try_from(router.writable_shards().len()).unwrap_or(u32::MAX);
+    MINT_CAP.max(shards.saturating_mul(MINT_TRIES_PER_SHARD))
+}
 
 /// What a start knows when it chooses its shard.
 #[derive(Debug, Clone, Copy)]
@@ -40,8 +56,6 @@ pub struct StartShardPlan {
     /// read its claim on a pinned shard that an operator drained after the
     /// first delivery.
     pub pin_is_writable: bool,
-    /// Whether the mint reached [`MINT_CAP`] with no id on `shard`.
-    pub mint_exhausted: bool,
 }
 
 /// Choose the shard of a start, and mint its workflow id if it has none.
@@ -55,7 +69,9 @@ pub struct StartShardPlan {
 /// # Errors
 ///
 /// Returns [`ShardPlacementError`] for an unknown pinned shard, or for a
-/// blank or undeclared residency key. It never re-hashes such a start.
+/// blank or undeclared residency key. It never re-hashes such a start. It
+/// returns [`ShardPlacementError::MintExhausted`] when no minted id within
+/// [`mint_cap`] hashes to the shard. It never keeps an id of another shard.
 pub fn plan_start_shard(
     router: &ShardRouter,
     input: &StartPlacementInput<'_>,
@@ -174,23 +190,31 @@ pub fn plan_start_shard_with(
     //
     // A reserved (cell) shard is writable, but unpinned placement never picks it. No minted id can
     // hash there, so the loop skips it. A cell tenant must pin every start, as ADR 0004 states.
-    let mut mint_exhausted = false;
+    //
+    // The check of each candidate stops at the first shard that outranks the target. So a mint
+    // over `n` shards costs about `n log n` hashes, not `n^2`. The cap grows with `n`, so a mint
+    // fails with odds below e^-64. A failed mint refuses the start. An id of another shard would
+    // let a later start that names the returned id miss this run and create a second one.
     if (idempotency_key.is_some() || !placement.is_auto())
         && !explicit_workflow_id
         && pin_is_writable
         && router.accepts_unpinned(shard)
     {
+        let target = router.new_workflow_target(shard);
+        let cap = mint_cap(router);
         let mut attempts = 0_u32;
-        while router.pick_for_new_workflow(workflow_name, &workflow_id) != shard {
+        while !target.is_picked(workflow_name, &workflow_id) {
             attempts += 1;
-            if attempts > MINT_CAP {
+            if attempts > cap {
                 tracing::warn!(
                     workflow_name = %workflow_name,
                     shard = ?shard,
-                    "could not mint a workflow_id on the target shard after {attempts} attempts; using last candidate"
+                    "could not mint a workflow_id on the target shard after {cap} attempts; refusing the start"
                 );
-                mint_exhausted = true;
-                break;
+                return Err(ShardPlacementError::MintExhausted {
+                    shard,
+                    attempts: cap,
+                });
             }
             workflow_id = mint();
         }
@@ -199,6 +223,5 @@ pub fn plan_start_shard_with(
         shard,
         workflow_id,
         pin_is_writable,
-        mint_exhausted,
     })
 }

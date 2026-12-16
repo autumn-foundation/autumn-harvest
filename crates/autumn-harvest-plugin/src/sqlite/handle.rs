@@ -1038,6 +1038,22 @@ impl HarvestSqlite {
         .await
     }
 
+    /// The run that holds the key `(workflow_name, workflow_id)` in this
+    /// file, and its state. See `SqliteReader::key_holder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub(crate) async fn key_holder(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> Result<Option<(ExecutionId, String)>, HarvestSqliteError> {
+        let (workflow_name, workflow_id) = (workflow_name.to_owned(), workflow_id.to_owned());
+        self.read(move |reader| reader.key_holder(&workflow_name, &workflow_id))
+            .await
+    }
+
     /// The run of a by-id route in this file, as a candidate of a fan-out
     /// over many files. `None` when the file holds no run of the key.
     ///

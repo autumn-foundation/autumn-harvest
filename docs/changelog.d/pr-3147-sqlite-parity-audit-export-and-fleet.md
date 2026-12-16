@@ -107,6 +107,19 @@ Postgres process router, so a non-default child placement keeps its
 `ReplaySucceeded`. Tests: `shard_identity` in the SQLite suite and
 `shard_identity_parity` in `sqlite_plugin`.
 
+**A minted workflow id always routes back to its shard.** On both
+backends, `plan_start_shard` mints a random id until it hashes to the
+target shard. The cap was 10000 tries. At 16384 slots that cap failed for
+about half of the mints, and the plan then kept an id of another shard. A
+later start that named that id missed the run. Now the cap grows with the
+shard count (`mint_cap`), and each try stops at the first shard that
+outranks the target. A mint that still fails answers
+`ShardPlacementError::MintExhausted`: `503` on Postgres `POST
+/workflows/{name}/start`, and `SqliteError::MintExhausted`, also `503`, on
+SQLite. A batch item with a failed mint is rejected alone. The fork id
+derivation uses the same rule. Tests: `shard_rules` and
+`fork_plan::request` unit tests, and `shard_identity` in the SQLite suite.
+
 **Slot mode spreads one app over many Harvest files (issue #2949).**
 `HarvestPlugin::sqlite_slots(n)` or `[harvest.sqlite.slots] shard_count`
 builds a named fleet, `harvest`, with one Harvest file for each slot of
@@ -163,6 +176,20 @@ write grants on `harvest_tls_policy`. A bad body and a blank actor answer
 `tls_policy_parity` in the SQLite plugin suite, and
 `a_failed_success_audit_leaves_no_stored_change` and
 `a_blank_actor_is_an_audited_400` in `tls_policy_integration`.
+
+**A caller-chosen fork or rerun key is checked in every slot file.** In
+slot mode, a fork or a rerun with a `workflow_id` read only the file of its
+source. So a second live run of one key could start in another slot file.
+Now the route reads each other slot file, as Postgres reads each other
+shard. The runtime raises that refusal after its own checks, in the
+Postgres order, and with the Postgres text. A slot file that cannot be read
+refuses the request with `409`. The fork refusal text moves to the core
+function `unchecked_key_refusal`, and the rerun texts to `rerun_plan`, so
+both backends share them. Tests:
+`a_caller_key_held_in_another_slot_refuses_a_fork_and_a_rerun` in
+`sqlite_plugin_slots`, and `a_fleet_refusal_binds_a_caller_key_only` and
+`a_fleet_refusal_binds_a_new_key_after_the_source_checks` in the SQLite
+suite.
 
 **The replay canary runs on SQLite (issue #2946).** The SQLite plugin now
 serves `POST /admin/workflows/replay-canary` with the Postgres body,

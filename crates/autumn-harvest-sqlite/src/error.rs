@@ -37,6 +37,19 @@ pub enum SqliteError {
         detail: String,
     },
 
+    /// No minted workflow id hashed to the slot of the file.
+    ///
+    /// The mint tries many ids, so this is very rare. The start changed
+    /// nothing, and a retry mints new ids. An id of another slot is never
+    /// kept: a later start that names it would miss this run.
+    #[error("could not place a new workflow id on slot {slot} after {attempts} attempts")]
+    MintExhausted {
+        /// The slot of the file.
+        slot: i32,
+        /// The ids that the mint tried.
+        attempts: u32,
+    },
+
     /// The file holds the identity of another slot or key name.
     ///
     /// A fleet copied or moved the file to the path of another slot. The

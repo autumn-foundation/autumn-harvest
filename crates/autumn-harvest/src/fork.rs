@@ -343,7 +343,9 @@ async fn fork_workflow_id(
     request: &WorkflowForkRequest,
 ) -> Result<String, WorkflowForkError> {
     check_workflow_id(request.workflow_id.as_deref())?;
-    let workflow_id = request.workflow_id.clone().unwrap_or_else(|| {
+    let workflow_id = if let Some(workflow_id) = request.workflow_id.clone() {
+        workflow_id
+    } else {
         let router = crate::shard::GLOBAL_SHARD_ROUTER
             .read()
             .ok()
@@ -353,8 +355,8 @@ async fn fork_workflow_id(
             &source.workflow_id,
             ShardId::new(source.shard_id),
             router.as_ref(),
-        )
-    });
+        )?
+    };
     if workflow_id == source.workflow_id {
         return Err(WorkflowForkError::InvalidOverride {
             message: "a fork needs a workflow id other than the source id".to_string(),
@@ -431,12 +433,11 @@ async fn check_shards(
                 .map(|u| format!("shard {} ({})", u.shard, u.reason))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(WorkflowForkError::ShardRefused {
-                message: format!(
-                    "workflow id '{workflow_id}' routes to shard {expected}, but these shards \
-                     could not be checked for a run of the key: {shards}"
-                ),
-            })
+            Err(crate::fork_plan::unchecked_key_refusal(
+                workflow_id,
+                expected,
+                &shards,
+            ))
         }
     }
 }

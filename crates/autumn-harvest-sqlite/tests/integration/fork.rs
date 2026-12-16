@@ -532,6 +532,50 @@ async fn a_fork_of_an_unregistered_workflow_is_refused() {
     );
 }
 
+/// A refusal from the other files of a fleet binds a caller-chosen key only.
+#[tokio::test]
+async fn a_fleet_refusal_binds_a_caller_key_only() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = rt
+        .start_workflow("fork_pay_wf", json!({ "tag": "fleet", "amount": 1 }))
+        .unwrap();
+    let refusal = || WorkflowForkError::WorkflowIdInUse {
+        workflow_id: "elsewhere".to_string(),
+    };
+
+    // A key that this file refuses gets the local refusal first.
+    let mut own_key = request(ForkEffects::Recorded);
+    own_key.workflow_id = column(&path, source, "workflow_id");
+    let error = fork_error(
+        rt.fork_in_fleet(source, own_key, Some(refusal()))
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(error, WorkflowForkError::InvalidOverride { .. }),
+        "unexpected error: {error}"
+    );
+
+    let mut free_key = request(ForkEffects::Recorded);
+    free_key.workflow_id = Some("elsewhere".to_string());
+    let error = fork_error(
+        rt.fork_in_fleet(source, free_key, Some(refusal()))
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(&error, WorkflowForkError::WorkflowIdInUse { workflow_id } if workflow_id == "elsewhere"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(execution_count(&path), 1, "a refused fork writes no row");
+
+    // A derived key cannot be held in another file, so the fork ignores it.
+    let derived = rt
+        .fork_in_fleet(source, request(ForkEffects::Recorded), Some(refusal()))
+        .unwrap();
+    assert_ne!(derived.new_exec_id, source);
+    assert_eq!(execution_count(&path), 2);
+}
+
 /// Mirrors `fork_refuses_a_workflow_id_in_use`.
 #[tokio::test]
 async fn fork_refuses_a_workflow_id_in_use() {

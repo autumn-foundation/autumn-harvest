@@ -523,6 +523,23 @@ impl SqliteReader {
         crate::history_page::history_page(&self.conn, exec, filter)
     }
 
+    /// The run that holds the key `(workflow_name, workflow_id)` in this
+    /// file, and its state.
+    ///
+    /// A run holds its key in each state except `CONTINUED_AS_NEW` and
+    /// `TERMINATED`, as the reuse check of a start reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn key_holder(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> SqliteResult<Option<(ExecutionId, String)>> {
+        crate::store::find_active_execution_by_key(&self.conn, workflow_name, workflow_id)
+    }
+
     /// The run that `exec` continued as, or the retry that it started, if
     /// any (issue #2489). See
     /// [`SqliteRuntime::successor`](crate::SqliteRuntime::successor).

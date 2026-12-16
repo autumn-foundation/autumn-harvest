@@ -446,6 +446,13 @@ directory `app.harvest-slots`.
 - **The slot set is evenly spaced.** A shard count `n` gives the slots
   `k * 16384 / n`. A `ShardId` equals its slot. A doubling keeps every
   old slot, so a deployment can widen its count.
+- **A wider count moves the hash of some keys.** A key can then hash to a
+  new slot while its live run stays in an old one. A plain start checks
+  the reuse policy in the hashed slot file only. So it can start a second
+  live run of that key. Postgres has the same gap when a shard becomes
+  writable. Widen the count when no live run needs a fresh start by its
+  key, or start such a key with signal-with-start or update-with-start,
+  which find the live run in any slot file. Issue #3153 tracks the fix.
 - **A start picks its slot as Postgres does.**
   `POST {api}/workflows/{name}/start` hashes the workflow name and the
   workflow id with the Postgres shard rules. The slot file opens, and the
@@ -500,6 +507,12 @@ another host answers `421`. Each slot file opens behind the write fence of
 Slot files have no replica. With ownership on, the boot logs a warning. A
 host that takes over a range starts from its own copy of each slot file, or
 from none. Postgres loses no acknowledged write in a takeover.
+
+A fork or a rerun with a caller-chosen `workflow_id` reads every other slot
+file for a live run of that key, as Postgres reads every other shard. A slot
+file of another host cannot be read. So with ownership on, such a request
+answers `409` and names the slots that it could not check. Leave out
+`workflow_id`, and the fork derives a key that no other run holds.
 
 ### The layout row
 
