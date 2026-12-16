@@ -47,6 +47,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type App = axum::Router;
 
 /// One caller of a refused write: its app, its headers and its name.
@@ -208,10 +211,11 @@ async fn send(
     body: Option<Value>,
     headers: &[(&str, &str)],
 ) -> (StatusCode, Value) {
-    let mut builder = axum::http::Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("x-harvest-actor", ACTOR);
+    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    // A header of the caller replaces the default actor.
+    if !headers.iter().any(|(name, _)| *name == "x-harvest-actor") {
+        builder = builder.header("x-harvest-actor", ACTOR);
+    }
     if body.is_some() {
         builder = builder.header("content-type", "application/json");
     }
@@ -295,6 +299,7 @@ async fn a_put_reaches_a_second_process_and_a_delete_returns_it_to_its_config() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::tls_policy_change_shape(&body);
     assert_eq!(
         body,
         json!({ "old": null, "new": "require-pq", "revision": 1, "key_exchange": "require-pq" })
@@ -308,6 +313,7 @@ async fn a_put_reaches_a_second_process_and_a_delete_returns_it_to_its_config() 
 
     let (status, body) = send(&operator, "GET", ROUTE, None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::tls_policy_view_shape(&body);
     assert_eq!(body["key_exchange"], json!("require-pq"));
     assert_eq!(body["config"], json!("prefer-hybrid"));
     assert_eq!(body["stored"]["policy"], json!("require-pq"));
@@ -316,6 +322,7 @@ async fn a_put_reaches_a_second_process_and_a_delete_returns_it_to_its_config() 
 
     let (status, body) = send(&operator, "DELETE", ROUTE, None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::tls_policy_change_shape(&body);
     assert_eq!(
         body,
         json!({ "old": "require-pq", "new": null, "revision": 2, "key_exchange": "prefer-hybrid" })
@@ -407,6 +414,7 @@ async fn a_bad_body_is_an_audited_400() {
 
     let (status, body) = send(&operator, "GET", ROUTE, None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::tls_policy_view_shape(&body);
     assert_eq!(body["stored"], Value::Null);
 
     let mut conn = pool.get().await.expect("connection");
@@ -441,6 +449,7 @@ async fn the_admin_config_carries_the_policy_and_the_counters() {
     let (status, body) = send(&operator, "GET", "/admin/config", None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let tls = &body["tls"];
+    wire_contract::tls_policy_view_shape(tls);
     assert_eq!(tls["key_exchange"], json!("require-pq"), "{body}");
     assert_eq!(tls["config"], json!("prefer-hybrid"));
     assert_eq!(tls["stored"]["revision"], json!(1));
@@ -453,4 +462,96 @@ async fn the_admin_config_carries_the_policy_and_the_counters() {
             "refused": counters.refused,
         })
     );
+}
+
+/// A blank actor is refused by the store with a 400. The refusal is
+/// audited, and nothing is stored.
+#[tokio::test]
+async fn a_blank_actor_is_an_audited_400() {
+    let _serial = SERIAL.lock().await;
+    let _restore = RestorePolicy;
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let operator = role_app(&api_state(&pool), ROLE_OPERATOR);
+
+    let (status, body) = send(
+        &operator,
+        "PUT",
+        ROUTE,
+        Some(json!({ "key_exchange": "require-pq" })),
+        &[("x-harvest-actor", "  ")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string()
+            .contains("a TLS key exchange policy change needs an actor"),
+        "{body}"
+    );
+    assert_eq!(pq_tls::policy(), KxPolicy::PreferHybrid);
+
+    let mut conn = pool.get().await.expect("connection");
+    assert_eq!(stored_rows(&mut conn).await, 0, "nothing is stored");
+    let log = audit_log(&mut conn).await;
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].status, "failed", "{log:?}");
+    assert!(
+        log[0]
+            .error_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("needs an actor")),
+        "{log:?}"
+    );
+}
+
+/// The number of stored policy rows.
+async fn stored_rows(conn: &mut AsyncPgConnection) -> i64 {
+    diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+        "(SELECT COUNT(*) FROM harvest_tls_policy)",
+    ))
+    .get_result(conn)
+    .await
+    .expect("count")
+}
+
+/// A change and its success audit row commit together. When the audit
+/// insert fails, nothing is stored, this process keeps its policy, and the
+/// failed attempt is audited.
+#[tokio::test]
+async fn a_failed_success_audit_leaves_no_stored_change() {
+    let _serial = SERIAL.lock().await;
+    let _restore = RestorePolicy;
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let operator = role_app(&api_state(&pool), ROLE_OPERATOR);
+    let mut conn = pool.get().await.expect("connection");
+    conn.batch_execute(
+        "CREATE FUNCTION refuse_tls_success() RETURNS trigger AS $$ \
+         BEGIN \
+           IF NEW.target_type = 'tls_policy' AND NEW.status = 'succeeded' THEN \
+             RAISE EXCEPTION 'the audit insert is refused'; \
+           END IF; \
+           RETURN NEW; \
+         END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER refuse_tls_success BEFORE INSERT ON harvest_audit_log \
+           FOR EACH ROW EXECUTE FUNCTION refuse_tls_success();",
+    )
+    .await
+    .expect("install the refusing trigger");
+
+    let (status, body) = send(
+        &operator,
+        "PUT",
+        ROUTE,
+        Some(json!({ "key_exchange": "require-pq" })),
+        &[],
+    )
+    .await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert_eq!(pq_tls::policy(), KxPolicy::PreferHybrid);
+    assert_eq!(stored_rows(&mut conn).await, 0, "the change rolled back");
+    let log = audit_log(&mut conn).await;
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].operation, OP_SET, "{log:?}");
+    assert_eq!(log[0].status, "failed", "{log:?}");
 }

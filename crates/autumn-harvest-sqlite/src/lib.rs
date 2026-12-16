@@ -1031,6 +1031,7 @@ pub mod statement_trace;
 mod store;
 mod summaries;
 mod swarm_board;
+pub mod tls_policy;
 mod triage;
 mod update;
 mod version_reads;

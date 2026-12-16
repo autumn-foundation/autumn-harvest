@@ -878,3 +878,59 @@ pub fn dag_retry_shape(body: &Value, dry_run: bool) {
     has_exactly(body, &fields);
     assert_eq!(body["dry_run"], dry_run, "{body}");
 }
+
+// ── TLS key exchange policy ──────────────────────────────────────────────────
+
+/// A policy as its config value.
+fn is_kx_policy(value: &Value) {
+    assert!(
+        value == "prefer-hybrid" || value == "require-pq",
+        "not a key exchange policy: {value}"
+    );
+}
+
+/// `GET /admin/tls/key-exchange-policy`, and the `tls` key of
+/// `GET /admin/config`. `stored` is `null` until an operator stores a
+/// policy. A reset keeps the row with a `null` policy.
+pub fn tls_policy_view_shape(body: &Value) {
+    has_exactly(body, &["key_exchange", "config", "stored", "stats"]);
+    is_kx_policy(&body["key_exchange"]);
+    is_kx_policy(&body["config"]);
+    let stored = &body["stored"];
+    if !stored.is_null() {
+        has_exactly(stored, &["policy", "revision", "updated_by", "updated_at"]);
+        if !stored["policy"].is_null() {
+            is_kx_policy(&stored["policy"]);
+        }
+        assert!(
+            stored["revision"]
+                .as_u64()
+                .is_some_and(|revision| revision > 0),
+            "{body}"
+        );
+        assert!(stored["updated_by"].is_string(), "{body}");
+        assert!(stored["updated_at"].is_string(), "{body}");
+    }
+    has_exactly(&body["stats"], &["post_quantum", "classical", "refused"]);
+    for counter in ["post_quantum", "classical", "refused"] {
+        assert!(body["stats"][counter].is_u64(), "{body}");
+    }
+}
+
+/// `PUT` and `DELETE /admin/tls/key-exchange-policy`. A reset has a `null`
+/// `new`, and a first change has a `null` `old`.
+pub fn tls_policy_change_shape(body: &Value) {
+    has_exactly(body, &["old", "new", "revision", "key_exchange"]);
+    for side in ["old", "new"] {
+        if !body[side].is_null() {
+            is_kx_policy(&body[side]);
+        }
+    }
+    assert!(
+        body["revision"]
+            .as_u64()
+            .is_some_and(|revision| revision > 0),
+        "{body}"
+    );
+    is_kx_policy(&body["key_exchange"]);
+}

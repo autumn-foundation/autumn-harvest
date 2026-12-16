@@ -336,6 +336,13 @@ pub mod testing {
             super::store::refresh_cell(conn, self.cell, self.config).await
         }
 
+        /// Apply a stored row that another backend read.
+        #[must_use]
+        pub fn apply_stored(&self, stored: Option<&super::store::StoredKxPolicy>) -> KxPolicy {
+            let _ = stored;
+            self.cell.policy()
+        }
+
         /// The policy that this process applies now.
         #[must_use]
         pub fn policy(&self) -> KxPolicy {

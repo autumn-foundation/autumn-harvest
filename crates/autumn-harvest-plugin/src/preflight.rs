@@ -2571,6 +2571,19 @@ mod tests {
         assert_eq!(covered, Some(&["SELECT", "INSERT", "UPDATE", "DELETE"][..]));
     }
 
+    /// Each refresh loop reads the stored TLS policy, and each `PUT` or
+    /// `DELETE` upserts it under `FOR UPDATE`. A missing grant fails each
+    /// change with a 500.
+    #[test]
+    fn the_tls_policy_table_is_covered_by_the_privilege_probe() {
+        let covered = HARVEST_WRITE_PRIVILEGE_REQUIREMENTS
+            .iter()
+            .find(|(name, _)| *name == "harvest_tls_policy")
+            .map(|(_, privileges)| *privileges);
+        assert_eq!(covered, Some(&["SELECT", "INSERT", "UPDATE"][..]));
+        assert!(harvest_write_privilege_query().contains("harvest_tls_policy"));
+    }
+
     /// The elected gauge sampler writes its read and prunes old rows. A
     /// missing grant makes every worker read each shard itself.
     #[test]

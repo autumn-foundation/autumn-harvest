@@ -26,7 +26,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "DELETE /admin/queues/{queue_name}/fairness/{fairness_key}",
         2948,
     ),
-    ("DELETE /admin/tls/key-exchange-policy", 2941),
     ("GET /admin/activity-types/{activity_name}/defaults", 2941),
     ("GET /admin/build-routing", 2948),
     ("GET /admin/build-routing/compat", 2948),
@@ -41,7 +40,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/shards/health", 2949),
     ("GET /admin/status", 2949),
     ("GET /admin/tasks/{id}/eligibility", 2948),
-    ("GET /admin/tls/key-exchange-policy", 2941),
     (
         "GET /admin/workflow-types/{workflow_name}/run-defaults",
         2941,
@@ -79,7 +77,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive",
         2941,
     ),
-    ("PUT /admin/tls/key-exchange-policy", 2941),
 ];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of
@@ -152,6 +149,9 @@ async fn probe_all(client: &TestClient) -> Probes {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_unserved_postgres_route_is_in_the_allow_list() {
+    // The `DELETE` probe of the TLS policy resets the policy of the process.
+    let _tls = super::tls_policy_parity::SERIAL.lock().await;
+    let _restore = super::tls_policy_parity::RestorePolicy;
     let dir = tempfile::tempdir().unwrap();
     let client = super::app(dir.path(), "dev");
     let Probes {

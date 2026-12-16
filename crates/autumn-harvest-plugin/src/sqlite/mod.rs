@@ -69,6 +69,7 @@ mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
 mod slots;
+mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
