@@ -25,8 +25,10 @@ for a run that the worker still decides. Raise the worker cap too, or use the
 scanner ceiling only below it.
 
 The SQLite backend enforces the two hard caps with the same defaults (issue
-#2023). It has no DLQ, so the run fails with the reason in its
-`WorkflowFailed` event. Set its caps with
+#2023). The run fails with the reason in its `WorkflowFailed` event, and
+the same transaction writes its dead letter, as on Postgres. The runtime
+lists, replays, discards and redrives the dead letters. The plugin dead
+letter routes still answer `501` (#2949). Set its caps with
 `SqliteRuntime::set_history_event_hard_cap` and `set_history_byte_hard_cap`.
 
 ---

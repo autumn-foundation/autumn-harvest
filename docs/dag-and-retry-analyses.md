@@ -616,7 +616,9 @@ Limits:
   see the calendar effect on one schedule.
 - A schedule whose budget at the window is unknown goes in `truncated`. So
   does a schedule whose jitter can carry a run past its next slot.
-- The SQLite backend answers `501` for the route. It has no port yet.
+- The SQLite plugin serves the route with the same projection over the
+  rows of its Harvest file. One file is one shard, so the report names
+  shard `0`.
 
 The slot walk parses each cron expression once per walk. See
 [`performance-schedule-slot-walk.md`](performance-schedule-slot-walk.md).
