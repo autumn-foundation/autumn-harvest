@@ -694,8 +694,10 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         // A panicked query handler is an engine fault, and a storage error
         // is safe to retry. Postgres answers both with `503`. An admission
         // gate refusal is the Postgres `503` of the manual and the DAG
-        // trigger, with the text of the core error.
+        // trigger, with the text of the core error. A mint with no id of its
+        // slot is the Postgres `503` of a start: a retry mints new ids.
         SqliteError::QueryPanicked { .. }
+        | SqliteError::MintExhausted { .. }
         | SqliteError::AdmissionBlocked { .. }
         | SqliteError::DatabaseLocked { .. }
         | SqliteError::Sqlite(_)

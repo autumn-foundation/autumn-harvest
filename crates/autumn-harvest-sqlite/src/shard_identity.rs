@@ -14,7 +14,7 @@
 //! mint one. An unclaimed file mints `UNENCODED` ids, as before.
 
 use autumn_harvest::ExecutionId;
-use autumn_harvest::shard::{ShardPlacement, ShardRouter};
+use autumn_harvest::shard::{ShardPlacement, ShardPlacementError, ShardRouter};
 use autumn_harvest::shard_rules::{StartPlacementInput, plan_start_shard};
 use autumn_harvest::types::ShardId;
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -127,9 +127,17 @@ impl<'a> IdMint<'a> {
     /// It is `Some` only for a claimed file with a router. The plan mints a
     /// random id until it hashes to the slot, as a Postgres start mints its
     /// id onto its target shard. A later start that names the id then routes
-    /// to this file.
-    pub(crate) fn planned_workflow_id(self, workflow_name: &str) -> Option<String> {
-        let (slot, router) = (self.slot?, self.router?);
+    /// to this file. A slot that the router does not know gives `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::MintExhausted`] when no minted id hashes to the
+    /// slot. The start must fail then. An id of another slot routes a later
+    /// start to another file, so that start would miss this run.
+    pub(crate) fn planned_workflow_id(self, workflow_name: &str) -> SqliteResult<Option<String>> {
+        let (Some(slot), Some(router)) = (self.slot, self.router) else {
+            return Ok(None);
+        };
         let placement = ShardPlacement::Shard(slot);
         let input = StartPlacementInput {
             workflow_name,
@@ -137,9 +145,16 @@ impl<'a> IdMint<'a> {
             idempotency_key: None,
             placement: &placement,
         };
-        plan_start_shard(router, &input)
-            .ok()
-            .map(|plan| plan.workflow_id)
+        match plan_start_shard(router, &input) {
+            Ok(plan) => Ok(Some(plan.workflow_id)),
+            Err(ShardPlacementError::MintExhausted { attempts, .. }) => {
+                Err(SqliteError::MintExhausted {
+                    slot: slot.as_i32(),
+                    attempts,
+                })
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     /// The workflow id of a run `exec` of `workflow_name` that a start with
@@ -148,11 +163,21 @@ impl<'a> IdMint<'a> {
     /// An unclaimed file keeps the exec id, so the id is unique per run. A
     /// claimed file takes the planned id. With no router, it takes a random
     /// id, not one that names the slot.
-    pub(crate) fn workflow_id(self, workflow_name: &str, exec: ExecutionId) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::MintExhausted`] as
+    /// [`Self::planned_workflow_id`] does.
+    pub(crate) fn workflow_id(
+        self,
+        workflow_name: &str,
+        exec: ExecutionId,
+    ) -> SqliteResult<String> {
         if self.slot.is_none() {
-            return exec.to_string();
+            return Ok(exec.to_string());
         }
-        self.planned_workflow_id(workflow_name)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        Ok(self
+            .planned_workflow_id(workflow_name)?
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))
     }
 }

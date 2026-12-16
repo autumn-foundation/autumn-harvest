@@ -46,10 +46,10 @@ pub(super) fn insert_fresh_execution(
     fresh: FreshRun<'_>,
 ) -> SqliteResult<StartOutcome> {
     let exec = fresh.mint.exec_id();
-    let workflow_id = business_id.map_or_else(
-        || fresh.mint.workflow_id(workflow_name, exec),
-        str::to_string,
-    );
+    let workflow_id = match business_id {
+        Some(id) => id.to_string(),
+        None => fresh.mint.workflow_id(workflow_name, exec)?,
+    };
     // The keys come from the input before the insert takes it.
     let keys = fresh.admission.map(|p| p.run_keys(&input)).transpose()?;
     insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;

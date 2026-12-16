@@ -263,15 +263,21 @@ impl SqliteRuntime {
                     results.push(rejection(at[local], item.workflow_id.clone(), reason, None));
                 }
                 // An item with no workflow id takes a planned id in a
-                // claimed file, as the Postgres batch does.
-                None => planned.push((
-                    local,
-                    item.workflow_id.clone().unwrap_or_else(|| {
+                // claimed file, as the Postgres batch does. A failed mint
+                // rejects the item only.
+                None => match item.workflow_id.clone().map_or_else(
+                    || {
                         self.id_mint()
                             .planned_workflow_id(&item.workflow_name)
-                            .unwrap_or_else(|| Uuid::new_v4().to_string())
-                    }),
-                )),
+                            .map(|id| id.unwrap_or_else(|| Uuid::new_v4().to_string()))
+                    },
+                    Ok,
+                ) {
+                    Ok(workflow_id) => planned.push((local, workflow_id)),
+                    Err(error) => {
+                        results.push(rejection(at[local], None, error.to_string(), None));
+                    }
+                },
             }
         }
         if request.atomic && !results.is_empty() {

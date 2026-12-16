@@ -107,6 +107,19 @@ Postgres process router, so a non-default child placement keeps its
 `ReplaySucceeded`. Tests: `shard_identity` in the SQLite suite and
 `shard_identity_parity` in `sqlite_plugin`.
 
+**A minted workflow id always routes back to its shard.** On both
+backends, `plan_start_shard` mints a random id until it hashes to the
+target shard. The cap was 10000 tries. At 16384 slots that cap failed for
+about half of the mints, and the plan then kept an id of another shard. A
+later start that named that id missed the run. Now the cap grows with the
+shard count (`mint_cap`), and each try stops at the first shard that
+outranks the target. A mint that still fails answers
+`ShardPlacementError::MintExhausted`: `503` on Postgres `POST
+/workflows/{name}/start`, and `SqliteError::MintExhausted`, also `503`, on
+SQLite. A batch item with a failed mint is rejected alone. The fork id
+derivation uses the same rule. Tests: `shard_rules` and
+`fork_plan::request` unit tests, and `shard_identity` in the SQLite suite.
+
 **Slot mode spreads one app over many Harvest files (issue #2949).**
 `HarvestPlugin::sqlite_slots(n)` or `[harvest.sqlite.slots] shard_count`
 builds a named fleet, `harvest`, with one Harvest file for each slot of

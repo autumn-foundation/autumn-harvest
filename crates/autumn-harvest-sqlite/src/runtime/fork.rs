@@ -358,14 +358,15 @@ fn fork_workflow_id(
     mint: IdMint<'_>,
 ) -> SqliteResult<String> {
     check_workflow_id(request.workflow_id.as_deref())?;
-    let workflow_id = request.workflow_id.clone().unwrap_or_else(|| {
-        derived_workflow_id(
+    let workflow_id = match request.workflow_id.clone() {
+        Some(workflow_id) => workflow_id,
+        None => derived_workflow_id(
             &source.workflow_name,
             &source.workflow_id,
             mint.slot.unwrap_or_else(|| ShardId::new(0)),
             mint.slot.and(mint.router),
-        )
-    });
+        )?,
+    };
     if workflow_id == source.workflow_id {
         return Err(WorkflowForkError::InvalidOverride {
             message: "a fork needs a workflow id other than the source id".to_string(),

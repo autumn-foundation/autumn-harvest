@@ -298,6 +298,11 @@ pub async fn start_workflow(
     ) {
         Ok(plan) => plan,
         Err(e) => {
+            let reason = if e.is_retryable() {
+                "workflow id mint exhausted"
+            } else {
+                "unresolvable shard placement"
+            };
             audit_start_failure(
                 &api_state,
                 &StartFailureAudit {
@@ -308,9 +313,15 @@ pub async fn start_workflow(
                     source: &source,
                     requested_shard_id: request.shard_id,
                 },
-                "unresolvable shard placement",
+                reason,
             )
             .await;
+            // A mint that found no id of its shard is a transient refusal.
+            // A retry mints new ids, so the client gets a 503.
+            if e.is_retryable() {
+                tracing::warn!(workflow_name = %workflow_name, error = %e, "refused a start");
+                return AutumnError::service_unavailable_msg(e.client_message()).into_response();
+            }
             // An unknown shard or an undeclared residency key is a caller
             // error, never a silent re-hash onto the default shard.
             //

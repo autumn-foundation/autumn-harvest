@@ -63,12 +63,16 @@ impl From<StartOptions> for StoredOptions {
 /// The workflow id of a held start of `workflow_name`: the id of the
 /// caller, or a new one. A claimed file plans the new id, as a start with no
 /// business id does.
-fn held_workflow_id(options: &StartOptions, workflow_name: &str, mint: IdMint<'_>) -> String {
+fn held_workflow_id(
+    options: &StartOptions,
+    workflow_name: &str,
+    mint: IdMint<'_>,
+) -> SqliteResult<String> {
     options
         .workflow_id
         .clone()
         .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| mint.workflow_id(workflow_name, mint.exec_id()))
+        .map_or_else(|| mint.workflow_id(workflow_name, mint.exec_id()), Ok)
 }
 
 /// Start a held run of `workflow_name` inside `tx`, with the options that
@@ -354,7 +358,7 @@ impl SqliteRuntime {
             &options,
             workflow_name,
             IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
-        );
+        )?;
         let window = duration_to_millis_ceil(policy.window);
         let max_wait =
             duration_to_millis_ceil(policy.max_wait.unwrap_or(DEFAULT_DEBOUNCE_MAX_WAIT));
@@ -407,7 +411,7 @@ impl SqliteRuntime {
                     &options,
                     workflow_name,
                     IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
-                ),
+                )?,
                 payloads: Vec::new(),
                 options: serde_json::to_string(&StoredOptions::from(options))?,
                 fire_at: now.saturating_add(duration_to_millis_ceil(policy.max_wait)),
@@ -487,7 +491,7 @@ impl SqliteRuntime {
             &options,
             workflow_name,
             IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
-        );
+        )?;
         if let Some(held) = throttle::held_row(&self.conn, workflow_name, &workflow_id, now)? {
             return Ok(Admission::Throttled(held));
         }

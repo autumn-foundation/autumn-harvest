@@ -29,7 +29,7 @@ use autumn_harvest::policy::{RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::shard::{ChildPlacement, ShardRouter};
-use autumn_harvest::shard_rules::fleet_slot_shards;
+use autumn_harvest::shard_rules::{FLEET_SLOT_COUNT, fleet_slot_shards};
 use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
@@ -397,6 +397,27 @@ async fn a_start_with_no_business_id_takes_the_planned_workflow_id() {
         let exec = rt.start_workflow("slot_echo", json!(1)).unwrap();
         let id = workflow_id(&path, exec);
         assert_ne!(id, exec.to_string(), "the id is not the minted exec id");
+        assert_eq!(
+            router.pick_for_new_workflow("slot_echo", &id),
+            slot(),
+            "the planned id {id} hashes to the slot of the file"
+        );
+    }
+}
+
+/// A fleet of all slots gives each id a small chance to land on one slot.
+/// The planned id must still hash to the slot of the file. A fixed cap of
+/// 10000 mints failed for about half of these starts.
+#[tokio::test]
+async fn a_start_on_the_full_slot_set_takes_an_id_of_its_slot() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    let slots = fleet_slot_shards(FLEET_SLOT_COUNT).unwrap();
+    let router = ShardRouter::new(slots.clone(), slots, ShardId::new(0));
+    rt.set_shard_router(Some(router.clone()));
+    for _ in 0..4 {
+        let exec = rt.start_workflow("slot_echo", json!(1)).unwrap();
+        let id = workflow_id(&path, exec);
         assert_eq!(
             router.pick_for_new_workflow("slot_echo", &id),
             slot(),

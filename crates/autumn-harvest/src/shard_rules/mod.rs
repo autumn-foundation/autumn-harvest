@@ -35,7 +35,8 @@ pub use schedule::{
 };
 pub use slots::{FLEET_SLOT_COUNT, FleetSlotCountError, fleet_slot_shards};
 pub use start::{
-    MINT_CAP, StartPlacementInput, StartShardPlan, plan_start_shard, plan_start_shard_with,
+    MINT_CAP, MINT_TRIES_PER_SHARD, StartPlacementInput, StartShardPlan, mint_cap,
+    plan_start_shard, plan_start_shard_with,
 };
 
 pub use workers::{
