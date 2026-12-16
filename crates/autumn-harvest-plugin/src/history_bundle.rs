@@ -944,23 +944,25 @@ mod tests {
             }))
         }
 
-        async fn sample_candidates(
+        fn sample_candidates(
             &self,
             shard_id: i32,
             _query: &HistorySampleExportQuery,
-        ) -> Result<Vec<SampleCandidate>, String> {
-            self.rows
-                .get(&shard_id)
-                .map(|rows| {
-                    rows.iter()
-                        .map(|row| SampleCandidate {
-                            run: row.run.clone(),
-                            started_at: row.last_history_event_at,
-                            in_flight_total: 1,
-                        })
-                        .collect()
-                })
-                .ok_or_else(|| format!("shard {shard_id} is down"))
+        ) -> impl Future<Output = Result<Vec<SampleCandidate>, String>> + Send {
+            std::future::ready(
+                self.rows
+                    .get(&shard_id)
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|row| SampleCandidate {
+                                run: row.run.clone(),
+                                started_at: row.last_history_event_at,
+                                in_flight_total: 1,
+                            })
+                            .collect()
+                    })
+                    .ok_or_else(|| format!("shard {shard_id} is down")),
+            )
         }
     }
 
