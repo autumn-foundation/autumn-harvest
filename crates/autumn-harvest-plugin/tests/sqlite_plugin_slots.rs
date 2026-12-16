@@ -30,6 +30,7 @@ use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::{
     ExecutionFilter, HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions, tenant_harvest_file,
 };
+use autumn_harvest_plugin::tenant::VerifiedTenant;
 use autumn_harvest_sqlite::SqliteReader;
 use autumn_web::config::{AutumnConfig, DatabaseConfig};
 use autumn_web::fleet_layout::FleetDbKey;
@@ -182,6 +183,45 @@ fn boot(dir: &Path, name: &str, shard_count: u32, ownership: Option<(&str, &str)
         .profile("dev")
         .with_db(control_pool(&control_db))
         .plugin(plugin(shard_count, &control))
+        .build();
+    Host { client, control }
+}
+
+/// Boot a host with `shard_count` slots behind a host auth layer that
+/// verifies `tenant` on each request.
+fn boot_for_tenant(dir: &Path, shard_count: u32, tenant: &'static str) -> Host {
+    let control_db = dir.join("control.db");
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    let control = dir.join("tenant.harvest.db");
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![slot_flow, held, napper])
+        .activities(activities![whereami, hold])
+        .sqlite_slots(shard_count)
+        .sqlite_path(&control)
+        .api_with_auth(
+            "/harvest",
+            autumn_web::reexports::axum::middleware::from_fn(
+                |request: autumn_web::reexports::axum::extract::Request,
+                 next: autumn_web::reexports::axum::middleware::Next| async move {
+                    next.run(request).await
+                },
+            ),
+        );
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(control_pool(&control_db))
+        .plugin(plugin)
+        .layer(autumn_web::reexports::axum::middleware::from_fn(
+            move |mut request: autumn_web::reexports::axum::extract::Request,
+                  next: autumn_web::reexports::axum::middleware::Next| async move {
+                request
+                    .extensions_mut()
+                    .insert(VerifiedTenant::new(tenant).expect("valid tenant"));
+                next.run(request).await
+            },
+        ))
         .build();
     Host { client, control }
 }
@@ -742,4 +782,51 @@ async fn a_closed_slot_wakes_for_its_timer() {
 fn the_slot_set_is_evenly_spaced() {
     let slots = fleet_slot_shards(4).unwrap();
     assert_eq!(slots, vec![slot(0), slot(4096), slot(8192), slot(12288)]);
+}
+
+/// The tenant binding reads the owner of a run in the slot of its id. The
+/// slot of a run follows its workflow id, not its tenant. So each slot
+/// serves the runs of the tenant, and the run of another tenant stays
+/// hidden.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_run_is_served_from_the_slot_of_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot_for_tenant(dir.path(), 4, "acme");
+    for target in fleet_slot_shards(4).unwrap() {
+        let workflow_id = id_on(4, "slot_flow", target, "owned");
+        let exec = start(&host.client, "slot_flow", &workflow_id, json!(true)).await;
+        let parsed: ExecutionId = exec.parse().unwrap();
+        assert_eq!(parsed.shard(), target, "the id encodes the router slot");
+        assert_eq!(state_of(&host.client, &exec).await, "RUNNING");
+        let signal = host
+            .client
+            .post(&format!("/harvest/workflows/{exec}/signal/go"))
+            .json(&json!({}))
+            .send()
+            .await;
+        assert!(signal.status.is_success(), "{}", signal.status);
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+        assert_replays(&slot_harvest(&host, target).await, &exec, slot_flow_info()).await;
+    }
+
+    let target = slot(8192);
+    let mut options = StartOptions::new();
+    options.workflow_id = Some(id_on(4, "slot_flow", target, "foreign"));
+    let foreign = slot_harvest(&host, target)
+        .await
+        .start("slot_flow", json!(true), options.tenant("globex"))
+        .await
+        .expect("start a run of another tenant")
+        .exec_id;
+    host.client
+        .get(&format!("/harvest/workflows/{foreign}"))
+        .send()
+        .await
+        .assert_status(404);
+    host.close_all().await;
 }

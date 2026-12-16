@@ -11,6 +11,10 @@
 //! fleet, it is the control file. A run with no tenant stays in the control
 //! file.
 //!
+//! Slot mode places a run by its workflow id, not by its tenant. So there
+//! the reader opens the slot that the exec id encodes, and ignores the
+//! tenant.
+//!
 //! On a `/tenants/{key}` route, the binding layer refuses each key that is
 //! not the verified tenant. So the file of the route is the file of the
 //! tenant, and the reader needs no route key.
@@ -18,8 +22,10 @@
 use std::sync::{Arc, OnceLock};
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::SqliteError;
 
+use super::slots::ExecTarget;
 use super::{HarvestFleet, HarvestSqlite, HarvestSqliteError};
 use crate::tenant::StoreUnavailable;
 
@@ -67,7 +73,39 @@ impl RunTenants {
         }
     }
 
-    /// The stored tenant of the run `exec` in the file of `tenant`.
+    /// The Harvest that keeps the run `exec` in slot mode.
+    ///
+    /// A slot run lives in the slot that its id encodes, whatever its
+    /// tenant. An `UNENCODED` id lives in the control file. A slot outside
+    /// the set, or a slot with no file, holds no run. The open is a
+    /// background open, so the reader never creates a slot file.
+    async fn harvest_of_exec(
+        control: &OnceLock<HarvestSqlite>,
+        fleet: &HarvestFleet,
+        slots: &[ShardId],
+        exec: ExecutionId,
+    ) -> Result<Option<HarvestSqlite>, StoreUnavailable> {
+        let key = match super::slots::exec_target(slots, exec) {
+            ExecTarget::Control => return control.get().cloned().map(Some).ok_or(StoreUnavailable),
+            ExecTarget::Unknown(_) => return Ok(None),
+            ExecTarget::Slot(key) => key,
+        };
+        match fleet.open_existing(&key).await {
+            Ok(handle) => Ok(Some(handle)),
+            // A missing slot file and a slot of another host hold no run
+            // that this host can show.
+            Err(HarvestSqliteError::Fleet(error)) if error.http_status().is_client_error() => {
+                Ok(None)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "harvest: tenant binding could not open the slot file");
+                Err(StoreUnavailable)
+            }
+        }
+    }
+
+    /// The stored tenant of the run `exec` in the file of `tenant`, or, in
+    /// slot mode, in the slot of `exec`.
     ///
     /// `Ok(None)` means no such run. `Ok(Some(None))` means a run with no
     /// tenant. `Err` means the store is unavailable.
@@ -76,7 +114,16 @@ impl RunTenants {
         tenant: &str,
         exec: ExecutionId,
     ) -> Result<Option<Option<String>>, StoreUnavailable> {
-        let Some(harvest) = self.harvest_of(tenant).await? else {
+        let found = match self.fleet.get() {
+            Some(fleet) => match fleet.slot_placement() {
+                Some((_, slots)) => {
+                    Self::harvest_of_exec(&self.control, fleet, slots, exec).await?
+                }
+                None => self.harvest_of(tenant).await?,
+            },
+            None => self.harvest_of(tenant).await?,
+        };
+        let Some(harvest) = found else {
             return Ok(None);
         };
         match harvest.run_tenant(exec).await {
