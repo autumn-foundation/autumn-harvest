@@ -32,7 +32,7 @@ tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/erase.md"
 
-["db::scrub_callback_pii"]
+["db::scrub_payload_copies"]
 driver = "per_request"
 backend = ["postgres"]
 kind = ["write"]

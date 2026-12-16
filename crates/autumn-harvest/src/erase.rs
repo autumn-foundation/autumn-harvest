@@ -45,11 +45,12 @@
 //!   `next_attempt_at`) is untouched. So a still-pending, in-flight, or
 //!   later-redriven delivery posts the tombstone marker, not the erased
 //!   result/error.
-//! - All `harvest_dead_letters.input` rows for the execution whose
-//!   `task_type = "CALLBACK"` (issue #605). A completion delivery that
-//!   exhausted its retries writes a second, independent copy of the frozen
-//!   envelope here. The scope is `CALLBACK` rows only. Erasure does not
-//!   expand to every dead-lettered activity/task for the execution.
+//! - All `harvest_dead_letters.input` rows for the execution, of every
+//!   `task_type`. A completion delivery that exhausted its retries writes a
+//!   second, independent copy of the frozen envelope here (issue #605). A
+//!   workflow or activity task that failed for good copies its input here.
+//!   A history cap writes such a row in the transaction that fails the run.
+//!   The row keeps its error text, its attempts and its triage tags.
 //! - The `harvest_entity_state.snapshot` row that the execution wrote last
 //!   (issue #2259). It copies the payload of an entity snapshot event.
 //! - The `input`, `heartbeat_details` and `output` of each
@@ -423,12 +424,11 @@ pub struct EraseOutcome {
     /// or redriven delivery now posts the tombstone marker, not the workflow's
     /// erased result/error.
     pub completion_deliveries_scrubbed: usize,
-    /// Number of `harvest_dead_letters` rows (`task_type = "CALLBACK"`,
-    /// issue #605) whose `input` was tombstoned. That `input` is a second,
-    /// independent copy of the frozen `CompletionEnvelope`. It is written when
-    /// a callback delivery exhausts its retries. Without this, an erase of
-    /// `harvest_completion_deliveries.payload` alone leaves the same PII in
-    /// the DLQ until retention or redrive.
+    /// Number of `harvest_dead_letters` rows of the execution whose `input`
+    /// was tombstoned, of every `task_type`. A `CALLBACK` row (issue #605)
+    /// holds a second, independent copy of the frozen `CompletionEnvelope`.
+    /// A workflow or activity row holds a copy of the task input. Without
+    /// this scrub, the same PII stays in the DLQ until retention or redrive.
     pub dead_letters_scrubbed: usize,
     /// Outcomes for terminal child executions that were recursively erased.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -966,7 +966,7 @@ mod db {
             // #752). Else a summarized run returns 200 while retryable /
             // redrivable PII survives.
             let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
-                scrub_callback_pii(conn, exec_id).await?;
+                scrub_payload_copies(conn, exec_id).await?;
             // Issue #3075: a live key is data to erase, even with no row
             // left. Retention deletes the key with the run, so a key here
             // is rare. The run row is gone, so no later attempt can add a
@@ -1529,8 +1529,8 @@ mod db {
             .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))
     }
 
-    /// Scrub the frozen completion-callback PII for one execution, keyed only
-    /// on `workflow_exec_id`, and return `(deliveries_scrubbed, dead_letters_scrubbed)`.
+    /// Scrub the frozen payload copies of one execution, keyed only on
+    /// `workflow_exec_id`, and return `(deliveries_scrubbed, dead_letters_scrubbed)`.
     ///
     /// The execution-exists path (`scrub_execution_node`) and the summary-only
     /// path (`erase_summary_only_node`) share it. So a summarized execution
@@ -1546,12 +1546,14 @@ mod db {
     ///   tombstoned. `state`/`attempt`/`next_attempt_at`/`last_status` are
     ///   untouched, so delivery scheduling is unaffected. A pending delivery
     ///   simply posts the tombstone marker, not the real data.
-    /// * `harvest_dead_letters.input` where `task_type = 'CALLBACK'`. This is a
-    ///   second, independent copy that the callback-delivery scanner writes on
-    ///   retry exhaustion (issue #921). The scope is `CALLBACK` only: issue
-    ///   #605's callback copy. Erasure does not expand to every dead-lettered
-    ///   activity/task (out of scope here).
-    async fn scrub_callback_pii(
+    /// * `harvest_dead_letters.input` of every `task_type`. A `CALLBACK` row
+    ///   is a second, independent copy that the callback-delivery scanner
+    ///   writes on retry exhaustion (issue #921). A workflow or activity row
+    ///   copies the input of a task that failed for good. A history cap
+    ///   writes one when it fails the run. Only `input` is tombstoned. The
+    ///   error text, the attempts and the triage tags stay, as the delivery
+    ///   scheduling does.
+    async fn scrub_payload_copies(
         conn: &mut AsyncPgConnection,
         exec_id: ExecutionId,
     ) -> HarvestResult<(usize, usize)> {
@@ -1567,8 +1569,7 @@ mod db {
 
         let dead_letters_scrubbed = diesel::update(
             harvest_dead_letters::table
-                .filter(harvest_dead_letters::workflow_exec_id.eq(Some(exec_id.as_uuid())))
-                .filter(harvest_dead_letters::task_type.eq("CALLBACK")),
+                .filter(harvest_dead_letters::workflow_exec_id.eq(Some(exec_id.as_uuid()))),
         )
         .set(harvest_dead_letters::input.eq(&tombstone))
         .execute(conn)
@@ -1663,7 +1664,7 @@ mod db {
     }
 
     /// Scrub a single execution node's own data (events, row columns, signals,
-    /// task rows, completion deliveries, CALLBACK dead letters) and cascade to
+    /// task rows, completion deliveries, dead letters) and cascade to
     /// its children. Does NOT check the terminal/hold gate — the caller
     /// (`erase_top_level` for the top node, `cascade_children` for a child) has
     /// already gated. `summary_scrubbed` is left `false`; the caller sets it.
@@ -1721,13 +1722,13 @@ mod db {
         let entity_states_scrubbed =
             crate::entity_state::erase_for_execution(conn, exec_id).await?;
 
-        // Completion-callback PII (deliveries + CALLBACK DLQ), keyed only on
+        // Completion-callback PII and dead letters, keyed only on
         // `workflow_exec_id`. So it applies whether or not a live execution row
         // exists (issue #752). The summary-only path must scrub these too.
         // Retention deliberately leaves non-DELIVERED deliveries and CALLBACK
         // DLQ rows behind.
         let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
-            scrub_callback_pii(conn, exec_id).await?;
+            scrub_payload_copies(conn, exec_id).await?;
 
         // ── Cascade to child executions, child summaries, AND cross-shard children ──
         let (children, skipped_children, mut failures) =
