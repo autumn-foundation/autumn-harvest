@@ -3,8 +3,9 @@
 //! `cancel` is cooperative. The body sees `cancellation_reason()` on the next
 //! drive and can run cleanup activities. `terminate` seals the run at once.
 //! Both paths record the core `WorkflowCancelled` event as the last event.
-//! A history replays on the core `WorkflowReplayer` when the body checks for
-//! the cancel before its next new command.
+//! A history replays on the core `WorkflowReplayer` up to that seal. So a
+//! body that waits at the seal replays, as on Postgres. A body that checks
+//! for the cancel before steps that it recorded without the cancel does not.
 
 // The `#[workflow]` macro reads its input through an underscore binding.
 #![allow(clippy::used_underscore_binding)]

@@ -681,10 +681,12 @@ body does not run again, and `terminate` drops a pending cancel request.
   ends the run `CANCELLED`, not `FAILED`. An unsupported command or a used-up panic budget during cleanup
   ends the run `FAILED`, as without a cancel.
 
-A cancelled or terminated history replays on the core `WorkflowReplayer` only
-when the body checks `is_cancelled()` before its next new command. A body
-parked on a signal with no check reports non-determinism. A Postgres history
-of the same shape does the same.
+A cancelled or terminated history replays on the core `WorkflowReplayer`.
+The replay stops at the `WorkflowCancelled` seal. So a body that waits on a
+signal, a timer or an activity with no check replays too, as on Postgres. A
+body that checks `is_cancelled()` before steps that it recorded without the
+cancel still reports non-determinism. A Postgres history of the same shape
+does the same.
 
 ### Pause and resume a run (issue #2938)
 
@@ -2218,10 +2220,9 @@ terminal. Such an error does not always name `exec`.
 
 **Replay.** Every history replays on the core `WorkflowReplayer`. This change
 also fixes a core replay gap: an await whose result lands after a sibling's
-child or activity events now resolves on replay, on both backends. Postgres
-has the same single exception: a run cancelled while it waits ends in a
-`WorkflowCancelled` that its code never saw. Strict replay reports that run
-as still parked. Replay the events before the cancel in canary mode instead.
+child or activity events now resolves on replay, on both backends. A run
+cancelled while it waits ends in a `WorkflowCancelled` that its code never
+saw. The replay stops at that seal, on both backends.
 
 **Event order.** This backend writes a batch in command order. Postgres
 writes the external signal, cancel and await events of a mixed batch first.

@@ -545,3 +545,14 @@ webhook, a webhook with no secret and a short chain key fail the SQLite
 build too. The delivery and the chain fold move to backend-neutral core
 modules, so both backends share them. Tests: `audit_export` in the SQLite
 suite and `audit_export_parity` in the SQLite plugin suite.
+
+**A run cancelled while it waits replays on both backends.** A cancel seals
+a run while its body waits on a signal, a timer or an activity. Neither
+backend records an event for the wait, so the history ends with
+`WorkflowCancelled` after the last command. The core `WorkflowReplayer`
+reported such a history as drift on both backends. A strict or canary replay
+now hides that seal, as it hides the tail of a failed run. A park at the seal
+replays with `ReplaySucceeded`. A divergence or a park before the seal still
+reports. Tests: `cancelled_wait_replay_db_tests` on Postgres and its twins in
+the SQLite `cancel_terminate` suite. The tenant binding test of the SQLite
+plugin replays its cancelled run again.
