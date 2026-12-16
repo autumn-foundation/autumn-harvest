@@ -887,6 +887,21 @@ impl SqliteReader {
         crate::version_reads::open_runs_by_workflow(&self.conn, workflow_name, sample)
     }
 
+    /// The runs of the batch history export, newest history first.
+    ///
+    /// The order and the updated window use the time of the newest event of
+    /// each run, as on Postgres. Ties go to the larger run id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn history_export_rows(
+        &self,
+        filter: &crate::HistoryExportFilter,
+    ) -> SqliteResult<Vec<crate::HistoryExportRow>> {
+        crate::history_export::history_export_rows(&self.conn, filter)
+    }
+
     /// The running runs of the replay canary, newest first, with the replay
     /// input of each run. The input decodes with the codecs of this reader.
     ///

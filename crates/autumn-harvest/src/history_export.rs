@@ -335,6 +335,74 @@ pub fn export_headers(
     serde_json::from_value(stored.clone()).ok()
 }
 
+/// The stored fields of one run that an export document carries.
+///
+/// Each backend fills it from its own row. [`HistoryExportRun::request`] then
+/// builds the request with one header rule for each export surface. The
+/// single export, the batch export, the sample export and the archive share
+/// it, so a new document field changes each of them.
+#[derive(Debug, Clone)]
+pub struct HistoryExportRun {
+    /// Registered workflow handler name.
+    pub workflow_name: String,
+    /// The business workflow id. It lives in no `WorkflowEvent`.
+    pub workflow_id: Option<String>,
+    /// The task queue of the run. It lives in no `WorkflowEvent`.
+    pub queue_name: Option<String>,
+    /// The run whose history the document holds.
+    pub execution_id: ExecutionId,
+    /// The shard that holds the run.
+    pub shard_id: i32,
+    /// The current state of the run.
+    pub state: String,
+    /// The stored header cell: a clear map or a codec envelope.
+    pub context_headers: Option<Value>,
+    /// The declared execution timeout of the run.
+    pub execution_timeout: Option<jiff::SignedDuration>,
+    /// The live deadline of the run.
+    pub deadline_at: Option<Timestamp>,
+    /// The parent run, for a child run.
+    pub parent_execution_id: Option<ExecutionId>,
+    /// How the run started. `None` when the backend stores no provenance.
+    pub start_provenance: Option<crate::types::StartProvenance>,
+}
+
+impl HistoryExportRun {
+    /// The export request for `events` of this run.
+    ///
+    /// A header cell decodes only under [`HistoryPayloadPolicy::Full`] with a
+    /// decoder. The redacted policy drops the headers, so it decodes nothing.
+    /// A decode adds to `outcome`, so the read audit counts it.
+    #[must_use]
+    pub fn request(
+        self,
+        events: Vec<WorkflowEvent>,
+        payload_policy: HistoryPayloadPolicy,
+        max_bytes: usize,
+        decoder: Option<&PayloadCodecs>,
+        outcome: &mut LossyDecodeOutcome,
+    ) -> HistoryExportRequest {
+        let _ = (decoder, outcome);
+        HistoryExportRequest {
+            workflow_name: self.workflow_name,
+            workflow_id: None,
+            queue_name: None,
+            execution_id: self.execution_id,
+            shard_id: self.shard_id,
+            state: self.state,
+            events,
+            exported_at: Timestamp::now(),
+            payload_policy,
+            max_bytes: Some(max_bytes),
+            context_headers: None,
+            execution_timeout: None,
+            deadline_at: None,
+            parent_execution_id: None,
+            start_provenance: None,
+        }
+    }
+}
+
 /// Build a replay-compatible history export document.
 ///
 /// # Errors
@@ -2061,6 +2129,102 @@ mod tests {
         let identity_only = PayloadCodecs::default();
         let mut outcome = LossyDecodeOutcome::default();
         assert!(export_headers(Some(&stored), Some(&identity_only), &mut outcome).is_none());
+    }
+
+    // --- The shared request builder of an export.
+
+    fn export_run(context_headers: Option<Value>) -> HistoryExportRun {
+        HistoryExportRun {
+            workflow_name: "wf".to_string(),
+            workflow_id: Some("order-7".to_string()),
+            queue_name: Some("payments".to_string()),
+            execution_id: crate::types::ExecutionId::new(),
+            shard_id: 2,
+            state: "RUNNING".to_string(),
+            context_headers,
+            execution_timeout: Some(jiff::SignedDuration::from_secs(30)),
+            deadline_at: Some(Timestamp::from_second(1_700_000_030).unwrap()),
+            parent_execution_id: Some(crate::types::ExecutionId::new()),
+            start_provenance: Some(crate::types::StartProvenance::from_row(
+                Some("schedule"),
+                None,
+            )),
+        }
+    }
+
+    #[test]
+    fn the_run_request_carries_each_run_field() {
+        let run = export_run(None);
+        let want = run.clone();
+        let mut outcome = LossyDecodeOutcome::default();
+        let request = run.request(
+            Vec::new(),
+            HistoryPayloadPolicy::Full,
+            1234,
+            None,
+            &mut outcome,
+        );
+        assert_eq!(request.workflow_name, want.workflow_name);
+        assert_eq!(request.workflow_id, want.workflow_id);
+        assert_eq!(request.queue_name, want.queue_name);
+        assert_eq!(request.execution_id, want.execution_id);
+        assert_eq!(request.shard_id, want.shard_id);
+        assert_eq!(request.state, want.state);
+        assert_eq!(request.execution_timeout, want.execution_timeout);
+        assert_eq!(request.deadline_at, want.deadline_at);
+        assert_eq!(request.parent_execution_id, want.parent_execution_id);
+        assert_eq!(request.start_provenance, want.start_provenance);
+        assert_eq!(request.max_bytes, Some(1234));
+        assert_eq!(request.payload_policy, HistoryPayloadPolicy::Full);
+    }
+
+    #[test]
+    fn the_run_request_reads_a_clear_header_map() {
+        let run = export_run(Some(serde_json::json!({"x-tenant": "acme"})));
+        let mut outcome = LossyDecodeOutcome::default();
+        let request = run.request(
+            Vec::new(),
+            HistoryPayloadPolicy::Redacted,
+            1234,
+            None,
+            &mut outcome,
+        );
+        let headers = request.context_headers.expect("a clear map");
+        assert_eq!(headers.get("x-tenant").map(String::as_str), Some("acme"));
+        assert!(!outcome.touched());
+    }
+
+    #[test]
+    fn the_run_request_decodes_a_header_envelope_under_full() {
+        let run = export_run(Some(fixed_plaintext_envelope(8)));
+        let decoder = fixed_plaintext_registry(r#"{"x-tenant":"acme"}"#);
+        let mut outcome = LossyDecodeOutcome::default();
+        let request = run.request(
+            Vec::new(),
+            HistoryPayloadPolicy::Full,
+            1234,
+            Some(&decoder),
+            &mut outcome,
+        );
+        let headers = request.context_headers.expect("decoded");
+        assert_eq!(headers.get("x-tenant").map(String::as_str), Some("acme"));
+        assert_eq!(outcome.decoded, 1, "the audit counts a header-only decode");
+    }
+
+    #[test]
+    fn the_run_request_never_decodes_a_header_envelope_under_redacted() {
+        let run = export_run(Some(fixed_plaintext_envelope(8)));
+        let decoder = fixed_plaintext_registry(r#"{"x-tenant":"acme"}"#);
+        let mut outcome = LossyDecodeOutcome::default();
+        let request = run.request(
+            Vec::new(),
+            HistoryPayloadPolicy::Redacted,
+            1234,
+            Some(&decoder),
+            &mut outcome,
+        );
+        assert!(request.context_headers.is_none());
+        assert!(!outcome.touched(), "a redacted export decodes nothing");
     }
 
     fn envelope_export_request(envelope: Value, max_bytes: usize) -> HistoryExportRequest {

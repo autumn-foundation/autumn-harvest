@@ -1129,3 +1129,79 @@ pub(super) async fn history_export(
         Err(error) => api::history_export_error_response(error),
     })
 }
+
+/// Load the history of the batch export candidate `exec`.
+#[cfg_attr(not(test), expect(dead_code, reason = "the export route reads it"))]
+pub(super) fn load_export_candidate(
+    reader: &SqliteReader,
+    exec: ExecutionId,
+) -> crate::history_bundle::CandidateHistory {
+    let _ = (reader, exec);
+    crate::history_bundle::CandidateHistory::Failed("not served".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    // The `#[workflow]` macro needs an `async fn`.
+    #![allow(clippy::unused_async)]
+
+    use super::*;
+    use crate::history_bundle::{CandidateHistory, VANISHED_REASON};
+    use autumn_harvest::prelude::*;
+    use autumn_harvest_sqlite::{HistoryExportFilter, RunState, SqliteRuntime};
+
+    /// Returns its input.
+    #[workflow]
+    async fn echo(
+        _ctx: &WorkflowContext,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Ok(input)
+    }
+
+    /// A run that retention purges between the candidate read and the load
+    /// is dropped with the Postgres reason. A live run loads its history.
+    #[tokio::test]
+    async fn a_run_purged_after_the_candidate_read_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let mut runtime = SqliteRuntime::open(&path).unwrap();
+        runtime.register_workflow(&echo_info());
+        let kept = runtime
+            .start_workflow("echo", serde_json::json!(1))
+            .unwrap();
+        let purged = runtime
+            .start_workflow("echo", serde_json::json!(2))
+            .unwrap();
+        for exec in [kept, purged] {
+            let state = runtime.run_until_blocked(exec).await.unwrap();
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        }
+        let reader = SqliteReader::open(&path).unwrap();
+        let rows = reader
+            .history_export_rows(&HistoryExportFilter {
+                limit: 10,
+                ..HistoryExportFilter::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for table in ["harvest_events", "harvest_executions"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE exec_id = ?1"),
+                [purged.to_string()],
+            )
+            .unwrap();
+        }
+
+        match load_export_candidate(&reader, purged) {
+            CandidateHistory::Dropped(reason) => assert_eq!(reason, VANISHED_REASON),
+            other => panic!("{other:?}"),
+        }
+        match load_export_candidate(&reader, kept) {
+            CandidateHistory::Loaded { events, .. } => assert!(!events.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
+}

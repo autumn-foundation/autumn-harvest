@@ -1094,3 +1094,85 @@ pub fn canary_report_shape(body: &Value) {
         has_exactly(shard, &["shard_id", "reason"]);
     }
 }
+
+// ── GET /admin/history/exports ───────────────────────────────────────────────
+
+/// `GET /admin/history/exports`: the status, the echoed filters, one export
+/// document per run, the failures and the shard coverage. The status reads
+/// `partial` exactly when a shard is unavailable or a run failed.
+pub fn history_batch_export_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "observed_at",
+            "payload_policy",
+            "filters",
+            "exports",
+            "failures",
+            "shard_coverage",
+        ],
+    );
+    assert!(body["observed_at"].is_string(), "{body}");
+    assert!(
+        ["full", "redacted"].contains(&body["payload_policy"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    has_exactly(
+        &body["filters"],
+        &[
+            "workflow_name",
+            "states",
+            "updated_after",
+            "updated_before",
+            "shard_id",
+            "limit",
+            "max_bytes",
+        ],
+    );
+    assert!(body["filters"]["states"].is_array(), "{body}");
+    assert!(body["filters"]["limit"].is_u64(), "{body}");
+    assert!(body["filters"]["max_bytes"].is_u64(), "{body}");
+    for export in body["exports"].as_array().expect("exports is an array") {
+        let events = export["event_count"]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .expect("event_count is a count");
+        history_export_shape(export, events);
+        assert_eq!(export["payload_policy"], body["payload_policy"], "{body}");
+    }
+    let failures = body["failures"].as_array().expect("failures is an array");
+    for failure in failures {
+        has_exactly(
+            failure,
+            &[
+                "execution_id",
+                "shard_id",
+                "reason",
+                "actual_bytes",
+                "max_bytes",
+            ],
+        );
+        assert!(failure["shard_id"].is_i64(), "{failure}");
+        assert!(failure["reason"].is_string(), "{failure}");
+    }
+    let coverage = &body["shard_coverage"];
+    has_exactly(
+        coverage,
+        &["inspected_shards", "matched_shards", "unavailable_shards"],
+    );
+    assert!(coverage["inspected_shards"].is_array(), "{body}");
+    assert!(coverage["matched_shards"].is_array(), "{body}");
+    let unavailable = coverage["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards is an array");
+    for shard in unavailable {
+        has_exactly(shard, &["shard_id", "reason"]);
+    }
+    let partial = !unavailable.is_empty() || !failures.is_empty();
+    assert_eq!(
+        body["status"],
+        if partial { "partial" } else { "complete" },
+        "{body}"
+    );
+}

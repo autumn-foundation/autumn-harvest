@@ -145,6 +145,9 @@ mod replay_canary_parity;
 #[path = "sqlite_plugin/canary_parity.rs"]
 mod canary_parity;
 
+#[path = "sqlite_plugin/history_export_parity.rs"]
+mod history_export_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

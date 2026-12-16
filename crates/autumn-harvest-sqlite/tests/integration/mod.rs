@@ -49,6 +49,7 @@ mod fork;
 mod freeze_activity_defaults;
 mod history_cap_codec;
 mod history_caps;
+mod history_export;
 mod history_page;
 mod ingress_depth;
 mod legal_hold;

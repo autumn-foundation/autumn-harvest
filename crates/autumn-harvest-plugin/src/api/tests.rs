@@ -4585,6 +4585,26 @@ fn sample_max_bytes_above_the_response_budget_is_rejected() {
     assert_eq!(at_cap.max_bytes, cap);
 }
 
+/// The rejection names the single export route that exists. No route
+/// `GET /admin/history/export` exists, so an operator who follows the old
+/// text gets a `404`.
+#[test]
+fn the_sample_max_bytes_rejection_names_the_single_export_route() {
+    let cap = autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES;
+    let err =
+        parse_history_sample_export_query(&[("max_bytes".to_string(), (cap + 1).to_string())])
+            .expect_err("over the response budget");
+    let rendered = format!("{err:?}");
+    assert!(
+        rendered.contains("GET /workflows/{id}/history/export"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("GET /admin/history/export "),
+        "{rendered}"
+    );
+}
+
 /// The bound the ceiling buys, as an invariant, not one example. Every
 /// query this parser accepts caps one document at or below the aggregate
 /// budget. So peak retained bytes stay under `budget + one document`, 2x the

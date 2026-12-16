@@ -21,6 +21,8 @@ pub mod authz;
 /// Implements [`autumn_harvest::completion_callback::CompletionCallbackDeliverer`],
 /// auto-wired by [`crate::plugin::HarvestPlugin`].
 pub mod callback_deliverer;
+/// The batch history export, shared by both backends.
+mod history_bundle;
 pub mod http;
 
 mod agent_profile_api;
