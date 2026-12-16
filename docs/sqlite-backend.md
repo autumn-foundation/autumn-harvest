@@ -364,6 +364,12 @@ cross-backend-identical).
 An oversized start input (over the 2 MiB default cap) is rejected with
 `SqliteError::PayloadTooLarge` before anything is persisted, matching the core.
 
+`ctx.info().start_source` is `Unknown` on this backend, and
+`ctx.info().continued_from` is `None` (issue #2082). The worker does not read
+the `start_source` column. The store sets that column for a batch, a fork, a
+reset and a re-run only, and it records no continue-as-new predecessor. So
+`Entity::run` keeps the input of every start, from any caller.
+
 A start input, memo, signal payload or update input nested over
 `MAX_PAYLOAD_DEPTH` (100) levels is rejected with `SqliteError::PayloadTooDeep` before anything is
 persisted. Postgres has no such cap at ingress.
@@ -1221,8 +1227,9 @@ run. The redriven history replays on the core `WorkflowReplayer`.
 
 The quota check counts the stored dead letters of a key against
 `max_dead_letters`. `purge_terminal` deletes the dead letters of each run
-that it removes. The erasure does not scrub a dead letter input, as the
-Postgres erasure scrubs only callback rows.
+that it removes. An erasure tombstones the input of each dead letter of
+the run and of each erased child, as on Postgres. The error text, the
+attempts and the triage tags stay.
 
 ### Timers, mutex, local activities, timeout and retry (issue #2029)
 
@@ -1539,6 +1546,8 @@ of the run and of each erased child. That output holds the activity result,
 and the workflow task holds a copy of the run output. The erasure also
 tombstones the input of each external activity handoff, in every state. It
 destroys the write ledger digest key of each erased run and leaves a marker.
+It tombstones the input of each dead letter of the run. A history cap writes
+that row with a copy of the run input.
 A summarized run keeps no marker, as on Postgres. `list_external_handoffs` then serves the tombstone.
 The Postgres handoff row holds no input, so its event scrub covers it. A run
 that is not terminal, or that is under an active legal hold, is refused with
