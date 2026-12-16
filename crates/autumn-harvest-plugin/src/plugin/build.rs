@@ -51,11 +51,6 @@ impl HarvestPlugin {
                 2948,
                 self.connector_coordinates_starts(),
             ),
-            Check::new(
-                "HarvestPlugin::synthetic_canary",
-                2946,
-                self.canary_config.is_some(),
-            ),
         ];
         checks.extend(crate::sqlite::builder_checks(&self.builder));
         checks
@@ -128,8 +123,7 @@ impl HarvestPlugin {
             durable_route_max_chain_steps: _,
             durable_route_max_streams: _,
             require_embedded_harvest_mode: _,
-            // `sqlite_option_checks` refuses it when set.
-            canary_config: _,
+            canary_config,
             agent_overlay_store,
             cost_deferral,
             #[cfg(feature = "metrics")]
@@ -195,6 +189,7 @@ impl HarvestPlugin {
                 metrics_scrape: metrics_scrape_enabled,
                 cost_deferral,
                 agent_overlay_store,
+                canary: canary_config,
                 refused,
             },
         )

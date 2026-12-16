@@ -181,6 +181,10 @@ pub enum Placement {
         router: ShardRouter,
         /// The slot set, in ascending order.
         slots: Vec<ShardId>,
+        /// The probe over the slot files and the control file. A
+        /// cross-type continue-as-new asks it who holds the target key. Each
+        /// runtime of the fleet and the control runtime share it.
+        occupancy: Arc<autumn_harvest_sqlite::SlotFileOccupancy>,
     },
 }
 
@@ -463,7 +467,7 @@ impl HarvestFleet {
     /// The router and the slot set in slot mode, else `None`.
     pub(crate) fn slot_placement(&self) -> Option<(&ShardRouter, &[ShardId])> {
         match &self.shared.placement {
-            Placement::Slot { router, slots } => Some((router, slots)),
+            Placement::Slot { router, slots, .. } => Some((router, slots)),
             Placement::Tenant => None,
         }
     }
@@ -683,8 +687,12 @@ impl Shared {
         // the routing slot of its tenant, which many tenants share. So the
         // claim names the key too.
         runtime.claim_shard(ShardId::new(i32::from(key.routing_slot())), &key.name())?;
-        if let Placement::Slot { router, .. } = &self.placement {
+        if let Placement::Slot {
+            router, occupancy, ..
+        } = &self.placement
+        {
             runtime.set_shard_router(Some(router.clone()));
+            runtime.set_fleet_occupancy(Some(Arc::clone(occupancy) as _));
         }
         let export = tenant_export(&mut runtime, &registry, &key);
         // Each tenant file has its own retention status (issue #2471). The

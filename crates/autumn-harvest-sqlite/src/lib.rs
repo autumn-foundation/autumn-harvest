@@ -1011,6 +1011,7 @@ mod error;
 mod external_task;
 pub mod fence;
 pub mod fleet_epoch;
+pub mod fleet_occupancy;
 mod fork;
 mod history_cache;
 mod history_cap;
@@ -1057,6 +1058,7 @@ mod write_ledger_export;
 pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
 
+pub use crate::admin_reads::CanaryRun;
 #[doc(hidden)]
 pub use crate::admin_reads::{
     ScheduleOverrideRow, UNATTRIBUTED_GROUP, UsageQuery, UsageRow, schema_tables,
@@ -1076,6 +1078,7 @@ pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
+pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;
 pub use crate::history_page::{

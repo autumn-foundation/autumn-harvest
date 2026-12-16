@@ -6,9 +6,15 @@
 //! Postgres.
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::shard_rules::{
+    CrossShardContinueAsNewFastPath, CrossShardOccupancy, classify_cross_shard_continue_as_new,
+    render_cross_shard_continue_as_new_result,
+};
+use autumn_harvest::types::ShardId;
 use serde_json::Value;
 
 use crate::error::SqliteResult;
+use crate::fleet_occupancy::{FleetOccupancy, ProbeScope};
 use crate::store;
 
 use super::SqliteRuntime;
@@ -105,6 +111,11 @@ impl SqliteRuntime {
                  worker. Register the handler before a run continues into it"
             )));
         }
+        // Routing first, as on Postgres. The own file check below sees this
+        // file only. So it is sound only once no other slot file holds the key.
+        if let Some(error) = self.cross_slot_refusal(target, workflow_name, workflow_id)? {
+            return Ok(Err(error));
+        }
         let held = store::find_active_execution_by_key(&self.conn, target, workflow_id)?;
         let occupant = match &held {
             None => Occupant::Free,
@@ -129,6 +140,106 @@ impl SqliteRuntime {
             keys: Some(keys),
             named_type: Some(target.to_owned()),
         }))
+    }
+
+    /// The failure message for a target key that another file of a slot
+    /// fleet may hold, or `None`.
+    ///
+    /// Rendezvous routing hashes the pair `(workflow_name, workflow_id)`. So
+    /// the key of another type can route to another slot. The successor
+    /// still lands in this file, so a run of the key there would share it.
+    /// The rules and the text are the Postgres ones.
+    ///
+    /// For a key that routes to another slot, the check reads this file
+    /// first, then each other file of the fleet. Postgres reads its own shard
+    /// in the same fan-out, so a holder in this file gets the same text.
+    /// Without a probe, the check cannot read the other files, so it fails
+    /// closed.
+    ///
+    /// For a key that routes to this slot, the own file check covers the
+    /// slot. The control file is not a slot, so the probe reads it then.
+    /// The control file itself has no slot, so each of its keys routes
+    /// elsewhere.
+    ///
+    /// A file with no router and no probe is a tenant file or a single file.
+    /// Its target shard is unknown, so it never asks, as on Postgres.
+    fn cross_slot_refusal(
+        &self,
+        target: &str,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> SqliteResult<Option<String>> {
+        let probe = self.fleet_occupancy.as_deref();
+        let own = match (&self.shard_identity, probe) {
+            (Some(identity), _) => identity.slot,
+            (None, Some(_)) => ShardId::UNENCODED,
+            (None, None) => return Ok(None),
+        };
+        let routed = probe
+            .map(FleetOccupancy::router)
+            .or(self.shard_router.as_ref())
+            .map(|router| router.pick_for_new_workflow(target, workflow_id));
+        let (scope, target_shard) =
+            match classify_cross_shard_continue_as_new(target, workflow_name, own.as_i32(), routed)
+            {
+                CrossShardContinueAsNewFastPath::NeedsOccupancyCheck { target_shard } => {
+                    (ProbeScope::AllBut(own), target_shard)
+                }
+                CrossShardContinueAsNewFastPath::Allow => match routed {
+                    Some(routed) if target != workflow_name && !own.is_unencoded() => {
+                        (ProbeScope::ControlOnly, routed)
+                    }
+                    _ => return Ok(None),
+                },
+            };
+        let occupancy = match (scope, probe) {
+            (ProbeScope::AllBut(_), _)
+                if store::find_active_execution_by_key(&self.conn, target, workflow_id)?
+                    .is_some() =>
+            {
+                CrossShardOccupancy::Occupied { shard: own }
+            }
+            (_, Some(probe)) => probe.occupancy(scope, target, workflow_id),
+            (ProbeScope::AllBut(_), None) => CrossShardOccupancy::Indeterminate {
+                uninspected: Vec::new(),
+            },
+            (ProbeScope::ControlOnly, None) => CrossShardOccupancy::Free,
+        };
+        let Err(text) = render_cross_shard_continue_as_new_result(
+            target,
+            workflow_id,
+            own.as_i32(),
+            target_shard,
+            &occupancy,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(name_the_control_file(text, own, &occupancy)))
+    }
+}
+
+/// The shared failure text, with a note when it names the control file.
+///
+/// The text names a shard by its number, and the control file has the
+/// shard `UNENCODED`. An operator cannot match that shard to a file, so the
+/// note names the file.
+fn name_the_control_file(text: String, own: ShardId, occupancy: &CrossShardOccupancy) -> String {
+    let named = own.is_unencoded()
+        || match occupancy {
+            CrossShardOccupancy::Occupied { shard } => shard.is_unencoded(),
+            CrossShardOccupancy::Indeterminate { uninspected } => {
+                uninspected.iter().any(|u| u.shard.is_unencoded())
+            }
+            _ => false,
+        };
+    if named {
+        format!(
+            "{text}. Shard {} ({}) is the control Harvest file of the slot fleet",
+            ShardId::UNENCODED,
+            ShardId::UNENCODED.as_i32()
+        )
+    } else {
+        text
     }
 }
 

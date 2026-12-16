@@ -158,6 +158,48 @@ fn em_canary_info() -> WorkflowInfo {
     }
 }
 
+/// The probe of the `email` queue. It runs an activity, then a timer, as
+/// the probe of the plugin does.
+const PROBE_EMAIL: &str = "__harvest_canary_probe__email";
+
+fn em_probe_email_info() -> WorkflowInfo {
+    WorkflowInfo {
+        name: PROBE_EMAIL,
+        ..em_flow_info()
+    }
+}
+
+/// The probe of the `slow` queue. It waits for `go` and times out after
+/// one second.
+const PROBE_SLOW: &str = "__harvest_canary_probe__slow";
+
+fn em_probe_slow_info() -> WorkflowInfo {
+    WorkflowInfo {
+        name: PROBE_SLOW,
+        ..em_bounded_info()
+    }
+}
+
+/// The probe of the `broken` queue. Its activity fails.
+const PROBE_BROKEN: &str = "__harvest_canary_probe__broken";
+
+fn em_probe_broken_info() -> WorkflowInfo {
+    WorkflowInfo {
+        name: PROBE_BROKEN,
+        ..em_failing_info()
+    }
+}
+
+/// The probe of the `parked` queue. It waits for `go` with no timeout.
+const PROBE_PARKED: &str = "__harvest_canary_probe__parked";
+
+fn em_probe_parked_info() -> WorkflowInfo {
+    WorkflowInfo {
+        name: PROBE_PARKED,
+        ..em_waiter_info()
+    }
+}
+
 /// One recorded call, in a form that a test compares.
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
@@ -167,6 +209,10 @@ enum Call {
     Activity(String, String, ActivityStatus),
     Timer(f64),
     ScheduleRun(String, String),
+    Timeout(String, String),
+    CanarySuccess(String, u16),
+    CanaryFailure(String, u16),
+    CanaryRoundtrip(String, u16, f64),
 }
 
 /// Records each catalogue call.
@@ -200,6 +246,19 @@ impl Spy {
 
     fn timers(&self) -> Vec<Call> {
         self.select(|c| matches!(c, Call::Timer(..)))
+    }
+
+    fn timeouts(&self) -> Vec<Call> {
+        self.select(|c| matches!(c, Call::Timeout(..)))
+    }
+
+    fn canary(&self) -> Vec<Call> {
+        self.select(|c| {
+            matches!(
+                c,
+                Call::CanarySuccess(..) | Call::CanaryFailure(..) | Call::CanaryRoundtrip(..)
+            )
+        })
     }
 
     fn select(&self, keep: impl Fn(&Call) -> bool) -> Vec<Call> {
@@ -255,6 +314,26 @@ impl MetricsRecorder for Spy {
     fn record_schedule_run(&self, kind: &str, name: &str) {
         self.push(Call::ScheduleRun(kind.to_owned(), name.to_owned()));
     }
+
+    fn record_workflow_timeout(&self, workflow_name: &str, queue: &str) {
+        self.push(Call::Timeout(workflow_name.to_owned(), queue.to_owned()));
+    }
+
+    fn record_canary_success(&self, queue: &str, shard: u16) {
+        self.push(Call::CanarySuccess(queue.to_owned(), shard));
+    }
+
+    fn record_canary_failure(&self, queue: &str, shard: u16) {
+        self.push(Call::CanaryFailure(queue.to_owned(), shard));
+    }
+
+    fn record_canary_roundtrip(&self, queue: &str, shard: u16, duration_secs: f64) {
+        self.push(Call::CanaryRoundtrip(
+            queue.to_owned(),
+            shard,
+            duration_secs,
+        ));
+    }
 }
 
 /// A runtime on a file, with its clock in epoch milliseconds.
@@ -282,6 +361,10 @@ fn runtime_at(path: &Path, clock: &Arc<AtomicI64>, spy: &Arc<Spy>) -> SqliteRunt
         em_bounded_info(),
         em_debounced_info(),
         em_canary_info(),
+        em_probe_email_info(),
+        em_probe_slow_info(),
+        em_probe_broken_info(),
+        em_probe_parked_info(),
     ] {
         rt.register_workflow(&info);
     }
@@ -933,4 +1016,130 @@ async fn a_canary_run_records_no_start() {
     assert_eq!(f.spy.durations(), Vec::new());
     assert_eq!(f.spy.terminals(), Vec::new());
     assert_eq!(f.start_pending(exec), 0, "the first drive takes the marker");
+}
+
+/// Mirrors `canary_probe_completion_emits_only_canary_metrics`. A probe
+/// that completes records its success and its round trip, on its probe
+/// queue and shard `0`. It records no business counter.
+#[tokio::test]
+async fn canary_probe_completion_emits_only_canary_metrics() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow(PROBE_EMAIL, json!(1)).unwrap();
+    let blocked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingTimer), "{blocked:?}");
+    f.advance(2_000);
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+
+    assert_eq!(
+        f.spy.canary(),
+        vec![
+            Call::CanarySuccess("email".into(), 0),
+            Call::CanaryRoundtrip("email".into(), 0, 2.0),
+        ]
+    );
+    assert_eq!(f.spy.started(), Vec::new());
+    assert_eq!(f.spy.durations(), Vec::new());
+    assert_eq!(f.spy.terminals(), Vec::new());
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_probe_email_info()).await;
+}
+
+/// Mirrors `canary_execution_timeout_emits_failure_not_terminal`. A probe
+/// past its deadline records one failure. It records no timeout counter
+/// and no terminal counter.
+#[tokio::test]
+async fn canary_execution_timeout_emits_failure_not_terminal() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow(PROBE_SLOW, json!(1)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(parked, RunState::WaitingSignal(_)), "{parked:?}");
+    f.advance(2_000);
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::TimedOut(_)), "{done:?}");
+
+    assert_eq!(f.spy.canary(), vec![Call::CanaryFailure("slow".into(), 0)]);
+    assert_eq!(f.spy.timeouts(), Vec::new());
+    assert_eq!(f.spy.terminals(), Vec::new());
+    assert_eq!(f.spy.durations(), Vec::new());
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_probe_slow_info()).await;
+}
+
+/// A late signal seals an overdue probe outside its cycle. The seal
+/// records the one failure, as the Postgres scan does.
+#[tokio::test]
+async fn an_overdue_probe_sealed_by_a_signal_records_one_failure() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow(PROBE_SLOW, json!(1)).unwrap();
+    f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    f.advance(2_000);
+    f.rt.seal_if_overdue(exec).unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::TimedOut(_)), "{done:?}");
+
+    assert_eq!(f.spy.canary(), vec![Call::CanaryFailure("slow".into(), 0)]);
+    assert_eq!(f.spy.timeouts(), Vec::new());
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_probe_slow_info()).await;
+}
+
+/// A probe that fails records one failure, as the Postgres outcome does.
+#[tokio::test]
+async fn a_failed_probe_records_one_failure() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow(PROBE_BROKEN, json!(1)).unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Failed(_)), "{done:?}");
+
+    assert_eq!(
+        f.spy.canary(),
+        vec![Call::CanaryFailure("broken".into(), 0)]
+    );
+    assert_eq!(f.spy.terminals(), Vec::new());
+    assert_eq!(f.spy.durations(), Vec::new());
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_probe_broken_info()).await;
+}
+
+/// A cancelled or terminated probe records no canary metric, as on
+/// Postgres.
+#[tokio::test]
+async fn a_cancelled_or_terminated_probe_records_no_canary_metric() {
+    let mut f = Fixture::new();
+    let cancelled = f.rt.start_workflow(PROBE_PARKED, json!(1)).unwrap();
+    let terminated = f.rt.start_workflow(PROBE_PARKED, json!(2)).unwrap();
+    for exec in [cancelled, terminated] {
+        f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    }
+    f.rt.cancel(cancelled, "stop").unwrap();
+    f.rt.terminate(terminated, "stop").unwrap();
+    for exec in [cancelled, terminated] {
+        f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    }
+
+    assert_eq!(f.spy.canary(), Vec::new());
+    assert_eq!(f.spy.terminals(), Vec::new());
+    assert_replays(
+        f.rt.load_history(cancelled).unwrap(),
+        &em_probe_parked_info(),
+    )
+    .await;
+}
+
+/// Mirrors `normal_workflow_still_records_terminal`. An ordinary run
+/// records its terminal once and no canary metric.
+#[tokio::test]
+async fn normal_workflow_still_records_terminal() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("em_tick", json!(1)).unwrap();
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+
+    assert_eq!(
+        f.spy.terminals(),
+        vec![Call::Terminal(
+            "em_tick".into(),
+            "default".into(),
+            WorkflowStatus::Completed
+        )]
+    );
+    assert_eq!(f.spy.canary(), Vec::new());
+    assert_replays(f.rt.load_history(exec).unwrap(), &em_tick_info()).await;
 }

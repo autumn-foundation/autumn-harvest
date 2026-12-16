@@ -29,7 +29,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/activity-types/{activity_name}/defaults", 2941),
     ("GET /admin/build-routing", 2948),
     ("GET /admin/build-routing/compat", 2948),
-    ("GET /admin/canary", 2946),
     ("GET /admin/completion-triggers", 2941),
     ("GET /admin/history/export-sample", 2941),
     ("GET /admin/history/exports", 2941),

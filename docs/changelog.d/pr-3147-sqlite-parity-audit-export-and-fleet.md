@@ -233,6 +233,38 @@ The runtime parity guard drops `WorkflowInfo.chain_execution_timeout`.
 Tests: the enforcement tests of `chain_timeout` and
 `a_chain_deadline_is_a_deadline` in the SQLite suite.
 
+**A slot fleet refuses a cross-type continuation into a key of another
+file.** In slot mode a run that continues as another type stays in its own
+file, but the key of the target type can route to another slot. Before,
+the driver checked its own file only, so two runs could share one key. Now
+a slot file reads the control file and each other slot file, as a Postgres
+worker fans out over its shards. A slot file whose target key routes to its
+own slot reads the control file. A run in the control file, such as a
+schedule fire, reads each slot file. A run of the key fails the
+continuation with the Postgres reason. A file that cannot be read, such as
+a slot of another host, fails it closed. `SqliteRuntime::set_fleet_occupancy`
+takes the probe, and `SlotFileOccupancy` reads the files. The fleet builds
+one probe and shares it. The Postgres verdict text moves to
+`shard_rules::render_cross_shard_continue_as_new_result`, so both backends
+share it. Tests: `continue_as_new::cross_slot` in the SQLite suite, and the
+`a_cross_type_continuation_*`, `a_control_file_continuation_*` and
+`a_continuation_into_a_key_of_the_own_slot_*` tests in
+`sqlite_plugin_slots`.
+
+**The synthetic liveness canary runs on SQLite (issue #2946).** The SQLite
+build no longer refuses `HarvestPlugin::synthetic_canary`. It registers the
+Postgres probe workflows, activity and retention overrides, with one
+interval schedule per queue on the control file and the `default` queue.
+`GET /admin/canary` answers the Postgres body from the same pure merge,
+with one probe per configured queue on shard `0`, until slot files arrive.
+The SQLite runtime records only `harvest.canary.*` for a probe, as on
+Postgres. The run list hides the probe runs unless the filter names one,
+and the count never counts them. A new partial index serves the read.
+The core adds `canary::probe_queue` and `canary::exclude_canary_from_list`,
+and the plugin adds `register_canary_on`. Tests: `canary_parity` in
+`sqlite_plugin`, the canary tests of `engine_metrics` and `visibility` in
+the SQLite suite, and `register_canary_single_writer_shape`.
+
 **An external completion no longer deadlocks with the worker on Postgres.**
 A run that waits on an external activity and wakes for another reason, such
 as a timer, persists its cycle again. That persist holds the execution row.

@@ -1432,6 +1432,8 @@ use crate::error::SqliteResult;
 /// - **issue #2951** — `idx_harvest_executions_type_state`. The active-run
 ///   count of a schedule seeks on it by type and state. It is built with the
 ///   schedule index.
+/// - **issue #796** — `idx_harvest_executions_canary`, the partial index of
+///   the canary runs. It is built after the close time column exists.
 /// - **issue #2390** — `harvest_schedules.code_json`, the code value of a
 ///   schedule. It is nullable. The next upsert of an old row fills it, and an
 ///   override of a row without it is refused. The override table is new, so
@@ -1573,6 +1575,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_executions ADD COLUMN schedule_name TEXT",
     )?;
     conn.execute_batch(SCHEDULE_AND_RETENTION_INDEXES)?;
+    conn.execute_batch(CANARY_INDEX)?;
     add_admission_keys(conn)?;
     add_recorded_at(conn)?;
     add_schedule_code(conn)?;
@@ -2052,6 +2055,15 @@ const SCHEDULE_AND_RETENTION_INDEXES: &str = "\
         ON harvest_executions (workflow_name, state); \
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_closed \
         ON harvest_executions (closed_at, exec_id) WHERE closed_at IS NOT NULL;";
+
+/// The partial index that `GET /admin/canary` reads (issue #796). It holds
+/// the canary runs only, in close order, so the read never scans user runs.
+/// Its predicate names the literal prefix, as the read does. SQLite uses a
+/// partial index only when the query names the same term.
+const CANARY_INDEX: &str = "\
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_canary \
+        ON harvest_executions (closed_at DESC) \
+        WHERE substr(workflow_name, 1, 22) = '__harvest_canary_probe';";
 
 /// The indexes of the admission keys. The supersede and the quota reads
 /// filter on the type and the key. A run with no key is outside each index.

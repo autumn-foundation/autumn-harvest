@@ -514,6 +514,32 @@ file of another host cannot be read. So with ownership on, such a request
 answers `409` and names the slots that it could not check. Leave out
 `workflow_id`, and the fork derives a key that no other run holds.
 
+A continue-as-new into another type keeps its `workflow_id`, so the key of
+the target type can route to another slot. The successor still lands in the
+file of its predecessor. So before the successor starts, the driver looks
+for a run of the target key in the other files, as a Postgres worker reads
+each shard:
+
+- A run in a slot file whose key routes to another slot reads its own file,
+  then the control file and each other slot file.
+- A run in a slot file whose key routes to its own slot reads its own file
+  and the control file.
+- A run in the control file, such as a schedule fire or a start of app
+  code, reads its own file and each slot file.
+
+A run in any state except `CONTINUED_AS_NEW` or `TERMINATED` holds the key.
+Such a run fails the continuing run with the Postgres reason. When the
+reason names the shard `unencoded`, that shard is the control file. A slot
+with no file holds no run.
+
+A slot file of another host cannot be read. So with ownership on, each
+cross-type continuation whose key routes to a slot of another host fails
+closed, every time. A retry on the same host fails again. Keep such an
+entity on one type, or put the slots of the deployment on one host. The
+probe opens each file read only. A slot file that no driver has open then
+keeps an empty `-wal` and `-shm` file after the read, until its next writer
+closes it.
+
 ### The layout row
 
 The first boot in slot mode or tenant mode writes the table
@@ -960,7 +986,6 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the synthetic canary route (#2946);
 - the activity and run defaults, the completion triggers and deliveries,
   the history exports, the archived history, the diagnosis and the stream
   routes (#2941).
@@ -995,6 +1020,28 @@ steps. One file is one shard, so each body names shard `0`.
   visibility and the history ceiling do not run here yet. The Postgres
   write privilege probe, which covers `harvest_tls_policy`, has no SQLite
   twin. A SQLite file has no grants.
+
+### Synthetic liveness canary
+
+`HarvestPlugin::synthetic_canary` works as on Postgres. The build registers
+a probe workflow for each configured queue, the probe activity, an interval
+schedule and a retention override. `GET /admin/canary` answers the Postgres
+body, built by the same pure merge. It needs harvest admin. A plugin with no
+canary answers an empty, complete report.
+
+A SQLite file has one writer and no shard, so three things differ:
+
+- Each probe schedule fires once per interval on the control file, on the
+  `default` queue. Postgres fires one probe on each writable shard, on the
+  probe queue. The probe input still names its queue.
+- The report has one probe for each configured queue, on shard `0`. Only
+  the control router serves the route, and it reads the control file. A
+  tenant file and a slot file run no probe yet.
+- The writer drains every queue. So a probe of any queue completes while
+  the driver runs. On Postgres a probe of a queue with no worker times out.
+
+The run list hides the canary runs unless `workflow_name` names a probe, and
+`GET /workflows/count` never counts them, as on Postgres.
 
 ### TLS key exchange policy
 
@@ -1706,7 +1753,6 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |

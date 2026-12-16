@@ -219,6 +219,23 @@ impl SqliteRuntime {
         self.shard_router = router;
     }
 
+    /// Set the probe that reads the other files of a slot fleet. `None`
+    /// removes it.
+    ///
+    /// A cross-type continue-as-new asks the probe who holds the target key
+    /// in the other files of the fleet. The router of the probe names the
+    /// slot of that key, and it does not change how this runtime mints ids.
+    /// So the control file of a slot fleet takes a probe too. With a router
+    /// and no probe, a continuation into a key of another slot fails closed,
+    /// as a Postgres worker with no sharded pool does. See
+    /// [`fleet_occupancy`](crate::fleet_occupancy).
+    pub fn set_fleet_occupancy(
+        &mut self,
+        probe: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
+    ) {
+        self.fleet_occupancy = probe;
+    }
+
     /// How a start of this runtime mints the ids of a new run.
     pub(super) fn id_mint(&self) -> crate::shard_identity::IdMint<'_> {
         crate::shard_identity::IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref())
@@ -392,6 +409,7 @@ impl SqliteRuntime {
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             shard_identity,
             shard_router: None,
+            fleet_occupancy: None,
         })
     }
 

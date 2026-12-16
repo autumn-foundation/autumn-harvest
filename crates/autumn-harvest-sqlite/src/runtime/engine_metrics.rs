@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use autumn_harvest::ExecutionId;
-use autumn_harvest::canary::is_canary_workflow;
+use autumn_harvest::canary::{is_canary_workflow, probe_queue};
 use autumn_harvest::telemetry::{WorkflowStatus, emit_workflow_terminal};
 use autumn_harvest::timeout_rules::TimeoutKind;
 
@@ -78,9 +78,15 @@ impl SqliteRuntime {
     /// The seal of the timeout calls it once, after its commit. A chain
     /// timeout records `harvest.workflow.chain_timeout`, and a run timeout
     /// records `harvest.workflow.timeout`, as the Postgres scan does. Both
-    /// end the run `TimedOut`. A canary probe records neither counter.
+    /// end the run `TimedOut`.
+    ///
+    /// A canary probe records neither counter. A probe past its deadline is
+    /// a failed probe, so it records `harvest.canary.failure` instead, as the
+    /// Postgres scan does.
     pub(super) fn record_timeout(&self, workflow_name: &str, kind: TimeoutKind) {
         if is_canary_workflow(workflow_name) {
+            self.metrics
+                .record_canary_failure(canary_queue(workflow_name), CANARY_SHARD);
             return;
         }
         match kind {
@@ -98,20 +104,81 @@ impl SqliteRuntime {
     /// counter once, with the wall time of the cycle. Postgres records the
     /// duration of each cycle. This runtime drives a waiting run on each
     /// pass, so it records only the cycle that ends the run.
+    ///
+    /// A canary probe records only `harvest.canary.*`, as on Postgres. A
+    /// completed probe records its success and its round trip. A failed
+    /// probe records a failure. A timed-out probe records its failure at the
+    /// seal, in [`Self::record_timeout`]. A cancelled or terminated probe
+    /// records nothing.
     pub(super) fn record_cycle_end(
         &self,
         workflow_name: &str,
-        elapsed: Duration,
+        end: &CycleEnd,
         result: &SqliteResult<RunState>,
     ) {
         let Some(status) = result.as_ref().ok().and_then(terminal_status) else {
             return;
         };
         if is_canary_workflow(workflow_name) {
+            let queue = canary_queue(workflow_name);
+            match status {
+                WorkflowStatus::Completed => {
+                    self.metrics.record_canary_success(queue, CANARY_SHARD);
+                    self.metrics
+                        .record_canary_roundtrip(queue, CANARY_SHARD, end.roundtrip_secs());
+                }
+                WorkflowStatus::Failed => self.metrics.record_canary_failure(queue, CANARY_SHARD),
+                _ => {}
+            }
             return;
         }
-        self.metrics
-            .record_workflow_completed(workflow_name, QUEUE, elapsed.as_secs_f64(), status);
+        self.metrics.record_workflow_completed(
+            workflow_name,
+            QUEUE,
+            end.elapsed.as_secs_f64(),
+            status,
+        );
         emit_workflow_terminal(self.metrics.as_ref(), workflow_name, QUEUE, status);
+    }
+}
+
+/// The shard label of every canary metric. One writer serves the file, so
+/// the file is shard `0`, as `GET /admin/canary` reports it.
+const CANARY_SHARD: u16 = 0;
+
+/// The `queue` label of a canary metric: the probe queue in the workflow
+/// name. The writer drains every queue, so the label names the queue that
+/// the probe was configured for.
+fn canary_queue(workflow_name: &str) -> &str {
+    probe_queue(workflow_name).unwrap_or(QUEUE)
+}
+
+/// The clocks of a cycle that may end a run.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CycleEnd {
+    /// The wall time of the cycle.
+    pub elapsed: Duration,
+    /// The `WorkflowStarted` time of the run, in epoch microseconds.
+    pub started_at: Option<i64>,
+    /// The end of the cycle on the runtime clock, in epoch milliseconds.
+    pub ended_at_ms: i64,
+}
+
+impl CycleEnd {
+    /// The time from the start of the run to the end of this cycle.
+    ///
+    /// Postgres measures the round trip of a probe from its start to its
+    /// completion. A clock skew that gives a negative time records zero,
+    /// as on Postgres. A run with no start time records zero too.
+    fn roundtrip_secs(&self) -> f64 {
+        let Some(started) = self.started_at else {
+            return 0.0;
+        };
+        let micros = self
+            .ended_at_ms
+            .saturating_mul(1_000)
+            .saturating_sub(started)
+            .max(0);
+        Duration::from_micros(u64::try_from(micros).unwrap_or(0)).as_secs_f64()
     }
 }

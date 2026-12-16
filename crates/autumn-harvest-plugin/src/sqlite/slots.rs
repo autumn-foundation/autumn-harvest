@@ -66,6 +66,8 @@ pub struct SlotSetup {
     pub max_open: usize,
     /// How long an unused slot file stays open. Zero keeps it open.
     pub idle_close_secs: u64,
+    /// The control Harvest file. It holds the runs that predate slot mode.
+    pub control: PathBuf,
 }
 
 impl SlotSetup {
@@ -86,6 +88,7 @@ impl SlotSetup {
             root,
             max_open: config.max_open,
             idle_close_secs: config.idle_close_secs,
+            control: control.to_path_buf(),
         })
     }
 }
@@ -108,11 +111,17 @@ pub fn slot_router(slots: &[ShardId]) -> ShardRouter {
 
 /// The named slot fleet of `setup`, with its placement.
 ///
+/// `ownership` says that `[database.fleet.ownership]` is set. The slot
+/// fleet joins it later, at its start.
+///
 /// # Errors
 ///
 /// Returns a message for a refused shard count or a fleet that cannot be
 /// built.
-pub fn build_fleet(setup: &SlotSetup) -> Result<(DatabaseFleet, Placement), String> {
+pub fn build_fleet(
+    setup: &SlotSetup,
+    ownership: bool,
+) -> Result<(DatabaseFleet, Placement), String> {
     let slots = fleet_slot_shards(setup.shard_count)
         .map_err(|error| format!("harvest.sqlite.slots.{error}"))?;
     // The fleet slot count and the Harvest slot count must agree, or a slot
@@ -136,7 +145,62 @@ pub fn build_fleet(setup: &SlotSetup) -> Result<(DatabaseFleet, Placement), Stri
         .build()
         .map_err(|error| format!("harvest.sqlite.slots: {error}"))?;
     let router = slot_router(&slots);
-    Ok((fleet, Placement::Slot { router, slots }))
+    let occupancy = slot_occupancy(&fleet, &router, &slots, &setup.control, ownership);
+    Ok((
+        fleet,
+        Placement::Slot {
+            router,
+            slots,
+            occupancy,
+        },
+    ))
+}
+
+/// The probe over the files of a slot fleet, for a cross-type
+/// continue-as-new.
+///
+/// The fleet builds it once, and each of its runtimes and the control
+/// runtime share it. It reads each slot file and the control file, read
+/// only and in sync, as [`other_holder`] reads them for a fork. A slot of
+/// another host cannot be read, so the answer is then open, and the run
+/// fails closed.
+///
+/// With `ownership`, the fleet does not know its slots until it joins.
+/// The control file runs before that join. So until then, no slot is
+/// readable, and a continuation in that window fails closed.
+fn slot_occupancy(
+    fleet: &DatabaseFleet,
+    router: &ShardRouter,
+    slots: &[ShardId],
+    control: &Path,
+    ownership: bool,
+) -> Arc<autumn_harvest_sqlite::SlotFileOccupancy> {
+    let mut files: Vec<(ShardId, PathBuf)> = slots
+        .iter()
+        .filter_map(|shard| {
+            let key = key_of(slots, *shard)?;
+            Some((
+                *shard,
+                super::fleet::tenant_harvest_file(&fleet.path_of(&key)),
+            ))
+        })
+        .collect();
+    files.push((ShardId::UNENCODED, control.to_path_buf()));
+    let fleet = fleet.clone();
+    let slots = slots.to_vec();
+    Arc::new(autumn_harvest_sqlite::SlotFileOccupancy::new(
+        router.clone(),
+        files,
+        move |shard| {
+            if shard.is_unencoded() {
+                return true;
+            }
+            if ownership && fleet.ownership().is_none() {
+                return false;
+            }
+            key_of(&slots, shard).is_some_and(|key| fleet.owns(&key))
+        },
+    ))
 }
 
 /// The loops of the slot fleet: its idle close and its ownership renew.
@@ -195,8 +259,11 @@ impl SlotLoops {
 }
 
 /// The fleet key of `shard`, when it is a slot of the set.
+///
+/// The slot set is in ascending order, so a binary search finds the slot.
+/// A probe calls this for each slot of a set of up to 16384 slots.
 pub fn key_of(slots: &[ShardId], shard: ShardId) -> Option<FleetDbKey> {
-    if !slots.contains(&shard) {
+    if slots.binary_search(&shard).is_err() {
         return None;
     }
     u16::try_from(shard.as_i32())

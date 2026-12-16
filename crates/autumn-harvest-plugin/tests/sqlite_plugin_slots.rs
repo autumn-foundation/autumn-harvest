@@ -93,6 +93,15 @@ async fn napper(ctx: &WorkflowContext, secs: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Continues as `slot_flow` under its own workflow id. The successor waits
+/// for its signal.
+#[workflow]
+async fn into_slot_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.continue_as_new_as_type("slot_flow", json!(true))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Adds one to its argument. An update-with-start runs it.
 #[update(workflow = "slot_flow")]
 async fn poke(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -126,7 +135,13 @@ fn slot_dag_workflow_info() -> WorkflowInfo {
 
 fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
     HarvestPlugin::new()
-        .workflows(workflows![slot_flow, held, napper, slot_debounced])
+        .workflows(workflows![
+            slot_flow,
+            held,
+            napper,
+            slot_debounced,
+            into_slot_flow
+        ])
         .activities(activities![whereami, hold, slot_step])
         .updates(updates![poke])
         .dags(dags![slot_dag])
@@ -854,6 +869,242 @@ async fn a_caller_key_held_in_another_slot_refuses_a_fork_and_a_rerun() {
         )
         .await;
     }
+    host.close_all().await;
+}
+
+/// A workflow id whose `slot_flow` key and `into_slot_flow` key route to
+/// two different slots.
+fn split_key(shard_count: u32, prefix: &str) -> String {
+    let router = router(shard_count);
+    (0..10_000)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| {
+            router.pick_for_new_workflow("slot_flow", id)
+                != router.pick_for_new_workflow("into_slot_flow", id)
+        })
+        .expect("a key that splits over two slots")
+}
+
+/// Wait until the run `exec` leaves its live states, and return its state.
+async fn settled_state(client: &TestClient, exec: &str) -> String {
+    let body = wait_for(client, &format!("/harvest/workflows/{exec}"), |body| {
+        !matches!(
+            body["execution"]["state"].as_str(),
+            Some("PENDING" | "RUNNING") | None
+        )
+    })
+    .await;
+    body["execution"]["state"].as_str().unwrap().to_owned()
+}
+
+/// A cross-type continuation into a key that another slot file holds fails
+/// the run. The successor would land in the file of the predecessor, so two
+/// live runs would share the key. Twin of the Postgres
+/// `can1308_an_occupied_divergent_target_is_rejected`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_type_continuation_into_a_key_held_in_another_slot_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = split_key(4, "entity");
+    let holder = start(&host.client, "slot_flow", &key, json!(true)).await;
+    assert_eq!(state_of(&host.client, &holder).await, "RUNNING");
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    assert_eq!(settled_state(&host.client, &exec).await, "FAILED");
+    let history = wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}/history"),
+        |_| true,
+    )
+    .await;
+    assert!(
+        history.to_string().contains("already holds the key"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert_eq!(runs.len(), 1, "one run holds the key: {runs:?}");
+    assert_eq!(runs[0].1, holder);
+    assert_eq!(state_of(&host.client, &holder).await, "RUNNING");
+
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    host.close_all().await;
+}
+
+/// A cross-type continuation into a key that no other slot file holds
+/// continues. The successor lands in the file of the predecessor. Twin of
+/// the Postgres `can1308_an_unoccupied_divergent_target_is_allowed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_type_continuation_into_a_free_key_of_another_slot_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = split_key(4, "free");
+    // A run of another key creates the file of the target slot, so the
+    // probe reads a real file there.
+    let target = router(4).pick_for_new_workflow("slot_flow", &key);
+    let other_id = id_on(4, "slot_flow", target, "elsewhere");
+    let elsewhere = start(&host.client, "slot_flow", &other_id, json!(false)).await;
+    settled_state(&host.client, &elsewhere).await;
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    assert_eq!(settled_state(&host.client, &exec).await, "CONTINUED_AS_NEW");
+    let own: ExecutionId = exec.parse().unwrap();
+    let runs = host.every_run(4, "slot_flow");
+    let successors = runs
+        .iter()
+        .filter(|(slot, run)| *slot == own.shard() && run != &elsewhere)
+        .count();
+    assert_eq!(successors, 1, "the successor is in the own file: {runs:?}");
+    host.close_all().await;
+}
+
+/// A workflow id of `prefix` whose `slot_flow` key and `into_slot_flow` key
+/// meet `wanted` on the router of `shard_count` slots.
+fn key_where(shard_count: u32, prefix: &str, wanted: impl Fn(ShardId, ShardId) -> bool) -> String {
+    let router = router(shard_count);
+    (0..10_000)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| {
+            wanted(
+                router.pick_for_new_workflow("slot_flow", id),
+                router.pick_for_new_workflow("into_slot_flow", id),
+            )
+        })
+        .expect("a key with the wanted slots")
+}
+
+/// The failure text in the history of the run `exec`.
+async fn failure_of(client: &TestClient, exec: &str) -> String {
+    assert_eq!(settled_state(client, exec).await, "FAILED");
+    wait_for(
+        client,
+        &format!("/harvest/workflows/{exec}/history"),
+        |_| true,
+    )
+    .await
+    .to_string()
+}
+
+/// A run in the control file reads every slot file before a cross-type
+/// continuation. Schedule fires and the starts of app code run there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_file_continuation_into_a_key_held_in_a_slot_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = "control-entity";
+    let holder = start(&host.client, "slot_flow", key, json!(true)).await;
+    assert_eq!(state_of(&host.client, &holder).await, "RUNNING");
+
+    let outcome = host
+        .control_harvest()
+        .start(
+            "into_slot_flow",
+            json!(null),
+            StartOptions::new().workflow_id(key),
+        )
+        .await
+        .expect("a control start");
+    assert_eq!(outcome.exec_id.shard(), ShardId::UNENCODED);
+
+    let history = failure_of(&host.client, &outcome.exec_id.to_string()).await;
+    assert!(
+        history.contains("already holds the key"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    assert!(
+        history.contains("is the control Harvest file of the slot fleet"),
+        "the failure names the control file: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert_eq!(runs.len(), 1, "one run holds the key: {runs:?}");
+    assert_eq!(runs[0].1, holder);
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    host.close_all().await;
+}
+
+/// A slot run whose target key routes to its own slot still reads the
+/// control file. The control file is no slot, so the own file check misses
+/// a run there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuation_into_a_key_of_the_own_slot_held_in_the_control_file_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = key_where(4, "same", |target, own| target == own);
+    let holder = host
+        .control_harvest()
+        .start(
+            "slot_flow",
+            json!(true),
+            StartOptions::new().workflow_id(&key),
+        )
+        .await
+        .expect("a control start")
+        .exec_id
+        .to_string();
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    assert_ne!(
+        exec.parse::<ExecutionId>().unwrap().shard(),
+        ShardId::UNENCODED
+    );
+    let history = failure_of(&host.client, &exec).await;
+    assert!(
+        history.contains("already holds the key"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    assert!(
+        history.contains("is the control Harvest file of the slot fleet"),
+        "the failure names the control file: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert_eq!(runs, vec![(ShardId::UNENCODED, holder.clone())]);
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    host.close_all().await;
+}
+
+/// With slot owners, a slot of another host cannot be read. So a
+/// cross-type continuation into a key of that slot fails closed, and no
+/// successor starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_type_continuation_into_a_slot_of_another_host_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, Some(("host-a", "0-8191")));
+    let ours = |slot: ShardId| slot.as_i32() < 8192;
+    let key = key_where(4, "foreign", |target, own| ours(own) && !ours(target));
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    let history = failure_of(&host.client, &exec).await;
+    assert!(
+        history.contains("could not check every expected shard"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    assert!(
+        history.contains("this host does not own the slot"),
+        "the failure names the unread slot: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert!(runs.is_empty(), "no successor starts: {runs:?}");
     host.close_all().await;
 }
 

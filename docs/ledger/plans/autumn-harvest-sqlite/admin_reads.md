@@ -18,6 +18,14 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `canary_rows`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT workflow_name, state, started_at, closed_at FROM harvest_executions WHERE substr(workflow_...` | `harvest_executions`: full scan of partial index `idx_harvest_executions_canary` |
+
 ## `llm_usage`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

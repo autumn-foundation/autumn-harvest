@@ -162,6 +162,48 @@ fn group_key() -> String {
     )
 }
 
+/// One run of the synthetic liveness canary, as `GET /admin/canary` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanaryRun {
+    /// The workflow name. It names the probe queue.
+    pub workflow_name: String,
+    /// The state, such as `COMPLETED` or `TIMED_OUT`.
+    pub state: String,
+    /// The `WorkflowStarted` time.
+    pub started_at: Option<Timestamp>,
+    /// The time of the terminal write. An open run has none.
+    pub closed_at: Option<Timestamp>,
+}
+
+/// The newest canary runs, closed runs first, newest close first.
+///
+/// `?1` caps the rows. The prefix is a literal, not a bind, so the read
+/// can use the partial index `idx_harvest_executions_canary`. The literal is
+/// the 22 characters of `CANARY_WORKFLOW_NAME_PREFIX`, and a test holds them
+/// equal.
+const CANARY_ROWS_SQL: &str = "\
+    SELECT workflow_name, state, started_at, closed_at \
+      FROM harvest_executions \
+     WHERE substr(workflow_name, 1, 22) = '__harvest_canary_probe' \
+     ORDER BY closed_at DESC NULLS LAST \
+     LIMIT ?1";
+
+/// See [`SqliteReader::canary_rows`](crate::SqliteReader::canary_rows).
+pub fn canary_rows(conn: &Connection, limit: u32) -> SqliteResult<Vec<CanaryRun>> {
+    let mut statement = conn.prepare_cached(CANARY_ROWS_SQL)?;
+    let rows = statement.query_map([limit], |row| {
+        let started: Option<i64> = row.get(2)?;
+        let closed: Option<i64> = row.get(3)?;
+        Ok(CanaryRun {
+            workflow_name: row.get(0)?,
+            state: row.get(1)?,
+            started_at: started.map(autumn_harvest::time::from_microsecond_clamped),
+            closed_at: closed.map(autumn_harvest::time::from_microsecond_clamped),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// See [`SqliteReader::usage`](crate::SqliteReader::usage).
 ///
 /// Four reads give the four metric families. Each reads the window, and the
@@ -350,4 +392,41 @@ fn entry(groups: &mut BTreeMap<String, UsageRow>, name: String) -> &mut UsageRow
         group: name.clone(),
         ..UsageRow::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::CANARY_ROWS_SQL;
+    use crate::schema;
+
+    /// The read names the core prefix as a literal, so a renamed prefix
+    /// fails here and not on a silent empty report.
+    #[test]
+    fn the_canary_read_names_the_core_prefix() {
+        let prefix = autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
+        let term = format!("substr(workflow_name, 1, {}) = '{prefix}'", prefix.len());
+        assert!(CANARY_ROWS_SQL.contains(&term), "{CANARY_ROWS_SQL}");
+    }
+
+    /// The canary read seeks on its partial index and never sorts, so it
+    /// reads no user run.
+    #[test]
+    fn the_canary_read_uses_the_partial_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CANARY_ROWS_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = statement
+            .query_map([10], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("idx_harvest_executions_canary"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
 }

@@ -170,6 +170,9 @@ pub struct ExecutionFilter {
     pub legal_hold_at: Option<Timestamp>,
     /// Only runs that breached their SLA. `false` matches every run.
     pub sla_breached: bool,
+    /// Leave out the runs of the synthetic liveness canary, as the Postgres
+    /// run list does. `false` keeps them.
+    pub exclude_canaries: bool,
     /// Only rows before this cursor. `None` reads from the newest row.
     pub before: Option<ListCursor>,
     /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
@@ -266,6 +269,13 @@ impl ExecutionFilter {
     #[must_use]
     pub const fn sla_breached(mut self) -> Self {
         self.sla_breached = true;
+        self
+    }
+
+    /// Leave out the runs of the synthetic liveness canary.
+    #[must_use]
+    pub const fn exclude_canaries(mut self) -> Self {
+        self.exclude_canaries = true;
         self
     }
 
@@ -897,6 +907,18 @@ impl SqliteReader {
         crate::version_reads::canary_sample(&self.conn, workflow_name, skipped, limit)
     }
 
+    /// The newest runs of the synthetic liveness canary, at most `limit`.
+    ///
+    /// The newest close comes first, and an open run comes last. The read
+    /// takes no payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn canary_rows(&self, limit: u32) -> SqliteResult<Vec<crate::CanaryRun>> {
+        crate::admin_reads::canary_rows(&self.conn, limit)
+    }
+
     /// The usage of each group in the window of `query`, by group name.
     /// It has the metrics of the Postgres usage report.
     ///
@@ -1226,6 +1248,9 @@ fn build_query(
         let p = bind(&mut params, Param::Text(name.clone()));
         terms.push(format!("cast(workflow_name as blob) = cast({p} as blob)"));
     }
+    if filter.exclude_canaries {
+        terms.push(NOT_A_CANARY.to_string());
+    }
     if let Some(exec_id) = &filter.exec_id {
         // A plain compare, so the primary key answers it.
         let p = bind(&mut params, Param::Text(exec_id.clone()));
@@ -1290,6 +1315,10 @@ fn build_query(
     );
     Ok((sql, params))
 }
+
+/// The term that keeps the canary runs out of a list. The prefix is the
+/// literal of `CANARY_WORKFLOW_NAME_PREFIX`, as the Postgres list names it.
+pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canary_probe'";
 
 /// Add the terms of the triage tags and the legal hold of `filter`.
 ///
