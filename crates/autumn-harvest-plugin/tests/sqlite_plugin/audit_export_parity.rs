@@ -9,8 +9,11 @@
 //! - `HarvestPlugin::audit_export` starts the exporter. The sink then gets
 //!   the audit rows, in seq order, with their chain links.
 //! - A webhook with no secret fails the build, as `try_build` does.
+//! - Each turn of the exporter reads the process config. A replaced sink
+//!   gets the backlog, and a cleared config stops the delivery.
 //!
-//! The process has one audit export config. So one test only sets a sink.
+//! The process has one audit export config. So each test that sets a sink
+//! holds [`EXPORT_CONFIG`] for its whole body.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,7 +23,8 @@ use autumn_harvest::audit::{
     OP_WORKFLOW_START,
 };
 use autumn_harvest::audit_export::{
-    AuditBatch, AuditExportBuilderConfig, AuditExportRecord, AuditSink, SinkAttempt, SinkFuture,
+    AuditBatch, AuditExportBuilderConfig, AuditExportRecord, AuditExportRuntimeConfig, AuditSink,
+    SinkAttempt, SinkFuture, runtime_chain_key, set_global_audit_export_config,
 };
 use autumn_harvest::completion_callback::CallbackSecret;
 use autumn_web::test::{TestApp, TestClient};
@@ -28,6 +32,9 @@ use serde_json::{Value, json};
 
 /// The actor of each request. The audit rows name it.
 const ACTOR: &str = "erin@ops";
+
+/// Serializes the tests that write the process audit export config.
+static EXPORT_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn post(client: &TestClient, path: &str, body: &Value) -> (u16, Value) {
     let response = client
@@ -263,6 +270,7 @@ async fn wait_records(
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // one exporter, walked through each move
 async fn the_builder_options_export_the_audit_rows_to_the_sink() {
+    let _config = EXPORT_CONFIG.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(Recorder::default());
     let config = AuditExportBuilderConfig {
@@ -404,4 +412,115 @@ async fn the_builder_options_export_the_audit_rows_to_the_sink() {
             .any(|record| record.operation == OP_AUDIT_EXPORT_REACTIVATE)
     })
     .await;
+}
+
+/// The builder config of a test exporter that sends to `sink`.
+fn export_config(sink: &Arc<Recorder>) -> AuditExportBuilderConfig {
+    AuditExportBuilderConfig {
+        sink: Some(Arc::clone(sink) as Arc<dyn AuditSink>),
+        secret: Some(CallbackSecret::new(b"export-hmac".to_vec())),
+        chain_key: Some(CallbackSecret::new(vec![7; 32])),
+        batch_size: 2,
+        ..AuditExportBuilderConfig::default()
+    }
+}
+
+/// The runtime config of `config`, as the plugin resolves it.
+fn runtime_config(config: &AuditExportBuilderConfig) -> Arc<AuditExportRuntimeConfig> {
+    Arc::new(AuditExportRuntimeConfig {
+        sink: config.sink.clone().expect("a sink"),
+        secret: config.secret.clone().expect("a secret"),
+        batch_size: config.effective_batch_size(),
+        backoff: config.backoff.clone(),
+        lease: config.effective_lease(),
+        chain_key: runtime_chain_key(config),
+    })
+}
+
+/// Start the app with an exporter to `sink`, start one run, and wait until
+/// the sink gets its start row.
+async fn exporting_app(dir: &std::path::Path, sink: &Arc<Recorder>) -> TestClient {
+    let client = TestApp::new()
+        .config(super::config(dir))
+        .profile("dev")
+        .plugin(super::plugin().audit_export(export_config(sink)))
+        .build();
+    super::start(
+        &client,
+        &json!({ "input": "yak", "workflow_id": "export-before" }),
+    )
+    .await;
+    wait_records(sink, |records| {
+        records
+            .iter()
+            .any(|record| record.operation == OP_WORKFLOW_START)
+    })
+    .await;
+    client
+}
+
+/// A sink that replaces the first one after the start gets the backlog, as
+/// the Postgres exporter reads the process config on each tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_sink_gets_the_backlog() {
+    let _config = EXPORT_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let first = Arc::new(Recorder::default());
+    let client = exporting_app(dir.path(), &first).await;
+
+    let second = Arc::new(Recorder::default());
+    set_global_audit_export_config(Some(runtime_config(&export_config(&second))));
+    for n in 0..2 {
+        super::start(
+            &client,
+            &json!({ "input": "yak", "workflow_id": format!("export-after-{n}") }),
+        )
+        .await;
+    }
+    let records = wait_records(&second, |records| {
+        records
+            .iter()
+            .filter(|record| record.operation == OP_WORKFLOW_START)
+            .count()
+            >= 2
+    })
+    .await;
+    set_global_audit_export_config(None);
+    let seqs: Vec<i64> = records.iter().map(|record| record.seq).collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "the second sink gets the backlog in seq order: {seqs:?}"
+    );
+}
+
+/// A cleared config stops the delivery. The first sink gets no row that was
+/// written after the clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_config_stops_the_delivery() {
+    let _config = EXPORT_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = Arc::new(Recorder::default());
+    let client = exporting_app(dir.path(), &sink).await;
+
+    set_global_audit_export_config(None);
+    // A batch in flight at the clear can still reach the sink once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sent = sink.records().len();
+    for n in 0..2 {
+        super::start(
+            &client,
+            &json!({ "input": "yak", "workflow_id": format!("export-cleared-{n}") }),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let records = sink.records();
+    assert_eq!(
+        records.len(),
+        sent,
+        "a cleared config sends nothing: {:?}",
+        &records[sent..]
+    );
+    let body = export_status(&client).await;
+    assert_eq!(body["sink_configured"], false, "{body}");
 }
