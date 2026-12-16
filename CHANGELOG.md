@@ -57,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A fork and a rerun refuse a payload nested past 100 levels (PR #3134).** Postgres stored a fork payload or a rerun override nested 101 to 125 levels before. The Postgres plugin now answers a deep rerun override with `400`. A quiet live fork no longer keeps its source run from retention. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.25.
 
-- **SQLite backend changes (epic #2019).** Each open adds the new tables and columns of the SQLite parity work and the write ledger. The SQLite worker records `ActivityStarted` for each attempt, a workflow SLA now acts, and the plugin accepts the summary tier, tenant retention, the cost hold and the agent under `sqlite_per_tenant`. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.18.
+- **SQLite backend changes (epic #2019).** Each open adds the new tables and columns of the SQLite parity work and the write ledger. The SQLite worker records `ActivityStarted` for each attempt, a workflow SLA now acts, and the plugin accepts the summary tier, tenant retention, the cost hold and the agent under `sqlite_per_tenant`. `SqliteError` gains 24 variants, `RunState` gains `Paused`, and `ExternalHandoffFilter::state` becomes `states`, a list. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.17 and §1.18.
 
 ### Added
 
