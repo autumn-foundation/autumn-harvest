@@ -446,6 +446,13 @@ directory `app.harvest-slots`.
 - **The slot set is evenly spaced.** A shard count `n` gives the slots
   `k * 16384 / n`. A `ShardId` equals its slot. A doubling keeps every
   old slot, so a deployment can widen its count.
+- **A wider count moves the hash of some keys.** A key can then hash to a
+  new slot while its live run stays in an old one. A plain start checks
+  the reuse policy in the hashed slot file only. So it can start a second
+  live run of that key. Postgres has the same gap when a shard becomes
+  writable. Widen the count when no live run needs a fresh start by its
+  key, or start such a key with signal-with-start or update-with-start,
+  which find the live run in any slot file. Issue #3153 tracks the fix.
 - **A start picks its slot as Postgres does.**
   `POST {api}/workflows/{name}/start` hashes the workflow name and the
   workflow id with the Postgres shard rules. The slot file opens, and the
