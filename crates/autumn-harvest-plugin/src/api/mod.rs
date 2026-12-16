@@ -188,9 +188,7 @@ pub(crate) use external_handoffs::{
 #[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;
 #[cfg(feature = "sqlite")]
-pub(crate) use history_export::parse_history_export_query;
-#[cfg(feature = "sqlite")]
-pub(crate) use history_export_load::history_export_error_response;
+pub(crate) use history_export::{parse_history_batch_export_query, parse_history_export_query};
 #[cfg(feature = "mcp")]
 pub(crate) use lifecycle::cancel_workflow;
 pub(crate) use lifecycle::metrics_recorder_or_noop;
@@ -331,10 +329,11 @@ pub(crate) use workflow_detail::{
     WorkflowStackResponse, apply_checkpoint_response_budget, fold_pending_local_activities,
     latest_failures_by_activity, project_heartbeat_details,
 };
-pub use workflow_detail::{StallReason, StalledWorkflowRow};
 pub(crate) use workflow_detail::{
-    checkpoint_budget_decisions, heartbeat_details_truncation, is_terminal_state,
+    ExternalHandoffShardCoverage, checkpoint_budget_decisions, heartbeat_details_truncation,
+    is_terminal_state,
 };
+pub use workflow_detail::{StallReason, StalledWorkflowRow};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_list::parse_summary_filters;
 pub use workflow_list::{SummaryListItem, SummaryListPage};

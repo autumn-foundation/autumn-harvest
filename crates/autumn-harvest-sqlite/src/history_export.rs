@@ -8,7 +8,7 @@
 //! [`SqliteReader::stored_replay_input`]: crate::SqliteReader::stored_replay_input
 
 use jiff::Timestamp;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 use crate::error::SqliteResult;
 
@@ -45,12 +45,77 @@ pub struct HistoryExportRow {
     pub last_history_event_at: Timestamp,
 }
 
+/// The candidate query.
+///
+/// The key of a run is the time of its newest event. A run with no event
+/// time takes its close time, then its start time, then the Unix epoch.
+/// Postgres keys a run the same way, with its row creation time last. The
+/// updated window and the order both read that key, as on Postgres.
+const ROWS_SQL: &str = "\
+    SELECT exec_id, workflow_name, workflow_id, state, parent_exec_id, last_at \
+      FROM (SELECT x.exec_id, x.workflow_name, x.workflow_id, x.state, \
+                   x.parent_exec_id, \
+                   COALESCE((SELECT MAX(e.recorded_at) FROM harvest_events e \
+                              WHERE e.exec_id = x.exec_id), \
+                            x.closed_at, x.started_at, 0) AS last_at \
+              FROM harvest_executions x \
+             WHERE (?1 IS NULL OR x.workflow_name = ?1) \
+               AND (json_array_length(?2) = 0 \
+                    OR x.state IN (SELECT value FROM json_each(?2)))) \
+     WHERE (?3 IS NULL OR last_at >= ?3) \
+       AND (?4 IS NULL OR last_at < ?4) \
+     ORDER BY last_at DESC, exec_id DESC \
+     LIMIT ?5";
+
 /// See [`SqliteReader::history_export_rows`](crate::SqliteReader::history_export_rows).
 pub fn history_export_rows(
     conn: &Connection,
     filter: &HistoryExportFilter,
 ) -> SqliteResult<Vec<HistoryExportRow>> {
-    let _ = filter;
-    conn.prepare_cached("SELECT exec_id FROM harvest_executions WHERE 0")?;
-    Ok(Vec::new())
+    let states = serde_json::Value::from(filter.states.clone()).to_string();
+    let limit = i64::try_from(filter.limit).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(ROWS_SQL)?;
+    let rows = statement
+        .query_map(
+            params![
+                filter.workflow_name,
+                states,
+                filter.updated_after.map(Timestamp::as_microsecond),
+                filter.updated_before.map(Timestamp::as_microsecond),
+                limit,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(exec_id, workflow_name, workflow_id, state, parent, last_at)| {
+                Ok(HistoryExportRow {
+                    exec_id: parse_exec(&exec_id, "exec_id")?,
+                    workflow_name,
+                    workflow_id,
+                    state,
+                    parent: parent
+                        .map(|parent| parse_exec(&parent, "parent_exec_id"))
+                        .transpose()?,
+                    last_history_event_at: autumn_harvest::time::from_microsecond_clamped(last_at),
+                })
+            },
+        )
+        .collect()
+}
+
+/// Parse the stored run id of `column`.
+fn parse_exec(text: &str, column: &'static str) -> SqliteResult<autumn_harvest::ExecutionId> {
+    text.parse()
+        .map_err(|_| crate::error::SqliteError::corrupt(column))
 }

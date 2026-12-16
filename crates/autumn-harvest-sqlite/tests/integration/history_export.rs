@@ -171,7 +171,8 @@ async fn the_updated_window_uses_the_newest_event_time() {
     assert!(after[0].last_history_event_at >= hour_ago);
 }
 
-/// Each selected run replays clean from its stored history.
+/// Each selected run replays clean from its stored history. The waiting run
+/// replays as far as its history goes.
 #[tokio::test]
 async fn each_row_replays_from_its_stored_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -187,20 +188,24 @@ async fn each_row_replays_from_its_stored_history() {
     for row in &rows {
         let replay = reader.stored_replay_input(row.exec_id).unwrap();
         let (execution_timeout, deadline_at) = replay.deadline();
-        let report = replayer
-            .replay_from_snapshot(HistorySnapshot {
-                workflow_name: row.workflow_name.clone(),
-                execution_id: row.exec_id,
-                parent_execution_id: row.parent,
-                execution_timeout,
-                deadline_at,
-                events: replay.into_history(),
-                context_headers: None,
-                start_provenance: None,
-                workflow_id: Some(row.workflow_id.clone()),
-                queue_name: None,
-            })
-            .await;
+        let snapshot = HistorySnapshot {
+            workflow_name: row.workflow_name.clone(),
+            execution_id: row.exec_id,
+            parent_execution_id: row.parent,
+            execution_timeout,
+            deadline_at,
+            events: replay.into_history(),
+            context_headers: None,
+            start_provenance: None,
+            workflow_id: Some(row.workflow_id.clone()),
+            queue_name: None,
+        };
+        // A run that still waits replays as the canary replays it.
+        let report = if row.state == "RUNNING" {
+            replayer.replay_canary_snapshot(snapshot).await
+        } else {
+            replayer.replay_from_snapshot(snapshot).await
+        };
         assert!(
             matches!(report.status, ReplayStatus::ReplaySucceeded),
             "{report}"

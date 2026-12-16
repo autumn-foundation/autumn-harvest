@@ -898,6 +898,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}/awaitables` | admin only |
 | `GET /workflows/{id}/stack` | also by-id |
 | `GET /workflows/{id}/history/export` | `payload_policy`, `max_bytes` |
+| `GET /admin/history/exports` | `workflow_name`, `state`, `state_group`, `updated_after`, `updated_before`, `shard_id`, `limit`, `payload_policy`, `max_bytes`. See [Batch history export](#batch-history-export) |
 | `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
@@ -987,8 +988,8 @@ links the epic. These are the routes of these groups:
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
 - the activity and run defaults, the completion triggers and deliveries,
-  the history exports, the archived history, the diagnosis and the stream
-  routes (#2941).
+  the history export sample, the archived history, the diagnosis and the
+  stream routes (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1113,6 +1114,24 @@ Describe returns the SLA fields of the Postgres row: `sla` as
 `sla_breached_at`. `GET /workflows?sla_breached=true` lists the breached
 runs only.
 
+### Batch history export
+
+`GET /admin/history/exports` shares its export loop with Postgres. One
+module holds the order, the limit, the size cap, the failures and the shard
+coverage. So the body has the Postgres shape.
+
+- The order is by the time of the newest event, newest first, then by the
+  execution id. A run with no event takes its close time or its start time.
+- The `updated_after` and `updated_before` window uses that same time.
+- This backend has one shard, `0`. Another `shard_id` reads no run. The
+  shard is unavailable with the reason `shard pool is not configured`, and
+  the status is `partial`, as on Postgres.
+- `queue_name` and `context_headers` are `null`, and no start provenance
+  is exported. The drive of a run feeds none of them to the workflow, so
+  an export that carried one would make a replay diverge.
+- A run over `max_bytes` is a failure in the body. The request still
+  answers `200`.
+
 ### Payload decode on read
 
 The history stores codec envelopes, as on Postgres. The runtime and the
@@ -1122,8 +1141,9 @@ admin caller. These reads then decode their response copies:
 
 - `GET /workflows/{id}` and its by-id form: the events and the carry-over.
 - `GET /workflows/{id}/history`.
-- `GET /workflows/{id}/history/export` with `payload_policy=full`. A
-  `redacted` export never decodes.
+- `GET /workflows/{id}/history/export` and `GET /admin/history/exports`
+  with `payload_policy=full`. A `redacted` export never decodes. The batch
+  export writes one audit row for the whole request.
 - `POST /workflows/{id}/replay-diagnosis`. With the gate closed, only the
   identity codec decodes. Another codec then gives the Postgres `410`.
 

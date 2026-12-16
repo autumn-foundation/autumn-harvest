@@ -1,6 +1,9 @@
 //! Limits, filters, cursors and export bodies of the workflow list routes.
 
 use super::workflow_detail::{ExternalHandoffShardCoverage, StalledWorkflowRow};
+pub(super) use crate::history_bundle::{
+    HistoryBatchExportQuery, HistoryBatchExportWork, HistoryExportFailure,
+};
 use crate::shard_fanout::{FanoutStatus, UnavailableShard};
 use crate::visibility_query::JsonText;
 use autumn_harvest::history_export::{HistoryExportDocument, HistoryPayloadPolicy};
@@ -161,29 +164,6 @@ pub struct HistoryExportQuery {
     pub(crate) max_bytes: usize,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct HistoryBatchExportQuery {
-    pub(super) payload_policy: HistoryPayloadPolicy,
-    pub(super) max_bytes: usize,
-    pub(super) workflow_name: Option<String>,
-    pub(super) states: Vec<String>,
-    pub(super) updated_after: Option<jiff::Timestamp>,
-    pub(super) updated_before: Option<jiff::Timestamp>,
-    pub(super) shard_id: Option<i32>,
-    pub(super) limit: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct HistoryBatchExportResponse {
-    pub(super) status: String,
-    pub(super) observed_at: jiff::Timestamp,
-    pub(super) payload_policy: HistoryPayloadPolicy,
-    pub(super) filters: HistoryBatchExportFiltersResponse,
-    pub(super) exports: Vec<HistoryExportDocument>,
-    pub(super) failures: Vec<HistoryExportFailure>,
-    pub(super) shard_coverage: ExternalHandoffShardCoverage,
-}
-
 /// Parsed `GET /admin/history/export-sample` query.
 #[derive(Debug, Clone)]
 pub(super) struct HistorySampleExportQuery {
@@ -222,26 +202,6 @@ pub(super) struct HistorySampleExportFiltersResponse {
     pub(super) order: &'static str,
     pub(super) shard_id: Option<i32>,
     pub(super) max_bytes: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct HistoryBatchExportFiltersResponse {
-    pub(super) workflow_name: Option<String>,
-    pub(super) states: Vec<String>,
-    pub(super) updated_after: Option<jiff::Timestamp>,
-    pub(super) updated_before: Option<jiff::Timestamp>,
-    pub(super) shard_id: Option<i32>,
-    pub(super) limit: usize,
-    pub(super) max_bytes: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct HistoryExportFailure {
-    pub(super) execution_id: Option<String>,
-    pub(super) shard_id: i32,
-    pub(super) reason: String,
-    pub(super) actual_bytes: Option<usize>,
-    pub(super) max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, diesel::QueryableByName)]
@@ -379,72 +339,27 @@ impl HistorySampleCandidate {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct HistoryBatchExportWork {
-    pub(super) candidates: Vec<HistoryExportCandidate>,
-    pub(super) exports: Vec<HistoryExportDocument>,
-    pub(super) failures: Vec<HistoryExportFailure>,
-    pub(super) inspected_shards: Vec<i32>,
-    pub(super) matched_shards: Vec<i32>,
-    pub(super) unavailable_shards: Vec<UnavailableShard>,
-    pub(super) saw_requested_shard: bool,
-}
-
-impl HistoryBatchExportWork {
-    pub(super) fn note_unavailable(&mut self, shard_id: i32, reason: String) {
-        self.unavailable_shards
-            .push(UnavailableShard { shard_id, reason });
-    }
-
-    /// Record a candidate that discovery already **selected** but the export
-    /// could not produce a document for because its shard became unreachable
-    /// in between.
-    ///
-    /// Deliberately records *both* signals, because they answer different
-    /// questions and only one of them is load-bearing for the replay gate:
-    /// - `unavailable_shards` — "this shard is unhealthy", which flips the
-    ///   response `status` to `partial`. The gate honours that only under
-    ///   the opt-in `require_complete_coverage`.
-    /// - `failures` — "the bundle is missing a row it was meant to hold". The
-    ///   manifest shows it as `export_failures > 0`, and the gate blocks on it
-    ///   *unconditionally* (exit 2).
-    ///
-    /// With only the first, a bundle with one survivor exits 0 and silently
-    /// drops selected candidates. That presents a biased subset as a clean
-    /// gate, the worst outcome this feature can produce. Every other
-    /// `note_unavailable` call site fails *before* selection. So only this
-    /// place owes both.
-    pub(super) fn note_dropped_candidate(
-        &mut self,
-        shard_id: i32,
-        exec_id: &ExecutionId,
-        reason: &str,
-    ) {
-        self.note_unavailable(shard_id, reason.to_string());
-        self.failures.push(HistoryExportFailure {
-            execution_id: Some(exec_id.to_string()),
-            shard_id,
-            reason: format!("shard connection unavailable after selection: {reason}"),
-            actual_bytes: None,
-            max_bytes: None,
-        });
-    }
-
-    pub(super) fn normalize_coverage(&mut self) {
-        self.inspected_shards.sort_unstable();
-        self.inspected_shards.dedup();
-        self.matched_shards.sort_unstable();
-        self.matched_shards.dedup();
-        self.unavailable_shards.sort_by_key(|shard| shard.shard_id);
-    }
-
-    pub(super) fn status(&self) -> String {
-        if self.unavailable_shards.is_empty() && self.failures.is_empty() {
-            "complete"
-        } else {
-            "partial"
+impl From<HistoryExportCandidate> for crate::history_bundle::ExportCandidate {
+    fn from(row: HistoryExportCandidate) -> Self {
+        Self {
+            run: autumn_harvest::history_export::HistoryExportRun {
+                workflow_name: row.workflow_name,
+                workflow_id: Some(row.workflow_id),
+                queue_name: Some(row.queue_name),
+                execution_id: ExecutionId::from_uuid(row.id),
+                shard_id: row.shard_id,
+                state: row.state,
+                context_headers: row.context_headers,
+                execution_timeout: row.execution_timeout,
+                deadline_at: row.deadline_at,
+                parent_execution_id: row.parent_id.map(ExecutionId::from_uuid),
+                start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
+                    row.start_source.as_deref(),
+                    row.continued_from_exec_id,
+                )),
+            },
+            last_history_event_at: row.last_history_event_at,
         }
-        .to_string()
     }
 }
 

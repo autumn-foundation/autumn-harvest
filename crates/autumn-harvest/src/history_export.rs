@@ -382,11 +382,16 @@ impl HistoryExportRun {
         decoder: Option<&PayloadCodecs>,
         outcome: &mut LossyDecodeOutcome,
     ) -> HistoryExportRequest {
-        let _ = (decoder, outcome);
+        // A cell the caller may not decode stays out of the export.
+        let context_headers = export_headers(
+            self.context_headers.as_ref(),
+            decoder.filter(|_| payload_policy != HistoryPayloadPolicy::Redacted),
+            outcome,
+        );
         HistoryExportRequest {
             workflow_name: self.workflow_name,
-            workflow_id: None,
-            queue_name: None,
+            workflow_id: self.workflow_id,
+            queue_name: self.queue_name,
             execution_id: self.execution_id,
             shard_id: self.shard_id,
             state: self.state,
@@ -394,12 +399,32 @@ impl HistoryExportRun {
             exported_at: Timestamp::now(),
             payload_policy,
             max_bytes: Some(max_bytes),
-            context_headers: None,
-            execution_timeout: None,
-            deadline_at: None,
-            parent_execution_id: None,
-            start_provenance: None,
+            context_headers,
+            execution_timeout: self.execution_timeout,
+            deadline_at: self.deadline_at,
+            parent_execution_id: self.parent_execution_id,
+            start_provenance: self.start_provenance,
         }
+    }
+
+    /// The export document for `events` of this run.
+    ///
+    /// The decode runs before the size check, so `outcome` counts a decode
+    /// of a document that the check then refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`export_history_decoded`].
+    pub fn export(
+        self,
+        events: Vec<WorkflowEvent>,
+        payload_policy: HistoryPayloadPolicy,
+        max_bytes: usize,
+        decoder: Option<&PayloadCodecs>,
+        outcome: &mut LossyDecodeOutcome,
+    ) -> Result<HistoryExportDocument, HistoryExportError> {
+        let request = self.request(events, payload_policy, max_bytes, decoder, outcome);
+        export_history_decoded(request, decoder, outcome)
     }
 }
 

@@ -51,7 +51,7 @@ use super::history_export::{
 use super::history_export_load::{
     HistorySampleExportWork, SampleByteBudget, build_sample_manifest, export_history_candidate,
     history_export_candidates_sql, history_sample_candidates_sql, shard_population,
-    sort_history_export_candidates, stratify_sample_rows,
+    stratify_sample_rows,
 };
 use super::lifecycle::{conflict_from, rerun_workflow};
 use super::list_filters::{
@@ -4014,17 +4014,19 @@ fn sort_history_export_candidates_orders_globally_before_limit() {
         uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").expect("valid uuid");
     let newest_shard1 =
         uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000003").expect("valid uuid");
-    let mut candidates = vec![
+    let candidates = vec![
         test_history_export_candidate(older_shard0, 0, base),
         test_history_export_candidate(newer_shard0, 0, base + jiff::SignedDuration::from_mins(1)),
         test_history_export_candidate(newest_shard1, 1, base + jiff::SignedDuration::from_mins(2)),
     ];
 
-    sort_history_export_candidates(&mut candidates);
+    let mut candidates: Vec<crate::history_bundle::ExportCandidate> =
+        candidates.into_iter().map(Into::into).collect();
+    crate::history_bundle::sort_candidates(&mut candidates);
     let selected = candidates
         .into_iter()
         .take(2)
-        .map(|candidate| candidate.id)
+        .map(|candidate| candidate.run.execution_id.as_uuid())
         .collect::<Vec<_>>();
 
     assert_eq!(selected, vec![newest_shard1, newer_shard0]);

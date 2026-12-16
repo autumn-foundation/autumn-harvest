@@ -539,6 +539,7 @@ fn read_routes(flags: &HarvestApiState) -> Router<ApiState> {
             get(reads::stack_by_id).route_layer(no_query),
         )
         .route("/workflows/{id}/history/export", get(reads::history_export))
+        .route("/admin/history/exports", get(reads::history_exports))
 }
 
 // ── Path segments ────────────────────────────────────────────────────────────

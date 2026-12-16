@@ -264,3 +264,20 @@ The core adds `canary::probe_queue` and `canary::exclude_canary_from_list`,
 and the plugin adds `register_canary_on`. Tests: `canary_parity` in
 `sqlite_plugin`, the canary tests of `engine_metrics` and `visibility` in
 the SQLite suite, and `register_canary_single_writer_shape`.
+
+**The batch history export runs on SQLite (issue #2941).** The SQLite plugin
+serves `GET /admin/history/exports` with the Postgres body. The export loop,
+the order, the limit, the size cap, the failures and the shard coverage move
+to the shared `history_bundle` module, and each backend reads its candidates
+through one source trait. `HistoryExportRun` in the core builds the export
+request for both backends. The SQLite reader `history_export_rows` orders
+runs by the newest event time, and the history comes from the stored replay
+input. A `full` export decodes and writes one `payload.decode_read` audit
+row. Three Postgres defects are fixed. The candidate read of a shard did not
+filter by `shard_id`, so two logical shards on one database exported each
+run twice. The fan-out read the configured pools, not the router shards, so
+a router shard with no pool was not reported as unavailable. The size error
+of the export sample named a route that does not exist. Tests:
+`history_export_parity` and `auth_parity` in `sqlite_plugin`,
+`history_export` in the SQLite suite, `history_export_integration`, and the
+`history_bundle` unit tests.

@@ -849,11 +849,8 @@ async fn two_logical_shards_sharing_one_database_do_not_double_count_in_the_batc
             .expect("execution id")
             .parse()
             .expect("an execution id");
-        assert_eq!(
-            export["shard_id"],
-            if id == on_shard0 { 0 } else { 1 },
-            "{export}"
-        );
+        let shard = i32::from(id != on_shard0);
+        assert_eq!(export["shard_id"], json!(shard), "{export}");
     }
 }
 

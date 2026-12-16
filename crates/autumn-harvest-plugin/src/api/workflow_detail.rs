@@ -545,13 +545,13 @@ pub(super) struct ExternalHandoffDetailResponse {
 }
 
 #[derive(Debug, Serialize, Clone)]
-pub(super) struct ExternalHandoffShardCoverage {
+pub struct ExternalHandoffShardCoverage {
     #[serde(rename = "inspected_shards")]
-    pub(super) inspected: Vec<i32>,
+    pub inspected: Vec<i32>,
     #[serde(rename = "matched_shards")]
-    pub(super) matched: Vec<i32>,
+    pub matched: Vec<i32>,
     #[serde(rename = "unavailable_shards")]
-    pub(super) unavailable: Vec<UnavailableShard>,
+    pub unavailable: Vec<UnavailableShard>,
 }
 
 #[derive(Debug, Serialize)]

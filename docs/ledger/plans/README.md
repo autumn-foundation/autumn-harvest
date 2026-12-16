@@ -92,6 +92,7 @@ One page for each source file. See [the Ledger profiles](../README.md).
 - [`autumn-harvest-sqlite/fork`](autumn-harvest-sqlite/fork.md)
 - [`autumn-harvest-sqlite/history_cache`](autumn-harvest-sqlite/history_cache.md)
 - [`autumn-harvest-sqlite/history_page`](autumn-harvest-sqlite/history_page.md)
+- [`autumn-harvest-sqlite/history_export`](autumn-harvest-sqlite/history_export.md)
 - [`autumn-harvest-sqlite/llm_ledger`](autumn-harvest-sqlite/llm_ledger.md)
 - [`autumn-harvest-sqlite/lock`](autumn-harvest-sqlite/lock.md)
 - [`autumn-harvest-sqlite/mutex`](autumn-harvest-sqlite/mutex.md)

@@ -52,3 +52,26 @@ pub(super) async fn audit_decoded(
     };
     audit_row(state, headers, &row, STATUS_SUCCEEDED, None, Some(SHARD)).await;
 }
+
+/// Write one `payload.decode_read` audit row for a request that names no
+/// run, best effort.
+///
+/// A batch read writes one row for the whole request, with no target, as on
+/// Postgres.
+pub(super) async fn audit_decoded_request(
+    state: &ApiState,
+    headers: &HeaderMap,
+    route: &'static str,
+    outcome: LossyDecodeOutcome,
+) {
+    if !outcome.touched() {
+        return;
+    }
+    let row = Audit {
+        operation: OP_PAYLOAD_DECODE_READ,
+        target_type: TARGET_WORKFLOW,
+        target_id: None,
+        route,
+    };
+    audit_row(state, headers, &row, STATUS_SUCCEEDED, None, Some(SHARD)).await;
+}
