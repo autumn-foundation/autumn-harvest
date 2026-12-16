@@ -3151,7 +3151,8 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-entity-query-view.md`](performance-entity-query-view.md)
   — each replayed entity op serialized the state into the query view and
   dropped the old view. No query reads a view before the loop waits. That
-  was 31.18% of the cart replay at N=800.
+  was 31.18% of the cart replay at N=800. The loop now publishes it when it
+  waits or ends: -30.85% `Ir` for the cart, -22.88% heap blocks.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole
