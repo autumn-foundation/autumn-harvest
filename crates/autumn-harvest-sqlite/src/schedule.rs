@@ -1827,6 +1827,27 @@ mod tests {
         assert_eq!(active_runs(&conn, "nightly", 0).unwrap(), 0);
     }
 
+    // A run past its chain deadline does not count. Its next drive ends it,
+    // and the Postgres scan has already ended it. A paused run still counts.
+    #[test]
+    fn a_run_past_its_chain_deadline_does_not_count() {
+        let conn = conn();
+        let exec = run(&conn, "nightly", None);
+        let paused = run(&conn, "nightly", None);
+        conn.execute(
+            "UPDATE harvest_executions SET chain_deadline_at = 1000 WHERE exec_id IN (?1, ?2)",
+            [exec.to_string(), paused.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE harvest_executions SET state = 'PAUSED' WHERE exec_id = ?1",
+            [paused.to_string()],
+        )
+        .unwrap();
+        assert_eq!(active_runs(&conn, "nightly", 999).unwrap(), 2);
+        assert_eq!(active_runs(&conn, "nightly", 1000).unwrap(), 1);
+    }
+
     // Issue #2951: each side of the count seeks on an index with the state.
     // So a tick does not read the closed history of the type.
     #[test]

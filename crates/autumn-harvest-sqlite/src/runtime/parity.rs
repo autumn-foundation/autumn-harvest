@@ -71,7 +71,7 @@ fn workflow_census() -> Vec<(&'static str, Field)> {
         module => Inert,
         handler => Honored,
         execution_timeout => Honored,
-        chain_execution_timeout => Ignored,
+        chain_execution_timeout => Honored,
         sla => Honored,
         concurrency => Honored,
         debounce => Honored,
