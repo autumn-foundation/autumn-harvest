@@ -123,9 +123,15 @@ impl SqliteRuntime {
             };
         }
         let workflow_name = row.workflow_name.clone();
+        let started_at = row.started_at;
         let began = std::time::Instant::now();
         let result = self.drive_open_cycle(exec, now, failure_now, row).await;
-        self.record_cycle_end(&workflow_name, began.elapsed(), &result);
+        let end = super::engine_metrics::CycleEnd {
+            elapsed: began.elapsed(),
+            started_at,
+            ended_at_ms: failure_now(),
+        };
+        self.record_cycle_end(&workflow_name, &end, &result);
         result
     }
 

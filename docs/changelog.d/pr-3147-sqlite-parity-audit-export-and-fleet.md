@@ -232,3 +232,17 @@ records `harvest.workflow.timeout` and `harvest.workflow.chain_timeout`.
 The runtime parity guard drops `WorkflowInfo.chain_execution_timeout`.
 Tests: the enforcement tests of `chain_timeout` and
 `a_chain_deadline_is_a_deadline` in the SQLite suite.
+
+**The synthetic liveness canary runs on SQLite (issue #2946).** The SQLite
+build no longer refuses `HarvestPlugin::synthetic_canary`. It registers the
+Postgres probe workflows, activity and retention overrides, with one
+interval schedule per queue on the control file and the `default` queue.
+`GET /admin/canary` answers the Postgres body from the same pure merge,
+with one probe per configured queue on shard `0`, until slot files arrive.
+The SQLite runtime records only `harvest.canary.*` for a probe, as on
+Postgres. The run list hides the probe runs unless the filter names one,
+and the count never counts them. A new partial index serves the read.
+The core adds `canary::probe_queue` and `canary::exclude_canary_from_list`,
+and the plugin adds `register_canary_on`. Tests: `canary_parity` in
+`sqlite_plugin`, the canary tests of `engine_metrics` and `visibility` in
+the SQLite suite, and `register_canary_single_writer_shape`.

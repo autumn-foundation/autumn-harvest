@@ -457,7 +457,35 @@ pub fn canary_activity_info() -> ActivityInfo {
 /// wiring. Any other probe queue needs a worker configured to drain it, local
 /// via [`WorkerConfig::with_queues`] or a separate process.
 #[must_use]
-pub fn register_canary(mut builder: HarvestBuilder, cfg: &CanaryConfig) -> HarvestBuilder {
+pub fn register_canary(builder: HarvestBuilder, cfg: &CanaryConfig) -> HarvestBuilder {
+    register_canary_on(builder, cfg, ProbeSchedule::PerWritableShard)
+}
+
+/// The probe schedule that a backend can store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeSchedule {
+    /// One fire on each writable shard, on the probe queue. Postgres stores
+    /// this shape.
+    PerWritableShard,
+    /// One fire on the `default` queue of the file. One SQLite writer
+    /// drains every queue, so the probe still dispatches its activity on
+    /// the probe queue.
+    SingleWriter,
+}
+
+/// [`register_canary`] with the probe schedule of a backend.
+///
+/// The probe workflows, the activity and the retention overrides are the
+/// same on each backend. Only the schedule shape differs. A SQLite file has
+/// one writer and no shard, and its schedules run on the `default` queue.
+/// The probe input still names the probe queue, so the probe dispatches its
+/// activity there.
+#[must_use]
+pub fn register_canary_on(
+    mut builder: HarvestBuilder,
+    cfg: &CanaryConfig,
+    schedule: ProbeSchedule,
+) -> HarvestBuilder {
     use autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
 
     // Register the reserved canary activity once (shared by every queue's probe).
@@ -487,15 +515,18 @@ pub fn register_canary(mut builder: HarvestBuilder, cfg: &CanaryConfig) -> Harve
         // worker in the fleet under test that drains that queue must run the
         // probe (see the fn-level doc).
 
-        // Schedule the probe across every writable shard (AC4), never piling
-        // up (AC6), with a per-run deadline (AC6). The input carries the queue
-        // so the probe workflow dispatches its activity there.
-        let ws = WorkflowSchedule::new(wf_name.clone(), Schedule::Interval(cfg.interval()))
-            .with_queue_name(queue.clone())
+        // Schedule the probe so that it never piles up (AC6), with a per-run
+        // deadline (AC6). The input carries the queue so the probe workflow
+        // dispatches its activity there. On Postgres the schedule fires on
+        // every writable shard (AC4), on the probe queue. A SQLite file has
+        // one writer, so its schedule fires once, on the `default` queue.
+        let mut ws = WorkflowSchedule::new(wf_name.clone(), Schedule::Interval(cfg.interval()))
             .with_overlap_policy(OverlapPolicy::Skip)
             .with_execution_timeout(per_probe_timeout)
-            .with_all_writable_shards()
             .with_input(serde_json::json!({ "queue": queue }));
+        if schedule == ProbeSchedule::PerWritableShard {
+            ws = ws.with_queue_name(queue.clone()).with_all_writable_shards();
+        }
         builder = builder.workflow_schedule(ws);
 
         wf_names.push(wf_name);
@@ -509,29 +540,6 @@ pub fn register_canary(mut builder: HarvestBuilder, cfg: &CanaryConfig) -> Harve
     builder = builder.retention(retention);
 
     builder
-}
-
-/// The probe schedule that a backend can store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProbeSchedule {
-    /// One fire on each writable shard, on the probe queue. Postgres stores
-    /// this shape.
-    PerWritableShard,
-    /// One fire on the `default` queue of the file. One SQLite writer
-    /// drains every queue, so the probe still dispatches its activity on
-    /// the probe queue.
-    SingleWriter,
-}
-
-/// [`register_canary`] with the probe schedule of a backend.
-#[must_use]
-pub fn register_canary_on(
-    builder: HarvestBuilder,
-    cfg: &CanaryConfig,
-    schedule: ProbeSchedule,
-) -> HarvestBuilder {
-    let _ = schedule;
-    register_canary(builder, cfg)
 }
 
 // ── `GET /admin/canary` read model (issue #796) ─────────────────────────────
@@ -624,7 +632,7 @@ impl CanaryReport {
     /// An empty, complete report — used when the canary is disabled (no config
     /// mirrored onto the runtime). The endpoint still answers `200`, it just
     /// reports nothing (AC1: disabled ⇒ no probes).
-    const fn empty(as_of: Timestamp) -> Self {
+    pub(crate) const fn empty(as_of: Timestamp) -> Self {
         Self {
             status: FanoutStatus::Complete,
             as_of,

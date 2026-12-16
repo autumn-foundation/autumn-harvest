@@ -1316,12 +1316,20 @@ marker on the run row, and the first drive clears it before the body runs.
 So a reopen of the file does not count the run again. A cancel in the
 retry backoff and a passed deadline can end a run before its first drive.
 That end clears the marker and records the start, so each terminal has its
-start. A canary run clears its marker and records nothing. Each activity
+start. A canary run clears its marker and records no start. Each activity
 attempt records its duration and its attempt. Each new timer records
 `harvest.timer.started`. A schedule records each run that it creates, and
 each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
 recorder.
+
+A synthetic canary probe records only the `harvest.canary.*` metrics, as on
+Postgres. A completed probe records `harvest.canary.success` and its round
+trip, from its start to the end of the cycle that completes it. A failed
+probe and a probe past its deadline record `harvest.canary.failure`. A
+cancelled or terminated probe records nothing. A probe records no duration,
+no terminal status and no timeout. Each canary label `queue` is the probe
+queue of the workflow name, and each label `shard` is `0`.
 
 One record differs from Postgres. A run records its duration once, when it
 ends, and Postgres records one sample for each executor cycle. A fork or a
@@ -2713,7 +2721,6 @@ implementation does not ship. The silent gaps follow the list.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
-- The synthetic canary and its routes: #2946.
 - The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option

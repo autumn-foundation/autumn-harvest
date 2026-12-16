@@ -1248,6 +1248,9 @@ fn build_query(
         let p = bind(&mut params, Param::Text(name.clone()));
         terms.push(format!("cast(workflow_name as blob) = cast({p} as blob)"));
     }
+    if filter.exclude_canaries {
+        terms.push(NOT_A_CANARY.to_string());
+    }
     if let Some(exec_id) = &filter.exec_id {
         // A plain compare, so the primary key answers it.
         let p = bind(&mut params, Param::Text(exec_id.clone()));
@@ -1312,6 +1315,10 @@ fn build_query(
     );
     Ok((sql, params))
 }
+
+/// The term that keeps the canary runs out of a list. The prefix is the
+/// literal of `CANARY_WORKFLOW_NAME_PREFIX`, as the Postgres list names it.
+pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canary_probe'";
 
 /// Add the terms of the triage tags and the legal hold of `filter`.
 ///

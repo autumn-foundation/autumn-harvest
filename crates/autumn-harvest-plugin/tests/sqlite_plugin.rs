@@ -405,7 +405,10 @@ async fn app_code_gets_the_handle_from_the_app_state() {
 
 /// A webhook queue for the refusal test. Each remaining refused option
 /// needs the webhook or connector feature.
+// The `#[webhook]` macro fixes the mapper signature: an owned event and a
+// `Result`.
 #[cfg(feature = "webhooks")]
+#[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
 #[webhook(path = "/hooks/greet", starts = "greet", queue = "fast")]
 fn queued_greet(_ctx: &WebhookCtx, evt: Value) -> Result<WorkflowId, String> {
     Ok(WorkflowId::new(evt.to_string()))

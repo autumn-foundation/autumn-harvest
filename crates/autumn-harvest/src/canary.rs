@@ -100,8 +100,8 @@ pub fn is_reserved_canary_name(name: &str) -> bool {
 /// that stores no queue on a run reads the probe queue from the name.
 #[must_use]
 pub fn probe_queue(name: &str) -> Option<&str> {
-    let _ = name;
-    None
+    name.strip_prefix(CANARY_WORKFLOW_NAME_PREFIX)?
+        .strip_prefix("__")
 }
 
 /// Whether a run list hides the canary runs, for the `workflow_name` filter
@@ -112,8 +112,7 @@ pub fn probe_queue(name: &str) -> Option<&str> {
 /// backend calls this one rule.
 #[must_use]
 pub fn exclude_canary_from_list(workflow_name: Option<&str>) -> bool {
-    let _ = workflow_name;
-    true
+    !workflow_name.is_some_and(is_canary_workflow)
 }
 
 #[cfg(test)]

@@ -38,6 +38,7 @@ mod api;
 mod audit_export;
 mod batch;
 mod calendars;
+mod canary;
 mod circuits;
 pub(crate) mod dags;
 mod dead_letters;
@@ -166,6 +167,9 @@ pub(crate) struct SqliteParts {
     /// `HarvestPlugin::agent_overlay_store`. The agent profile routes read
     /// it, as on Postgres.
     pub agent_overlay_store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
+    /// `HarvestPlugin::synthetic_canary`. The build registers the probe,
+    /// and `GET /admin/canary` reads it, as on Postgres.
+    pub canary: Option<crate::canary::CanaryConfig>,
     /// Each option that was set but has no SQLite port: its name and issue.
     pub refused: Vec<(&'static str, u32)>,
 }
@@ -437,6 +441,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         metrics_scrape,
         cost_deferral,
         agent_overlay_store,
+        canary,
         refused,
     } = parts;
 
@@ -452,7 +457,6 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let (app, metrics) = scrape_recorder(app, &mut builder, metrics_scrape);
     #[cfg(not(feature = "metrics"))]
     let metrics: Arc<dyn MetricsRecorder> = Arc::new(autumn_harvest::telemetry::NoOpMetrics);
-    let start_parts = StartParts::take(&mut builder, metrics, cost_deferral, per_tenant);
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
     let boundary = api_middleware.is_some() || oidc.is_some();
@@ -461,9 +465,11 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
     // The read routes decode with the codecs of the runtime, as on Postgres.
     // Both are in place before the server binds.
-    api_state.set_payload_codecs(start_parts.codecs.clone());
+    api_state.set_payload_codecs(builder.payload_codecs().clone());
     api_state.set_decode_payloads_on_read(decode_payloads_on_read);
     api_state.set_agent_overlay_store(agent_overlay_store);
+    // `GET /admin/canary` reads the probe queues and the staleness window.
+    api_state.set_canary_config(canary);
     // The roles of a login replace those of `with_roles`, as on Postgres.
     #[cfg(feature = "oidc")]
     let auth = crate::api::AdminAuthLayers {
@@ -499,6 +505,11 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
             None => app,
         }
     };
+
+    // The canary goes in after the MCP and webhook routes read the
+    // workflows, so neither one serves a probe.
+    builder = with_canary(builder, api_state.canary_config().as_ref());
+    let start_parts = StartParts::take(&mut builder, metrics, cost_deferral, per_tenant);
 
     let slot = Arc::new(Mutex::new(Slot {
         parts: Some(start_parts),
@@ -542,6 +553,25 @@ pub(crate) fn open_reader(
             Ok(reader)
         })
         .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))
+}
+
+/// `builder` with the probes of the synthetic canary `cfg`, if any.
+///
+/// The canary registers its probe workflows, its activity, its schedules
+/// and a retention override, as on Postgres. Each schedule has the single
+/// writer shape that the file stores.
+fn with_canary(
+    builder: HarvestBuilder,
+    cfg: Option<&crate::canary::CanaryConfig>,
+) -> HarvestBuilder {
+    match cfg {
+        Some(cfg) => crate::canary::register_canary_on(
+            builder,
+            cfg,
+            crate::canary::ProbeSchedule::SingleWriter,
+        ),
+        None => builder,
+    }
 }
 
 fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> HarvestApiState {

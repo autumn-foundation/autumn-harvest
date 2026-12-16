@@ -39,8 +39,8 @@ fn plugin(canary: Option<CanaryConfig>) -> HarvestPlugin {
 
 /// The canary of the Postgres tests: a 30 s interval, so a 60 s staleness
 /// window, on the `default` queue.
-fn thirty_seconds() -> Option<CanaryConfig> {
-    Some(CanaryConfig::new(Duration::from_secs(30)))
+fn thirty_seconds() -> CanaryConfig {
+    CanaryConfig::new(Duration::from_secs(30))
 }
 
 fn app(dir: &Path, profile: &str, canary: Option<CanaryConfig>) -> TestClient {
@@ -91,10 +91,9 @@ fn raw(dir: &Path) -> rusqlite::Connection {
 fn seed(dir: &Path, workflow: &str, state: &str, completed_ago_secs: Option<i64>) -> String {
     let exec = uuid::Uuid::new_v4().to_string();
     let now = jiff::Timestamp::now().as_microsecond();
-    let (started, closed) = match completed_ago_secs {
-        Some(ago) => (now - (ago + 1) * 1_000_000, Some(now - ago * 1_000_000)),
-        None => (now, None),
-    };
+    let (started, closed) = completed_ago_secs.map_or((now, None), |ago| {
+        (now - (ago + 1) * 1_000_000, Some(now - ago * 1_000_000))
+    });
     raw(dir)
         .execute(
             "INSERT INTO harvest_executions \
@@ -121,7 +120,7 @@ fn probe_for<'a>(body: &'a Value, queue: &str) -> &'a Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_canary_requires_admin() {
     let dir = tempfile::tempdir().unwrap();
-    let client = app(dir.path(), "test", thirty_seconds());
+    let client = app(dir.path(), "test", Some(thirty_seconds()));
     let reply = canary(&client).await;
     assert_eq!(reply.status, 401, "{reply:?}");
 }
@@ -130,7 +129,7 @@ async fn admin_canary_requires_admin() {
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_canary_reports_fresh_probe() {
     let dir = tempfile::tempdir().unwrap();
-    let client = app(dir.path(), "dev", thirty_seconds());
+    let client = app(dir.path(), "dev", Some(thirty_seconds()));
     seed(dir.path(), CANARY_WORKFLOW, "COMPLETED", Some(1));
 
     let reply = canary(&client).await;
@@ -152,7 +151,7 @@ async fn admin_canary_reports_fresh_probe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_canary_reports_stale_probe_for_old_success() {
     let dir = tempfile::tempdir().unwrap();
-    let client = app(dir.path(), "dev", thirty_seconds());
+    let client = app(dir.path(), "dev", Some(thirty_seconds()));
     seed(dir.path(), CANARY_WORKFLOW, "COMPLETED", Some(3600));
 
     let reply = canary(&client).await;
@@ -167,7 +166,7 @@ async fn admin_canary_reports_stale_probe_for_old_success() {
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_canary_reports_stale_probe_for_never_succeeded() {
     let dir = tempfile::tempdir().unwrap();
-    let client = app(dir.path(), "dev", thirty_seconds());
+    let client = app(dir.path(), "dev", Some(thirty_seconds()));
     seed(dir.path(), CANARY_WORKFLOW, "FAILED", Some(2));
 
     let reply = canary(&client).await;
@@ -238,7 +237,7 @@ async fn a_configured_queue_with_no_run_is_stale_and_a_leftover_queue_shows() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_run_list_hides_canaries_unless_the_filter_names_one() {
     let dir = tempfile::tempdir().unwrap();
-    let client = app(dir.path(), "dev", thirty_seconds());
+    let client = app(dir.path(), "dev", Some(thirty_seconds()));
     let probe = seed(dir.path(), CANARY_WORKFLOW, "COMPLETED", Some(1));
     let plain = seed(dir.path(), "greet", "COMPLETED", Some(1));
 
@@ -251,7 +250,7 @@ async fn the_run_list_hides_canaries_unless_the_filter_names_one() {
     };
     let all = get(&client, "/workflows").await;
     assert_eq!(all.status, 200, "{all:?}");
-    assert_eq!(ids(&all.body), [plain.clone()]);
+    assert_eq!(ids(&all.body), std::slice::from_ref(&plain));
     let named = get(
         &client,
         &format!("/workflows?workflow_name={CANARY_WORKFLOW}"),
@@ -268,7 +267,7 @@ async fn the_run_list_hides_canaries_unless_the_filter_names_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_count_never_counts_a_canary_run() {
     let dir = tempfile::tempdir().unwrap();
-    let client = app(dir.path(), "dev", thirty_seconds());
+    let client = app(dir.path(), "dev", Some(thirty_seconds()));
     seed(dir.path(), CANARY_WORKFLOW, "COMPLETED", Some(1));
     seed(dir.path(), "greet", "COMPLETED", Some(1));
 

@@ -120,12 +120,14 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
     // The token, audit, audit export and TLS policy routes use the Harvest
     // file of the control Harvest, so no tenant route serves them (issue
-    // #2469). The
+    // #2469). The canary probes run on the control file only, so its route
+    // is on the control router too. The
     // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.
     let admin = crate::api::auth_admin_routes(state.flags.clone())
         .merge(super::audit_export::routes(&state.flags))
         .merge(super::tls_policy::routes(&state.flags))
+        .merge(super::canary::routes(&state))
         .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
@@ -1040,6 +1042,10 @@ impl ListQuery {
     fn into_filter(self) -> ExecutionFilter {
         let mut filter = ExecutionFilter::new();
         filter.limit = Some(self.page_size());
+        // The list hides the canary runs unless the filter names a probe,
+        // as on Postgres.
+        filter.exclude_canaries =
+            autumn_harvest::canary::exclude_canary_from_list(self.workflow_name.as_deref());
         filter.workflow_name = self.workflow_name;
         filter.workflow_id = self.workflow_id;
         filter.workflow_id_prefix = self.workflow_id_prefix;

@@ -1206,59 +1206,58 @@ async fn a_count_never_counts_a_canary_run() {
         workflow_name: Some(PROBE_DEFAULT.to_string()),
         ..autumn_harvest_sqlite::CountFilter::default()
     };
-    assert!(reader.count_executions(&named).unwrap().is_empty());
+    assert_eq!(reader.count_executions(&named).unwrap(), Vec::new());
 }
 
 /// The canary read takes each probe run, newest close first, and an open
 /// run last. It takes no other run, and it stops at its limit.
+///
+/// A terminal write stores the wall clock as the close time, so the test
+/// checks the close order and not the close values. A short sleep between
+/// the runs keeps their close times apart.
 #[tokio::test]
 async fn the_canary_rows_come_newest_close_first() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("canary.db");
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(CANARY_T0));
     let mut rt = canary_runtime(&db, &clock);
-    canary_run(&mut rt, &clock, PROBE_DEFAULT, (0, 1_000)).await;
-    canary_run(&mut rt, &clock, PROBE_EMAIL, (2_000, 3_000)).await;
-    canary_run(&mut rt, &clock, PROBE_SLOW, (4_000, 4_500)).await;
-    canary_run(&mut rt, &clock, PROBE_DEFAULT, (5_000, 7_000)).await;
-    canary_run(&mut rt, &clock, "echo", (8_000, 9_000)).await;
+    for (name, times) in [
+        (PROBE_DEFAULT, (0, 1_000)),
+        (PROBE_EMAIL, (2_000, 3_000)),
+        (PROBE_SLOW, (4_000, 4_500)),
+        (PROBE_DEFAULT, (5_000, 7_000)),
+        ("echo", (8_000, 9_000)),
+    ] {
+        canary_run(&mut rt, &clock, name, times).await;
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
 
     let reader = SqliteReader::open(&db).unwrap();
     let rows = reader.canary_rows(500).unwrap();
-    let flat: Vec<(&str, &str, Option<Timestamp>, Option<Timestamp>)> = rows
+    let flat: Vec<(&str, &str, Option<Timestamp>, bool)> = rows
         .iter()
         .map(|row| {
             (
                 row.workflow_name.as_str(),
                 row.state.as_str(),
                 row.started_at,
-                row.closed_at,
+                row.closed_at.is_some(),
             )
         })
         .collect();
     assert_eq!(
         flat,
         [
-            (
-                PROBE_DEFAULT,
-                "COMPLETED",
-                Some(canary_at(5_000)),
-                Some(canary_at(7_000))
-            ),
-            (
-                PROBE_EMAIL,
-                "FAILED",
-                Some(canary_at(2_000)),
-                Some(canary_at(3_000))
-            ),
-            (
-                PROBE_DEFAULT,
-                "COMPLETED",
-                Some(canary_at(0)),
-                Some(canary_at(1_000))
-            ),
-            (PROBE_SLOW, "RUNNING", Some(canary_at(4_000)), None),
+            (PROBE_DEFAULT, "COMPLETED", Some(canary_at(5_000)), true),
+            (PROBE_EMAIL, "FAILED", Some(canary_at(2_000)), true),
+            (PROBE_DEFAULT, "COMPLETED", Some(canary_at(0)), true),
+            (PROBE_SLOW, "RUNNING", Some(canary_at(4_000)), false),
         ]
+    );
+    let closed: Vec<Timestamp> = rows.iter().filter_map(|row| row.closed_at).collect();
+    assert!(
+        closed.windows(2).all(|pair| pair[0] > pair[1]),
+        "{closed:?}"
     );
     let first_two = reader.canary_rows(2).unwrap();
     assert_eq!(first_two, rows[..2]);

@@ -206,6 +206,9 @@ pub struct CycleRow {
     pub parent: Option<ExecutionId>,
     /// Whether the start metric of the run is not recorded yet.
     pub start_pending: bool,
+    /// The `WorkflowStarted` time in epoch microseconds. A canary probe
+    /// measures its round trip from it. An old row has none.
+    pub started_at: Option<i64>,
 }
 
 /// Read the [`CycleRow`] of `exec_id`.
@@ -218,7 +221,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
              cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
              sla_ms, sla_deadline_at, start_pending, tenant, chain_execution_timeout_ms, \
-             chain_deadline_at \
+             chain_deadline_at, started_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -245,6 +248,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                 r.get::<_, String>(12)?,
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, bool>(16)?,
+                r.get::<_, Option<i64>>(20)?,
             ))
         })
         .optional()?
@@ -259,6 +263,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         workflow_id,
         parent,
         start_pending,
+        started_at,
     ) = row;
     let parent = parent
         .map(|id| {
@@ -275,6 +280,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         workflow_id,
         parent,
         start_pending,
+        started_at,
     })
 }
 

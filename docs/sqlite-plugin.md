@@ -960,7 +960,6 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the synthetic canary route (#2946);
 - the activity and run defaults, the completion triggers and deliveries,
   the history exports, the archived history, the diagnosis and the stream
   routes (#2941).
@@ -991,6 +990,28 @@ steps. One file is one shard, so each body names shard `0`.
   visibility and the history ceiling do not run here yet. The Postgres
   write privilege probe, which covers `harvest_tls_policy`, has no SQLite
   twin. A SQLite file has no grants.
+
+### Synthetic liveness canary
+
+`HarvestPlugin::synthetic_canary` works as on Postgres. The build registers
+a probe workflow for each configured queue, the probe activity, an interval
+schedule and a retention override. `GET /admin/canary` answers the Postgres
+body, built by the same pure merge. It needs harvest admin. A plugin with no
+canary answers an empty, complete report.
+
+A SQLite file has one writer and no shard, so three things differ:
+
+- Each probe schedule fires once per interval on the control file, on the
+  `default` queue. Postgres fires one probe on each writable shard, on the
+  probe queue. The probe input still names its queue.
+- The report has one probe for each configured queue, on shard `0`. Only
+  the control router serves the route, and it reads the control file. A
+  tenant file and a slot file run no probe yet.
+- The writer drains every queue. So a probe of any queue completes while
+  the driver runs. On Postgres a probe of a queue with no worker times out.
+
+The run list hides the canary runs unless `workflow_name` names a probe, and
+`GET /workflows/count` never counts them, as on Postgres.
 
 ### TLS key exchange policy
 
@@ -1702,7 +1723,6 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
