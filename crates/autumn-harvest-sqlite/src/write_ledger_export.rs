@@ -17,14 +17,15 @@
 //!   writer stamps a seq at the same time.
 //! - The delivery runs outside the writer turn. The apply is a second writer
 //!   turn, guarded on the epoch of the claim.
-//! - The claim reads the stream id from its caller. So issue #2947 can add
-//!   the audit rows as a second stream with its own cursor.
+//! - The claim reads the stream id from its caller. So another stream can
+//!   use this claim with its own cursor.
 //! - A cursor time is the epoch millisecond, as the schema says. The
 //!   checkpoint time is cut to the millisecond before the MAC, so it reads
 //!   back as it was signed.
 //!
-//! The export never reads or writes `harvest_audit_log`. Issue #2947 owns
-//! that port.
+//! The export never reads or writes `harvest_audit_log`. The audit export
+//! in [`crate::audit_export`] streams those rows, with its own cursor, seq
+//! and chain.
 
 use autumn_harvest::audit_chain::{AuditChainKey, ChainCheckpoint, ChainReport, KnownLink};
 use autumn_harvest::audit_export::ExportOutcome;
