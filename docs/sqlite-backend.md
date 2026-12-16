@@ -953,7 +953,9 @@ cancelled instead. `live` and `live_quiet` run each activity that has no
 override.
 
 **Retention.** A run stays while an open recorded fork has it in its fork
-lineage. A live fork keeps nothing. Kept runs do not stall a bounded purge:
+lineage. A fork is open while it runs or is paused. A `FAILED` fork with a
+dead letter that is not a callback is open too, because a redrive can
+reopen it, as on Postgres. A live fork keeps nothing. Kept runs do not stall a bounded purge:
 the next call starts past them (see the retention section below).
 
 **Refusals.** Each refusal is `SqliteError::Fork` and writes nothing:
@@ -2621,8 +2623,8 @@ implementation does not ship. The silent gaps follow the list.
   runs, also with a Harvest per tenant.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
-- Sharding, the Vantage write pages and the dead-letter routes of the
-  plugin: #2949. The runtime stores, replays and redrives dead letters.
+- Sharding and the Vantage write pages: #2949. The runtime stores,
+  replays and redrives dead letters, and the plugin serves their routes.
 
 The silent gaps have issues too. An activity's `default_queue` routing
 (#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is
