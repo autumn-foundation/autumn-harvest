@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.12.0] - 2026-12-13
+## [0.12.0] - 2026-12-16
 
 ### Upgraded
 
@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`rusqlite` 0.43 (PR #2790).** Entity SQL refuses blank SQL itself, so the refusal is the same on 0.42 and 0.43. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.15 and §5.3.
 
 - **`croner` 5 (PR #2963).** The cron parser refuses a weekday or month name outside its own field and a bare `L` in the day-of-week field. `SUN-SUN` now matches Sundays only. A stored schedule with a refused pattern stops firing, so fix each one before the roll. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.16.
+
+- **`metrics` 0.25 (PR #3130).** The `metrics-rs` feature records through `metrics` 0.25. A recorder that is built on `metrics` 0.24, such as `metrics-exporter-prometheus` 0.16 to 0.18, gets no Harvest sample, and no error says so. Move the exporter to 0.19. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §5.6.
 
 ### Changed
 
@@ -42,6 +44,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking and behavior changes.** Inbound TLS offers `X25519MLKEM768` first (issue #2868). A spent LLM budget lets a cache hit through (issue #2913). A consolidation pass can replace and remove facts (ADR 0020). The tenant budget counts spend near the window start (PR #2858). A Vantage "Trigger now" honours the concurrency policy (issue #2969). The idle SQLite driver waits for its next deadline, and `harvest.sqlite.tick_ms` changes meaning (ADR 0021). `ToolContext`, `ToolCallRequest`, `ToolOutcome`, `AgentTask`, `WorkerConfig` and other types gain public fields and variants, and `Tool` is `'static`. Each has its own section in [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.
 
 - **Turn on the new features after the roll.** A `0.11.0` process cannot replay the new agent patches and activities, does not check a reserved signal name, and ignores the stored TLS policy. Upgrade every agent worker before a durable agent runs a heartbeat or a follow-up. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §3.
+
+- **The MCP Tasks route publishes export hints (issue #3065).** Each `start_{wf}` tool now carries `destructiveHint: true` and `idempotentHint: false` beside `readOnlyHint: false`. A workflow that declares `additive_only` or `idempotent` clears the matching hint. `WorkflowInfo` and `McpWorkflowDescriptor` gain `mcp_hints`, so a struct literal of either type breaks. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.21.
+
+- **Erasure destroys the write ledger digest key (issue #3075).** An erasure on either backend now writes one marker row to `harvest_write_ledger_keys` for each erased run, also for a run that never turned the ledger on. Retention deletes the row with the run. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.22.
+
+- **A Postgres erasure tombstones the task queue rows of the run (PR #3134).** `harvest_task_queue.input`, `heartbeat_details` and `output` of the run and of each erased child are tombstoned in the erase transaction. Before, they kept the payload until the terminal-task sweep deleted the row. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.22.
+
+- **A Postgres purge keeps a blob that another shard references (PR #3134).** The purge release checks each database of the pool set, as the orphan sweep does. A failed check deletes no blob. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.23.
+
+- **A keyed with-start retry of another tenant is refused (issue #1977).** A keyed signal-with-start or update-with-start retry no longer replays the run of another tenant. It gives `TenantConflict` on both backends. A caller with no tenant still replays. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.24.
+
+- **A fork and a rerun refuse a payload nested past 100 levels (PR #3134).** Postgres stored a fork payload or a rerun override nested 101 to 125 levels before. The Postgres plugin now answers a deep rerun override with `400`. A quiet live fork no longer keeps its source run from retention. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.25.
+
+- **SQLite backend changes (epic #2019).** Each open adds the new tables and columns of the SQLite parity work and the write ledger. The SQLite worker records `ActivityStarted` for each attempt, a workflow SLA now acts, and the plugin accepts the summary tier, tenant retention, the cost hold and the agent under `sqlite_per_tenant`. See [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) §1.18.
 
 ### Added
 
@@ -75,6 +91,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Pre-deploy analyses.** `DagSlotScheduler` answers how long a DAG run takes on a fixed slot count. `retry_ride_through` answers how long an outage a retry policy survives. The CLI crate adds the breaker, cost, debounce, limit and shed tapes (PR #2863 for the limit tape). Each replays a trace through the production policy. Each is pure and sends no SQL.
 
+- **Write reversibility, phase 4: imported MCP tools (issues #3054 to #3063 and #3067).** `autumn_harvest_agent::mcp_import` lets an agent call the tools of another MCP server. An operator manifest pins each `(server, tool)` pair by the digest of its definition and sets its class. A tool with no entry is `(External, Irreversible)`. A drift of a definition demotes the pair. The harness fills the key and precondition params, a server error is an unknown outcome, and an inverse binds only to a proved target. The run records the entry digest of each call, so a manifest change replays unchanged. Phase 4 adds no patch id, so drain the fleet before an imported tool runs under `Enforce`. See [`docs/upgrading/agent-mcp-import.md`](docs/upgrading/agent-mcp-import.md).
+
+- **MCP export hints of a workflow (issues #3064 to #3066).** `#[workflow(mcp)]` takes `reversibility`, `additive_only` and `idempotent`. The MCP Tasks route publishes them, and the class goes under the `_meta` key `io.autumn-harvest/reversibility`. The workflow-tool route on `/mcp` emits no new hint, and a test guards that gap. See [`docs/mcp-tools.md`](docs/mcp-tools.md#export-hints-issue-3065).
+
+- **Write reversibility, phase 5: the write ledger (issues #3070 to #3077).** An opt-in ledger records each resolved write of a durable agent as codes, ids, times and keyed digests, never a payload. It ships on Postgres and SQLite. `WriteLedgerConfig::with_export` streams the rows as OCSF `API Activity` records under a keyed chain, and `verify_export_chain` checks the chain. Erasure destroys the digest key of the run. Migration `20261214173135_harvest_write_ledger` adds three tables. See [`docs/upgrading/agent-write-ledger.md`](docs/upgrading/agent-write-ledger.md) and [`docs/audit-export.md`](docs/audit-export.md#the-write-ledger-of-agent-writes-epic-2972).
+
+- **SQLite parity, second wave (epic #2019, PRs #3118 and #3134).** SQLite now runs cross-type continue-as-new (issue #2943), every batch shape of Postgres (issue #2944), workflow, activity and queue pause (issue #2938), fork and rerun (issue #2939), payload codecs, the payload store, PII erasure and codec key rotation (issue #2945), the workflow SLA, the engine metrics and the retention summary tier (issue #2946), the run tenant, tenant binding, tenant retention and the cost hold (issue #2947), and dead letters (issue #2949). The SQLite plugin serves the reset, batch, schedule, calendar, fork, rerun, circuit, rate limit, activity, handler, update-with-start, admission gate, DAG override, triage, legal hold, erase, codec rotation, summary, agent profile and admin read routes (issues #2939 to #2941), each with the Postgres body, status codes and audit row. The gaps that remain are listed in [`docs/sqlite-backend.md`](docs/sqlite-backend.md).
+
 ### Fixed
 
 - **A durable op runs its queued readbacks (issue #3105).** A live undo that gives `NotLanded` for an unfenced token now reads back before the op ends, so a late forward cannot land after the undo and stay.
@@ -92,6 +116,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The SQLite mesh spend read is one statement, and a spent budget lets a cache hit through (issue #2913).**
 
 - **SQLite records the queue `default` for a DAG task with no queue, as Postgres does (issue #2942).**
+
+- **Three Postgres replay and worker defects that the SQLite conformance suite found (PR #3118).** The external matcher now reads past a side effect, a marker or a timer event, so replay no longer wedges. A batch with two local activities runs the first one, so the first call no longer reads the result of the second. An external activity park keeps the deadline of an awaited timer, so the timer wakes the run.
+
+- **SQLite retention moves past pinned fork sources (issue #3135).** A bounded purge call returns `PurgeReport::next_cursor`, and the plugin driver no longer loops on the same pinned runs.
+
+- **SQLite fixes (PR #3134).** A payload nested past 100 levels is refused at each entry point of `SqliteRuntime` without recursion, so a very deep value no longer aborts the process. Each start path records `harvest.workflow.started` once: a reset and an update before the first drive recorded none, and a reopen counted a waiting run again. On Postgres, `complete_externally` now drops a deep output without recursion too.
 
 ### Performance
 
@@ -115,6 +145,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Analyses and replay.** `DagLeverage::rank` skips tasks on no longest path (PR #2735). `DagSlotScheduler::min_slots` starts at the work bound (PR #2911). `ShapeCensus::judge` copies no path ([`docs/performance-shape-census.md`](docs/performance-shape-census.md)). The retry budget hashes a name once per access. A side-effect replay match builds its diagnostic only on divergence.
 
+- **The SQLite sealed-run drain reads before it deletes (PR #3121).** An empty drain no longer opens a write transaction on the `TEMP` database. Heap bytes fall 41.8% on `runtime_throughput_profile`. See [`docs/performance-sqlite-sealed-drain.md`](docs/performance-sqlite-sealed-drain.md).
+
+- **A replayed entity snapshot builds no live value (PR #3144).** `record_entity_snapshot` builds the live value only at the frontier. Instructions fall 28.07% and heap blocks 18.74% on the cart profile at N=800. See [`docs/performance-entity-snapshot-lazy-live.md`](docs/performance-entity-snapshot-lazy-live.md).
+
 ### Refactored
 
 - **Large modules split into files (issues #2833, #2842, #2850, #2859, #2864, #2876 to #2883, #2886, #2896, #2897, #2899, #2900, #2902 and #2903).** `worker`, `api`, `context`, `timeout`, `ui`, `partition`, `execution`, the SQLite runtime, the CLI root, `retention`, `queue`, `telemetry`, `scheduler`, `builder`, the Firecracker launcher, `stall_diagnosis`, `audit_export`, `workers`, `backup_verify` and `replication` each became a directory. Code moves verbatim, and every public path stays the same. The comments of the management API module now state why the code is as it is.
@@ -123,12 +157,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **One start concurrency resolver (issue #2969).** Seven start paths call `HandlerRegistry::start_concurrency`.
 
+- **One transparent-event predicate for replay scans (PR #3136).** Seven replay scans read `is_transparent_external_event` in place of a copy of its variant list. Behavior does not change.
+
 ### Documentation
 
 - **0.12.0 upgrade guide.** [`docs/upgrading/0.12.0.md`](docs/upgrading/0.12.0.md) is new. The post-tag sections of the 0.11.0 guide (the lean claim, the batch claim on by default and the SQLite task index) move into it, and the 0.11.0 guide returns to the text that shipped with 0.11.0. The agent answer routes, the unknown outcome and compensation each have their own guide.
 
 - **Debounce guide.** [`docs/debounce.md`](docs/debounce.md) is new. It covers the debounce policy, the start route and the SQLite admission, the fire tick, keys, the options that a debounce refuses, the metrics and the admin route.
+
 - **Agent guide and records.** Section 29 of [`docs/agent-adapter.md`](docs/agent-adapter.md) covers reversibility, from the declarations to `Shadow`, `Enforce` and the lift of the class clamp. ADRs 0019 to 0024 are new.
+
+- **New agent guides.** [`docs/upgrading/agent-mcp-import.md`](docs/upgrading/agent-mcp-import.md) and [`docs/upgrading/agent-write-ledger.md`](docs/upgrading/agent-write-ledger.md) are new. Section 29 of [`docs/agent-adapter.md`](docs/agent-adapter.md) covers imported MCP tools and the write ledger. [`docs/audit-export.md`](docs/audit-export.md) has a write ledger section, and [`docs/mcp-tools.md`](docs/mcp-tools.md) covers imports and export hints.
+
+- **Backend parity rule.** `CLAUDE.md` requires each feature on Postgres and SQLite in the same PR (PR #3133). [`docs/sqlite-backend.md`](docs/sqlite-backend.md) and [`docs/sqlite-plugin.md`](docs/sqlite-plugin.md) cover the second parity wave.
+
+- **Snippet and index gates.** `docs/xtask.md` is checked against the command tree (PR #3123). The Rust blocks of chapter 7 and `activities.md` compile in CI (PR #3138).
 
 ### Testing
 
@@ -137,6 +180,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **New Verus proofs.** The swarm claim and gate, the connect wait, reversibility V1 to V24, the WASM sandbox bounds and the SQLite session steps are proved. Four cut contracts are stored in full (PR #2810).
 
 - **New gates.** `cargo xtask audit signal-send-sites` checks each plugin signal send (issue #2972). `redundant_prefix_index_tests` fails on a covered prefix index (issue #2795). `tests/reversibility_docs.rs` checks the reversibility docs.
+
+- **Phase 4 and phase 5 gates.** `tests/reversibility_docs.rs` checks the gate walk of each phase, and `audit_export_docs.rs` reads the write ledger tags, fields and chain bytes from the code. The SQLite conformance scenarios compare the new batch shapes with Postgres.
 
 ## [0.11.0] - 2026-11-20
 

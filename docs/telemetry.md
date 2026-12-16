@@ -103,8 +103,12 @@ Enable the in-tree `metrics-rs` adapter in your application's `Cargo.toml`:
 ```toml
 [dependencies]
 autumn-harvest = { version = "0.12", features = ["metrics-rs"] }
-metrics-exporter-prometheus = "0.16"
+metrics-exporter-prometheus = "0.19"
 ```
+
+The adapter records through `metrics` 0.25. An exporter must use the same
+`metrics` release, or it gets no Harvest sample.
+`metrics-exporter-prometheus` 0.19 is the first release on `metrics` 0.25.
 
 Then install an exporter and wire the recorder before starting any workers:
 

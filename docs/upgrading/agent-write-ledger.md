@@ -5,7 +5,8 @@ resolved write of a durable agent, and it can stream the records to a sink
 of your SIEM. [The write ledger](../audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
 section of the audit export guide says what a record holds.
 [`DESIGN-2972-5-ledger-export.md`](../design/DESIGN-2972-5-ledger-export.md)
-holds the design. The phase lands after 0.12.0.
+holds the design. The phase ships in 0.12.0. Read this guide with the
+[0.12.0 upgrade guide](0.12.0.md).
 
 Phase 5 adds no `WorkflowEvent` variant, no writer of `harvest_events` and
 no patch id. A run that does not opt in records the same bytes as before
@@ -20,12 +21,13 @@ turns it on:
   [Run the migration](#run-the-migration).
 - **A SQLite schema change.** Each open of a SQLite file adds the same
   three tables and their guards. No step is needed.
-- **Erasure writes one marker row.** Postgres erasure destroys the digest
-  key of each erased run (issue #3075). It cannot tell whether the run
-  opted in, so it adds a marker row with no key material to
-  `harvest_write_ledger_keys` for each erased run with an execution row.
+- **Erasure writes one marker row.** Erasure destroys the digest key of
+  each erased run (issue #3075), on Postgres and on SQLite. It cannot tell
+  whether the run opted in, so it adds a marker row with no key material
+  to `harvest_write_ledger_keys` for each erased run with an execution row.
   An erasure of a run that only a summary keeps deletes its key and adds no
-  marker. Retention deletes each key row with its run.
+  marker. Retention deletes each key row with its run. On Postgres an
+  erasure fails until the migration has run.
 - **A SQLite file records its shard.** Each SQLite file draws a random
   shard once, when the open creates `harvest_write_ledger_file`.
 

@@ -222,8 +222,14 @@ A new sanctioned writer needs a new `EventRewrite` variant, a migration that
 adds its value to the trigger, and an entry in the list above.
 
 **The SQLite backend (issue #2031).** Its `harvest_events` has its own guard
-in `crates/autumn-harvest-sqlite/src/schema.rs`. It has no sanctioned writer, so it
-refuses every `UPDATE`, and an `INSERT OR REPLACE` over a stored event. A
+in `crates/autumn-harvest-sqlite/src/schema.rs`. Since issue #2945 it keeps
+the Postgres rules. It has the same two sanctioned writers: erasure and the
+codec rotation sweep. Each one sets its sanction through
+`autumn_harvest_sqlite::append_only::sanction`, as a row in
+`harvest_event_rewrite_sanction`, and clears it before the commit. Without a
+sanction the guard refuses a change of `event_json`. It always refuses a
+change of the `type` key or of another column, and an `INSERT OR REPLACE`
+over a stored event. Each open deletes a sanction row that a crash left. A
 test fixture calls `autumn_harvest_sqlite::append_only::with_guard_off`.
 
 ### Agent overlay versions are immutable (issue #2371)
