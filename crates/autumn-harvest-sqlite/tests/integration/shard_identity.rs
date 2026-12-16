@@ -19,6 +19,8 @@
 #![allow(clippy::unused_async)]
 #![allow(clippy::used_underscore_binding)]
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autumn_harvest::event::ForkEffects;
@@ -28,6 +30,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::shard::{ChildPlacement, ShardRouter};
 use autumn_harvest::shard_rules::fleet_slot_shards;
+use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{
@@ -89,6 +92,20 @@ async fn slot_placed_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, Stri
     }
 }
 
+/// Returns its input.
+#[activity]
+async fn slot_ping(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs one [`slot_ping`] task, so each run claims one task.
+#[workflow]
+async fn slot_pinger(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&slot_ping_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// A batch of one, so each admission starts its run at once.
 #[workflow(batch(key = "input.k", max_size = 1, max_wait = "10s"))]
 async fn slot_batched(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
@@ -121,6 +138,7 @@ fn infos() -> Vec<WorkflowInfo> {
         slot_parent_info(),
         slot_placed_parent_info(),
         slot_batched_info(),
+        slot_pinger_info(),
     ]
 }
 
@@ -129,6 +147,7 @@ fn runtime(path: &std::path::Path) -> SqliteRuntime {
     for info in infos() {
         rt.register_workflow(&info);
     }
+    rt.register_activity(&slot_ping_info());
     rt
 }
 
@@ -499,4 +518,49 @@ async fn every_slot_history_replays() {
     for (site, exec, workflow) in sites.all() {
         assert_replays(site, rt.load_history(exec).unwrap(), workflow).await;
     }
+}
+
+/// Counts each `record_shard_dispatched` call by its shard label.
+#[derive(Default)]
+struct Dispatches(Mutex<BTreeMap<u16, u64>>);
+
+impl MetricsRecorder for Dispatches {
+    fn record_shard_dispatched(&self, shard: u16) {
+        *self.0.lock().unwrap().entry(shard).or_default() += 1;
+    }
+}
+
+/// Each claimed task counts once, on the slot of its file. An unclaimed
+/// file counts on shard 0, as the one shard of a Postgres deployment does.
+/// Twin of the Postgres `a_batch_claim_counts_each_dispatched_task_on_its_shard`.
+#[tokio::test]
+async fn a_claim_counts_each_task_on_its_slot() {
+    const PER_FILE: i64 = 6;
+    let dir = tempfile::tempdir().unwrap();
+    let spy = Arc::new(Dispatches::default());
+    for (file, claim) in [("a", Some(4096)), ("b", Some(8192)), ("c", None)] {
+        let mut rt = runtime(&dir.path().join(format!("{file}.harvest.db")));
+        if let Some(raw) = claim {
+            rt.claim_shard(ShardId::new(raw), &format!("slot-{raw:05}"))
+                .unwrap();
+        }
+        rt.set_metrics(spy.clone());
+        let execs: Vec<ExecutionId> = (0..PER_FILE)
+            .map(|n| rt.start_workflow("slot_pinger", json!(n)).unwrap())
+            .collect();
+        for exec in execs {
+            assert!(
+                matches!(drive(&mut rt, exec).await, RunState::Completed(_)),
+                "{file}"
+            );
+            assert_replays(file, rt.load_history(exec).unwrap(), "slot_pinger").await;
+        }
+    }
+    let counts = spy.0.lock().unwrap().clone();
+    let per_file = u64::try_from(PER_FILE).unwrap();
+    assert_eq!(
+        counts,
+        BTreeMap::from([(0, per_file), (4096, per_file), (8192, per_file)]),
+        "each claimed task counts once on its slot"
+    );
 }
