@@ -322,10 +322,15 @@ pub fn ensure_cursor_row(conn: &Connection, shard: i32, now: Timestamp) -> Sqlit
 
 /// The upsert of [`ensure_cursor_row`]. `?1` is the shard, `?2` is now.
 ///
-/// `WHERE true` lets SQLite parse the upsert after a `SELECT`.
+/// The exporter runs it in each writer turn, so it must not read the whole
+/// log. The filter `export_seq IS NOT NULL` lets `MAX` read one entry of
+/// `harvest_audit_log_export_seq_idx`. `MAX` skips a row with no seq, so
+/// the filter does not change the result. SQLite also needs a `WHERE`
+/// clause to parse an upsert after a `SELECT`.
 const SEED_CURSOR_SQL: &str = "INSERT INTO harvest_audit_export_cursor \
        (shard_id, last_assigned_seq, next_attempt_at_us, updated_at_us) \
-     SELECT ?1, COALESCE(MAX(export_seq), 0), ?2, ?2 FROM harvest_audit_log WHERE true \
+     SELECT ?1, COALESCE(MAX(export_seq), 0), ?2, ?2 FROM harvest_audit_log \
+     WHERE export_seq IS NOT NULL \
      ON CONFLICT (shard_id) DO UPDATE SET updated_at_us = excluded.updated_at_us \
      WHERE harvest_audit_export_cursor.retired_at_us IS NULL";
 
