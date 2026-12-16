@@ -137,11 +137,8 @@ impl SqliteRuntime {
         if autumn_harvest::erase::is_terminal_state(&state) || state == PAUSED_STATE {
             return Ok(());
         }
-        if let Some(deadline) = store::run_config(&self.conn, exec)?
-            .deadline_at
-            .filter(|at| now >= *at)
-        {
-            self.seal_timed_out(exec, deadline, now)?;
+        if let Some(fired) = store::run_config(&self.conn, exec)?.fired_timeout(now) {
+            self.seal_timed_out(exec, fired, now)?;
         }
         Ok(())
     }

@@ -13,6 +13,7 @@
 //! [`runtime`](crate::runtime) module does exactly this — see the atomicity
 //! discussion there).
 
+use autumn_harvest::timeout_rules::{TimeoutKind, classify_workflow_timeout};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -158,6 +159,27 @@ impl RunConfig {
             self.deadline_at
                 .map(autumn_harvest::time::from_millisecond_clamped),
         )
+    }
+
+    /// The deadline that has fired at the epoch-millisecond `now`, and its
+    /// kind. `None` when neither deadline has fired.
+    ///
+    /// The shared rule decides, so the chain deadline wins when both have
+    /// fired, as in the Postgres timeout scan. A run with a chain cap and no
+    /// run timeout has only the chain deadline.
+    ///
+    /// A deadline fires at its own millisecond, as the run deadline always
+    /// did on this backend. The wake read reports a deadline as the time of
+    /// its drive, so that drive must end the run. The shared rule fires
+    /// strictly after a deadline, so the rule reads the next millisecond.
+    pub fn fired_timeout(&self, now: i64) -> Option<(i64, TimeoutKind)> {
+        let at = autumn_harvest::time::from_millisecond_clamped;
+        classify_workflow_timeout(
+            self.deadline_at.map(at),
+            self.chain_deadline_at.map(at),
+            at(now.saturating_add(1)),
+        )
+        .map(|(deadline, kind)| (deadline.as_millisecond(), kind))
     }
 }
 

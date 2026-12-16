@@ -1,6 +1,7 @@
 //! One decision cycle and its failure seals.
 
 use autumn_harvest::frame::boxed;
+use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHistoryPolicy};
 use serde_json::Value;
 
@@ -235,23 +236,30 @@ impl SqliteRuntime {
         self.seal_failed(exec, &event, &message, now, closed_at)
     }
 
-    /// End `exec` `TIMED_OUT` at its `deadline` (issue #2029).
+    /// End `exec` `TIMED_OUT` at its `deadline` of `kind` (issue #2029).
     ///
     /// One transaction appends `WorkflowExecutionTimedOut`, sets the state and
     /// the Postgres error text, and deletes the open rows. A `RUNNING` task
     /// is one of them. The terminal setter
     /// also releases the run's mutex locks. The event is the Postgres one, so
     /// the history replays on any backend.
+    ///
+    /// A chain timeout and a run timeout write the same event. The error text
+    /// and the timeout counter name the kind, as in the Postgres scan.
     pub(super) fn seal_timed_out(
         &mut self,
         exec: ExecutionId,
-        deadline: i64,
+        (deadline, kind): (i64, TimeoutKind),
         now: i64,
     ) -> SqliteResult<RunState> {
         let workflow_name = store::workflow_name_of(&self.conn, exec)?;
+        let timeout_type = match kind {
+            TimeoutKind::Chain => autumn_harvest::TimeoutType::WorkflowChain,
+            TimeoutKind::Run => autumn_harvest::TimeoutType::WorkflowExecution,
+        };
         let error = autumn_harvest::HarvestError::Timeout {
-            timeout_type: autumn_harvest::TimeoutType::WorkflowExecution,
-            task_name: workflow_name,
+            timeout_type,
+            task_name: workflow_name.clone(),
         }
         .to_string();
         let at = autumn_harvest::time::from_millisecond_clamped;
@@ -271,7 +279,8 @@ impl SqliteRuntime {
         composition::close_execution(&tx, exec, &event, now)?;
         tx.commit()?;
         self.forget_sealed_strikes()?;
-        tracing::warn!(%exec, %error, "workflow passed its execution_timeout");
+        self.record_timeout(&workflow_name, kind);
+        tracing::warn!(%exec, %error, "workflow passed its deadline");
         Ok(RunState::TimedOut(error))
     }
 

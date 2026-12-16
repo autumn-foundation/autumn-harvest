@@ -169,9 +169,10 @@
 //!   The last two apply because this backend supports child workflows and external
 //!   signals (issue #2026). The executor threads the same global caps into the
 //!   context. So the only boundaries this backend enforces directly are the two
-//!   ingress rejections and the activity-result normalization. All caps use the
-//!   GLOBAL default constants (this backend has no per-workflow / per-activity cap
-//!   override); a `0` cap means uncapped, matching the core convention.
+//!   ingress rejections and the activity-result normalization. Each cap is the
+//!   GLOBAL default constant. A type that declares a larger `max_input_bytes` or
+//!   `max_result_bytes` raises its own cap. The payload caps of a builder do not
+//!   reach this backend. A `0` cap means uncapped, matching the core convention.
 //!
 //! # Crash-model bound (accepted non-goal)
 //!
@@ -628,10 +629,14 @@
 //!   `harvest.workflow.sla_breached` once for it. The flag ends no run and
 //!   appends no event.
 //!
-//! One field is a gap, because Postgres honors it. This backend stores the
-//! chain deadline of `chain_execution_timeout` and carries it as Postgres
-//! does. It does not yet end a run past that deadline, so a continue-as-new
-//! chain runs with no enforced chain cap.
+//! - **`chain_execution_timeout`.** A start stores the chain cap and a chain
+//!   deadline from its start. A retry and a continue-as-new carry the
+//!   deadline verbatim, so a loop of continue-as-new cannot escape it. A
+//!   drive at or past the chain deadline ends the run `TIMED_OUT` with the
+//!   error `timeout: WorkflowChain for <name>`. When both deadlines have
+//!   passed, the chain wins, as in the Postgres scan. A chain timeout
+//!   records `harvest.workflow.chain_timeout`, and a run timeout records
+//!   `harvest.workflow.timeout`.
 //!
 //! `SqliteRuntime::set_run_ceilings` sets the two fleet ceilings of
 //! `HarvestBuilder`. The execution ceiling caps the run timeout of a start.

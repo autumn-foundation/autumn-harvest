@@ -11,6 +11,7 @@ use autumn_harvest::payload_depth::{
 };
 use autumn_harvest::resident::{Residency, ResumeDeclined};
 use autumn_harvest::telemetry::ResidentOutcome;
+use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{
     ExecutionId, QueryHandlerInfo, UpdateHandlerInfo, WorkflowCommand, WorkflowEvent,
     WorkflowOutcome,
@@ -144,12 +145,21 @@ impl SqliteRuntime {
         // then deletes it as a pending task.
         queue::reclaim_running_for_execution(&self.conn, exec)?;
 
-        // Issue #2029: a retry waits for its backoff, and a run past its
-        // deadline ends `TIMED_OUT` before it runs again.
+        // Issue #2029: a run past its deadline ends `TIMED_OUT` before it
+        // runs again, and a retry waits for its backoff.
         // A seal below can end a run that no cycle drove. The caller then
         // records its terminal, so the seal records its start first. A run
         // that only waits for its backoff records no start yet.
+        //
+        // The deadline check comes first. A retry carries the chain deadline
+        // of its chain, so that deadline can pass in the backoff. The
+        // Postgres scan ends such a retry at once. A run deadline counts
+        // from the end of the backoff, so it never fires in the backoff.
         let config = &row.config;
+        if let Some(fired) = config.fired_timeout(now) {
+            self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
+            return self.seal_timed_out(exec, fired, now);
+        }
         if config.start_at.is_some_and(|at| now < at) {
             // A retry that has not started yet has no work to clean up, so a
             // pending cancel ends it at once.
@@ -158,10 +168,6 @@ impl SqliteRuntime {
                 return self.seal_cancelled(exec, reason, None, now);
             }
             return Ok(RunState::WaitingTimer);
-        }
-        if let Some(deadline) = config.deadline_at.filter(|at| now >= *at) {
-            self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
-            return self.seal_timed_out(exec, deadline, now);
         }
         // A local activity waits for its retry backoff here. A pending cancel
         // skips the wait: the next attempt runs now, so the activity resolves
@@ -441,14 +447,12 @@ impl SqliteRuntime {
         // to another run gets it as its arrival time. Postgres uses `NOW()`.
         let decided_at = failure_now();
 
-        // Issue #2029: the body can run past the deadline. Its outcome then
+        // Issue #2029: the body can run past a deadline. Its outcome then
         // does not commit, and the run ends `TIMED_OUT`. The as-of drive keeps
         // `failure_now() == now`, so this check changes nothing there.
-        if let Some(deadline) = config.deadline_at {
-            let after = failure_now();
-            if after >= deadline {
-                return self.seal_timed_out(exec, deadline, after);
-            }
+        let after = failure_now();
+        if let Some(fired) = config.fired_timeout(after) {
+            return self.seal_timed_out(exec, fired, after);
         }
 
         // Issue #2023: the #1804 caps. Each arm that writes checks them inside
@@ -874,7 +878,8 @@ impl SqliteRuntime {
             return Ok(RunState::InProgress);
         }
         let settle_after_first_terminal = worker::activity_race_in_flight(history, commands);
-        let deadline = store::run_config(&self.conn, exec)?.deadline_at;
+        let config = store::run_config(&self.conn, exec)?;
+        let deadline = config.deadline_at;
         let drain = boxed(|| {
             worker::drain_ready(
                 &mut self.conn,
@@ -895,10 +900,12 @@ impl SqliteRuntime {
                 let left = at.saturating_sub(failure_now()).unsigned_abs();
                 let finished =
                     worker::within_budget(drain, std::time::Duration::from_millis(left)).await;
-                match finished {
-                    Some(drained) => drained?,
-                    None => return self.seal_timed_out(exec, at, failure_now().max(at)),
-                }
+                let Some(drained) = finished else {
+                    let now = failure_now().max(at);
+                    let fired = config.fired_timeout(now).unwrap_or((at, TimeoutKind::Run));
+                    return self.seal_timed_out(exec, fired, now);
+                };
+                drained?
             }
             None => drain.await?,
         };

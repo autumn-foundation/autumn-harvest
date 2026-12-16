@@ -1,5 +1,6 @@
 //! Local activities.
 
+use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 
 use crate::error::{SqliteError, SqliteResult};
@@ -34,7 +35,12 @@ impl SqliteRuntime {
         cancel_reason: Option<&str>,
     ) -> SqliteResult<Option<RunState>> {
         let mut previous_failure = run.last_error.clone();
-        let deadline = store::run_config(&self.conn, exec)?.deadline_at;
+        let config = store::run_config(&self.conn, exec)?;
+        let deadline = config.deadline_at;
+        // The run deadline bounds an attempt, as on Postgres. The chain
+        // deadline does not. The seal still names the chain when it has
+        // passed too, because the chain wins.
+        let fired = |at: i64, now: i64| config.fired_timeout(now).unwrap_or((at, TimeoutKind::Run));
         for attempt in run.failed_attempts.saturating_add(1)..=run.max_attempts() {
             let spec = self
                 .activities
@@ -44,7 +50,8 @@ impl SqliteRuntime {
             // past it ends `TIMED_OUT`, and the attempt records no result.
             let left = match deadline {
                 Some(at) if failure_now() >= at => {
-                    return self.seal_timed_out(exec, at, failure_now()).map(Some);
+                    let now = failure_now();
+                    return self.seal_timed_out(exec, fired(at, now), now).map(Some);
                 }
                 Some(at) => Some(std::time::Duration::from_millis(
                     at.saturating_sub(failure_now()).unsigned_abs(),
@@ -63,7 +70,8 @@ impl SqliteRuntime {
             )
             .await;
             if let Some(at) = deadline.filter(|at| failure_now() >= *at) {
-                return self.seal_timed_out(exec, at, failure_now()).map(Some);
+                let now = failure_now();
+                return self.seal_timed_out(exec, fired(at, now), now).map(Some);
             }
             let (events, backoff) = worker::local_attempt_events(exec, &run, attempt, result);
             // The next attempt sees the stored message, as on Postgres.

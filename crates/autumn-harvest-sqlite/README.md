@@ -136,7 +136,8 @@ A complete, runnable version is in
   `HarvestBuilder`. The rules follow Postgres. The execution ceiling caps
   the run timeout of a start. The chain ceiling caps the chain cap of a
   start and is its default. A detached child gets no run timeout and no
-  chain cap. Each run stores its chain deadline, but no run ends at it yet.
+  chain cap. A drive at or past the chain deadline ends the run
+  `TIMED_OUT`, as the Postgres scan does.
 - **Activity and queue pause (issue #2938).** `pause_activity(name, reason,
   actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of
   one activity type or one queue. A resume credits the held time to the

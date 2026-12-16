@@ -14,8 +14,8 @@
 #![allow(clippy::unused_async)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autumn_harvest::WorkflowInfo;
@@ -23,10 +23,11 @@ use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::policy::{JitterPolicy, RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
+use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest::{ParentClosePolicy, WorkflowIdReusePolicy};
+use autumn_harvest::{HarvestError, ParentClosePolicy, TimeoutType, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    RunCeilings, RunState, SignalWithStart, SqliteRerunRequest, SqliteRuntime,
+    RunCeilings, RunState, SignalWithStart, SqliteError, SqliteRerunRequest, SqliteRuntime,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -108,12 +109,39 @@ async fn chain_flaky(_ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
     Err("boom".to_owned())
 }
 
+/// Waits for `go`, then fails. Its workflow retry waits one minute.
+#[workflow(chain_execution_timeout = "7d", retry = RetryPolicy {
+    max_attempts: 2,
+    initial_interval: Duration::from_secs(60),
+    backoff_coefficient: 1.0,
+    max_interval: Duration::from_secs(60),
+    non_retryable_errors: Vec::new(),
+    jitter: JitterPolicy::None,
+})]
+async fn flaky_waiter(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Err("boom".to_owned())
+}
+
 /// Awaits a child of the type that its input names.
 #[workflow]
 async fn awaits_child(ctx: &WorkflowContext, child: String) -> Result<Value, String> {
     ctx.spawn_child_workflow_raw(&child, json!(0))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Waits for `go`, then continues as new until `hops` reaches zero. Each
+/// hop takes a new one-day run timeout, but the one-day chain cap stays.
+#[workflow(execution_timeout = "1d", chain_execution_timeout = "1d")]
+async fn capped_looper(ctx: &WorkflowContext, hops: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    if hops > 0 {
+        ctx.continue_as_new(json!(hops - 1))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(hops)
 }
 
 /// Spawns a detached `timed` child, then waits for `go`.
@@ -136,6 +164,8 @@ fn infos() -> Vec<WorkflowInfo> {
         chain_flaky_info(),
         awaits_child_info(),
         spawns_detached_info(),
+        capped_looper_info(),
+        flaky_waiter_info(),
     ]
 }
 
@@ -765,4 +795,380 @@ async fn a_detached_child_gets_no_run_timeout_and_no_chain_cap() {
     for (run, info) in [(parent, spawns_detached_info()), (child, timed_info())] {
         assert_replays(&info, f.rt.load_history(run).unwrap()).await;
     }
+}
+
+// ── Enforcement ─────────────────────────────────────────────────────────────
+
+/// Records the two timeout counters and the terminal counter.
+#[derive(Default)]
+struct TimeoutSpy {
+    chain: Mutex<Vec<(String, String)>>,
+    run: Mutex<Vec<(String, String)>>,
+    terminal: Mutex<Vec<(String, WorkflowStatus)>>,
+}
+
+impl TimeoutSpy {
+    fn chain_count_for(&self, name: &str) -> usize {
+        self.chain
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == name)
+            .count()
+    }
+
+    fn run_count_for(&self, name: &str) -> usize {
+        self.run
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == name)
+            .count()
+    }
+
+    fn timed_out_terminals_for(&self, name: &str) -> usize {
+        self.terminal
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, status)| n == name && *status == WorkflowStatus::TimedOut)
+            .count()
+    }
+
+    fn queues(&self) -> Vec<String> {
+        let chain = self.chain.lock().unwrap().clone();
+        let run = self.run.lock().unwrap().clone();
+        chain.into_iter().chain(run).map(|(_, q)| q).collect()
+    }
+}
+
+impl MetricsRecorder for TimeoutSpy {
+    fn record_workflow_chain_timeout(&self, workflow_name: &str, queue: &str) {
+        self.chain
+            .lock()
+            .unwrap()
+            .push((workflow_name.to_owned(), queue.to_owned()));
+    }
+
+    fn record_workflow_timeout(&self, workflow_name: &str, queue: &str) {
+        self.run
+            .lock()
+            .unwrap()
+            .push((workflow_name.to_owned(), queue.to_owned()));
+    }
+
+    fn record_workflow_terminal(&self, workflow_name: &str, _queue: &str, outcome: WorkflowStatus) {
+        self.terminal
+            .lock()
+            .unwrap()
+            .push((workflow_name.to_owned(), outcome));
+    }
+}
+
+impl Fixture {
+    /// Record the metrics of the runtime on a new spy.
+    fn spy(&mut self) -> Arc<TimeoutSpy> {
+        let spy = Arc::new(TimeoutSpy::default());
+        self.rt.set_metrics(spy.clone());
+        spy
+    }
+
+    fn error(&self, exec: ExecutionId) -> Option<String> {
+        raw(&self.path)
+            .query_row(
+                "SELECT error FROM harvest_executions WHERE exec_id = ?1",
+                rusqlite::params![exec.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn state(&self, exec: ExecutionId) -> String {
+        raw(&self.path)
+            .query_row(
+                "SELECT state FROM harvest_executions WHERE exec_id = ?1",
+                rusqlite::params![exec.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+/// The Postgres error text of a timeout of `kind` on `workflow_name`.
+fn timeout_text(kind: TimeoutType, workflow_name: &str) -> String {
+    HarvestError::Timeout {
+        timeout_type: kind,
+        task_name: workflow_name.to_owned(),
+    }
+    .to_string()
+}
+
+/// Assert that `state` is a timeout with the stored error `expected`.
+fn assert_timed_out(state: &RunState, expected: &str) {
+    assert!(
+        matches!(state, RunState::TimedOut(error) if error == expected),
+        "expected the timeout {expected:?}, got {state:?}"
+    );
+}
+
+/// The last event of `history`, which must be `WorkflowExecutionTimedOut`.
+/// Returns its deadline and its time, in epoch milliseconds.
+fn timed_out_at(history: &[WorkflowEvent]) -> (i64, i64) {
+    match history.last() {
+        Some(WorkflowEvent::WorkflowExecutionTimedOut {
+            deadline,
+            timed_out_at,
+        }) => (deadline.as_millisecond(), timed_out_at.as_millisecond()),
+        other => panic!("the history must end with the timeout, not {other:?}"),
+    }
+}
+
+/// The drive at the chain deadline ends the run as a chain timeout. The run
+/// deadline is still in the future, so a run cap alone would not fire.
+#[tokio::test]
+async fn chain_cap_fires_via_scanner_when_per_run_cap_would_not() {
+    let mut f = Fixture::with_ceilings(chain_ceiling(HOUR));
+    let spy = f.spy();
+    let exec = f.start_blocked("timed", json!(0)).await;
+    assert_eq!(f.column(exec, "deadline_at"), Some(T0 + 2 * HOUR));
+    assert_eq!(f.chain(exec).deadline_at, Some(T0 + HOUR));
+
+    f.set_ms(T0 + HOUR);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert_timed_out(&state, &timeout_text(TimeoutType::WorkflowChain, "timed"));
+    assert_eq!(f.state(exec), "TIMED_OUT");
+    let history = f.rt.load_history(exec).unwrap();
+    assert_eq!(timed_out_at(&history), (T0 + HOUR, T0 + HOUR));
+    assert_eq!(spy.chain_count_for("timed"), 1, "the chain counter fires");
+    assert_eq!(spy.run_count_for("timed"), 0, "the run counter does not");
+    assert_eq!(spy.timed_out_terminals_for("timed"), 1);
+    assert_eq!(spy.queues(), vec!["default".to_owned()]);
+    assert_replays(&timed_info(), history).await;
+}
+
+/// A run with a chain cap and no run timeout ends at its chain deadline.
+#[tokio::test]
+async fn chain_only_expiry_times_out_without_panicking() {
+    let mut f = Fixture::new();
+    let spy = f.spy();
+    let exec = f.start_blocked("chained", json!(0)).await;
+    assert_eq!(f.column(exec, "deadline_at"), None);
+
+    f.set_ms(T0 + 7 * DAY);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert_timed_out(&state, &timeout_text(TimeoutType::WorkflowChain, "chained"));
+    let history = f.rt.load_history(exec).unwrap();
+    assert_eq!(timed_out_at(&history).0, T0 + 7 * DAY);
+    assert_eq!(spy.chain_count_for("chained"), 1);
+    assert_replays(&chained_info(), history).await;
+}
+
+/// A drive before the chain deadline leaves the run open.
+#[tokio::test]
+async fn a_drive_before_the_chain_deadline_keeps_the_run() {
+    let mut f = Fixture::new();
+    let spy = f.spy();
+    let exec = f.start_blocked("chained", json!(0)).await;
+    f.set_ms(T0 + 7 * DAY - 1);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingSignal(_)), "{state:?}");
+    assert_eq!(spy.chain_count_for("chained"), 0);
+    assert!(matches!(f.finish(exec).await, RunState::Completed(_)));
+}
+
+/// A run timeout records the run counter, not the chain counter.
+#[tokio::test]
+async fn per_run_timeout_increments_run_counter_not_chain() {
+    let mut f = Fixture::new();
+    let spy = f.spy();
+    let exec = f.start_blocked("timed", json!(0)).await;
+
+    f.set_ms(T0 + 2 * HOUR);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert_timed_out(
+        &state,
+        &timeout_text(TimeoutType::WorkflowExecution, "timed"),
+    );
+    let history = f.rt.load_history(exec).unwrap();
+    assert_eq!(timed_out_at(&history).0, T0 + 2 * HOUR);
+    assert_eq!(spy.run_count_for("timed"), 1, "the run counter fires");
+    assert_eq!(
+        spy.chain_count_for("timed"),
+        0,
+        "the chain counter does not"
+    );
+    assert_eq!(spy.timed_out_terminals_for("timed"), 1);
+    assert_replays(&timed_info(), history).await;
+}
+
+/// When both deadlines have passed, the chain deadline wins, as in the
+/// Postgres scan. The event names the chain deadline.
+#[tokio::test]
+async fn the_chain_wins_when_both_deadlines_have_passed() {
+    let mut f = Fixture::with_ceilings(chain_ceiling(HOUR));
+    let spy = f.spy();
+    let exec = f.start_blocked("timed", json!(0)).await;
+
+    f.set_ms(T0 + 3 * HOUR);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert_timed_out(&state, &timeout_text(TimeoutType::WorkflowChain, "timed"));
+    let history = f.rt.load_history(exec).unwrap();
+    assert_eq!(timed_out_at(&history), (T0 + HOUR, T0 + 3 * HOUR));
+    assert_eq!(spy.chain_count_for("timed"), 1);
+    assert_eq!(spy.run_count_for("timed"), 0);
+    assert_replays(&timed_info(), history).await;
+}
+
+/// Each hop takes a new run deadline, but the chain deadline stays. The
+/// current successor ends as a chain timeout, and the origin stays
+/// `CONTINUED_AS_NEW`.
+#[tokio::test]
+async fn chain_cap_fires_on_a_can_successor_not_the_origin() {
+    let mut f = Fixture::new();
+    let spy = f.spy();
+    let info = capped_looper_info();
+    let origin = f.start_blocked("capped_looper", json!(3)).await;
+    let mut run = origin;
+    for hop in 1..=3 {
+        f.set_ms(T0 + hop * HOUR);
+        let RunState::ContinuedAsNew(successor) = f.finish(run).await else {
+            panic!("hop {hop} continues as new");
+        };
+        let state = f.rt.run_until_blocked(successor).await.unwrap();
+        assert!(matches!(state, RunState::WaitingSignal(_)), "{state:?}");
+        run = successor;
+    }
+    assert_eq!(f.column(run, "deadline_at"), Some(T0 + 3 * HOUR + DAY));
+    assert_eq!(f.chain(run).deadline_at, Some(T0 + DAY));
+
+    f.set_ms(T0 + DAY);
+    let state = f.rt.run_until_blocked(run).await.unwrap();
+    assert_timed_out(
+        &state,
+        &timeout_text(TimeoutType::WorkflowChain, "capped_looper"),
+    );
+    assert_eq!(f.state(run), "TIMED_OUT");
+    assert_eq!(f.state(origin), "CONTINUED_AS_NEW");
+    assert_eq!(spy.chain_count_for("capped_looper"), 1);
+    assert_eq!(spy.run_count_for("capped_looper"), 0);
+    assert_replays(&info, f.rt.load_history(origin).unwrap()).await;
+    assert_replays(&info, f.rt.load_history(run).unwrap()).await;
+}
+
+/// A signal at the chain deadline finds the run timed out. The seal that
+/// the signal makes is a chain timeout too.
+#[tokio::test]
+async fn a_signal_after_the_chain_deadline_finds_the_run_timed_out() {
+    let mut f = Fixture::new();
+    let spy = f.spy();
+    let exec = f.start_blocked("chained", json!(0)).await;
+
+    f.set_ms(T0 + 7 * DAY);
+    let refused = f.rt.send_signal(exec, "go", json!(null));
+    assert!(
+        matches!(
+            refused,
+            Err(SqliteError::WorkflowNotRunning { ref state, .. }) if state == "TIMED_OUT"
+        ),
+        "{refused:?}"
+    );
+    let history = f.rt.load_history(exec).unwrap();
+    assert_eq!(timed_out_at(&history).0, T0 + 7 * DAY);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert_timed_out(&state, &timeout_text(TimeoutType::WorkflowChain, "chained"));
+    assert_eq!(spy.chain_count_for("chained"), 1);
+    assert_replays(&chained_info(), history).await;
+}
+
+/// A signal-with-start after the chain deadline ends the overdue run as a
+/// chain timeout and starts a new chain. The replace then seals the prior,
+/// as it seals any terminal prior on this backend.
+#[tokio::test]
+async fn signal_with_start_replaces_a_run_past_its_chain_deadline() {
+    let mut f = Fixture::new();
+    let old =
+        f.rt.start_workflow_with_id("chained", "sws-over", json!(0))
+            .unwrap();
+    f.rt.run_until_blocked(old).await.unwrap();
+
+    f.set_ms(T0 + 7 * DAY);
+    let outcome =
+        f.rt.signal_with_start(SignalWithStart {
+            workflow_name: "chained",
+            workflow_id: "sws-over",
+            input: json!(1),
+            reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+            signal_name: "go",
+            signal_payload: json!(null),
+            idempotency_key: None,
+            tenant: None,
+        })
+        .unwrap();
+    assert_ne!(outcome.exec_id, old);
+    assert!(outcome.started_fresh && outcome.signal_delivered);
+    assert_eq!(
+        f.error(old),
+        Some(timeout_text(TimeoutType::WorkflowChain, "chained"))
+    );
+    let history = f.rt.load_history(old).unwrap();
+    assert_eq!(timed_out_at(&history).0, T0 + 7 * DAY);
+    assert_replays(&chained_info(), history).await;
+    assert_eq!(f.chain(outcome.exec_id).deadline_at, Some(T0 + 14 * DAY));
+    let state = f.rt.run_until_blocked(outcome.exec_id).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+}
+
+/// A workflow retry carries the chain deadline verbatim. A chain deadline
+/// that passes in the retry backoff ends the retry at that deadline, as the
+/// Postgres scan does. The retry does not wait for its backoff.
+#[tokio::test]
+async fn a_chain_deadline_in_a_retry_backoff_ends_the_retry() {
+    let mut f = Fixture::with_ceilings(chain_ceiling(30_000));
+    let spy = f.spy();
+    let exec = f.start_blocked("flaky_waiter", json!(0)).await;
+    f.set_ms(T0 + 1_000);
+    let failed = f.finish(exec).await;
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
+    let retry = f.linked("retry_of_exec_id", exec);
+    assert_eq!(f.column(retry, "start_at"), Some(T0 + 1_000 + MINUTE));
+    assert_eq!(f.chain(retry).deadline_at, Some(T0 + 30_000));
+
+    f.set_ms(T0 + 30_000);
+    let state = f.rt.run_until_blocked(retry).await.unwrap();
+    assert_timed_out(
+        &state,
+        &timeout_text(TimeoutType::WorkflowChain, "flaky_waiter"),
+    );
+    let history = f.rt.load_history(retry).unwrap();
+    assert_eq!(timed_out_at(&history).0, T0 + 30_000);
+    assert_eq!(spy.chain_count_for("flaky_waiter"), 1);
+    let info = flaky_waiter_info();
+    assert_replays(&info, f.rt.load_history(exec).unwrap()).await;
+    assert_replays(&info, history).await;
+}
+
+/// An awaited child that passes its chain deadline fails its parent with
+/// the chain timeout text, as the Postgres scan wakes the parent.
+#[tokio::test]
+async fn an_awaited_child_chain_timeout_fails_the_parent_with_its_text() {
+    let mut f = Fixture::new();
+    let parent = f.start_blocked("awaits_child", json!("chained")).await;
+    f.rt.run_until_idle().await.unwrap();
+    let child = f.linked("parent_exec_id", parent);
+    assert_eq!(f.chain(child).deadline_at, Some(T0 + 7 * DAY));
+
+    f.set_ms(T0 + 7 * DAY);
+    f.rt.run_until_idle().await.unwrap();
+    let expected = timeout_text(TimeoutType::WorkflowChain, "chained");
+    assert_eq!(f.state(child), "TIMED_OUT");
+    let parent_history = f.rt.load_history(parent).unwrap();
+    assert!(
+        parent_history.iter().any(|e| matches!(
+            e,
+            WorkflowEvent::ChildWorkflowFailed { error, .. } if *error == expected
+        )),
+        "the parent must see the chain timeout text:\n{parent_history:?}"
+    );
+    assert_replays(&chained_info(), f.rt.load_history(child).unwrap()).await;
+    assert_replays(&awaits_child_info(), parent_history).await;
 }

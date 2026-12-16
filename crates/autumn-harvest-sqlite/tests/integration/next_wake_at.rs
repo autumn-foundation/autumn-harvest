@@ -72,6 +72,13 @@ async fn bounded(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Waits for `go` with a 45-second chain cap and no run timeout.
+#[workflow(chain_execution_timeout = "45s")]
+async fn chain_bound(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Waits for `go` with a two-hour SLA.
 #[workflow(sla = "2h")]
 async fn sla_bound(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
@@ -90,6 +97,7 @@ fn runtime_at(path: &std::path::Path, clock: &Arc<AtomicI64>) -> SqliteRuntime {
     rt.register_workflow(&bounded_info());
     rt.register_workflow(&flaky_run_info());
     rt.register_workflow(&sla_bound_info());
+    rt.register_workflow(&chain_bound_info());
     rt.register_activity(&always_fails_info());
     rt
 }
@@ -214,6 +222,27 @@ async fn an_execution_timeout_is_a_deadline() {
     clock.store(T0 + 30 * SECOND, Ordering::SeqCst);
     rt.poll_once().await.unwrap();
     assert_eq!(rt.next_wake_at().unwrap(), None, "the run timed out");
+}
+
+/// A chain deadline is a deadline. A closed fleet tenant opens at it, and
+/// the drive at that time ends the run.
+#[tokio::test]
+async fn a_chain_deadline_is_a_deadline() {
+    let (_dir, clock, mut rt) = fixture();
+    let exec = rt.start_workflow("chain_bound", json!(0)).unwrap();
+    rt.poll_once().await.unwrap();
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 45 * SECOND));
+
+    clock.store(T0 + 45 * SECOND, Ordering::SeqCst);
+    rt.poll_once().await.unwrap();
+    assert!(
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::WorkflowExecutionTimedOut { .. })),
+        "the run timed out at its chain deadline"
+    );
+    assert_eq!(rt.next_wake_at().unwrap(), None);
 }
 
 /// An SLA that has not breached is a deadline. A run breaches strictly

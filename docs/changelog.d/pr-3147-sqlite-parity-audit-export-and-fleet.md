@@ -212,14 +212,26 @@ carries them by the Postgres rules. A retry and a continue-as-new keep the
 chain, across types too. A reset and a fork count it again from their own
 start. A rerun applies the ceilings again. `SqliteRuntime::set_run_ceilings`
 takes the `max_workflow_execution_timeout` and `max_workflow_chain_timeout`
-of the builder, and the plugin passes them to each file. No SQLite run ends
-at its chain deadline yet. **Behaviour change:** a detached SQLite child no
+of the builder, and the plugin passes them to each file. **Behaviour change:** a detached SQLite child no
 longer takes the run timeout of its type, as on Postgres. A detached child
 that timed out before now runs with no run deadline. The core adds
 `child_chain_timeout`, the builder getters of both ceilings and
 `validate_workflow_durations`, and moves the timeout rules to the ungated
 module `timeout_rules`. Tests: `chain_timeout` in the SQLite suite and
 `an_out_of_range_chain_timeout_fails_the_build` in `sqlite_plugin`.
+
+**SQLite ends a run at its chain deadline.** A SQLite drive at or past the
+chain deadline now ends the run `TIMED_OUT` with the Postgres error
+`timeout: WorkflowChain for <name>`. When both deadlines have passed, the
+chain wins, as in the Postgres scan. A signal, an update, a cancel and a
+start that meet an overdue run check the chain deadline too. A chain
+deadline that passes in a retry backoff ends the retry at once. The wake
+read reports the chain deadline, so a closed fleet tenant opens at it, and
+a run past it leaves the active run count of its schedule. SQLite now
+records `harvest.workflow.timeout` and `harvest.workflow.chain_timeout`.
+The runtime parity guard drops `WorkflowInfo.chain_execution_timeout`.
+Tests: the enforcement tests of `chain_timeout` and
+`a_chain_deadline_is_a_deadline` in the SQLite suite.
 
 **A slot fleet refuses a cross-type continuation into a key of another
 file.** In slot mode a run that continues as another type stays in its own

@@ -628,8 +628,8 @@ flowchart LR
   and `max_workflow_chain_timeout` of its builder to each file, as the
   Postgres plugin passes them to its worker. `HarvestPlugin` has no setter
   for them on either backend, so both stay unset. The build refuses a
-  workflow duration past the Postgres range, as `try_build` does. Each run
-  stores its chain deadline, but no run ends at it yet.
+  workflow duration past the Postgres range, as `try_build` does. A run
+  ends `TIMED_OUT` at its chain deadline, as on Postgres.
 
 ## App state in activities
 
@@ -1004,8 +1004,12 @@ steps. One file is one shard, so each body names shard `0`.
   with. The payload caps and the usage limits come from the builder, as on
   Postgres. `tls` carries the policy of the process, its counters and the
   stored row, as on Postgres. `tls.stored` is `null` until an operator
-  stores a policy. This backend enforces no payload cap and offloads no
-  payload by size, so those fields report the configuration only.
+  stores a policy. The runtime does not apply the payload caps of the
+  builder. It enforces the engine defaults: 2 MiB for a workflow input, a
+  memo, an activity input and an activity result, and 256 KiB for a signal
+  payload. A workflow or activity type that declares a larger cap raises its
+  own cap. The runtime offloads no payload by size. So the cap and offload
+  fields report the configuration of the builder, not the limits that apply.
 - `GET /admin/overrides` lists the schedule overrides. This backend has no
   run default or activity default override, so those lists are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,

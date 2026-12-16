@@ -12,7 +12,7 @@
 //!   running run;
 //! - the start or close deadline of a parked activity task;
 //! - the close deadline of an activity task that an operator hold covers;
-//! - the deadline of a running run;
+//! - the deadline and the chain deadline of a running run;
 //! - the SLA deadline of a running run that has not breached. A run breaches
 //!   strictly after its deadline, so it is due one millisecond later;
 //! - the end of the pause ceiling of a paused run;
@@ -70,7 +70,8 @@ use crate::error::SqliteResult;
 const NEXT_WAKE_AT_SQL: &str = concat!(
     "\
 WITH running AS MATERIALIZED (
-    SELECT exec_id, deadline_at, start_at, local_retry_at, sla_deadline_at, sla_breached
+    SELECT exec_id, deadline_at, chain_deadline_at, start_at, local_retry_at, sla_deadline_at,
+           sla_breached
       FROM harvest_executions
      WHERE cast(state as blob) = cast('RUNNING' as blob)
 )
@@ -91,6 +92,8 @@ SELECT MIN(at) FROM (
      WHERE k.state = 'PENDING'
     UNION ALL
     SELECT deadline_at FROM running
+    UNION ALL
+    SELECT chain_deadline_at FROM running
     UNION ALL
     SELECT MIN(sla_deadline_at, 9223372036854775806) + 1 FROM running WHERE sla_breached = 0
     UNION ALL
