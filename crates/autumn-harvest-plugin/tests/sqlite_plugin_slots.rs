@@ -1583,6 +1583,15 @@ async fn a_dag_run_lands_on_its_dag_home_slot() {
         assert_eq!(status, 201, "{body}");
         let exec = body["execution_id"].as_str().unwrap().to_owned();
         assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), home);
+        // The DAG keeps the default `max_active_runs` of 1. Each backend
+        // refuses a trigger with 409 while a run is active. So the next
+        // trigger waits for this run to complete.
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
         execs.push(exec);
     }
     let mut stored = runs_in(&host.slot_file(home), "slot_dag");
@@ -1590,14 +1599,6 @@ async fn a_dag_run_lands_on_its_dag_home_slot() {
     let mut expected = execs.clone();
     expected.sort();
     assert_eq!(stored, expected, "the home slot holds every run");
-    for exec in &execs {
-        wait_for(
-            &host.client,
-            &format!("/harvest/workflows/{exec}"),
-            |body| body["execution"]["state"] == "COMPLETED",
-        )
-        .await;
-    }
     let runs: Value = host
         .client
         .get("/harvest/dags/slot_dag/runs")
