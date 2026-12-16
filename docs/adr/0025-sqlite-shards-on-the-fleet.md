@@ -38,7 +38,9 @@ slice keeps this record true.
    ownership. So the shard owner is the fleet slot owner, and the shard
    epoch is the fleet epoch.
 2. **The slot set is `k * 16384 / n`.** A `ShardId` equals its slot.
-   Placement uses the Postgres rules through one backend-neutral module.
+   Placement uses the Postgres rules through the backend-neutral module
+   `autumn_harvest::shard_rules`. Its `fleet_slot_shards` gives the slot
+   set, and its `plan_start_shard` chooses the shard of each start.
    `UNENCODED` names the control file. A tenant file mints its routing
    slot.
 3. **Each file stamps its slot, and its key name in tenant mode.** An open
@@ -163,6 +165,9 @@ slice keeps this record true.
   `crates/autumn-harvest-plugin/tests/sqlite_plugin_fleet.rs`.
 - The writer census: `every_writer_connection_installs_the_fence` in
   `crates/autumn-harvest-sqlite/src/fence.rs`.
+- The shared shard rules: `crates/autumn-harvest/src/shard_rules/tests.rs`.
+  It checks the start shard choice against the body of the Postgres start
+  handler.
 - The later decisions add their test files as they land: the relay, the
   inbox, the process election, the remote decisions and the multi-host
   takeover.
