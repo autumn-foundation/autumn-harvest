@@ -46,6 +46,11 @@ pub struct SqliteRerunRequest {
     pub input_override: Option<Value>,
     /// The business key of the new run. `None` reuses the key of the source.
     pub workflow_id_override: Option<String>,
+    /// The refusal of the override key that a check of the other files of a
+    /// fleet found. The rerun raises it after the checks of its source,
+    /// where Postgres runs its fan-out over the other shards. `None` when the
+    /// key is free in the other files, or when no other file exists.
+    pub other_files_refusal: Option<String>,
 }
 
 /// The refusal of a source that cannot rerun, in the Postgres order: the
@@ -159,6 +164,7 @@ impl SqliteRuntime {
         let SqliteRerunRequest {
             input_override,
             workflow_id_override,
+            other_files_refusal,
         } = request;
         // The clone and the checks below recurse over the input. So a deep
         // override is refused first, and it drops without recursion.
@@ -194,6 +200,11 @@ impl SqliteRuntime {
             return Err(SqliteError::Rerun(refusal));
         }
         let target = workflow_id_override.unwrap_or_else(|| source.workflow_id.clone());
+        if target != source.workflow_id
+            && let Some(refusal) = other_files_refusal
+        {
+            return Err(SqliteError::Rerun(refusal));
+        }
         let (policy, will_seal) = reuse_of(&tx, exec, &source, &target)?;
         if will_seal && let Some(refusal) = schedule_refusal(exec, &source) {
             return Err(SqliteError::Rerun(refusal));

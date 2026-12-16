@@ -423,12 +423,9 @@ pub async fn rerun_workflow_execution_with_codecs(
                         crate::external_target_location::CrossShardOccupancy::Occupied {
                             shard,
                         } => {
-                            return Err(HarvestError::Config(format!(
-                                "workflow_id override '{target_wf_id}' is already held by a \
-                                 live run on shard {shard}; re-run without an override, or \
-                                 start a fresh execution directly under the target \
-                                 workflow_id"
-                            )));
+                            return Err(HarvestError::Config(
+                                crate::rerun_plan::override_held_refusal(target_wf_id, shard),
+                            ));
                         }
                         crate::external_target_location::CrossShardOccupancy::Indeterminate {
                             uninspected,
@@ -438,12 +435,13 @@ pub async fn rerun_workflow_execution_with_codecs(
                                 .map(|u| format!("shard {} ({})", u.shard, u.reason))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            return Err(HarvestError::Config(format!(
-                                "workflow_id override '{target_wf_id}' routes to shard \
-                                 {expected}, but the fan-out could not check every expected \
-                                 shard for a live run of the key: {uninspected}. Refusing to \
-                                 risk two live runs sharing one business key — retry the re-run"
-                            )));
+                            return Err(HarvestError::Config(
+                                crate::rerun_plan::override_unchecked_refusal(
+                                    target_wf_id,
+                                    expected,
+                                    &uninspected,
+                                ),
+                            ));
                         }
                     }
                 }

@@ -176,3 +176,17 @@ write grants on `harvest_tls_policy`. A bad body and a blank actor answer
 `tls_policy_parity` in the SQLite plugin suite, and
 `a_failed_success_audit_leaves_no_stored_change` and
 `a_blank_actor_is_an_audited_400` in `tls_policy_integration`.
+
+**A caller-chosen fork or rerun key is checked in every slot file.** In
+slot mode, a fork or a rerun with a `workflow_id` read only the file of its
+source. So a second live run of one key could start in another slot file.
+Now the route reads each other slot file, as Postgres reads each other
+shard. The runtime raises that refusal after its own checks, in the
+Postgres order, and with the Postgres text. A slot file that cannot be read
+refuses the request with `409`. The fork refusal text moves to the core
+function `unchecked_key_refusal`, and the rerun texts to `rerun_plan`, so
+both backends share them. Tests:
+`a_caller_key_held_in_another_slot_refuses_a_fork_and_a_rerun` in
+`sqlite_plugin_slots`, and `a_fleet_refusal_binds_a_caller_key_only` and
+`a_fleet_refusal_binds_a_new_key_after_the_source_checks` in the SQLite
+suite.

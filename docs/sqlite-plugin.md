@@ -501,6 +501,12 @@ Slot files have no replica. With ownership on, the boot logs a warning. A
 host that takes over a range starts from its own copy of each slot file, or
 from none. Postgres loses no acknowledged write in a takeover.
 
+A fork or a rerun with a caller-chosen `workflow_id` reads every other slot
+file for a live run of that key, as Postgres reads every other shard. A slot
+file of another host cannot be read. So with ownership on, such a request
+answers `409` and names the slots that it could not check. Leave out
+`workflow_id`, and the fork derives a key that no other run holds.
+
 ### The layout row
 
 The first boot in slot mode or tenant mode writes the table

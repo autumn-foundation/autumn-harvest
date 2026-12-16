@@ -354,6 +354,25 @@ pub fn derived_workflow_id(
     Ok(workflow_id)
 }
 
+/// The refusal of a caller-chosen fork key that the fan-out could not
+/// check on each shard.
+///
+/// The key routes to `expected`. `shards` names the shards or files that
+/// the fan-out could not read. A fork must not risk two runs of one key.
+#[must_use]
+pub fn unchecked_key_refusal(
+    workflow_id: &str,
+    expected: ShardId,
+    shards: &str,
+) -> WorkflowForkError {
+    WorkflowForkError::ShardRefused {
+        message: format!(
+            "workflow id '{workflow_id}' routes to shard {expected}, but these shards \
+             could not be checked for a run of the key: {shards}"
+        ),
+    }
+}
+
 /// Refuse an explicit blank workflow id.
 ///
 /// The start and rerun routes refuse an empty id too (issue #1353). The by-id

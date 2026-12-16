@@ -433,12 +433,11 @@ async fn check_shards(
                 .map(|u| format!("shard {} ({})", u.shard, u.reason))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(WorkflowForkError::ShardRefused {
-                message: format!(
-                    "workflow id '{workflow_id}' routes to shard {expected}, but these shards \
-                     could not be checked for a run of the key: {shards}"
-                ),
-            })
+            Err(crate::fork_plan::unchecked_key_refusal(
+                workflow_id,
+                expected,
+                &shards,
+            ))
         }
     }
 }
