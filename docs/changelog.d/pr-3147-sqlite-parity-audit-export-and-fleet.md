@@ -106,3 +106,22 @@ Postgres process router, so a non-default child placement keeps its
 `Config` refusal and writes nothing. Each new history replays with
 `ReplaySucceeded`. Tests: `shard_identity` in the SQLite suite and
 `shard_identity_parity` in `sqlite_plugin`.
+
+**Slot mode spreads one app over many Harvest files (issue #2949).**
+`HarvestPlugin::sqlite_slots(n)` or `[harvest.sqlite.slots] shard_count`
+builds a named fleet, `harvest`, with one Harvest file for each slot of
+`fleet_slot_shards(n)`. Each slot file claims its slot and opens behind the
+write fence. With `[database.fleet.ownership]`, the slot fleet joins the
+slot ownership of the app, and a slot of another host answers `421`. A
+start on `POST /workflows/{name}/start` takes its slot from
+`plan_start_shard`. An exec id routes to its slot file, and `UNENCODED`
+routes to the control file. A by-id lookup reads the hash slot first, then
+each file. It answers `503`, never a false `404`, when it finds no live run
+and a slot could not be read. A read never creates a slot file. The other
+routes stay on the control file. Slot files have no replica. The control
+database now has a `harvest_fleet_layout` row. A boot that changes the
+mode or narrows the shard count fails. The build refuses `sqlite_slots`
+with `sqlite_per_tenant()`, and split and external mode refuse it. A tenant
+file now claims its routing slot and key name, so tenant runs mint ids on
+their slot. Tests: `sqlite_plugin_slots`, and two new tests in
+`sqlite_plugin_fleet`.

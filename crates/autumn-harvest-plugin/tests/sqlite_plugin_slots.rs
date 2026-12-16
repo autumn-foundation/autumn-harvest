@@ -203,7 +203,7 @@ fn id_on(shard_count: u32, workflow_name: &str, slot: ShardId, prefix: &str) -> 
         .expect("an id on the slot")
 }
 
-fn slot(raw: i32) -> ShardId {
+const fn slot(raw: i32) -> ShardId {
     ShardId::new(raw)
 }
 
@@ -331,7 +331,10 @@ async fn an_exec_id_routes_to_its_slot_file_without_a_scan() {
     let other = id_on(4, "slot_flow", slot(4096), "other");
     start(&host.client, "slot_flow", &other, json!(true)).await;
     host.close_open().await;
-    assert!(host.harvest().database_fleet().open_keys().is_empty());
+    assert_eq!(
+        host.harvest().database_fleet().open_keys(),
+        Vec::<FleetDbKey>::new()
+    );
 
     assert_eq!(state_of(&host.client, &exec).await, "RUNNING");
     let signal = host
@@ -710,7 +713,7 @@ async fn a_closed_slot_wakes_for_its_timer() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     host.close_open().await;
-    assert!(host.harvest().open_tenants().is_empty());
+    assert_eq!(host.harvest().open_tenants(), Vec::<FleetDbKey>::new());
 
     // The test reads the file read only, so no read opens the slot.
     let file = host.slot_file(target);

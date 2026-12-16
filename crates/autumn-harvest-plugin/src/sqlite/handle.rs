@@ -1038,6 +1038,52 @@ impl HarvestSqlite {
         .await
     }
 
+    /// The run of a by-id route in this file, as a candidate of a fan-out
+    /// over many files. `None` when the file holds no run of the key.
+    ///
+    /// It picks the run as [`resolve_by_id`](Self::resolve_by_id) does. The
+    /// fan-out then ranks the candidates of every file with
+    /// `select_resolved_run`, as the Postgres fan-out ranks its shards.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub(crate) async fn resolved_run(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> Result<Option<autumn_harvest::shard_rules::ResolvedRun>, HarvestSqliteError> {
+        let (workflow_name, workflow_id) = (workflow_name.to_owned(), workflow_id.to_owned());
+        self.read(move |reader| {
+            let key = ExecutionFilter::new()
+                .workflow_name(workflow_name)
+                .workflow_id(workflow_id)
+                .limit(1);
+            for filter in [key.clone().state("RUNNING").state("PAUSED"), key] {
+                let page = reader.list_executions(&filter)?;
+                let Some(run) = page.executions.into_iter().next() else {
+                    continue;
+                };
+                let (Some(exec_id), Some(state), Some(started_at)) = (
+                    run.execution_id(),
+                    run.state.into_value(),
+                    run.started_at.into_value(),
+                ) else {
+                    return Err(SqliteError::Corrupt(
+                        "a run row of the by-id key is unreadable".to_owned(),
+                    ));
+                };
+                return Ok(Some(autumn_harvest::shard_rules::ResolvedRun {
+                    exec_id,
+                    state,
+                    started_at,
+                }));
+            }
+            Ok(None)
+        })
+        .await
+    }
+
     /// Check that the Harvest file answers a read.
     ///
     /// The check opens its own read-only connection. A busy shared reader,

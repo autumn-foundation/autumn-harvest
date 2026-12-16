@@ -2595,9 +2595,9 @@ let mut rt = SqliteRuntime::open_fenced(&path, Arc::new(Lease(true.into())))?;
 - `admits()` runs inside the `SQLite` call of the commit. It must read memory
   only, and it must not send SQL.
 
-The SQLite plugin opens each tenant Harvest file behind the fleet ownership.
-A commit lands while the host holds the slot at the epoch of the open, and
-while the fleet does not close the tenant. A fenced tenant answers `421`, as
+The SQLite plugin opens each tenant Harvest file and each slot Harvest file
+behind the fleet ownership. A commit lands while the host holds the slot at
+the epoch of the open, and while the fleet does not close the tenant. A fenced tenant answers `421`, as
 the fleet does for a slot that another host owns. Its driver stops, and the
 plugin closes the tenant. The next open needs a held epoch.
 
@@ -2606,6 +2606,19 @@ the new owner restores the last shipped generation. Postgres loses none.
 Without a tenant replica, the new owner starts from its own copy of each
 file, or from none. The plugin warns at boot when ownership is on and the
 tenant Harvest files have no replica.
+
+Each fleet file is one shard. `SqliteRuntime::claim_shard(shard, key)`
+stamps the slot of the file, and its key name, once. A claim with another
+stamp fails with `SqliteError::ShardMismatch`, so a file that moves to
+another key never opens. A claimed file mints each exec id on its slot. A
+file with no claim, such as the control file, mints each exec id with no
+shard. The plugin claims the routing slot of each tenant file. In slot mode
+(`HarvestPlugin::sqlite_slots`) it claims the slot of each slot file. A
+start then picks its slot with the Postgres shard rules. See
+[Slot mode](sqlite-plugin.md#slot-mode).
+
+Slot files have no replica. A takeover of a slot range starts from the
+local copy of each slot file, or from none.
 
 ---
 
@@ -2677,6 +2690,10 @@ implementation does not ship. The silent gaps follow the list.
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
+  Slot mode places each start of `POST /workflows/{name}/start` on a slot
+  file. It routes an exec id and a by-id lookup to their file. A list, a search, a batch,
+  a schedule and the other start routes still use the control file only.
+  Slot files have no replica.
 
 The silent gaps have issues too. An activity's `default_queue` routing
 (#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is

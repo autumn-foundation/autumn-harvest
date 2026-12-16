@@ -215,12 +215,15 @@ impl HarvestPlugin {
         app: AppBuilder,
         mode: HarvestMode,
     ) -> AppBuilder {
-        let configured = crate::config::HarvestSqliteConfig::load()
-            .unwrap_or_else(|error| panic!("cannot load the Harvest SQLite configuration: {error}"))
-            .path;
-        if let Some(message) =
-            crate::sqlite::split_refusal(mode, self.sqlite_per_tenant, configured.as_deref())
-        {
+        let configured = crate::config::HarvestSqliteConfig::load().unwrap_or_else(|error| {
+            panic!("cannot load the Harvest SQLite configuration: {error}")
+        });
+        let set = crate::sqlite::SplitSettings {
+            per_tenant: self.sqlite_per_tenant,
+            slots: self.sqlite_slots.is_some() || configured.slots.shard_count.is_some(),
+            configured_path: configured.path.as_deref(),
+        };
+        if let Some(message) = crate::sqlite::split_refusal(mode, &set) {
             panic!("{message}");
         }
         if let Some(path) = self.sqlite_path.take() {

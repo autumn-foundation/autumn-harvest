@@ -195,7 +195,12 @@ async fn tenant_scope(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
-    let Some(fleet) = state.fleet.get() else {
+    // Slot mode keeps no file per tenant, so it has no tenant route.
+    let Some(fleet) = state
+        .fleet
+        .get()
+        .filter(|fleet| fleet.slot_placement().is_none())
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -221,11 +226,21 @@ async fn tenant_scope(
 /// verified tenant keep the control file. The binding layer runs first, so a
 /// verified tenant here has passed it. A tenant with no file is a `404`,
 /// because the API never creates a tenant.
+///
+/// In slot mode the layer routes each request to its slot file instead. See
+/// [`slot_scope`].
 async fn verified_tenant_scope(
     State(state): State<ApiState>,
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
+    if let Some(fleet) = state
+        .fleet
+        .get()
+        .filter(|fleet| fleet.slot_placement().is_some())
+    {
+        return slot_scope(&state, fleet, request, next).await;
+    }
     let tenant = request
         .extensions()
         .get::<crate::tenant::VerifiedTenant>()
@@ -238,6 +253,96 @@ async fn verified_tenant_scope(
         return next.run(request).await;
     }
     match fleet.open_existing_for(&tenant).await {
+        Ok(handle) => TENANT.scope(handle, next.run(request)).await,
+        Err(error) => map_error(error).into_response(),
+    }
+}
+
+/// The largest start body that the slot route reads to find the workflow
+/// id. The start handler then applies its own body limit.
+const SLOT_START_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The one field of a start body that picks its slot.
+#[derive(Deserialize)]
+struct SqliteSlotStartProbe {
+    workflow_id: Option<String>,
+}
+
+/// Serve one request of slot mode on the file that holds its run. See
+/// [`super::slots`].
+///
+/// A route that names an exec id opens only the slot of that id, with a
+/// background open, so a read never creates a file. A start opens its
+/// router slot with a request open, which creates the file. A by-id route
+/// fans out over the files. Every other route reads the control file.
+async fn slot_scope(
+    state: &ApiState,
+    fleet: &HarvestFleet,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    use super::slots::{ByIdTarget, ExecTarget, SlotRoute};
+    let Some((router, slots)) = fleet.slot_placement() else {
+        return next.run(request).await;
+    };
+    let handle = match super::slots::route_of(request.method(), request.uri().path()) {
+        SlotRoute::Control => return next.run(request).await,
+        SlotRoute::Exec(exec) => match super::slots::exec_target(slots, exec) {
+            ExecTarget::Control => return next.run(request).await,
+            ExecTarget::Slot(key) => fleet.open_existing(&key).await,
+            ExecTarget::Unknown(shard) => {
+                return AutumnError::not_found_msg(format!(
+                    "workflow execution {exec} names shard {shard}, which holds no Harvest \
+                     file of this deployment"
+                ))
+                .into_response();
+            }
+        },
+        SlotRoute::Start(workflow_name) => {
+            // An unknown type or a DAG gets its refusal from the control
+            // file, so a refused start creates no slot file.
+            if !fleet.has_workflow(&workflow_name) {
+                return next.run(request).await;
+            }
+            let (parts, body) = request.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, SLOT_START_BODY_LIMIT).await else {
+                return AutumnError::bad_request_msg("the start body is too large")
+                    .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .into_response();
+            };
+            let workflow_id = serde_json::from_slice::<SqliteSlotStartProbe>(&bytes)
+                .ok()
+                .and_then(|probe| probe.workflow_id);
+            let request = axum::extract::Request::from_parts(parts, bytes.into());
+            // The handler answers an empty id with `400`.
+            if workflow_id.as_deref() == Some("") {
+                return next.run(request).await;
+            }
+            let shard = super::slots::start_slot(router, &workflow_name, workflow_id.as_deref());
+            let Some(key) = super::slots::key_of(slots, shard) else {
+                return next.run(request).await;
+            };
+            return match fleet.open(&key).await {
+                Ok(handle) => TENANT.scope(handle, next.run(request)).await,
+                Err(error) => map_error(error).into_response(),
+            };
+        }
+        SlotRoute::ById {
+            workflow_name,
+            workflow_id,
+        } => {
+            let control = match state.handle() {
+                Ok(control) => control,
+                Err(error) => return error.into_response(),
+            };
+            match super::slots::locate(fleet, &control, &workflow_name, &workflow_id).await {
+                Ok(ByIdTarget::Found(handle)) => Ok(handle),
+                Ok(ByIdTarget::Absent) => return next.run(request).await,
+                Err(error) => return error.into_response(),
+            }
+        }
+    };
+    match handle {
         Ok(handle) => TENANT.scope(handle, next.run(request)).await,
         Err(error) => map_error(error).into_response(),
     }

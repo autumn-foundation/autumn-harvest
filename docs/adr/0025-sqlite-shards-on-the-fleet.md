@@ -4,8 +4,11 @@
 
 Proposed. Issues #2949 and #2948, epic #2019. It replaces the shared-file
 draft of the earlier plan for issue #2948. The commit-hook fence of
-decision 4 is built. The later decisions land slice by slice, and each
-slice keeps this record true.
+decision 4 is built. Decisions 1, 2, 3 and 11 are built for tenant mode
+and slot mode. Slot mode routes the start route, an exec id and a by-id
+lookup. Other routes still read the control file, and slot files have no
+replica yet. The later decisions land slice by slice, and each slice keeps
+this record true.
 
 ## Context
 
@@ -171,6 +174,8 @@ slice keeps this record true.
 - The shared shard rules: `crates/autumn-harvest/src/shard_rules/tests.rs`.
   It checks the start shard choice against the body of the Postgres start
   handler.
+- Slot mode, its routes and the layout row:
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_slots.rs`.
 - The later decisions add their test files as they land: the relay, the
   inbox, the process election, the remote decisions and the multi-host
   takeover.

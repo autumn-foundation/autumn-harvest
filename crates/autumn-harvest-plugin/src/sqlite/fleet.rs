@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use autumn_harvest::shard::ShardRouter;
+use autumn_harvest::types::ShardId;
 use autumn_web::AppState;
 use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetLifecycle};
 use autumn_web::error::AutumnError;
@@ -166,9 +168,27 @@ enum TenantState {
     Running(HarvestSqlite),
 }
 
+/// How the files of a [`HarvestFleet`] split the runs.
+#[derive(Debug, Clone)]
+pub enum Placement {
+    /// One file for each database of the app fleet. The tenant of a run
+    /// picks its file.
+    Tenant,
+    /// One file for each slot of the named `harvest` fleet. The shard
+    /// router picks the slot of a run, as on Postgres.
+    Slot {
+        /// The router over `slots`. Each slot is a writable shard.
+        router: ShardRouter,
+        /// The slot set, in ascending order.
+        slots: Vec<ShardId>,
+    },
+}
+
 /// What every tenant driver shares.
 struct Shared {
     fleet: DatabaseFleet,
+    /// How the files split the runs.
+    placement: Placement,
     /// `None` once [`HarvestFleet::release`] ran. The registry holds a clone
     /// of `AppState`, which holds this fleet, so the release breaks a cycle.
     registry: Mutex<Option<Arc<Registry>>>,
@@ -222,10 +242,12 @@ impl HarvestFleet {
         tick: Duration,
         replicas: Option<Arc<Replicas>>,
         wakes: Option<Arc<WakeBook>>,
+        placement: Placement,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 fleet,
+                placement,
                 catalog: Arc::new(Catalog::of(&registry)),
                 registry: Mutex::new(Some(registry)),
                 tick,
@@ -438,6 +460,44 @@ impl HarvestFleet {
         &self.shared.fleet
     }
 
+    /// The router and the slot set in slot mode, else `None`.
+    pub(crate) fn slot_placement(&self) -> Option<(&ShardRouter, &[ShardId])> {
+        match &self.shared.placement {
+            Placement::Slot { router, slots } => Some((router, slots)),
+            Placement::Tenant => None,
+        }
+    }
+
+    /// Whether the definitions hold the workflow `name`.
+    pub(crate) fn has_workflow(&self, name: &str) -> bool {
+        self.shared
+            .catalog
+            .workflows
+            .iter()
+            .any(|workflow| workflow.name == name)
+    }
+
+    /// The Harvest of the database `key`, only when it exists. It uses a
+    /// background open, as [`open_existing_for`](Self::open_existing_for)
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// [`HarvestSqliteError::Fleet`] when the fleet refuses the open, such
+    /// as `NotFound` for a missing file or `NotOwner` for a slot of another
+    /// host. [`HarvestSqliteError::Tenant`] with no room or no driver.
+    pub(crate) async fn open_existing(
+        &self,
+        key: &FleetDbKey,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let Some(background) = self.shared.fleet.open_background(key).await? else {
+            return Err(HarvestSqliteError::Tenant(format!(
+                "the fleet has no room to open {key} now (max_open)"
+            )));
+        };
+        self.handle_for(background.db).await
+    }
+
     /// Whether `key` has a driver that runs or starts now.
     pub(crate) fn has_driver(&self, key: &FleetDbKey) -> bool {
         self.shared.lock().contains_key(key)
@@ -605,6 +665,13 @@ impl Shared {
             self.replicas.is_some(),
             Arc::clone(&fence) as Arc<dyn autumn_harvest_sqlite::fence::WriteFence>,
         )?;
+        // Each id that the file mints encodes its slot. A tenant file claims
+        // the routing slot of its tenant, which many tenants share. So the
+        // claim names the key too.
+        runtime.claim_shard(ShardId::new(i32::from(key.routing_slot())), &key.name())?;
+        if let Placement::Slot { router, .. } = &self.placement {
+            runtime.set_shard_router(Some(router.clone()));
+        }
         let export = tenant_export(&mut runtime, &registry, &key);
         // Each tenant file has its own retention status (issue #2471). The
         // control file sweeps the shared payload store for each tenant.
@@ -861,7 +928,15 @@ mod tests {
             .expect("fleet config");
         let fleet = DatabaseFleet::builder(config).build().expect("fleet");
         let registry = Arc::new(Registry::empty());
-        HarvestFleet::new(fleet, registry, Duration::from_millis(250), None, None).shared
+        HarvestFleet::new(
+            fleet,
+            registry,
+            Duration::from_millis(250),
+            None,
+            None,
+            Placement::Tenant,
+        )
+        .shared
     }
 
     fn acme(shared: &Shared) -> FleetDbKey {
@@ -931,6 +1006,7 @@ mod tests {
             Duration::from_millis(250),
             None,
             None,
+            Placement::Tenant,
         );
         harvest.install().await;
         assert_eq!(Arc::strong_count(&registry), 2);

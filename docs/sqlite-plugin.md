@@ -124,8 +124,8 @@ not `HarvestSqlite`.
   no `AppDbPool`. An activity reads the SQLite app pool through
   `ctx.state::<AppState>()`. The SQLite outbox runs in embedded mode only
   ([#2470](https://github.com/autumn-foundation/autumn-harvest/issues/2470)).
-- **Loud conflicts.** `harvest.sqlite.path` and `sqlite_per_tenant()` have
-  no effect in this mode, so the build refuses them.
+- **Loud conflicts.** `harvest.sqlite.path`, `sqlite_per_tenant()` and
+  `sqlite_slots` have no effect in this mode, so the build refuses them.
   `HarvestPlugin::sqlite_path` is a default for embedded mode. It only logs
   a warning.
 
@@ -176,6 +176,9 @@ sequenceDiagram
 - **The tenant key.** `HarvestTenant::current()` gives the fleet database
   key (a tenant or a slot) inside an activity that a tenant driver runs. It is `None` on the control
   driver, and on a task that an activity spawns.
+- **Each tenant file names its shard.** A tenant file stamps its routing
+  slot and its key name at its first open. It mints each exec id on that
+  slot. A file with the stamp of another key fails its open.
 - **A delete erases.** A fleet delete removes the tenant's Harvest file and
   its `-wal`, `-shm` and `-journal` sidecars. The `.lock` file stays.
 - **No fleet, no boot.** The boot fails when the app has no
@@ -413,6 +416,93 @@ sequenceDiagram
 `HarvestFleet::tick_replicas()` ships once, for tests. It blocks, so call
 it on a blocking thread. `HarvestPlugin::sqlite_tenant_replica` needs
 `sqlite_per_tenant()`.
+
+## Slot mode
+
+`sqlite_slots(n)` spreads the runs of one app over `n` Harvest files. Each
+file is one shard, as a Postgres shard is. The files belong to a named
+fleet, `harvest`, that the plugin builds beside the control file. The app
+needs no `[database.fleet]` of its own.
+
+```rust,ignore
+HarvestPlugin::new()
+    .workflows(workflows![process_order])
+    .activities(activities![charge_card])
+    .sqlite_slots(16)
+    .api("/harvest")
+```
+
+```toml
+[harvest.sqlite.slots]
+shard_count = 16                       # a power of two from 1 to 16384
+root = "/var/lib/app/harvest-slots"    # default: beside the control file
+max_open = 64                          # the most slot files open at one time
+idle_close_secs = 300                  # 0 keeps a slot file open
+```
+
+The section wins over the code. Without `root`, `app.harvest.db` gives the
+directory `app.harvest-slots`.
+
+- **The slot set is evenly spaced.** A shard count `n` gives the slots
+  `k * 16384 / n`. A `ShardId` equals its slot. A doubling keeps every
+  old slot, so a deployment can widen its count.
+- **A start picks its slot as Postgres does.**
+  `POST {api}/workflows/{name}/start` hashes the workflow name and the
+  workflow id with the Postgres shard rules. The slot file opens, and the
+  fleet creates it on its first start. A start with no workflow id, or of
+  a workflow that the plugin does not register, stays in the control file.
+- **Each exec id names its file.** A slot file stamps its slot once, and
+  mints each exec id on it. An id with no shard names the control file. A
+  route under `{api}/workflows/{exec_id}/..` reads that one file, with no
+  scan. An id on a slot outside the set is `404`.
+- **A by-id lookup reads the hash slot first.** A live run there answers.
+  Otherwise the lookup reads each slot file and the control file. A live
+  run wins, and the newest run answers next. When it finds no live run and
+  a slot file could not be read, it answers `503`, never a false `404`.
+- **A read never creates a slot file.** A route opens a slot as
+  background work. It never goes past `max_open` and never evicts a slot
+  that a request uses.
+- **The other routes read the control file.** A list, a search and a
+  batch see the runs of the control file only. App code that calls
+  `HarvestSqlite` runs in the control file too. `HarvestFleet` opens a slot
+  file by its `FleetDbKey`.
+- **No tenant routes.** `{api}/tenants/{key}/..` answers `404` in slot
+  mode. The run tenant of a verified caller is still stamped on each run,
+  and the row check stays.
+- **A closed slot wakes.** A slot file with a due timer, retry or schedule
+  slot writes a wake row on the control database, as a tenant file does.
+  See [Waking a closed tenant](#waking-a-closed-tenant).
+
+### Ownership
+
+When `[database.fleet.ownership]` is set, the slot fleet joins the slot
+ownership of the app. It has the owner, the ranges and the epoch of the app
+fleet. So a host drives only the slot files of its own ranges, and a slot of
+another host answers `421`. Each slot file opens behind the write fence of
+[the fleet file](sqlite-backend.md#the-write-fence-of-a-fleet-file).
+
+Slot files have no replica. With ownership on, the boot logs a warning. A
+host that takes over a range starts from its own copy of each slot file, or
+from none. Postgres loses no acknowledged write in a takeover.
+
+### The layout row
+
+The first boot in slot mode or tenant mode writes the table
+`harvest_fleet_layout` on the control database. It holds the mode and the
+shard count. A later boot compares its own layout with the row, before any
+Harvest file opens:
+
+| Change | Result |
+| --- | --- |
+| The same mode and count | the boot runs |
+| A larger shard count | the boot runs, and the row records the new count |
+| A smaller shard count | the boot fails: the files of the dropped slots would strand their runs |
+| Another mode, or no mode after a fleet mode | the boot fails |
+
+Slot mode needs a control database, for the layout row and the wake rows.
+The boot fails without one. The build refuses `sqlite_slots` together with
+`sqlite_per_tenant()`, because both modes write slot keys to one wake
+table.
 
 ## How it runs
 
@@ -1546,7 +1636,8 @@ no-op would let an app believe a protection or a feature is on.
 | --- | --- |
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
-| `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
+| `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
+| `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
 | `harvest.worker_enabled = false` | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
 
@@ -1588,6 +1679,9 @@ module covers MCP, webhooks and connectors, and runs only with those
 features. The
 fleet suite boots a tenant fleet. It covers each tenant's file and driver,
 the tenant routes, a close, a reopen and a delete.
+The slots suite, `sqlite_plugin_slots`, boots slot mode. It covers start
+placement, exec-id and by-id routing, `421`, `503`, the layout row and a
+wake.
 The agent suite runs the overlay read suite of the agent crate on the
 plugin, as a third backend. It covers ops, approvals and overlay reads
 through the handle.

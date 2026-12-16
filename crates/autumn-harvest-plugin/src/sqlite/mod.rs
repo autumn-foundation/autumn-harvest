@@ -49,6 +49,7 @@ mod fork_rerun;
 mod gates;
 mod handle;
 mod handlers;
+mod layout;
 mod ledger;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
@@ -67,6 +68,7 @@ mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
+mod slots;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
@@ -89,10 +91,12 @@ use tokio_util::sync::CancellationToken;
 pub use driver::{RoutedSignal, RoutedUpdate, SignalWithStartParams, StopAck};
 pub use fleet::{HarvestFleet, HarvestTenant, tenant_harvest_file};
 pub use handle::{HarvestSqlite, HarvestSqliteError};
+pub use layout::SCHEMA_SQL as FLEET_LAYOUT_SCHEMA_SQL;
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
 pub(crate) use run_tenants::RunTenants;
+pub use slots::SLOT_FLEET_NAME;
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
@@ -201,8 +205,13 @@ struct Slot {
     per_tenant: bool,
     /// Where the tenant Harvest files ship, when the app sets it in code.
     tenant_replica: Option<TenantReplica>,
-    /// The per-tenant Harvests. The shutdown hook releases them.
+    /// The slot count that the app set in code.
+    slots: Option<u32>,
+    /// The per-tenant Harvests, or the slot Harvests. The shutdown hook
+    /// releases them.
     fleet: Option<HarvestFleet>,
+    /// The loops of the slot fleet. The shutdown hook stops them.
+    fleet_loops: Option<slots::SlotLoops>,
     /// The outbox relay and its stop token (issue #2470).
     relay: Option<Relay>,
     /// The sweep that wakes closed tenants, and its stop token.
@@ -357,14 +366,18 @@ fn validate_config() {
         .unwrap_or_else(|error| panic!("cannot load the Harvest SQLite configuration: {error}"));
 }
 
-/// Fail the build on a refused option, or on a cost hold that names a
-/// local activity, as `try_build` does on Postgres.
+/// Fail the build on a refused option or on a refused pair of fleet modes.
+/// Also fail it on a cost hold that names a local activity, as `try_build`
+/// does on Postgres. Then fail it on a bad `[harvest.sqlite]`.
 fn refuse_build(
     refused: &[(&'static str, u32)],
     cost_deferral: &crate::cost::CostDeferral,
     builder: &HarvestBuilder,
+    per_tenant: bool,
+    slots: Option<u32>,
 ) {
-    if let Some(message) = refusal_message(refused) {
+    let modes = slots_refusal(per_tenant, slots);
+    if let Some(message) = refusal_message(refused).or(modes) {
         panic!("{message}");
     }
     if let Err(message) = cost_deferral.check(
@@ -377,6 +390,7 @@ fn refuse_build(
     if let Err(error) = builder.validate_audit_export() {
         panic!("{error}");
     }
+    validate_config();
 }
 
 /// Build the plugin on the SQLite backend.
@@ -396,7 +410,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         path: code_path,
         per_tenant,
         tenant_replica,
-        slots: _slots,
+        slots,
         auth,
         #[cfg(feature = "mcp")]
         mut mcp,
@@ -413,8 +427,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         refused,
     } = parts;
 
-    refuse_build(&refused, &cost_deferral, &builder);
-    validate_config();
+    refuse_build(&refused, &cost_deferral, &builder, per_tenant, slots);
 
     #[cfg(feature = "connectors")]
     crate::plugin::validate_connectors(&connectors, &builder);
@@ -447,13 +460,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
             .or(auth.roles),
         ..auth
     };
-    let handles = Handles::default();
-    // The tenant binding layer reads the run tenant from the file of the
-    // verified tenant (issue #1977).
-    api_state.install_sqlite_run_tenants(RunTenants::new(
-        Arc::clone(&handles.control),
-        Arc::clone(&handles.fleet),
-    ));
+    let handles = Handles::installed(&api_state);
 
     // The trigger routes are app-level routes, as on Postgres. Each one
     // reaches the handle through `api_state` (issue #2471).
@@ -485,6 +492,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         code_path,
         per_tenant,
         tenant_replica,
+        slots,
         #[cfg(feature = "connectors")]
         connectors,
         ..Slot::default()
@@ -570,7 +578,7 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump) = {
+    let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump, fleet_loops) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
             slot.driver.take(),
@@ -579,6 +587,7 @@ async fn stop(slot: &Mutex<Slot>) {
             slot.wake_sweep.take(),
             slot.ledger_pump.take(),
             slot.audit_pump.take(),
+            slot.fleet_loops.take(),
         )
     };
     // The exporter releases its claim, so the next start sends it at once.
@@ -614,6 +623,10 @@ async fn stop(slot: &Mutex<Slot>) {
         let flushing = fleet.clone();
         let _ = tokio::task::spawn_blocking(move || flushing.flush_replicas(within)).await;
         fleet.release();
+    }
+    // No app code closes the slot fleet, so its loops close each file here.
+    if let Some(loops) = fleet_loops {
+        loops.stop().await;
     }
     if let Some(driver) = driver {
         driver.shutdown().await;
@@ -773,22 +786,32 @@ pub(crate) const fn backend_for(mode: HarvestMode) -> Backend {
     }
 }
 
+/// The SQLite-only settings that split and external mode refuse.
+#[derive(Debug, Default)]
+pub(crate) struct SplitSettings<'a> {
+    /// `HarvestPlugin::sqlite_per_tenant`.
+    pub per_tenant: bool,
+    /// `HarvestPlugin::sqlite_slots` or `[harvest.sqlite.slots]`.
+    pub slots: bool,
+    /// `harvest.sqlite.path`.
+    pub configured_path: Option<&'a str>,
+}
+
 /// The refusal of a SQLite-only setting in split or external mode, or
 /// `None`.
 ///
 /// Neither setting has an effect on a Postgres Harvest database. A refusal
 /// keeps an operator from believing that the setting works.
-pub(crate) fn split_refusal(
-    mode: HarvestMode,
-    per_tenant: bool,
-    configured_path: Option<&str>,
-) -> Option<String> {
+pub(crate) fn split_refusal(mode: HarvestMode, settings: &SplitSettings<'_>) -> Option<String> {
     let mut set = Vec::new();
-    if configured_path.is_some() {
+    if settings.configured_path.is_some() {
         set.push("harvest.sqlite.path");
     }
-    if per_tenant {
+    if settings.per_tenant {
         set.push("HarvestPlugin::sqlite_per_tenant");
+    }
+    if settings.slots {
+        set.push("HarvestPlugin::sqlite_slots");
     }
     if set.is_empty() {
         return None;
@@ -801,9 +824,16 @@ pub(crate) fn split_refusal(
 }
 
 /// The refusal of slot mode together with `sqlite_per_tenant`, or `None`.
-#[allow(dead_code, reason = "a stub of a failing test")]
-pub(crate) const fn slots_refusal(_per_tenant: bool, _slots: Option<u32>) -> Option<String> {
-    None
+///
+/// Both modes write `slot:NNNNN` rows to the one wake table, and each
+/// would read the rows of the other as its own.
+pub(crate) fn slots_refusal(per_tenant: bool, slots: Option<u32>) -> Option<String> {
+    (per_tenant && slots.is_some()).then(|| {
+        "HarvestPlugin::sqlite_slots (or [harvest.sqlite.slots]) and \
+         HarvestPlugin::sqlite_per_tenant cannot run together: choose one file per slot or one \
+         file per tenant"
+            .to_owned()
+    })
 }
 
 /// Where the Harvest file goes (issue #2467).
@@ -877,8 +907,24 @@ fn sibling_harvest_file(app_file: &Path) -> PathBuf {
 struct Handles {
     /// The control Harvest.
     control: Arc<OnceLock<HarvestSqlite>>,
-    /// The per-tenant Harvests, when `sqlite_per_tenant` is on.
+    /// The per-tenant Harvests, when `sqlite_per_tenant` is on, or the slot
+    /// Harvests in slot mode.
     fleet: Arc<OnceLock<HarvestFleet>>,
+}
+
+impl Handles {
+    /// Empty handles, installed as the run tenant source of `api_state`.
+    ///
+    /// The tenant binding layer reads the run tenant from the file of the
+    /// verified tenant (issue #1977).
+    fn installed(api_state: &HarvestApiState) -> Self {
+        let handles = Self::default();
+        api_state.install_sqlite_run_tenants(RunTenants::new(
+            Arc::clone(&handles.control),
+            Arc::clone(&handles.fleet),
+        ));
+        handles
+    }
 }
 
 /// Log the Autumn role pin. The SQLite driver runs each queue anyway.
@@ -910,12 +956,17 @@ fn check_start_config(
     Ok(())
 }
 
-async fn start(
+/// Read the deployment settings into `api_state`, then load and check the
+/// runtime and SQLite configuration.
+///
+/// # Errors
+///
+/// Returns the error of a configuration that does not load or that the
+/// SQLite backend refuses.
+fn load_start_config(
     state: &AppState,
-    slot: &Arc<Mutex<Slot>>,
-    handles: &Handles,
     api_state: &HarvestApiState,
-) -> autumn_web::AutumnResult<()> {
+) -> autumn_web::AutumnResult<(HarvestRuntimeConfig, HarvestSqliteConfig)> {
     api_state.set_deployment_profile(state.profile().to_string());
     api_state.set_admin_auth_session_key(state.auth_session_key());
     warn_if_open(state.profile(), api_state);
@@ -927,14 +978,24 @@ async fn start(
     check_start_config(&runtime_config, state)?;
     let sqlite_config = HarvestSqliteConfig::load()
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
-    let app_config = state.config();
-    let (parts, code_path, per_tenant, tenant_replica) = {
+    Ok((runtime_config, sqlite_config))
+}
+
+async fn start(
+    state: &AppState,
+    slot: &Arc<Mutex<Slot>>,
+    handles: &Handles,
+    api_state: &HarvestApiState,
+) -> autumn_web::AutumnResult<()> {
+    let (runtime_config, sqlite_config) = load_start_config(state, api_state)?;
+    let (parts, code_path, per_tenant, tenant_replica, code_slots) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
             slot.parts.take(),
             slot.code_path.clone(),
             slot.per_tenant,
             slot.tenant_replica.take(),
+            slot.slots,
         )
     };
     let Some(mut parts) = parts else {
@@ -946,14 +1007,18 @@ async fn start(
     parts.worker_config.cost_hold = parts
         .cost_deferral
         .resolve(parts.worker_config.cost_hold.take(), state);
-    let fleet = tenant_fleet(state, per_tenant, tenant_replica.is_some())
-        .map_err(AutumnError::service_unavailable_msg)?;
     let path = resolve_path(
         sqlite_config.path.as_deref(),
         code_path.as_deref(),
-        app_config.database.effective_primary_url(),
+        state.config().database.effective_primary_url(),
     )
     .map_err(AutumnError::service_unavailable_msg)?;
+    let choice = FileChoice {
+        per_tenant,
+        replica_set: tenant_replica.is_some(),
+        slots: slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path),
+    };
+    let files = choose_files(state, choice).await?;
     let tick = Duration::from_millis(sqlite_config.tick_ms);
     let effective_config = Arc::new(parts.effective_config(tick));
     let audit = parts.audit_store();
@@ -979,7 +1044,7 @@ async fn start(
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
         metrics: parts.metrics,
-        payload_ref_scope: fleet.as_ref().map(|f| FleetRefScope::shared(&path, f)),
+        payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
@@ -1012,11 +1077,145 @@ async fn start(
     let _ = handles.control.set(handle);
     tracing::info!(path = %path.display(), "harvest is running on SQLite");
 
-    if let Some(fleet) = fleet {
-        let tenants = start_tenants(state, slot, fleet, registry, tick, tenant_replica).await?;
-        let _ = handles.fleet.set(tenants);
-    }
+    let spread = match files {
+        Files::Single => return Ok(()),
+        Files::Tenant(fleet) => {
+            start_tenants(state, slot, fleet, registry, tick, tenant_replica).await?
+        }
+        Files::Slots(fleet, placement) => {
+            start_slots(state, slot, fleet, placement, registry, tick).await?
+        }
+    };
+    let _ = handles.fleet.set(spread);
     Ok(())
+}
+
+/// What a boot asks for: one file, a file per tenant or a file per slot.
+struct FileChoice {
+    per_tenant: bool,
+    /// `HarvestPlugin::sqlite_tenant_replica` is set.
+    replica_set: bool,
+    slots: Option<slots::SlotSetup>,
+}
+
+/// The Harvest files of a boot, beside the control file.
+enum Files {
+    /// The control file only.
+    Single,
+    /// One file for each database of the app fleet.
+    Tenant(autumn_web::db::fleet::DatabaseFleet),
+    /// One file for each slot of the named slot fleet.
+    Slots(autumn_web::db::fleet::DatabaseFleet, fleet::Placement),
+}
+
+impl Files {
+    /// The fleet of the files, if the boot has one.
+    const fn fleet(&self) -> Option<&autumn_web::db::fleet::DatabaseFleet> {
+        match self {
+            Self::Single => None,
+            Self::Tenant(fleet) | Self::Slots(fleet, _) => Some(fleet),
+        }
+    }
+}
+
+/// Check `choice` and the layout row, then build the fleet of the files.
+///
+/// # Errors
+///
+/// Returns the refusal of slot mode beside `sqlite_per_tenant`, or of a
+/// layout change. Also returns the refusal of a tenant mode with no app
+/// fleet, or of a bad slot count.
+async fn choose_files(state: &AppState, choice: FileChoice) -> autumn_web::AutumnResult<Files> {
+    let shard_count = choice.slots.as_ref().map(|setup| setup.shard_count);
+    if let Some(message) = slots_refusal(choice.per_tenant, shard_count) {
+        return Err(AutumnError::service_unavailable_msg(message));
+    }
+    check_layout(state, choice.per_tenant, choice.slots.as_ref()).await?;
+    if let Some(setup) = &choice.slots {
+        let (fleet, placement) =
+            slots::build_fleet(setup).map_err(AutumnError::service_unavailable_msg)?;
+        return Ok(Files::Slots(fleet, placement));
+    }
+    Ok(tenant_fleet(state, choice.per_tenant, choice.replica_set)
+        .map_err(AutumnError::service_unavailable_msg)?
+        .map_or(Files::Single, Files::Tenant))
+}
+
+/// Check the layout of this boot against the row of the control database,
+/// before any Harvest file opens. See [`layout`].
+///
+/// An app with no control database has no row, so it checks nothing. Slot
+/// mode needs one: its wake rows and its layout row live there.
+///
+/// # Errors
+///
+/// Returns the refusal of a mode change or of a narrowed shard count.
+async fn check_layout(
+    state: &AppState,
+    per_tenant: bool,
+    slots: Option<&slots::SlotSetup>,
+) -> autumn_web::AutumnResult<()> {
+    let wanted = match (per_tenant, slots) {
+        (_, Some(setup)) => layout::Layout::Slot(setup.shard_count),
+        (true, None) => layout::Layout::Tenant,
+        (false, None) => layout::Layout::Single,
+    };
+    let Some(pool) = state.pool() else {
+        if slots.is_some() {
+            return Err(AutumnError::service_unavailable_msg(
+                "harvest.sqlite.slots needs a control database: configure database.url",
+            ));
+        }
+        return Ok(());
+    };
+    layout::check_layout(pool, wanted)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)
+}
+
+/// Start the slot Harvests and the sweep that wakes a closed slot. Keep them
+/// in `slot` for the shutdown hook.
+///
+/// The slot fleet joins the slot ownership of the app first, so a slot of
+/// another host never opens here.
+///
+/// # Errors
+///
+/// Returns the refusal of the ownership join, or the error of the wake
+/// table DDL.
+async fn start_slots(
+    state: &AppState,
+    slot: &Mutex<Slot>,
+    fleet: autumn_web::db::fleet::DatabaseFleet,
+    placement: fleet::Placement,
+    registry: Arc<Registry>,
+    tick: Duration,
+) -> autumn_web::AutumnResult<HarvestFleet> {
+    let loops = slots::SlotLoops::start(state, &fleet)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?;
+    // The loops go into the slot first, so a later error still stops them.
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .fleet_loops = Some(loops);
+    let wakes = tenant_wakes(state, &fleet).await?;
+    if let Some(warning) = fleet::ownership_warning(fleet.ownership().is_some(), false) {
+        tracing::warn!("{warning}");
+    }
+    let harvest = HarvestFleet::new(fleet, registry, tick, None, wakes.clone(), placement);
+    harvest.install().await;
+    state.insert_extension(harvest.clone());
+    tracing::info!("harvest runs one SQLite file per slot of the harvest fleet");
+    let wake_sweep = wakes.map(|wakes| {
+        let stop = CancellationToken::new();
+        let task = wake::WakeSweep::new(harvest.clone(), wakes).spawn(tick, stop.clone());
+        (stop, task)
+    });
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.fleet = Some(harvest.clone());
+    slot.wake_sweep = wake_sweep;
+    drop(slot);
+    Ok(harvest)
 }
 
 /// The book of tenant wake times on the control database.
@@ -1075,7 +1274,14 @@ async fn start_tenants(
     if let Some(warning) = fleet::ownership_warning(owned, replicas.is_some()) {
         tracing::warn!("{warning}");
     }
-    let tenants = HarvestFleet::new(fleet, registry, tick, replicas, wakes.clone());
+    let tenants = HarvestFleet::new(
+        fleet,
+        registry,
+        tick,
+        replicas,
+        wakes.clone(),
+        fleet::Placement::Tenant,
+    );
     tenants.install().await;
     state.insert_extension(tenants.clone());
     tracing::info!("harvest runs one SQLite file per open fleet tenant");
@@ -1718,14 +1924,25 @@ mod tests {
     /// The build refuses it, so it is never ignored (issue #2472).
     #[test]
     fn split_mode_refuses_the_sqlite_only_settings() {
+        let set = |per_tenant: bool, path: Option<&'static str>| SplitSettings {
+            per_tenant,
+            slots: false,
+            configured_path: path,
+        };
         for mode in [HarvestMode::Split, HarvestMode::External] {
-            assert!(split_refusal(mode, false, None).is_none());
-            let path = split_refusal(mode, false, Some("/srv/h.db")).unwrap();
+            assert!(split_refusal(mode, &set(false, None)).is_none());
+            let path = split_refusal(mode, &set(false, Some("/srv/h.db"))).unwrap();
             assert!(path.contains("harvest.sqlite.path"), "{path}");
             assert!(path.contains("#2472"), "{path}");
-            let tenant = split_refusal(mode, true, None).unwrap();
+            let tenant = split_refusal(mode, &set(true, None)).unwrap();
             assert!(tenant.contains("sqlite_per_tenant"), "{tenant}");
-            let both = split_refusal(mode, true, Some("/srv/h.db")).unwrap();
+            let slots = SplitSettings {
+                slots: true,
+                ..SplitSettings::default()
+            };
+            let slots = split_refusal(mode, &slots).unwrap();
+            assert!(slots.contains("sqlite_slots"), "{slots}");
+            let both = split_refusal(mode, &set(true, Some("/srv/h.db"))).unwrap();
             assert!(
                 both.contains("harvest.sqlite.path") && both.contains("sqlite_per_tenant"),
                 "{both}"
