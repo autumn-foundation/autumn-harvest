@@ -2164,9 +2164,11 @@ mod tests {
     async fn replay_reads_a_captured_entity_snapshot() {
         fn record(ctx: &WorkflowContext, state: i64) -> Value {
             let snapshot = ctx
-                .record_entity_snapshot("harvest.entity.state", json!({"state": state}), |_| {
-                    json!({})
-                })
+                .record_entity_snapshot(
+                    "harvest.entity.state",
+                    || Ok(json!({"state": state})),
+                    |_| json!({}),
+                )
                 .expect("snapshot");
             let next = ctx.side_effect("after", || 1_i32).expect("side effect");
             json!([format!("{snapshot:?}"), next])

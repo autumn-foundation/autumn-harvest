@@ -3143,6 +3143,11 @@ standalone note rather than part of the claim-path attribution table above:
   `executor::run_workflow`: O(M×S) at about 172 `Ir` per snapshot byte.
   Baseline only. Skipping the discarded live snapshot, publishing the query
   view lazily and counting loaded bytes at load bound a 56.6% saving.
+* [`docs/performance-entity-snapshot-lazy-live.md`](performance-entity-snapshot-lazy-live.md)
+  — a replayed entity snapshot serialized the live state and dropped it
+  unread. That was 23.29% of the cart replay at N=800. A replay now builds
+  no live value: -28.07% `Ir` for the cart, -14.52% for the counter, and
+  -18.74% heap blocks.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

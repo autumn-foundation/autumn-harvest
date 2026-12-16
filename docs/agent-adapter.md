@@ -3763,8 +3763,8 @@ admits the check. The checks go in this order:
 3. A profile with a tenant belongs to the tenant of the run
    (`other_tenant`). On Postgres, the run tenant that the engine keeps
    applies, not `AgentTask::tenant`. So a run with no tenant cannot use a
-   profile with a tenant. On SQLite this check does not read the run
-   tenant, so there `AgentTask::tenant` applies.
+   profile with a tenant. SQLite keeps the run tenant too, so the same
+   rule holds there.
 4. `retries` is at most `max_answer_retries` (`too_many_answer_retries`).
 5. The policy allows the scorer and its judge model
    (`scorer_not_allowed`, `judge_model_not_allowed`).

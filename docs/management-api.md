@@ -1367,7 +1367,8 @@ schedule by its row id, so two rows with one name stay two schedules.
 - a schedule whose jitter can carry a run past its next slot. Its catch-up
   policy then decides which later slots run.
 
-The SQLite backend answers `501` for this route. See
+The SQLite plugin serves this route with the same projection. One file is
+one shard, so the report names shard `0`. See
 [`sqlite-plugin.md`](sqlite-plugin.md#schedules).
 
 ### CLI usage

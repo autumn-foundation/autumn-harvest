@@ -4,7 +4,9 @@ Phase 4 of issue #2972 lets an agent call the tools of another MCP server,
 and lets a workflow publish its class to MCP clients.
 [`DESIGN-2972-4-mcp.md`](../design/DESIGN-2972-4-mcp.md) holds the design.
 Each change of the phase that an app can see has its own section here.
-Read the first section before you register an imported tool.
+Read the first section before you register an imported tool. The phase
+ships in 0.12.0. Read this guide with the
+[0.12.0 upgrade guide](0.12.0.md).
 
 Phase 4 adds no `WorkflowEvent` variant, no migration and no patch id. A
 run that registers no imported tool records the same bytes as before. The

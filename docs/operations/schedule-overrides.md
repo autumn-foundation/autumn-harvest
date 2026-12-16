@@ -228,8 +228,10 @@ as `harvest_schedules.workflow_input` stores the code input.
 - SLAs and execution timeouts are #2387.
 - A workflow override lives on the default shard. A change of the default
   shard does not move it. A DAG override does move (#2389).
-- The SQLite backend has no DAGs, so it has no DAG override. See
-  [SQLite](#sqlite) for its workflow schedule overrides.
+- On SQLite, `SqliteRuntime::set_dag_override` and `clear_dag_override`
+  keep the same DAG override rules, and the plugin serves
+  `PATCH /dags/{dag_name}`. See [SQLite](#sqlite) for its workflow
+  schedule overrides.
 - A DAG override has no input. A DAG run takes `run_conf`.
 
 ## SQLite
@@ -254,12 +256,13 @@ rt.clear_schedule_override("nightly_report")?;
 - The override is stored in `harvest_schedule_overrides`. It wins over the
   code value, and survives a reopen that upserts new code. A field with no
   override follows code.
-- The backend can override the cadence, `max_active_runs`, and the `skip`
-  and `allow_all` overlap policies. Any other field returns
+- The backend can override each field that a Postgres override sets,
+  except `queue_name` (#2948). That includes `input`, the catch-up policy,
+  the jitter, the calendar and `max_runs`. The stored jitter is whole
+  seconds, as on Postgres. An override of `queue_name` returns
   `SqliteError::Unsupported`, which names the field, and writes nothing.
-  `input` is one of them, because the backend has no payload codecs.
-  Catch-up is always off and jitter is ignored on SQLite, so an override
-  of either is refused rather than dropped.
+  An `input` nested past the depth cap returns
+  `SqliteError::PayloadTooDeep` first.
 - Deleting a schedule deletes its override.
 - A schedule row from before #2390 has no stored code value until its next
   upsert. An override of it returns `SqliteError::InvalidSchedule`.
