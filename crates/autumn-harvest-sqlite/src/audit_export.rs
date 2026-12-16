@@ -316,17 +316,18 @@ pub fn ensure_cursor_row(conn: &Connection, shard: i32, now: Timestamp) -> Sqlit
         "CREATE INDEX IF NOT EXISTS harvest_audit_log_unexported_idx \
          ON harvest_audit_log (occurred_at_us, id) WHERE export_seq IS NULL",
     )?;
-    // `WHERE true` lets SQLite parse the upsert after a `SELECT`.
-    conn.execute(
-        "INSERT INTO harvest_audit_export_cursor \
-           (shard_id, last_assigned_seq, next_attempt_at_us, updated_at_us) \
-         SELECT ?1, COALESCE(MAX(export_seq), 0), ?2, ?2 FROM harvest_audit_log WHERE true \
-         ON CONFLICT (shard_id) DO UPDATE SET updated_at_us = excluded.updated_at_us \
-         WHERE harvest_audit_export_cursor.retired_at_us IS NULL",
-        params![shard, now.as_microsecond()],
-    )?;
+    conn.execute(SEED_CURSOR_SQL, params![shard, now.as_microsecond()])?;
     Ok(())
 }
+
+/// The upsert of [`ensure_cursor_row`]. `?1` is the shard, `?2` is now.
+///
+/// `WHERE true` lets SQLite parse the upsert after a `SELECT`.
+const SEED_CURSOR_SQL: &str = "INSERT INTO harvest_audit_export_cursor \
+       (shard_id, last_assigned_seq, next_attempt_at_us, updated_at_us) \
+     SELECT ?1, COALESCE(MAX(export_seq), 0), ?2, ?2 FROM harvest_audit_log WHERE true \
+     ON CONFLICT (shard_id) DO UPDATE SET updated_at_us = excluded.updated_at_us \
+     WHERE harvest_audit_export_cursor.retired_at_us IS NULL";
 
 /// Claim a batch of `shard`: the first writer turn.
 ///
@@ -987,4 +988,151 @@ pub fn purge_audit_before(
         )?;
     }
     Ok(deleted.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+    use rusqlite::{Connection, params};
+
+    use super::{FILE_SHARD, SEED_CURSOR_SQL, ensure_cursor_row, read_cursor};
+    use crate::SqliteAuthStore;
+    use crate::error::SqliteResult;
+
+    /// The time `micros` after the epoch.
+    fn at(micros: i64) -> Timestamp {
+        Timestamp::from_microsecond(micros).expect("a time")
+    }
+
+    /// Add one audit row with `seq`, or with no seq.
+    fn add_row(conn: &Connection, id: &str, seq: Option<i64>) -> SqliteResult<()> {
+        conn.execute(
+            "INSERT INTO harvest_audit_log \
+               (id, occurred_at_us, actor, operation, target_type, route_or_command, \
+                status, source, export_seq) \
+             VALUES (?1, 1, 'ops', 'workflow.cancel', 'workflow', 'POST /x', \
+                     'succeeded', 'api', ?2)",
+            params![id, seq],
+        )?;
+        Ok(())
+    }
+
+    /// The detail column of each step in the plan of `sql`.
+    fn plan(conn: &Connection, sql: &str) -> SqliteResult<Vec<String>> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let steps = stmt
+            .query_map(params![FILE_SHARD, 1_i64], |row| row.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(steps)
+    }
+
+    /// The seed reads the highest seq from the partial seq index.
+    ///
+    /// The exporter runs the seed in each writer turn. A scan of the whole
+    /// log there holds the write lock for each row of a large log.
+    #[test]
+    fn the_cursor_seed_reads_the_highest_seq_through_the_partial_index() {
+        let store = SqliteAuthStore::open_in_memory().expect("open");
+        let steps = store
+            .write_tx(|conn| {
+                ensure_cursor_row(conn, FILE_SHARD, at(1))?;
+                plan(conn, SEED_CURSOR_SQL)
+            })
+            .expect("plan");
+        // SQLite reports a full read for `MAX` as a bare `SEARCH`, not as
+        // a `SCAN`. So each step on the log must name the index.
+        let log_steps: Vec<_> = steps
+            .iter()
+            .filter(|step| step.contains("harvest_audit_log"))
+            .collect();
+        assert!(
+            !log_steps.is_empty()
+                && log_steps
+                    .iter()
+                    .all(|step| step.contains("harvest_audit_log_export_seq_idx")),
+            "the seed must read the partial seq index: {steps:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|step| step.contains("SCAN harvest_audit_log")),
+            "the seed must not scan the log: {steps:?}"
+        );
+    }
+
+    /// A new cursor seeds from the highest stamped seq, or from 0.
+    #[test]
+    fn a_new_cursor_seeds_from_the_highest_stamped_seq() {
+        let store = SqliteAuthStore::open_in_memory().expect("open");
+        let empty = store
+            .write_tx(|conn| {
+                add_row(conn, "a", None)?;
+                ensure_cursor_row(conn, FILE_SHARD, at(1))?;
+                read_cursor(conn, FILE_SHARD)
+            })
+            .expect("seed")
+            .expect("a cursor");
+        assert_eq!(empty.last_assigned_seq, 0);
+
+        let seeded = store
+            .write_tx(|conn| {
+                add_row(conn, "b", Some(7))?;
+                add_row(conn, "c", Some(3))?;
+                conn.execute("DELETE FROM harvest_audit_export_cursor", [])?;
+                ensure_cursor_row(conn, FILE_SHARD, at(2))?;
+                read_cursor(conn, FILE_SHARD)
+            })
+            .expect("seed")
+            .expect("a cursor");
+        assert_eq!(seeded.last_assigned_seq, 7);
+        assert_eq!(seeded.last_acked_seq, 0);
+    }
+
+    /// An existing cursor takes a heartbeat and keeps its seq.
+    #[test]
+    fn an_existing_cursor_takes_a_heartbeat_only() {
+        let store = SqliteAuthStore::open_in_memory().expect("open");
+        let (seq, updated_at_us) = store
+            .write_tx(|conn| {
+                ensure_cursor_row(conn, FILE_SHARD, at(1))?;
+                add_row(conn, "a", Some(9))?;
+                ensure_cursor_row(conn, FILE_SHARD, at(2))?;
+                let cursor = read_cursor(conn, FILE_SHARD)?.expect("a cursor");
+                let updated_at_us: i64 = conn.query_row(
+                    "SELECT updated_at_us FROM harvest_audit_export_cursor WHERE shard_id = ?1",
+                    params![FILE_SHARD],
+                    |row| row.get(0),
+                )?;
+                Ok((cursor.last_assigned_seq, updated_at_us))
+            })
+            .expect("heartbeat");
+        assert_eq!(seq, 0);
+        assert_eq!(updated_at_us, 2);
+    }
+
+    /// A retired cursor takes no heartbeat and stays retired.
+    #[test]
+    fn a_retired_cursor_stays_retired() {
+        let store = SqliteAuthStore::open_in_memory().expect("open");
+        let (retired, updated_at_us) = store
+            .write_tx(|conn| {
+                ensure_cursor_row(conn, FILE_SHARD, at(1))?;
+                conn.execute(
+                    "UPDATE harvest_audit_export_cursor SET retired_at_us = 1 \
+                     WHERE shard_id = ?1",
+                    params![FILE_SHARD],
+                )?;
+                ensure_cursor_row(conn, FILE_SHARD, at(2))?;
+                let cursor = read_cursor(conn, FILE_SHARD)?.expect("a cursor");
+                let updated_at_us: i64 = conn.query_row(
+                    "SELECT updated_at_us FROM harvest_audit_export_cursor WHERE shard_id = ?1",
+                    params![FILE_SHARD],
+                    |row| row.get(0),
+                )?;
+                Ok((cursor.retired_at.is_some(), updated_at_us))
+            })
+            .expect("heartbeat");
+        assert!(retired);
+        assert_eq!(updated_at_us, 1);
+    }
 }
