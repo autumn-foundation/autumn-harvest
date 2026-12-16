@@ -347,10 +347,10 @@ fn write_history(
 /// The source key routes by-id signals and updates to the real entity, so a
 /// fork must not take it over. A key that another run holds is refused too.
 ///
-/// The fork lives in the file of its source. In a claimed file with a
-/// router, the derived id is drawn again until it hashes to the slot of the
-/// file, as Postgres draws it onto the source shard. Any other file needs no
-/// second draw.
+/// The fork lives in the file of its source. A claimed file with a router
+/// draws the derived id again until it hashes to the slot of the file.
+/// Postgres draws it onto the source shard in the same way. Any other file
+/// needs no second draw.
 fn fork_workflow_id(
     conn: &Connection,
     source: &ResetSource,
