@@ -776,6 +776,49 @@ fn a_boot_that_narrows_shard_count_or_changes_mode_is_refused() {
     assert!(changed.contains("mode"), "{changed}");
 }
 
+/// A boot that refuses its own setup records no layout. So a fixed setup
+/// boots next, with no repair of the control database.
+#[test]
+fn a_refused_setup_records_no_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = |file: &str| {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow])
+            .activities(activities![whereami])
+            .sqlite_path(dir.path().join(file))
+    };
+    // Three is not a power of two, so slot mode refuses it.
+    let bad = boot_refusal(dir.path(), plugin("one.harvest.db").sqlite_slots(3), false)
+        .expect("a bad slot count is refused");
+    assert!(bad.contains("slots"), "{bad}");
+    assert_eq!(
+        boot_refusal(dir.path(), plugin("two.harvest.db").sqlite_slots(2), false),
+        None,
+        "a fixed slot count boots"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = |file: &str| {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow])
+            .activities(activities![whereami])
+            .sqlite_path(dir.path().join(file))
+    };
+    // Tenant mode needs an app fleet.
+    let bad = boot_refusal(
+        dir.path(),
+        plugin("one.harvest.db").sqlite_per_tenant(),
+        false,
+    )
+    .expect("tenant mode with no app fleet is refused");
+    assert!(!bad.contains("mode"), "{bad}");
+    assert_eq!(
+        boot_refusal(dir.path(), plugin("two.harvest.db"), false),
+        None,
+        "a single file boots after the refused tenant mode"
+    );
+}
+
 /// A read of a run on a slot with no file answers `404` and creates no
 /// file. Only a start creates a slot file.
 #[tokio::test(flavor = "multi_thread")]

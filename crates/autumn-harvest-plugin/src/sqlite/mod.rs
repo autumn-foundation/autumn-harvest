@@ -1162,16 +1162,23 @@ async fn choose_files(
     if let Some(message) = slots_refusal(choice.per_tenant, shard_count) {
         return Err(AutumnError::service_unavailable_msg(message));
     }
-    check_layout(state, choice.per_tenant, choice.slots.as_ref()).await?;
-    if let Some(setup) = &choice.slots {
+    // Build the files before the layout check. The check records the layout
+    // of a first boot. A setup that the build then refuses would leave a
+    // layout row that blocks the fixed setup.
+    let files = if let Some(setup) = &choice.slots {
         let (fleet, placement) =
             slots::build_fleet(setup).map_err(AutumnError::service_unavailable_msg)?;
+        Files::Slots(fleet, placement)
+    } else {
+        tenant_fleet(state, choice.per_tenant, choice.replica_set)
+            .map_err(AutumnError::service_unavailable_msg)?
+            .map_or(Files::Single, Files::Tenant)
+    };
+    check_layout(state, choice.per_tenant, choice.slots.as_ref()).await?;
+    if matches!(files, Files::Slots(..)) {
         slot_cell.expect();
-        return Ok(Files::Slots(fleet, placement));
     }
-    Ok(tenant_fleet(state, choice.per_tenant, choice.replica_set)
-        .map_err(AutumnError::service_unavailable_msg)?
-        .map_or(Files::Single, Files::Tenant))
+    Ok(files)
 }
 
 /// Check the layout of this boot against the row of the control database,
