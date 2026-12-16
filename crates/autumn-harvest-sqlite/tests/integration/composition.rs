@@ -790,11 +790,9 @@ fn handler_of(name: &str) -> WorkflowHandlerFn {
 /// execution id, workflow id and parent id.
 ///
 /// A cancel is a hard seal. It ends a parked run, and the run's code never
-/// sees the `WorkflowCancelled` event. Strict core replay verifies a
-/// cancelled history in full, so it reports such a run as still parked. A
-/// Postgres history of the same run has the same bytes and the same result.
-/// For that history, replay the events the run wrote in frontier-tolerant
-/// (canary) mode. That mode accepts a run that parks at the end.
+/// sees the `WorkflowCancelled` event. Strict core replay stops at that seal,
+/// so it accepts a run that parks there. A Postgres history of the same run
+/// has the same bytes and the same result.
 fn assert_replays<'a>(
     rt: &SqliteRuntime,
     exec: ExecutionId,
