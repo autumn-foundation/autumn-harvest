@@ -20,6 +20,13 @@
 //! [`WriteFence::admits`] must read memory only. It must not block, and it
 //! must not send SQL.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rusqlite::Connection;
+
+use crate::error::{SqliteError, SqliteResult};
+
 /// Decides whether a commit to a Harvest file may land now.
 ///
 /// ```rust,ignore
@@ -43,6 +50,83 @@ pub trait WriteFence: Send + Sync {
     /// records a newer epoch. See [`fleet_epoch`](crate::fleet_epoch).
     fn epoch(&self) -> Option<u64> {
         None
+    }
+}
+
+/// The fence that a runtime holds after a fenced open.
+#[derive(Clone)]
+pub(crate) struct FenceState {
+    /// Set by the hook at its first refusal. It never clears.
+    refused: Arc<AtomicBool>,
+    /// The epoch of the open.
+    epoch: Option<u64>,
+}
+
+impl FenceState {
+    /// Whether the hook has refused a commit.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+    }
+
+    /// The epoch of the open, or `None` with no ownership.
+    pub(crate) const fn epoch(&self) -> Option<u64> {
+        self.epoch
+    }
+}
+
+/// Install the commit hook of `fence` on `conn`.
+///
+/// Call it before the first write of the connection. The hook refuses a
+/// commit while the fence is closed, and each commit after its first
+/// refusal.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
+/// `SQLite` refuses the hook.
+pub(crate) fn install(
+    conn: &mut Connection,
+    fence: Arc<dyn WriteFence>,
+) -> SqliteResult<FenceState> {
+    let refused = Arc::new(AtomicBool::new(false));
+    let state = FenceState {
+        refused: Arc::clone(&refused),
+        epoch: fence.epoch(),
+    };
+    // `true` turns the `COMMIT` into a `ROLLBACK`.
+    conn.commit_hook(Some(move || {
+        if refused.load(Ordering::Acquire) || !fence.admits() {
+            refused.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }))?;
+    Ok(state)
+}
+
+/// Whether `error` is a commit that the hook refused.
+pub(crate) const fn is_refusal(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
+    )
+}
+
+/// The error of a refused commit.
+pub(crate) fn refused() -> SqliteError {
+    SqliteError::Fenced {
+        detail: "another host may own the slot of this file now; the commit rolled back".to_owned(),
+    }
+}
+
+/// The error of an open whose file records a newer epoch.
+pub(crate) fn newer_epoch(stamped: u64, epoch: u64) -> SqliteError {
+    SqliteError::Fenced {
+        detail: format!(
+            "the file records fleet epoch {stamped}, above the epoch {epoch} of this open; \
+             a newer owner serves it"
+        ),
     }
 }
 

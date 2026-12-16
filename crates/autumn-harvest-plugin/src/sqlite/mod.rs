@@ -43,6 +43,7 @@ pub(crate) mod dags;
 mod dead_letters;
 mod decode;
 mod driver;
+mod fence;
 mod fleet;
 mod fork_rerun;
 mod gates;

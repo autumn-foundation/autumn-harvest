@@ -116,6 +116,8 @@ struct Inner {
     tenant: Option<FleetDbKey>,
     /// The retention of this file, which its driver runs (issue #2471).
     retention: Arc<Retention>,
+    /// The write fence of a tenant file. `None` for the control Harvest.
+    fence: Option<Arc<super::fence::FleetWriteFence>>,
 }
 
 impl std::fmt::Debug for HarvestSqlite {
@@ -157,6 +159,7 @@ impl HarvestSqlite {
                 catalog,
                 tenant: None,
                 retention,
+                fence: None,
             }),
             lease: None,
         }
@@ -168,6 +171,28 @@ impl HarvestSqlite {
             inner.tenant = Some(key);
         }
         self
+    }
+
+    /// Mark a new handle as served behind `fence`. A call that the stopped
+    /// driver of a tripped fence leaves unanswered returns
+    /// [`SqliteError::Fenced`].
+    pub(crate) fn fenced_by(mut self, fence: Arc<super::fence::FleetWriteFence>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.fence = Some(fence);
+        }
+        self
+    }
+
+    /// The error of a call that the driver left unanswered: `Fenced` behind
+    /// a tripped fence, else `Stopped`.
+    fn unanswered(&self) -> HarvestSqliteError {
+        match &self.inner.fence {
+            Some(fence) if fence.tripped() => HarvestSqliteError::Sqlite(SqliteError::Fenced {
+                detail: "this host no longer holds the slot of the tenant; the driver stopped"
+                    .to_owned(),
+            }),
+            _ => HarvestSqliteError::Stopped,
+        }
     }
 
     /// A copy that keeps its tenant database open while it lives.
@@ -228,8 +253,8 @@ impl HarvestSqlite {
             .sender
             .send(command(reply))
             .await
-            .map_err(|_| HarvestSqliteError::Stopped)?;
-        response.await.map_err(|_| HarvestSqliteError::Stopped)
+            .map_err(|_| self.unanswered())?;
+        response.await.map_err(|_| self.unanswered())
     }
 
     /// A runtime reply, with a schema refusal lifted to its own variant.

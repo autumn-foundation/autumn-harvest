@@ -463,6 +463,10 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
     };
     let message = error.to_string();
     match error {
+        // Another host may own the slot of the file now. The fleet answers
+        // its own fence with this status.
+        SqliteError::Fenced { .. } => AutumnError::service_unavailable_msg(message)
+            .with_status(StatusCode::MISDIRECTED_REQUEST),
         SqliteError::ExecutionNotFound(_)
         | SqliteError::WorkflowIdNotFound { .. }
         | SqliteError::UnknownWorkflow(_)
