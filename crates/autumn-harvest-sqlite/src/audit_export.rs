@@ -375,10 +375,7 @@ pub fn claim_shard(
     // Everything above the cursor, not merely what was just stamped. A
     // retry and a redrive both send stamped rows again, with the same
     // bytes.
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {ROW_COLUMNS} FROM harvest_audit_log \
-         WHERE export_seq > ?1 ORDER BY export_seq LIMIT ?2"
-    ))?;
+    let mut stmt = conn.prepare_cached(&claimed_rows_sql())?;
     let records = stmt
         .query_map(params![cursor.last_acked_seq, batch_size], |row| {
             read_row(row, shard)
@@ -421,6 +418,24 @@ pub fn claim_shard(
     }))
 }
 
+/// The read of the stamped rows above the acknowledged seq `?1`, at most
+/// `?2` rows. It reads `harvest_audit_log_export_seq_idx`.
+fn claimed_rows_sql() -> String {
+    format!(
+        "SELECT {ROW_COLUMNS} FROM harvest_audit_log \
+         WHERE export_seq > ?1 ORDER BY export_seq LIMIT ?2"
+    )
+}
+
+/// The read of at most `?1` rows with no seq, oldest first. It reads
+/// `harvest_audit_log_unexported_idx`.
+fn unstamped_rows_sql() -> String {
+    format!(
+        "SELECT {ROW_COLUMNS} FROM harvest_audit_log \
+         WHERE export_seq IS NULL ORDER BY occurred_at_us, id LIMIT ?1"
+    )
+}
+
 /// Stamp up to `batch_size` rows with no seq, and link them under `key`.
 ///
 /// Returns the new high-water seq, and the checkpoint to write with its
@@ -433,10 +448,7 @@ fn stamp_unexported<'k>(
     key: Option<&'k AuditChainKey>,
 ) -> SqliteResult<(i64, Option<(ChainCheckpoint, &'k AuditChainKey)>)> {
     let shard = cursor.shard_id;
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {ROW_COLUMNS} FROM harvest_audit_log \
-         WHERE export_seq IS NULL ORDER BY occurred_at_us, id LIMIT ?1"
-    ))?;
+    let mut stmt = conn.prepare_cached(&unstamped_rows_sql())?;
     let fresh = stmt
         .query_map(params![batch_size], |row| read_row(row, shard))?
         .map(|row| row?)
@@ -1000,7 +1012,10 @@ mod tests {
     use jiff::Timestamp;
     use rusqlite::{Connection, params};
 
-    use super::{FILE_SHARD, SEED_CURSOR_SQL, ensure_cursor_row, read_cursor};
+    use super::{
+        FILE_SHARD, SEED_CURSOR_SQL, claimed_rows_sql, ensure_cursor_row, read_cursor,
+        unstamped_rows_sql,
+    };
     use crate::SqliteAuthStore;
     use crate::error::SqliteResult;
 
@@ -1023,12 +1038,43 @@ mod tests {
     }
 
     /// The detail column of each step in the plan of `sql`.
+    ///
+    /// Each parameter of `sql` binds 1.
     fn plan(conn: &Connection, sql: &str) -> SqliteResult<Vec<String>> {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let ones = vec![1_i64; stmt.parameter_count()];
         let steps = stmt
-            .query_map(params![FILE_SHARD, 1_i64], |row| row.get::<_, String>(3))?
+            .query_map(rusqlite::params_from_iter(ones), |row| {
+                row.get::<_, String>(3)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(steps)
+    }
+
+    /// The plan of `sql` on a store with a cursor, so with each index.
+    fn plan_on_store(sql: &str) -> Vec<String> {
+        let store = SqliteAuthStore::open_in_memory().expect("open");
+        store
+            .write_tx(|conn| {
+                ensure_cursor_row(conn, FILE_SHARD, at(1))?;
+                plan(conn, sql)
+            })
+            .expect("plan")
+    }
+
+    /// Assert that each step of `steps` on the log reads `index`.
+    ///
+    /// SQLite reports a full read for `MAX` as a bare `SEARCH`, not as a
+    /// `SCAN`. So each step on the log must name the index.
+    fn assert_each_log_step_reads(steps: &[String], index: &str) {
+        let log_steps: Vec<_> = steps
+            .iter()
+            .filter(|step| step.contains("harvest_audit_log"))
+            .collect();
+        assert!(
+            !log_steps.is_empty() && log_steps.iter().all(|step| step.contains(index)),
+            "each step on the log must read {index}: {steps:?}"
+        );
     }
 
     /// The seed reads the highest seq from the partial seq index.
@@ -1037,32 +1083,31 @@ mod tests {
     /// log there holds the write lock for each row of a large log.
     #[test]
     fn the_cursor_seed_reads_the_highest_seq_through_the_partial_index() {
-        let store = SqliteAuthStore::open_in_memory().expect("open");
-        let steps = store
-            .write_tx(|conn| {
-                ensure_cursor_row(conn, FILE_SHARD, at(1))?;
-                plan(conn, SEED_CURSOR_SQL)
-            })
-            .expect("plan");
-        // SQLite reports a full read for `MAX` as a bare `SEARCH`, not as
-        // a `SCAN`. So each step on the log must name the index.
-        let log_steps: Vec<_> = steps
-            .iter()
-            .filter(|step| step.contains("harvest_audit_log"))
-            .collect();
-        assert!(
-            !log_steps.is_empty()
-                && log_steps
-                    .iter()
-                    .all(|step| step.contains("harvest_audit_log_export_seq_idx")),
-            "the seed must read the partial seq index: {steps:?}"
-        );
+        let steps = plan_on_store(SEED_CURSOR_SQL);
+        assert_each_log_step_reads(&steps, "harvest_audit_log_export_seq_idx");
         assert!(
             !steps
                 .iter()
                 .any(|step| step.contains("SCAN harvest_audit_log")),
             "the seed must not scan the log: {steps:?}"
         );
+    }
+
+    /// The claim reads the rows above the cursor from the seq index.
+    #[test]
+    fn the_claim_reads_the_rows_above_the_cursor_through_the_seq_index() {
+        let steps = plan_on_store(&claimed_rows_sql());
+        assert_each_log_step_reads(&steps, "harvest_audit_log_export_seq_idx");
+    }
+
+    /// The stamp reads the oldest rows with no seq from their own index.
+    ///
+    /// The index holds only rows with no seq, and the read stops at the
+    /// batch size. So it never reads a stamped row.
+    #[test]
+    fn the_stamp_reads_the_unstamped_rows_through_their_own_index() {
+        let steps = plan_on_store(&unstamped_rows_sql());
+        assert_each_log_step_reads(&steps, "harvest_audit_log_unexported_idx");
     }
 
     /// A new cursor seeds from the highest stamped seq, or from 0.
