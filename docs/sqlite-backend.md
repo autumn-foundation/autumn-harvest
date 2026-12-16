@@ -363,6 +363,12 @@ cross-backend-identical).
 An oversized start input (over the 2 MiB default cap) is rejected with
 `SqliteError::PayloadTooLarge` before anything is persisted, matching the core.
 
+`ctx.info().start_source` is `Unknown` on this backend, and
+`ctx.info().continued_from` is `None` (issue #2082). The worker does not read
+the `start_source` column. The store sets that column for a batch, a fork, a
+reset and a re-run only, and it records no continue-as-new predecessor. So
+`Entity::run` keeps the input of every start, from any caller.
+
 A start input, memo, signal payload or update input nested over
 `MAX_PAYLOAD_DEPTH` (100) levels is rejected with `SqliteError::PayloadTooDeep` before anything is
 persisted. Postgres has no such cap at ingress.

@@ -834,8 +834,12 @@ steps. One file is one shard, so each body names shard `0`.
 - `GET /admin/config` reports the configuration that the plugin started
   with. The payload caps and the usage limits come from the builder, as on
   Postgres. `tls.stored` is `null`, because this backend stores no TLS
-  policy. This backend enforces no payload cap and offloads no payload by
-  size, so those fields report the configuration only.
+  policy. The runtime does not apply the payload caps of the builder. It
+  enforces the engine defaults: 2 MiB for a workflow input, a memo, an
+  activity input and an activity result, and 256 KiB for a signal payload.
+  A workflow or activity type that declares a larger cap raises its own cap.
+  The runtime offloads no payload by size. So the cap and offload fields
+  report the configuration of the builder, not the limits that apply.
 - `GET /admin/overrides` lists the schedule overrides. This backend has no
   run default or activity default override, so those lists are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
