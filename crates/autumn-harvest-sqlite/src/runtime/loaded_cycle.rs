@@ -303,6 +303,7 @@ impl SqliteRuntime {
             cancel_reason.clone(),
             parent,
             now,
+            self.id_mint().context_shard(),
         );
         // Issue #2029: `ctx.deadline()` reports the stored deadline.
         (span_meta.execution_timeout, span_meta.deadline_at) = config.context_deadline();
@@ -410,6 +411,11 @@ impl SqliteRuntime {
                     None,
                     None,
                     keep,
+                    // The context gets no router. A non-default child
+                    // placement then keeps the `Config` refusal, and never
+                    // reads the Postgres process router. A `ParentShard`
+                    // child takes the slot of the file from `span_meta`.
+                    None,
                 )
             })
             .await;

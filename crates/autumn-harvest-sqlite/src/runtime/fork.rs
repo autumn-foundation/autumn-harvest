@@ -35,6 +35,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::reset::{self as stored, ResetSource};
+use crate::shard_identity::IdMint;
 use crate::{fork as fork_rows, payload_refs, queue, store};
 
 use super::admission::{AdmissionPolicy, admit_run, enforce_history_bytes, record_keys};
@@ -138,7 +139,9 @@ impl SqliteRuntime {
     ) -> SqliteResult<ForkResult> {
         let request = autumn_harvest::fork_plan::refuse_deep_payloads(request.normalized())?;
         let now = (self.now_fn)();
-        let new_exec = ExecutionId::new();
+        // The new run keeps the slot of the file, as a Postgres fork keeps
+        // the shard of its source.
+        let new_exec = self.id_mint().exec_id();
         let tx = self.conn.transaction()?;
         let source = stored::source_row(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
         if autumn_harvest::erase::execution_input_is_erased(&source.input) {
@@ -175,7 +178,8 @@ impl SqliteRuntime {
             Some(point) => resolve_reset_point(&events, point).map_err(skip_reason_to_error)?,
         };
         let plan = validate_fork(&events, fork_event_id, &request)?;
-        let workflow_id = fork_workflow_id(&tx, &source, &request)?;
+        let mint = IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref());
+        let workflow_id = fork_workflow_id(&tx, &source, &request, mint)?;
 
         let input = request
             .input
@@ -342,19 +346,24 @@ fn write_history(
 ///
 /// The source key routes by-id signals and updates to the real entity, so a
 /// fork must not take it over. A key that another run holds is refused too.
-/// This backend has one shard, so a derived id needs no second draw.
+///
+/// The fork lives in the file of its source. In a claimed file with a
+/// router, the derived id is drawn again until it hashes to the slot of the
+/// file, as Postgres draws it onto the source shard. Any other file needs no
+/// second draw.
 fn fork_workflow_id(
     conn: &Connection,
     source: &ResetSource,
     request: &WorkflowForkRequest,
+    mint: IdMint<'_>,
 ) -> SqliteResult<String> {
     check_workflow_id(request.workflow_id.as_deref())?;
     let workflow_id = request.workflow_id.clone().unwrap_or_else(|| {
         derived_workflow_id(
             &source.workflow_name,
             &source.workflow_id,
-            ShardId::new(0),
-            None,
+            mint.slot.unwrap_or_else(|| ShardId::new(0)),
+            mint.slot.and(mint.router),
         )
     });
     if workflow_id == source.workflow_id {

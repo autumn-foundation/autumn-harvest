@@ -26,6 +26,21 @@ impl WorkflowContext {
         self
     }
 
+    /// Thread an explicit router, or none, for a non-default
+    /// [`ChildPlacement`](crate::shard::ChildPlacement).
+    ///
+    /// Unlike [`Self::with_shard_router`], `None` here means no router. The
+    /// context then never reads the process-global router. A backend with no
+    /// Postgres shards uses it. A Postgres runtime in the same process
+    /// installs the global router, and it must not place a child of that
+    /// backend.
+    #[must_use]
+    pub fn with_placement_router(mut self, router: Option<crate::shard::ShardRouter>) -> Self {
+        self.shard_router = router;
+        self.global_router_fallback = false;
+        self
+    }
+
     /// The EXPLICITLY threaded router, if [`Self::with_shard_router`] installed
     /// one — never the process-global fallback (issue #1263 items 11/15/17).
     ///
@@ -48,10 +63,14 @@ impl WorkflowContext {
     }
 
     /// The router placement resolution should consult: the explicitly threaded
-    /// one, else the process-global one, else none.
+    /// one, else the process-global one, else none. After
+    /// [`Self::with_placement_router`], only the threaded one counts.
     fn placement_router(&self) -> Option<crate::shard::ShardRouter> {
         if let Some(router) = self.shard_router.clone() {
             return Some(router);
+        }
+        if !self.global_router_fallback {
+            return None;
         }
         // The process-global router is itself `db`-gated (it is installed by the
         // runtime/plugin at boot). A `--no-default-features` build has no

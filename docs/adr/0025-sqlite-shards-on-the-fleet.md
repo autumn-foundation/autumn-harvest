@@ -43,8 +43,11 @@ slice keeps this record true.
    set, and its `plan_start_shard` chooses the shard of each start.
    `UNENCODED` names the control file. A tenant file mints its routing
    slot.
-3. **Each file stamps its slot, and its key name in tenant mode.** An open
-   with another stamp is refused.
+3. **Each file stamps its slot, and its key name in tenant mode.**
+   `SqliteRuntime::claim_shard` writes the stamp once, in
+   `harvest_shard_identity`. A claim with another stamp is refused with
+   `SqliteError::ShardMismatch`. A claimed file mints each exec id on its
+   slot. A SQLite drive never reads the Postgres process router.
 4. **Three fences guard each file.**
    - The open checks the epoch. A fenced open always records the fleet
      epoch in the file, with or without a replica. It refuses a file that

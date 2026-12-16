@@ -89,3 +89,20 @@ backend. The pure fan-out merge, by-id delivery verdict, continue-as-new
 slot checks, worker coverage and worker liveness rules move there too. Their
 old paths re-export them. Tests: `shard_rules::tests`, with the start
 handler body as the oracle.
+
+**A Harvest file can claim its fleet slot (issue #2949).** A SQLite file
+now has a `harvest_shard_identity` row with its slot and key name.
+`SqliteRuntime::claim_shard` writes it once. A later claim of another slot
+or key answers `SqliteError::ShardMismatch`. A slot outside `0..=65534`
+answers `SqliteError::InvalidShardSlot`. A claimed file mints each exec id
+on its slot: a start, a retry, a continue-as-new, a fork, a reset, a rerun,
+a held start, a schedule fire and a child. With a router from
+`SqliteRuntime::set_shard_router`, a start with no business id takes its
+workflow id from `plan_start_shard`, so the id routes back to the file. An
+unclaimed file keeps `UNENCODED` ids, and its children now do too. They
+carried shard 0 before. The workflow context of a SQLite drive gets the
+slot as its current shard and an explicit empty router. It never reads the
+Postgres process router, so a non-default child placement keeps its
+`Config` refusal and writes nothing. Each new history replays with
+`ReplaySucceeded`. Tests: `shard_identity` in the SQLite suite and
+`shard_identity_parity` in `sqlite_plugin`.

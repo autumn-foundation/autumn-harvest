@@ -5,6 +5,7 @@ use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::{ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+use crate::shard_identity::IdMint;
 use crate::{schedule, store};
 
 use super::SqliteRuntime;
@@ -345,6 +346,7 @@ impl SqliteRuntime {
             input_check: None,
             admission,
             gated: false,
+            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         };
         let outcome = start_in_tx(
             &tx,

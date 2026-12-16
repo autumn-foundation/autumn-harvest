@@ -163,6 +163,10 @@ pub struct WorkflowContext {
     /// topologies in one process, pass an explicit router. So placement never
     /// depends on mutating a process global.
     shard_router: Option<crate::shard::ShardRouter>,
+    /// Whether placement reads the process-global router when no router is
+    /// threaded. [`Self::with_placement_router`] turns it off, so a backend
+    /// with no Postgres shards never reads the Postgres router.
+    global_router_fallback: bool,
     /// The shard the parent row lives on RIGHT NOW (issue #1405). Read live
     /// from the execution row's `shard_id` column at context construction,
     /// the same pattern as `deadline_at`. `self.exec_id.shard()` names

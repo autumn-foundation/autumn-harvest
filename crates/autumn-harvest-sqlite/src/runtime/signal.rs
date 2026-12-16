@@ -5,6 +5,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -291,6 +292,7 @@ impl SqliteRuntime {
                     .get(workflow_name)
                     .map(|p| &p.admission),
                 gated: false,
+                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             },
         )?;
         if started.created {

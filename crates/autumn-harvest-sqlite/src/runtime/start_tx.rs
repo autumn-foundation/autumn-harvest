@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::shard_identity::IdMint;
 use crate::{composition, queue, schedule, store};
 
 use super::admission::AdmissionPolicy;
@@ -166,6 +167,9 @@ pub(super) struct FreshRun<'a> {
     /// checks the gate itself, or that relays a start admitted before,
     /// sets `false`.
     pub(super) gated: bool,
+    /// How the start mints the exec id, and the workflow id of a start with
+    /// no business id.
+    pub(super) mint: IdMint<'a>,
 }
 
 /// The run of one schedule slot.
@@ -182,25 +186,16 @@ pub(super) struct SlotStart {
 /// the caller's fire transaction (issue #2031).
 ///
 /// A slot that already has its run creates no second one. The call then
-/// returns that run with `created` false.
+/// returns that run with `created` false. `fresh` carries the run config,
+/// the start time, the throttle policy and the id mint of the fire.
 pub(super) fn start_slot(
     conn: &Connection,
     workflow_name: &str,
     slot: i64,
     input: &Value,
-    config: &store::RunConfig,
-    admission: Option<&AdmissionPolicy>,
-    now: i64,
+    fresh: FreshRun<'_>,
 ) -> SqliteResult<SlotStart> {
     let workflow_id = schedule::slot_workflow_id(workflow_name, slot);
-    let fresh = FreshRun {
-        config,
-        started_at: now,
-        fields: RunFields::default(),
-        input_check: None,
-        admission,
-        gated: false,
-    };
     match start_in_tx(
         conn,
         workflow_name,

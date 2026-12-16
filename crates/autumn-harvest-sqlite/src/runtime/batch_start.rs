@@ -29,6 +29,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::shard_identity::IdMint;
 use crate::store::RunConfig;
 
 use super::SqliteRuntime;
@@ -133,6 +134,7 @@ fn start_item_in_tx(
     workflow_name: &str,
     workflow_id: &str,
     item: Prepared,
+    mint: IdMint<'_>,
 ) -> SqliteResult<StartOutcome> {
     let debounced = policy.is_some_and(|p| p.admission.resolves_debounce(&item.input));
     let attrs = &item.options.search_attributes;
@@ -154,6 +156,7 @@ fn start_item_in_tx(
             input_check: None,
             admission: policy.map(|p| &p.admission),
             gated: true,
+            mint,
         },
     )?;
     if outcome.created {
@@ -202,11 +205,15 @@ impl SqliteRuntime {
                 Some(reason) => {
                     results.push(rejection(index, item.workflow_id.clone(), reason, None));
                 }
+                // An item with no workflow id takes a planned id in a
+                // claimed file, as the Postgres batch does.
                 None => planned.push((
                     index,
-                    item.workflow_id
-                        .clone()
-                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    item.workflow_id.clone().unwrap_or_else(|| {
+                        self.id_mint()
+                            .planned_workflow_id(&item.workflow_name)
+                            .unwrap_or_else(|| Uuid::new_v4().to_string())
+                    }),
                 )),
             }
         }
@@ -351,6 +358,7 @@ impl SqliteRuntime {
             name,
             workflow_id,
             prepared,
+            IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         )?;
         tx.commit()?;
         // A start can seal an overdue prior, and its cascade can seal
@@ -416,6 +424,7 @@ impl SqliteRuntime {
                 name,
                 &workflow_id,
                 item,
+                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             );
             // Each return before the commit drops `tx`, so it rolls back
             // each earlier item.

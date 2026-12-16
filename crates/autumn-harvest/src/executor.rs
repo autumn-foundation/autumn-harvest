@@ -2154,7 +2154,7 @@ pub async fn run_workflow_lending_history(
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
 ) -> LentCycle {
-    run_workflow_lending_history_keep(
+    lend_cycle(
         exec_id,
         history,
         handler,
@@ -2177,6 +2177,7 @@ pub async fn run_workflow_lending_history(
         default_activity_retry_policy,
         default_activity_start_to_close,
         false,
+        CycleRouter::Global,
     )
     .await
 }
@@ -2188,6 +2189,11 @@ pub async fn run_workflow_lending_history(
 /// parked workflow in [`LentCycle::residency`]. The cycle is otherwise the
 /// same. Resume the workflow with
 /// [`ResidentWorkflow::resume_lending_cycle`](crate::resident::ResidentWorkflow::resume_lending_cycle).
+///
+/// `shard_router` places a non-default child. `None` places none, so such a
+/// spawn gets the `Config` refusal of a context with no router. The context
+/// never reads the process-global router, which a Postgres runtime installs
+/// in the same process.
 ///
 /// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
 #[doc(hidden)]
@@ -2219,6 +2225,76 @@ pub async fn run_workflow_lending_history_keep(
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
     keep: bool,
+    shard_router: Option<crate::shard::ShardRouter>,
+) -> LentCycle {
+    lend_cycle(
+        exec_id,
+        history,
+        handler,
+        input,
+        state,
+        history_policy,
+        span_meta,
+        declarative_query_handlers,
+        declarative_update_handlers,
+        workflow_name,
+        max_activity_input_bytes,
+        activity_input_caps,
+        max_signal_payload_bytes,
+        max_workflow_input_bytes,
+        max_current_details_bytes,
+        workflow_log_policy,
+        context_headers,
+        payload_offload_threshold,
+        metrics,
+        default_activity_retry_policy,
+        default_activity_start_to_close,
+        keep,
+        CycleRouter::Placement(shard_router),
+    )
+    .await
+}
+
+/// Where the context of a lent cycle finds the router of a non-default child
+/// placement.
+enum CycleRouter {
+    /// The process-global router, as a context with no threaded router reads.
+    Global,
+    /// This router, or none. The context never reads the process-global
+    /// router.
+    Placement(Option<crate::shard::ShardRouter>),
+}
+
+/// The body of the lent-cycle entry points.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::implicit_hasher,
+    clippy::fn_params_excessive_bools
+)]
+async fn lend_cycle(
+    exec_id: ExecutionId,
+    history: Vec<WorkflowEvent>,
+    handler: WorkflowHandlerFn,
+    input: Value,
+    state: SharedState,
+    history_policy: WorkflowHistoryPolicy,
+    span_meta: Option<&WorkflowExecuteSpanMeta>,
+    declarative_query_handlers: &[&QueryHandlerInfo],
+    declarative_update_handlers: &[&UpdateHandlerInfo],
+    workflow_name: &str,
+    max_activity_input_bytes: u64,
+    activity_input_caps: &std::collections::HashMap<String, u64>,
+    max_signal_payload_bytes: u64,
+    max_workflow_input_bytes: u64,
+    max_current_details_bytes: usize,
+    workflow_log_policy: Option<crate::context::WorkflowLogPolicy>,
+    context_headers: std::collections::HashMap<String, String>,
+    payload_offload_threshold: Option<u64>,
+    metrics: std::sync::Arc<dyn MetricsRecorder>,
+    default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
+    default_activity_start_to_close: Option<std::time::Duration>,
+    keep: bool,
+    router: CycleRouter,
 ) -> LentCycle {
     // The key holds the inputs that the parked context depends on. A resume
     // under another key declines.
@@ -2247,6 +2323,9 @@ pub async fn run_workflow_lending_history_keep(
     // lowers it.
     for (name, bytes) in activity_input_caps {
         ctx = ctx.with_activity_input_override(name, *bytes);
+    }
+    if let CycleRouter::Placement(router) = router {
+        ctx = ctx.with_placement_router(router);
     }
     ctx.lend_history();
     // The keep future holds the context by value. On the heap, it adds only a

@@ -6,6 +6,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::SqliteResult;
+use crate::shard_identity::IdMint;
 use crate::{queue, store};
 
 use super::admission;
@@ -29,6 +30,8 @@ pub(super) fn delete_open_rows(conn: &Connection, exec: ExecutionId) -> SqliteRe
 /// [`StartOutcome`]. `Some(id)` in `business_id` records the caller's verbatim
 /// business `workflow_id`. `None` defaults it to the new exec-id string form, so
 /// `ctx.info().workflow_id` is never empty and is distinct per run (issue #698).
+/// A claimed file takes a planned id instead (see [`IdMint::workflow_id`]).
+/// The exec id encodes the slot of a claimed file.
 /// The `input` is moved into the `WorkflowStarted` event (borrowed once for the
 /// row insert first), so it is serialized exactly once.
 ///
@@ -42,8 +45,11 @@ pub(super) fn insert_fresh_execution(
     input: Value,
     fresh: FreshRun<'_>,
 ) -> SqliteResult<StartOutcome> {
-    let exec = ExecutionId::new();
-    let workflow_id = business_id.map_or_else(|| exec.to_string(), str::to_string);
+    let exec = fresh.mint.exec_id();
+    let workflow_id = business_id.map_or_else(
+        || fresh.mint.workflow_id(workflow_name, exec),
+        str::to_string,
+    );
     // The keys come from the input before the insert takes it.
     let keys = fresh.admission.map(|p| p.run_keys(&input)).transpose()?;
     insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;
@@ -195,8 +201,9 @@ pub(super) fn retry_plan(
 /// (issue #2029).
 ///
 /// The successor gets the same input, timeout and policy, and the next
-/// attempt. Its `workflow_id` is its own exec id, as on Postgres. Every signal
-/// row of `exec` moves to it, undelivered. The failed run then gets
+/// attempt. Its `workflow_id` is its own exec id, as on Postgres. Its exec id
+/// encodes the slot of the file, as Postgres encodes the current shard. Every
+/// signal row of `exec` moves to it, undelivered. The failed run then gets
 /// `WorkflowRetryScheduled` after its `WorkflowFailed`.
 pub(super) fn start_retry(
     conn: &Connection,
@@ -204,8 +211,9 @@ pub(super) fn start_retry(
     workflow_name: &str,
     config: store::RunConfig,
     plan: &RetryPlan,
+    mint: IdMint<'_>,
 ) -> SqliteResult<()> {
-    let successor = ExecutionId::new();
+    let successor = mint.exec_id();
     let input = store::execution_input(conn, exec)?;
     let config = successor_config(
         config,
@@ -227,6 +235,7 @@ pub(super) fn start_retry(
             input_check: None,
             admission: None,
             gated: false,
+            mint,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search

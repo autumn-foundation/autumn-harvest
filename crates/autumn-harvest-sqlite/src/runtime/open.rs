@@ -178,29 +178,50 @@ impl SqliteRuntime {
     /// Claim the file for the fleet slot `slot` under the key name
     /// `key_name`.
     ///
+    /// The first claim stores the identity in the file. A later claim of the
+    /// same identity changes nothing, and so does a reopen. From the claim
+    /// on, each id that the file mints encodes `slot`. Runs that the file
+    /// started before keep their ids. See
+    /// [`shard_identity`](crate::shard_identity).
+    ///
     /// # Errors
     ///
-    /// Returns [`SqliteError::ShardMismatch`](crate::SqliteError::ShardMismatch)
-    /// when the file belongs to another slot or key name.
-    pub const fn claim_shard(
+    /// - [`SqliteError::InvalidShardSlot`](crate::SqliteError::InvalidShardSlot)
+    ///   for a slot outside 0 to 65534.
+    /// - [`SqliteError::ShardMismatch`](crate::SqliteError::ShardMismatch)
+    ///   when the file belongs to another slot or key name. The claim
+    ///   changes nothing.
+    pub fn claim_shard(
         &mut self,
         slot: autumn_harvest::types::ShardId,
         key_name: &str,
     ) -> SqliteResult<()> {
-        let _ = (slot, key_name);
+        let identity = crate::shard_identity::claim(&self.conn, slot, key_name)?;
+        self.shard_identity = Some(identity);
         Ok(())
     }
 
     /// The slot identity of the file, or `None` for an unclaimed file.
     #[must_use]
     pub const fn shard_identity(&self) -> Option<&crate::shard_identity::ShardIdentity> {
-        None
+        self.shard_identity.as_ref()
     }
 
     /// Set the shard router that plans the workflow id of a start with no
     /// business id. `None` removes it.
+    ///
+    /// In a claimed file, such a start takes an id that the router hashes to
+    /// the slot of the file. A later start that names the id then routes to
+    /// this file. The router never reaches the workflow context. So a
+    /// non-default child placement keeps its `Config` refusal, and a child
+    /// never lands outside this file.
     pub fn set_shard_router(&mut self, router: Option<autumn_harvest::shard::ShardRouter>) {
-        drop(router);
+        self.shard_router = router;
+    }
+
+    /// How a start of this runtime mints the ids of a new run.
+    pub(super) fn id_mint(&self) -> crate::shard_identity::IdMint<'_> {
+        crate::shard_identity::IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref())
     }
 
     /// Record that a fleet host opens this file under `epoch`. It never
@@ -315,8 +336,10 @@ impl SqliteRuntime {
         conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         // A failed setup builds no runtime, so `Drop` never runs. Release the
         // lock here, or an in-memory owner row would outlive the failed open.
-        let claim_sync = match Self::prepare(&conn, checkpointer) {
-            Ok(claim_sync) => claim_sync,
+        let prepared = Self::prepare(&conn, checkpointer)
+            .and_then(|claim_sync| Ok((claim_sync, crate::shard_identity::read(&conn)?)));
+        let (claim_sync, shard_identity) = match prepared {
+            Ok(prepared) => prepared,
             Err(err) => {
                 if let Some(lock) = &writer_lock {
                     lock.release(&conn);
@@ -366,6 +389,8 @@ impl SqliteRuntime {
             payload_codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             codec_column_cursor: crate::codec_rotation::ColumnCursor::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
+            shard_identity,
+            shard_router: None,
         })
     }
 

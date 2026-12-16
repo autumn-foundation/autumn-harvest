@@ -1261,6 +1261,23 @@ CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_quota
 -- The purge and the redrive filter read the rows of one run.
 CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_exec
     ON harvest_dead_letters (exec_id);
+
+-- The slot identity of this file. A fleet claims it once, and each id that
+-- the file mints encodes the slot. A slot fits in the 16 bits of an id, and
+-- the top value is the UNENCODED mark. The row never changes, so a claim as
+-- another slot is refused. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file. An older file holds no row and mints UNENCODED
+-- ids, as before.
+CREATE TABLE IF NOT EXISTS harvest_shard_identity (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    slot     INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 65534),
+    key_name TEXT    NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS harvest_shard_identity_immutable
+    BEFORE UPDATE ON harvest_shard_identity
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_shard_identity rows are immutable');
+END;
 "
 );
 

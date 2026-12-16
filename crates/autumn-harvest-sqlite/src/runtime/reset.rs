@@ -189,7 +189,9 @@ impl SqliteRuntime {
     ) -> SqliteResult<ResetResult> {
         self.seal_if_overdue(exec)?;
         let now = (self.now_fn)();
-        let new_exec = ExecutionId::new();
+        // The new run keeps the slot of the file, as a Postgres reset keeps
+        // the shard of its source.
+        let new_exec = self.id_mint().exec_id();
         let tx = self.conn.transaction()?;
         let CheckedReset {
             source,

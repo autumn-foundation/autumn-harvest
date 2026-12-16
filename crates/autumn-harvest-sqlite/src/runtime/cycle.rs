@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::HistoryCapReason;
+use crate::shard_identity::IdMint;
 use crate::{composition, dead_letter, queue, store, worker};
 
 use super::SqliteRuntime;
@@ -137,6 +138,7 @@ impl SqliteRuntime {
                 retry.workflow_name,
                 retry.config.clone(),
                 &retry.plan,
+                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )?;
         } else {
             composition::close_execution(&tx, exec, &failure.terminal, clock.decided_at)?;
@@ -401,7 +403,9 @@ impl SqliteRuntime {
                 "continue-as-new dropped dispatched work; the old run never resumes"
             );
         }
-        let successor = ExecutionId::new();
+        // The successor keeps the slot of the file, as a Postgres successor
+        // keeps the shard of its row.
+        let successor = self.id_mint().exec_id();
         // A cross-type successor starts with the settings of its own type.
         let type_config = successor_run
             .keys
@@ -460,6 +464,7 @@ impl SqliteRuntime {
                 input_check: None,
                 admission: None,
                 gated: false,
+                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             },
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.

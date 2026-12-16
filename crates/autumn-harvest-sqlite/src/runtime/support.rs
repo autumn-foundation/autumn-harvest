@@ -50,17 +50,23 @@ pub(super) fn duration_to_millis_ceil(d: std::time::Duration) -> i64 {
 /// `now` is the clock of the cycle. A live `system_now` reads it, so a clock
 /// read agrees with the timers and the activities of the cycle. A
 /// `run_until_blocked_as_of` drive then keeps one clock (issue #2276).
+///
+/// `shard_id` is the slot of the file, or `UNENCODED` for an unclaimed file.
+/// The core gives it to the context as the current shard of the run, as the
+/// Postgres worker gives the shard of the row. A `ParentShard` child then
+/// mints its id on it.
 pub(super) fn drive_span_meta(
     workflow_name: &str,
     workflow_id: &str,
     cancel_reason: Option<String>,
     parent_execution_id: Option<ExecutionId>,
     now: i64,
+    shard_id: i64,
 ) -> WorkflowExecuteSpanMeta {
     WorkflowExecuteSpanMeta {
         workflow_name: workflow_name.to_string(),
         workflow_id: workflow_id.to_string(),
-        shard_id: 0,
+        shard_id,
         queue_name: String::new(),
         drive_clock: Some(autumn_harvest::time::from_millisecond_clamped(now)),
         is_replay: false,

@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::rerun::{self as stored, RerunSource};
+use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -231,6 +232,7 @@ impl SqliteRuntime {
                 input_check: None,
                 admission,
                 gated: true,
+                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             },
         )?;
         let source_ref = exec.to_string();

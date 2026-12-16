@@ -243,6 +243,13 @@ pub struct SqliteRuntime {
     /// The rows of one batch of the re-encryption sweep. `0` or less turns
     /// the sweep off.
     codec_rotation_batch_size: i64,
+    /// The slot identity of the file. The open reads it, and
+    /// [`claim_shard`](Self::claim_shard) sets it. `None` mints `UNENCODED`
+    /// ids. See [`shard_identity`](crate::shard_identity).
+    shard_identity: Option<crate::shard_identity::ShardIdentity>,
+    /// The router that plans the workflow id of a start with no business
+    /// id. A drive never gives it to the workflow context.
+    shard_router: Option<autumn_harvest::shard::ShardRouter>,
 }
 
 impl Drop for SqliteRuntime {

@@ -60,6 +60,7 @@ impl WorkflowContext {
             child_timeout_seq: Mutex::new(0),
             child_placement_seq: Mutex::new(0),
             shard_router: None,
+            global_router_fallback: true,
             race_seq: Mutex::new(0),
             scope_seq: Mutex::new(0),
             shield_seq: Mutex::new(0),
@@ -333,6 +334,7 @@ mod constructor_tests {
             child_timeout_seq,
             child_placement_seq,
             shard_router,
+            global_router_fallback,
             current_shard_id,
             race_seq,
             scope_seq,
@@ -419,6 +421,7 @@ mod constructor_tests {
             assert_eq!(*seq.lock().unwrap(), 0);
         }
         assert!(shard_router.is_none());
+        assert!(*global_router_fallback);
         assert!(current_shard_id.is_none());
         assert!(scope_stack.lock().unwrap().is_empty());
         assert!(live_scopes.lock().unwrap().is_empty());
