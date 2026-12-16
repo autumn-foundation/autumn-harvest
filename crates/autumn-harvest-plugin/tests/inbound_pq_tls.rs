@@ -28,6 +28,7 @@ use autumn_web::config::{AutumnConfig, KeyExchange};
 use autumn_web::reexports::axum;
 use autumn_web::test::TestApp;
 use autumn_web::tls::{CertReloader, ServerTlsParts, TlsConnectInfo, TlsListener};
+use rustls::client::KeyShareSelector;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{NamedGroup, RootCertStore};
@@ -135,13 +136,18 @@ struct Reply {
 }
 
 /// Read `GET /harvest/health` from `server` with `provider`.
-async fn get_health(server: &Server, provider: Arc<CryptoProvider>) -> Fallible<Reply> {
+async fn get_health(
+    server: &Server,
+    provider: Arc<CryptoProvider>,
+    selector: &'static dyn KeyShareSelector,
+) -> Fallible<Reply> {
     let mut roots = RootCertStore::empty();
     roots.add(server.cert.clone())?;
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.kx_selector = selector;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let tcp = tokio::net::TcpStream::connect(server.addr).await?;
     let mut tls = connector
@@ -170,7 +176,12 @@ async fn get_health(server: &Server, provider: Arc<CryptoProvider>) -> Fallible<
 async fn the_management_api_negotiates_x25519mlkem768_by_default() -> Fallible<()> {
     let server = serve(KeyExchange::default()).await?;
 
-    let reply = get_health(&server, autumn_harvest::pq_tls::shared_crypto_provider()).await?;
+    let reply = get_health(
+        &server,
+        autumn_harvest::pq_tls::shared_crypto_provider(),
+        autumn_harvest::pq_tls::kx_selector(),
+    )
+    .await?;
 
     assert_eq!(reply.group, Some(NamedGroup::X25519MLKEM768));
     assert!(
@@ -187,7 +198,7 @@ async fn a_require_pq_harvest_client_reaches_the_management_api() -> Fallible<()
     let server = serve(KeyExchange::default()).await?;
     let client = IsolatedPolicy::new(KxPolicy::RequirePq);
 
-    let reply = get_health(&server, client.provider()).await?;
+    let reply = get_health(&server, client.provider(), client.kx_selector()).await?;
 
     assert_eq!(reply.group, Some(NamedGroup::X25519MLKEM768));
     assert!(
@@ -203,7 +214,12 @@ async fn a_require_pq_harvest_client_reaches_the_management_api() -> Fallible<()
 async fn a_classical_client_still_reaches_the_default_listener() -> Fallible<()> {
     let server = serve(KeyExchange::default()).await?;
 
-    let reply = get_health(&server, client_offering(&[aws_lc_rs::kx_group::X25519])).await?;
+    let reply = get_health(
+        &server,
+        client_offering(&[aws_lc_rs::kx_group::X25519]),
+        autumn_harvest::pq_tls::kx_selector(),
+    )
+    .await?;
 
     assert_eq!(reply.group, Some(NamedGroup::X25519));
     assert!(
@@ -224,11 +240,18 @@ async fn a_post_quantum_only_listener_refuses_a_classical_client() -> Fallible<(
         aws_lc_rs::kx_group::SECP384R1,
     ]);
     assert!(
-        get_health(&server, classical).await.is_err(),
+        get_health(&server, classical, autumn_harvest::pq_tls::kx_selector())
+            .await
+            .is_err(),
         "a classical-only client must not complete a handshake"
     );
 
-    let reply = get_health(&server, autumn_harvest::pq_tls::shared_crypto_provider()).await?;
+    let reply = get_health(
+        &server,
+        autumn_harvest::pq_tls::shared_crypto_provider(),
+        autumn_harvest::pq_tls::kx_selector(),
+    )
+    .await?;
     assert_eq!(reply.group, Some(NamedGroup::X25519MLKEM768));
     assert!(
         reply.status_line.contains(" 200 "),

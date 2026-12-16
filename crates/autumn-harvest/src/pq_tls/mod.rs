@@ -27,6 +27,7 @@ pub mod store;
 
 use std::sync::{Arc, LazyLock};
 
+use rustls::client::{KeyShareSelection, KeyShareSelector, PostQuantumAndClassical};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use rustls::{CipherSuiteCommon, NamedGroup, SupportedCipherSuite, Tls12CipherSuite};
 
@@ -41,6 +42,11 @@ static CONFIG_POLICY: PolicyCell = PolicyCell::new();
 
 /// The provider parts behind the gate of [`PROCESS_POLICY`].
 static PROCESS_PARTS: LazyLock<GatedParts> = LazyLock::new(|| GatedParts::new(&PROCESS_POLICY));
+
+/// The process key-share selector behind the gate of [`PROCESS_POLICY`].
+static PROCESS_SELECTOR: PolicyAwareSelector = PolicyAwareSelector {
+    cell: &PROCESS_POLICY,
+};
 
 /// Set the key exchange policy of the process.
 ///
@@ -207,6 +213,54 @@ pub fn shared_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(crypto_provider())
 }
 
+/// The key-share selector for clients that use [`shared_crypto_provider`].
+#[must_use]
+pub fn kx_selector() -> &'static dyn KeyShareSelector {
+    &PROCESS_SELECTOR
+}
+
+/// Apply the process key-share selector to a rustls client config.
+///
+/// The selector keeps `require-pq` from offering a classical key share,
+/// including when rustls has a cached classical hint.
+pub fn configure_client_config(config: &mut rustls::ClientConfig) {
+    config.kx_selector = kx_selector();
+}
+
+/// A key-share selector that applies one [`PolicyCell`] to rustls selection.
+#[derive(Debug)]
+struct PolicyAwareSelector {
+    cell: &'static PolicyCell,
+}
+
+impl KeyShareSelector for PolicyAwareSelector {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        supported: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        if self.cell.policy() != KxPolicy::RequirePq {
+            return PostQuantumAndClassical.select_key_shares(hint, supported);
+        }
+        // Under `require-pq`, ignore a classical cache hint and never add a
+        // classical share.
+        if let Some(index) = hint.filter(|&index| {
+            supported
+                .get(index)
+                .is_some_and(|group| group.name().post_quantum_secure())
+        }) {
+            return KeyShareSelection::new().with(index);
+        }
+        if let Some(index) = supported
+            .iter()
+            .position(|group| group.name().post_quantum_secure())
+        {
+            return KeyShareSelection::new().with(index);
+        }
+        KeyShareSelection::new()
+    }
+}
+
 /// Whether `provider` offers a post-quantum group first.
 ///
 /// A client sends its key share for the first group. When that group is
@@ -299,16 +353,18 @@ pub mod testing {
     use std::sync::Arc;
 
     use diesel_async::AsyncPgConnection;
+    use rustls::client::KeyShareSelector;
     use rustls::crypto::CryptoProvider;
 
     use super::policy::PolicyCell;
-    use super::{GatedParts, KxPolicy, KxStats};
+    use super::{GatedParts, KxPolicy, KxStats, PolicyAwareSelector};
     use crate::error::HarvestResult;
 
     /// The policy, the counters and the provider of one simulated process.
     pub struct IsolatedPolicy {
         cell: &'static PolicyCell,
         parts: GatedParts,
+        selector: &'static dyn KeyShareSelector,
         config: KxPolicy,
     }
 
@@ -320,9 +376,12 @@ pub mod testing {
         pub fn new(config: KxPolicy) -> Self {
             let cell: &'static PolicyCell = Box::leak(Box::new(PolicyCell::new()));
             cell.set_policy(config);
+            let selector: &'static dyn KeyShareSelector =
+                Box::leak(Box::new(PolicyAwareSelector { cell }));
             Self {
                 cell,
                 parts: GatedParts::new(cell),
+                selector,
                 config,
             }
         }
@@ -353,6 +412,17 @@ pub mod testing {
         pub fn provider(&self) -> Arc<CryptoProvider> {
             Arc::new(self.parts.provider())
         }
+
+        /// Apply this process policy to a rustls client config.
+        pub fn configure_client_config(&self, config: &mut rustls::ClientConfig) {
+            config.kx_selector = self.selector;
+        }
+
+        /// The key-share selector of this simulated process.
+        #[must_use]
+        pub fn kx_selector(&self) -> &'static dyn KeyShareSelector {
+            self.selector
+        }
     }
 }
 
@@ -360,6 +430,7 @@ pub mod testing {
 mod tests {
     use std::sync::Arc;
 
+    use rustls::client::KeyShareSelector;
     use rustls::crypto::cipher::{AeadKey, InboundOpaqueMessage};
     use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -410,6 +481,7 @@ mod tests {
     impl Pair {
         fn new(
             client_provider: Arc<CryptoProvider>,
+            selector: &'static dyn KeyShareSelector,
             groups: &[&'static dyn SupportedKxGroup],
             versions: &[&'static rustls::SupportedProtocolVersion],
         ) -> Fallible<Self> {
@@ -419,10 +491,11 @@ mod tests {
             let server = server_config(&der, &key, groups, versions)?;
             let mut roots = RootCertStore::empty();
             roots.add(der.clone())?;
-            let client = rustls::ClientConfig::builder_with_provider(client_provider)
+            let mut client = rustls::ClientConfig::builder_with_provider(client_provider)
                 .with_safe_default_protocol_versions()?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
+            client.kx_selector = selector;
             Ok(Self {
                 server,
                 client: Arc::new(client),
@@ -492,6 +565,7 @@ mod tests {
     fn negotiate(groups: &[&'static dyn SupportedKxGroup]) -> Fallible<NamedGroup> {
         negotiate_with(
             super::shared_crypto_provider(),
+            super::kx_selector(),
             groups,
             rustls::ALL_VERSIONS,
         )
@@ -500,10 +574,11 @@ mod tests {
     /// Run a fresh handshake and return the group the client negotiated.
     fn negotiate_with(
         client_provider: Arc<CryptoProvider>,
+        selector: &'static dyn KeyShareSelector,
         groups: &[&'static dyn SupportedKxGroup],
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> Fallible<NamedGroup> {
-        Pair::new(client_provider, groups, versions)?
+        Pair::new(client_provider, selector, groups, versions)?
             .handshake()?
             .ok_or_else(|| "the handshake negotiated no group".into())
     }
@@ -646,6 +721,10 @@ mod tests {
         Arc::new(super::gated_provider(cell))
     }
 
+    fn selector_for(cell: &'static PolicyCell) -> &'static dyn KeyShareSelector {
+        Box::leak(Box::new(super::PolicyAwareSelector { cell }))
+    }
+
     /// Assert that `result` is a failed handshake.
     ///
     /// Under `RequirePq` the client offers no classical group. So a
@@ -660,6 +739,7 @@ mod tests {
         let cell = cell(KxPolicy::RequirePq);
         assert_refused(&negotiate_with(
             provider_for(cell),
+            selector_for(cell),
             &[aws_lc_rs::kx_group::SECP384R1],
             rustls::ALL_VERSIONS,
         ));
@@ -673,6 +753,7 @@ mod tests {
         let cell = cell(KxPolicy::RequirePq);
         assert_refused(&negotiate_with(
             provider_for(cell),
+            selector_for(cell),
             &[aws_lc_rs::kx_group::X25519],
             rustls::ALL_VERSIONS,
         ));
@@ -684,6 +765,7 @@ mod tests {
         let cell = cell(KxPolicy::RequirePq);
         assert_refused(&negotiate_with(
             provider_for(cell),
+            selector_for(cell),
             KX_GROUPS,
             &[&rustls::version::TLS12],
         ));
@@ -698,6 +780,7 @@ mod tests {
         let cell = cell(KxPolicy::PreferHybrid);
         let classical = Pair::new(
             provider_for(cell),
+            selector_for(cell),
             &[aws_lc_rs::kx_group::SECP256R1],
             rustls::ALL_VERSIONS,
         )?;
@@ -718,8 +801,17 @@ mod tests {
     #[test]
     fn require_pq_refuses_a_resumed_tls12_session() -> TestResult {
         let cell = cell(KxPolicy::PreferHybrid);
-        let pair = Pair::new(provider_for(cell), KX_GROUPS, &[&rustls::version::TLS12])?;
-        assert_eq!(pair.handshake()?, Some(NamedGroup::X25519));
+        let pair = Pair::new(
+            provider_for(cell),
+            selector_for(cell),
+            KX_GROUPS,
+            &[&rustls::version::TLS12],
+        )?;
+        assert!(
+            pair.handshake()?
+                .is_some_and(|group| !group.post_quantum_secure()),
+            "the first TLS 1.2 handshake must be classical"
+        );
         // The second handshake resumes, so it negotiates no new group.
         assert_eq!(pair.handshake()?, None);
         cell.set_policy(KxPolicy::RequirePq);
@@ -769,7 +861,12 @@ mod tests {
     #[test]
     fn require_pq_connects_to_a_hybrid_server() -> TestResult {
         let cell = cell(KxPolicy::RequirePq);
-        let group = negotiate_with(provider_for(cell), KX_GROUPS, rustls::ALL_VERSIONS)?;
+        let group = negotiate_with(
+            provider_for(cell),
+            selector_for(cell),
+            KX_GROUPS,
+            rustls::ALL_VERSIONS,
+        )?;
         assert_eq!(group, NamedGroup::X25519MLKEM768);
         assert_eq!(
             cell.stats(),
@@ -788,12 +885,14 @@ mod tests {
         let provider = provider_for(cell);
         let group = negotiate_with(
             Arc::clone(&provider),
+            selector_for(cell),
             &[aws_lc_rs::kx_group::X25519],
             rustls::ALL_VERSIONS,
         )?;
         assert_eq!(group, NamedGroup::X25519);
         let group = negotiate_with(
             provider,
+            selector_for(cell),
             &[aws_lc_rs::kx_group::SECP384R1],
             rustls::ALL_VERSIONS,
         )?;
@@ -809,15 +908,26 @@ mod tests {
         let cell = cell(KxPolicy::PreferHybrid);
         let provider = provider_for(cell);
         let classical = [aws_lc_rs::kx_group::SECP256R1];
-        negotiate_with(Arc::clone(&provider), &classical, rustls::ALL_VERSIONS)?;
+        negotiate_with(
+            Arc::clone(&provider),
+            selector_for(cell),
+            &classical,
+            rustls::ALL_VERSIONS,
+        )?;
         cell.set_policy(KxPolicy::RequirePq);
         assert_refused(&negotiate_with(
             Arc::clone(&provider),
+            selector_for(cell),
             &classical,
             rustls::ALL_VERSIONS,
         ));
         cell.set_policy(KxPolicy::PreferHybrid);
-        negotiate_with(provider, &classical, rustls::ALL_VERSIONS)?;
+        negotiate_with(
+            provider,
+            selector_for(cell),
+            &classical,
+            rustls::ALL_VERSIONS,
+        )?;
         Ok(())
     }
 

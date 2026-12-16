@@ -131,11 +131,12 @@ async fn connect_for_migration(
     // `ClientConfig::builder()` panics when there is none. It offers a hybrid
     // post-quantum key exchange first (issue #2865).
     let provider = autumn_harvest::pq_tls::shared_crypto_provider();
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| migrate_error(database_url, redacted, &error))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    autumn_harvest::pq_tls::configure_client_config(&mut tls_config);
 
     let (client, connection) = config
         .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config))
