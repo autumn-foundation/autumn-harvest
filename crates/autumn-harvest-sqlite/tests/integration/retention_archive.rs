@@ -574,3 +574,72 @@ async fn retention_archive_carries_parent_execution_id() {
         assert_doc_replays(doc).await;
     }
 }
+
+// ── Tenancy ──────────────────────────────────────────────────────────────────
+
+/// Start `archive_wf` for `tenant` and drive it to its end.
+async fn finish_for(rt: &mut SqliteRuntime, tenant: Option<&str>) -> ExecutionId {
+    let mut options = autumn_harvest_sqlite::StartOptions::new();
+    if let Some(tenant) = tenant {
+        options = options.tenant(tenant);
+    }
+    let exec = rt
+        .start_workflow_with_options("archive_wf", json!({}), options)
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    exec
+}
+
+/// Mirrors `retention_archive_carries_the_run_tenant`. The archive keeps
+/// the tenant of the run, so the archived-history route can scope a read.
+#[tokio::test]
+async fn retention_archive_carries_the_run_tenant() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let acme = finish_for(&mut rt, Some("acme")).await;
+    let plain = finish_for(&mut rt, None).await;
+    let archiver = TestArchiver::default();
+
+    let report = pass(&mut rt, &archiver).await;
+    assert_eq!(report.removed, 2, "{report:?}");
+    let docs = archiver.docs();
+    let tenant_of = |exec| {
+        docs.iter()
+            .find(|doc| doc.execution_id == exec)
+            .map(|doc| doc.tenant.clone())
+            .expect("archived")
+    };
+    assert_eq!(tenant_of(acme).as_deref(), Some("acme"));
+    assert_eq!(tenant_of(plain), None);
+    for doc in &docs {
+        assert_doc_replays(doc).await;
+    }
+}
+
+/// A batch of a tenant file stamps that tenant on each run with none. A
+/// run keeps its own tenant.
+#[tokio::test]
+async fn a_file_tenant_stamps_each_run_with_no_tenant() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let own = finish_for(&mut rt, Some("bee")).await;
+    let plain = finish_for(&mut rt, None).await;
+    let archiver = TestArchiver::default();
+
+    let mut batch = rt
+        .select_archive_batch_as_of(two_days_on(), &PurgePolicy::new().max_age(DAY))
+        .unwrap()
+        .expect("two candidates");
+    batch.set_file_tenant("acme");
+    batch.archive(None, &archiver, TIMEOUT).await;
+    let docs = archiver.docs();
+    let tenant_of = |exec| {
+        docs.iter()
+            .find(|doc| doc.execution_id == exec)
+            .and_then(|doc| doc.tenant.clone())
+    };
+    assert_eq!(tenant_of(own).as_deref(), Some("bee"));
+    assert_eq!(tenant_of(plain).as_deref(), Some("acme"));
+}

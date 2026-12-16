@@ -236,6 +236,15 @@ pub struct HistoryExportDocument {
     /// [`testing::HistorySnapshot::start_provenance`]: crate::testing::HistorySnapshot::start_provenance
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_provenance: Option<crate::types::StartProvenance>,
+    /// The tenant of the run, from the `tenant` column.
+    ///
+    /// Retention stamps it on an archive. The archived-history route then
+    /// serves a tenant-bound caller only the archives of its own tenant. An
+    /// export route leaves it out. `None` for a run with no tenant, an
+    /// export or a legacy archive. Non-payload metadata, so it is never
+    /// redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 /// Input needed to export one workflow execution history.
@@ -541,6 +550,7 @@ pub fn export_history_decoded(
         parent_execution_id: request.parent_execution_id,
         // Start provenance (issue #2082) — non-payload metadata, never redacted.
         start_provenance: request.start_provenance,
+        tenant: None,
     };
 
     let actual_bytes = measure_export_bytes(&mut document)?;

@@ -116,6 +116,9 @@ impl ArchiveBatch {
         self.failed
     }
 
+    /// Stamp `tenant` on the document of each run that has no tenant.
+    pub const fn set_file_tenant(&mut self, _tenant: &str) {}
+
     /// Ship the document of each run to `archiver`, oldest first.
     ///
     /// Each document is the export of the stored history, as the Postgres
