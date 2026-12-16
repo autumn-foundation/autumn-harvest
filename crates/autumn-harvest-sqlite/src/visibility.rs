@@ -170,6 +170,9 @@ pub struct ExecutionFilter {
     pub legal_hold_at: Option<Timestamp>,
     /// Only runs that breached their SLA. `false` matches every run.
     pub sla_breached: bool,
+    /// Leave out the runs of the synthetic liveness canary, as the Postgres
+    /// run list does. `false` keeps them.
+    pub exclude_canaries: bool,
     /// Only rows before this cursor. `None` reads from the newest row.
     pub before: Option<ListCursor>,
     /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
@@ -266,6 +269,13 @@ impl ExecutionFilter {
     #[must_use]
     pub const fn sla_breached(mut self) -> Self {
         self.sla_breached = true;
+        self
+    }
+
+    /// Leave out the runs of the synthetic liveness canary.
+    #[must_use]
+    pub const fn exclude_canaries(mut self) -> Self {
+        self.exclude_canaries = true;
         self
     }
 
@@ -895,6 +905,18 @@ impl SqliteReader {
         limit: usize,
     ) -> SqliteResult<Vec<crate::CanarySample>> {
         crate::version_reads::canary_sample(&self.conn, workflow_name, skipped, limit)
+    }
+
+    /// The newest runs of the synthetic liveness canary, at most `limit`.
+    ///
+    /// The newest close comes first, and an open run comes last. The read
+    /// takes no payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn canary_rows(&self, limit: u32) -> SqliteResult<Vec<crate::CanaryRun>> {
+        crate::admin_reads::canary_rows(&self.conn, limit)
     }
 
     /// The usage of each group in the window of `query`, by group name.

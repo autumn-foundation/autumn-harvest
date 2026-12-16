@@ -162,6 +162,25 @@ fn group_key() -> String {
     )
 }
 
+/// One run of the synthetic liveness canary, as `GET /admin/canary` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanaryRun {
+    /// The workflow name. It names the probe queue.
+    pub workflow_name: String,
+    /// The state, such as `COMPLETED` or `TIMED_OUT`.
+    pub state: String,
+    /// The `WorkflowStarted` time.
+    pub started_at: Option<Timestamp>,
+    /// The time of the terminal write. An open run has none.
+    pub closed_at: Option<Timestamp>,
+}
+
+/// See [`SqliteReader::canary_rows`](crate::SqliteReader::canary_rows).
+pub fn canary_rows(conn: &Connection, limit: u32) -> SqliteResult<Vec<CanaryRun>> {
+    let _ = (conn, limit);
+    Ok(Vec::new())
+}
+
 /// See [`SqliteReader::usage`](crate::SqliteReader::usage).
 ///
 /// Four reads give the four metric families. Each reads the window, and the

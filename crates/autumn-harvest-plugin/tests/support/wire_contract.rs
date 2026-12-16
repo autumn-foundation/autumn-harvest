@@ -1022,3 +1022,75 @@ pub fn replay_canary_audit_row(row: &Value, report: &Value) {
     );
     assert_eq!(row["error_summary"], summary.as_str(), "{row}");
 }
+
+// ── GET /admin/canary ────────────────────────────────────────────────────────
+
+/// `GET /admin/canary`: the status, the staleness window and one probe per
+/// queue and shard, sorted. A probe with no success has no age and no
+/// round trip, and it is stale.
+pub fn canary_report_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "as_of",
+            "staleness_window_secs",
+            "probes",
+            "unavailable_shards",
+        ],
+    );
+    assert!(
+        ["complete", "partial", "unavailable"].contains(&body["status"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    assert!(body["as_of"].is_string(), "{body}");
+    assert!(body["staleness_window_secs"].is_i64(), "{body}");
+    let probes = body["probes"].as_array().expect("probes is an array");
+    for probe in probes {
+        has_exactly(
+            probe,
+            &[
+                "queue",
+                "shard",
+                "last_success_at",
+                "age_of_last_success_secs",
+                "last_roundtrip_ms",
+                "success_count",
+                "failure_count",
+                "stale",
+            ],
+        );
+        assert!(probe["queue"].is_string(), "{probe}");
+        assert!(probe["shard"].is_i64(), "{probe}");
+        assert!(probe["success_count"].is_i64(), "{probe}");
+        assert!(probe["failure_count"].is_i64(), "{probe}");
+        assert!(probe["stale"].is_boolean(), "{probe}");
+        if probe["last_success_at"].is_null() {
+            assert!(probe["age_of_last_success_secs"].is_null(), "{probe}");
+            assert!(probe["last_roundtrip_ms"].is_null(), "{probe}");
+            assert_eq!(probe["stale"], true, "{probe}");
+        } else {
+            assert!(probe["last_success_at"].is_string(), "{probe}");
+            assert!(probe["age_of_last_success_secs"].is_i64(), "{probe}");
+            assert!(probe["last_roundtrip_ms"].is_i64(), "{probe}");
+        }
+    }
+    let order: Vec<(&str, i64)> = probes
+        .iter()
+        .map(|probe| {
+            (
+                probe["queue"].as_str().unwrap_or(""),
+                probe["shard"].as_i64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    assert_eq!(order, sorted, "the probes are sorted: {body}");
+    for shard in body["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards is an array")
+    {
+        has_exactly(shard, &["shard_id", "reason"]);
+    }
+}

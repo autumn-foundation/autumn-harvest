@@ -1097,3 +1097,169 @@ fn the_start_option_builders_set_each_field() {
     assert_eq!(options.memo, Some(json!("m")));
     assert_eq!(options.search_attributes, attrs(&[("k", json!(1))]));
 }
+
+// ── Synthetic liveness canary ────────────────────────────────────────────────
+
+/// The probe of the `default` queue.
+const PROBE_DEFAULT: &str = "__harvest_canary_probe__default";
+
+/// The probe of the `email` queue. It fails.
+const PROBE_EMAIL: &str = "__harvest_canary_probe__email";
+
+/// The probe of the `slow` queue. It waits.
+const PROBE_SLOW: &str = "__harvest_canary_probe__slow";
+
+/// 2026-01-01T00:00:00Z in epoch milliseconds.
+const CANARY_T0: i64 = 1_767_225_600_000;
+
+/// A file runtime with the three probes, `echo` and the clock `clock`.
+fn canary_runtime(
+    db: &Path,
+    clock: &std::sync::Arc<std::sync::atomic::AtomicI64>,
+) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(db).unwrap();
+    rt.register_workflow(&echo_info());
+    rt.register_workflow(&WorkflowInfo {
+        name: PROBE_DEFAULT,
+        ..echo_info()
+    });
+    rt.register_workflow(&WorkflowInfo {
+        name: PROBE_EMAIL,
+        ..fails_info()
+    });
+    rt.register_workflow(&WorkflowInfo {
+        name: PROBE_SLOW,
+        ..waits_info()
+    });
+    let ticks = clock.clone();
+    rt.set_clock(move || {
+        Timestamp::from_millisecond(ticks.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+    });
+    rt
+}
+
+/// The time `ms` milliseconds after [`CANARY_T0`].
+fn canary_at(ms: i64) -> Timestamp {
+    Timestamp::from_millisecond(CANARY_T0 + ms).unwrap()
+}
+
+/// Start `name` at `start_ms` and drive it at `drive_ms`, both after
+/// [`CANARY_T0`].
+async fn canary_run(
+    rt: &mut SqliteRuntime,
+    clock: &std::sync::atomic::AtomicI64,
+    name: &str,
+    (start_ms, drive_ms): (i64, i64),
+) -> ExecutionId {
+    clock.store(CANARY_T0 + start_ms, std::sync::atomic::Ordering::SeqCst);
+    let exec = rt.start_workflow(name, json!(0)).unwrap();
+    clock.store(CANARY_T0 + drive_ms, std::sync::atomic::Ordering::SeqCst);
+    rt.run_until_blocked_as_of(exec, canary_at(drive_ms))
+        .await
+        .unwrap();
+    exec
+}
+
+/// The Postgres list hides the canary runs unless a filter names a probe.
+/// The SQLite filter takes the same choice from the plugin.
+#[tokio::test]
+async fn a_list_that_excludes_canaries_hides_every_probe_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("canary.db");
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(CANARY_T0));
+    let mut rt = canary_runtime(&db, &clock);
+    let probe = canary_run(&mut rt, &clock, PROBE_DEFAULT, (0, 1_000)).await;
+    let plain = canary_run(&mut rt, &clock, "echo", (2_000, 3_000)).await;
+
+    assert_eq!(
+        ids(&rt, &ExecutionFilter::new().exclude_canaries()),
+        vec![plain]
+    );
+    assert_eq!(ids(&rt, &ExecutionFilter::new()), vec![plain, probe]);
+    assert_eq!(
+        ids(&rt, &ExecutionFilter::new().workflow_name(PROBE_DEFAULT)),
+        vec![probe]
+    );
+}
+
+/// The Postgres fleet count leaves out every canary run, even when the
+/// filter names a probe.
+#[tokio::test]
+async fn a_count_never_counts_a_canary_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("canary.db");
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(CANARY_T0));
+    let mut rt = canary_runtime(&db, &clock);
+    canary_run(&mut rt, &clock, PROBE_DEFAULT, (0, 1_000)).await;
+    canary_run(&mut rt, &clock, "echo", (2_000, 3_000)).await;
+
+    let reader = SqliteReader::open(&db).unwrap();
+    let rows = reader
+        .count_executions(&autumn_harvest_sqlite::CountFilter::default())
+        .unwrap();
+    let flat: Vec<(&str, &str, i64)> = rows
+        .iter()
+        .map(|row| (row.state.as_str(), row.workflow_name.as_str(), row.count))
+        .collect();
+    assert_eq!(flat, [("COMPLETED", "echo", 1)]);
+    let named = autumn_harvest_sqlite::CountFilter {
+        workflow_name: Some(PROBE_DEFAULT.to_string()),
+        ..autumn_harvest_sqlite::CountFilter::default()
+    };
+    assert!(reader.count_executions(&named).unwrap().is_empty());
+}
+
+/// The canary read takes each probe run, newest close first, and an open
+/// run last. It takes no other run, and it stops at its limit.
+#[tokio::test]
+async fn the_canary_rows_come_newest_close_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("canary.db");
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(CANARY_T0));
+    let mut rt = canary_runtime(&db, &clock);
+    canary_run(&mut rt, &clock, PROBE_DEFAULT, (0, 1_000)).await;
+    canary_run(&mut rt, &clock, PROBE_EMAIL, (2_000, 3_000)).await;
+    canary_run(&mut rt, &clock, PROBE_SLOW, (4_000, 4_500)).await;
+    canary_run(&mut rt, &clock, PROBE_DEFAULT, (5_000, 7_000)).await;
+    canary_run(&mut rt, &clock, "echo", (8_000, 9_000)).await;
+
+    let reader = SqliteReader::open(&db).unwrap();
+    let rows = reader.canary_rows(500).unwrap();
+    let flat: Vec<(&str, &str, Option<Timestamp>, Option<Timestamp>)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.workflow_name.as_str(),
+                row.state.as_str(),
+                row.started_at,
+                row.closed_at,
+            )
+        })
+        .collect();
+    assert_eq!(
+        flat,
+        [
+            (
+                PROBE_DEFAULT,
+                "COMPLETED",
+                Some(canary_at(5_000)),
+                Some(canary_at(7_000))
+            ),
+            (
+                PROBE_EMAIL,
+                "FAILED",
+                Some(canary_at(2_000)),
+                Some(canary_at(3_000))
+            ),
+            (
+                PROBE_DEFAULT,
+                "COMPLETED",
+                Some(canary_at(0)),
+                Some(canary_at(1_000))
+            ),
+            (PROBE_SLOW, "RUNNING", Some(canary_at(4_000)), None),
+        ]
+    );
+    let first_two = reader.canary_rows(2).unwrap();
+    assert_eq!(first_two, rows[..2]);
+}

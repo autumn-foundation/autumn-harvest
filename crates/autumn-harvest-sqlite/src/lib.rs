@@ -1056,6 +1056,7 @@ mod write_ledger_export;
 pub use autumn_harvest::llm_ledger::LlmCall;
 pub use autumn_harvest::{ExecutionId, ExternalActivityToken, WorkflowEvent};
 
+pub use crate::admin_reads::CanaryRun;
 #[doc(hidden)]
 pub use crate::admin_reads::{
     ScheduleOverrideRow, UNATTRIBUTED_GROUP, UsageQuery, UsageRow, schema_tables,

@@ -142,6 +142,9 @@ mod tls_policy_parity;
 #[path = "sqlite_plugin/replay_canary_parity.rs"]
 mod replay_canary_parity;
 
+#[path = "sqlite_plugin/canary_parity.rs"]
+mod canary_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
@@ -400,24 +403,30 @@ async fn app_code_gets_the_handle_from_the_app_state() {
     assert_eq!(result["output"]["shouted"], "hi ANT app=true");
 }
 
+/// A webhook queue for the refusal test. Each remaining refused option
+/// needs the webhook or connector feature.
+#[cfg(feature = "webhooks")]
+#[webhook(path = "/hooks/greet", starts = "greet", queue = "fast")]
+fn queued_greet(_ctx: &WebhookCtx, evt: Value) -> Result<WorkflowId, String> {
+    Ok(WorkflowId::new(evt.to_string()))
+}
+
+#[cfg(feature = "webhooks")]
 #[test]
 fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
     let dir = tempfile::tempdir().unwrap();
-    let built =
-        std::panic::catch_unwind(|| {
-            TestApp::new()
-                .config(config(dir.path()))
-                .plugin(plugin().synthetic_canary(
-                    autumn_harvest_plugin::canary::CanaryConfig::new(Duration::from_secs(30)),
-                ))
-        });
+    let built = std::panic::catch_unwind(|| {
+        TestApp::new()
+            .config(config(dir.path()))
+            .plugin(plugin().webhooks(webhooks![queued_greet]))
+    });
     let payload = built.err().expect("the build refuses the option");
     let message = payload
         .downcast_ref::<String>()
         .cloned()
         .unwrap_or_default();
     assert!(
-        message.contains("HarvestPlugin::synthetic_canary (#2946)"),
+        message.contains("#[webhook(queue = ..)]: one SQLite writer drains every queue (#2948)"),
         "{message}"
     );
 }

@@ -511,6 +511,29 @@ pub fn register_canary(mut builder: HarvestBuilder, cfg: &CanaryConfig) -> Harve
     builder
 }
 
+/// The probe schedule that a backend can store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeSchedule {
+    /// One fire on each writable shard, on the probe queue. Postgres stores
+    /// this shape.
+    PerWritableShard,
+    /// One fire on the `default` queue of the file. One SQLite writer
+    /// drains every queue, so the probe still dispatches its activity on
+    /// the probe queue.
+    SingleWriter,
+}
+
+/// [`register_canary`] with the probe schedule of a backend.
+#[must_use]
+pub fn register_canary_on(
+    builder: HarvestBuilder,
+    cfg: &CanaryConfig,
+    schedule: ProbeSchedule,
+) -> HarvestBuilder {
+    let _ = schedule;
+    register_canary(builder, cfg)
+}
+
 // ── `GET /admin/canary` read model (issue #796) ─────────────────────────────
 //
 // This is the OBSERVE side of the synthetic liveness canary. Per `(queue,
@@ -1182,6 +1205,78 @@ mod tests {
         assert!(
             built.is_ok(),
             "register_canary output must build: {built:?}"
+        );
+    }
+
+    /// The SQLite shape keeps one fire per probe on the `default` queue.
+    /// The input still names the probe queue, and the rest of the
+    /// registration is the Postgres one.
+    #[test]
+    fn register_canary_single_writer_shape() {
+        let cfg = CanaryConfig::new(Duration::from_secs(30))
+            .with_queues(vec!["default".to_string(), "email".to_string()]);
+        let builder =
+            register_canary_on(HarvestBuilder::default(), &cfg, ProbeSchedule::SingleWriter);
+        for queue in ["default", "email"] {
+            let name = format!("__harvest_canary_probe__{queue}");
+            let s = canary_schedule(&builder, &name);
+            assert!(!s.all_writable_shards, "{name}");
+            assert_eq!(s.queue_name, "default", "{name}");
+            assert!(matches!(s.overlap_policy, OverlapPolicy::Skip), "{name}");
+            assert_eq!(s.execution_timeout, Some(cfg.per_probe_timeout()));
+            assert_eq!(s.schedule, Schedule::Interval(cfg.interval()));
+            assert_eq!(s.input, serde_json::json!({ "queue": queue }));
+            assert!(
+                builder
+                    .retention_config()
+                    .workflow_overrides()
+                    .contains_key(name.as_str())
+            );
+        }
+        let activity_count = builder
+            .activity_infos()
+            .iter()
+            .filter(|a| a.name == autumn_harvest::canary::CANARY_ACTIVITY_NAME)
+            .count();
+        assert_eq!(activity_count, 1);
+        let built = builder.try_build();
+        assert!(built.is_ok(), "got: {:?}", built.err());
+    }
+
+    /// The Postgres shape is the output of [`register_canary`].
+    #[test]
+    fn register_canary_per_writable_shard_shape_is_the_postgres_one() {
+        let cfg = CanaryConfig::new(Duration::from_secs(30));
+        let builder = register_canary_on(
+            HarvestBuilder::default(),
+            &cfg,
+            ProbeSchedule::PerWritableShard,
+        );
+        let s = canary_schedule(&builder, "__harvest_canary_probe__default");
+        assert!(s.all_writable_shards);
+        assert_eq!(s.queue_name, "default");
+    }
+
+    /// A SQLite runtime stores each schedule of the SQLite shape. It
+    /// refuses the Postgres shape, which asks for every writable shard.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn the_single_writer_schedule_opens_on_a_sqlite_runtime() {
+        let cfg = CanaryConfig::new(Duration::from_secs(30))
+            .with_queues(vec!["default".to_string(), "email".to_string()]);
+        let builder =
+            register_canary_on(HarvestBuilder::default(), &cfg, ProbeSchedule::SingleWriter);
+        let mut rt = autumn_harvest_sqlite::SqliteRuntime::open_in_memory().unwrap();
+        for info in builder.workflow_infos() {
+            rt.register_workflow(info);
+        }
+        for schedule in builder.workflow_schedules() {
+            rt.upsert_schedule(schedule).unwrap();
+        }
+        let postgres = register_canary(HarvestBuilder::default(), &cfg);
+        assert!(
+            rt.upsert_schedule(&postgres.workflow_schedules()[0])
+                .is_err()
         );
     }
 

@@ -92,6 +92,30 @@ pub fn is_reserved_canary_name(name: &str) -> bool {
     is_canary_workflow(name) || name == CANARY_ACTIVITY_NAME
 }
 
+/// The probe queue of the canary workflow `name`, or `None` when `name`
+/// does not follow the naming scheme of a probe.
+///
+/// The plugin names each probe `{CANARY_WORKFLOW_NAME_PREFIX}__{queue}`.
+/// This function returns the part after the double underscore. A backend
+/// that stores no queue on a run reads the probe queue from the name.
+#[must_use]
+pub fn probe_queue(name: &str) -> Option<&str> {
+    let _ = name;
+    None
+}
+
+/// Whether a run list hides the canary runs, for the `workflow_name` filter
+/// of the request.
+///
+/// A list hides the canary runs by default. A filter that names a canary
+/// workflow opts back in, so the caller sees the runs of that probe. Each
+/// backend calls this one rule.
+#[must_use]
+pub fn exclude_canary_from_list(workflow_name: Option<&str>) -> bool {
+    let _ = workflow_name;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +202,40 @@ mod tests {
                 "`{business}` must keep incrementing harvest.workflow.terminal"
             );
         }
+    }
+
+    #[test]
+    fn probe_queue_reads_the_queue_after_the_double_underscore() {
+        assert_eq!(
+            probe_queue("__harvest_canary_probe__default"),
+            Some("default")
+        );
+        assert_eq!(probe_queue("__harvest_canary_probe__email"), Some("email"));
+        assert_eq!(
+            probe_queue("__harvest_canary_probe__priority__email"),
+            Some("priority__email")
+        );
+    }
+
+    #[test]
+    fn probe_queue_is_none_for_a_name_outside_the_scheme() {
+        assert_eq!(probe_queue(CANARY_WORKFLOW_NAME_PREFIX), None);
+        assert_eq!(probe_queue(CANARY_ACTIVITY_NAME), None);
+        assert_eq!(probe_queue("onboarding"), None);
+        assert_eq!(probe_queue("x__harvest_canary_probe__default"), None);
+    }
+
+    #[test]
+    fn exclude_canary_from_list_hides_canaries_by_default() {
+        assert!(exclude_canary_from_list(None));
+        assert!(exclude_canary_from_list(Some("onboarding")));
+    }
+
+    #[test]
+    fn exclude_canary_from_list_includes_canaries_when_explicitly_filtered() {
+        assert!(!exclude_canary_from_list(Some(
+            "__harvest_canary_probe__default"
+        )));
+        assert!(!exclude_canary_from_list(Some(CANARY_WORKFLOW_NAME_PREFIX)));
     }
 }
