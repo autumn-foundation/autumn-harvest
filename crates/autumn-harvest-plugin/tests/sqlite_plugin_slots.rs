@@ -311,6 +311,35 @@ async fn assert_replays(harvest: &HarvestSqlite, exec: &str, workflow: WorkflowI
     );
 }
 
+/// Close every open slot once each run of `execs` waits for its signal.
+///
+/// A slot closed with due work reopens for its wake, as it must. So the
+/// helper waits for the activity of each run, then closes the slots until
+/// none reopens.
+async fn close_until_idle(host: &Host, execs: &[&str]) {
+    for exec in execs {
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}/history"),
+            |body| {
+                body["events"]
+                    .as_array()
+                    .is_some_and(|events| events.iter().any(|e| e["type"] == "ActivityCompleted"))
+            },
+        )
+        .await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        host.close_open().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if host.harvest().database_fleet().open_keys().is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "a slot kept its due work");
+    }
+}
+
 /// The Harvest of `slot`, opened for a test read.
 async fn slot_harvest(host: &Host, slot: ShardId) -> HarvestSqlite {
     let key = FleetDbKey::slot(u16::try_from(slot.as_i32()).unwrap()).unwrap();
@@ -369,12 +398,8 @@ async fn an_exec_id_routes_to_its_slot_file_without_a_scan() {
     let exec = start(&host.client, "slot_flow", &workflow_id, json!(true)).await;
     // A second slot holds a run too, so a scan would open it.
     let other = id_on(4, "slot_flow", slot(4096), "other");
-    start(&host.client, "slot_flow", &other, json!(true)).await;
-    host.close_open().await;
-    assert_eq!(
-        host.harvest().database_fleet().open_keys(),
-        Vec::<FleetDbKey>::new()
-    );
+    let other = start(&host.client, "slot_flow", &other, json!(true)).await;
+    close_until_idle(&host, &[&exec, &other]).await;
 
     assert_eq!(state_of(&host.client, &exec).await, "RUNNING");
     let signal = host
