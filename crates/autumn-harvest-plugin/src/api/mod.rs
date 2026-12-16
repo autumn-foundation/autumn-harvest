@@ -166,6 +166,11 @@ pub(crate) use decode::{
     extension_session, read_path_decoder,
 };
 pub(crate) use dlq::is_form_urlencoded;
+#[cfg(feature = "sqlite")]
+pub(crate) use dlq::{
+    DlqBulkSelector, ParsedBulkDlqRequest, RedriveApiBody, dlq_bulk_empty_filter_response,
+    dlq_bulk_flash, dlq_form_redirect, parse_bulk_dlq_request, parse_bulk_replay_request,
+};
 pub(crate) use durable_stream::{DURABLE_STREAM_PAGE, DURABLE_STREAM_SEND_TIMEOUT, SseSender};
 pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
@@ -189,6 +194,8 @@ pub(crate) use history_export_load::history_export_error_response;
 #[cfg(feature = "mcp")]
 pub(crate) use lifecycle::cancel_workflow;
 pub(crate) use lifecycle::metrics_recorder_or_noop;
+#[cfg(feature = "sqlite")]
+pub(crate) use list_filters::DeadLetterListQuery;
 pub use list_filters::WorkflowListPage;
 pub(crate) use list_filters::{CmpOp, KNOWN_WORKFLOW_STATES, SearchAttrPredicate, WorkflowFilters};
 #[cfg(feature = "sqlite")]
@@ -304,6 +311,8 @@ pub(crate) use workflow_bodies::DagPatchRequest;
 pub(crate) use workflow_bodies::DagRetryResponse;
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::PauseWorkflowRequest;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::ReplayDeadLetterResponse;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) use workflow_bodies::SignalWithStartRequest;
 #[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]

@@ -279,29 +279,29 @@ pub(super) async fn replay_dead_letter(
     }
 }
 
-pub(super) struct ParsedBulkDlqRequest {
-    pub(super) selector: DlqBulkSelector,
-    pub(super) return_to: Option<String>,
-    pub(super) wants_redirect: bool,
+pub struct ParsedBulkDlqRequest {
+    pub selector: DlqBulkSelector,
+    pub return_to: Option<String>,
+    pub wants_redirect: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct DlqBulkSelector {
-    pub(super) filter: dlq::BulkDlqFilter,
-    pub(super) dead_letter_id: Option<uuid::Uuid>,
-    pub(super) task_type: Option<String>,
-    pub(super) shard_id: Option<i32>,
+pub struct DlqBulkSelector {
+    pub filter: dlq::BulkDlqFilter,
+    pub dead_letter_id: Option<uuid::Uuid>,
+    pub task_type: Option<String>,
+    pub shard_id: Option<i32>,
 }
 
 impl DlqBulkSelector {
-    pub(super) const fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.filter.is_empty()
             && self.dead_letter_id.is_none()
             && self.task_type.is_none()
             && self.shard_id.is_none()
     }
 
-    pub(super) const fn dry_run(&self) -> bool {
+    pub const fn dry_run(&self) -> bool {
         self.filter.dry_run
     }
 }
@@ -364,7 +364,7 @@ fn replay_spread_secs(body: &[u8]) -> Result<Option<u64>, AutumnError> {
 /// [`parse_bulk_dlq_request`] plus the replay-only `spread_secs` field.
 ///
 /// A form body sets `spread_secs` in `parse_bulk_dlq_form` already.
-pub(super) fn parse_bulk_replay_request(
+pub fn parse_bulk_replay_request(
     headers: &axum::http::HeaderMap,
     body: &[u8],
 ) -> Result<ParsedBulkDlqRequest, AutumnError> {
@@ -453,14 +453,14 @@ pub(super) fn validate_bulk_min_attempts(value: i32) -> Result<i32, AutumnError>
 
 /// Parsed `POST /dlq/redrive` request: the core filter plus the API-only shard target and reason
 /// (which are not part of the shard-local `RedriveFilter`).
-pub(super) struct RedriveRequest {
-    pub(super) filter: dlq::RedriveFilter,
-    pub(super) shard_id: Option<i32>,
-    pub(super) reason: Option<String>,
+pub struct RedriveRequest {
+    pub filter: dlq::RedriveFilter,
+    pub shard_id: Option<i32>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct RedriveApiBody {
+pub struct RedriveApiBody {
     #[serde(default)]
     queue: Option<String>,
     #[serde(default)]
@@ -492,7 +492,7 @@ pub(super) struct RedriveApiBody {
 }
 
 impl RedriveApiBody {
-    pub(super) fn into_request(self) -> RedriveRequest {
+    pub fn into_request(self) -> RedriveRequest {
         RedriveRequest {
             filter: dlq::RedriveFilter {
                 queue: self.queue,
@@ -511,7 +511,7 @@ impl RedriveApiBody {
     }
 }
 
-pub(super) fn parse_bulk_dlq_request(
+pub fn parse_bulk_dlq_request(
     headers: &axum::http::HeaderMap,
     body: &[u8],
 ) -> Result<ParsedBulkDlqRequest, AutumnError> {
@@ -698,9 +698,7 @@ fn parse_bool_field(value: &str, field: &str) -> Result<bool, AutumnError> {
     }
 }
 
-pub(super) fn dlq_bulk_empty_filter_response(
-    request: &ParsedBulkDlqRequest,
-) -> axum::response::Response {
+pub fn dlq_bulk_empty_filter_response(request: &ParsedBulkDlqRequest) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
     const MESSAGE: &str = "bulk filter must specify at least one criterion: dead_letter_id, \
@@ -718,7 +716,7 @@ pub(super) fn dlq_bulk_empty_filter_response(
         .into_response()
 }
 
-pub(super) fn dlq_bulk_flash(result: &dlq::BulkDlqResult, verb: &str) -> String {
+pub fn dlq_bulk_flash(result: &dlq::BulkDlqResult, verb: &str) -> String {
     if result.failures.is_empty() {
         format!(
             "{} dead-letter entr{} {verb}",
@@ -771,7 +769,7 @@ pub(super) async fn insert_dlq_bulk_audit(
         .map_err(map_error)
 }
 
-pub(super) fn dlq_form_redirect(return_to: Option<&str>, flash: &str) -> axum::response::Response {
+pub fn dlq_form_redirect(return_to: Option<&str>, flash: &str) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
     axum::response::Redirect::to(&dlq_redirect_location(return_to, flash)).into_response()

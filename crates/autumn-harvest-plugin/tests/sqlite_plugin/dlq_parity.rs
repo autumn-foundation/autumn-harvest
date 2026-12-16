@@ -395,8 +395,8 @@ async fn the_dead_letter_routes_need_admin() {
 
 /// The 50-row fixture of the Postgres aggregate tests.
 ///
-/// `workflow_name` × `failure_signature`: onboarding 20 × sig1 and 5 × sig2,
-/// billing 10 × sig1 and 8 × sig2, reporting 4 × sig1 and 3 × sig2.
+/// It crosses `workflow_name` with `failure_signature`. Onboarding has 20
+/// rows of sig1 and 5 of sig2. Billing has 10 and 8. Reporting has 4 and 3.
 async fn seed_fixture(client: &TestClient, dir: &Path) {
     let onboarding = start(client, "onboarding").await;
     let billing = start(client, "billing").await;

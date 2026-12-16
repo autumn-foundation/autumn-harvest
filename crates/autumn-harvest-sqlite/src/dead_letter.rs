@@ -262,10 +262,40 @@ impl Predicate {
 const WORKFLOW_NAME_TERM: &str =
     "exec_id IN (SELECT exec_id FROM harvest_executions WHERE workflow_name = ?)";
 
-/// The SQL terms of a bulk filter. The cause dimensions are not SQL terms:
-/// the caller classifies each loaded error.
-fn bulk_predicate(filter: &BulkDlqFilter) -> Predicate {
+/// The rows of one bulk call, as the Postgres bulk routes select them.
+///
+/// The shared filter holds most criteria. A route can also select one row
+/// by id, and the rows of one task type, as the Postgres selector does.
+#[derive(Debug, Clone, Default)]
+pub struct DeadLetterSelection {
+    /// The shared bulk filter.
+    pub filter: BulkDlqFilter,
+    /// The one row to select, if any.
+    pub dead_letter_id: Option<Uuid>,
+    /// The task type of the rows, compared without case.
+    pub task_type: Option<String>,
+}
+
+impl From<BulkDlqFilter> for DeadLetterSelection {
+    fn from(filter: BulkDlqFilter) -> Self {
+        Self {
+            filter,
+            ..Self::default()
+        }
+    }
+}
+
+/// The SQL terms of a bulk selection. The cause dimensions are not SQL
+/// terms: the caller classifies each loaded error.
+fn bulk_predicate(selection: &DeadLetterSelection) -> Predicate {
+    let filter = &selection.filter;
     let mut p = Predicate::default();
+    if let Some(id) = selection.dead_letter_id {
+        p.push("id = ?", id.to_string());
+    }
+    if let Some(task_type) = &selection.task_type {
+        p.push("lower(task_type) = lower(?)", task_type.clone());
+    }
     if let Some(name) = &filter.activity_name {
         p.push("activity_name = ?", name.clone());
     }
@@ -317,8 +347,8 @@ fn redrive_predicate(filter: &RedriveFilter) -> SqliteResult<Predicate> {
     Ok(p)
 }
 
-/// The `(id, error)` of each row that matches the SQL terms of `filter`,
-/// oldest first.
+/// The `(id, error)` of each row that matches the SQL terms of
+/// `selection`, oldest first.
 ///
 /// A bulk filter with a cause dimension classifies each error, so it reads
 /// every SQL match, as on Postgres. The caller counts and clips them.
@@ -328,9 +358,9 @@ fn redrive_predicate(filter: &RedriveFilter) -> SqliteResult<Predicate> {
 /// Returns a persistence error, or a corrupt stored id.
 pub fn bulk_candidates(
     conn: &Connection,
-    filter: &BulkDlqFilter,
+    selection: &DeadLetterSelection,
 ) -> SqliteResult<Vec<(Uuid, String)>> {
-    let p = bulk_predicate(filter);
+    let p = bulk_predicate(selection);
     let sql = format!(
         "SELECT id, error FROM harvest_dead_letters WHERE {} ORDER BY failed_at, id",
         p.sql()
