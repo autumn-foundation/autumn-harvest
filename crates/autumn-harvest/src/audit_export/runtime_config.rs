@@ -148,8 +148,12 @@ pub static GLOBAL_AUDIT_EXPORT_CONFIG: std::sync::RwLock<
 /// leave half-applied. So the data behind the guard is still valid. A bare
 /// `.read().ok()` would instead let one unrelated panic silently stop audit
 /// export, a compliance gap, for the rest of the process's life.
-pub(super) fn read_global_audit_export_config() -> Option<std::sync::Arc<AuditExportRuntimeConfig>>
-{
+///
+/// Each exporter reads it at the top of each turn. The `SQLite` plugin
+/// does so too, so a replaced or cleared config takes effect on both
+/// backends.
+#[must_use]
+pub fn read_global_audit_export_config() -> Option<std::sync::Arc<AuditExportRuntimeConfig>> {
     match GLOBAL_AUDIT_EXPORT_CONFIG.read() {
         Ok(guard) => guard.clone(),
         Err(poisoned) => {

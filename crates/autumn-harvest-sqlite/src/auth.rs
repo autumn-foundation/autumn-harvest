@@ -29,7 +29,7 @@
 //! `timestamptz`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use jiff::Timestamp;
@@ -303,8 +303,11 @@ pub struct SqliteAuthStore {
     audit_retention_days: Option<i64>,
     /// The audit writes since the last purge.
     audit_writes: AtomicU64,
-    /// The retention gates of the export (issue #953).
-    purge_guard: PurgeGuard,
+    /// `protect_unexported_audit` of the retention config (issue #1266).
+    protect_unexported_audit: bool,
+    /// This process exports the audit rows (issue #953). The exporter sets
+    /// it on each turn, so the purge follows the live process config.
+    audit_export_configured: AtomicBool,
 }
 
 impl std::fmt::Debug for SqliteAuthStore {
@@ -353,7 +356,8 @@ impl SqliteAuthStore {
             reader: None,
             audit_retention_days: None,
             audit_writes: AtomicU64::new(0),
-            purge_guard: PurgeGuard::default(),
+            protect_unexported_audit: false,
+            audit_export_configured: AtomicBool::new(false),
         })
     }
 
@@ -397,7 +401,10 @@ impl SqliteAuthStore {
     ///
     /// Returns [`SqliteError::Sqlite`] when the delete fails.
     pub fn purge_audit_before(&self, cutoff: Timestamp) -> SqliteResult<usize> {
-        let guard = self.purge_guard;
+        let guard = PurgeGuard {
+            protect_unexported: self.protect_unexported_audit,
+            export_configured: self.audit_export_configured.load(Ordering::Relaxed),
+        };
         self.write_tx(|conn| {
             crate::audit_export::purge_audit_before(conn, cutoff, guard, Timestamp::now())
         })
@@ -512,16 +519,26 @@ impl SqliteAuthStore {
     /// `is_configured` gate of the Postgres purge. Set it before the first
     /// purge.
     #[must_use]
-    pub const fn with_audit_export_configured(mut self, configured: bool) -> Self {
-        self.purge_guard.export_configured = configured;
+    pub fn with_audit_export_configured(self, configured: bool) -> Self {
+        self.set_audit_export_configured(configured);
         self
+    }
+
+    /// Update the export gate of the purge to the live process config.
+    ///
+    /// The Postgres purge reads `is_configured` on each run. The exporter
+    /// calls this on each turn, so a cleared config ends the protection of
+    /// a file with no cursor, as on Postgres.
+    pub fn set_audit_export_configured(&self, configured: bool) {
+        self.audit_export_configured
+            .store(configured, Ordering::Relaxed);
     }
 
     /// Keep each unexported audit row, as `protect_unexported_audit` does
     /// on Postgres (issue #1266). Set it before the first purge.
     #[must_use]
     pub const fn with_protect_unexported_audit(mut self, protect: bool) -> Self {
-        self.purge_guard.protect_unexported = protect;
+        self.protect_unexported_audit = protect;
         self
     }
 

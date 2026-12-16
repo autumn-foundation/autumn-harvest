@@ -1582,7 +1582,10 @@ purge watermark. One file is one shard, so the exporter streams shard `0`.
 A claim stamps the next seq on each row with none, links each row into the
 keyed chain, and leases the batch. Each claim and each apply runs in one
 `BEGIN IMMEDIATE` turn, which takes the place of the Postgres row lock. The
-plugin runs the exporter at the driver tick. The delivery, the signature,
+plugin runs the exporter at the driver tick. Each turn reads the process
+config, as the Postgres scanner does on each tick. So a sink set with
+`set_global_audit_export_config` gets the backlog, and a cleared config
+sends nothing. The delivery, the signature,
 the sink fence and the outcome rule are the core ones, so a batch has the
 same bytes and headers on both backends.
 

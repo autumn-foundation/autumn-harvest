@@ -18,8 +18,8 @@ use autumn_harvest::audit::{
     STATUS_FAILED, STATUS_SUCCEEDED, TARGET_AUDIT_EXPORT,
 };
 use autumn_harvest::audit_export::{
-    AuditExportRuntimeConfig, ClaimedBatch, DecommissionOutcome, ExportOutcome, ReactivateOutcome,
-    RewindOutcome, RewindRequest, deliver_claim,
+    ClaimedBatch, DecommissionOutcome, ExportOutcome, ReactivateOutcome, RewindOutcome,
+    RewindRequest, deliver_claim, read_global_audit_export_config,
 };
 use autumn_harvest_sqlite::audit_export::{
     FILE_SHARD, decommission_cursor_locked, reactivate_cursor_locked, redrive_recovery_counts,
@@ -530,28 +530,22 @@ enum Turn {
     Stopped,
 }
 
-/// Start the exporter of `store` with `config`, until the token fires.
+/// Start the exporter of `store`, until the token fires.
 ///
 /// It claims every `every`, and again at once after a sent batch.
 pub(super) fn start(
     store: Arc<SqliteAuthStore>,
-    config: Arc<AuditExportRuntimeConfig>,
     every: Duration,
 ) -> (CancellationToken, JoinHandle<()>) {
     let stop = CancellationToken::new();
-    let task = tokio::spawn(pump(store, config, every, stop.clone()));
+    let task = tokio::spawn(pump(store, every, stop.clone()));
     (stop, task)
 }
 
 /// Run turns until the stop token fires.
-async fn pump(
-    store: Arc<SqliteAuthStore>,
-    config: Arc<AuditExportRuntimeConfig>,
-    every: Duration,
-    stop: CancellationToken,
-) {
+async fn pump(store: Arc<SqliteAuthStore>, every: Duration, stop: CancellationToken) {
     loop {
-        match turn(&store, &config, &stop).await {
+        match turn(&store, &stop).await {
             Turn::Stopped => return,
             // A batch went out, so more rows can be due. Claim again now.
             Turn::Sent => {
@@ -568,12 +562,17 @@ async fn pump(
 }
 
 /// Claim, deliver and apply one batch.
-async fn turn(
-    store: &Arc<SqliteAuthStore>,
-    config: &Arc<AuditExportRuntimeConfig>,
-    stop: &CancellationToken,
-) -> Turn {
-    let claim_config = Arc::clone(config);
+///
+/// Each turn reads the process config, as the Postgres scanner does on each
+/// tick. So a replaced sink gets the backlog, and a cleared config sends
+/// nothing. The claim and the delivery use the one config of the turn.
+async fn turn(store: &Arc<SqliteAuthStore>, stop: &CancellationToken) -> Turn {
+    let config = read_global_audit_export_config();
+    store.set_audit_export_configured(config.is_some());
+    let Some(config) = config else {
+        return Turn::Idle;
+    };
+    let claim_config = Arc::clone(&config);
     let claim = blocking(store, move |store| {
         store.claim_audit_export(FILE_SHARD, &claim_config, Timestamp::now())
     })
@@ -590,7 +589,7 @@ async fn turn(
     // apply is guarded by the epoch, so a late apply moves nothing.
     let outcome = tokio::select! {
         () = stop.cancelled() => None,
-        outcome = deliver_claim(config, &claim, Duration::ZERO) => Some(outcome),
+        outcome = deliver_claim(&config, &claim, Duration::ZERO) => Some(outcome),
     };
     let Some(outcome) = outcome else {
         release(store, claim).await;
