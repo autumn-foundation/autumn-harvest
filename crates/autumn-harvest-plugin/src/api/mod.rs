@@ -188,7 +188,9 @@ pub(crate) use external_handoffs::{
 #[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;
 #[cfg(feature = "sqlite")]
-pub(crate) use history_export::{parse_history_batch_export_query, parse_history_export_query};
+pub(crate) use history_export::{
+    parse_history_batch_export_query, parse_history_export_query, parse_history_sample_export_query,
+};
 #[cfg(feature = "mcp")]
 pub(crate) use lifecycle::cancel_workflow;
 pub(crate) use lifecycle::metrics_recorder_or_noop;

@@ -15,6 +15,7 @@
 //! | `awaitables` | `drive_query_replay_async`, `classify_replayed_wait_set` |
 //! | `history/export` | `HistoryExportRun::export` |
 //! | `admin/history/exports` | `history_bundle::export_batch` |
+//! | `admin/history/export-sample` | `history_bundle::export_sample` |
 //!
 //! So a change to one of these shapes changes both backends.
 //!
@@ -30,8 +31,8 @@ use autumn_harvest::models::ExecutionSummary;
 use autumn_harvest::retention::SummaryQuery;
 use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
 use autumn_harvest_sqlite::{
-    ChildRun, CountFilter, ExecutionDescription, HistoryExportFilter, LogFilter, SqliteError,
-    SqliteReader, SummaryRow,
+    ChildRun, CountFilter, ExecutionDescription, HistoryExportFilter, HistorySampleFilter,
+    LogFilter, SqliteError, SqliteReader, SummaryRow,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -47,7 +48,7 @@ use super::HarvestSqlite;
 use super::api::{ApiState, map_error, parse_exec, resolve_key};
 use crate::api;
 use crate::history_bundle::{
-    self, CandidateHistory, ExportCandidate, HistoryBundleSource, VANISHED_REASON,
+    self, CandidateHistory, ExportCandidate, HistoryBundleSource, SampleCandidate, VANISHED_REASON,
     history_export_error_response,
 };
 use crate::lineage::{LineageWalk, lineage_root_node};
@@ -1186,6 +1187,40 @@ pub(super) async fn history_exports(
     Ok(Json(response).into_response())
 }
 
+/// The route template of the sample export, for its decode audit row.
+const SAMPLE_EXPORT_ROUTE: &str = "GET /admin/history/export-sample";
+
+/// `GET /admin/history/export-sample`.
+///
+/// The query, the stratification, the byte budget, the manifest and the
+/// response are those of Postgres. The file is shard 0. A request for
+/// another shard reads it as unavailable, so the status reads `partial`. The
+/// `full` policy decodes under the read-path gate and writes one audit row
+/// for the whole request.
+pub(super) async fn history_sample(
+    State(state): State<ApiState>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
+) -> Result<Response, AutumnError> {
+    let pairs = decode(raw.as_deref())?;
+    let query = api::parse_history_sample_export_query(&pairs)?;
+    let source = SqliteHistorySource {
+        handle: state.handle()?,
+    };
+    // A decode only to redact would expose plaintext for nothing.
+    let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
+        super::decode::decoder(&state, session).await
+    } else {
+        None
+    };
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let response =
+        history_bundle::export_sample(&source, &query, decoder.as_ref(), &mut outcome).await;
+    super::decode::audit_decoded_request(&state, &headers, SAMPLE_EXPORT_ROUTE, outcome).await;
+    Ok(Json(response).into_response())
+}
+
 /// The candidate reads and history loads of the Harvest file.
 struct SqliteHistorySource {
     handle: super::HarvestSqlite,
@@ -1234,6 +1269,39 @@ impl HistoryBundleSource for SqliteHistorySource {
             .read(move |reader| Ok(load_export_candidate(reader, exec)))
             .await
             .unwrap_or_else(|error| CandidateHistory::Failed(error.to_string()))
+    }
+
+    async fn sample_candidates(
+        &self,
+        _shard_id: i32,
+        query: &history_bundle::HistorySampleExportQuery,
+    ) -> Result<Vec<SampleCandidate>, String> {
+        let filter = HistorySampleFilter {
+            states: query.states.clone(),
+            workflow_name: query.workflow_name.clone(),
+            per_workflow: query.per_workflow,
+            order: query.order,
+            max_total: autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
+        };
+        let rows = self
+            .handle
+            .read(move |reader| reader.history_sample_rows(&filter))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SampleCandidate {
+                run: HistoryExportRun {
+                    workflow_name: row.workflow_name,
+                    workflow_id: Some(row.workflow_id),
+                    state: row.state,
+                    parent_execution_id: row.parent,
+                    ..export_run_defaults(row.exec_id)
+                },
+                started_at: row.started_at,
+                in_flight_total: row.in_flight_total,
+            })
+            .collect())
     }
 }
 

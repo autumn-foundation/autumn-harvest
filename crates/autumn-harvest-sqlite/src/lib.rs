@@ -1082,7 +1082,9 @@ pub use crate::external_task::{
 pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;
-pub use crate::history_export::{HistoryExportFilter, HistoryExportRow};
+pub use crate::history_export::{
+    HistoryExportFilter, HistoryExportRow, HistorySampleFilter, HistorySampleRow,
+};
 pub use crate::history_page::{
     DEFAULT_HISTORY_PAGE, HistoryFilter, HistoryPage, MAX_HISTORY_PAGE, PagedEvent,
 };

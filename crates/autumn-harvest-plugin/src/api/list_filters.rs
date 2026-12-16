@@ -1,12 +1,12 @@
 //! Limits, filters, cursors and export bodies of the workflow list routes.
 
-use super::workflow_detail::{ExternalHandoffShardCoverage, StalledWorkflowRow};
+use super::workflow_detail::StalledWorkflowRow;
 pub(super) use crate::history_bundle::{
-    HistoryBatchExportQuery, HistoryBatchExportWork, HistoryExportFailure,
+    HistoryBatchExportQuery, HistorySampleExportQuery, HistorySampleExportResponse,
 };
 use crate::shard_fanout::{FanoutStatus, UnavailableShard};
 use crate::visibility_query::JsonText;
-use autumn_harvest::history_export::{HistoryExportDocument, HistoryPayloadPolicy};
+use autumn_harvest::history_export::HistoryPayloadPolicy;
 use autumn_harvest::types::ExecutionId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -164,46 +164,6 @@ pub struct HistoryExportQuery {
     pub(crate) max_bytes: usize,
 }
 
-/// Parsed `GET /admin/history/export-sample` query.
-#[derive(Debug, Clone)]
-pub(super) struct HistorySampleExportQuery {
-    pub(super) payload_policy: HistoryPayloadPolicy,
-    pub(super) max_bytes: usize,
-    pub(super) workflow_name: Option<String>,
-    /// Already normalized to a non-terminal set by
-    /// [`autumn_harvest::replay_sample::normalize_sample_states`].
-    pub(super) states: Vec<String>,
-    pub(super) per_workflow: usize,
-    pub(super) order: autumn_harvest::replay_sample::SampleOrder,
-    pub(super) shard_id: Option<i32>,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct HistorySampleExportResponse {
-    pub(super) status: String,
-    pub(super) observed_at: jiff::Timestamp,
-    pub(super) payload_policy: HistoryPayloadPolicy,
-    pub(super) filters: HistorySampleExportFiltersResponse,
-    /// The portable coverage record written verbatim into the bundle as
-    /// `harvest-sample-manifest.json`.
-    pub(super) manifest: autumn_harvest::replay_sample::SampleManifest,
-    pub(super) exports: Vec<HistoryExportDocument>,
-    pub(super) failures: Vec<HistoryExportFailure>,
-    pub(super) shard_coverage: ExternalHandoffShardCoverage,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct HistorySampleExportFiltersResponse {
-    pub(super) workflow_name: Option<String>,
-    pub(super) states: Vec<String>,
-    /// The **effective** (clamped) per-type cap, so an over-large request is
-    /// visibly bounded rather than silently honoured.
-    pub(super) per_workflow: usize,
-    pub(super) order: &'static str,
-    pub(super) shard_id: Option<i32>,
-    pub(super) max_bytes: usize,
-}
-
 #[derive(Debug, Clone, diesel::QueryableByName)]
 pub(super) struct HistoryExportCandidate {
     #[diesel(sql_type = diesel::sql_types::Uuid)]
@@ -309,32 +269,31 @@ pub(super) struct HistorySampleCandidate {
     pub(super) in_flight_total: i64,
 }
 
-impl HistorySampleCandidate {
-    /// Reuse the whole batch-export pipeline (payload policy, decoding, `max_bytes`, failure
-    /// reporting) rather than forking it.
-    ///
-    /// `last_history_event_at` is only a sort and filter key in the batch
-    /// export. The export document never carries it. So `started_at` fills it
-    /// at no cost, and one export path remains.
-    pub(super) fn into_export_candidate(self) -> HistoryExportCandidate {
-        HistoryExportCandidate {
-            id: self.id,
-            workflow_name: self.workflow_name,
-            workflow_id: self.workflow_id,
-            shard_id: self.shard_id,
-            state: self.state,
-            last_history_event_at: self.started_at,
-            execution_timeout: self.execution_timeout,
-            deadline_at: self.deadline_at,
-            parent_id: self.parent_id,
-            // The ambient headers the live run saw. Without these a header-branching workflow
-            // replays against an empty map and the gate reports a divergence the candidate build
-            // did not cause.
-            context_headers: self.context_headers,
-            // Likewise the queue the live run was claimed on.
-            queue_name: self.queue_name,
-            start_source: self.start_source,
-            continued_from_exec_id: self.continued_from_exec_id,
+impl From<HistorySampleCandidate> for crate::history_bundle::SampleCandidate {
+    fn from(row: HistorySampleCandidate) -> Self {
+        Self {
+            run: autumn_harvest::history_export::HistoryExportRun {
+                workflow_name: row.workflow_name,
+                workflow_id: Some(row.workflow_id),
+                // Likewise the queue the live run was claimed on.
+                queue_name: Some(row.queue_name),
+                execution_id: ExecutionId::from_uuid(row.id),
+                shard_id: row.shard_id,
+                state: row.state,
+                // The ambient headers the live run saw. Without these a header-branching workflow
+                // replays against an empty map and the gate reports a divergence the candidate build
+                // did not cause.
+                context_headers: row.context_headers,
+                execution_timeout: row.execution_timeout,
+                deadline_at: row.deadline_at,
+                parent_execution_id: row.parent_id.map(ExecutionId::from_uuid),
+                start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
+                    row.start_source.as_deref(),
+                    row.continued_from_exec_id,
+                )),
+            },
+            started_at: row.started_at,
+            in_flight_total: u64::try_from(row.in_flight_total).unwrap_or(0),
         }
     }
 }

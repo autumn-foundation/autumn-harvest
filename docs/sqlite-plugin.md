@@ -899,6 +899,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}/stack` | also by-id |
 | `GET /workflows/{id}/history/export` | `payload_policy`, `max_bytes` |
 | `GET /admin/history/exports` | `workflow_name`, `state`, `state_group`, `updated_after`, `updated_before`, `shard_id`, `limit`, `payload_policy`, `max_bytes`. See [Batch history export](#batch-history-export) |
+| `GET /admin/history/export-sample` | admin only. `workflow_name`, `states`, `per_workflow`, `order`, `shard_id`, `payload_policy`, `max_bytes`. See [Replay sample export](#replay-sample-export) |
 | `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
@@ -988,8 +989,7 @@ links the epic. These are the routes of these groups:
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
 - the activity and run defaults, the completion triggers and deliveries,
-  the history export sample, the archived history, the diagnosis and the
-  stream routes (#2941).
+  the archived history, the diagnosis and the stream routes (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1132,6 +1132,30 @@ coverage. So the body has the Postgres shape.
 - A run over `max_bytes` is a failure in the body. The request still
   answers `200`.
 
+### Replay sample export
+
+`GET /admin/history/export-sample` shares its export with Postgres. One
+module holds the stratification, the byte budget, the manifest and the
+response. So the bundle has the Postgres shape, and the replay-drift gate
+reads it unchanged.
+
+- Each workflow type gives its oldest runs by start time, or its newest
+  with `order=newest`. Ties go by execution id. A run with no start time
+  sorts at the Unix epoch.
+- The share of each type is the smaller of `per_workflow` and the sample
+  budget over the number of types, but at least one run. So each type
+  keeps its whole in-flight count in the manifest.
+- A canary run never enters the sample. The read compares the core canary
+  prefix as a prefix, never as a `LIKE` pattern.
+- A fixture carries no context headers, no queue name and no start
+  provenance, as on the batch export.
+- This backend has one shard, `0`. Another `shard_id` reads as unavailable.
+  The body status is then `partial`, and the manifest status is
+  `unavailable`.
+- The cross-shard cases of Postgres wait for the shard fan-out of the
+  fleet (#2949). These are the global cap across shards, two logical
+  shards on one database, and a router shard with no pool.
+
 ### Payload decode on read
 
 The history stores codec envelopes, as on Postgres. The runtime and the
@@ -1141,9 +1165,10 @@ admin caller. These reads then decode their response copies:
 
 - `GET /workflows/{id}` and its by-id form: the events and the carry-over.
 - `GET /workflows/{id}/history`.
-- `GET /workflows/{id}/history/export` and `GET /admin/history/exports`
-  with `payload_policy=full`. A `redacted` export never decodes. The batch
-  export writes one audit row for the whole request.
+- `GET /workflows/{id}/history/export`, `GET /admin/history/exports` and
+  `GET /admin/history/export-sample` with `payload_policy=full`. A
+  `redacted` export never decodes. The batch export and the sample write
+  one audit row for the whole request.
 - `POST /workflows/{id}/replay-diagnosis`. With the gate closed, only the
   identity codec decodes. Another codec then gives the Postgres `410`.
 

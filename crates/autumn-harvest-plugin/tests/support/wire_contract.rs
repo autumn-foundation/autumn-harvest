@@ -1176,3 +1176,144 @@ pub fn history_batch_export_shape(body: &Value) {
         "{body}"
     );
 }
+
+// ── GET /admin/history/export-sample ─────────────────────────────────────────
+
+/// `GET /admin/history/export-sample`: the batch export fields, the echoed
+/// sample filters and the coverage manifest of the bundle.
+///
+/// The manifest counts the exported documents per type, and names each one.
+/// Its status reads `complete` exactly when no shard is unavailable.
+pub fn sample_manifest_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "observed_at",
+            "payload_policy",
+            "filters",
+            "manifest",
+            "exports",
+            "failures",
+            "shard_coverage",
+        ],
+    );
+    has_exactly(
+        &body["filters"],
+        &[
+            "workflow_name",
+            "states",
+            "per_workflow",
+            "order",
+            "shard_id",
+            "max_bytes",
+        ],
+    );
+    assert!(body["filters"]["per_workflow"].is_u64(), "{body}");
+    assert!(
+        ["oldest", "newest"].contains(&body["filters"]["order"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    let manifest = &body["manifest"];
+    has_exactly(
+        manifest,
+        &[
+            "generated_at",
+            "status",
+            "states",
+            "per_workflow",
+            "sampled_total",
+            "in_flight_total",
+            "unavailable_shards",
+            "inspected_shards",
+            "truncated_by_size",
+            "export_failures",
+        ],
+    );
+    assert_eq!(manifest["states"], body["filters"]["states"], "{body}");
+    sample_manifest_counts(body);
+    sample_manifest_coverage(body);
+    let batch = serde_json::json!({
+        "status": body["status"],
+        "observed_at": body["observed_at"],
+        "payload_policy": body["payload_policy"],
+        "filters": {
+            "workflow_name": body["filters"]["workflow_name"],
+            "states": body["filters"]["states"],
+            "updated_after": null,
+            "updated_before": null,
+            "shard_id": body["filters"]["shard_id"],
+            "limit": 0,
+            "max_bytes": body["filters"]["max_bytes"],
+        },
+        "exports": body["exports"],
+        "failures": body["failures"],
+        "shard_coverage": body["shard_coverage"],
+    });
+    history_batch_export_shape(&batch);
+}
+
+/// The manifest counts each exported document once, under its type, and
+/// counts each failure.
+fn sample_manifest_counts(body: &Value) {
+    let manifest = &body["manifest"];
+    let exports = body["exports"].as_array().expect("exports is an array");
+    let mut sampled = 0;
+    let mut in_flight = 0;
+    for entry in manifest["per_workflow"].as_array().expect("per_workflow") {
+        has_exactly(
+            entry,
+            &[
+                "workflow_name",
+                "sampled",
+                "in_flight_total",
+                "sampled_execution_ids",
+            ],
+        );
+        let ids = entry["sampled_execution_ids"].as_array().expect("ids");
+        assert_eq!(entry["sampled"], ids.len(), "{entry}");
+        for id in ids {
+            assert!(
+                exports.iter().any(|export| export["execution_id"] == *id
+                    && export["workflow_name"] == entry["workflow_name"]),
+                "a named run has a document: {body}"
+            );
+        }
+        sampled += entry["sampled"].as_u64().expect("sampled");
+        in_flight += entry["in_flight_total"].as_u64().expect("in_flight_total");
+    }
+    assert_eq!(manifest["sampled_total"], sampled, "{body}");
+    assert_eq!(manifest["in_flight_total"], in_flight, "{body}");
+    assert_eq!(manifest["sampled_total"], exports.len(), "{body}");
+    assert_eq!(
+        manifest["export_failures"],
+        body["failures"].as_array().expect("failures").len(),
+        "{body}"
+    );
+}
+
+/// The manifest names the inspected and the unavailable shards of the body,
+/// and its status follows from them.
+fn sample_manifest_coverage(body: &Value) {
+    let manifest = &body["manifest"];
+    let unavailable = body["shard_coverage"]["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards");
+    assert_eq!(
+        manifest["unavailable_shards"].as_array().map(Vec::len),
+        Some(unavailable.len()),
+        "{body}"
+    );
+    assert_eq!(
+        manifest["inspected_shards"], body["shard_coverage"]["inspected_shards"],
+        "{body}"
+    );
+    let status = if unavailable.is_empty() {
+        "complete"
+    } else if manifest["inspected_shards"] == serde_json::json!([]) {
+        "unavailable"
+    } else {
+        "partial"
+    };
+    assert_eq!(manifest["status"], status, "{body}");
+}

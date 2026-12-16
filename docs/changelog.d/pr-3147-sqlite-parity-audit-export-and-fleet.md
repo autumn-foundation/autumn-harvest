@@ -282,6 +282,20 @@ of the export sample named a route that does not exist. Tests:
 `history_export` in the SQLite suite, `history_export_integration`, and the
 `history_bundle` unit tests.
 
+**The replay sample export runs on SQLite (issue #2941).** The SQLite
+plugin serves `GET /admin/history/export-sample` with the Postgres body and
+manifest. Before, the route answered `501`. The stratified sample, the byte
+budget, the shard population and the manifest move to the shared
+`history_bundle` module. The SQLite reader `history_sample_rows` takes the
+`RUNNING` and `PAUSED` runs of each type in start order, and leaves the
+canary runs out by their core prefix. The file is one shard, so another
+`shard_id` reads as unavailable. The cross-shard cases wait for the fleet
+fan-out (issue #2949). The replay-drift gate guide named a route that does
+not exist for a history over the budget. It now names the single export
+route. Tests: `replay_sample_parity` and `auth_parity` in `sqlite_plugin`,
+`history_export` in the SQLite suite, and
+`replay_sample_export_integration`, which now checks the body shape.
+
 **An external completion no longer deadlocks with the worker on Postgres.**
 A run that waits on an external activity and wakes for another reason, such
 as a timer, persists its cycle again. That persist holds the execution row.

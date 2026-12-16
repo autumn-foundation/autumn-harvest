@@ -54,10 +54,24 @@ harvest history export-sample --payload-policy full --output-dir ./fixtures/in-f
 | `--order <oldest\|newest>` | `oldest` | Which end of each type's in-flight population to sample. |
 | `--shard-id <N>` | *(all)* | Restrict to one shard. |
 | `--payload-policy <full\|redacted>` | `redacted` | **Pass `full` for a gate bundle** — the default is refused by the gate. See *Payloads and secrets*. |
-| `--max-bytes <N>` | server default | Per-execution export ceiling. Capped at the 64 MiB sample response budget — a single history larger than the whole response cannot be sampled; export it individually with `GET /admin/history/export`. |
+| `--max-bytes <N>` | server default | Per-execution export ceiling. Capped at the 64 MiB sample response budget — a single history larger than the whole response cannot be sampled; export it individually with `GET /workflows/{id}/history/export`. |
 
 The export is **read-only**: `SELECT`-only, no state transition, no event
 appended, no task claimed. Running it against production is safe.
+
+### On SQLite
+
+The SQLite plugin serves the same route with the same body. Its file is
+one shard, `0`.
+
+- A run with no start time sorts at the Unix epoch.
+- A fixture carries no context headers, no queue name and no start
+  provenance. The SQLite drive feeds none of them to a workflow.
+- Another `--shard-id` reads as unavailable. The body status is then
+  `partial`, and the manifest status is `unavailable`.
+- The cross-shard cases wait for the shard fan-out of the SQLite fleet
+  (issue #2949). These are the global cap across shards, two logical shards
+  on one database, and a router shard with no pool.
 
 ### Why per-type, not a global top-N
 
