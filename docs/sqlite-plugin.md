@@ -449,8 +449,10 @@ directory `app.harvest-slots`.
 - **A start picks its slot as Postgres does.**
   `POST {api}/workflows/{name}/start` hashes the workflow name and the
   workflow id with the Postgres shard rules. The slot file opens, and the
-  fleet creates it on its first start. A start with no workflow id, or of
-  a workflow that the plugin does not register, stays in the control file.
+  fleet creates it on its first start. A start with no workflow id takes a
+  random slot, and the slot file mints a workflow id that hashes to it. A
+  start of a workflow that the plugin does not register gets its refusal
+  from the control file, so it creates no slot file.
 - **Each exec id names its file.** A slot file stamps its slot once, and
   mints each exec id on it. An id with no shard names the control file. A
   route under `{api}/workflows/{exec_id}/..` reads that one file, with no
