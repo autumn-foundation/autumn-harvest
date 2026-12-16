@@ -1,7 +1,9 @@
 //! The layout row of a SQLite deployment on the control database.
 //!
-//! A deployment keeps its runs in one Harvest file, in one file for each
-//! fleet tenant, or in one file for each slot of the `harvest` fleet. The
+//! A deployment keeps its runs in one of three layouts. The single layout
+//! has one Harvest file. The tenant layout has one file for each fleet
+//! tenant. The slot layout has one file for each slot of the `harvest`
+//! fleet. The
 //! row `harvest_fleet_layout` records the mode and the shard count of the
 //! first boot that spread the runs. A later boot reads it before it opens a
 //! file.
