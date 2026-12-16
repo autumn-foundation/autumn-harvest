@@ -49,16 +49,13 @@ use super::history_export::{
     parse_history_sample_export_query, terminal_workflow_states,
 };
 use super::history_export_load::{
-    HistorySampleExportWork, SampleByteBudget, build_sample_manifest, export_history_candidate,
-    history_export_candidates_sql, history_sample_candidates_sql, shard_population,
-    stratify_sample_rows,
+    export_history_candidate, history_export_candidates_sql, history_sample_candidates_sql,
 };
 use super::lifecycle::{conflict_from, rerun_workflow};
 use super::list_filters::{
-    CmpOp, DEFAULT_WORKFLOW_LIMIT, HistoryBatchExportWork, HistoryExportCandidate,
-    HistoryExportFailure, HistoryExportQuery, HistorySampleCandidate, HistorySampleExportQuery,
-    MAX_EXTERNAL_HANDOFF_LIMIT, MAX_WORKFLOW_CHILDREN_LIMIT, MAX_WORKFLOW_LIMIT,
-    SearchAttrPredicate, WorkflowSortOrder,
+    CmpOp, DEFAULT_WORKFLOW_LIMIT, HistoryExportCandidate, HistoryExportQuery,
+    HistorySampleCandidate, HistorySampleExportQuery, MAX_EXTERNAL_HANDOFF_LIMIT,
+    MAX_WORKFLOW_CHILDREN_LIMIT, MAX_WORKFLOW_LIMIT, SearchAttrPredicate, WorkflowSortOrder,
 };
 use super::list_query::{
     build_workflow_fanout_page, exclude_canary_from_list, resolve_expected_shard_pools,
@@ -110,6 +107,10 @@ use super::workflow_list::{coerce_scalar, parse_search_attr_filter, parse_workfl
 use super::workflow_read::{
     get_workflow_result, last_known_on_not_found, respond_with_workflow_result,
     workflow_result_pending_response, workflow_result_response,
+};
+use crate::history_bundle::{
+    HistoryBatchExportWork, HistoryExportFailure, HistorySampleExportWork, SampleByteBudget,
+    SampleCandidate, build_sample_manifest, shard_population, stratify_sample_rows,
 };
 use crate::schedule_runs;
 use crate::shard_fanout::{self, FanoutStatus, ShardObservation, collect_fanout_rows};
@@ -4051,7 +4052,7 @@ fn sample_row(
     seq: u128,
     started_at: jiff::Timestamp,
     in_flight_total: i64,
-) -> HistorySampleCandidate {
+) -> SampleCandidate {
     HistorySampleCandidate {
         id: uuid::Uuid::from_u128(seq),
         workflow_name: workflow_name.to_string(),
@@ -4068,6 +4069,7 @@ fn sample_row(
         queue_name: "default".to_string(),
         in_flight_total,
     }
+    .into()
 }
 
 fn sample_base() -> jiff::Timestamp {
@@ -4106,13 +4108,13 @@ fn stratify_sample_rows_caps_each_workflow_type_independently() {
     assert_eq!(rows.len(), 3, "2 noisy + 1 quiet");
     assert_eq!(
         rows.iter()
-            .filter(|row| row.workflow_name == "noisy")
+            .filter(|row| row.run.workflow_name == "noisy")
             .count(),
         2
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| row.workflow_name == "quiet")
+            .filter(|row| row.run.workflow_name == "quiet")
             .count(),
         1,
         "the quiet type must survive the noisy type's volume"
@@ -4144,7 +4146,9 @@ fn stratify_sample_rows_reapplies_the_cap_across_the_shard_union() {
     assert_eq!(rows.len(), 3, "the union must be re-truncated to the cap");
     // Oldest-first across the union, not shard-0-first.
     assert_eq!(
-        rows.iter().map(|row| row.id.as_u128()).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|row| row.run.execution_id.as_uuid().as_u128())
+            .collect::<Vec<_>>(),
         vec![1, 4, 2]
     );
 }
@@ -4165,7 +4169,9 @@ fn stratify_sample_rows_honours_newest_order() {
     );
 
     assert_eq!(
-        rows.iter().map(|row| row.id.as_u128()).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|row| row.run.execution_id.as_uuid().as_u128())
+            .collect::<Vec<_>>(),
         vec![3, 2]
     );
 }
@@ -4210,7 +4216,7 @@ fn stratify_sample_rows_spreads_the_global_cap_across_every_type() {
         std::collections::BTreeMap::new();
     for row in &rows {
         *sampled_per_type
-            .entry(row.workflow_name.clone())
+            .entry(row.run.workflow_name.clone())
             .or_insert(0) += 1;
     }
 

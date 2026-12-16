@@ -5,15 +5,13 @@ use std::collections::BTreeMap;
 use super::db_access::acquire_conn;
 use super::errors::map_error;
 use super::list_filters::{
-    HistoryBatchExportQuery, HistoryBatchExportWork, HistoryExportCandidate, HistoryExportQuery,
-    HistorySampleCandidate, HistorySampleExportFiltersResponse, HistorySampleExportQuery,
-    HistorySampleExportResponse,
+    HistoryBatchExportQuery, HistoryExportCandidate, HistorySampleCandidate,
+    HistorySampleExportQuery, HistorySampleExportResponse,
 };
 use super::state::HarvestApiState;
-use super::workflow_detail::ExternalHandoffShardCoverage;
 use crate::history_bundle::{
     self, CandidateHistory, ExportCandidate, HistoryBatchExportResponse, HistoryBundleSource,
-    NO_POOL_REASON, VANISHED_REASON,
+    NO_POOL_REASON, SampleCandidate, VANISHED_REASON,
 };
 use crate::state::HarvestDbPool;
 use autumn_harvest::error::{HarvestResult, database_error};
@@ -138,6 +136,27 @@ impl HistoryBundleSource for PgHistorySource<'_> {
             }
         }
     }
+
+    async fn sample_candidates(
+        &self,
+        shard_id: i32,
+        query: &HistorySampleExportQuery,
+    ) -> Result<Vec<SampleCandidate>, String> {
+        // A router-known shard this process has no pool for is unavailable, not
+        // absent. Reported rather than skipped so the status can never read
+        // `complete` over a shard that was never queried.
+        let shard_pool = self
+            .pools
+            .get(&shard_id)
+            .ok_or_else(|| NO_POOL_REASON.to_string())?;
+        let mut conn = acquire_conn(shard_pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = load_history_sample_candidates(&mut conn, query, shard_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(rows.into_iter().map(SampleCandidate::from).collect())
+    }
 }
 
 /// Run the batch export over every shard the deployment is **expected** to
@@ -212,13 +231,14 @@ async fn reload_execution_deadline(
 
 /// Export one selected Postgres candidate into `work`.
 ///
-/// The sample export reuses the whole batch pipeline: payload policy,
-/// decoding, `max_bytes` and failures.
+/// It runs the whole batch pipeline: payload policy, decoding, `max_bytes`
+/// and failures. The deadline refresh test exports one candidate through it.
+#[cfg(test)]
 pub(super) async fn export_history_candidate(
     pool: &HarvestDbPool,
     candidate: &HistoryExportCandidate,
-    query: &HistoryExportQuery,
-    work: &mut HistoryBatchExportWork,
+    query: &super::list_filters::HistoryExportQuery,
+    work: &mut history_bundle::HistoryBatchExportWork,
     decoder: Option<&PayloadCodecs>,
     outcome: &mut LossyDecodeOutcome,
 ) {
@@ -496,152 +516,8 @@ async fn load_history_sample_candidates(
         .map_err(database_error)
 }
 
-#[derive(Debug, Default)]
-pub(super) struct HistorySampleExportWork {
-    /// Reused wholesale so the sample export shares one export pipeline with the batch export
-    /// (payload policy, decoding, `max_bytes`, failures).
-    pub(super) batch: HistoryBatchExportWork,
-    /// One entry per shard: the in-flight population per workflow type on that
-    /// shard. Summed into the manifest denominator after the fan-out.
-    pub(super) per_shard_population:
-        Vec<Vec<autumn_harvest::replay_sample::SampleWorkflowCoverage>>,
-    /// Sample rows from every shard, globally re-stratified before export.
-    pub(super) sample_rows: Vec<HistorySampleCandidate>,
-    /// Set when the export stopped early on
-    /// [`autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES`].
-    ///
-    /// The manifest then reports the cut, rather than presenting a
-    /// quietly-trimmed bundle as the sample that was asked for.
-    pub(super) truncated_by_size: bool,
-}
-
-/// Extract the per-workflow-type in-flight population from one shard's rows.
-///
-/// The window `COUNT(*)` is constant within a workflow-name partition. So the
-/// first row per name carries the whole population for that shard, including
-/// the part beyond `per_workflow` that this shard did not return.
-pub(super) fn shard_population(
-    rows: &[HistorySampleCandidate],
-) -> Vec<autumn_harvest::replay_sample::SampleWorkflowCoverage> {
-    let mut seen: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
-    for row in rows {
-        seen.entry(row.workflow_name.as_str())
-            .or_insert_with(|| u64::try_from(row.in_flight_total).unwrap_or(0));
-    }
-    seen.into_iter()
-        .map(|(workflow_name, in_flight_total)| {
-            autumn_harvest::replay_sample::SampleWorkflowCoverage {
-                workflow_name: workflow_name.to_string(),
-                // Both filled in after export from the documents actually
-                // written, so a size-limit failure is never counted as a
-                // sample.
-                sampled: 0,
-                in_flight_total,
-                sampled_execution_ids: Vec::new(),
-            }
-        })
-        .collect()
-}
-
-/// Re-apply the per-type cap **globally** after the cross-shard union.
-///
-/// Each shard already returned its own top-`per_workflow`. So the union is a superset of the global
-/// top-`per_workflow`: an execution in the global top-N is necessarily in its own shard's top-N.
-/// Re-sorting by the same key and truncating therefore yields exactly the global stratified sample.
-/// The per-type cap is then a fleet-wide cap, not a per-shard one.
-///
-/// `MAX_SAMPLE_TOTAL` additionally bounds the whole response; the resulting shortfall is visible in
-/// the manifest as `sampled < in_flight_total`.
-pub(super) fn stratify_sample_rows(
-    rows: &mut Vec<HistorySampleCandidate>,
-    per_workflow: usize,
-    order: autumn_harvest::replay_sample::SampleOrder,
-) {
-    let newest = order == autumn_harvest::replay_sample::SampleOrder::Newest;
-    rows.sort_by(|left, right| {
-        left.workflow_name.cmp(&right.workflow_name).then_with(|| {
-            let by_time = left
-                .started_at
-                .cmp(&right.started_at)
-                .then_with(|| left.id.cmp(&right.id));
-            if newest { by_time.reverse() } else { by_time }
-        })
-    });
-
-    // Spread the global budget across types instead of letting the
-    // alphabetically-earliest ones drink it dry.
-    //
-    // Rows are sorted by `workflow_name` first. A naive running `total` guard
-    // hands the whole `MAX_SAMPLE_TOTAL` budget to the types that sort first,
-    // and leaves the rest with ZERO fixtures. The manifest still reports
-    // `complete` (its status is shard-derived, not coverage-derived), and the
-    // gate exits 0. That is a silent false pass: a release certified against
-    // workflow types the gate never looked at. It is the same "noisy type
-    // crowds out the quiet ones" failure the per-type cap exists to prevent,
-    // reintroduced on the alphabetical axis. It triggers at
-    // `types * per_workflow > MAX_SAMPLE_TOTAL`, i.e. 41 types at the default
-    // `per_workflow = 50`.
-    //
-    // Giving every type an equal floor is a no-op whenever the global budget
-    // does not bind (`MAX_SAMPLE_TOTAL / types >= per_workflow`), so the common
-    // case is unchanged.
-    let type_count = rows
-        .iter()
-        .map(|row| row.workflow_name.as_str())
-        .dedup_count_sorted();
-    // `checked_div` rather than a `type_count == 0` guard around `/`: an empty
-    // row set means no type binds the global budget, so the caller's
-    // `per_workflow` stands unchanged.
-    let effective_per_workflow = autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL
-        .checked_div(type_count)
-        .map_or(per_workflow, |share| per_workflow.min(share.max(1)));
-
-    let mut taken_for_name = 0usize;
-    let mut total = 0usize;
-    let mut current: Option<&str> = None;
-    let mut keep = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
-        if current != Some(row.workflow_name.as_str()) {
-            current = Some(row.workflow_name.as_str());
-            taken_for_name = 0;
-        }
-        keep.push(
-            taken_for_name < effective_per_workflow
-                && total < autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
-        );
-        if *keep.last().unwrap_or(&false) {
-            taken_for_name += 1;
-            total += 1;
-        }
-    }
-    let mut iter = keep.into_iter();
-    rows.retain(|_| iter.next().unwrap_or(false));
-}
-
-/// Count distinct adjacent values in an already-sorted iterator.
-///
-/// A tiny local helper so `stratify_sample_rows` can size the per-type budget
-/// without allocating a set over every candidate row.
-trait DedupCountSorted<'a> {
-    fn dedup_count_sorted(self) -> usize;
-}
-
-impl<'a, I: Iterator<Item = &'a str>> DedupCountSorted<'a> for I {
-    fn dedup_count_sorted(self) -> usize {
-        let mut count = 0usize;
-        let mut previous: Option<&'a str> = None;
-        for value in self {
-            if previous != Some(value) {
-                count += 1;
-                previous = Some(value);
-            }
-        }
-        count
-    }
-}
-
-/// Discover sample candidates across every shard the deployment is **expected**
-/// to have, not merely every shard this process holds a pool for.
+/// Run the sample export over every shard the deployment is **expected** to
+/// have, not merely every shard this process holds a pool for.
 ///
 /// The distinction is load-bearing for the gate. `pool.iter_shards()` yields
 /// only shards wired up in *this* process. But during a shard-add rollout the
@@ -658,211 +534,6 @@ impl<'a, I: Iterator<Item = &'a str>> DedupCountSorted<'a> for I {
 /// So this iterates `shard_fanout::expected_shards` (pools ∪ router-known). It
 /// records a shard with no resolvable pool as `unavailable`, the same treatment
 /// every other cross-shard read in the repo gives it.
-async fn collect_history_sample_candidates_from_shards(
-    api_state: &HarvestApiState,
-    query: &HistorySampleExportQuery,
-    work: &mut HistorySampleExportWork,
-) {
-    let pools = crate::shard_fanout::pools_by_shard(api_state);
-    for shard_id in crate::shard_fanout::expected_shards(api_state, &pools) {
-        if query.shard_id.is_some_and(|target| target != shard_id) {
-            continue;
-        }
-        work.batch.saw_requested_shard = true;
-
-        // A router-known shard this process has no pool for is unavailable, not
-        // absent. Reported rather than skipped so the status can never read
-        // `complete` over a shard that was never queried.
-        let Some(shard_pool) = pools.get(&shard_id) else {
-            work.batch
-                .note_unavailable(shard_id, "shard pool is not configured".to_string());
-            continue;
-        };
-
-        let mut conn = match acquire_conn(shard_pool).await {
-            Ok(conn) => conn,
-            Err(error) => {
-                work.batch.note_unavailable(shard_id, error.to_string());
-                continue;
-            }
-        };
-        let rows = match load_history_sample_candidates(&mut conn, query, shard_id).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                work.batch.note_unavailable(shard_id, error.to_string());
-                continue;
-            }
-        };
-        // Recorded only once the query succeeded. Counting a shard as inspected
-        // when its connection was acquired puts a failed shard in *both* lists.
-        // `SampleStatus::from_counts` reads `inspected == 0` as its
-        // "unavailable" signal. So on a single-shard deployment a failing query
-        // would report `partial` (one shard supposedly inspected), not
-        // `unavailable`. That understates the outage in the record the gate uses
-        // to decide whether coverage was proven.
-        work.batch.inspected_shards.push(shard_id);
-        if !rows.is_empty() {
-            work.batch.matched_shards.push(shard_id);
-        }
-        work.per_shard_population.push(shard_population(&rows));
-        work.sample_rows.extend(rows);
-    }
-}
-
-async fn export_sampled_history_candidates(
-    pool: &HarvestDbPool,
-    query: &HistorySampleExportQuery,
-    work: &mut HistorySampleExportWork,
-    decoder: Option<&PayloadCodecs>,
-    outcome: &mut LossyDecodeOutcome,
-) {
-    stratify_sample_rows(&mut work.sample_rows, query.per_workflow, query.order);
-    let single_query = HistoryExportQuery {
-        payload_policy: query.payload_policy,
-        max_bytes: query.max_bytes,
-    };
-    let rows = std::mem::take(&mut work.sample_rows);
-    let mut budget = SampleByteBudget::default();
-    for row in rows {
-        if budget.exhausted() {
-            work.truncated_by_size = true;
-            break;
-        }
-        let before = work.batch.exports.len();
-        let candidate = row.into_export_candidate();
-        export_history_candidate(
-            pool,
-            &candidate,
-            &single_query,
-            &mut work.batch,
-            decoder,
-            outcome,
-        )
-        .await;
-        // A candidate that failed (size limit, unreadable shard) records a
-        // failure instead of an export. So charge the budget from what was
-        // retained, rather than assuming every row costs something.
-        let retained = (work.batch.exports.len() > before)
-            .then(|| {
-                work.batch
-                    .exports
-                    .last()
-                    .map(|document| document.size_limit.actual_bytes)
-            })
-            .flatten();
-        budget.charge_attempt(retained);
-    }
-}
-
-/// Running total of the bytes one sample export has accumulated in memory.
-///
-/// [`autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL`] bounds the fixture
-/// *count*, but `max_bytes` is per-document and caller-raisable. So the count
-/// cap alone leaves the aggregate unbounded: ~20 GiB at the defaults, on a
-/// shared management API. This is the aggregate bound.
-///
-/// Split out as a value rather than inlined, so the two rules that matter are
-/// unit-testable without a database. The budget must actually *stop* the loop.
-/// A candidate that produced no document must not be charged for one.
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct SampleByteBudget {
-    used: usize,
-}
-
-impl SampleByteBudget {
-    /// Whether no further history should be fetched.
-    ///
-    /// Checked *before* a fetch. A document's size is not knowable until it is
-    /// loaded, so peak retained bytes are the budget plus at most one document.
-    pub(super) const fn exhausted(self) -> bool {
-        self.used >= autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES
-    }
-
-    /// Charge one export attempt.
-    ///
-    /// `retained` is `None` when the attempt produced a *failure* rather than a
-    /// document (over `max_bytes`, unreadable shard). Such an attempt holds no
-    /// bytes. Charging it would shrink the budget for histories never retained,
-    /// and cut the sample short for free. So the "did this attempt retain
-    /// anything?" rule lives here, where it is testable, not in the loop.
-    ///
-    /// Saturating, so a pathological `max_bytes` cannot wrap the running total
-    /// back under the budget and reopen an exhausted export.
-    pub(super) const fn charge_attempt(&mut self, retained: Option<usize>) {
-        if let Some(bytes) = retained {
-            self.used = self.used.saturating_add(bytes);
-        }
-    }
-}
-
-/// Merge the per-shard populations and count what was actually exported.
-///
-/// A workflow type whose entire sample failed the size limit still appears with `sampled: 0` and
-/// its real `in_flight_total`. So an operator never mistakes "nothing was exported for this type"
-/// for "this type has nothing in flight".
-pub(super) fn build_sample_manifest(
-    query: &HistorySampleExportQuery,
-    work: &HistorySampleExportWork,
-) -> autumn_harvest::replay_sample::SampleManifest {
-    let mut per_workflow =
-        autumn_harvest::replay_sample::merge_coverage(&work.per_shard_population);
-
-    // Identities, not just a tally. `sampled` alone accepts any substitution
-    // that preserves the count. Swap one execution of a type for a duplicate of
-    // another, and the number still matches. The gate then cannot tell the
-    // bundle it got from a bundle of the right shape. Recording what was
-    // written lets it (see `ReplayDriftReport::bundle_inventory_mismatches`).
-    let mut exported: std::collections::BTreeMap<&str, Vec<autumn_harvest::ExecutionId>> =
-        std::collections::BTreeMap::new();
-    for document in &work.batch.exports {
-        exported
-            .entry(document.workflow_name.as_str())
-            .or_default()
-            .push(document.execution_id);
-    }
-    for entry in &mut per_workflow {
-        let mut ids = exported
-            .get(entry.workflow_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        // Sorted so two exports of the same sample produce a byte-identical
-        // manifest rather than one that differs by export iteration order.
-        ids.sort_unstable_by_key(autumn_harvest::ExecutionId::as_uuid);
-        // Derived from the same list rather than counted separately, so the
-        // count and the identities can never disagree with each other.
-        entry.sampled = u64::try_from(ids.len()).unwrap_or(u64::MAX);
-        entry.sampled_execution_ids = ids;
-    }
-
-    let sampled_total = per_workflow.iter().map(|entry| entry.sampled).sum();
-    let in_flight_total = per_workflow.iter().map(|entry| entry.in_flight_total).sum();
-
-    autumn_harvest::replay_sample::SampleManifest {
-        generated_at: jiff::Timestamp::now(),
-        status: autumn_harvest::replay_sample::SampleStatus::from_counts(
-            work.batch.inspected_shards.len(),
-            work.batch.unavailable_shards.len(),
-        ),
-        states: query.states.clone(),
-        per_workflow,
-        sampled_total,
-        in_flight_total,
-        unavailable_shards: work
-            .batch
-            .unavailable_shards
-            .iter()
-            .map(|shard| format!("shard {}: {}", shard.shard_id, shard.reason))
-            .collect(),
-        inspected_shards: work.batch.inspected_shards.clone(),
-        truncated_by_size: work.truncated_by_size,
-        // A selected candidate that failed to export produces a failure, not a
-        // document. So `sampled_total` above counts only the survivors and
-        // agrees exactly with the bundle. Only this count tells the gate that
-        // the sample it replayed is a subset of the sample that was chosen.
-        export_failures: work.batch.failures.len() as u64,
-    }
-}
-
 pub(super) async fn load_history_sample_from_shards(
     api_state: &HarvestApiState,
     query: &HistorySampleExportQuery,
@@ -870,41 +541,14 @@ pub(super) async fn load_history_sample_from_shards(
     outcome: &mut LossyDecodeOutcome,
 ) -> Result<HistorySampleExportResponse, AutumnError> {
     let pool = api_state.storage_pool().map_err(map_error)?;
-    let mut work = HistorySampleExportWork::default();
-
-    collect_history_sample_candidates_from_shards(api_state, query, &mut work).await;
-    export_sampled_history_candidates(&pool, query, &mut work, decoder, outcome).await;
-    // Only reachable when an explicit `shard_id` names a shard that is neither
-    // pooled nor router-known. The discovery loop already records a
-    // router-known-but-poolless shard as unavailable.
-    if let Some(shard_id) = query.shard_id
-        && !work.batch.saw_requested_shard
-    {
-        work.batch
-            .note_unavailable(shard_id, "shard pool is not configured".to_string());
-    }
-    work.batch.normalize_coverage();
-
-    let manifest = build_sample_manifest(query, &work);
-    Ok(HistorySampleExportResponse {
-        status: work.batch.status(),
-        observed_at: jiff::Timestamp::now(),
-        payload_policy: query.payload_policy,
-        filters: HistorySampleExportFiltersResponse {
-            workflow_name: query.workflow_name.clone(),
-            states: query.states.clone(),
-            per_workflow: query.per_workflow,
-            order: query.order.as_str(),
-            shard_id: query.shard_id,
-            max_bytes: query.max_bytes,
-        },
-        manifest,
-        exports: work.batch.exports,
-        failures: work.batch.failures,
-        shard_coverage: ExternalHandoffShardCoverage {
-            inspected: work.batch.inspected_shards,
-            matched: work.batch.matched_shards,
-            unavailable: work.batch.unavailable_shards,
-        },
-    })
+    let pools = crate::shard_fanout::pools_by_shard(api_state);
+    let shards = crate::shard_fanout::expected_shards(api_state, &pools)
+        .into_iter()
+        .collect();
+    let source = PgHistorySource {
+        pool: &pool,
+        pools,
+        shards,
+    };
+    Ok(history_bundle::export_sample(&source, query, decoder, outcome).await)
 }

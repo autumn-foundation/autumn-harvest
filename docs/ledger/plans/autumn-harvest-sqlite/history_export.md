@@ -25,3 +25,12 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_executions
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT exec_id, workflow_name, workflow_id, state, parent_exec_id, last_at FROM (SELECT x.exec_i...` | `harvest_executions`: **no usable index**; `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
+
+## `history_sample_rows`
+
+Statements: 2. Backend: SQLite. The two statements differ only in the direction of the start order.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `WITH ranked AS ( SELECT x.exec_id, x.workflow_name, x.workflow_id, x.state, x.parent_exec_id, CO...` | `harvest_executions`: **full scan of index** `idx_harvest_executions_type_state` |
+| 2 | `WITH ranked AS ( SELECT x.exec_id, x.workflow_name, x.workflow_id, x.state, x.parent_exec_id, CO...` | `harvest_executions`: **full scan of index** `idx_harvest_executions_type_state` |

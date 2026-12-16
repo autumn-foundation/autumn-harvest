@@ -245,10 +245,15 @@ async fn wait_for(
 
 /// Start `workflow` with a plaintext secret in its input.
 async fn start(client: &TestClient, workflow: &str) -> String {
+    start_with(client, workflow, &json!({ "secret": "plaintext-payload" })).await
+}
+
+/// Start `workflow` with `input`.
+async fn start_with(client: &TestClient, workflow: &str, input: &Value) -> String {
     let started = post(
         client,
         &format!("/workflows/{workflow}/start"),
-        &json!({ "input": { "secret": "plaintext-payload" } }),
+        &json!({ "input": input }),
     )
     .await;
     assert_eq!(started.status, 201, "{started:?}");
@@ -613,7 +618,8 @@ async fn redacted_policy_is_the_default_and_strips_payloads() {
 
 /// A `full` sample decodes under the read-path gate and writes one audit
 /// row for the request, as the batch export does. A redacted sample decodes
-/// nothing.
+/// nothing. The input of each run has the shape of a codec envelope, so the
+/// read has something to decode.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_sample_decodes_and_audits_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -622,14 +628,20 @@ async fn a_full_sample_decodes_and_audits_once() {
         "dev",
         plugin(&harvest_file(dir.path())).decode_payloads_on_read(),
     );
-    seed(&client, dir.path(), "wf", "RUNNING", base_time()).await;
-    seed(&client, dir.path(), "wf", "RUNNING", base_time() + secs(1)).await;
+    for _ in 0..2 {
+        let exec = start_with(&client, "wf", &lookalike()).await;
+        wait_for(&client, &exec, "RUNNING", |events| !events.is_empty()).await;
+    }
 
-    sample_ok(&client, "").await;
+    let redacted = sample_ok(&client, "").await;
+    assert!(!redacted.to_string().contains("plain-vendor"), "{redacted}");
     assert_eq!(decode_rows(&client).await, Vec::<Value>::new());
 
     let full = sample_ok(&client, "payload_policy=full").await;
     assert_eq!(full["exports"].as_array().map(Vec::len), Some(2), "{full}");
+    for document in full["exports"].as_array().unwrap() {
+        assert_eq!(document["events"][0]["data"]["input"], lookalike());
+    }
     let rows = decode_rows(&client).await;
     assert_eq!(rows.len(), 1, "one row per request: {rows:?}");
     assert_eq!(
@@ -638,6 +650,16 @@ async fn a_full_sample_decodes_and_audits_once() {
     );
     assert_eq!(rows[0]["target_id"], Value::Null, "{rows:?}");
     assert_eq!(rows[0]["status"], "succeeded");
+}
+
+/// A payload of the app that has the shape of a codec envelope. The
+/// identity codec stores it in an identity envelope, so a read decodes it.
+fn lookalike() -> Value {
+    json!({
+        "_harvest_codec_envelope": 1,
+        "codec_id": "plain-vendor",
+        "data": "cGxhaW4=",
+    })
 }
 
 /// The `payload.decode_read` audit rows.

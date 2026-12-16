@@ -126,7 +126,7 @@ pub fn parse_history_batch_export_query(
 ///
 /// Every rejection is a `400` with a reason — never a silently-dropped filter
 /// that would produce a smaller-than-requested sample and a falsely-green gate.
-pub(super) fn parse_history_sample_export_query(
+pub fn parse_history_sample_export_query(
     pairs: &[(String, String)],
 ) -> Result<HistorySampleExportQuery, AutumnError> {
     use autumn_harvest::replay_sample::{SampleOrder, clamp_per_workflow, normalize_sample_states};

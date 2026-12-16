@@ -528,7 +528,7 @@ fn read_routes(flags: &HarvestApiState) -> Router<ApiState> {
             "/workflows/{id}/awaitables",
             get(reads::awaitables)
                 .route_layer(no_query.clone())
-                .route_layer(admin),
+                .route_layer(admin.clone()),
         )
         .route(
             "/workflows/{id}/stack",
@@ -540,6 +540,10 @@ fn read_routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .route("/workflows/{id}/history/export", get(reads::history_export))
         .route("/admin/history/exports", get(reads::history_exports))
+        .route(
+            "/admin/history/export-sample",
+            get(reads::history_sample).route_layer(admin),
+        )
 }
 
 // ── Path segments ────────────────────────────────────────────────────────────

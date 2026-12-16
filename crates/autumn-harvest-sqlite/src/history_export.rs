@@ -156,10 +156,102 @@ pub struct HistorySampleRow {
     pub in_flight_total: u64,
 }
 
+/// The sample query, with `$DIR` for the direction of the start order.
+///
+/// `ROW_NUMBER` ranks the runs of each type, and the window `COUNT` counts
+/// them in the same statement. So a type never reports fewer runs than it
+/// gives. The share of each type is `MIN(per_workflow, MAX(budget / types,
+/// 1))`, as on Postgres. So each type keeps one row and its count, however
+/// many types share the budget.
+///
+/// The canary filter compares a prefix with `substr`, never with `LIKE`.
+/// The prefix is full of `_`, which `LIKE` reads as a wildcard. `?5` binds
+/// the core prefix, so the two backends cannot drift apart.
+macro_rules! sample_sql {
+    ($dir:literal) => {
+        concat!(
+            "WITH ranked AS ( \
+                SELECT x.exec_id, x.workflow_name, x.workflow_id, x.state, \
+                       x.parent_exec_id, COALESCE(x.started_at, 0) AS started_at, \
+                       ROW_NUMBER() OVER ( \
+                           PARTITION BY x.workflow_name \
+                           ORDER BY COALESCE(x.started_at, 0) ",
+            $dir,
+            ", x.exec_id ",
+            $dir,
+            ") AS rn, \
+                       COUNT(*) OVER (PARTITION BY x.workflow_name) AS in_flight_total \
+                  FROM harvest_executions x \
+                 WHERE x.state IN (SELECT value FROM json_each(?1)) \
+                   AND (?2 IS NULL OR x.workflow_name = ?2) \
+                   AND substr(x.workflow_name, 1, length(?5)) <> ?5), \
+             type_count AS (SELECT COUNT(DISTINCT workflow_name) AS types FROM ranked) \
+             SELECT exec_id, workflow_name, workflow_id, state, parent_exec_id, \
+                    started_at, in_flight_total \
+               FROM ranked, type_count \
+              WHERE rn <= MIN(?3, MAX(?4 / MAX(type_count.types, 1), 1)) \
+              ORDER BY workflow_name, rn"
+        )
+    };
+}
+
+/// The sample query that ranks the oldest start first.
+const SAMPLE_OLDEST_SQL: &str = sample_sql!("ASC");
+
+/// The sample query that ranks the newest start first.
+const SAMPLE_NEWEST_SQL: &str = sample_sql!("DESC");
+
 /// See [`SqliteReader::history_sample_rows`](crate::SqliteReader::history_sample_rows).
 pub fn history_sample_rows(
-    _conn: &Connection,
-    _filter: &HistorySampleFilter,
+    conn: &Connection,
+    filter: &HistorySampleFilter,
 ) -> SqliteResult<Vec<HistorySampleRow>> {
-    Err(crate::error::SqliteError::corrupt("history_sample_rows"))
+    use autumn_harvest::replay_sample::SampleOrder;
+    let sql = match filter.order {
+        SampleOrder::Oldest => SAMPLE_OLDEST_SQL,
+        SampleOrder::Newest => SAMPLE_NEWEST_SQL,
+    };
+    let states = serde_json::Value::from(filter.states.clone()).to_string();
+    let per_workflow = i64::try_from(filter.per_workflow).unwrap_or(i64::MAX);
+    let max_total = i64::try_from(filter.max_total).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement
+        .query_map(
+            params![
+                states,
+                filter.workflow_name,
+                per_workflow,
+                max_total,
+                autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(exec_id, workflow_name, workflow_id, state, parent, started_at, total)| {
+                Ok(HistorySampleRow {
+                    exec_id: parse_exec(&exec_id, "exec_id")?,
+                    workflow_name,
+                    workflow_id,
+                    state,
+                    parent: parent
+                        .map(|parent| parse_exec(&parent, "parent_exec_id"))
+                        .transpose()?,
+                    started_at: autumn_harvest::time::from_microsecond_clamped(started_at),
+                    in_flight_total: u64::try_from(total).unwrap_or(0),
+                })
+            },
+        )
+        .collect()
 }
