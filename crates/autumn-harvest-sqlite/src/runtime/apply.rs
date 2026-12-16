@@ -257,6 +257,7 @@ impl SqliteRuntime {
                     let registry = composition::Registry {
                         workflows: &self.workflows,
                         policies: &self.workflow_policies,
+                        ceilings: self.run_ceilings,
                     };
                     if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
                         produced = true;

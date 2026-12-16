@@ -273,6 +273,8 @@ struct StartParts {
     write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
     /// The pause ceiling of the worker configuration.
     max_workflow_pause_duration: Duration,
+    /// The run timeout ceilings of the builder.
+    run_ceilings: autumn_harvest_sqlite::RunCeilings,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
     /// The worker configuration, for `GET /admin/config`.
@@ -320,6 +322,10 @@ impl StartParts {
             max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
             worker_labels: builder.worker_config().labels.clone(),
             max_workflow_pause_duration: builder.worker_config().max_workflow_pause_duration,
+            run_ceilings: autumn_harvest_sqlite::RunCeilings {
+                max_workflow_execution_timeout: builder.max_workflow_execution_timeout_config(),
+                max_workflow_chain_timeout: builder.max_workflow_chain_timeout_config(),
+            },
             worker_config: builder.worker_config().clone(),
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
@@ -391,6 +397,10 @@ fn refuse_build(
     }
     // `try_build` refuses these options on Postgres (issue #953).
     if let Err(error) = builder.validate_audit_export() {
+        panic!("{error}");
+    }
+    // `try_build` refuses a workflow duration past the Postgres range.
+    if let Err(error) = builder.validate_workflow_durations() {
         panic!("{error}");
     }
     validate_config();
@@ -1074,7 +1084,7 @@ async fn start(
         write_ledger: parts.write_ledger,
         cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
-        run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
+        run_ceilings: parts.run_ceilings,
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
         codecs: parts.codecs,

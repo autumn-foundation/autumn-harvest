@@ -92,6 +92,20 @@ impl HarvestBuilder {
         &self.audit_export_config
     }
 
+    /// Check the duration fields of each workflow, as [`Self::try_build`]
+    /// does.
+    ///
+    /// A backend that never calls `try_build` calls this instead, so a
+    /// duration past [`super::MAX_WORKFLOW_DURATION`] fails its start too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestBuilderError::UnrepresentableWorkflowDuration`] for
+    /// the first field past the ceiling.
+    pub fn validate_workflow_durations(&self) -> Result<(), HarvestBuilderError> {
+        validate_workflow_duration_fields(&self.workflows)
+    }
+
     /// Check the `audit_export_*` options, as [`Self::try_build`] does.
     ///
     /// A backend that never calls `try_build` calls this instead, so a bad

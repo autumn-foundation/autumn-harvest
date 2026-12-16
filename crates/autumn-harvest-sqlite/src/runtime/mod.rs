@@ -87,9 +87,10 @@ pub use pause::{
     AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
 pub use rerun::SqliteRerunRequest;
+pub use spec::child_run_config;
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
-    RunCeilings, WorkflowPolicy, fresh_run_config,
+    RunCeilings, WorkflowPolicy,
 };
 pub use support::duration_to_millis_saturating;
 

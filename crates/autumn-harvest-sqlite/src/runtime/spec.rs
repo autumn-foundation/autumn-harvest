@@ -156,6 +156,8 @@ impl ActivitySpec {
 pub struct WorkflowPolicy {
     /// `#[workflow(execution_timeout = ..)]`.
     pub(super) execution_timeout: Option<std::time::Duration>,
+    /// `#[workflow(chain_execution_timeout = ..)]`.
+    pub(super) chain_execution_timeout: Option<std::time::Duration>,
     /// `#[workflow(retry = ..)]`.
     pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
     /// `#[workflow(sla = ..)]`.
@@ -169,6 +171,7 @@ impl WorkflowPolicy {
     pub(super) fn of(info: &autumn_harvest::WorkflowInfo) -> Self {
         Self {
             execution_timeout: info.execution_timeout,
+            chain_execution_timeout: info.chain_execution_timeout,
             retry_policy: info.retry_policy.clone(),
             sla: info.sla,
             admission: super::admission::AdmissionPolicy::of(info),
@@ -191,20 +194,41 @@ pub struct RunCeilings {
 }
 
 /// The [`store::RunConfig`] of a fresh run that starts at `now`, from its
-/// type's `policy` (issue #2029). A start and a child start share it.
+/// type's `policy` and the fleet `ceilings` (issue #2029).
+///
+/// The execution ceiling caps a declared timeout, and the SLA clamps to the
+/// capped timeout. The chain cap and the chain ceiling resolve with the
+/// shared [`effective_chain_timeout`] rule, so the ceiling is also the
+/// default. Each start path shares this function.
+///
+/// [`effective_chain_timeout`]: autumn_harvest::timeout_rules::effective_chain_timeout
 pub fn fresh_run_config(
     policy: Option<&WorkflowPolicy>,
+    ceilings: RunCeilings,
     now: i64,
 ) -> SqliteResult<store::RunConfig> {
     // Round up, so a sub-millisecond timeout never fires at once.
     let timeout_ms = policy
         .and_then(|p| p.execution_timeout)
+        .map(|timeout| {
+            ceilings
+                .max_workflow_execution_timeout
+                .map_or(timeout, |ceiling| timeout.min(ceiling))
+        })
         .map(duration_to_millis_ceil);
     let retry_policy_json = policy
         .and_then(|p| p.retry_policy.as_ref())
         .map(serde_json::to_string)
         .transpose()?;
     let sla_ms = sla_budget_ms(policy.and_then(|p| p.sla), timeout_ms);
+    let chain_ms = signed_millis_ceil(autumn_harvest::timeout_rules::effective_chain_timeout(
+        policy
+            .and_then(|p| p.chain_execution_timeout)
+            .and_then(autumn_harvest::time::from_std_bounded),
+        ceilings
+            .max_workflow_chain_timeout
+            .and_then(autumn_harvest::time::from_std_bounded),
+    ));
     Ok(store::RunConfig {
         execution_timeout_ms: timeout_ms,
         deadline_at: timeout_ms.map(|ms| now.saturating_add(ms)),
@@ -216,7 +240,72 @@ pub fn fresh_run_config(
         sla_ms,
         sla_deadline_at: sla_ms.map(|ms| now.saturating_add(ms)),
         tenant: None,
+        chain_execution_timeout_ms: chain_ms,
+        chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
     })
+}
+
+/// The [`store::RunConfig`] of a child of `policy` that starts at `now`.
+///
+/// The rules are those of the Postgres child path. An awaited child keeps
+/// the declared run timeout of its type, with no execution ceiling. The
+/// chain ceiling caps its declared chain cap, but it is no default. A
+/// detached child gets no run timeout and no chain cap, so its SLA has no
+/// timeout to clamp it.
+pub fn child_run_config(
+    policy: Option<&WorkflowPolicy>,
+    ceilings: RunCeilings,
+    detached: bool,
+    now: i64,
+) -> SqliteResult<store::RunConfig> {
+    let config = fresh_run_config(policy, RunCeilings::default(), now)?;
+    if detached {
+        let sla_ms = sla_budget_ms(policy.and_then(|p| p.sla), None);
+        return Ok(store::RunConfig {
+            execution_timeout_ms: None,
+            deadline_at: None,
+            sla_ms,
+            sla_deadline_at: sla_ms.map(|ms| now.saturating_add(ms)),
+            chain_execution_timeout_ms: None,
+            chain_deadline_at: None,
+            ..config
+        });
+    }
+    let chain_ms = signed_millis_ceil(autumn_harvest::timeout_rules::child_chain_timeout(
+        policy
+            .and_then(|p| p.chain_execution_timeout)
+            .and_then(autumn_harvest::time::from_std_bounded),
+        ceilings
+            .max_workflow_chain_timeout
+            .and_then(autumn_harvest::time::from_std_bounded),
+    ));
+    Ok(store::RunConfig {
+        chain_execution_timeout_ms: chain_ms,
+        chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
+        ..config
+    })
+}
+
+/// The chain deadline `timeout_ms` after `anchor`, both in epoch
+/// milliseconds, as Postgres stores it.
+///
+/// A deadline past the jiff range but inside the range of a Postgres
+/// timestamp saturates to [`Timestamp::MAX`]. A deadline past that range is
+/// `None`, so the run has no chain deadline. It is never `i64::MAX`.
+pub(super) fn chain_deadline_at(anchor: i64, timeout_ms: i64) -> Option<i64> {
+    autumn_harvest::time::checked_add_chrono_range(
+        autumn_harvest::time::from_millisecond_clamped(anchor),
+        jiff::SignedDuration::from_millis(timeout_ms),
+    )
+    .map(Timestamp::as_millisecond)
+}
+
+/// A chain cap in whole milliseconds, rounded up. A negative cap is no
+/// cap.
+fn signed_millis_ceil(duration: Option<jiff::SignedDuration>) -> Option<i64> {
+    duration
+        .and_then(|d| std::time::Duration::try_from(d).ok())
+        .map(duration_to_millis_ceil)
 }
 
 /// The stored SLA budget of a run, as the Postgres start resolves it.

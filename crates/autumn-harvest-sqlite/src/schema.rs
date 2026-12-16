@@ -547,9 +547,16 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- run is recorded. Each start writes 1.
                                            -- The first cycle sets it to 0, so a
                                            -- reopen does not count the run again.
-    tenant TEXT                            -- the verified tenant of the run (issue
+    tenant TEXT,                           -- the verified tenant of the run (issue
                                            -- #1977). NULL = no tenant. A derived
                                            -- run copies it. History never holds it.
+    chain_execution_timeout_ms INTEGER,    -- the chain lifetime cap in milliseconds.
+                                           -- NULL = no chain cap. A retry and a
+                                           -- continue-as-new copy it.
+    chain_deadline_at INTEGER              -- the epoch-millisecond chain deadline,
+                                           -- anchored at the first run of the chain.
+                                           -- NULL = no chain deadline. A pause never
+                                           -- moves it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1473,6 +1480,9 @@ use crate::error::SqliteResult;
 /// - **issue #1977** — `harvest_executions.tenant`, the verified tenant of a
 ///   run. It is nullable, so an old row has no tenant. A tenant start then
 ///   counts the row as a run of another tenant, as on Postgres.
+/// - **chain lifetime cap** — `harvest_executions.chain_execution_timeout_ms`
+///   and `chain_deadline_at`. Each is nullable, so an old row has no chain
+///   cap and no chain deadline.
 ///
 /// # Errors
 ///
@@ -1582,7 +1592,22 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "tenant",
         "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
     )?;
+    add_chain_columns(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the chain lifetime cap of a run to an older file. An old row has no
+/// chain cap and no chain deadline.
+fn add_chain_columns(conn: &Connection) -> SqliteResult<()> {
+    for column in ["chain_execution_timeout_ms", "chain_deadline_at"] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} INTEGER"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Add the start marker of the start metric to an older file.

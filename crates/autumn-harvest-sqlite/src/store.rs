@@ -62,6 +62,11 @@ pub struct RunConfig {
     /// The verified tenant of the run (issue #1977). `None` = no tenant.
     /// A successor, a child, a reset, a fork and a rerun copy it.
     pub tenant: Option<String>,
+    /// The chain lifetime cap in milliseconds. `None` = no chain cap.
+    pub chain_execution_timeout_ms: Option<i64>,
+    /// The epoch-millisecond chain deadline. It is anchored at the start of
+    /// the first run of the chain. `None` = no chain deadline.
+    pub chain_deadline_at: Option<i64>,
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -93,8 +98,9 @@ pub fn insert_execution_with_config(
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
-           retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)",
+           retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending, \
+           chain_execution_timeout_ms, chain_deadline_at) \
+         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -110,6 +116,8 @@ pub fn insert_execution_with_config(
         config.sla_ms,
         config.sla_deadline_at,
         config.tenant,
+        config.chain_execution_timeout_ms,
+        config.chain_deadline_at,
     ])?;
     Ok(())
 }
@@ -187,7 +195,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
              cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
-             sla_ms, sla_deadline_at, start_pending, tenant \
+             sla_ms, sla_deadline_at, start_pending, tenant, chain_execution_timeout_ms, \
+             chain_deadline_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -204,6 +213,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<i64>>(14)?,
                     r.get::<_, Option<i64>>(15)?,
                     r.get::<_, Option<String>>(17)?,
+                    r.get::<_, Option<i64>>(18)?,
+                    r.get::<_, Option<i64>>(19)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -282,6 +293,8 @@ type RunConfigColumns = (
     Option<i64>,
     Option<i64>,
     Option<String>,
+    Option<i64>,
+    Option<i64>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -297,6 +310,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         sla_ms,
         sla_deadline_at,
         tenant,
+        chain_execution_timeout_ms,
+        chain_deadline_at,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -315,6 +330,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         sla_ms,
         sla_deadline_at,
         tenant,
+        chain_execution_timeout_ms,
+        chain_deadline_at,
     })
 }
 
@@ -324,7 +341,7 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
-             tenant \
+             tenant, chain_execution_timeout_ms, chain_deadline_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -339,6 +356,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, Option<i64>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
             ))
         })
         .optional()?
@@ -1528,6 +1547,8 @@ mod tests {
             sla_ms: Some(3_000),
             sla_deadline_at: Some(7_000),
             tenant: Some("acme".to_string()),
+            chain_execution_timeout_ms: Some(60_000),
+            chain_deadline_at: Some(61_000),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)
@@ -1562,6 +1583,8 @@ mod tests {
         assert_eq!(child_row.cancel, Some(("stop".to_string(), 1)));
         assert_eq!(child_row.parent, Some(parent));
         assert_eq!(child_row.config.local_retry_at, Some(7_000));
+        assert_eq!(child_row.config.chain_execution_timeout_ms, Some(60_000));
+        assert_eq!(child_row.config.chain_deadline_at, Some(61_000));
 
         let unknown = ExecutionId::new();
         assert!(matches!(

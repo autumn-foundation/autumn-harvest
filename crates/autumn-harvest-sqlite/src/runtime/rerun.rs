@@ -32,7 +32,7 @@ use crate::store;
 use super::SqliteRuntime;
 use super::admission::AdmissionPolicy;
 use super::checks::{capped, check_input_cap};
-use super::run_rows::{RunFields, successor_config};
+use super::run_rows::{ChainMode, RunFields, successor_config};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 /// The caller options of [`SqliteRuntime::rerun`].
@@ -223,8 +223,10 @@ impl SqliteRuntime {
             .filter(|memo| !autumn_harvest::erase::is_erasure_tombstone(memo));
         let search_attrs = cloned_search_attrs(&source);
         // A rerun is a fresh chain origin. It keeps the timeout and the retry
-        // policy of its source, and its deadline counts from now.
-        let config = successor_config(store::run_config(&tx, exec)?, now, None, 1, None);
+        // policy of its source, and its deadline counts from now. The fleet
+        // ceilings apply again, as on a Postgres rerun.
+        let rerun = ChainMode::Rerun(self.run_ceilings);
+        let config = successor_config(store::run_config(&tx, exec)?, now, None, 1, None, rerun);
         let started = start_in_tx(
             &tx,
             &source.workflow_name,

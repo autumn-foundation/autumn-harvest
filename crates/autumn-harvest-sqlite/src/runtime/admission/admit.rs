@@ -20,7 +20,7 @@ use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
 use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
-use super::super::spec::{WorkflowPolicy, fresh_run_config};
+use super::super::spec::{RunCeilings, WorkflowPolicy, fresh_run_config};
 use super::super::start::check_options;
 use super::super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
@@ -81,6 +81,7 @@ fn held_workflow_id(
 fn start_held(
     tx: &Connection,
     policies: &HashMap<String, WorkflowPolicy>,
+    ceilings: RunCeilings,
     workflow_name: &str,
     workflow_id: &str,
     input: Value,
@@ -89,7 +90,7 @@ fn start_held(
     mint: IdMint<'_>,
 ) -> SqliteResult<StartOutcome> {
     let policy = policies.get(workflow_name);
-    let mut config = fresh_run_config(policy, now)?;
+    let mut config = fresh_run_config(policy, ceilings, now)?;
     // The retry policy of a schedule wins over the type policy.
     if let Some(retry) = &options.retry_policy {
         config.retry_policy_json = Some(serde_json::to_string(retry)?);
@@ -434,6 +435,7 @@ impl SqliteRuntime {
             let outcome = start_held(
                 &tx,
                 &self.workflow_policies,
+                self.run_ceilings,
                 workflow_name,
                 &batch.workflow_id,
                 payloads,
@@ -651,6 +653,7 @@ impl SqliteRuntime {
             start_held(
                 &tx,
                 &self.workflow_policies,
+                self.run_ceilings,
                 &due.workflow_name,
                 &due.workflow_id,
                 input,
@@ -710,6 +713,7 @@ impl SqliteRuntime {
             start_held(
                 &tx,
                 &self.workflow_policies,
+                self.run_ceilings,
                 &row.workflow_name,
                 &row.workflow_id,
                 input,

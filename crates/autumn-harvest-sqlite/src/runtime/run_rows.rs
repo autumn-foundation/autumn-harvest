@@ -11,6 +11,7 @@ use crate::{queue, store};
 
 use super::admission;
 use super::outcome::StartOutcome;
+use super::spec::chain_deadline_at;
 use super::start_tx::FreshRun;
 use super::support::duration_to_millis_ceil;
 
@@ -113,6 +114,21 @@ pub(super) fn insert_run(
     )
 }
 
+/// How a successor run takes the chain lifetime cap of its source.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ChainMode {
+    /// A retry or a same-type continue-as-new. The successor belongs to the
+    /// chain of its source, so both chain values carry over verbatim.
+    Continue,
+    /// A reset or a fork. A new chain origin keeps the chain cap of its
+    /// source, and its chain deadline counts from its own start. No ceiling
+    /// applies, as on Postgres.
+    NewOrigin,
+    /// A rerun. A new chain origin that applies the fleet ceilings again, as
+    /// a fresh start does.
+    Rerun(super::RunCeilings),
+}
+
 /// The [`store::RunConfig`] of a successor of a run with `config` (issue
 /// #2029).
 ///
@@ -120,29 +136,74 @@ pub(super) fn insert_run(
 /// deadline and its SLA deadline count from `anchor`, its own start. Its SLA
 /// has not breached. A continue-as-new starts at attempt 1. A
 /// retry passes the next attempt and the failed run. The successor keeps the
-/// tenant (issue #1977).
+/// tenant (issue #1977). `chain` says how it takes the chain lifetime cap.
 pub(super) fn successor_config(
     config: store::RunConfig,
     anchor: i64,
     start_at: Option<i64>,
     attempt: u32,
     retry_of: Option<ExecutionId>,
+    chain: ChainMode,
 ) -> store::RunConfig {
-    let deadline_at = config
-        .execution_timeout_ms
-        .map(|ms| anchor.saturating_add(ms));
+    let (timeout_ms, chain_ms) = match chain {
+        ChainMode::Continue | ChainMode::NewOrigin => (
+            config.execution_timeout_ms,
+            config.chain_execution_timeout_ms,
+        ),
+        ChainMode::Rerun(ceilings) => rerun_timeouts(&config, ceilings),
+    };
+    let chain_deadline_at = match chain {
+        ChainMode::Continue => config.chain_deadline_at,
+        ChainMode::NewOrigin | ChainMode::Rerun(_) => {
+            chain_ms.and_then(|ms| chain_deadline_at(anchor, ms))
+        }
+    };
+    // A capped timeout clamps the SLA again, as the Postgres start does.
+    let sla_ms = config
+        .sla_ms
+        .map(|sla| timeout_ms.map_or(sla, |hard| sla.min(hard)));
     store::RunConfig {
-        execution_timeout_ms: config.execution_timeout_ms,
-        deadline_at,
+        execution_timeout_ms: timeout_ms,
+        deadline_at: timeout_ms.map(|ms| anchor.saturating_add(ms)),
         start_at,
         attempt,
         retry_policy_json: config.retry_policy_json,
         retry_of,
         local_retry_at: None,
-        sla_ms: config.sla_ms,
-        sla_deadline_at: config.sla_ms.map(|ms| anchor.saturating_add(ms)),
+        sla_ms,
+        sla_deadline_at: sla_ms.map(|ms| anchor.saturating_add(ms)),
         tenant: config.tenant,
+        chain_execution_timeout_ms: chain_ms,
+        chain_deadline_at,
     }
+}
+
+/// The run timeout and the chain cap of a rerun of a run with `config`.
+///
+/// The execution ceiling caps the timeout of the source. The chain ceiling
+/// resolves with the chain cap of the source under the start rule, so it is
+/// also the default of a source with no chain cap.
+fn rerun_timeouts(
+    config: &store::RunConfig,
+    ceilings: super::RunCeilings,
+) -> (Option<i64>, Option<i64>) {
+    let timeout_ms = config.execution_timeout_ms.map(|ms| {
+        ceilings
+            .max_workflow_execution_timeout
+            .map_or(ms, |ceiling| ms.min(duration_to_millis_ceil(ceiling)))
+    });
+    let chain = autumn_harvest::timeout_rules::effective_chain_timeout(
+        config
+            .chain_execution_timeout_ms
+            .map(jiff::SignedDuration::from_millis),
+        ceilings
+            .max_workflow_chain_timeout
+            .and_then(autumn_harvest::time::from_std_bounded),
+    );
+    let chain_ms = chain
+        .and_then(|d| std::time::Duration::try_from(d).ok())
+        .map(duration_to_millis_ceil);
+    (timeout_ms, chain_ms)
 }
 
 /// A workflow retry that a failed run starts (issue #2029).
@@ -221,6 +282,7 @@ pub(super) fn start_retry(
         Some(plan.start_at),
         plan.attempt,
         Some(exec),
+        ChainMode::Continue,
     );
     insert_run(
         conn,

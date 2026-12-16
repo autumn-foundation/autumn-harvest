@@ -327,7 +327,11 @@ impl SqliteRuntime {
         workflow_name: &str,
         now: i64,
     ) -> SqliteResult<store::RunConfig> {
-        fresh_run_config(self.workflow_policies.get(workflow_name), now)
+        fresh_run_config(
+            self.workflow_policies.get(workflow_name),
+            self.run_ceilings,
+            now,
+        )
     }
 
     /// The checks of a plain start, before any write: a registered workflow

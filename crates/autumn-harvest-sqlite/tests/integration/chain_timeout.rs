@@ -18,13 +18,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use autumn_harvest::WorkflowInfo;
 use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::policy::{JitterPolicy, RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{ParentClosePolicy, WorkflowIdReusePolicy};
-use autumn_harvest::{WorkflowHandlerFn, WorkflowInfo};
 use autumn_harvest_sqlite::{
     RunCeilings, RunState, SignalWithStart, SqliteRerunRequest, SqliteRuntime,
 };
@@ -255,18 +255,10 @@ fn chain_of(path: &Path, exec: ExecutionId) -> Chain {
 }
 
 async fn assert_replays(info: &WorkflowInfo, history: Vec<WorkflowEvent>) {
-    assert_replays_with(&[(info.name, info.handler)], history).await;
-}
-
-async fn assert_replays_with(
-    handlers: &[(&'static str, WorkflowHandlerFn)],
-    history: Vec<WorkflowEvent>,
-) {
-    let mut replayer = WorkflowReplayer::new();
-    for (name, handler) in handlers {
-        replayer = replayer.register_fn(*name, *handler);
-    }
-    let report = replayer.replay_from_events(history).await;
+    let report = WorkflowReplayer::new()
+        .register_fn(info.name, info.handler)
+        .replay_from_events(history)
+        .await;
     assert!(
         matches!(report.status, ReplayStatus::ReplaySucceeded),
         "the history must replay on the core engine:\n{report}"
@@ -411,7 +403,7 @@ async fn signal_with_start_applies_fleet_wide_chain_ceiling() {
             workflow_id: "sws-chain",
             input: json!(0),
             reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
-            signal_name: "kick",
+            signal_name: "go",
             signal_payload: json!({ "v": 1 }),
             idempotency_key: None,
             tenant: None,
@@ -425,8 +417,8 @@ async fn signal_with_start_applies_fleet_wide_chain_ceiling() {
             deadline_at: Some(T0 + 3 * DAY),
         }
     );
-    f.rt.run_until_blocked(outcome.exec_id).await.unwrap();
-    f.finish(outcome.exec_id).await;
+    let state = f.rt.run_until_blocked(outcome.exec_id).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     assert_replays(&plain_info(), f.rt.load_history(outcome.exec_id).unwrap()).await;
 }
 
@@ -712,13 +704,13 @@ async fn the_fleet_chain_ceiling_caps_a_child_but_is_no_default() {
         f.rt.send_signal(child, "go", json!(null)).unwrap();
     }
     f.rt.run_until_idle().await.unwrap();
-    let handlers = [
-        ("awaits_child", awaits_child_info().handler),
-        ("long_chain", long_chain_info().handler),
-        ("plain", plain_info().handler),
-    ];
-    for run in [capped_parent, open_parent, capped, open] {
-        assert_replays_with(&handlers, f.rt.load_history(run).unwrap()).await;
+    for (run, info) in [
+        (capped_parent, awaits_child_info()),
+        (open_parent, awaits_child_info()),
+        (capped, long_chain_info()),
+        (open, plain_info()),
+    ] {
+        assert_replays(&info, f.rt.load_history(run).unwrap()).await;
     }
 }
 
@@ -744,12 +736,8 @@ async fn an_awaited_child_keeps_the_run_timeout_of_its_type() {
     );
     f.rt.send_signal(child, "go", json!(null)).unwrap();
     f.rt.run_until_idle().await.unwrap();
-    let handlers = [
-        ("awaits_child", awaits_child_info().handler),
-        ("timed", timed_info().handler),
-    ];
-    for run in [parent, child] {
-        assert_replays_with(&handlers, f.rt.load_history(run).unwrap()).await;
+    for (run, info) in [(parent, awaits_child_info()), (child, timed_info())] {
+        assert_replays(&info, f.rt.load_history(run).unwrap()).await;
     }
 }
 
@@ -774,11 +762,7 @@ async fn a_detached_child_gets_no_run_timeout_and_no_chain_cap() {
     f.rt.send_signal(child, "go", json!(null)).unwrap();
     f.finish(parent).await;
     f.rt.run_until_idle().await.unwrap();
-    let handlers = [
-        ("spawns_detached", spawns_detached_info().handler),
-        ("timed", timed_info().handler),
-    ];
-    for run in [parent, child] {
-        assert_replays_with(&handlers, f.rt.load_history(run).unwrap()).await;
+    for (run, info) in [(parent, spawns_detached_info()), (child, timed_info())] {
+        assert_replays(&info, f.rt.load_history(run).unwrap()).await;
     }
 }

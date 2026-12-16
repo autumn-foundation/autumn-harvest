@@ -195,6 +195,7 @@ impl SqliteRuntime {
                 registry: composition::Registry {
                     workflows: &self.workflows,
                     policies: &self.workflow_policies,
+                    ceilings: self.run_ceilings,
                 },
                 history: &history,
                 cycle: TerminalCycle::Completing,

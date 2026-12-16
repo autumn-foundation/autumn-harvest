@@ -31,7 +31,7 @@ use crate::{composition, history_cap, queue, store};
 
 use super::SqliteRuntime;
 use super::fork::{is_fork, lineage_refusal};
-use super::run_rows::successor_config;
+use super::run_rows::{ChainMode, successor_config};
 
 /// The states that a reset seals without the terminal opt-in.
 const LIVE_STATES: &[&str] = &["RUNNING", "PAUSED"];
@@ -209,7 +209,14 @@ impl SqliteRuntime {
 
         // The new run.
         let config = store::run_config(&tx, exec)?;
-        let mut config = successor_config(config, now.as_millisecond(), None, 1, None);
+        let mut config = successor_config(
+            config,
+            now.as_millisecond(),
+            None,
+            1,
+            None,
+            ChainMode::NewOrigin,
+        );
         config.retry_policy_json = None;
         store::insert_execution_with_config(
             &tx,

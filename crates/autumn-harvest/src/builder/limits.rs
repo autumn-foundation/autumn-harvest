@@ -150,14 +150,35 @@ impl HarvestBuilder {
 
     /// Set a server-side ceiling on the chain-scoped lifetime cap (issue #617).
     ///
-    /// This ceiling caps any workflow-declared `chain_execution_timeout`. It
-    /// ALSO acts as a fleet-wide default. A workflow that declares no chain cap
-    /// inherits it as its chain deadline. `None` (the default) means no
-    /// fleet-wide chain cap.
+    /// This ceiling caps any workflow-declared `chain_execution_timeout`. On a
+    /// start it ALSO acts as a fleet-wide default. A started workflow that
+    /// declares no chain cap inherits it as its chain deadline. A child is
+    /// different. The ceiling caps the declared chain cap of an awaited
+    /// child, but a child type with no cap stays uncapped. A detached child
+    /// gets no chain cap. `None` (the default) means no fleet-wide chain cap.
     #[must_use]
     pub const fn max_workflow_chain_timeout(mut self, ceiling: Duration) -> Self {
         self.max_workflow_chain_timeout = Some(ceiling);
         self
+    }
+
+    /// The configured ceiling on `execution_timeout`, or `None` if unset.
+    ///
+    /// Read-only pre-build accessor. A backend that never builds the
+    /// Postgres registry reads it here.
+    #[must_use]
+    pub const fn max_workflow_execution_timeout_config(&self) -> Option<Duration> {
+        self.max_workflow_execution_timeout
+    }
+
+    /// The configured ceiling on the chain-scoped lifetime cap, or `None` if
+    /// unset.
+    ///
+    /// Read-only pre-build accessor. A backend that never builds the
+    /// Postgres registry reads it here.
+    #[must_use]
+    pub const fn max_workflow_chain_timeout_config(&self) -> Option<Duration> {
+        self.max_workflow_chain_timeout
     }
 
     /// Set a server-side ceiling on workflow retry attempts (issue #523).

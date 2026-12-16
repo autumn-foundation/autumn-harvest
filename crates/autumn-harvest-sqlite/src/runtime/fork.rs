@@ -39,8 +39,17 @@ use crate::shard_identity::IdMint;
 use crate::{fork as fork_rows, payload_refs, queue, store};
 
 use super::admission::{AdmissionPolicy, admit_run, enforce_history_bytes, record_keys};
-use super::run_rows::successor_config;
+use super::run_rows::{ChainMode, successor_config};
 use super::{ActivitySpec, SqliteRuntime};
+
+/// The run configuration of a fork. A fork is a new chain origin with no
+/// retry policy, as on Postgres.
+fn fork_config(source: store::RunConfig, now_ms: i64) -> store::RunConfig {
+    store::RunConfig {
+        retry_policy_json: None,
+        ..successor_config(source, now_ms, None, 1, None, ChainMode::NewOrigin)
+    }
+}
 
 /// The most fork ancestors that a lineage walk reads, as on Postgres.
 const MAX_FORK_LINEAGE: usize = 64;
@@ -205,17 +214,7 @@ impl SqliteRuntime {
             .input
             .clone()
             .unwrap_or_else(|| source.input.clone());
-        let config = successor_config(
-            store::run_config(&tx, exec)?,
-            now.as_millisecond(),
-            None,
-            1,
-            None,
-        );
-        let config = store::RunConfig {
-            retry_policy_json: None,
-            ..config
-        };
+        let config = fork_config(store::run_config(&tx, exec)?, now.as_millisecond());
         // A fork admits a new run, so the gate binds, as on Postgres.
         super::admission::gate::check(&tx, &source.workflow_name, admission.owner)?;
         store::insert_execution_with_config(

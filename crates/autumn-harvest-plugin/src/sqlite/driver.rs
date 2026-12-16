@@ -191,7 +191,6 @@ pub struct Registry {
     /// `HarvestBuilder::max_workflow_execution_timeout` and
     /// `max_workflow_chain_timeout`. Each runtime applies them to its
     /// starts, as the Postgres registry does.
-    #[allow(dead_code)]
     pub run_ceilings: autumn_harvest_sqlite::RunCeilings,
     /// The worker id that hosts each worker session.
     ///
@@ -873,6 +872,7 @@ impl Driver {
         runtime.set_worker_id(registry.worker_id.clone());
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
+        runtime.set_run_ceilings(registry.run_ceilings);
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;

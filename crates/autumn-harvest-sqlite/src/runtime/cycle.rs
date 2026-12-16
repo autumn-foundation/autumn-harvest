@@ -14,7 +14,9 @@ use super::admission;
 use super::cancel_seal::TIMED_OUT_STATE;
 use super::commands::is_dispatch;
 use super::outcome::{RunState, UNSUPPORTED_FEATURE_ERROR_TYPE};
-use super::run_rows::{RunFields, delete_open_rows, insert_run, start_retry, successor_config};
+use super::run_rows::{
+    ChainMode, RunFields, delete_open_rows, insert_run, start_retry, successor_config,
+};
 use super::start_tx::{FreshRun, SEALED_STATE};
 use super::successor::Successor;
 use super::terminal::{
@@ -113,6 +115,7 @@ impl SqliteRuntime {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
+                ceilings: self.run_ceilings,
             },
             history: failure.history,
             cycle: TerminalCycle::Failing,
@@ -419,6 +422,7 @@ impl SqliteRuntime {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
+                ceilings: self.run_ceilings,
             },
             history: &history,
             cycle: TerminalCycle::Completing,
@@ -442,13 +446,18 @@ impl SqliteRuntime {
         )?;
         queue::delete_pending_tasks_for_execution(&tx, exec)?;
         queue::delete_unfired_timers_for_execution(&tx, exec)?;
+        let prior = store::run_config(&tx, exec)?;
         let config = match type_config {
             // A cross-type successor keeps the tenant of its run (issue #1977).
+            // The chain cap belongs to the chain, not to a type. So it keeps
+            // both chain values verbatim, as on Postgres.
             Some(config) => store::RunConfig {
-                tenant: store::run_tenant(&tx, exec)?,
+                tenant: prior.tenant,
+                chain_execution_timeout_ms: prior.chain_execution_timeout_ms,
+                chain_deadline_at: prior.chain_deadline_at,
                 ..config
             },
-            None => successor_config(store::run_config(&tx, exec)?, now, None, 1, None),
+            None => successor_config(prior, now, None, 1, None, ChainMode::Continue),
         };
         store::seal_execution(&tx, exec, SEALED_STATE)?;
         insert_run(
