@@ -1025,6 +1025,7 @@ mod schedule_runs;
 mod schedule_tick;
 mod schema;
 mod session;
+pub mod shard_identity;
 mod sla;
 pub mod statement_trace;
 mod store;

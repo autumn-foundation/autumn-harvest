@@ -37,6 +37,32 @@ pub enum SqliteError {
         detail: String,
     },
 
+    /// The file holds the identity of another slot or key name.
+    ///
+    /// A fleet copied or moved the file to the path of another slot. The
+    /// claim changed nothing. See [`shard_identity`](crate::shard_identity).
+    #[error(
+        "the file belongs to slot {stored_slot} ({stored_key}), not to slot {claimed_slot} \
+         ({claimed_key})"
+    )]
+    ShardMismatch {
+        /// The slot that the file stores.
+        stored_slot: i32,
+        /// The key name that the file stores.
+        stored_key: String,
+        /// The slot of the refused claim.
+        claimed_slot: i32,
+        /// The key name of the refused claim.
+        claimed_key: String,
+    },
+
+    /// A claim names a slot that no execution id can encode.
+    #[error("invalid configuration: shard slot {slot} is outside 0 to 65534")]
+    InvalidShardSlot {
+        /// The refused slot.
+        slot: i32,
+    },
+
     /// A file-system error on a path this backend manages, such as the
     /// single-writer lock file (issue #1834).
     #[error("i/o error on {}: {source}", path.display())]

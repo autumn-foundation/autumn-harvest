@@ -720,3 +720,6 @@ async fn a_tenant_route_without_per_tenant_is_a_404() {
     response.assert_status(404);
     assert!(response.text().contains("sqlite_per_tenant"));
 }
+
+#[path = "sqlite_plugin/shard_identity_parity.rs"]
+mod shard_identity_parity;

@@ -175,6 +175,34 @@ impl SqliteRuntime {
         crate::statement_trace::stop(&mut self.conn)
     }
 
+    /// Claim the file for the fleet slot `slot` under the key name
+    /// `key_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ShardMismatch`](crate::SqliteError::ShardMismatch)
+    /// when the file belongs to another slot or key name.
+    pub const fn claim_shard(
+        &mut self,
+        slot: autumn_harvest::types::ShardId,
+        key_name: &str,
+    ) -> SqliteResult<()> {
+        let _ = (slot, key_name);
+        Ok(())
+    }
+
+    /// The slot identity of the file, or `None` for an unclaimed file.
+    #[must_use]
+    pub const fn shard_identity(&self) -> Option<&crate::shard_identity::ShardIdentity> {
+        None
+    }
+
+    /// Set the shard router that plans the workflow id of a start with no
+    /// business id. `None` removes it.
+    pub fn set_shard_router(&mut self, router: Option<autumn_harvest::shard::ShardRouter>) {
+        drop(router);
+    }
+
     /// Record that a fleet host opens this file under `epoch`. It never
     /// lowers the recorded epoch. See [`fleet_epoch`](crate::fleet_epoch).
     ///

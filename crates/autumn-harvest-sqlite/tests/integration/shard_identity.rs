@@ -1,0 +1,502 @@
+//! The slot identity of a Harvest file, and the ids that it mints.
+//!
+//! A fleet opens one Harvest file for each slot. The file stores its slot
+//! and its key name in `harvest_shard_identity`. Each id that the runtime
+//! mints in a claimed file encodes the slot, as a Postgres shard encodes its
+//! shard. A start, an admission, a retry, a continue-as-new, a fork, a reset,
+//! a rerun, a schedule fire and a `ParentShard` child each mint one.
+//!
+//! An unclaimed file keeps the `UNENCODED` ids of a file with no slot. This
+//! mirrors `single_shard_deployment_is_unchanged` of the Postgres
+//! `sharded_runtime_tests.rs`: a deployment that never opts in is unchanged.
+//!
+//! The context of a drive gets no shard router. So a non-default child
+//! placement keeps the Postgres `Config` refusal of a context with no
+//! router, and writes nothing. Each new history replays on the core
+//! `WorkflowReplayer`.
+
+// A fixture workflow does not await.
+#![allow(clippy::unused_async)]
+#![allow(clippy::used_underscore_binding)]
+
+use std::time::Duration;
+
+use autumn_harvest::event::ForkEffects;
+use autumn_harvest::fork_plan::WorkflowForkRequest;
+use autumn_harvest::policy::{RetryPolicy, Schedule, WorkflowSchedule};
+use autumn_harvest::prelude::*;
+use autumn_harvest::reset_plan::{ResetSignalReapplyPolicy, WorkflowResetRequest};
+use autumn_harvest::shard::{ChildPlacement, ShardRouter};
+use autumn_harvest::shard_rules::fleet_slot_shards;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest::types::ShardId;
+use autumn_harvest_sqlite::{
+    Admission, ExecutionId, RunState, ScheduleTrigger, SqliteError, SqliteRerunRequest,
+    SqliteRuntime, StartOptions,
+};
+use serde_json::{Value, json};
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────
+
+/// Completes with its input.
+#[workflow]
+async fn slot_echo(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Waits for `go`, then completes with its input.
+#[workflow]
+async fn slot_waits(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// Fails on each attempt. Its type allows two attempts with no backoff.
+#[workflow(retry = RetryPolicy::fixed(2, Duration::ZERO))]
+async fn slot_retried(_ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    Err("always".to_string())
+}
+
+/// Continues as new once, then completes.
+#[workflow]
+async fn slot_loop(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    if n == 0 {
+        ctx.continue_as_new(json!(1))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(n)
+}
+
+/// Spawns `slot_echo` on the parent shard and awaits it.
+#[workflow]
+async fn slot_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw("slot_echo", json!(n))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Spawns `slot_echo` with a `Distributed` placement. It completes with the
+/// refusal text, so a test can read it.
+#[workflow]
+async fn slot_placed_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    match ctx
+        .spawn_child_workflow_raw_placed("slot_echo", json!(n), &ChildPlacement::Distributed)
+        .await
+    {
+        Ok(output) => Ok(json!({ "child": output })),
+        Err(error) => Ok(json!({ "refused": error.to_string() })),
+    }
+}
+
+/// A batch of one, so each admission starts its run at once.
+#[workflow(batch(key = "input.k", max_size = 1, max_wait = "10s"))]
+async fn slot_batched(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// The slot that the tests claim. It is the second slot of a four-slot
+/// fleet.
+const SLOT: i32 = 4096;
+
+/// The key name of [`SLOT`].
+const KEY: &str = "slot-04096";
+
+const fn slot() -> ShardId {
+    ShardId::new(SLOT)
+}
+
+fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot.harvest.db");
+    (dir, path)
+}
+
+fn infos() -> Vec<WorkflowInfo> {
+    vec![
+        slot_echo_info(),
+        slot_waits_info(),
+        slot_retried_info(),
+        slot_loop_info(),
+        slot_parent_info(),
+        slot_placed_parent_info(),
+        slot_batched_info(),
+    ]
+}
+
+fn runtime(path: &std::path::Path) -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    for info in infos() {
+        rt.register_workflow(&info);
+    }
+    rt
+}
+
+/// A runtime on a file claimed as [`SLOT`].
+fn claimed(path: &std::path::Path) -> SqliteRuntime {
+    let mut rt = runtime(path);
+    rt.claim_shard(slot(), KEY).unwrap();
+    rt
+}
+
+/// Drives `exec` until it ends or blocks.
+async fn drive(rt: &mut SqliteRuntime, exec: ExecutionId) -> RunState {
+    rt.run_until_blocked(exec).await.unwrap()
+}
+
+/// The first event of `exec` that `pick` maps to an id.
+fn event_id(
+    rt: &SqliteRuntime,
+    exec: ExecutionId,
+    pick: impl Fn(&WorkflowEvent) -> Option<ExecutionId>,
+) -> Option<ExecutionId> {
+    rt.load_history(exec).unwrap().iter().find_map(pick)
+}
+
+fn child_of(rt: &SqliteRuntime, exec: ExecutionId) -> Option<ExecutionId> {
+    event_id(rt, exec, |event| match event {
+        WorkflowEvent::ChildWorkflowStarted { child_id, .. } => Some(*child_id),
+        _ => None,
+    })
+}
+
+fn retry_of(rt: &SqliteRuntime, exec: ExecutionId) -> Option<ExecutionId> {
+    event_id(rt, exec, |event| match event {
+        WorkflowEvent::WorkflowRetryScheduled { retry_exec_id, .. } => Some(*retry_exec_id),
+        _ => None,
+    })
+}
+
+fn successor_of(rt: &SqliteRuntime, exec: ExecutionId) -> Option<ExecutionId> {
+    event_id(rt, exec, |event| match event {
+        WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, .. } => Some(*new_exec_id),
+        _ => None,
+    })
+}
+
+/// The stored business id of `exec`.
+fn workflow_id(path: &std::path::Path, exec: ExecutionId) -> String {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT workflow_id FROM harvest_executions WHERE exec_id = ?1",
+        [exec.to_string()],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The number of run rows in the file at `path`.
+fn run_rows(path: &std::path::Path) -> i64 {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row("SELECT count(*) FROM harvest_executions", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+fn reset_request(event_id: i64) -> WorkflowResetRequest {
+    WorkflowResetRequest {
+        reset_to_event_id: Some(event_id),
+        reset_point: None,
+        reason: "bad deploy".to_string(),
+        operator_id: "oncall".to_string(),
+        signal_reapply: ResetSignalReapplyPolicy::Drop,
+        allow_terminal_source: false,
+    }
+}
+
+fn fork_request() -> WorkflowForkRequest {
+    WorkflowForkRequest {
+        reason: "what-if".to_string(),
+        operator_id: "tester".to_string(),
+        effects: ForkEffects::Live,
+        ..WorkflowForkRequest::default()
+    }
+}
+
+/// The run of each mint site, in a file at `path`. Each run is driven until
+/// it ends or blocks.
+struct Sites {
+    start: ExecutionId,
+    admission: ExecutionId,
+    retry: ExecutionId,
+    successor: ExecutionId,
+    fork: ExecutionId,
+    reset: ExecutionId,
+    rerun: ExecutionId,
+    schedule: ExecutionId,
+    parent: ExecutionId,
+    child: ExecutionId,
+}
+
+impl Sites {
+    /// Each site, its run and the workflow type of the run.
+    const fn all(&self) -> [(&'static str, ExecutionId, &'static str); 10] {
+        [
+            ("start", self.start, "slot_echo"),
+            ("admission", self.admission, "slot_batched"),
+            ("retry successor", self.retry, "slot_retried"),
+            ("continue-as-new successor", self.successor, "slot_loop"),
+            ("fork", self.fork, "slot_echo"),
+            ("reset", self.reset, "slot_waits"),
+            ("rerun", self.rerun, "slot_echo"),
+            ("schedule fire", self.schedule, "slot_echo"),
+            ("parent", self.parent, "slot_parent"),
+            ("ParentShard child", self.child, "slot_echo"),
+        ]
+    }
+}
+
+/// Mints one run at each site of `rt`.
+async fn mint_at_every_site(rt: &mut SqliteRuntime) -> Sites {
+    let start = rt.start_workflow("slot_echo", json!(1)).unwrap();
+    drive(rt, start).await;
+
+    let Admission::Batched(batch) = rt
+        .admit_start("slot_batched", json!({ "k": "a" }), StartOptions::new())
+        .unwrap()
+    else {
+        panic!("a keyed start must be batched");
+    };
+    let admission = batch.flushed.expect("a batch of one starts its run");
+    drive(rt, admission).await;
+
+    let failed = rt.start_workflow("slot_retried", json!(0)).unwrap();
+    drive(rt, failed).await;
+    let retry = retry_of(rt, failed).expect("the failed run schedules a retry");
+    drive(rt, retry).await;
+
+    let looped = rt.start_workflow("slot_loop", json!(0)).unwrap();
+    drive(rt, looped).await;
+    let successor = successor_of(rt, looped).expect("the run continues as new");
+    drive(rt, successor).await;
+
+    let fork = rt.fork(start, fork_request()).unwrap().new_exec_id;
+    drive(rt, fork).await;
+
+    let waiting = rt.start_workflow("slot_waits", json!(2)).unwrap();
+    drive(rt, waiting).await;
+    let reset = rt.reset(waiting, reset_request(0)).unwrap().new_exec_id;
+    drive(rt, reset).await;
+    rt.send_signal(reset, "go", json!("ok")).unwrap();
+    drive(rt, reset).await;
+
+    let rerun = rt
+        .rerun(start, SqliteRerunRequest::default())
+        .unwrap()
+        .exec_id;
+    drive(rt, rerun).await;
+
+    rt.upsert_schedule(
+        &WorkflowSchedule::new("slot_echo", Schedule::Interval(Duration::from_secs(60)))
+            .with_input(json!(3)),
+    )
+    .unwrap();
+    let ScheduleTrigger::Fired {
+        exec_id: schedule, ..
+    } = rt.trigger_schedule("slot_echo", false, None).unwrap()
+    else {
+        panic!("the trigger fires");
+    };
+    drive(rt, schedule).await;
+
+    let parent = rt.start_workflow("slot_parent", json!(4)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    let child = child_of(rt, parent).expect("the parent spawns a child");
+
+    Sites {
+        start,
+        admission,
+        retry,
+        successor,
+        fork,
+        reset,
+        rerun,
+        schedule,
+        parent,
+        child,
+    }
+}
+
+/// Checks that `history`, of a run of `workflow`, replays on the core
+/// replayer.
+async fn assert_replays(site: &str, history: Vec<WorkflowEvent>, workflow: &str) {
+    let info = infos()
+        .into_iter()
+        .find(|info| info.name == workflow)
+        .expect("a fixture workflow");
+    let report = WorkflowReplayer::new()
+        .register_fn(info.name, info.handler)
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{site}: {report}"
+    );
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+/// Each mint site of a claimed file encodes the slot of the file.
+#[tokio::test]
+async fn a_slot_file_mints_ids_of_its_slot_at_every_site() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    let sites = mint_at_every_site(&mut rt).await;
+    for (site, exec, _) in sites.all() {
+        assert_eq!(exec.shard(), slot(), "the {site} id encodes the slot");
+    }
+}
+
+/// A claimed file keeps its slot after a reopen, with no second claim.
+#[tokio::test]
+async fn a_reopened_slot_file_keeps_its_slot() {
+    let (_dir, path) = temp_db();
+    drop(claimed(&path));
+    let mut rt = runtime(&path);
+    let identity = rt.shard_identity().expect("the open reads the identity");
+    assert_eq!(identity.slot, slot());
+    assert_eq!(identity.key_name, KEY);
+    let exec = rt.start_workflow("slot_echo", json!(1)).unwrap();
+    assert_eq!(exec.shard(), slot());
+    rt.claim_shard(slot(), KEY)
+        .expect("a claim of the same identity is idempotent");
+}
+
+/// A start with no business id takes its workflow id from the plan of the
+/// router. The id hashes to the slot of the file, as a Postgres start mints
+/// it onto its target shard.
+#[tokio::test]
+async fn a_start_with_no_business_id_takes_the_planned_workflow_id() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    let slots = fleet_slot_shards(4).unwrap();
+    assert!(slots.contains(&slot()));
+    let router = ShardRouter::new(slots.clone(), slots.clone(), slots[0]);
+    rt.set_shard_router(Some(router.clone()));
+    for _ in 0..8 {
+        let exec = rt.start_workflow("slot_echo", json!(1)).unwrap();
+        let id = workflow_id(&path, exec);
+        assert_ne!(id, exec.to_string(), "the id is not the minted exec id");
+        assert_eq!(
+            router.pick_for_new_workflow("slot_echo", &id),
+            slot(),
+            "the planned id {id} hashes to the slot of the file"
+        );
+    }
+}
+
+/// A file claimed as one slot refuses a claim as another slot or key, and
+/// changes nothing.
+#[tokio::test]
+async fn a_file_claimed_as_another_slot_is_refused() {
+    let (_dir, path) = temp_db();
+    drop(claimed(&path));
+
+    let mut rt = runtime(&path);
+    let error = rt
+        .claim_shard(ShardId::new(8192), "slot-08192")
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            SqliteError::ShardMismatch {
+                stored_slot: SLOT,
+                claimed_slot: 8192,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let error = rt.claim_shard(slot(), "tenant-acme").unwrap_err();
+    assert!(
+        matches!(&error, SqliteError::ShardMismatch { stored_key, claimed_key, .. }
+            if stored_key == KEY && claimed_key == "tenant-acme"),
+        "{error:?}"
+    );
+    let identity = rt.shard_identity().unwrap();
+    assert_eq!((identity.slot, identity.key_name.as_str()), (slot(), KEY));
+    let exec = rt.start_workflow("slot_echo", json!(1)).unwrap();
+    assert_eq!(exec.shard(), slot(), "the refused claims change nothing");
+}
+
+/// A file refuses a claim of a slot that no id can encode.
+#[tokio::test]
+async fn a_claim_of_an_unencodable_slot_is_refused() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    for bad in [ShardId::UNENCODED, ShardId::new(-1), ShardId::new(0x1_0000)] {
+        let error = rt.claim_shard(bad, "slot-bad").unwrap_err();
+        assert!(
+            matches!(error, SqliteError::InvalidShardSlot { .. }),
+            "{bad:?}: {error:?}"
+        );
+    }
+    assert!(rt.shard_identity().is_none());
+}
+
+/// Twin of `single_shard_deployment_is_unchanged`. A file that never claims
+/// a slot mints `UNENCODED` ids at each site. A start with no business id
+/// keeps its exec id as its workflow id.
+#[tokio::test]
+async fn an_unclaimed_file_keeps_unencoded_ids() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    assert!(rt.shard_identity().is_none());
+    let sites = mint_at_every_site(&mut rt).await;
+    for (site, exec, _) in sites.all() {
+        assert_eq!(exec.shard(), ShardId::UNENCODED, "the {site} id");
+    }
+    assert_eq!(workflow_id(&path, sites.start), sites.start.to_string());
+}
+
+/// A `Distributed` child keeps the Postgres refusal of a context with no
+/// router, even when the runtime holds a router. The parent gets the
+/// `Config` text, and the file gets no child row.
+#[tokio::test]
+async fn a_non_default_child_placement_is_refused_and_writes_nothing_to_the_parent_file() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    let slots = fleet_slot_shards(4).unwrap();
+    rt.set_shard_router(Some(ShardRouter::new(
+        slots.clone(),
+        slots,
+        ShardId::new(0),
+    )));
+    let parent = rt.start_workflow("slot_placed_parent", json!(1)).unwrap();
+    let state = rt.run_until_idle().await;
+    assert!(state.is_ok(), "{state:?}");
+
+    let history = rt.load_history(parent).unwrap();
+    let output = history
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::WorkflowCompleted { output } => Some(output.clone()),
+            _ => None,
+        })
+        .expect("the parent completes");
+    let refusal = output["refused"].as_str().unwrap_or_default();
+    assert!(
+        refusal.contains("requires an installed ShardRouter"),
+        "{output}"
+    );
+    assert!(child_of(&rt, parent).is_none(), "no child starts");
+    assert_eq!(run_rows(&path), 1, "the file holds the parent only");
+    assert_replays(
+        "refused parent",
+        rt.load_history(parent).unwrap(),
+        "slot_placed_parent",
+    )
+    .await;
+}
+
+/// Each history of a claimed file replays on the core replayer.
+#[tokio::test]
+async fn every_slot_history_replays() {
+    let (_dir, path) = temp_db();
+    let mut rt = claimed(&path);
+    let sites = mint_at_every_site(&mut rt).await;
+    for (site, exec, workflow) in sites.all() {
+        assert_replays(site, rt.load_history(exec).unwrap(), workflow).await;
+    }
+}
