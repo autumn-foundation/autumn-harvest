@@ -400,16 +400,7 @@ impl HistoryMatcher {
             // ExternalCancel / ExternalAwait triplets can interleave with an
             // in-flight timer too (issue #492, issue #757). Stash them for
             // their own matchers and cross.
-            WorkflowEvent::SignalReceived { .. }
-            | WorkflowEvent::ExternalSignalRequested { .. }
-            | WorkflowEvent::ExternalSignalDelivered { .. }
-            | WorkflowEvent::ExternalSignalFailed { .. }
-            | WorkflowEvent::ExternalCancelRequested { .. }
-            | WorkflowEvent::ExternalCancelDelivered { .. }
-            | WorkflowEvent::ExternalCancelFailed { .. }
-            | WorkflowEvent::ExternalAwaitRequested { .. }
-            | WorkflowEvent::ExternalAwaitResolved { .. }
-            | WorkflowEvent::ExternalAwaitFailed { .. } => {
+            ev if Self::is_transparent_external_event(ev) => {
                 self.stash_transparent_external_event(scan);
                 TimerScanStep::Cross
             }

@@ -148,9 +148,10 @@ impl WorkflowContext {
 
     /// Record or replay one keyed-entity state snapshot (issue #2259).
     ///
-    /// `value` is the live snapshot. A replay returns the recorded one. A
-    /// history from before issue #2259 has no snapshot at this position, so
-    /// the call records nothing.
+    /// `live` builds the live snapshot. A replay returns the recorded one and
+    /// does not call `live`, so a replayed op builds no snapshot that it then
+    /// drops. A history from before issue #2259 has no snapshot at this
+    /// position, so the call records nothing.
     ///
     /// A live value past the depth cap or the side-effect cap is not stored.
     /// The call records `omitted(reason)` in its place, so the history stays
@@ -163,15 +164,21 @@ impl WorkflowContext {
     pub(crate) fn record_entity_snapshot(
         &self,
         name: &str,
-        value: Value,
+        live: impl FnOnce() -> HarvestResult<Value>,
         omitted: impl FnOnce(&'static str) -> Value,
     ) -> HarvestResult<EntitySnapshot> {
         match self.match_history(|m| m.match_entity_snapshot(name)) {
             crate::replay::EntitySnapshotMatch::Matched { value } => {
                 Ok(EntitySnapshot::Recorded(value))
             }
-            crate::replay::EntitySnapshotMatch::NotRecorded => Ok(EntitySnapshot::Absent),
+            // These arms record nothing. They still build the live value, so a
+            // state that does not serialize fails here as it did before.
+            crate::replay::EntitySnapshotMatch::NotRecorded => {
+                live()?;
+                Ok(EntitySnapshot::Absent)
+            }
             crate::replay::EntitySnapshotMatch::Diverged { actual } => {
+                live()?;
                 self.record_deferred_nd(format!(
                     "side-effect drift mismatch: expected SideEffectRecorded(entity_state:{name}), \
                      got SideEffectRecorded(entity_state:{actual})"
@@ -182,6 +189,7 @@ impl WorkflowContext {
                 let kind = crate::event::SideEffectKind::EntityState;
                 let (stored, snapshot) = match self.captured_scope_record(kind, Some(name)) {
                     crate::cancellation_scope::Captured::NotReplaying => {
+                        let value = live()?;
                         let size =
                             serde_json::to_string(&value).map_or(u64::MAX, |s| s.len() as u64);
                         let stored = if crate::payload_depth::nests_past_cap(&value) {

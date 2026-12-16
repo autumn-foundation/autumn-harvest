@@ -33,10 +33,10 @@ Some changes have their own guide:
   clamp. It ships in 0.12.0.
 - [Imported MCP tools and export hints](agent-mcp-import.md): the changes
   of phase 4 of issue #2972, such as the manifest of imported tools and the
-  new fields of `WorkflowInfo`. It lands after 0.12.0.
+  new fields of `WorkflowInfo`. It ships in 0.12.0.
 - [The write ledger of agent writes](agent-write-ledger.md): the changes
   of phase 5 of issue #2972, such as the migration of the ledger tables
-  and the marker row that erasure writes. It lands after 0.12.0.
+  and the marker row that erasure writes. It ships in 0.12.0.
 
 Read [Lock-safe online migrations](online-migrations.md) before you write a
 migration.
@@ -244,6 +244,15 @@ These 0.12 behaviors need care during the roll.
   4 parsed. A 0.12 process stops firing a stored schedule with one. Fix
   each such pattern before the roll. See
   [0.12.0 §1.16](0.12.0.md#116-cron-patterns-parse-with-croner-5--behavior-change).
+- **Imported MCP tools (issues #3054 to #3067).** Phase 4 adds no patch
+  id. A 0.11 worker drops the entry digest of an imported call, so it runs
+  the call with no digest check. Register an imported tool in an `Enforce`
+  run only after the roll. See
+  [the drain](agent-mcp-import.md#drain-before-an-imported-tool-in-an-enforce-run).
+- **Write ledger (issues #3070 to #3077).** A 0.11 process writes no ledger
+  row, and its erasure does not destroy the digest key of a run. Turn the
+  ledger on after the roll. See
+  [the write ledger guide](agent-write-ledger.md#turn-it-on-after-the-roll).
 
 ## Rolling deploy order
 

@@ -1,0 +1,78 @@
+## Phase X.Y — SQLite parity: audit export, dead letter routes, replay of a cancelled wait and the fleet fence (issue #2019)
+
+Part of epic #2019. The plan is `docs/design/DESIGN-2019.md`. This PR
+follows #3134.
+
+**Postgres start metric of a fork or a reset.** The Postgres worker now
+records `harvest.workflow.started` once for a fork or a reset whose carried
+history holds scheduled work. Before, it recorded no start for that run, but
+it recorded its terminal. The scheduling check now reads only the events
+after the last `WorkflowForked` or `WorkflowResetFork` marker. So a fork or
+a reset records its start once, as a fresh start does.
+
+A dead-letter redrive now records no second start either. The redrive
+enqueues a new workflow task, and its claim is a first attempt. Before, a
+run that scheduled no work before its dead letter recorded its start again.
+The check now counts the `WorkflowRedriven` event after the last marker as
+an earlier dispatch. The SQLite runtime keeps the start marker of the run
+row through a redrive, so both backends count a redrive start once.
+Tests: `a_fork_records_its_start_once`, `a_reset_records_its_start_once`,
+`a_reset_of_a_fork_records_its_start_once`,
+`a_plain_start_records_its_start_once` and
+`a_redrive_of_a_dead_lettered_first_task_records_no_second_start` in the
+Postgres `fork_start_metric_tests` suite, the `telemetry::start_rule` unit
+tests, and `a_reset_of_a_fork_records_its_start_once` and
+`a_redrive_of_a_dead_lettered_first_drive_records_no_second_start` in the
+SQLite `engine_metrics` suite.
+
+**The dead letter routes run on the SQLite plugin (issue #2949).** The
+SQLite plugin now serves `GET /dead-letters`, `/dead-letters/aggregate`, the
+bulk replay and discard, the single replay and `POST /dlq/redrive`, with the
+Postgres bodies, status codes and audit rows. Before, these routes answered
+`501`. A tenant route reads and changes the file of its tenant only.
+`GET /admin/preflight` runs the Postgres `dlq_read_access` check. A
+retention purge now keeps the source of a `FAILED` recorded fork with a dead
+letter, as on Postgres. Tests: `dead_letters` and `fork::retention_` in the
+SQLite suite, and `dlq_parity` and
+`preflight_reports_the_dead_letter_check` in the SQLite plugin suite.
+
+**The audit export runs on SQLite (issue #2947).** The `audit_export_*`
+options of the builder used to be accepted and ignored on SQLite, and the
+four audit export routes answered `501`. Now the token and audit store of
+the control file keeps a cursor and a purge watermark, and stamps each row
+once with its seq and its chain links. A trigger refuses each other change.
+The plugin runs an exporter at the driver tick. It sends the Postgres
+batch, signature and chain, and its retention purge keeps each row that a
+live export still owes. `GET /admin/audit-export` and the redrive,
+decommission and reactivate routes keep the Postgres bodies, status codes
+and audit rows. `HarvestBuilder::audit_export` and
+`HarvestPlugin::audit_export` set the options on both backends. A bad
+webhook, a webhook with no secret and a short chain key fail the SQLite
+build too. The delivery and the chain fold move to backend-neutral core
+modules, so both backends share them. Tests: `audit_export` in the SQLite
+suite and `audit_export_parity` in the SQLite plugin suite.
+
+**A run cancelled while it waits replays on both backends.** A cancel seals
+a run while its body waits on a signal, a timer or an activity. Neither
+backend records an event for the wait, so the history ends with
+`WorkflowCancelled` after the last command. The core `WorkflowReplayer`
+reported such a history as drift on both backends. A strict or canary replay
+now hides that seal, as it hides the tail of a failed run. A park at the seal
+replays with `ReplaySucceeded`. A divergence or a park before the seal still
+reports. Tests: `cancelled_wait_replay_db_tests` on Postgres and its twins in
+the SQLite `cancel_terminate` suite. The tenant binding test of the SQLite
+plugin replays its cancelled run again.
+
+**A fleet Harvest file fences each commit (issue #2949).** ADR 0025 records
+how SQLite shards run on the fleet. A host that lost the slot of a tenant
+could still commit to its Harvest file until the fleet closed the tenant.
+Now `SqliteRuntime::open_fenced` installs a commit hook before the first
+write, so the schema step, the migration and the open reclaim pass through
+it. A closed fence rolls the whole transaction back and answers
+`SqliteError::Fenced`. The first refusal is final. A fenced open refuses a
+file that records a newer epoch, and records its own epoch, with or without
+a replica. The plugin opens each tenant file behind the fleet ownership. A
+fenced driver stops, its callers get `421`, and the plugin closes the
+tenant. The boot warns when ownership is on and the tenant files have no
+replica. Tests: `write_fence` in the SQLite suite, the writer census in
+`fence.rs`, and the fence tests of `sqlite_plugin_fleet`.
