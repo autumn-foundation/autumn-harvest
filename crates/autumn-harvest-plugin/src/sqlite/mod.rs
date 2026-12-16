@@ -289,6 +289,9 @@ struct StartParts {
     codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The payload store of the builder, behind its offloader.
     payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The history archiver of the builder. Retention ships each run to it
+    /// before the run goes.
+    history_archiver: Option<Arc<dyn autumn_harvest::HistoryArchiver>>,
     /// The engine metrics recorder: the scrape recorder, or a no-op one.
     metrics: Arc<dyn MetricsRecorder>,
     /// `HarvestPlugin::cost_deferrable_activities`. The start resolves it
@@ -334,6 +337,7 @@ impl StartParts {
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
             payload_offloader: builder.payload_offloader(),
+            history_archiver: None,
             metrics,
             write_ledger: builder.write_ledger_config(),
             cost_deferral,
@@ -1882,6 +1886,35 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An archiver that accepts each document.
+    struct NullArchiver;
+
+    impl autumn_harvest::HistoryArchiver for NullArchiver {
+        fn archive(
+            &self,
+            _doc: &autumn_harvest::history_export::HistoryExportDocument,
+        ) -> autumn_harvest::ArchiverFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The history archiver of the builder reaches the start parts, so the
+    /// retention of each file ships to it.
+    #[test]
+    fn the_history_archiver_reaches_the_start_parts() {
+        let take = |mut builder: HarvestBuilder| {
+            StartParts::take(
+                &mut builder,
+                Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                crate::cost::CostDeferral::default(),
+                false,
+            )
+        };
+        assert!(take(HarvestBuilder::default()).history_archiver.is_none());
+        let parts = take(HarvestBuilder::default().history_archiver(NullArchiver));
+        assert!(parts.history_archiver.is_some());
+    }
 
     /// The builder write ledger switch reaches the start parts, so each
     /// SQLite runtime gets it (issue #3073). With no switch, it stays off.

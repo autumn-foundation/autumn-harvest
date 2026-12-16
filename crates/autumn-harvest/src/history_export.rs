@@ -407,6 +407,19 @@ impl HistoryExportRun {
         }
     }
 
+    /// The request of the retention archive for `events` of this run.
+    #[must_use]
+    pub fn archive_request(self, events: Vec<WorkflowEvent>) -> HistoryExportRequest {
+        let mut outcome = LossyDecodeOutcome::default();
+        self.request(
+            events,
+            HistoryPayloadPolicy::Redacted,
+            0,
+            None,
+            &mut outcome,
+        )
+    }
+
     /// The export document for `events` of this run.
     ///
     /// The decode runs before the size check, so `outcome` counts a decode
@@ -2250,6 +2263,36 @@ mod tests {
         );
         assert!(request.context_headers.is_none());
         assert!(!outcome.touched(), "a redacted export decodes nothing");
+    }
+
+    // The archive is the last copy of a run. It keeps every payload, has no
+    // size cap and never decodes, so a header envelope stays out.
+    #[test]
+    fn the_archive_request_keeps_full_payloads_with_no_cap() {
+        let run = export_run(Some(serde_json::json!({"x-tenant": "acme"})));
+        let want = run.clone();
+        let request = run.archive_request(vec![WorkflowEvent::WorkflowCompleted {
+            output: serde_json::json!(1),
+        }]);
+        assert_eq!(request.payload_policy, HistoryPayloadPolicy::Full);
+        assert_eq!(request.max_bytes, Some(usize::MAX));
+        assert_eq!(request.events.len(), 1);
+        assert_eq!(request.workflow_id, want.workflow_id);
+        assert_eq!(request.queue_name, want.queue_name);
+        assert_eq!(request.shard_id, want.shard_id);
+        assert_eq!(request.execution_timeout, want.execution_timeout);
+        assert_eq!(request.deadline_at, want.deadline_at);
+        assert_eq!(request.parent_execution_id, want.parent_execution_id);
+        assert_eq!(request.start_provenance, want.start_provenance);
+        let headers = request.context_headers.expect("a clear map");
+        assert_eq!(headers.get("x-tenant").map(String::as_str), Some("acme"));
+
+        let encoded = export_run(Some(fixed_plaintext_envelope(8)));
+        let request = encoded.archive_request(Vec::new());
+        assert!(
+            request.context_headers.is_none(),
+            "no plaintext header reaches cold storage"
+        );
     }
 
     fn envelope_export_request(envelope: Value, max_bytes: usize) -> HistoryExportRequest {

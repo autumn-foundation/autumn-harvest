@@ -33,6 +33,30 @@ impl crate::partition_archive::PartitionArchiver for NullPartitionArchiver {
     }
 }
 
+/// A history archiver that accepts each document.
+struct NullHistoryArchiver;
+
+impl crate::retention::HistoryArchiver for NullHistoryArchiver {
+    fn archive(
+        &self,
+        _doc: &crate::history_export::HistoryExportDocument,
+    ) -> crate::retention::ArchiverFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A backend that never builds reads the archiver before the build.
+#[test]
+fn the_history_archiver_is_readable_before_the_build() {
+    assert!(
+        HarvestBuilder::new()
+            .configured_history_archiver()
+            .is_none()
+    );
+    let builder = HarvestBuilder::new().history_archiver(NullHistoryArchiver);
+    assert!(builder.configured_history_archiver().is_some());
+}
+
 /// A straggler delete removes orphan rows that no export holds, so the
 /// build refuses both together (issue #2009).
 #[test]

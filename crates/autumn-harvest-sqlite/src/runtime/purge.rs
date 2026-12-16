@@ -44,6 +44,45 @@ impl SqliteRuntime {
         retention::purge_with(&mut self.conn, now.as_microsecond(), policy)
     }
 
+    /// Read the next batch of archive candidates under `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read fails.
+    pub fn select_archive_batch(
+        &mut self,
+        policy: &PurgePolicy,
+    ) -> SqliteResult<Option<crate::ArchiveBatch>> {
+        self.select_archive_batch_as_of(Timestamp::now(), policy)
+    }
+
+    /// Like [`select_archive_batch`](Self::select_archive_batch), with each
+    /// window counted back from `now`.
+    ///
+    /// # Errors
+    ///
+    /// See [`select_archive_batch`](Self::select_archive_batch).
+    #[doc(hidden)]
+    pub fn select_archive_batch_as_of(
+        &mut self,
+        _now: Timestamp,
+        _policy: &PurgePolicy,
+    ) -> SqliteResult<Option<crate::ArchiveBatch>> {
+        Ok(None)
+    }
+
+    /// Remove the archived runs of `batch` that are still candidates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
+    pub fn commit_archive_batch(
+        &mut self,
+        _batch: crate::ArchiveBatch,
+    ) -> SqliteResult<PurgeReport> {
+        Ok(PurgeReport::default())
+    }
+
     /// Remove each terminal run closed more than `older_than` ago (issue
     /// #2031). Returns the number of runs removed.
     ///

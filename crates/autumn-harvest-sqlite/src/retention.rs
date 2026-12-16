@@ -271,6 +271,9 @@ pub struct PurgeReport {
     /// Where the next call starts, when [`complete`](Self::complete) is
     /// `false`.
     pub next_cursor: Option<PurgeCursor>,
+    /// `true` when an archive failed or timed out. The pass stops at that
+    /// run and keeps it.
+    pub archive_failed: bool,
 }
 
 /// The scope of one pass, in the order of [`purge_with`].

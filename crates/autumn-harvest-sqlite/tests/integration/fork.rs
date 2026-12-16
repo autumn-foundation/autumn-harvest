@@ -922,6 +922,11 @@ async fn retention_keeps_the_source_of_a_running_recorded_fork() {
     // No drive runs the fork, so it stays `RUNNING`.
     let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
 
+    // The gate runs before the archive, so a kept source is not archived.
+    let archiver = ForkRaceArchiver::default();
+    let report = archive_two_hours_on(&mut rt, &archiver).await;
+    assert_eq!(report.removed, 0, "the fork reads the source");
+    assert!(archiver.ids().is_empty(), "a kept source is not archived");
     assert_eq!(purge_two_hours_on(&mut rt), 0, "the fork reads the source");
     assert!(column(&path, source, "state").is_some());
 
@@ -930,6 +935,134 @@ async fn retention_keeps_the_source_of_a_running_recorded_fork() {
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     assert_eq!(purge_two_hours_on(&mut rt), 2, "no open fork reads it");
     assert_eq!(execution_count(&path), 0);
+}
+
+/// An archiver that records the id of each archived run.
+#[derive(Default)]
+struct ForkRaceArchiver {
+    archived: std::sync::Mutex<Vec<ExecutionId>>,
+}
+
+impl ForkRaceArchiver {
+    fn ids(&self) -> Vec<ExecutionId> {
+        self.archived.lock().unwrap().clone()
+    }
+}
+
+impl autumn_harvest::HistoryArchiver for ForkRaceArchiver {
+    fn archive(
+        &self,
+        doc: &autumn_harvest::history_export::HistoryExportDocument,
+    ) -> autumn_harvest::ArchiverFuture<'_> {
+        self.archived.lock().unwrap().push(doc.execution_id);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The policy of [`purge_two_hours_on`].
+fn one_hour() -> PurgePolicy {
+    PurgePolicy::new().max_age(std::time::Duration::from_secs(3600))
+}
+
+fn two_hours_on() -> Timestamp {
+    Timestamp::now() + jiff::SignedDuration::from_hours(2)
+}
+
+/// One archive pass of [`one_hour`], two hours on.
+async fn archive_two_hours_on(
+    rt: &mut SqliteRuntime,
+    archiver: &ForkRaceArchiver,
+) -> autumn_harvest_sqlite::PurgeReport {
+    autumn_harvest_sqlite::purge_with_archiver_as_of(
+        rt,
+        two_hours_on(),
+        &one_hour(),
+        archiver,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap()
+}
+
+/// Mirrors `a_fork_committed_after_the_scan_keeps_the_source`. The fork
+/// commits after the read and before the commit of the archive. The commit
+/// checks the fork pin again.
+#[tokio::test]
+async fn a_fork_committed_after_the_scan_keeps_the_source() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "race", "amount": 1 })).await;
+    let archiver = ForkRaceArchiver::default();
+
+    let mut batch = rt
+        .select_archive_batch_as_of(two_hours_on(), &one_hour())
+        .unwrap()
+        .expect("the source is a candidate");
+    batch
+        .archive(None, &archiver, std::time::Duration::from_secs(30))
+        .await;
+    assert_eq!(archiver.ids(), vec![source], "the gate passed the source");
+    let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
+    let report = rt.commit_archive_batch(batch).unwrap();
+    assert_eq!(report.removed, 0, "the commit saw the new fork");
+    assert!(column(&path, source, "state").is_some());
+
+    rt.terminate(forked, "done").unwrap();
+    assert_eq!(purge_two_hours_on(&mut rt), 2, "no open fork reads it");
+}
+
+/// Mirrors `a_fork_in_flight_at_the_delete_keeps_the_source`. A second
+/// connection holds the write lock while it adds a recorded fork. The
+/// commit waits for that lock, then sees the fork.
+#[tokio::test]
+async fn a_fork_in_flight_at_the_delete_keeps_the_source() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "in-flight", "amount": 1 })).await;
+    let archiver = ForkRaceArchiver::default();
+    let mut batch = rt
+        .select_archive_batch_as_of(two_hours_on(), &one_hour())
+        .unwrap()
+        .expect("the source is a candidate");
+    batch
+        .archive(None, &archiver, std::time::Duration::from_secs(30))
+        .await;
+
+    let fork_id = ExecutionId::new();
+    let (locked, held) = std::sync::mpsc::channel();
+    let writer = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let mut raw = rusqlite::Connection::open(&path).unwrap();
+            let tx = raw
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            // A fork with no marker reads its source, as a recorded fork does.
+            tx.execute(
+                "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, \
+                 input_json, state, start_source, start_source_ref) \
+                 VALUES (?1, 'fork_pay_wf', ?1, '{}', 'RUNNING', 'fork', ?2)",
+                rusqlite::params![fork_id.to_string(), source.to_string()],
+            )
+            .unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tx.commit().unwrap();
+        })
+    };
+    held.recv().unwrap();
+    let report = rt.commit_archive_batch(batch).unwrap();
+    writer.join().unwrap();
+    assert_eq!(report.removed, 0, "the commit saw the held fork");
+    assert!(column(&path, source, "state").is_some());
+
+    execute(
+        &path,
+        "UPDATE harvest_executions SET state = 'COMPLETED', \
+         closed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000000 WHERE exec_id = ?1",
+        fork_id,
+    );
+    assert_eq!(purge_two_hours_on(&mut rt), 2, "no open fork reads it");
 }
 
 /// Mirrors `retention_deletes_the_source_once_its_recorded_forks_end`, with
