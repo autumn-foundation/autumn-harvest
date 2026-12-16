@@ -697,7 +697,8 @@ impl Shared {
         let export = tenant_export(&mut runtime, &registry, &key);
         // Each tenant file has its own retention status (issue #2471). The
         // control file sweeps the shared payload store for each tenant.
-        let retention = Arc::new(Retention::for_tenant(&registry.retention));
+        let retention =
+            Arc::new(Retention::for_tenant(&registry.retention).with_archiver(&registry));
         let reader = super::open_reader(&path, &registry);
         drop(registry);
         let reader = reader.map_err(HarvestSqliteError::Tenant)?;

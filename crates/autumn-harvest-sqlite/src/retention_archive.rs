@@ -1,7 +1,8 @@
 //! The history archiver of retention.
 //!
 //! A purge with an archiver ships each run to cold storage before it
-//! removes it, as the Postgres retention tick does.
+//! removes it, as the Postgres retention tick does. Without it, retention
+//! would remove the last copy of a run that the host asked to keep.
 //!
 //! The archive is async, and the runtime is synchronous. So the work splits
 //! into three steps:
@@ -14,41 +15,337 @@
 //!   are still candidates.
 //!
 //! [`purge_with_archiver`] runs the three steps in turn.
+//!
+//! The order is inflate, archive, delete, release, as on Postgres. Each
+//! document keeps the stored form of each payload, so a codec keeps it
+//! ciphertext. An offloaded payload is inflated first, because the release
+//! deletes its blob. A dry run archives nothing.
+//!
+//! The commit checks each run again. A hold, a recorded fork or a redrive
+//! can land while the archive runs. The run then stays, and its archived
+//! copy only leaks a cold-storage copy, as on Postgres.
 
 use std::time::Duration;
 
+use autumn_harvest::WorkflowEvent;
+use autumn_harvest::history_export::{HistoryExportRun, export_history};
 use autumn_harvest::payload_store::PayloadOffloader;
-use autumn_harvest::retention::HistoryArchiver;
+use autumn_harvest::retention::{HistoryArchiver, SummaryPolicy};
 use jiff::Timestamp;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::SqliteResult;
-use crate::retention::{PurgePolicy, PurgeReport};
+use crate::query::ReplayInput;
+use crate::retention::{
+    Position, PurgeCursor, PurgePolicy, PurgeReport, ScopeKey, candidates, delete_runs, named,
+    scopes, unpinned,
+};
 use crate::{ExecutionId, SqliteRuntime};
 
+/// The most runs of one archive batch.
+///
+/// A batch holds the history of each run in memory until its archive. A
+/// smaller batch than [`PURGE_BATCH`](crate::PURGE_BATCH) bounds that
+/// memory.
+pub const ARCHIVE_BATCH: u32 = 32;
+
+/// Whether the run `?1` is still a retention candidate at the commit.
+///
+/// It is terminal, it closed before the cutoff `?2`, and no hold is active
+/// at the purge time `?3`. The commit checks the fork pin on its own.
+const STILL_CANDIDATE: &str = "\
+    SELECT EXISTS (SELECT 1 FROM harvest_executions \
+     WHERE exec_id = ?1 \
+       AND closed_at IS NOT NULL AND closed_at < ?2 \
+       AND state IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TERMINATED', \
+                     'TIMED_OUT', 'CONTINUED_AS_NEW') \
+       AND NOT (legal_hold_set_at IS NOT NULL \
+                AND (legal_hold_until IS NULL OR legal_hold_until > ?3)))";
+
+/// One run of a batch, with what its document needs.
+#[derive(Debug)]
+struct ArchiveRun {
+    /// The stored id of the run.
+    id: String,
+    workflow_name: String,
+    /// The document fields, and the stored history. The archive takes
+    /// them, so a shipped history leaves memory.
+    document: Option<(HistoryExportRun, Vec<WorkflowEvent>)>,
+}
+
 /// One batch of retention candidates and their stored histories.
-#[derive(Debug, Default)]
+///
+/// [`SqliteRuntime::select_archive_batch`] reads it,
+/// [`archive`](Self::archive) ships it and
+/// [`SqliteRuntime::commit_archive_batch`] removes what it shipped.
+#[derive(Debug)]
 pub struct ArchiveBatch {
-    candidates: Vec<ExecutionId>,
+    key: ScopeKey,
+    /// The cutoff of the scope, in epoch microseconds.
+    cutoff: i64,
+    /// The purge time, in epoch microseconds.
+    now_micros: i64,
+    dry_run: bool,
+    summary: Option<SummaryPolicy>,
+    /// Where the read started.
+    from: Position,
+    /// The last row that the read saw.
+    last: Position,
+    /// The runs, oldest first. A run that an open recorded fork reads is
+    /// left out.
+    runs: Vec<ArchiveRun>,
+    /// How many runs, from the first, the archiver accepted.
+    archived: usize,
+    /// `true` when an archive failed or timed out.
+    failed: bool,
 }
 
 impl ArchiveBatch {
     /// The runs of the batch, oldest first.
     #[must_use]
     pub fn executions(&self) -> Vec<ExecutionId> {
-        self.candidates.clone()
+        self.runs
+            .iter()
+            .filter_map(|run| run.id.parse().ok())
+            .collect()
     }
 
-    /// Ship the document of each run to `archiver`.
+    /// Whether an archive of this batch failed or timed out.
+    #[must_use]
+    pub const fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Ship the document of each run to `archiver`, oldest first.
+    ///
+    /// Each document is the export of the stored history, as the Postgres
+    /// tick builds it. With `offloader`, each offloaded payload is inflated
+    /// first. A codec envelope stays an envelope. `timeout` bounds each
+    /// archive.
+    ///
+    /// The first failure stops the batch, as on Postgres. A failed inflate,
+    /// a failed archive and a timeout each count. The commit then keeps the
+    /// failed run and each run after it. A dry run ships nothing.
     pub async fn archive(
         &mut self,
-        _offloader: Option<&PayloadOffloader>,
-        _archiver: &dyn HistoryArchiver,
-        _timeout: Duration,
+        offloader: Option<&PayloadOffloader>,
+        archiver: &dyn HistoryArchiver,
+        timeout: Duration,
     ) {
+        if self.dry_run {
+            return;
+        }
+        while self.archived < self.runs.len() && !self.failed {
+            let run = &mut self.runs[self.archived];
+            match ship(run, offloader, archiver, timeout).await {
+                Ok(()) => self.archived += 1,
+                Err(reason) => {
+                    tracing::error!(
+                        execution_id = %run.id,
+                        %reason,
+                        "harvest-sqlite pre-retention archival failed; skipping deletion"
+                    );
+                    self.failed = true;
+                }
+            }
+        }
     }
 }
 
+/// Build the document of `run` and ship it under `timeout`.
+async fn ship(
+    run: &mut ArchiveRun,
+    offloader: Option<&PayloadOffloader>,
+    archiver: &dyn HistoryArchiver,
+    timeout: Duration,
+) -> Result<(), String> {
+    let Some((export, events)) = run.document.take() else {
+        return Err("the history of the run could not be read".to_owned());
+    };
+    let events = match offloader {
+        Some(offloader) => inflate(offloader, events).await?,
+        None => events,
+    };
+    let document = export_history(export.archive_request(events)).map_err(|e| e.to_string())?;
+    match tokio::time::timeout(timeout, archiver.archive(&document)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!(
+            "the archiver timed out after {} s",
+            timeout.as_secs()
+        )),
+    }
+}
+
+/// Replace each offloaded payload of `events` with its stored bytes.
+async fn inflate(
+    offloader: &PayloadOffloader,
+    events: Vec<WorkflowEvent>,
+) -> Result<Vec<WorkflowEvent>, String> {
+    let mut inflated = Vec::with_capacity(events.len());
+    for event in events {
+        let mut value = serde_json::to_value(&event).map_err(|e| e.to_string())?;
+        offloader
+            .inflate_event_value(&mut value)
+            .await
+            .map_err(|e| e.to_string())?;
+        inflated.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+    }
+    Ok(inflated)
+}
+
+/// Read the next batch of candidates of `policy` at `now_micros`.
+///
+/// The scopes go in the order of [`purge_with`](crate::retention::purge_with).
+/// The read starts at [`PurgePolicy::resume_from`]. It returns `None` when
+/// no scope has a candidate left.
+pub fn select(
+    conn: &Connection,
+    now_micros: i64,
+    policy: &PurgePolicy,
+) -> SqliteResult<Option<ArchiveBatch>> {
+    for pass in scopes(now_micros, policy)? {
+        let rows = candidates(conn, pass.cutoff, &pass.scope, &pass.from, ARCHIVE_BATCH)?;
+        let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
+            continue;
+        };
+        let runs = unpinned(conn, named(&rows))?
+            .into_iter()
+            .map(|(id, name)| read_run(conn, id, name))
+            .collect::<SqliteResult<_>>()?;
+        return Ok(Some(ArchiveBatch {
+            key: pass.key,
+            cutoff: pass.cutoff,
+            now_micros,
+            dry_run: pass.scope.dry_run,
+            summary: pass.scope.summary,
+            from: pass.from,
+            last,
+            runs,
+            archived: 0,
+            failed: false,
+        }));
+    }
+    Ok(None)
+}
+
+/// Read the document fields and the stored history of the run `id`.
+///
+/// An id that does not parse gets no document. Its archive then fails, so
+/// the run stays.
+fn read_run(conn: &Connection, id: &str, name: &str) -> SqliteResult<ArchiveRun> {
+    let document = match id.parse::<ExecutionId>() {
+        Ok(exec) => Some(document(conn, exec)?),
+        Err(_) => None,
+    };
+    Ok(ArchiveRun {
+        id: id.to_owned(),
+        workflow_name: name.to_owned(),
+        document,
+    })
+}
+
+/// The document fields of `exec`, and its stored history.
+///
+/// The fields are those of the history export of this backend. The file is
+/// shard 0. The drive feeds no queue name, no context headers and no start
+/// provenance to a run, so the document carries none.
+fn document(
+    conn: &Connection,
+    exec: ExecutionId,
+) -> SqliteResult<(HistoryExportRun, Vec<WorkflowEvent>)> {
+    let replay = ReplayInput::load_stored(conn, exec)?;
+    let (execution_timeout, deadline_at) = replay.deadline();
+    let run = HistoryExportRun {
+        workflow_name: replay.workflow_name().to_owned(),
+        workflow_id: Some(replay.workflow_id().to_owned()),
+        queue_name: None,
+        execution_id: exec,
+        shard_id: 0,
+        state: crate::store::execution_state(conn, exec)?,
+        context_headers: None,
+        execution_timeout,
+        deadline_at,
+        parent_execution_id: replay.parent(),
+        start_provenance: None,
+    };
+    Ok((run, replay.into_history()))
+}
+
+/// Remove each run of `batch` that the archiver accepted and that is still
+/// a candidate, in one transaction.
+///
+/// A run is still a candidate when it is terminal, closed before the
+/// cutoff, has no active hold and no open recorded fork reads it. A dry run
+/// counts the runs and removes none.
+///
+/// The next cursor is past the batch. After a failed archive it is where
+/// the batch started, so the next pass tries the failed run again.
+pub fn commit(conn: &mut Connection, batch: ArchiveBatch) -> SqliteResult<PurgeReport> {
+    let mut report = PurgeReport {
+        dry_run: batch.dry_run,
+        archive_failed: batch.failed,
+        ..PurgeReport::default()
+    };
+    let shipped: &[ArchiveRun] = if batch.dry_run {
+        &batch.runs
+    } else {
+        &batch.runs[..batch.archived]
+    };
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let kept = still_candidates(&tx, &batch, shipped)?;
+    let removed = unpinned(&tx, kept)?;
+    let count = if batch.dry_run {
+        removed.len()
+    } else {
+        let ids: Vec<&str> = removed.iter().map(|(id, _)| *id).collect();
+        let ids = serde_json::to_string(&ids)?;
+        // The summary goes in before the run goes, in one transaction.
+        if let Some(policy) = &batch.summary {
+            report.summarized += crate::summaries::demote(&tx, &ids, policy, batch.now_micros)?;
+        }
+        let (count, blobs) = delete_runs(&tx, &ids)?;
+        report.released_blobs = blobs;
+        count
+    };
+    tx.commit()?;
+    if count == removed.len() {
+        for (_, name) in &removed {
+            *report.by_workflow.entry((*name).to_owned()).or_default() += 1;
+        }
+    }
+    report.removed = count as u64;
+    let position = if batch.failed { batch.from } else { batch.last };
+    report.next_cursor = Some(PurgeCursor::at(batch.key, position));
+    Ok(report)
+}
+
+/// The runs of `shipped` that are still candidates of `batch`.
+fn still_candidates<'a>(
+    tx: &Connection,
+    batch: &ArchiveBatch,
+    shipped: &'a [ArchiveRun],
+) -> SqliteResult<Vec<(&'a str, &'a str)>> {
+    let mut check = tx.prepare_cached(STILL_CANDIDATE)?;
+    let mut kept = Vec::with_capacity(shipped.len());
+    for run in shipped {
+        let params = rusqlite::params![run.id, batch.cutoff, batch.now_micros];
+        if check.query_row(params, |row| row.get::<_, bool>(0))? {
+            kept.push((run.id.as_str(), run.workflow_name.as_str()));
+        }
+    }
+    Ok(kept)
+}
+
 /// Apply `policy`, and archive each run before its removal.
+///
+/// Each batch runs the three steps in turn. The released blobs of each
+/// batch are then deleted from the store, as
+/// [`SqliteRuntime::release_blobs`] does. A dry run archives nothing and
+/// removes nothing, as [`SqliteRuntime::purge_with`] counts.
+///
+/// The first failed or timed-out archive stops the call. The report then
+/// sets [`PurgeReport::archive_failed`], and the failed run stays.
 ///
 /// # Errors
 ///
@@ -70,11 +367,50 @@ pub async fn purge_with_archiver(
 /// See [`purge_with_archiver`].
 #[doc(hidden)]
 pub async fn purge_with_archiver_as_of(
-    _runtime: &mut SqliteRuntime,
-    _now: Timestamp,
-    _policy: &PurgePolicy,
-    _archiver: &dyn HistoryArchiver,
-    _timeout: Duration,
+    runtime: &mut SqliteRuntime,
+    now: Timestamp,
+    policy: &PurgePolicy,
+    archiver: &dyn HistoryArchiver,
+    timeout: Duration,
 ) -> SqliteResult<PurgeReport> {
-    Ok(PurgeReport::default())
+    if policy.dry_run {
+        return runtime.purge_with_as_of(now, policy);
+    }
+    let offloader = runtime.payload_offloader().cloned();
+    let mut report = PurgeReport {
+        complete: true,
+        ..PurgeReport::default()
+    };
+    let mut cursor = policy.resume_from.clone();
+    let mut budget = policy.max_batches;
+    loop {
+        if budget == Some(0) {
+            report.complete = false;
+            report.next_cursor = cursor;
+            return Ok(report);
+        }
+        let resumed = policy.clone().resume_from(cursor.clone());
+        let Some(mut batch) = runtime.select_archive_batch_as_of(now, &resumed)? else {
+            return Ok(report);
+        };
+        batch.archive(offloader.as_deref(), archiver, timeout).await;
+        let step = runtime.commit_archive_batch(batch)?;
+        runtime.release_blobs(&step.released_blobs).await?;
+        report.removed += step.removed;
+        report.summarized += step.summarized;
+        for (name, count) in step.by_workflow {
+            *report.by_workflow.entry(name).or_default() += count;
+        }
+        report.released_blobs.extend(step.released_blobs);
+        cursor = step.next_cursor;
+        if step.archive_failed {
+            report.archive_failed = true;
+            report.complete = false;
+            report.next_cursor = cursor;
+            return Ok(report);
+        }
+        if let Some(left) = &mut budget {
+            *left -= 1;
+        }
+    }
 }

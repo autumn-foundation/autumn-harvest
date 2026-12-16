@@ -408,13 +408,18 @@ impl HistoryExportRun {
     }
 
     /// The request of the retention archive for `events` of this run.
+    ///
+    /// The archive is the last copy of the run. So it keeps every payload
+    /// and has no size cap. It never decodes (issue #1983), so a codec keeps
+    /// each payload ciphertext. An encoded header cell stays out of the
+    /// document, so plaintext never reaches cold storage (issue #2043).
     #[must_use]
     pub fn archive_request(self, events: Vec<WorkflowEvent>) -> HistoryExportRequest {
         let mut outcome = LossyDecodeOutcome::default();
         self.request(
             events,
-            HistoryPayloadPolicy::Redacted,
-            0,
+            HistoryPayloadPolicy::Full,
+            usize::MAX,
             None,
             &mut outcome,
         )

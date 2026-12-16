@@ -164,7 +164,7 @@ impl HarvestBuilder {
     pub fn configured_history_archiver(
         &self,
     ) -> Option<Arc<dyn crate::retention::HistoryArchiver>> {
-        None
+        self.history_archiver.clone()
     }
 
     /// Register a partition archiver (issue #2009).

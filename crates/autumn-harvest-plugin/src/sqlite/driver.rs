@@ -41,9 +41,9 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, PurgeCursor, PurgePolicy, SignalDelivery, SignalWithStart,
-    SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
-    UpdateWithStart, UpdateWithStartOutcome,
+    Admission, AdmittedUpdate, ArchiveBatch, PurgeCursor, PurgePolicy, PurgeReport, SignalDelivery,
+    SignalWithStart, SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime,
+    StartOptions, StartOutcome, UpdateWithStart, UpdateWithStartOutcome,
 };
 use autumn_web::fleet_layout::FleetDbKey;
 use serde_json::Value;
@@ -208,6 +208,9 @@ pub struct Registry {
     /// The payload store of the builder, behind its offloader. The fan-out
     /// result writer stores each result in it, as on Postgres.
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// `HarvestBuilder::history_archiver`. Retention ships each run to it
+    /// before the run goes, as on Postgres.
+    pub history_archiver: Option<Arc<dyn autumn_harvest::HistoryArchiver>>,
     /// The Harvest files that share the payload store. A fleet app sets it,
     /// because each file of the fleet gets the same store.
     pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
@@ -247,6 +250,7 @@ impl Registry {
             effective_config: None,
             codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             payload_offloader: None,
+            history_archiver: None,
             payload_ref_scope: None,
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
@@ -285,11 +289,58 @@ pub struct Retention {
     orphans: Mutex<OrphanSweepState>,
     /// Whether this file runs the orphan sweep of the payload store.
     sweeps_orphans: bool,
+    /// The history archiver, when the builder sets one.
+    archive: Option<Archive>,
+}
+
+/// The history archiver of a retention, and its batch in flight.
+///
+/// The archive runs on a task of its own, off the driver task. A slow
+/// archiver then delays no drive. The driver reads a batch, and commits it
+/// once the archive ends. The commit checks each run again.
+struct Archive {
+    archiver: Arc<dyn autumn_harvest::HistoryArchiver>,
+    /// The payload store, so each offloaded payload is inflated first.
+    offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// `RetentionConfig::archival_timeout_secs`. It bounds each archive.
+    timeout: Duration,
+    /// The batch in flight, if any.
+    in_flight: Mutex<Option<tokio::task::JoinHandle<ArchiveBatch>>>,
+    /// Woken when the batch in flight ends.
+    done: Arc<tokio::sync::Notify>,
+}
+
+/// What a retention step leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// More of the pass remains. The next step runs after a yield.
+    More,
+    /// An archive is in flight. The next step runs when it ends.
+    Archiving,
+    /// The pass is over.
+    Done,
 }
 
 impl Retention {
     pub fn new(config: &RetentionConfig) -> Self {
         Self::with_sweep(config, true)
+    }
+
+    /// Ship each run to the history archiver of `registry` before it goes.
+    ///
+    /// The archive inflates each offloaded payload from the store of
+    /// `registry`. `RetentionConfig::archival_timeout_secs` bounds each
+    /// archive, as on Postgres.
+    #[must_use]
+    pub fn with_archiver(mut self, registry: &Registry) -> Self {
+        self.archive = registry.history_archiver.clone().map(|archiver| Archive {
+            archiver,
+            offloader: registry.payload_offloader.clone(),
+            timeout: self.config.archival_timeout(),
+            in_flight: Mutex::new(None),
+            done: Arc::new(tokio::sync::Notify::new()),
+        });
+        self
     }
 
     /// The retention of a tenant file of a fleet app.
@@ -318,6 +369,7 @@ impl Retention {
             requested: AtomicBool::new(false),
             orphans: Mutex::new(OrphanSweepState::default()),
             sweeps_orphans,
+            archive: None,
         }
     }
 
@@ -376,7 +428,7 @@ impl Retention {
         }
     }
 
-    /// Run one step of the pass. Returns `true` while more remains.
+    /// Run one step of the pass. Returns [`Step::More`] while more remains.
     ///
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
@@ -391,7 +443,11 @@ impl Retention {
     /// Each step deletes the blobs that its purge released, as the Postgres
     /// pass does after each delete. The last step of a pass then runs the
     /// orphan sweep. `stop` ends the sweep between pages.
-    async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> bool {
+    ///
+    /// With a history archiver, a step either sends a batch to the archive
+    /// and returns [`Step::Archiving`], or commits the batch whose archive
+    /// ended. A dry run archives nothing, as on Postgres.
+    pub async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> Step {
         let (started, mut tick) = self
             .pass
             .lock()
@@ -406,46 +462,156 @@ impl Retention {
                     },
                 )
             });
-        let more = match &self.policy {
-            None => false,
-            Some(policy) => match runtime.purge_with(&self.resumed(policy)) {
-                Ok(mut report) => {
-                    // A failed step keeps the cursor, as a failed Postgres
-                    // tick does.
-                    *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
-                        report.next_cursor.take();
-                    release(runtime, &report.released_blobs).await;
-                    let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
-                    tick.candidate_count = tick.candidate_count.saturating_add(removed);
-                    tick.deleted_count = tick.deleted_count.saturating_add(removed);
-                    let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
-                    tick.summarized_count = tick.summarized_count.saturating_add(summarized);
-                    for (workflow, count) in report.by_workflow {
-                        *tick.deleted_by_workflow.entry(workflow).or_default() += count;
-                    }
-                    !report.complete && !report.dry_run
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "harvest-sqlite retention pass failed");
-                    tick.last_error = Some(error.to_string());
-                    false
-                }
-            },
+        let left = match (&self.policy, &self.archive) {
+            (None, _) => Step::Done,
+            (Some(policy), Some(archive)) if !policy.dry_run => {
+                self.archive_step(archive, runtime, policy, &mut tick).await
+            }
+            (Some(policy), _) => {
+                let report = runtime.purge_with(&self.resumed(policy));
+                self.apply(runtime, report, &mut tick).await
+            }
         };
-        if !more {
+        if left == Step::Done {
             self.collect_summaries(runtime);
             self.sweep_orphans(runtime, stop).await;
         }
         tick.duration_ms = started.elapsed().as_millis();
-        if more {
-            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
-        } else {
+        if left == Step::Done {
             *self.status.lock().unwrap_or_else(PoisonError::into_inner) = RetentionStatus {
                 config: self.config.clone(),
                 per_shard: vec![tick],
             };
+        } else {
+            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
         }
-        more
+        left
+    }
+
+    /// Add the report of one purge step to `tick`, and move the cursor.
+    async fn apply(
+        &self,
+        runtime: &mut SqliteRuntime,
+        report: SqliteResult<PurgeReport>,
+        tick: &mut RetentionTickResult,
+    ) -> Step {
+        match report {
+            Ok(mut report) => {
+                // A failed step keeps the cursor, as a failed Postgres
+                // tick does.
+                *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
+                    report.next_cursor.take();
+                release(runtime, &report.released_blobs).await;
+                let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
+                tick.candidate_count = tick.candidate_count.saturating_add(removed);
+                tick.deleted_count = tick.deleted_count.saturating_add(removed);
+                let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
+                tick.summarized_count = tick.summarized_count.saturating_add(summarized);
+                for (workflow, count) in report.by_workflow {
+                    *tick.deleted_by_workflow.entry(workflow).or_default() += count;
+                }
+                // A failed archive ends the pass, as it ends the Postgres
+                // tick. The next pass tries the run again.
+                if !report.complete && !report.dry_run && !report.archive_failed {
+                    Step::More
+                } else {
+                    Step::Done
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite retention pass failed");
+                tick.last_error = Some(error.to_string());
+                Step::Done
+            }
+        }
+    }
+
+    /// One step of a pass with a history archiver.
+    ///
+    /// With no batch in flight, the step reads the next batch and sends it
+    /// to the archive task. When that task has ended, the step commits its
+    /// batch. The archive holds no connection, so the driver drives other
+    /// runs meanwhile.
+    async fn archive_step(
+        &self,
+        archive: &Archive,
+        runtime: &mut SqliteRuntime,
+        policy: &PurgePolicy,
+        tick: &mut RetentionTickResult,
+    ) -> Step {
+        let finished = {
+            let mut in_flight = archive
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match in_flight.as_ref() {
+                Some(task) if !task.is_finished() => return Step::Archiving,
+                Some(_) => in_flight.take(),
+                None => None,
+            }
+        };
+        if let Some(task) = finished {
+            let report = match task.await {
+                Ok(batch) => runtime.commit_archive_batch(batch),
+                // A panic in the archiver removes nothing. The next pass
+                // reads the batch again.
+                Err(error) => {
+                    tracing::error!(%error, "harvest-sqlite history archiver task failed");
+                    return Step::Done;
+                }
+            };
+            // A commit never sets `complete`, so the next read decides.
+            return self.apply(runtime, report, tick).await;
+        }
+        match runtime.select_archive_batch(&self.resumed(policy)) {
+            Ok(None) => {
+                *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                Step::Done
+            }
+            Ok(Some(mut batch)) => {
+                let archiver = Arc::clone(&archive.archiver);
+                let offloader = archive.offloader.clone();
+                let timeout = archive.timeout;
+                let done = Arc::clone(&archive.done);
+                let task = tokio::spawn(async move {
+                    batch
+                        .archive(offloader.as_deref(), archiver.as_ref(), timeout)
+                        .await;
+                    done.notify_one();
+                    batch
+                });
+                *archive
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(task);
+                Step::Archiving
+            }
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite retention pass failed");
+                tick.last_error = Some(error.to_string());
+                Step::Done
+            }
+        }
+    }
+
+    /// Whether the batch in flight has ended, so the next step commits it.
+    fn archive_ended(&self) -> bool {
+        self.archive.as_ref().is_some_and(|archive| {
+            archive
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+        })
+    }
+
+    /// Wait for the batch in flight to end. With no archiver it never ends.
+    async fn archive_done(&self) {
+        match &self.archive {
+            Some(archive) => archive.done.notified().await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -1054,12 +1220,23 @@ async fn drive_loop(
     let mut last_error: Option<String> = None;
     let mut next_purge = retention.periodic().then(Instant::now);
     let mut purging = false;
+    // An archive is in flight. Its end wakes the loop for the next step.
+    let mut archiving = false;
     let mut next_rotation = Instant::now();
     loop {
-        if purging || next_purge.is_some_and(|at| Instant::now() >= at) || retention.take_request()
+        if purging
+            || (archiving && retention.archive_ended())
+            || next_purge.is_some_and(|at| Instant::now() >= at)
+            || retention.take_request()
         {
-            purging = retention.step(runtime, stop).await;
-            if !purging {
+            let left = retention.step(runtime, stop).await;
+            purging = left == Step::More;
+            archiving = left == Step::Archiving;
+            if archiving {
+                // The pass waits for the archive, not for the interval.
+                next_purge = None;
+            }
+            if left == Step::Done {
                 retention.record(runtime);
                 next_purge = retention
                     .periodic()
@@ -1149,6 +1326,7 @@ async fn drive_loop(
                     }
                 }
             },
+            () = retention.archive_done(), if archiving => {}
             () = tokio::time::sleep(wait) => {}
         }
     }
@@ -1930,9 +2108,10 @@ mod tests {
         let retention = Retention::new(&registry.retention);
         assert!(retention.periodic(), "the sweep runs on the interval");
         assert!(
-            !retention
+            retention
                 .step(&mut runtime, &CancellationToken::new())
-                .await,
+                .await
+                == Step::Done,
             "one step ends the pass"
         );
         assert_eq!(store.keys(), ["young"]);
@@ -1963,7 +2142,7 @@ mod tests {
     /// Runs steps until a pass ends. Returns the number of steps.
     async fn steps_of_one_pass(retention: &Retention, runtime: &mut SqliteRuntime) -> u32 {
         let mut steps = 1;
-        while retention.step(runtime, &CancellationToken::new()).await {
+        while retention.step(runtime, &CancellationToken::new()).await == Step::More {
             steps += 1;
             assert!(steps <= 4, "the pass ends past the pinned runs");
         }
@@ -2026,9 +2205,10 @@ mod tests {
         let retention = Retention::for_tenant(&registry.retention);
         assert!(!retention.periodic(), "a grace alone starts no tenant pass");
         assert!(
-            !retention
+            retention
                 .step(&mut runtime, &CancellationToken::new())
                 .await
+                == Step::Done
         );
         assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
     }

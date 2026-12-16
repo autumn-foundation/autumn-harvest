@@ -46,6 +46,11 @@ impl SqliteRuntime {
 
     /// Read the next batch of archive candidates under `policy`.
     ///
+    /// The batch holds the stored history of each run. Pass it to
+    /// [`ArchiveBatch::archive`](crate::ArchiveBatch::archive), then to
+    /// [`commit_archive_batch`](Self::commit_archive_batch). Returns `None`
+    /// when no candidate is left from [`PurgePolicy::resume_from`] on.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read fails.
@@ -65,22 +70,28 @@ impl SqliteRuntime {
     #[doc(hidden)]
     pub fn select_archive_batch_as_of(
         &mut self,
-        _now: Timestamp,
-        _policy: &PurgePolicy,
+        now: Timestamp,
+        policy: &PurgePolicy,
     ) -> SqliteResult<Option<crate::ArchiveBatch>> {
-        Ok(None)
+        crate::retention_archive::select(&self.conn, now.as_microsecond(), policy)
     }
 
     /// Remove the archived runs of `batch` that are still candidates.
+    ///
+    /// The commit checks each run again in one write transaction. A run
+    /// that gained a hold, an open recorded fork or a redrive since the read
+    /// stays. The report names the blobs to pass to
+    /// [`release_blobs`](Self::release_blobs), and the cursor of the next
+    /// batch.
     ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
     pub fn commit_archive_batch(
         &mut self,
-        _batch: crate::ArchiveBatch,
+        batch: crate::ArchiveBatch,
     ) -> SqliteResult<PurgeReport> {
-        Ok(PurgeReport::default())
+        crate::retention_archive::commit(&mut self.conn, batch)
     }
 
     /// Remove each terminal run closed more than `older_than` ago (issue

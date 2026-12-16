@@ -9,6 +9,8 @@
 
 // A `#[workflow]` must be `async`, even when its body has no `.await`.
 #![allow(clippy::unused_async)]
+// The `#[workflow]` macro reads its input through an underscore binding.
+#![allow(clippy::used_underscore_binding)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,16 +177,16 @@ async fn assert_doc_replays(doc: &HistoryExportDocument) {
 async fn archival_hook_executes_successfully_and_preserves_on_failure() {
     let (_dir, path) = temp_db();
     let mut rt = runtime(&path);
-    let archived = finish(&mut rt, "archive_wf", json!({ "n": 1 })).await;
+    let shipped = finish(&mut rt, "archive_wf", json!({ "n": 1 })).await;
     let archiver = TestArchiver::default();
 
     let report = pass(&mut rt, &archiver).await;
     assert_eq!(report.removed, 1, "{report:?}");
     assert!(!report.archive_failed);
-    assert!(gone(&rt, archived), "an archived run goes");
+    assert!(gone(&rt, shipped), "an archived run goes");
     let docs = archiver.docs();
     assert_eq!(docs.len(), 1);
-    assert_eq!(docs[0].execution_id, archived);
+    assert_eq!(docs[0].execution_id, shipped);
     assert_eq!(docs[0].workflow_name, "archive_wf");
     assert_eq!(docs[0].status.state, "COMPLETED");
     assert_eq!(docs[0].shard_id, 0);
@@ -202,7 +204,7 @@ async fn archival_hook_executes_successfully_and_preserves_on_failure() {
     archiver.fail.store(false, Ordering::SeqCst);
     let report = pass(&mut rt, &archiver).await;
     assert_eq!(report.removed, 1, "{report:?}");
-    assert_eq!(archiver.ids(), vec![archived, kept]);
+    assert_eq!(archiver.ids(), vec![shipped, kept]);
 }
 
 /// A failure stops the pass at the failed run, as the Postgres tick stops

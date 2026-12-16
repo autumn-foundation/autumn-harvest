@@ -337,7 +337,7 @@ impl StartParts {
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
             payload_offloader: builder.payload_offloader(),
-            history_archiver: None,
+            history_archiver: builder.configured_history_archiver(),
             metrics,
             write_ledger: builder.write_ledger_config(),
             cost_deferral,
@@ -1123,6 +1123,7 @@ async fn start(
         effective_config: Some(effective_config),
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
+        history_archiver: parts.history_archiver,
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
@@ -1131,7 +1132,7 @@ async fn start(
     let occupancy = files.occupancy();
     let (runtime, stores) =
         open_control(path.clone(), Arc::clone(&registry), audit, occupancy).await?;
-    let retention = Arc::new(Retention::new(&registry.retention));
+    let retention = Arc::new(Retention::new(&registry.retention).with_archiver(&registry));
     let driver = Driver::start(runtime, tick, Arc::clone(&retention));
     let reader = match open_reader(&path, &registry) {
         Ok(reader) => reader,
