@@ -119,3 +119,47 @@ fn parse_exec(text: &str, column: &'static str) -> SqliteResult<autumn_harvest::
     text.parse()
         .map_err(|_| crate::error::SqliteError::corrupt(column))
 }
+
+/// The filters of one stratified sample read.
+#[derive(Debug, Clone)]
+pub struct HistorySampleFilter {
+    /// Only runs in one of these states. The plugin passes in-flight states
+    /// only.
+    pub states: Vec<String>,
+    /// Only runs of this workflow type.
+    pub workflow_name: Option<String>,
+    /// At most this many runs of each workflow type.
+    pub per_workflow: usize,
+    /// The end of the start order that each type takes its runs from.
+    pub order: autumn_harvest::replay_sample::SampleOrder,
+    /// The budget of the whole sample. It lowers the share of each type.
+    pub max_total: usize,
+}
+
+/// One run that the stratified sample read selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySampleRow {
+    /// The run.
+    pub exec_id: autumn_harvest::ExecutionId,
+    /// The workflow type of the run.
+    pub workflow_name: String,
+    /// The business workflow id of the run.
+    pub workflow_id: String,
+    /// The state of the run.
+    pub state: String,
+    /// The parent run, for a child run.
+    pub parent: Option<autumn_harvest::ExecutionId>,
+    /// The start time of the run. A run with no start time takes the Unix
+    /// epoch.
+    pub started_at: Timestamp,
+    /// The number of runs of this workflow type that match the filters.
+    pub in_flight_total: u64,
+}
+
+/// See [`SqliteReader::history_sample_rows`](crate::SqliteReader::history_sample_rows).
+pub fn history_sample_rows(
+    _conn: &Connection,
+    _filter: &HistorySampleFilter,
+) -> SqliteResult<Vec<HistorySampleRow>> {
+    Err(crate::error::SqliteError::corrupt("history_sample_rows"))
+}

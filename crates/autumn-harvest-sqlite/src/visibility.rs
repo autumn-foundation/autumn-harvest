@@ -902,6 +902,23 @@ impl SqliteReader {
         crate::history_export::history_export_rows(&self.conn, filter)
     }
 
+    /// The runs of the stratified history sample, by workflow type.
+    ///
+    /// Each type gives its first runs in the start order of `filter`, and
+    /// each row counts the runs of its type. The global budget lowers the
+    /// share of each type, but never below one run. A canary run never
+    /// comes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn history_sample_rows(
+        &self,
+        filter: &crate::HistorySampleFilter,
+    ) -> SqliteResult<Vec<crate::HistorySampleRow>> {
+        crate::history_export::history_sample_rows(&self.conn, filter)
+    }
+
     /// The running runs of the replay canary, newest first, with the replay
     /// input of each run. The input decodes with the codecs of this reader.
     ///
