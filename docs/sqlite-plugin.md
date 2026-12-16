@@ -989,7 +989,7 @@ links the epic. These are the routes of these groups:
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
 - the activity and run defaults, the completion triggers and deliveries,
-  the archived history, the diagnosis and the stream routes (#2941).
+  the diagnosis and the stream routes (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1597,6 +1597,16 @@ one write transaction. A run that gained a legal hold, an open recorded
 fork or a redrive in the meantime stays. Its archived copy then only leaks
 a cold-storage copy, as on Postgres.
 
+`GET /workflows/{id}/archived-history` reads the archive of a removed run
+back from the archiver, as on Postgres. It is an admin route. It answers
+the archived document, with each payload decoded under the read-path gate.
+A missing archive answers `404`. No archiver, a write-only archiver, a
+store error, a timeout or an archive of another run answers `503`. Each
+archive keeps the tenant of its run, and a tenant file stamps its own
+tenant on a run with no tenant. A tenant-bound caller and a tenant route
+read only the archives of their tenant. An archive of another tenant
+answers `404`.
+
 The other fields tune Postgres machinery, such as partitions and the
 task-queue janitor. They change nothing here.
 
@@ -1670,7 +1680,11 @@ route serves it under `{path}/tenants/{key}/ui`:
   inline and is not applied.
 - `ui/workflows/{id}`: the run, its input, output and error, its first 50
   children, and its history in pages of 100 events. It links to the JSON
-  routes.
+  routes. When an archiver is set, the `404` page of a missing run links an
+  admin to its archive.
+- `ui/workflows/{id}/archived-history`: the archived history of a run that
+  retention removed, with its first 1,000 events. It is an admin page, and
+  it answers the statuses of the JSON route.
 
 The pages link only to SQLite pages. The Postgres pages for DAGs, workers,
 schedules and dead letters read the Postgres shape of those tables, so they
