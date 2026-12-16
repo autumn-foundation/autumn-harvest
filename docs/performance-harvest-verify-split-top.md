@@ -8,7 +8,7 @@ every other bench target in the workspace already had a
 
 ## 🎯 Workload
 
-`autumn-harvest-verify/benches/analyze_profile.rs` reproduces this crate's
+`crates/autumn-harvest-verify/benches/analyze_profile.rs` reproduces this crate's
 own documented CI-gate workload
 ([`docs/rnd/determinism-static-analysis.md`](rnd/determinism-static-analysis.md)'s
 "Row 6"): `harvest-verify -p autumn-harvest --all-examples
@@ -63,7 +63,7 @@ times fewer).
 
 ## 💡 Hypothesis
 
-`split_top` (`autumn-harvest-verify/src/util.rs`) is the balanced-delimiter
+`split_top` (`crates/autumn-harvest-verify/src/util.rs`) is the balanced-delimiter
 splitter every path/type decomposition in the analyzer goes through
 (`CalleePath::parse`, `TypeName::parse`, `generic_args_of`, …). Its inner
 loop walks the text one `char` at a time and, at **every** position outside
@@ -84,7 +84,7 @@ position `starts_with` would have accepted.
 
 ## 🔧 Change
 
-`autumn-harvest-verify/src/util.rs`, `split_top`: compute `sep`'s first byte
+`crates/autumn-harvest-verify/src/util.rs`, `split_top`: compute `sep`'s first byte
 once (`sep` is non-empty at this point — the empty-`sep` case already
 returned above), and skip the `text.get(idx..)` + `rest.starts_with(sep)`
 pair entirely at any depth-0 position whose first byte does not match it.
@@ -142,7 +142,7 @@ count above; dhat here only confirms it carries no allocation cost.
 * `cargo clippy -p autumn-harvest-verify --lib --bins -- -D warnings` —
   clean. (`--all-targets` cannot run in this sandbox: the installed clippy
   predates a `clippy::unused_async_trait_impl` reference already in
-  `autumn-harvest/src/context.rs`, unrelated pre-existing code not touched
+  `crates/autumn-harvest/src/context.rs`, unrelated pre-existing code not touched
   by this change, and fails on `unknown-lints` before reaching this diff —
   the same environment limitation other performance pages in this repo
   record.)

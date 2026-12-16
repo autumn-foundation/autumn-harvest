@@ -25,7 +25,7 @@ pub open spec fn spec_accepts(
     batch_len < max_batch && same_tenure && !execution_in_batch
 }
 
-// mirror: autumn-harvest/src/group_commit.rs accepts
+// mirror: crates/autumn-harvest/src/group_commit.rs accepts
 pub fn accepts(
     batch_len: usize,
     max_batch: usize,
@@ -38,7 +38,7 @@ pub fn accepts(
     batch_len < max_batch && same_tenure && !execution_in_batch
 }
 
-// mirror: autumn-harvest/src/group_commit.rs acknowledges
+// mirror: crates/autumn-harvest/src/group_commit.rs acknowledges
 pub fn acknowledges(stage_passed: bool, batch_committed: bool) -> (r: bool)
     ensures
         r == (stage_passed && batch_committed),
@@ -87,7 +87,7 @@ proof fn lemma_share_bounds(queued: int, width: int)
     }
 }
 
-// mirror: autumn-harvest/src/group_commit.rs share
+// mirror: crates/autumn-harvest/src/group_commit.rs share
 pub fn share(queued: usize, width: usize, max_batch: usize) -> (r: usize)
     requires
         max_batch >= 1,

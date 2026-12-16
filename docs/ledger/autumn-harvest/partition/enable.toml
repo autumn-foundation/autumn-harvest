@@ -1,0 +1,8 @@
+# Ledger profiles for `crates/autumn-harvest/src/partition/enable.rs`. See `docs/ledger/README.md`.
+
+["enable_partitioning"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["ddl", "read"]
+tables = ["entity", "harvest_events", "harvest_workflow_executions"]
+measured = "unmeasured"

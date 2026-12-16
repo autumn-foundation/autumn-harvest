@@ -5,7 +5,7 @@ Issue: none. Found by profiling the catch-up walk after a scheduler outage.
 ## Workload
 
 After an outage, each cron schedule walks every missed slot. The harness
-`autumn-harvest/benches/schedule_slot_walk_profile.rs` walks 20 cron
+`crates/autumn-harvest/benches/schedule_slot_walk_profile.rs` walks 20 cron
 schedules by 1,440 slots each (28,800 lookups). The baseline calls
 `schedule_plan::next_fire_after` per slot.
 

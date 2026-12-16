@@ -47,7 +47,7 @@ const DUMP_QUERIES_RS: &str = r#"fn main() {
 "#;
 
 /// Where the example goes for the length of the dump.
-const EXAMPLE: &str = "autumn-harvest/examples/dump_queries.rs";
+const EXAMPLE: &str = "crates/autumn-harvest/examples/dump_queries.rs";
 
 /// The idle fixture: a 10,000-row backlog over 4 queues and 256 keys.
 const SEED_IDLE_SQL: &str = "TRUNCATE harvest_task_queue;
@@ -186,7 +186,7 @@ fn run_in(ctx: &Ctx, url: &str) -> Result<ExitCode> {
 
     println!("== dumping claim_task_query() and claim_task_batched_candidates_query() ==");
     fs::write_string(work_dir.join("dump_queries.rs"), DUMP_QUERIES_RS)?;
-    fs::create_dir_all(ctx.path("autumn-harvest/examples"))?;
+    fs::create_dir_all(ctx.path("crates/autumn-harvest/examples"))?;
     fs::copy(work_dir.join("dump_queries.rs"), &example)?;
     let cleanup = Cleanup {
         example,

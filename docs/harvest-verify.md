@@ -410,7 +410,7 @@ Rules:
 
 ## Extending the model
 
-The analyzer's knowledge lives in `autumn-harvest-verify/harvest-verify.model.toml`
+The analyzer's knowledge lives in `crates/autumn-harvest-verify/harvest-verify.model.toml`
 — sources, sinks, sanctioned primitives, non-sinks, forbidden effects,
 sanitizers, reductions, trusted crates and ambient types. Every row carries a
 non-empty `reason`; a row without one is a model error, because an unexplained
@@ -550,7 +550,7 @@ increase. But an `unknown` ratchet is not sufficient on its own: this repo's own
 [coverage-rot incident](rnd/determinism-static-analysis.md#a-measured-instance-of-coverage-rot)
 took the detection rate from 29/29 to 24/29 **with the `unknown` count pinned at
 zero throughout**. The two ratchets that would have caught it are in
-`autumn-harvest-verify/tests/`, and they are worth copying:
+`crates/autumn-harvest-verify/tests/`, and they are worth copying:
 `corpus::every_seeded_case_is_detected` asserts the exact seeded-case count
 (`found == 29`), not a threshold, so a partial regression cannot hide above 90%;
 and `model_rowfire::every_model_row_either_fires_on_the_corpus_or_is_recorded_as_unfired`
@@ -564,7 +564,7 @@ corpus, 88 workflows, `analyzed 88: proven 88, unknown 0, found 0, allowed 0`
 with no allowlist entry needed. It is a separate job because it costs 478 s and a
 7 GB target directory, which would blow the < 5 min budget the examples gate is
 measured against. Both jobs' load-bearing steps are asserted by
-`autumn-harvest-verify/tests/ci_wiring.rs`, so deleting a step cannot leave a
+`crates/autumn-harvest-verify/tests/ci_wiring.rs`, so deleting a step cannot leave a
 green, silent build.
 
 ---

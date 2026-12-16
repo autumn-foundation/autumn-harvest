@@ -2,7 +2,7 @@
 //! `docs/audits/vantage-dashboard-contrast.py`.
 //!
 //! This is the WCAG 1.4.3 contrast audit for the shared stylesheet of the
-//! Vantage dashboard (`STYLE` in `autumn-harvest-plugin/src/ui.rs`).
+//! Vantage dashboard (`STYLE` in `crates/autumn-harvest-plugin/src/ui/`).
 //!
 //! The audit is deterministic and reproducible on any checkout. It needs no
 //! server, no browser and no network access. It extracts each CSS rule from
@@ -37,8 +37,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use smop::prelude::*;
 
-use super::libpq_keyword_sync::py_read_text;
-use super::vantage_flash_live_region::{compile, search_unpreceded, ui_rs};
+use super::vantage_flash_live_region::{UiSource, compile, search_unpreceded};
 
 /// Arguments of `cargo xtask audit vantage-dashboard-contrast`.
 #[derive(Debug, Clone, Copy, Args)]
@@ -396,9 +395,8 @@ fn report(src: &str, path: &str) -> Result<std::result::Result<(Vec<String>, boo
 /// Runs `cargo xtask audit vantage-dashboard-contrast`.
 pub fn run(args: Args) -> Result<ExitCode> {
     let Args {} = args;
-    let path = ui_rs();
-    let src = py_read_text(&path)?;
-    match report(&src, &path.display().to_string())? {
+    let src = UiSource::read()?.text;
+    match report(&src, &UiSource::dir().display().to_string())? {
         Ok((lines, passed)) => {
             for line in lines {
                 println!("{line}");

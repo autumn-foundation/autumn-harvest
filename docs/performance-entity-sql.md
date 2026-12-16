@@ -29,8 +29,8 @@ below 0.3% in every shape.
 
 ## Workload
 
-[`benches/entity_sql_profile.rs`](../autumn-harvest/benches/entity_sql_profile.rs)
-calls [`entity_sql::run`](../autumn-harvest/src/entity_sql.rs) with an
+[`benches/entity_sql_profile.rs`](../crates/autumn-harvest/benches/entity_sql_profile.rs)
+calls [`entity_sql::run`](../crates/autumn-harvest/src/entity_sql.rs) with an
 `EntityRecord` of fixed ids. It opens no Postgres connection.
 `ENTITY_SQL_PROFILE_SHAPE` picks the state and the SQL:
 

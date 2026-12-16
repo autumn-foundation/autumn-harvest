@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/activate.rs`. See `docs/ledger/README.md`.
+
+["activate_target_inner"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_shard_migrations", "harvest_signals", "harvest_task_queue", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"

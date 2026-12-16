@@ -1,0 +1,259 @@
+//! Issue #1834: an execution that reaches an unsupported feature ends `FAILED`.
+//!
+//! Before the fix, the backend rejected the command and left the run `RUNNING`.
+//! Every later drive re-ran the handler and failed again, forever. Now the
+//! drive that meets the feature seals the run `FAILED`. The terminal
+//! `WorkflowFailed` event carries a typed reason:
+//!
+//! - `error_type`: [`UNSUPPORTED_FEATURE_ERROR_TYPE`].
+//! - `details.feature`: the rejected command or field.
+//! - `non_retryable`: `true`. A retry meets the same feature again.
+//!
+//! The sealing drive still returns `SqliteError::Unsupported`, so the caller
+//! sees the reason at once. A later drive returns `RunState::Failed`.
+
+// The `#[workflow]` macro references its input param through expansion.
+#![allow(clippy::used_underscore_binding)]
+// `healthy` holds no `.await`, so it ends in one cycle.
+#![allow(clippy::unused_async)]
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use autumn_harvest::prelude::*;
+use autumn_harvest_sqlite::{
+    ActivitySpec, ExecutionOutcome, RunState, SqliteError, SqliteRuntime,
+    UNSUPPORTED_FEATURE_ERROR_TYPE,
+};
+use serde_json::json;
+
+/// The stable token that names a mutex acquire beside another awaitable.
+const REFUSED_BATCH: &str = "AcquireMutex";
+
+/// Counts runs of `locks_beside_a_signal_counted` only. Other tests run in
+/// parallel in this binary, so they use `locks_beside_a_signal` and never
+/// touch this counter.
+static COUNTED_RUNS: AtomicU32 = AtomicU32::new(0);
+
+/// A mutex acquire must be the only awaitable in its batch. This backend
+/// refuses it beside a signal wait, so it serves as the example.
+#[workflow]
+async fn locks_beside_a_signal_counted(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    COUNTED_RUNS.fetch_add(1, Ordering::SeqCst);
+    let (guard, _go) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("go"));
+    drop(guard);
+    Ok(())
+}
+
+#[workflow]
+async fn locks_beside_a_signal(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    // A side effect in the same cycle. The rejected cycle must not keep it.
+    let _id = ctx.new_uuid();
+    let (guard, _go) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("go"));
+    drop(guard);
+    Ok(())
+}
+
+#[workflow]
+async fn calls_unregistered_activity(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let v = ctx
+        .execute_activity_raw("not_registered_yet", json!(n), "default")
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(v.as_i64().unwrap_or_default())
+}
+
+#[workflow]
+async fn healthy(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    Ok(n * 2)
+}
+
+/// Assert the stored terminal state and the typed `WorkflowFailed` event.
+fn assert_sealed_unsupported(rt: &SqliteRuntime, exec: ExecutionId, feature: &str) {
+    match rt.outcome(exec).unwrap() {
+        ExecutionOutcome::Failed(message) => assert!(
+            message.contains(feature),
+            "the stored error must name `{feature}`: {message}"
+        ),
+        other => panic!("expected a FAILED execution, got {other:?}"),
+    }
+    let history = rt.load_history(exec).unwrap();
+    match history.last() {
+        Some(WorkflowEvent::WorkflowFailed {
+            error,
+            error_type,
+            details,
+            non_retryable,
+        }) => {
+            assert!(error.contains(feature), "event error: {error}");
+            assert_eq!(error_type.as_deref(), Some(UNSUPPORTED_FEATURE_ERROR_TYPE));
+            let named = details
+                .as_ref()
+                .and_then(|d| d.get("feature"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            assert_eq!(named, feature, "details.feature is a stable token");
+            assert_eq!(*non_retryable, Some(true));
+        }
+        other => panic!("the last event must be a typed WorkflowFailed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_cycle_ends_failed_and_keeps_no_side_effect() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&locks_beside_a_signal_info());
+    let exec = rt
+        .start_workflow("locks_beside_a_signal", json!(0))
+        .unwrap();
+
+    let err = rt.run_until_blocked(exec).await.unwrap_err();
+    assert!(
+        matches!(err, SqliteError::Unsupported(ref c) if c.starts_with(REFUSED_BATCH)),
+        "the sealing drive still reports the reason: {err}"
+    );
+    assert_sealed_unsupported(&rt, exec, REFUSED_BATCH);
+
+    // The rejected cycle rolled back as a whole: no side effect survives.
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert!(matches!(history[0], WorkflowEvent::WorkflowStarted { .. }));
+}
+
+#[tokio::test]
+async fn a_sealed_execution_is_not_driven_again() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&locks_beside_a_signal_counted_info());
+    let exec = rt
+        .start_workflow("locks_beside_a_signal_counted", json!(0))
+        .unwrap();
+    let _ = rt.run_until_blocked(exec).await.unwrap_err();
+    let runs = COUNTED_RUNS.load(Ordering::SeqCst);
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Failed(ref m) if m.contains(REFUSED_BATCH)),
+        "a later drive reports the terminal state: {state:?}"
+    );
+    assert_eq!(
+        COUNTED_RUNS.load(Ordering::SeqCst),
+        runs,
+        "a FAILED run must not re-run its handler"
+    );
+}
+
+#[tokio::test]
+async fn the_fleet_stops_reporting_a_sealed_execution() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&locks_beside_a_signal_info());
+    rt.register_workflow(&healthy_info());
+    let broken = rt
+        .start_workflow("locks_beside_a_signal", json!(0))
+        .unwrap();
+    let ok = rt.start_workflow("healthy", json!(4)).unwrap();
+
+    let err = rt.poll_once().await.unwrap_err();
+    assert!(matches!(err, SqliteError::Unsupported(_)), "{err}");
+    assert_sealed_unsupported(&rt, broken, REFUSED_BATCH);
+    assert!(matches!(
+        rt.outcome(ok).unwrap(),
+        ExecutionOutcome::Completed(ref v) if v.as_i64() == Some(8)
+    ));
+
+    rt.run_until_idle()
+        .await
+        .expect("a sealed execution is terminal, so the fleet is clean");
+}
+
+#[tokio::test]
+async fn the_sealed_state_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("harvest.sqlite3");
+    let exec = {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.register_workflow(&locks_beside_a_signal_info());
+        let exec = rt
+            .start_workflow("locks_beside_a_signal", json!(0))
+            .unwrap();
+        let _ = rt.run_until_blocked(exec).await.unwrap_err();
+        exec
+    };
+
+    let rt = SqliteRuntime::open(&path).unwrap();
+    assert_sealed_unsupported(&rt, exec, REFUSED_BATCH);
+}
+
+/// Only an unsupported feature seals. A missing registration is fixable in
+/// the same runtime, so it must leave the run `RUNNING`.
+#[tokio::test]
+async fn an_unregistered_activity_does_not_seal_the_run() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&calls_unregistered_activity_info());
+    let exec = rt
+        .start_workflow("calls_unregistered_activity", json!(1))
+        .unwrap();
+
+    let err = rt.run_until_blocked(exec).await.unwrap_err();
+    assert!(matches!(err, SqliteError::UnregisteredActivity(_)), "{err}");
+    assert!(matches!(
+        rt.outcome(exec).unwrap(),
+        ExecutionOutcome::Running
+    ));
+
+    rt.register_activity_raw(
+        "not_registered_yet",
+        ActivitySpec::new(1, |v| Ok(json!(v.as_i64().unwrap_or_default() + 1))),
+    );
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(ref v) if v.as_i64() == Some(2)));
+}
+
+/// Races a quick activity against a long timer. The activity wins, and the
+/// same cycle meets a refused mutex batch. The cycle's loser
+/// cancellation rolls back with it, so only the seal can remove the timer row.
+#[workflow]
+async fn races_then_locks_beside_a_signal(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.race()
+        .activity_raw("quick", json!(1), "default")
+        .timer(std::time::Duration::from_secs(3600))
+        .run()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (guard, _go) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("go"));
+    drop(guard);
+    Ok(())
+}
+
+/// A sealed run is terminal. Retention removes its rows only with the whole run
+/// (issue #2031). The seal therefore removes the run's PENDING tasks, unfired timers and staged
+/// signals, as the `TerminateIfRunning` seal does. Nothing can ever use them.
+#[tokio::test]
+async fn sealing_removes_the_runs_outstanding_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("harvest.sqlite3");
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&races_then_locks_beside_a_signal_info());
+    rt.register_activity_raw("quick", ActivitySpec::new(1, Ok));
+    let exec = rt
+        .start_workflow("races_then_locks_beside_a_signal", json!(0))
+        .unwrap();
+
+    let err = rt.run_until_blocked(exec).await.unwrap_err();
+    assert!(matches!(err, SqliteError::Unsupported(_)), "{err}");
+    assert_sealed_unsupported(&rt, exec, REFUSED_BATCH);
+
+    let inspector = rusqlite::Connection::open(&path).unwrap();
+    let count = |sql: &str| -> i64 {
+        inspector
+            .query_row(sql, [exec.to_string()], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count("SELECT COUNT(*) FROM harvest_timers WHERE exec_id = ?1 AND fired = 0"),
+        0,
+        "the lost race's timer must not outlive the sealed run"
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM harvest_tasks WHERE exec_id = ?1 AND state = 'PENDING'"),
+        0
+    );
+}

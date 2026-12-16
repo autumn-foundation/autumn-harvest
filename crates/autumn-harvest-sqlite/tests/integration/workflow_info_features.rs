@@ -1,0 +1,87 @@
+//! The `WorkflowInfo` fields at registration.
+//!
+//! The runtime honors every field that changes execution or admission. The
+//! `admission` tests cover the admission options. The metadata fields
+//! (`description`, `sla`, the schemas, owner, runbook, severity and `mcp`)
+//! register and change nothing. These tests use the public API.
+
+// The `#[workflow]` macro references the workflow's input parameter, so a
+// deliberately-unused param reads as a "used underscore binding" through the
+// expansion.
+#![allow(clippy::used_underscore_binding)]
+#![allow(clippy::unused_async)]
+
+use autumn_harvest::prelude::*;
+use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+use serde_json::json;
+
+// ── Honored: execution_timeout and workflow-level retry (issue #2029) ─────────
+// They panicked at registration before issue #2029. `execution_timeout.rs` and
+// `workflow_retry.rs` cover their behavior.
+
+#[workflow(execution_timeout = "30s")]
+async fn timed_wf(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    let _ = ctx;
+    Ok(0)
+}
+
+#[workflow(retry = RetryPolicy::fixed(3, std::time::Duration::from_secs(1)))]
+async fn retried_wf(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    let _ = ctx;
+    Ok(0)
+}
+
+#[tokio::test]
+async fn execution_timeout_and_workflow_retry_register_and_run() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&timed_wf_info());
+    rt.register_workflow(&retried_wf_info());
+    for name in ["timed_wf", "retried_wf"] {
+        let exec = rt.start_workflow(name, json!(0)).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{name}: {state:?}");
+    }
+}
+
+// ── Accepted (inert): metadata / observability-only fields ─────────────────────
+
+#[workflow(description = "an ordinary workflow with only descriptive metadata")]
+async fn documented_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let _ = ctx;
+    Ok(n + 1)
+}
+
+#[tokio::test]
+async fn a_metadata_only_workflow_registers_and_runs() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    // `description` is pure metadata: accepted, inert, never blocks registration
+    // or execution. GET /workflows/registered surfaces it on the Postgres HTTP
+    // edge, which this backend has no analog for.
+    rt.register_workflow(&documented_wf_info());
+    let exec = rt.start_workflow("documented_wf", json!(41)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(42)),
+        "a metadata-only workflow must run to completion, got {state:?}",
+    );
+}
+
+// ── Accepted: a plain workflow (no attributes at all) is unaffected ────────────
+
+#[workflow]
+async fn plain_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let _ = ctx;
+    Ok(n * 2)
+}
+
+#[tokio::test]
+async fn a_plain_workflow_registers_and_runs_unchanged() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&plain_wf_info());
+    let exec = rt.start_workflow("plain_wf", json!(21)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(42)),
+        "the common no-attribute case must be unaffected, got {state:?}",
+    );
+}

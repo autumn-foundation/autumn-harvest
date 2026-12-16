@@ -100,7 +100,7 @@ touches, not into the harness's own per-rep fixture cloning.
 Three collections in this call path start at `Vec::new()`/`HashMap::new()`
 and grow one `push`/`insert` at a time even though their final size is known,
 or cheaply computable, before the loop that fills them starts -- the same
-class of fix `HistoryIndex::with_capacity` (`autumn-harvest/src/awaitables.rs`)
+class of fix `HistoryIndex::with_capacity` (`crates/autumn-harvest/src/awaitables.rs`)
 already applied to `project_awaitables`' history index:
 
 1. **`admit_level`'s `visited: HashSet<uuid::Uuid>`.** It lives for the
@@ -130,7 +130,7 @@ for two different reasons.
 
 ## Change
 
-`autumn-harvest-plugin/src/lineage.rs`:
+`crates/autumn-harvest-plugin/src/lineage.rs`:
 
 * `admit_level` reserves `visited` by `rows.len()` (every row is at least
   attempted against it, admitted or not) and `next` by

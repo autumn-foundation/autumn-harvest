@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/start.rs`. See `docs/ledger/README.md`.
+
+["start_or_load_workflow_execution_collect_with_codecs_and_quota_override"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

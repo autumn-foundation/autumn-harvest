@@ -25,7 +25,7 @@ are individually trivial but collectively dominant, and do not show up in
 a buffers ranking, only in a `calls` ranking (`docs/performance.md`).
 
 The harness is
-`autumn-harvest/tests/integration/mutex_lease_reclaim_perf.rs`, calling
+`crates/autumn-harvest/tests/integration/mutex_lease_reclaim_perf.rs`, calling
 `reclaim_expired_leases_and_wake` directly (the one real public entry
 point every worker's timeout tick calls, wrapped in the same
 `conn.transaction(...)` `timeout::enforce_timeouts_once` uses) against a
@@ -255,7 +255,7 @@ the correctness test, but the `#[ignore]`d evidence-capture test needs a
 target with `pg_stat_statements` preloaded.
 
 To reproduce the "before" half of either capture, temporarily revert
-`autumn-harvest/src/mutex.rs`'s `reclaim_expired_lock_and_wake_target_stmt`
+`crates/autumn-harvest/src/mutex.rs`'s `reclaim_expired_lock_and_wake_target_stmt`
 addition and `reclaim_expired_leases_and_wake`'s loop body to the commit
 before this page's fix (the RED commit checks out cleanly against the
 pre-fix code, since it adds only the harness).
@@ -266,7 +266,7 @@ pre-fix code, since it adds only the harness).
 |:--|:--|
 | Machine | linux / shared vCPU (wall-clock inadmissible; see below) |
 | Postgres | 16 (Ubuntu), default `shared_buffers` |
-| Harness | `autumn-harvest/tests/integration/mutex_lease_reclaim_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/mutex_lease_reclaim_perf.rs` |
 | Artifacts | `docs/perf-artifacts/mutex-lease-reclaim/` (committed, this page's source) |
 
 **Wall-clock is not evidence on this page.** This machine is a shared

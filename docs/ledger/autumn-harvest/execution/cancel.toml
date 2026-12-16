@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/cancel.rs`. See `docs/ledger/README.md`.
+
+["cancel_workflow_execution_collect_mode"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_task_queue", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["inline_cancel"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["notify_awaited_parent_of_child_terminal"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

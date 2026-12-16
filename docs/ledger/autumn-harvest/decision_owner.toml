@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/decision_owner.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/decision_owner.rs`. See `docs/ledger/README.md`.
 
 ["db::OwnerLoop::acquire_some"]
 driver = "per_tick"

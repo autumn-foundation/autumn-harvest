@@ -57,7 +57,7 @@ seed still shows zero `Sort` nodes (53 buffers) — the fix changes the
 measurement's rigor, not its verdict.
 
 **Round 1 (P1) and this assay's own overcorrection, since reverted:** a
-second finding (verified against `autumn-harvest/src/queue.rs:641`) noted
+second finding (verified against `crates/autumn-harvest/src/queue.rs:641`) noted
 that scalar equality is not a shape any production code path takes — the
 claim path always binds `queue_name = ANY($2)`, even for a single-queue
 worker. That is true and important, but this assay's first response to it
@@ -185,7 +185,7 @@ establishes that *some* single-value queue predicate gets the cheap plan
 where a 4-value `ANY()` predicate doesn't; it does **not** establish that
 this is because of *cardinality* per se, and it does **not** establish
 that a real single-queue deployment gets this plan, since
-`autumn-harvest/src/queue.rs:641` never emits scalar equality — every
+`crates/autumn-harvest/src/queue.rs:641` never emits scalar equality — every
 deployment, one queue or many, binds `ANY($2)`. That distinction is
 exactly what [ledger #7](0007-claim-any-cardinality.md) was chartered to
 resolve, and its answer is a `Sort` node persists under `ANY()` even at
@@ -220,5 +220,5 @@ grep -c "Sort Key" results/single_queue_any.explain.txt      # 1 -- ledger #7's 
 `schema.sql`, `single_queue_diagnostic.sql`, `single_queue_any_diagnostic.sql`,
 `multi_queue_control.sql`, `run_assay.sh`, and the full `results/*.txt` /
 `results/run.log` this report draws from are archived alongside this
-report. No migration was added to `autumn-harvest/migrations/`; no crate
+report. No migration was added to `crates/autumn-harvest/migrations/`; no crate
 code changed. The prototype does not merge.

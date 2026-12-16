@@ -78,5 +78,5 @@ FORK_RESOLVE_PROFILE_N=1000 valgrind --tool=callgrind --branch-sim=no \
 ```
 
 For the "before" column, check out `36326d4` and restore
-`autumn-harvest/src/fork.rs` from `36326d4^`. The squash merge holds the
+`crates/autumn-harvest/src/fork.rs` from `36326d4^`. The squash merge holds the
 harness and the fix together.

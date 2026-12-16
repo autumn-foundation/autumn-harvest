@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/audit.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/audit.rs`. See `docs/ledger/README.md`.
 
 ["insert_audit_row"]
 driver = "per_request"

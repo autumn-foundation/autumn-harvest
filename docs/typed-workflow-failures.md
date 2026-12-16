@@ -120,4 +120,4 @@ if snap.state.is_terminal() {
   reordered.
 
 See the worked example in
-[`autumn-harvest/examples/typed_workflow_failure.rs`](../autumn-harvest/examples/typed_workflow_failure.rs).
+[`crates/autumn-harvest/examples/typed_workflow_failure.rs`](../crates/autumn-harvest/examples/typed_workflow_failure.rs).

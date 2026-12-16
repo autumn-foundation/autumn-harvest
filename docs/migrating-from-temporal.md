@@ -165,7 +165,7 @@ original timeout used.
 | `Patched` / `DeprecatePatch` | `ctx.patched(id)` / `ctx.deprecate_patch(id)` | issue #687 |
 | `workflow.SideEffect` | `ctx.system_now()`, `ctx.new_uuid()`, `ctx.random_*()`, `ctx.side_effect()` | issue #384 |
 | No built-in non-determinism linting | Compile-time determinism guardrails HVG001–HVG011, the `det_check` static analyzer | issue #785 (HVG011), issue #600 / issue #799 (HVG010) |
-| Replay testing for safe deploys (`WorkflowReplayer`, same name in the Temporal .NET and PHP SDKs) | `autumn_harvest::testing::WorkflowReplayer` | `autumn-harvest/tests/integration/replayer_tests.rs`, Phase 3.5 |
+| Replay testing for safe deploys (`WorkflowReplayer`, same name in the Temporal .NET and PHP SDKs) | `autumn_harvest::testing::WorkflowReplayer` | `crates/autumn-harvest/tests/integration/replayer_tests.rs`, Phase 3.5 |
 
 ### Worker placement and build routing
 
@@ -792,7 +792,7 @@ your whole application.
 The workflow below ports directly. It has one push-based signal, one
 activity, one durable timer, and a `continueAsNew` loop. The Temporal side is
 TypeScript. The harvest side is a real, compiling Rust file:
-[`examples/temporal_port_subscription_renewal.rs`](../autumn-harvest/examples/temporal_port_subscription_renewal.rs).
+[`examples/temporal_port_subscription_renewal.rs`](../crates/autumn-harvest/examples/temporal_port_subscription_renewal.rs).
 It has its own tests. This repository's CI runs those tests on every change.
 
 Both sides implement the same subscription-renewal entity. Charge a

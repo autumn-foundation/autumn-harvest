@@ -1,6 +1,6 @@
 //! `set_aside` moves a Harvest file and its sidecars aside (issue #2759).
 //!
-//! `move_aside` in `autumn-harvest-plugin/src/sqlite/replica.rs` renames
+//! `move_aside` in `crates/autumn-harvest-plugin/src/sqlite/replica.rs` renames
 //! each sidecar first, and the main file last. A failed rename moves back
 //! each moved sidecar. Then the mover refuses.
 //!

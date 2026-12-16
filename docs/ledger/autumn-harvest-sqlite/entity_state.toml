@@ -1,0 +1,15 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/entity_state.rs`. See `docs/ledger/README.md`.
+
+["exists"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_entity_state"]
+measured = "unmeasured"
+
+["read"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_entity_state", "harvest_executions"]
+measured = "unmeasured"

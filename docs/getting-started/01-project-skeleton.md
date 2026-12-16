@@ -123,9 +123,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-autumn-harvest = "0.11"
-autumn-harvest-plugin = "0.11"
-autumn-web = "0.11"
+autumn-harvest = "0.12"
+autumn-harvest-plugin = "0.12"
+autumn-web = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"

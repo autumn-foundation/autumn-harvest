@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/ui/dead_letters.rs`. See `docs/ledger/README.md`.
+
+["count_dead_letters_for_ui"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/ui.md"
+
+["load_dead_letter_details_batch"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/ui.md"
+
+["query_dead_letters_for_ui"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "docs/performance-dead-letter-indexes.md"
+plan = "docs/ledger/plans/autumn-harvest-plugin/ui.md"

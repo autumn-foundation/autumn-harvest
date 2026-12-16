@@ -12,7 +12,7 @@ registers no declarative query handler.
 
 ## Facts
 
-- The Postgres handlers are in `autumn-harvest-plugin/src/api.rs`. Most of
+- The Postgres handlers are in `crates/autumn-harvest-plugin/src/api.rs`. Most of
   them split into a database read and a pure step. The pure steps are
   backend-neutral:
   - `WorkflowCountParams` and `build_count_response` (count);

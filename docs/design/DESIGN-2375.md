@@ -117,7 +117,7 @@ This change adds no kernel rule. `apply` and its Verus model come from
 
 ## Tests
 
-- `autumn-harvest-agent/tests/eval.rs`: one test for each criterion, the
+- `crates/autumn-harvest-agent/tests/eval.rs`: one test for each criterion, the
   refusals of `compare`, and the read-only and token refusals.
 - `eval.rs`: every overlay part reaches the task. The rebase changes only
   the root id and its lanes.

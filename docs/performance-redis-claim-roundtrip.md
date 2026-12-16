@@ -74,7 +74,7 @@ line); they are not part of this finding's claim.
 
 ## Hypothesis
 
-`RedisTaskQueue::claim_inner` (`autumn-harvest-redis/src/redis_queue.rs`)
+`RedisTaskQueue::claim_inner` (`crates/autumn-harvest-redis/src/redis_queue.rs`)
 begins each queue's iteration with:
 
 ```rust
@@ -115,7 +115,7 @@ directional guess.
 
 ## Change
 
-`autumn-harvest-redis/src/redis_queue.rs`, `claim_inner`: drop the outer,
+`crates/autumn-harvest-redis/src/redis_queue.rs`, `claim_inner`: drop the outer,
 now-redundant `self.ensure_group(queue).await?` call. `promote_due` already
 guarantees the group exists (it is called unconditionally, immediately
 after, on the very next line) before `claim_inner` ever reaches the

@@ -40,7 +40,7 @@ LABEL org.opencontainers.image.source="https://github.com/autumn-foundation/autu
 COPY --from=build /out/harvest /out/harvest-replay /out/standalone-runner /usr/local/bin/
 # `harvest migrate run --include-dir` reads these. The binary embeds only the
 # core migrations.
-COPY autumn-harvest-plugin/migrations/harvest /usr/share/autumn-harvest/migrations/harvest
+COPY crates/autumn-harvest-plugin/migrations/harvest /usr/share/autumn-harvest/migrations/harvest
 # The runner binds to localhost by default. A pod must accept probe traffic.
 ENV STANDALONE_RUNNER_ADDR=0.0.0.0:8082
 USER 65532:65532

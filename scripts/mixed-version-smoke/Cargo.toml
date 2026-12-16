@@ -22,8 +22,8 @@ path = "src/main.rs"
 v0_6 = []
 
 [dependencies]
-autumn-harvest = { path = "../../autumn-harvest" }
-autumn-harvest-plugin = { path = "../../autumn-harvest-plugin" }
+autumn-harvest = { path = "../../crates/autumn-harvest" }
+autumn-harvest-plugin = { path = "../../crates/autumn-harvest-plugin" }
 base64 = "0.22"
 diesel = { version = "2.3", features = ["postgres_backend"] }
 serde_json = "1"

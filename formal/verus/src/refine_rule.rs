@@ -25,7 +25,7 @@ pub open spec fn spec_key(live_failed: bool, completed: bool, stubbed: u32) -> O
     }
 }
 
-// mirror: autumn-harvest-agent/src/refine/rule.rs rule_key
+// mirror: crates/autumn-harvest-agent/src/refine/rule.rs rule_key
 pub fn rule_key(live_failed: bool, completed: bool, stubbed: u32) -> (r: Option<u64>)
     ensures
         r == spec_key(live_failed, completed, stubbed),
@@ -85,7 +85,7 @@ pub open spec fn beats(w: (u32, u64), e: (u32, Option<u64>)) -> bool {
     }
 }
 
-// mirror: autumn-harvest-agent/src/refine/rule.rs rule_step
+// mirror: crates/autumn-harvest-agent/src/refine/rule.rs rule_step
 pub fn rule_step(best: Option<(u32, u64)>, next: (u32, Option<u64>)) -> (r: Option<(u32, u64)>)
     ensures
         r == spec_step(best, next),
@@ -105,7 +105,7 @@ pub fn rule_step(best: Option<(u32, u64)>, next: (u32, Option<u64>)) -> (r: Opti
     }
 }
 
-// mirror: autumn-harvest-agent/src/refine/rule.rs rule_best
+// mirror: crates/autumn-harvest-agent/src/refine/rule.rs rule_best
 pub fn rule_best(entries: &[(u32, Option<u64>)]) -> (r: Option<(u32, u64)>)
     ensures
         r == ruled(entries@),

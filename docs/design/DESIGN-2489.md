@@ -13,8 +13,8 @@ the paging keys of `GET /workflows/{id}/history` with `400`.
 
 ## Facts
 
-- The Postgres handlers live in `autumn-harvest-plugin/src/api.rs`. The
-  SQLite handlers live in `autumn-harvest-plugin/src/sqlite/api.rs`.
+- The Postgres handlers live in `crates/autumn-harvest-plugin/src/api.rs`. The
+  SQLite handlers live in `crates/autumn-harvest-plugin/src/sqlite/api.rs`.
 - The Postgres tests of these routes need Docker. The SQLite suite
   (`tests/sqlite_plugin.rs`) needs neither Docker nor Postgres. One test
   binary cannot hold both, because the `sqlite` feature flips `autumn-web`

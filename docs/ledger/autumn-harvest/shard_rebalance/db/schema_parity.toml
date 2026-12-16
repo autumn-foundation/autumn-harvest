@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/schema_parity.rs`. See `docs/ledger/README.md`.
+
+["assert_schema_parity"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_llm_ledger", "harvest_payload_refs", "harvest_signals", "harvest_stream_chunks", "harvest_task_queue", "harvest_timers", "harvest_workflow_executions", "harvest_workflow_logs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"

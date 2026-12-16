@@ -154,7 +154,7 @@ Local, non-production Postgres 16 (started as a local dev service for this
 assay, matching ledger #3's containment). One scratch database created and
 dropped within the assay. Apparatus archived under
 `docs/assays/apparatus/0004-concurrency-gate-deferred-recheck/` after the
-run. No migration is added to `autumn-harvest/migrations/`; no crate code
+run. No migration is added to `crates/autumn-harvest/migrations/`; no crate code
 changes. The prototype does not merge regardless of verdict.
 
 ## 💵 Budget / time box

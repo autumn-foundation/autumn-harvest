@@ -67,7 +67,7 @@ CTE currently does not need to.
 - `docs/assays/README.md` #1/#2 are the unrelated Redis question — not a
   re-dig.
 - No existing index matching `(concurrency_key, task_type) WHERE state =
-  'RUNNING' AND worker_id IS NOT NULL` in `autumn-harvest/migrations/`, and
+  'RUNNING' AND worker_id IS NOT NULL` in `crates/autumn-harvest/migrations/`, and
   no prior benchmark of it under `docs/assays/apparatus/`. Apparatus was
   warranted.
 
@@ -76,7 +76,7 @@ CTE currently does not need to.
 `docs/assays/0003-concurrency-gate-cardinality-index/` (archived): a minimal
 Postgres 16 schema (`schema.sql`) carrying only the columns and indexes that
 bear on the question — `idx_harvest_tq_poll` and `idx_harvest_tq_running`,
-both ported from `autumn-harvest/migrations/20260409000000_harvest_initial/up.sql`
+both ported from `crates/autumn-harvest/migrations/20260409000000_harvest_initial/up.sql`
 — a fixture generator
 (`seed.sql`) ported by value from `claim_bench_support.rs::seed_backlog`
 (PENDING backlog, key format, `NON_BLOCKING_CAP`) and
@@ -315,5 +315,5 @@ grep "Execution Time" results/*.explain.txt
 `candidate.sql`, and the `driver.sql` session script are archived alongside
 `run_assay.sh` in this directory, along with the full `results/*.explain.txt`
 output this report's table is drawn from. No migration was added to
-`autumn-harvest/migrations/`; no crate code changed. The prototype does not
+`crates/autumn-harvest/migrations/`; no crate code changed. The prototype does not
 merge.

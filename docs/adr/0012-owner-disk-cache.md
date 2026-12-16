@@ -65,7 +65,7 @@ Local disk is a cache only. Postgres stays the source of truth.
    after it in one Postgres query.
 8. **One process per directory.** An exclusive OS lock on
    `owner-disk-cache.lock` keeps a second process out, as
-   `autumn-harvest-sqlite/src/lock.rs` does. On Unix the open creates the
+   `crates/autumn-harvest-sqlite/src/lock.rs` does. On Unix the open creates the
    directory with the mode `0700`. It refuses an existing directory that
    other users can reach, and it never changes the mode of one.
 

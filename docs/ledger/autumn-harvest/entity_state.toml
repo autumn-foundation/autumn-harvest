@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/entity_state.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/entity_state.rs`. See `docs/ledger/README.md`.
 
 ["erase_for_execution"]
 driver = "per_request"

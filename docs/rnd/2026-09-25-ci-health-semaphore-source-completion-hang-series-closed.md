@@ -184,7 +184,7 @@ git log --no-walk --format='%H %ad %s' --date=iso 676e79c3 49d1a56c f08842e0 285
 
 # Confirm 49d1a56, not 5a3cf148, carries the outbox-retry code fix:
 git diff 5a3cf148^ 5a3cf148 --stat   # -> one docs/rnd file, no code
-git diff 49d1a56^ 49d1a56 -- autumn-harvest/tests/integration/quota_enforcement_tests.rs \
+git diff 49d1a56^ 49d1a56 -- crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs \
   | grep -n "sharded_pool"           # -> worker_cfg.sharded_pool = Some(sharded_pool)
 
 # Confirm zero recurrences: pull job results for the two genuine full

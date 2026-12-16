@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/list_query.rs`. See `docs/ledger/README.md`.
+
+["explain_workflow_list"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["load_workflows"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-history-bloat-filter.md"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

@@ -496,7 +496,7 @@ upstream outputs, then bind the chosen node's input), and a bound node's
 own output can feed a downstream [mapped fan-out](#dynamic-task-mapping-fan-out)
 (`.map_activity(…).over(&bound_node)`) exactly as any other node's output
 does. A worked end-to-end example — a three-stage ETL plus a fan-in merge —
-lives in `autumn-harvest/examples/dag_data_flow.rs`.
+lives in `crates/autumn-harvest/examples/dag_data_flow.rs`.
 
 A few interactions worth knowing:
 
@@ -712,7 +712,7 @@ self-compensating.
   [`docs/saga.md`](../saga.md).
 
 A worked end-to-end example lives in
-`autumn-harvest/examples/dag_compensation.rs`; the full contract (unwind order,
+`crates/autumn-harvest/examples/dag_compensation.rs`; the full contract (unwind order,
 failure semantics, observability counters, rollback ordering) is in
 [`docs/saga.md`](../saga.md).
 
@@ -948,7 +948,7 @@ async fn incremental_etl(ctx: &WorkflowContext, _input: ()) -> Result<Cursor, St
 }
 ```
 
-See `autumn-harvest/examples/incremental_etl_schedule.rs` for the full pattern.
+See `crates/autumn-harvest/examples/incremental_etl_schedule.rs` for the full pattern.
 
 ### Semantic guarantees
 

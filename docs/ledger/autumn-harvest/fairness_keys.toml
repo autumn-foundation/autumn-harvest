@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/fairness_keys.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/fairness_keys.rs`. See `docs/ledger/README.md`.
 
 ["clear_fairness_weight"]
 driver = "per_request"

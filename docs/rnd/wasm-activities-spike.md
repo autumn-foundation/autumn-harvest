@@ -7,7 +7,8 @@ choice, ABI, guest interface, heartbeat/cancellation delivery, cold-start cost,
 security posture, storage/distribution, a GA recommendation, and open questions.
 
 All measurements and behaviours below are from the spike as shipped:
-`src/wasm_activities.rs` (runtime), `src/wasm_store.rs` (storage + dispatch seam),
+`src/wasm_activities.rs` (runtime; issue #3087 moved it to the
+`autumn-harvest-wasm` crate, see ADR 0024), `src/wasm_store.rs` (storage + dispatch seam),
 the builder/worker seam, and the tests enumerated at the end.
 
 ---
@@ -577,7 +578,7 @@ real SDK (the issue scopes SDK ergonomics beyond one demo language as follow-up)
   against wasmtime 48's epoch-interruption / `StoreLimits` / component-model
   surface); it is a follow-up only if 1.88 support for this feature is ever
   required. (46.0.3, the version originally embedded here, moved to 48.0.3 to
-  clear RUSTSEC-2026-0316 — see `autumn-harvest/Cargo.toml`'s `wasmtime`
+  clear RUSTSEC-2026-0316 — see `crates/autumn-harvest/Cargo.toml`'s `wasmtime`
   dependency comment.)
 
 ---

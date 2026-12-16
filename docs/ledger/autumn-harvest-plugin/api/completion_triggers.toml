@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/completion_triggers.rs`. See `docs/ledger/README.md`.
+
+["create_completion_trigger"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_completion_triggers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["list_completion_triggers"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_completion_triggers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

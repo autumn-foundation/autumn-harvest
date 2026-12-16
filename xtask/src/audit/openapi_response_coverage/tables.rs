@@ -128,7 +128,7 @@ pub const MIN_ROUTES: usize = 150;
 /// The crates the audit scans, by the name a path uses for them.
 pub const SCANNED_CRATES: &[&str] = &["autumn_harvest", "autumn_harvest_plugin"];
 
-/// The crate directories the audit scans.
+/// The crate directories under `crates/` that the audit scans.
 pub const CRATES: &[&str] = &["autumn-harvest", "autumn-harvest-plugin"];
 
 /// The owner name of an `impl` for `[u8]`, and the type a `[u8]` receiver has.

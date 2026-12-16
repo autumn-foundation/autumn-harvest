@@ -11,7 +11,7 @@
 //! A Ledger profile is that record (issue #2364). It is a TOML table in
 //! `docs/ledger/`. The catalog has one file for each source file, at the same
 //! path under the crate name. The profile of `enqueue` in
-//! `autumn-harvest/src/queue.rs` is the table `["enqueue"]` in
+//! `crates/autumn-harvest/src/queue.rs` is the table `["enqueue"]` in
 //! `docs/ledger/autumn-harvest/queue.toml`. See `docs/ledger/README.md` for
 //! the fields.
 //!
@@ -60,7 +60,7 @@ use smop::prelude::*;
 use crate::util::{gate_exit, repo_root};
 use scan::{CATALOG, Scanner, Site, catalog_path, lex};
 
-/// The crates whose `src/` trees ship queries.
+/// The crates under `crates/` whose `src/` trees ship queries.
 ///
 /// `autumn-harvest-redis` sends Redis commands, not SQL. `autumn-harvest-macros`
 /// generates calls into the engine API, and the engine functions hold the
@@ -176,14 +176,15 @@ pub fn read_repo_text(root: &Path, rel: &str) -> Result<Option<String>> {
 pub fn load_repo(root: &Path) -> Result<Repo> {
     let mut sources = BTreeMap::new();
     for krate in CRATES {
-        for path in files_under(&root.join(krate).join("src"), |name| {
+        for path in files_under(&root.join("crates").join(krate).join("src"), |name| {
             Path::new(name).extension().is_some_and(|e| e == "rs")
         })? {
             sources.insert(relative(root, &path), fs::read_string(&path)?);
         }
     }
-    let mut children: Vec<_> = std::fs::read_dir(root)
-        .with_context(|| format!("listing {}", root.display()))?
+    let crates = root.join("crates");
+    let mut children: Vec<_> = std::fs::read_dir(&crates)
+        .with_context(|| format!("listing {}", crates.display()))?
         .filter_map(std::result::Result::ok)
         .map(|entry| entry.path())
         .collect();

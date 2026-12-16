@@ -150,9 +150,10 @@ Two process-wide effects apply:
 - The client reads the platform store on every TLS connect, also when a
   private CA is set. An unreadable `SSL_CERT_FILE` therefore fails every TLS
   connect. That failure is closed, not open.
-- The first TLS connect installs `ring` as the process `rustls` provider, if
-  the application set none. An application that needs another provider, such
-  as a FIPS one, installs it before that connect.
+- The first TLS connect installs `autumn_harvest::pq_tls` as the process
+  `rustls` provider, if the application set none. It offers the hybrid
+  post-quantum `X25519MLKEM768` group first (issue #2865). An application that
+  needs another provider, such as a FIPS one, installs it before that connect.
 
 ## Key layout
 
@@ -194,7 +195,7 @@ With the default prefix and a queue named `email`:
 | `{harvest:dispatch:email}:delayed:payloads` | hash | Payload of each parked reference, keyed by task id |
 | `{harvest:dispatch:email}:marker:<task_id>` | string | Publish marker that makes a publish idempotent per task id |
 
-`autumn-harvest-redis/src/naming.rs` is the single source of truth for the key
+`crates/autumn-harvest-redis/src/naming.rs` is the single source of truth for the key
 shape. The older `harvest:queue:*`, `harvest:scheduled:*` and `harvest:dlq:*`
 keys belong to the standalone task-queue adapter, which is a separate
 component and is not what an operator enables here.
@@ -245,7 +246,7 @@ one row still race on `FOR UPDATE SKIP LOCKED`, and exactly one wins.
 | After a publish, then Redis restarts | row `PENDING` | reference lost | The reconcile sweep republishes it. |
 
 The second row is the one the acceptance criteria name. Two process-kill tests
-in `autumn-harvest-redis/tests/worker_dispatch_e2e.rs` assert it against a real
+in `crates/autumn-harvest-redis/tests/worker_dispatch_e2e.rs` assert it against a real
 Postgres and a real Redis, and they reach the window by two different routes.
 
 `crash_between_claim_commit_and_ack_neither_loses_nor_duplicates` kills the

@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/audit_export/claim.rs`. See `docs/ledger/README.md`.
+
+["claim_shard_chained"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["ensure_cursor_row"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"

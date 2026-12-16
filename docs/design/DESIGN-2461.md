@@ -100,7 +100,7 @@ no mix of resets passes `max_resets`, and that a zero cap never resets.
 
 ## 6. Acceptance criteria and their tests
 
-All tests are in `autumn-harvest-agent/tests/context_reset.rs`.
+All tests are in `crates/autumn-harvest-agent/tests/context_reset.rs`.
 
 | Criterion | Test |
 |---|---|

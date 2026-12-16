@@ -177,7 +177,7 @@ Spans, from ADR 0001 §2:
 | `harvest.timer.fire` | `span.workflow.fire_timer.internal` | Harvest emits it as a root span today. |
 | `harvest.timer.start` | Not proposed. | Harvest emits it, but ADR 0001 does not list it. See section 8. |
 
-Attributes, from the `ATTR_*` constants in `telemetry.rs`:
+Attributes, from the `ATTR_*` constants in `telemetry/`:
 
 | Harvest name | Proposed name | Note |
 |--------------|---------------|------|

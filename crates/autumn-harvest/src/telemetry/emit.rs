@@ -1,0 +1,137 @@
+//! Emit helpers that skip synthetic canary runs.
+
+use super::label_values::WorkflowStatus;
+use super::recorder::MetricsRecorder;
+
+/// Emit the once-per-terminal-outcome business counter `harvest.workflow.terminal`
+/// (issue #519), **skipping synthetic-liveness-canary probe runs** (issue #796,
+/// AC8).
+///
+/// Every non-canary terminal transition routes its business SLO counter
+/// through this single choke point. [`crate::canary::is_canary_workflow`]
+/// identifies a canary probe. So a probe can never leak into
+/// `harvest.workflow.terminal`, whichever terminal path it reaches. The paths
+/// include worker completion/failure, execution timeout, poison-pill
+/// quarantine, batch/operator cancel/terminate, history-cap and race-loser
+/// cancel. The canary-skip decision lives in exactly one place — here.
+///
+/// A canary probe emits ONLY `harvest.canary.*`; it never contributes to
+/// `harvest.workflow.terminal` or any other `harvest.workflow.*` business
+/// counter. The two primary terminal sites are worker completion and
+/// execution-timeout. They also emit the `harvest.canary.*` signal of the
+/// probe in their canary branch. They route their non-canary terminal through
+/// this helper. A canary still contributes to `harvest.activity.*`/
+/// `harvest.queue.*`, which it legitimately exercises.
+///
+/// Generic over `M: MetricsRecorder + ?Sized` so it accepts `&dyn
+/// MetricsRecorder`, `&(dyn MetricsRecorder + Send + Sync)`, and `&*Arc<dyn
+/// MetricsRecorder>` uniformly.
+pub fn emit_workflow_terminal<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    workflow_name: &str,
+    queue: &str,
+    outcome: WorkflowStatus,
+) {
+    if crate::canary::is_canary_workflow(workflow_name) {
+        return;
+    }
+    metrics.record_workflow_terminal(workflow_name, queue, outcome);
+}
+
+/// [`emit_workflow_terminal`] with the build of the worker that ran the task
+/// (issue #1814).
+///
+/// It skips canary probes in the same way. `build_id` is a value from
+/// [`build_id_label`](super::build_id_label).
+pub fn emit_workflow_terminal_for_build<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    workflow_name: &str,
+    queue: &str,
+    build_id: &str,
+    outcome: WorkflowStatus,
+) {
+    if crate::canary::is_canary_workflow(workflow_name) {
+        return;
+    }
+    metrics.record_workflow_terminal_for_build(workflow_name, queue, build_id, outcome);
+}
+
+/// Emit [`METRIC_CONCURRENCY_SUPERSEDED`](super::METRIC_CONCURRENCY_SUPERSEDED) once per superseded run (issue #811).
+///
+/// Callers reach this through [`crate::execution::emit_start_cancel_metrics`],
+/// which walks the [`crate::execution::StartCancelledRun`] list a start returns
+/// and emits this counter for every entry whose `superseded` flag is set. It
+/// MUST be called only **after** the outer transaction commits. Otherwise a
+/// rollback leaves a phantom count for a supersede that never became durable.
+///
+/// Canary probe workflows (issue #796) are excluded, mirroring
+/// [`emit_workflow_terminal`], so the synthetic liveness canary can never move a
+/// business-facing counter.
+pub fn emit_concurrency_superseded<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    superseded_workflow_names: &[String],
+) {
+    for workflow_name in superseded_workflow_names {
+        if crate::canary::is_canary_workflow(workflow_name) {
+            continue;
+        }
+        metrics.record_concurrency_superseded(workflow_name);
+    }
+}
+
+/// Emit [`METRIC_CONCURRENCY_RESIDUAL_OVER_LIMIT`](super::METRIC_CONCURRENCY_RESIDUAL_OVER_LIMIT) for a latest-wins pass that
+/// could not shed its full computed overflow (issue #1197, item 2).
+///
+/// Unlike [`emit_concurrency_superseded`], this is called INLINE from
+/// [`crate::concurrency::supersede_running_for_key`], not deferred to a
+/// post-commit point. Two facts allow that. First, it is a brand-new counter
+/// with no pre-existing post-commit convention to violate. The
+/// `StartCancelledRun` samples that
+/// [`crate::execution::emit_start_cancel_metrics`] emits do have one. Second,
+/// the condition it reports is already a rare, self-healing edge case. A nested
+/// self-referential `cancel_running` trigger admission leaves a key transiently
+/// over its declared limit. So an occasional phantom sample from a rolled-back
+/// terminal transaction is an accepted, documented simplification. It is not
+/// the residual that issue #1197 exists to close.
+///
+/// Canary probe workflows (issue #796) are excluded, mirroring
+/// [`emit_workflow_terminal`].
+pub fn emit_concurrency_residual_over_limit<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    workflow_name: &str,
+    gap: u64,
+) {
+    if crate::canary::is_canary_workflow(workflow_name) {
+        return;
+    }
+    metrics.record_concurrency_residual_over_limit(workflow_name, gap);
+}
+
+/// Emit [`METRIC_QUOTA_SUPERSEDE_CREDIT_NOT_SHED`](super::METRIC_QUOTA_SUPERSEDE_CREDIT_NOT_SHED) for a skipped credited run.
+///
+/// A `cancel_running` admission's quota credit assumed `gap` runs would be
+/// shed. Its real supersede pass skipped them instead (issue #1228 review,
+/// P2).
+///
+/// Called INLINE from [`crate::execution::run_latest_wins_supersede`],
+/// right after the real supersede pass returns. Same convention as
+/// [`emit_concurrency_residual_over_limit`], and for the same reason: this
+/// is a brand-new counter with no pre-existing post-commit convention to
+/// violate. The condition it reports is itself already a rare edge case,
+/// like a corrupted `parent_close_policy` or an unexpected `Config` error
+/// on one candidate. An occasional phantom sample from a rolled-back
+/// transaction is an accepted, documented simplification, not the gap
+/// this counter exists to close.
+///
+/// Canary probe workflows (issue #796) are excluded, mirroring
+/// [`emit_workflow_terminal`].
+pub fn emit_quota_supersede_credit_not_shed<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    workflow_name: &str,
+    gap: u64,
+) {
+    if crate::canary::is_canary_workflow(workflow_name) {
+        return;
+    }
+    metrics.record_quota_supersede_credit_not_shed(workflow_name, gap);
+}

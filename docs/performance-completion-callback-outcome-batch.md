@@ -1,6 +1,6 @@
 # The completion-callback scanner's per-row outcome-write N+1
 
-`fire_due_on_conn` (`autumn-harvest/src/completion_callback.rs`) is the tick
+`fire_due_on_conn` (`crates/autumn-harvest/src/completion_callback.rs`) is the tick
 that `timeout.rs`'s periodic sweep drives via `fire_due_completion_deliveries`
 to relay completion-callback HTTP deliveries. It claims up to
 `COMPLETION_DELIVERY_FIRE_BATCH_SIZE` (100) due rows in one statement,

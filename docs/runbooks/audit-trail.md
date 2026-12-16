@@ -11,7 +11,19 @@ workflow event history and never stores raw payloads.
 `dag.trigger`, `dag.patch`, `schedule.create`, `schedule.pause`,
 `schedule.resume`, `schedule.delete`, `dlq.replay`, `dlq.replay.bulk`,
 `dlq.discard.bulk`, `batch.submit`, `retention.run_now`,
-`external_activity.complete`, `external_activity.fail`.
+`external_activity.complete`, `external_activity.fail`,
+`workflow.agent_answer`.
+
+`workflow.agent_answer` (issue #2972) is the answer of an agent wait on an
+agent answer route, such as an approval. Each request that reaches the
+route handler writes one row with the actor. That includes a refusal of the
+handler and a failed delivery. The scope layer and the role layer refuse a
+caller without the answer grant before the handler runs, so such a request
+writes no row. The row's `route_or_command` holds the decoded signal name
+in place of `{signal_name}`, for example
+`POST /workflows/{id}/agent-answers/approval/tool_approval:0:1:write_1`.
+Its `idempotency_key` is the key that the caller sent, not the stored
+`agent_answer:` key, on Postgres and on SQLite.
 
 Read-only routes (health checks, list/get/query, worker heartbeats, activity
 heartbeats) intentionally produce no audit rows.
@@ -130,6 +142,27 @@ harvest audit list \
 curl -s "https://app.example.com/api/harvest/admin/audit?actor=alice%40co&status=failed&since=2026-05-05T13%3A00%3A00Z&limit=50" \
   -H "Authorization: Bearer $HARVEST_TOKEN" | jq .
 ```
+
+---
+
+## Scenario 5 — "Who answered this approval, and did anyone forge one?"
+
+An answer writes a `workflow.agent_answer` row. A generic signal ingress
+refuses a reserved answer name and writes a failed row under its own
+operation, such as `workflow.signal`, `workflow.signal_with_start` or
+`batch.submit`. Its `error_summary` is `reserved_signal_namespace`.
+
+```bash
+# Each answer to one run, with the actor and the signal name in the route.
+harvest audit list --operation workflow.agent_answer --target-id "$EXEC" --output json
+
+# Refused forge attempts on the generic signal route.
+harvest audit list --operation workflow.signal --status failed --output json \
+  | jq '.[] | select(.error_summary == "reserved_signal_namespace")'
+```
+
+A Vantage refusal has the source `ui`. An MCP refusal names its route, such
+as `MCP tool: signal_{wf}` or `MCP tasks/update`.
 
 ---
 

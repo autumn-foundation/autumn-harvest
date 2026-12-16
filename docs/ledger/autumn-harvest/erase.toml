@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/erase.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/erase.rs`. See `docs/ledger/README.md`.
 
 ["db::collect_child_ids"]
 driver = "per_request"
@@ -32,7 +32,7 @@ tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/erase.md"
 
-["db::scrub_callback_pii"]
+["db::scrub_payload_copies"]
 driver = "per_request"
 backend = ["postgres"]
 kind = ["write"]
@@ -60,6 +60,13 @@ plan = "docs/ledger/plans/autumn-harvest/erase.md"
 driver = "per_request"
 backend = ["postgres"]
 kind = ["write"]
-tables = ["harvest_signals", "harvest_workflow_executions"]
+tables = ["harvest_signals", "harvest_workflow_executions", "harvest_write_ledger_keys"]
 measured = "docs/performance-signals-exec-index.md"
 plan = "docs/ledger/plans/autumn-harvest/erase.md"
+
+["db::scrub_task_rows"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"

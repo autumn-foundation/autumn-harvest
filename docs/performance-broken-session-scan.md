@@ -16,7 +16,7 @@ left both seeks with no index at all.
 
 A fleet outage leaves many sessions with dead hosts. The next timeout tick on
 a surviving worker finds all of them at once. The harness is
-`autumn-harvest/tests/integration/broken_session_scan_perf.rs`. It calls
+`crates/autumn-harvest/tests/integration/broken_session_scan_perf.rs`. It calls
 `enforce_broken_sessions` directly, the entry point `enforce_timeouts_once`
 calls, against Postgres 16 with `pg_stat_statements` preloaded.
 

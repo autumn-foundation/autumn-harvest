@@ -27,7 +27,7 @@ pub open spec fn spec_parts_allowed(changed: u8, allowed: u8) -> bool {
     changed & !allowed == 0
 }
 
-// mirror: autumn-harvest-agent/src/refine/policy.rs parts_allowed
+// mirror: crates/autumn-harvest-agent/src/refine/policy.rs parts_allowed
 pub fn parts_allowed(changed: u8, allowed: u8) -> (r: bool)
     ensures
         r == spec_parts_allowed(changed, allowed),
@@ -58,7 +58,7 @@ pub open spec fn spec_decide_adoption(
     }
 }
 
-// mirror: autumn-harvest-agent/src/refine/policy.rs decide_adoption
+// mirror: crates/autumn-harvest-agent/src/refine/policy.rs decide_adoption
 pub fn decide_adoption(allowed: u8, changed: u8, used_today: u32, cap: Option<u32>) -> (r:
     AdoptDecision)
     ensures
@@ -206,7 +206,7 @@ pub open spec fn spec_gate_timed_out(requested_ms: u64, now_ms: u64, timeout_ms:
     now_ms as int >= requested_ms as int + timeout_ms as int
 }
 
-// mirror: autumn-harvest-agent/src/refine/policy.rs gate_timed_out
+// mirror: crates/autumn-harvest-agent/src/refine/policy.rs gate_timed_out
 pub fn gate_timed_out(requested_ms: u64, now_ms: u64, timeout_ms: u64) -> (r: bool)
     ensures
         r == spec_gate_timed_out(requested_ms, now_ms, timeout_ms),

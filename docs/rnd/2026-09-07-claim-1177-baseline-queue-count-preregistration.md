@@ -116,7 +116,7 @@ verbatim.
 ## Containment
 
 Local, non-production Postgres 16 database (`prospect_assay6`), no
-migration added to `autumn-harvest/migrations/`, no crate code touched.
+migration added to `crates/autumn-harvest/migrations/`, no crate code touched.
 Apparatus archived under `docs/assays/apparatus/0006-...` per the standing
 convention; prototype does not merge.
 

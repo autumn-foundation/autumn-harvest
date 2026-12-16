@@ -121,7 +121,7 @@ that runs code gives `unknown` beside a visible saga too. An
   step registers `|_| async { Ok(()) }`. That is a choice, not a defect,
   which is why it is a note.
 
-The fixture `autumn-harvest-verify/tests/fixtures/saga_graph/` pins each
+The fixture `crates/autumn-harvest-verify/tests/fixtures/saga_graph/` pins each
 case: 36 workflows, with 8 `covered`, 8 `gap`, 17 `unknown` and 3 `no-saga`.
 
 ## 5. Where the analysis hits `unknown`, and why

@@ -1827,6 +1827,10 @@ async fn drive_one(
                 None,
             );
         }
+        // A paused session stays live. A resume lets a later tick drive it.
+        Ok(RunState::Paused) => {
+            note(blocked, exec, "paused".to_string(), None);
+        }
         Ok(RunState::Completed(output)) => {
             retire(blocked, live, exec);
             // The output holds the model's own answer, and this log reaches a

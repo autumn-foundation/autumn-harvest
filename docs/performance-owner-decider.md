@@ -117,7 +117,7 @@ What can close the gap, each as its own change:
 
 ## 3. The fence cost
 
-[`benches/decision_fence_bench.rs`](../autumn-harvest/benches/decision_fence_bench.rs)
+[`benches/decision_fence_bench.rs`](../crates/autumn-harvest/benches/decision_fence_bench.rs)
 times a model decision persist, as on the baseline page. One transaction
 holds the decision fence, two appends, one activity task enqueue and an
 execution update. The modes that this page reads:

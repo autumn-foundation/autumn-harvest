@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-plugin/src/preflight.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-plugin/src/preflight.rs`. See `docs/ledger/README.md`.
 
 ["load_schedules_from_shards"]
 driver = "setup"

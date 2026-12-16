@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/agent_store.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/agent_store.rs`. See `docs/ledger/README.md`.
 
 ["pg::count_agent_windows"]
 driver = "per_request"

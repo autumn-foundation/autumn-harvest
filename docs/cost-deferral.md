@@ -116,6 +116,28 @@ incident.
 
 ---
 
+## Pick a threshold from a real trace
+
+`autumn_harvest_cli::cost_tape` replays a trace of signal values and task
+arrivals through a real `CostHold`. It reports the cost that each threshold
+avoids, and each held task that `schedule_to_start` fails or that never runs.
+`sweep` tries a list of thresholds, and `best` picks the one that saves the
+most and loses no task.
+
+```rust,ignore
+use std::time::Duration;
+use autumn_harvest_cli::cost_tape::{CostTape, Task, best, periodic_samples, sweep};
+
+let hour = Duration::from_secs(3600);
+let samples = periodic_samples(hour, &yesterday_g_per_kwh);
+let tasks: Vec<Task> = arrivals.iter().map(|&at| Task::new(at, "train_model")).collect();
+let tape = CostTape::new(0.0, ["train_model"]).with_schedule_to_start(4 * hour);
+let reports = sweep(&tape, &[300.0, 350.0, 400.0, 450.0], &samples, &tasks)?;
+let pick = best(&reports);
+```
+
+---
+
 ## Limits
 
 - **`schedule_to_start` keeps running.** That timer is a start deadline. A
@@ -136,7 +158,12 @@ incident.
 - **The hold is per worker.** Each worker reads its own copy of the signal.
   Replicas that read one runtime-config key agree within
   `signal_refresh_secs`.
-- **Postgres only.** The `autumn-harvest-sqlite` backend does not use the
-  hold. On the plugin's `sqlite` feature, `cost_deferrable_activities` and
-  `WorkerConfig::with_cost_hold` fail the build and name the SQLite epic
-  (#2466), so a held type never runs unheld by accident.
+- **SQLite.** The `autumn-harvest-sqlite` runtime uses the hold too. Set it
+  with `SqliteRuntime::set_cost_hold`. On the plugin's `sqlite` feature,
+  `cost_deferrable_activities` and `WorkerConfig::with_cost_hold` feed it,
+  and the build checks the names as `try_build` does. Each claim scan reads
+  the signal once and skips a ready task of a held type. The task stays
+  `PENDING` and spends no attempt. Its start and close deadlines still
+  apply. The SQLite driver has no poll loop, so a held task wakes it at
+  the recheck time of the hold. One SQLite writer drains each file, so the
+  backlog cost of a held row is one skip in each claim of its run.

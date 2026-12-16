@@ -6,7 +6,7 @@ and explicitly named a second, unfixed call site carrying the identical
 shape: `scheduler::overdue_schedule_pass`, the scheduler tick's own periodic
 overdue-gauge sampler. That page's "Known limitations" section reads:
 
-> **`overdue_schedule_pass`** (`autumn-harvest/src/scheduler.rs`), the
+> **`overdue_schedule_pass`** (`crates/autumn-harvest/src/scheduler.rs`), the
 > scheduler tick's own periodic overdue-gauge sampler, has the identical
 > per-schedule-loop shape calling `schedule_running_basis` and
 > `resolve_effective_fire_at`. It is a background pass on a timer, not a
@@ -39,7 +39,7 @@ when several schedules share the same calendar. Up to three round trips per
 schedule row, on every sampler tick, forever.
 
 The harness is
-`autumn-harvest/tests/integration/scheduler_overdue_pass_perf.rs`, reusing
+`crates/autumn-harvest/tests/integration/scheduler_overdue_pass_perf.rs`, reusing
 the sibling investigation's exact fixture shape (500 schedules headline
 depth, 3 shared calendars referenced by every 10th schedule, `RUNNING`/
 `PAUSED` executions for every 4th schedule's workflow, pending-throttle rows
@@ -213,7 +213,7 @@ target with `pg_stat_statements` preloaded.
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16 (Ubuntu), default `shared_buffers` |
-| Harness | `autumn-harvest/tests/integration/scheduler_overdue_pass_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/scheduler_overdue_pass_perf.rs` |
 | Artifacts | `docs/perf-artifacts/schedule-overdue-pass/` (committed, this page's source) |
 
 ## Verification

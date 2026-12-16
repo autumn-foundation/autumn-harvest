@@ -66,8 +66,9 @@ runs none. `pin = []` turns off `job_workers`, so it also turns off
 - The SQLite backend always runs its driver. A role that turns off
   `harvest.worker`, `web` included, does not stop it, and Harvest logs a
   warning. Set `harvest.worker_enabled = true` to
-  remove the warning. The SQLite backend has no schedules, so it ignores
-  `harvest.scheduler_enabled`. See [`docs/sqlite-plugin.md`](../sqlite-plugin.md).
+  remove the warning. The SQLite driver honours
+  `harvest.scheduler_enabled`: with `false`, it fires no schedule and
+  upserts no code schedule. See [`docs/sqlite-plugin.md`](../sqlite-plugin.md).
 
 A split role needs a jobs backend that both process groups share, such as
 `postgres` or `redis`. Autumn refuses the boot otherwise. Set it once in the
@@ -418,6 +419,11 @@ serves no Harvest route, so it uses the Autumn probes `/live` and `/ready`.
 See [`kubernetes-probes.md`](kubernetes-probes.md).
 
 ## Upgrade note
+
+Harvest 0.12.0 needs `autumn-web` 0.12. Read
+[`autumn-web` 0.12](../upgrading/autumn-web-0.12.md) and the
+[0.12.0 upgrade guide](../upgrading/0.12.0.md) first. Process roles do not
+change in 0.12.0.
 
 Harvest 0.11.0 needs `autumn-web` 0.11, and Autumn places each Harvest
 runtime. Read [`autumn-web` 0.11](../upgrading/autumn-web-0.11.md) and the

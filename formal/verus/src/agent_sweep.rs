@@ -77,7 +77,7 @@ proof fn lemma_a_smaller_share_fits(cap: int, items: int, draws: int)
     ;
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs sweep_plan
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs sweep_plan
 pub fn sweep_plan(max_concurrent: u32, asked: u32, wide: u32) -> (r: SweepPlan)
     ensures
         r is TooManyConcurrent <==> asked > spec_cap(max_concurrent),

@@ -681,7 +681,7 @@ grep -ni temporal docs/benchmarks.md   # current tree: no matches
 # get_job_logs(run_id=35145054552, failed_only=true, return_content=true)
 # -> job "Test (ubuntu-latest)" contains:
 #    "thread 'benchmarks_docs::the_doc_names_no_competitor_engine' ...
-#     panicked at autumn-harvest/tests/integration/benchmarks_docs.rs:231:9:
+#     panicked at crates/autumn-harvest/tests/integration/benchmarks_docs.rs:231:9:
 #     docs/benchmarks.md names a competitor engine (temporal); ..."
 
 # Per-failure job logs, this window's 10 explicit failures:

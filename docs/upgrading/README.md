@@ -5,6 +5,7 @@ which versions can run side by side, and in which order to upgrade.
 
 Each release also has its own guide:
 
+- [0.11.0 to 0.12.0](0.12.0.md)
 - [0.10.0 to 0.11.0](0.11.0.md)
 - [0.9.0 to 0.10.0](0.10.0.md)
 - [0.8.0 to 0.9.0](0.9.0.md)
@@ -17,8 +18,25 @@ Some changes have their own guide:
 
 - [`chrono` to `jiff`](chrono-to-jiff.md): the date and time types of the
   public API ([ADR 0018](../adr/0018-jiff-date-and-time.md)).
-- [`autumn-web` 0.11](autumn-web-0.11.md): the minimum `autumn-web`
-  version, and Harvest runtimes as Autumn background tasks.
+- [`autumn-web` 0.12](autumn-web-0.12.md): the minimum `autumn-web`
+  version, and post-quantum key exchange on inbound TLS.
+- [`autumn-web` 0.11](autumn-web-0.11.md): the `autumn-web` 0.11 bump, and
+  Harvest runtimes as Autumn background tasks.
+- [Agent answer routes](agent-answer-routes.md): a generic signal route
+  refuses an agent answer, which moves to the answer route of its kind
+  (issue #2972). It ships in 0.12.0.
+- [Agent tool calls with an unknown outcome](agent-unknown-outcome.md): the
+  changes of phase 2 of issue #2972, such as `ErrorKind::Refused`. It ships
+  in 0.12.0.
+- [Compensation of agent writes](agent-compensation.md): the changes of
+  phase 3 of issue #2972, such as the undo source and the lift of the class
+  clamp. It ships in 0.12.0.
+- [Imported MCP tools and export hints](agent-mcp-import.md): the changes
+  of phase 4 of issue #2972, such as the manifest of imported tools and the
+  new fields of `WorkflowInfo`. It ships in 0.12.0.
+- [The write ledger of agent writes](agent-write-ledger.md): the changes
+  of phase 5 of issue #2972, such as the migration of the ledger tables
+  and the marker row that erasure writes. It ships in 0.12.0.
 
 Read [Lock-safe online migrations](online-migrations.md) before you write a
 migration.
@@ -201,6 +219,40 @@ These 0.11 behaviors need care during the roll.
   and an erase counts the stores. So upgrade every worker that hosts agent
   workflows or agent activities before a new agent run starts. See
   [0.11.0 §3](0.11.0.md#3-rolling-deploy-turn-on-new-features-after-the-roll).
+
+### Known limits for 0.11 and 0.12
+
+These 0.12 behaviors need care during the roll.
+
+- **Post-quantum-only inbound TLS (issue #2868).** `autumn-web` 0.11 does
+  not know `[server.tls] key_exchange`. Set it after the roll. See
+  [`autumn-web` 0.12](autumn-web-0.12.md#4-deploy-order).
+- **Batch claim (issue #2693).** A 0.12 worker takes up to 8 rows in one
+  claim, and a 0.11 worker takes one. So the new workers take a larger
+  share of a burst until the roll ends.
+- **Reserved signal names (issue #2972).** A 0.11 process accepts an agent
+  answer on a generic signal route. Move the clients to the answer routes
+  only after the roll.
+- **Agent features.** A 0.11 worker does not ask the patch
+  `agent_unattended_turn`. A 0.12 heartbeat tick or follow-up records it
+  with no opt-in, so a 0.11 worker that replays the run diverges. A 0.11
+  worker also does not register the new agent activities. So upgrade every
+  worker that hosts agent workflows or agent activities before a durable
+  agent runs on 0.12. See
+  [0.12.0 §3](0.12.0.md#3-rolling-deploy-turn-on-new-features-after-the-roll).
+- **Cron patterns (PR #2963).** Croner 5 refuses some patterns that croner
+  4 parsed. A 0.12 process stops firing a stored schedule with one. Fix
+  each such pattern before the roll. See
+  [0.12.0 §1.16](0.12.0.md#116-cron-patterns-parse-with-croner-5--behavior-change).
+- **Imported MCP tools (issues #3054 to #3067).** Phase 4 adds no patch
+  id. A 0.11 worker drops the entry digest of an imported call, so it runs
+  the call with no digest check. Register an imported tool in an `Enforce`
+  run only after the roll. See
+  [the drain](agent-mcp-import.md#drain-before-an-imported-tool-in-an-enforce-run).
+- **Write ledger (issues #3070 to #3077).** A 0.11 process writes no ledger
+  row, and its erasure does not destroy the digest key of a run. Turn the
+  ledger on after the roll. See
+  [the write ledger guide](agent-write-ledger.md#turn-it-on-after-the-roll).
 
 ## Rolling deploy order
 

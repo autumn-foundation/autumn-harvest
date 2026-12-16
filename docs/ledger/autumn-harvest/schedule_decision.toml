@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/schedule_decision.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/schedule_decision.rs`. See `docs/ledger/README.md`.
 
 ["purge_old_schedule_decisions"]
 driver = "per_tick"

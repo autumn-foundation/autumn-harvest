@@ -46,7 +46,7 @@ pub open spec fn spec_next_overlay_version(latest: Option<u64>) -> Option<u64> {
     }
 }
 
-// mirror: autumn-harvest/src/overlay_log.rs next_overlay_version
+// mirror: crates/autumn-harvest/src/overlay_log.rs next_overlay_version
 pub fn next_overlay_version(latest: Option<u64>) -> (r: Option<u64>)
     ensures
         r == spec_next_overlay_version(latest),
@@ -84,7 +84,7 @@ pub open spec fn spec_decide_activate(known: bool, expected: Option<u64>, actual
     }
 }
 
-// mirror: autumn-harvest/src/overlay_log.rs decide_activate
+// mirror: crates/autumn-harvest/src/overlay_log.rs decide_activate
 pub fn decide_activate(known: bool, expected: Option<u64>, actual: Option<u64>) -> (r:
     ActivateDecision)
     ensures
@@ -266,7 +266,7 @@ pub proof fn theorem_exactly_one_of_two_activates_wins(log: Log, first: u64, sec
 {
 }
 
-// mirror: autumn-harvest/src/overlay_log.rs logs_activation
+// mirror: crates/autumn-harvest/src/overlay_log.rs logs_activation
 pub fn logs_activation(actual: Option<u64>, version: u64) -> (r: bool)
     ensures
         r <==> actual != Some(version),
@@ -291,7 +291,7 @@ pub open spec fn spec_rollback_target(from: Option<u64>, to: u64) -> Option<Roll
     }
 }
 
-// mirror: autumn-harvest/src/overlay_log.rs rollback_target
+// mirror: crates/autumn-harvest/src/overlay_log.rs rollback_target
 pub fn rollback_target(from: Option<u64>, to: u64) -> (r: Option<RollbackPlan>)
     ensures
         r == spec_rollback_target(from, to),
@@ -321,7 +321,7 @@ pub open spec fn spec_decide_rollback(
     }
 }
 
-// mirror: autumn-harvest/src/overlay_log.rs decide_rollback
+// mirror: crates/autumn-harvest/src/overlay_log.rs decide_rollback
 pub fn decide_rollback(
     known: bool,
     expected: u64,
@@ -360,7 +360,7 @@ pub open spec fn spec_decide_guarded(
     }
 }
 
-// mirror: autumn-harvest/src/overlay_log.rs decide_guarded
+// mirror: crates/autumn-harvest/src/overlay_log.rs decide_guarded
 pub fn decide_guarded(
     known: bool,
     expected: Option<u64>,
@@ -689,7 +689,7 @@ pub open spec fn spec_decide_auto_move(
     }
 }
 
-// mirror: autumn-harvest/src/overlay_log.rs decide_auto_move
+// mirror: crates/autumn-harvest/src/overlay_log.rs decide_auto_move
 pub fn decide_auto_move(expected: Option<u64>, actual: Option<u64>, used: u64, cap: Option<u32>) -> (r:
     AutoMoveDecision)
     ensures

@@ -6,7 +6,7 @@
 //! cargo xtask ci coverage convert IN.json --root DIR --output OUT
 //! cargo xtask ci coverage merge [--root DIR] --output OUT IN...
 //! cargo xtask ci coverage summary IN --json OUT --markdown OUT [--baseline B]
-//! cargo xtask ci coverage ratchet --baseline B --summary S [--update]
+//! cargo xtask ci coverage ratchet --baseline B --summary S [--update] [--lcov L]
 //! cargo xtask ci coverage --self-test
 //! ```
 //!
@@ -16,6 +16,7 @@
 //! Python exception did.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use smop::prelude::*;
@@ -111,6 +112,22 @@ pub enum Step {
         #[arg(long)]
         partial: bool,
     },
+    /// Merge the LCOV files of every downloaded artifact, summarize them
+    /// against the baseline, and add the Markdown to the job summary.
+    ///
+    /// `TESTS_PASSED` other than `true` marks the summary partial: a failed
+    /// test job cuts coverage short, so the summary then shows no verdict.
+    Report {
+        /// The directory of the downloaded artifacts, one per subdirectory.
+        #[arg(long, default_value = "lcov")]
+        lcov_dir: String,
+        /// The directory to write the merged LCOV and the summaries to.
+        #[arg(long, default_value = "coverage-report")]
+        out_dir: String,
+        /// The committed baseline.
+        #[arg(long)]
+        baseline: String,
+    },
     /// Compare critical modules with their floors.
     Ratchet {
         /// The committed baseline.
@@ -122,6 +139,10 @@ pub enum Step {
         /// Raise each floor; never lower one.
         #[arg(long)]
         update: bool,
+        /// The merged LCOV of the run. A failed module then prints its
+        /// missed lines.
+        #[arg(long)]
+        lcov: Option<String>,
     },
 }
 
@@ -629,8 +650,53 @@ fn get_some<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>> {
 }
 
 /// The row of `path` in the summary, or `None` when it is falsy.
-fn summary_row<'a>(summary: &'a Value, path: &str) -> Result<Option<&'a Value>> {
-    Ok(get(summary.index("files")?, path)?.filter(|row| row.truthy()))
+///
+/// A `path` that ends in `/` names a directory module (issue #2833). Its row
+/// sums the counts of each file under it. A split of a critical file into a
+/// directory therefore keeps its floor.
+fn summary_row(summary: &Value, path: &str) -> Result<Option<Value>> {
+    let files = summary.index("files")?;
+    if !path.ends_with('/') {
+        return Ok(get(files, path)?.filter(|row| row.truthy()).cloned());
+    }
+    let mut counts = [0_usize; 4];
+    let mut found = false;
+    for (file, row) in files.items()? {
+        if !file.starts_with(path) || !row.truthy() {
+            continue;
+        }
+        found = true;
+        let keys = ["lines_hit", "lines_total", "branches_hit", "branches_total"];
+        for (count, key) in counts.iter_mut().zip(keys) {
+            *count += count_of(row.index(key)?)?;
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    let [lines_hit, lines_total, branches_hit, branches_total] = counts;
+    Ok(Some(Value::Object(vec![
+        ("lines_hit".to_string(), count_value(lines_hit)),
+        ("lines_total".to_string(), count_value(lines_total)),
+        (
+            "lines_pct".to_string(),
+            pct_value(pct(lines_hit, lines_total)),
+        ),
+        ("branches_hit".to_string(), count_value(branches_hit)),
+        ("branches_total".to_string(), count_value(branches_total)),
+        (
+            "branches_pct".to_string(),
+            pct_value(pct(branches_hit, branches_total)),
+        ),
+    ])))
+}
+
+/// A count of the summary as a `usize`.
+fn count_of(value: &Value) -> Result<usize> {
+    match value {
+        Value::Int(n) => usize::try_from(*n).map_err(|_| anyhow!("ValueError: count {n}")),
+        _ => bail!("TypeError: {} is not a count", value.py_str()),
+    }
 }
 
 /// Returns one message for each critical module below its floor.
@@ -642,16 +708,24 @@ fn summary_row<'a>(summary: &'a Value, path: &str) -> Result<Option<&'a Value>> 
 /// the gate in silence. A `null` floor is not recorded yet, so it passes. The
 /// guard forbids a `null` floor in the committed baseline.
 pub fn check(baseline: &Value, summary: &Value) -> Result<Vec<String>> {
+    Ok(check_modules(baseline, summary)?
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect())
+}
+
+/// The failures of [`check`], each with the baseline path that failed.
+fn check_modules(baseline: &Value, summary: &Value) -> Result<Vec<(String, String)>> {
     let mut found = Vec::new();
     for (path, floors) in baseline.index("modules")?.items()? {
         let global = baseline.index("tolerance")?;
         let tolerance = get(floors, "tolerance")?.unwrap_or(global);
         let Some(row) = summary_row(summary, path)? else {
-            found.push(format!("{path}: no coverage data"));
+            found.push((path.clone(), format!("{path}: no coverage data")));
             continue;
         };
         if !row.index("lines_total")?.truthy() {
-            found.push(format!("{path}: no coverage data"));
+            found.push((path.clone(), format!("{path}: no coverage data")));
             continue;
         }
         for kind in ["lines", "branches"] {
@@ -661,22 +735,83 @@ pub fn check(baseline: &Value, summary: &Value) -> Result<Vec<String>> {
                 continue;
             };
             if current.is_null() {
-                found.push(format!(
-                    "{path}: no branch data, but the {kind} floor is {}",
-                    floor.py_str()
+                found.push((
+                    path.clone(),
+                    format!(
+                        "{path}: no branch data, but the {kind} floor is {}",
+                        floor.py_str()
+                    ),
                 ));
             } else if current.number()? < pyjson::py_round(floor.number()? - tolerance.number()?, 2)
             {
-                found.push(format!(
-                    "{path}: {kind} coverage {}% is below the floor {}% minus the tolerance {}",
-                    current.py_str(),
-                    floor.py_str(),
-                    tolerance.py_str()
+                found.push((
+                    path.clone(),
+                    format!(
+                        "{path}: {kind} coverage {}% is below the floor {}% minus the tolerance {}",
+                        current.py_str(),
+                        floor.py_str(),
+                        tolerance.py_str()
+                    ),
                 ));
             }
         }
     }
     Ok(found)
+}
+
+/// The missed lines of each file under a baseline `path`, most missed first.
+///
+/// A `path` that ends in `/` takes each file under it, as [`summary_row`]
+/// does. One range spans the missed lines between two hit lines, so blank
+/// lines and comments do not split it. A failed nightly prints this report,
+/// so its log names the code that needs a test.
+pub fn missed_report(records: &Records, path: &str) -> String {
+    let mut rows: Vec<(usize, usize, &str, Vec<String>)> = Vec::new();
+    for (file, data) in records {
+        let under = if path.ends_with('/') {
+            file.starts_with(path)
+        } else {
+            file == path
+        };
+        if !under {
+            continue;
+        }
+        let mut ranges = Vec::new();
+        let mut run: Option<(i64, i64)> = None;
+        for (number, hits) in &data.lines {
+            if *hits > 0 {
+                ranges.extend(run.take().map(line_range));
+            } else {
+                run = Some(run.map_or((*number, *number), |(first, _)| (first, *number)));
+            }
+        }
+        ranges.extend(run.map(line_range));
+        let missed = data.lines.values().filter(|h| **h <= 0).count();
+        if missed > 0 {
+            rows.push((missed, data.lines.len(), file, ranges));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2)));
+    let mut out = vec![format!("Missed lines under {path}, most missed first:")];
+    if rows.is_empty() {
+        out.push("  none".to_string());
+    }
+    for (missed, total, file, ranges) in rows {
+        out.push(format!(
+            "  {file}: {missed} of {total} lines missed: {}",
+            ranges.join(", ")
+        ));
+    }
+    out.join("\n") + "\n"
+}
+
+/// A run of lines as `a-b`, or `a` for one line.
+fn line_range((first, last): (i64, i64)) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}-{last}")
+    }
 }
 
 /// Rounds a percentage down to two places.
@@ -707,7 +842,7 @@ pub fn raised(baseline: &Value, summary: &Value) -> Result<(Value, bool)> {
     for (path, floors) in modules.items_mut()? {
         let row = summary_row(summary, path)?;
         for kind in ["lines", "branches"] {
-            let current = match row {
+            let current = match &row {
                 Some(row) => get_some(row, &format!("{kind}_pct"))?,
                 None => None,
             };
@@ -744,7 +879,8 @@ fn fmt_value(value: Option<&Value>) -> Result<String> {
 /// The crate of a source path: the part before `/src/`, or its first part.
 fn crate_of(path: &str) -> &str {
     if path.contains("/src/") {
-        path.split("/src/").next().unwrap_or(path)
+        let dir = path.split("/src/").next().unwrap_or(path);
+        dir.strip_prefix("crates/").unwrap_or(dir)
     } else if path.starts_with("src/") {
         "."
     } else {
@@ -834,7 +970,7 @@ pub fn ratchet_markdown(
     for (path, floors) in modules {
         let row = summary_row(summary, path)?;
         let current = |kind: &str| -> Result<String> {
-            match row {
+            match &row {
                 Some(row) => fmt_value(get(row, kind)?),
                 None => Ok("n/a".to_string()),
             }
@@ -940,10 +1076,16 @@ fn run_step(step: Step) -> Result<ExitCode> {
             }
             write_text(&markdown, &text)?;
         }
+        Step::Report {
+            lcov_dir,
+            out_dir,
+            baseline,
+        } => report(&lcov_dir, &out_dir, baseline)?,
         Step::Ratchet {
             baseline: baseline_path,
             summary,
             update,
+            lcov,
         } => {
             let baseline = read_json(&baseline_path)?;
             let summary = read_json(&summary)?;
@@ -953,9 +1095,17 @@ fn run_step(step: Step) -> Result<ExitCode> {
                 println!("updated {baseline_path}");
                 return Ok(ExitCode::SUCCESS);
             }
-            let found = check(&baseline, &summary)?;
-            for message in &found {
+            let found = check_modules(&baseline, &summary)?;
+            for (_, message) in &found {
                 println!("FAIL: {message}");
+            }
+            if let Some(lcov) = lcov.filter(|_| !found.is_empty()) {
+                let records = parse_lcov(&read_text(&lcov)?, "")?;
+                let mut paths: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+                paths.dedup();
+                for path in paths {
+                    print!("{}", missed_report(&records, path));
+                }
             }
             if found.is_empty() {
                 println!("No critical module is below its floor.");
@@ -964,6 +1114,63 @@ fn run_step(step: Step) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The LCOV files one level under `dir`, in sorted order.
+pub fn artifact_lcovs(dir: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    let Ok(artifacts) = std::fs::read_dir(dir) else {
+        return Ok(files);
+    };
+    for artifact in artifacts {
+        let artifact = artifact?.path();
+        if !artifact.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(&artifact)? {
+            let file = file?.path();
+            if file.is_file() && file.extension().is_some_and(|e| e == "lcov") {
+                files.push(file.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn report(lcov_dir: &str, out_dir: &str, baseline: String) -> Result<()> {
+    let inputs = artifact_lcovs(Path::new(lcov_dir))?;
+    ensure!(
+        !inputs.is_empty(),
+        "no coverage-lcov-* artifact holds an LCOV file"
+    );
+    let partial = env::var_or("TESTS_PASSED", String::new())? != "true";
+    std::fs::create_dir_all(out_dir)?;
+    let lcov = format!("{out_dir}/coverage.lcov");
+    let markdown = format!("{out_dir}/summary.md");
+    run_step(Step::Merge {
+        root: String::new(),
+        output: lcov.clone(),
+        inputs,
+    })?;
+    run_step(Step::Summary {
+        input: lcov,
+        json: format!("{out_dir}/summary.json"),
+        markdown: markdown.clone(),
+        baseline: Some(baseline),
+        partial,
+    })?;
+    if let Some(summary) = env::var_opt::<PathBuf>("GITHUB_STEP_SUMMARY")? {
+        use std::io::Write as _;
+        let text = read_text(&markdown)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&summary)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .with_context(|| format!("writing {}", summary.display()))?;
+    }
+    Ok(())
 }
 
 /// Runs `cargo xtask ci coverage`.
@@ -982,7 +1189,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
         }
         (false, None) => {
             eprintln!(
-                "error: the following arguments are required: <convert|merge|summary|ratchet>"
+                "error: the following arguments are required: <convert|merge|summary|report|ratchet>"
             );
             return Ok(ExitCode::from(2));
         }
@@ -1047,7 +1254,10 @@ mod tests {
 
     #[test]
     fn crate_of_reads_the_source_layout() {
-        assert_eq!(crate_of("autumn-harvest/src/queue.rs"), "autumn-harvest");
+        assert_eq!(
+            crate_of("crates/autumn-harvest/src/queue.rs"),
+            "autumn-harvest"
+        );
         assert_eq!(crate_of("src/lib.rs"), ".");
         assert_eq!(crate_of("tests/a.rs"), "tests");
     }

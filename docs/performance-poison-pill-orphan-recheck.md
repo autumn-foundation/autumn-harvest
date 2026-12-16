@@ -42,7 +42,7 @@ orphans 200 tasks re-asks the identical "is this worker still dead"
 question 200 times.
 
 The harness is
-`autumn-harvest/tests/integration/poison_pill_reclaim_perf.rs`, calling
+`crates/autumn-harvest/tests/integration/poison_pill_reclaim_perf.rs`, calling
 `reclaim_orphaned_tasks` directly (the one real public entry point every
 worker's periodic timeout tick calls) against a real Postgres 16 with
 `pg_stat_statements` preloaded. It sweeps three fixture sizes (n=60/300/
@@ -321,7 +321,7 @@ the correctness test, but the `#[ignore]`d evidence-capture test needs a
 target with `pg_stat_statements` preloaded.
 
 To reproduce the "before" half, temporarily revert
-`autumn-harvest/src/poison_pill.rs`'s `requeue_orphan_stmt` addition and
+`crates/autumn-harvest/src/poison_pill.rs`'s `requeue_orphan_stmt` addition and
 the `requeue_orphan` body to the commit before this page's fix (the RED
 commit checks out cleanly against the pre-fix code, since it adds only
 the harness).
@@ -332,7 +332,7 @@ the harness).
 |:--|:--|
 | Machine | linux / shared vCPU (wall-clock inadmissible; see below) |
 | Postgres | 16 (Ubuntu), default `shared_buffers` |
-| Harness | `autumn-harvest/tests/integration/poison_pill_reclaim_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/poison_pill_reclaim_perf.rs` |
 | Artifacts | `docs/perf-artifacts/poison-pill-orphan-recheck/` (committed, this page's source) |
 
 **Wall-clock is not evidence on this page.** This machine is a shared

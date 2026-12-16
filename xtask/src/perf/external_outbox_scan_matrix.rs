@@ -184,7 +184,7 @@ WHERE event_type = 'ExternalSignalRequested'
 
 /// The migration that the schema bundle includes and each scenario undoes.
 const OUTBOX_MIGRATION_DOWN: &str =
-    "autumn-harvest/migrations/20260911213344_harvest_external_outbox_scan_indexes/down.sql";
+    "crates/autumn-harvest/migrations/20260911213344_harvest_external_outbox_scan_indexes/down.sql";
 
 /// Returns the lifetime request history fixture with `h` resolved requests.
 ///
@@ -532,7 +532,7 @@ fn run_in(ctx: &Ctx) -> Result<ExitCode> {
 
     fs::write_string(
         matrix.work.join("schema.sql"),
-        schema_sql(&ctx.path("autumn-harvest/migrations"))?,
+        schema_sql(&ctx.path("crates/autumn-harvest/migrations"))?,
     )?;
     for (name, text) in [
         ("fixture.sql", FIXTURE_SQL),

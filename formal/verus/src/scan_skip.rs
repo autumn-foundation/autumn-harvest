@@ -97,7 +97,7 @@ proof fn lemma_a_dead_link_keeps_the_links(next: Seq<usize>, dead: Set<int>, i: 
     }
 }
 
-// mirror: autumn-harvest/src/activity_scan_index.rs first_live
+// mirror: crates/autumn-harvest/src/activity_scan_index.rs first_live
 pub fn first_live(
     next: &mut [usize],
     from: usize,

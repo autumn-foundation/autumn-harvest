@@ -1,0 +1,15 @@
+# Ledger profiles for `crates/autumn-harvest/src/backup_verify/probes/mod.rs`. See `docs/ledger/README.md`.
+
+["connect_read_only"]
+driver = "setup"
+backend = ["postgres"]
+kind = []
+tables = []
+measured = "unmeasured"
+
+["probe"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"

@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/activity_timeout.rs`. See `docs/ledger/README.md`.
+
+["owning_execution_is_paused"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["task_state_and_deadline_for_update"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

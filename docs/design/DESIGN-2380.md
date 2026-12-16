@@ -12,7 +12,7 @@ cost before it starts.
 
 ## Decision
 
-`autumn-harvest-agent/src/refine/run.rs` holds the workflow
+`crates/autumn-harvest-agent/src/refine/run.rs` holds the workflow
 `agent_refine`. It needs the `eval` feature, because each probe is an
 evaluation.
 
@@ -231,5 +231,5 @@ guard.
 
 ## Tests
 
-`autumn-harvest-agent/tests/refine_run.rs` covers each criterion on
+`crates/autumn-harvest-agent/tests/refine_run.rs` covers each criterion on
 SQLite. `refine/ledger.rs` unit tests and proptests cover the kernel.

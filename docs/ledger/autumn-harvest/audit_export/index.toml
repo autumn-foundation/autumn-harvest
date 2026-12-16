@@ -1,0 +1,56 @@
+# Ledger profiles for `crates/autumn-harvest/src/audit_export/index.rs`. See `docs/ledger/README.md`.
+
+["audit_table_schema"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["build_unexported_index"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["connect_index_builder"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["database_identity"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["ensure_unexported_index"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["repair_and_build_unexported_index"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["ddl"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+
+["unexported_index_valid"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"

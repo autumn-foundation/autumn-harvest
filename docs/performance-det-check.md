@@ -28,7 +28,7 @@ scanned input*. The edit is a ~30-line diff inside one function, against a
 `src/` tree of many thousands of lines across dozens of files, so the effect
 on the measured workload's *content* is negligible -- but for full rigor
 this note also reports a second, **byte-identical-input** measurement
-against `autumn-harvest-plugin/src` (91,500 lines, 31 files, untouched by
+against `crates/autumn-harvest-plugin/src` (91,500 lines, 31 files, untouched by
 this change in either direction) as a zero-confound corroboration. Both
 clear the floor independently; see "## Measurement" below.
 
@@ -42,7 +42,7 @@ valgrind --tool=callgrind --branch-sim=no --cache-sim=no --callgrind-out-file=cg
 callgrind_annotate --threshold=98 cg.out
 ```
 
-Baseline (unmodified `HEAD`), self-scan of `autumn-harvest/src`:
+Baseline (unmodified `HEAD`), self-scan of `crates/autumn-harvest/src`:
 
 ```
 574,272,164 (100.0%)  PROGRAM TOTALS
@@ -121,7 +121,7 @@ reduction was expected.
 
 ## Change
 
-`autumn-harvest/src/det_check.rs`: `strip_unparseable_content` inlines the
+`crates/autumn-harvest/src/det_check.rs`: `strip_unparseable_content` inlines the
 comment-boundary check directly into its own character-classification loop
 instead of calling `strip_line_comment` first:
 
@@ -184,7 +184,7 @@ declaration, differing only by this one-file diff (`det_check.rs`), same
 `valgrind --tool=callgrind --branch-sim=no --cache-sim=no` and
 `valgrind --tool=dhat` invocations, same session.
 
-### Primary workload: self-scan of `autumn-harvest/src`
+### Primary workload: self-scan of `crates/autumn-harvest/src`
 
 | | Instructions (Ir) |
 |---|---|
@@ -262,10 +262,10 @@ not by any behavioral change. The corroborating clean-workload measurement
 below shows this count is **byte-identical** (21,533 = 21,533) when the
 scanned files are held constant across both binaries.
 
-### Corroborating workload: `autumn-harvest-plugin/src` (byte-identical input)
+### Corroborating workload: `crates/autumn-harvest-plugin/src` (byte-identical input)
 
 Same two binaries (`before`/`after`), re-run with
-`DET_CHECK_PROFILE_DIR=autumn-harvest-plugin/src` -- 91,500 lines across 31
+`DET_CHECK_PROFILE_DIR=crates/autumn-harvest-plugin/src` -- 91,500 lines across 31
 files, untouched by this diff in either direction, so the input bytes are
 provably identical between the two runs.
 
@@ -335,7 +335,7 @@ valgrind --tool=callgrind --branch-sim=no --cache-sim=no --callgrind-out-file=cg
 callgrind_annotate --threshold=98 cg.out | head -30
 
 # Instruction count (clean, byte-identical-input corroborating workload):
-DET_CHECK_PROFILE_DIR=autumn-harvest-plugin/src \
+DET_CHECK_PROFILE_DIR=crates/autumn-harvest-plugin/src \
   valgrind --tool=callgrind --branch-sim=no --cache-sim=no --callgrind-out-file=cg_plugin.out "$BIN"
 callgrind_annotate --threshold=98 cg_plugin.out | head -10
 

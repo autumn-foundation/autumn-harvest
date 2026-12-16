@@ -47,7 +47,7 @@ proof fn lemma_common(a: Seq<u8>, b: Seq<u8>)
     }
 }
 
-// mirror: autumn-harvest-agent/src/eval/anon.rs shared_digits
+// mirror: crates/autumn-harvest-agent/src/eval/anon.rs shared_digits
 pub fn shared_digits(a: &[u8], b: &[u8]) -> (r: usize)
     ensures
         r == common(a@, b@),
@@ -89,7 +89,7 @@ pub open spec fn safe(shared: Seq<usize>, cap: int, r: int) -> bool {
     forall|i: int| 0 <= i < shared.len() && shared[i] < cap ==> shared[i] < r
 }
 
-// mirror: autumn-harvest-agent/src/eval/anon.rs id_width
+// mirror: crates/autumn-harvest-agent/src/eval/anon.rs id_width
 pub fn id_width(shared: &[usize], floor: usize, cap: usize) -> (r: usize)
     requires
         floor <= cap,

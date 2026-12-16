@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/resolve.rs`. See `docs/ledger/README.md`.
+
+["residence_chain"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["shard_of_held_row"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"

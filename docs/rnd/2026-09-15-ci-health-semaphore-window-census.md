@@ -117,7 +117,7 @@ fixes the id's first two bytes to the `ShardId::UNENCODED` sentinel, so a
 ~1-in-256 draw for the `after` argument collapses a fresh candidate's odds
 of sorting higher, and 50 tries is not a safe bound for that case — and
 fixes it by raising `start_after`'s retry bound to 20,000
-(`autumn-harvest-sqlite/tests/integration/fleet_fault_isolation.rs:129`,
+(`crates/autumn-harvest-sqlite/tests/integration/fleet_fault_isolation.rs:129`,
 confirmed already at `20_000i64` on `trunk-dev`), verified there with 20
 consecutive full-suite runs at 0 failures. This run is simply the last
 live occurrence of that already-fixed flake, on the same PR that fixed it,
@@ -298,7 +298,7 @@ git show origin/trunk-dev:Cargo.lock | grep -A2 '^name = "rustls"$'
 
 # Item 3's already-fixed check:
 git show -s --format="%H %cI %s" c65286713cc8cf8d0d2a55fa72151821e64a4709
-sed -n '108,136p' autumn-harvest-sqlite/tests/integration/fleet_fault_isolation.rs
+sed -n '108,136p' crates/autumn-harvest-sqlite/tests/integration/fleet_fault_isolation.rs
 # confirms start_after's retry bound is 20_000i64 on trunk-dev, matching
 # c652867's own commit message ("Fix a real, provable flake in
 # start_after's 50-try bound").

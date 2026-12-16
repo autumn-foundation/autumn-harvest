@@ -34,7 +34,7 @@ pub open spec fn bits_below(a: i64, b: i64) -> bool {
     }
 }
 
-// mirror: autumn-harvest-agent/src/score.rs key_of_bits
+// mirror: crates/autumn-harvest-agent/src/score.rs key_of_bits
 pub fn key_of_bits(bits: i64) -> (r: i64)
     ensures
         r == key(bits),
@@ -90,7 +90,7 @@ pub open spec fn covers(w: (u32, i64), e: (u32, Option<i64>)) -> bool {
     }
 }
 
-// mirror: autumn-harvest-agent/src/score.rs pick
+// mirror: crates/autumn-harvest-agent/src/score.rs pick
 pub fn pick(best: Option<(u32, i64)>, next: (u32, Option<i64>)) -> (r: Option<(u32, i64)>)
     ensures
         r == spec_pick(best, next),
@@ -110,7 +110,7 @@ pub fn pick(best: Option<(u32, i64)>, next: (u32, Option<i64>)) -> (r: Option<(u
     }
 }
 
-// mirror: autumn-harvest-agent/src/score.rs best_draw
+// mirror: crates/autumn-harvest-agent/src/score.rs best_draw
 pub fn best_draw(draws: &[(u32, Option<i64>)]) -> (r: Option<(u32, i64)>)
     ensures
         r == chosen(draws@),

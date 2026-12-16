@@ -241,7 +241,7 @@ out-of-scope call to `dispatched_activity_names` -- and its self-cost,
 
 ## Change
 
-`autumn-harvest-plugin/src/dag_graph.rs`:
+`crates/autumn-harvest-plugin/src/dag_graph.rs`:
 
 * `latest_scheduled` gains a third parameter, `dispatched: &BTreeSet<&str>`,
   and no longer computes it internally:
@@ -469,7 +469,7 @@ change: each call already computed the identical set from the identical
 
 ### Change
 
-`autumn-harvest-plugin/src/dag_retry.rs`:
+`crates/autumn-harvest-plugin/src/dag_retry.rs`:
 
 * `node_outcome` gains a `dispatched: &BTreeSet<&str>` parameter and no
   longer computes it internally.
@@ -483,7 +483,7 @@ change: each call already computed the identical set from the identical
   it is a free consequence of updating the call site for the signature
   change, not a separately profiled fix.
 
-`autumn-harvest-plugin/src/dag_graph.rs`:
+`crates/autumn-harvest-plugin/src/dag_graph.rs`:
 
 * `gate_status`, `task_reach`, and `resolved_upstream_status` each gain a
   `dispatched: &BTreeSet<&str>` parameter, threaded through their existing
@@ -570,7 +570,7 @@ site the first one deliberately left alone.
 * No other crate in the workspace references `node_outcome` or
   `dispatched_activity_names` (confirmed by grep across
   `autumn-harvest-cli`, `autumn-harvest-sqlite`, and `examples/`), and no
-  other bench in `autumn-harvest-plugin/benches` calls either function --
+  other bench in `crates/autumn-harvest-plugin/benches` calls either function --
   this change's blast radius is exactly the two files touched.
 
 ### Reproduce

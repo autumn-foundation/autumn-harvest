@@ -62,7 +62,7 @@ That is 30 times fewer calls. At 1M executions the buffer touches per worker
 per hour go from about 1.37 billion to about 46 million.
 
 `gauge_samplers_wait_for_the_gauge_interval_not_the_poll_interval`
-in `autumn-harvest/src/worker.rs` proves the new cadence. It counts real
+in `crates/autumn-harvest/src/worker.rs` proves the new cadence. It counts real
 loopback connections. With a 50 ms poll interval, both samplers open no
 connection for 15 s, then open one. The test fails when the samplers use
 `poll_interval`.

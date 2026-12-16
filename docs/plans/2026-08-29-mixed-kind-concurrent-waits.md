@@ -4,7 +4,7 @@ Design plan produced ahead of a red/green/refactor TDD implementation.
 
 ## 1. Problem restated
 
-`handle_suspended_workflow` in `autumn-harvest/src/worker.rs` dispatches a
+`handle_suspended_workflow` in `crates/autumn-harvest/src/worker.rs` dispatches a
 suspension batch by pattern-matching a **closed set of homogeneous shapes**:
 
 | Predicate / extractor | Shape |

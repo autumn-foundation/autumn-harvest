@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/verify.rs`. See `docs/ledger/README.md`.
+
+["read_legal_hold_set_at"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["verify_target_copy"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_events", "harvest_shard_migrations"]
+measured = "docs/performance-history-fingerprint.md"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"

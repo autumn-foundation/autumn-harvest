@@ -6,6 +6,7 @@ use smop::prelude::*;
 
 pub mod build_typescript_client;
 pub mod clean_room_getting_started;
+pub mod clean_room_upgrade;
 pub mod flake_rerun;
 pub mod formal_traces;
 pub mod fuzz_smoke;
@@ -31,6 +32,8 @@ pub enum Command {
     RunMixedVersionSmoke(run_mixed_version_smoke::Args),
     /// Port of `scripts/clean-room-getting-started.sh`.
     CleanRoomGettingStarted(clean_room_getting_started::Args),
+    /// Clean-room run of the upgrade journey from an older release tag.
+    CleanRoomUpgrade(clean_room_upgrade::Args),
     /// Port of `scripts/formal_traces.py`.
     FormalTraces(formal_traces::Args),
     /// Port of `fuzz/smoke.sh`.
@@ -47,6 +50,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::RunStandaloneChapter(args) => run_standalone_chapter::run(args),
         Command::RunMixedVersionSmoke(args) => run_mixed_version_smoke::run(args),
         Command::CleanRoomGettingStarted(args) => clean_room_getting_started::run(args),
+        Command::CleanRoomUpgrade(args) => clean_room_upgrade::run(args),
         Command::FormalTraces(args) => formal_traces::run(args),
         Command::FuzzSmoke(args) => fuzz_smoke::run(args),
     }

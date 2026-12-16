@@ -18,7 +18,7 @@ The execution follows a 4-step cycle:
 
 ## Core Components
 
-### 1. WorkflowContext (`context.rs`)
+### 1. WorkflowContext (`context/`)
 
 Passed to every workflow function. Behavior changes based on mode:
 
@@ -37,7 +37,7 @@ it returns or blocks on Harvest futures (issue #1797). Returns one of:
 - `TaskFailed { error }` — handler waited on a foreign future past the deadlock timeout; the task is retried
 - `ContinuedAsNew { input, new_workflow_type }` — handler called `continue_as_new`; the worker starts a fresh execution of the same workflow id with `input`; `new_workflow_type` names the successor type, or `None` keeps it
 
-### 3. HistoryMatcher (`replay.rs`)
+### 3. HistoryMatcher (`replay/`)
 
 Walks through recorded `WorkflowEvent`s during replay:
 
@@ -61,13 +61,13 @@ Walks through recorded `WorkflowEvent`s during replay:
   - `max_concurrent_activities` for activity tasks
 - Separate connection pools with shared ceiling
 
-### 5. Task Queue & Notifications (`queue.rs`, `notify.rs`)
+### 5. Task Queue & Notifications (`queue/`, `notify.rs`)
 
 - Postgres-backed queue with `SKIP LOCKED`
 - `LISTEN/NOTIFY` for low-latency dispatch (no polling backoff needed)
 - Dead letter queue for exhausted retries
 
-### 6. DAG Scheduler (`scheduler.rs`)
+### 6. DAG Scheduler (`scheduler/`)
 
 - Declare DAGs of activities with trigger rules
 - Cron/interval scheduling via `croner` crate
@@ -96,7 +96,7 @@ WorkflowCompleted { output }
 WorkflowFailed { error }
 ```
 
-## WorkflowCommand Types (`context.rs`)
+## WorkflowCommand Types (`context/command.rs`)
 
 Commands emitted during live (non-replay) execution:
 
@@ -122,7 +122,7 @@ With the `testing` feature:
 
 - Integration tests use `testcontainers` for ephemeral Postgres
 - `HistoryMatcher` enables deterministic replay verification
-- Example: `autumn-harvest/tests/integration/integration_e2e.rs`
+- Example: `crates/autumn-harvest/tests/integration/integration_e2e.rs`
 
 ## Crate Metrics
 

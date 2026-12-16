@@ -128,7 +128,7 @@ than cells.
 
 ## Proof
 
-`autumn-harvest/tests/integration/tenant_cell_isolation_tests.rs` runs one
+`crates/autumn-harvest/tests/integration/tenant_cell_isolation_tests.rs` runs one
 flood in two layouts. Tenant A starts 100 workflows. Each holds one of two
 activity slots for 250 ms. Tenant B starts five probes after A has a
 backlog of 60 tasks.
@@ -213,7 +213,7 @@ scope inside the engine.
 
 ### Proof
 
-`autumn-harvest-plugin/tests/tenant_binding_integration.rs`:
+`crates/autumn-harvest-plugin/tests/tenant_binding_integration.rs`:
 
 - `tenant_a_credential_cannot_reach_tenant_b_by_setting_the_header` is the
   red test. Before the fix, a tenant-A token read a tenant-B run with `200`.
@@ -225,5 +225,5 @@ scope inside the engine.
   the guard, `terminate_existing` from tenant A got `201` and cancelled
   tenant B's run.
 
-`autumn-harvest/tests/integration/retention_overrides_tests.rs` proves the
+`crates/autumn-harvest/tests/integration/retention_overrides_tests.rs` proves the
 per-tenant override and its precedence.

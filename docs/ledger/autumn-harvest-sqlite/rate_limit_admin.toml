@@ -1,0 +1,36 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/rate_limit_admin.rs`. See `docs/ledger/README.md`.
+
+["clear_override"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+
+["list_buckets"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_rate_limit_buckets", "harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["set_baseline"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_rate_limit_buckets", "harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["set_override"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+
+["wake_waiting"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"

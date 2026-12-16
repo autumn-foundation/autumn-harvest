@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/resume.rs`. See `docs/ledger/README.md`.
+
+["claim_stalled_cutover"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_shard_migrations"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["resume_incomplete_migrations"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_migrations"]
+measured = "unmeasured"

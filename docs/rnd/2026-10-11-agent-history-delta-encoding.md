@@ -11,7 +11,7 @@ log?
 
 ## Method
 
-`autumn-harvest-agent/tests/history_delta_measure.rs` builds a 40-turn loop
+`crates/autumn-harvest-agent/tests/history_delta_measure.rs` builds a 40-turn loop
 from the real `ModelTurnRequest` and `ModelTurn` types. Each turn has one
 model call and one tool call. A tool result is 220 words. The test measures
 five stored forms with two kinds of filler text:

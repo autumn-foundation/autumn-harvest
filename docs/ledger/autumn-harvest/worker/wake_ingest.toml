@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/wake_ingest.rs`. See `docs/ledger/README.md`.
+
+["ingest_due_timers_and_signals"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_timers"]
+measured = "docs/performance-timer-pending-exec-lookup.md"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

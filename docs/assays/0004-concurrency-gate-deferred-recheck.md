@@ -238,5 +238,5 @@ grep "Buffers: shared hit=13" results/idle_256-*.explain.txt
 and the `driver.sql` session script are archived alongside `run_assay.sh` in
 this directory, along with the full `results/*.txt` / `results/*.explain.txt`
 output this report's tables are drawn from. No migration was added to
-`autumn-harvest/migrations/`; no crate code changed. The prototype does not
+`crates/autumn-harvest/migrations/`; no crate code changed. The prototype does not
 merge.

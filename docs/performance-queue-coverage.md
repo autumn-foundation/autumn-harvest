@@ -20,7 +20,7 @@ endpoint. This page measures and fixes it.
 A large multi-tenant deployment is exactly the shape that stresses this
 function: many independently-named queues (one, or a few, per tenant) and a
 large worker fleet where each worker polls only a handful of them. The
-harness, `autumn-harvest-plugin/benches/queue_coverage_profile.rs`, calls
+harness, `crates/autumn-harvest-plugin/benches/queue_coverage_profile.rs`, calls
 `partition_uncovered_and_paused` directly (the real function, not a
 reimplementation) with:
 
@@ -81,7 +81,7 @@ replace repeated linear scans with one upfront index.
 
 ## 🔧 Change
 
-`autumn-harvest-plugin/src/queue_coverage.rs`:
+`crates/autumn-harvest-plugin/src/queue_coverage.rs`:
 
 - Factored `worker_is_live_and_assigned(worker, shard_id)` out of
   `worker_covers_queue` (same logic, just the queue-independent half split

@@ -1,0 +1,93 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/backfill.rs`. See `docs/ledger/README.md`.
+
+["count_existing_in_window"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["query_running_count"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["release_backfill_budget_slot"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["reserve_backfill_budget_slot"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["rollback_manual_trigger_budget"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["schedule_backfill_inner"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["transition_backfill_exhausted_if_reached"]
+driver = "per_request"
+backend = ["postgres"]
+kind = []
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["write_backfill_log"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_backfill_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["clear_stale_max_runs_exhaustion_stmt!"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+
+["rearm_backfill_next_run_stmt!"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+
+["reserve_backfill_budget_slot_stmt!"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+
+["transition_backfill_exhausted_stmt!"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"

@@ -15,7 +15,7 @@ The limit is opt-in. Without configuration, no activity type is limited and
 the worker behaves as before.
 
 A runnable demo is in
-[`autumn-harvest/examples/adaptive_concurrency_limit.rs`](../../autumn-harvest/examples/adaptive_concurrency_limit.rs).
+[`crates/autumn-harvest/examples/adaptive_concurrency_limit.rs`](../../crates/autumn-harvest/examples/adaptive_concurrency_limit.rs).
 It drives the real limiter against a simulated dependency and prints the cap:
 
 ```sh
@@ -183,6 +183,10 @@ harvest_activity_concurrency_in_flight >= harvest_activity_concurrency_limit
 )
 / max by (activity, instance) (harvest_activity_latency_baseline_seconds)
 ```
+
+To see how a policy follows a change of dependency capacity before it
+ships, replay a capacity timeline with `limit_tape`. See
+[Policy tapes](../dag-and-retry-analyses.md#limit-tape-limit_tape).
 
 ## Troubleshooting
 

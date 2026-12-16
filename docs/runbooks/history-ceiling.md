@@ -25,8 +25,10 @@ for a run that the worker still decides. Raise the worker cap too, or use the
 scanner ceiling only below it.
 
 The SQLite backend enforces the two hard caps with the same defaults (issue
-#2023). It has no DLQ, so the run fails with the reason in its
-`WorkflowFailed` event. Set its caps with
+#2023). The run fails with the reason in its `WorkflowFailed` event, and
+the same transaction writes its dead letter, as on Postgres. The runtime
+lists, replays, discards and redrives the dead letters. The plugin dead
+letter routes still answer `501` (#2949). Set its caps with
 `SqliteRuntime::set_history_event_hard_cap` and `set_history_byte_hard_cap`.
 
 ---
@@ -199,5 +201,6 @@ that are making normal progress but happen to be polled between
 ## See also
 
 - `docs/runbooks/harvest-alerts.md` — alert pack reference
-- `autumn-harvest/src/context.rs` — `should_continue_as_new`, `continue_as_new`
-- `autumn-harvest/src/builder.rs` — `max_workflow_history_events`, `history_continue_as_new_threshold`
+- `crates/autumn-harvest/src/context/workflow/history.rs` — `should_continue_as_new`
+- `crates/autumn-harvest/src/context/workflow/continue_as_new.rs` — `continue_as_new`
+- `crates/autumn-harvest/src/builder/limits.rs` — `max_workflow_history_events`, `history_continue_as_new_threshold`

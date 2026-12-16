@@ -23,7 +23,7 @@
 # runs the self-test of `cargo xtask ci coverage` on each PR. A floor-raise PR can start
 # a run by hand.
 #
-# `autumn-harvest/tests/integration/coverage_nightly_wiring.rs` guards this
+# `crates/autumn-harvest/tests/integration/coverage_nightly_wiring.rs` guards this
 # file. `docs/testing/coverage.md` tells how to read the report and how to
 # raise a floor.
 name: Coverage nightly
@@ -68,10 +68,13 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The sandbox lib test `a_pivot_runs_cargo_through_the_rustup_proxies`
+      # runs `cargo clippy` on the toolchain of `RUSTUP_TOOLCHAIN`. So this
+      # job installs clippy for the pinned nightly too.
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-          components: llvm-tools-preview
+          components: llvm-tools-preview, clippy
       # Only the nightly saves the cache. A PR save would evict the CI
       # caches from the repository budget.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -84,12 +87,7 @@ jobs:
       # namespace. The isolation tests then skip, and their code shows as not
       # covered. This step allows the namespace.
       - name: Allow user namespaces for the isolation tests
-        run: |
-          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [ -e "${knob}" ]; then
-            echo "apparmor_restrict_unprivileged_userns was $(cat "${knob}")"
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+        run: cargo xtask ci runner allow-userns
       - name: Run the lib tests under coverage
         run: cargo llvm-cov --branch --no-report -p autumn-harvest --all-features --lib
       - name: Export coverage
@@ -131,11 +129,7 @@ jobs:
           shared-key: coverage-db
           save-if: ${{ github.event_name == 'schedule' }}
       - name: Free runner disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV_VERSION"
       # `show-env` below instruments each later build. The steps after it run
@@ -199,28 +193,12 @@ jobs:
         with:
           pattern: coverage-lcov-*
           path: lcov
+      # A failed test job cuts coverage short. The summary then shows no
+      # verdict.
       - name: Merge and summarize
         env:
           TESTS_PASSED: ${{ needs.unit.result == 'success' && needs.db.result == 'success' }}
-        run: |
-          shopt -s nullglob
-          files=(lcov/*/*.lcov)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::no coverage-lcov-* artifact holds an LCOV file"
-            exit 1
-          fi
-          # A failed test job cuts coverage short. The summary then shows no
-          # verdict.
-          partial=()
-          if [ "$TESTS_PASSED" != "true" ]; then
-            partial=(--partial)
-          fi
-          mkdir -p coverage-report
-          cargo xtask ci coverage merge --output coverage-report/coverage.lcov "${files[@]}"
-          cargo xtask ci coverage summary coverage-report/coverage.lcov "${partial[@]}" \
-            --baseline .github/ci/coverage-baseline.json \
-            --json coverage-report/summary.json --markdown coverage-report/summary.md
-          cat coverage-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+        run: cargo xtask ci coverage report --baseline .github/ci/coverage-baseline.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -231,7 +209,7 @@ jobs:
         # A failed test cuts coverage short, so a drop then is noise. The
         # failed test job already fails the run.
         if: needs.unit.result == 'success' && needs.db.result == 'success'
-        run: cargo xtask ci coverage ratchet --baseline .github/ci/coverage-baseline.json --summary coverage-report/summary.json
+        run: cargo xtask ci coverage ratchet --baseline .github/ci/coverage-baseline.json --summary coverage-report/summary.json --lcov coverage-report/coverage.lcov
 
   alert:
     name: Report a failed nightly

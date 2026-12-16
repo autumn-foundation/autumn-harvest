@@ -90,9 +90,9 @@ just the run's:
 
 | run | hidden job failure | mechanism |
 |---|---|---|
-| `34066621806` | `Lint` → `Check formatting` | a real `cargo fmt` diff in `autumn-harvest-plugin/tests/openapi_spec.rs` — deterministic, that commit's own formatting violation |
+| `34066621806` | `Lint` → `Check formatting` | a real `cargo fmt` diff in `crates/autumn-harvest-plugin/tests/openapi_spec.rs` — deterministic, that commit's own formatting violation |
 | `34057554518` | `Test (windows-latest)` and `Test (macos-latest)`, identically | `migration_hygiene::every_release_migration_is_in_the_upgrade_guide` panics: migration `20260906164501_shard_migration_legal_hold_guard` missing from `docs/upgrading/0.5.0.md` — the same doc/code-sync class as `sqlite_feasibility_docs`/`performance_docs` in §2, deterministic, that commit's own omission |
-| `34165189395` | `Test (macos-latest)`, `Test (ubuntu-latest)`, `Test (windows-latest)`, identically | compile error `E0433`: `MemoryDispatch` is used unconditionally in `autumn-harvest/src/worker.rs:37779` but the type is gated behind `#[cfg(feature = "testing")]` — a real, deterministic feature-flag mismatch in that commit, reproducing identically on all three OSes because it's a compile-time defect in shared code, not a runtime race |
+| `34165189395` | `Test (macos-latest)`, `Test (ubuntu-latest)`, `Test (windows-latest)`, identically | compile error `E0433`: `MemoryDispatch` is used unconditionally in `crates/autumn-harvest/src/worker.rs:37779` but the type is gated behind `#[cfg(feature = "testing")]` — a real, deterministic feature-flag mismatch in that commit, reproducing identically on all three OSes because it's a compile-time defect in shared code, not a runtime race |
 | `34177004263` | `Test DB (linux, shard 8)` → `business_day_timer_tests::business_day_calendar_loaded_from_db_resolves` | panics with `failed to start Postgres container: Client(PullImage { descriptor: "postgres:16", ... "bytes remaining on stream" })` — a Docker registry image-pull transient, the "unpinned external service" category this role's own charter names. **This is a flake**, not a suite defect: the same commit would very likely pass on a retry, since nothing about the test or the code under test caused a corrupted registry stream. |
 
 6 of the 10 sampled cancelled runs (`34201689353`, `34150872938`, `34107996449`,

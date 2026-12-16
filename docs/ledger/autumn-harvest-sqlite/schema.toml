@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/schema.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/schema.rs`. See `docs/ledger/README.md`.
 
 ["add_column_if_absent"]
 driver = "setup"
@@ -7,11 +7,33 @@ kind = []
 tables = []
 measured = "unmeasured"
 
+["add_admission_keys"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["add_dispatch_task_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["add_recorded_at"]
 driver = "setup"
 backend = ["sqlite"]
 kind = ["ddl", "read"]
 tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
+
+["add_run_config_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
 measured = "unmeasured"
 
 ["add_schedule_code"]
@@ -27,6 +49,27 @@ driver = "setup"
 backend = ["sqlite"]
 kind = ["ddl"]
 tables = ["harvest_executions", "harvest_signals"]
+measured = "unmeasured"
+
+["add_sla_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["add_start_marker"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_events", "harvest_executions"]
+measured = "unmeasured"
+
+["add_start_source_columns"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
 measured = "unmeasured"
 
 ["back_fill_promise_keys"]
@@ -49,4 +92,26 @@ driver = "setup"
 backend = ["sqlite"]
 kind = ["ddl"]
 tables = ["harvest_executions", "harvest_schedules", "harvest_tasks"]
+measured = "unmeasured"
+
+["seed_calendars"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_calendar_exclusions", "harvest_calendars"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
+
+["table_exists"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+
+["widen_ledger_model_check"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_llm_ledger"]
 measured = "unmeasured"

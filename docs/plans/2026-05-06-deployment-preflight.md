@@ -13,9 +13,9 @@
 ### Task 1: RED - CLI Contract
 
 **Files:**
-- Modify: `autumn-harvest-cli/tests/request_mapping.rs`
-- Modify: `autumn-harvest-cli/src/lib.rs`
-- Modify: `autumn-harvest-cli/src/main.rs`
+- Modify: `crates/autumn-harvest-cli/tests/request_mapping.rs`
+- Modify: `crates/autumn-harvest-cli/src/lib.rs`
+- Modify: `crates/autumn-harvest-cli/src/main.rs`
 
 **Steps:**
 1. Add a failing request-mapping test proving `harvest preflight` maps to `GET /admin/preflight`.
@@ -28,10 +28,10 @@
 ### Task 2: RED - API Report Contract
 
 **Files:**
-- Create: `autumn-harvest-plugin/src/preflight.rs`
-- Modify: `autumn-harvest-plugin/src/api.rs`
-- Modify: `autumn-harvest-plugin/src/lib.rs`
-- Create: `autumn-harvest-plugin/tests/preflight_integration.rs`
+- Create: `crates/autumn-harvest-plugin/src/preflight.rs`
+- Modify: `crates/autumn-harvest-plugin/src/api.rs`
+- Modify: `crates/autumn-harvest-plugin/src/lib.rs`
+- Create: `crates/autumn-harvest-plugin/tests/preflight_integration.rs`
 
 **Steps:**
 1. Add failing integration tests for an all-green single-shard report and a non-dev admin API mounted without auth.

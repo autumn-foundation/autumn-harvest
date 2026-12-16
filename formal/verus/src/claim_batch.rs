@@ -82,7 +82,7 @@ proof fn lemma_a_smaller_batch_fits_too(rows: int, bound: int, loops: int, free:
     ;
 }
 
-// mirror: autumn-harvest/src/worker.rs claim_batch_share
+// mirror: crates/autumn-harvest/src/worker/activity_gates.rs claim_batch_share
 pub fn claim_batch_share(workflow: usize, activity: usize, loops: usize, max: usize) -> (r: usize)
     ensures
         r as int == spec_claim_batch_share(workflow as int, activity as int, loops as int, max as int),

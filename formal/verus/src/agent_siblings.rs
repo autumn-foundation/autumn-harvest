@@ -57,7 +57,7 @@ proof fn lemma_a_share_fits(remaining: int, siblings: int, index: int)
     ;
 }
 
-// mirror: autumn-harvest-agent/src/bounds.rs sibling_cap
+// mirror: crates/autumn-harvest-agent/src/bounds.rs sibling_cap
 pub fn sibling_cap(remaining: u32, siblings: u32, index: u32) -> (r: u32)
     ensures
         siblings == 0 ==> r == 0,

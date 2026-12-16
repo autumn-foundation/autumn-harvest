@@ -12,7 +12,7 @@ sweep calls once per retiring execution, right before deleting its row
 (issue #524/#698/#772/#798). It is also re-exported at the crate root as
 public API.
 
-The harness is `autumn-harvest/benches/history_export_profile.rs`, newly
+The harness is `crates/autumn-harvest/benches/history_export_profile.rs`, newly
 committed for this pass. It reuses
 `replay_profile_support::build_history` byte-for-byte — the same fixture
 issue #135's replay budget uses — to build a realistic 10,001-event history
@@ -86,7 +86,7 @@ needed.
 
 ## 🔧 Change
 
-`autumn-harvest/src/history_export.rs`, `measure_export_bytes`:
+`crates/autumn-harvest/src/history_export.rs`, `measure_export_bytes`:
 
 * Serialize the document exactly once (`serde_json::to_vec`), instead of up
   to 4 times.

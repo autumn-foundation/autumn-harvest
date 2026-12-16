@@ -177,15 +177,16 @@ Each release is one `UPDATE` per pool. At worst it scans all `RUNNING` rows of t
 |--------|------|-------------|
 | `harvest.workflow.cache_hit` | counter | Task served from in-process LRU cache (delta load). The task resumes the resident workflow or replays the cached history. |
 | `harvest.workflow.cache_miss` | counter | Task required a full history reload from Postgres. |
+| `harvest.workflow.cache_bytes` | gauge | Estimated heap bytes that the cache holds. Workers that share a recorder report the sum. |
 | `harvest.workflow.resident` | counter | One per decision with resident state on (issue #2007). The `outcome` label is `hit`, or the reason why the decision replayed. Labels: `workflow`, `queue`, `outcome`. |
 
-All three metrics carry a `workflow` label (the workflow name). `execution.id` is deliberately excluded per ADR-0001 §7 (cardinality).
+The counters carry a `workflow` label (the workflow name). The gauge has no label. `execution.id` is deliberately excluded per ADR-0001 §7 (cardinality).
 
 Monitor the **hit ratio** (`cache_hit / (cache_hit + cache_miss)`) per worker. With sticky routing on, the ratio climbs toward 1 for long-running workflows that suspend many times. A ratio that stays near 0 may indicate the lease TTL is shorter than the median inter-task delay.
 
 ## Decision cost
 
-Sticky routing makes the history load of a warm decision `O(new_events)`. A cold decision replays the workflow from the top, so its CPU cost grows linearly with history length. A resident decision does not replay, so its cost stays roughly constant. The `decision_cost`, `decision_wall` and `decision_cost_warm` groups in `autumn-harvest/benches/replay_bench.rs` measure this at 1k, 5k and 10k events:
+Sticky routing makes the history load of a warm decision `O(new_events)`. A cold decision replays the workflow from the top, so its CPU cost grows linearly with history length. A resident decision does not replay, so its cost stays roughly constant. The `decision_cost`, `decision_wall` and `decision_cost_warm` groups in `crates/autumn-harvest/benches/replay_bench.rs` measure this at 1k, 5k and 10k events:
 
 ```sh
 cargo bench -p autumn-harvest --no-default-features --features testing \
@@ -204,11 +205,22 @@ Measured on a 4-vCPU cloud container. Read the slope, not the absolute values. I
 
 The `WorkflowCache` is a bounded LRU. When the cache is full the least-recently-used entry is evicted, causing the next task for that execution to fall back to a cold full-history load. Eviction does not cause data loss — it only affects performance.
 
-The cache size is configured via `WorkerConfig::workflow_cache_size` (default: 1000 entries). For large fleets with many concurrent executions per worker, tune this up proportionally.
+The cache has two limits. It evicts when it passes either one:
 
-**Memory.** The cache is on by default. Each entry holds the full decoded history of one execution, with offloaded payloads loaded back in. The bound is an entry count, not a byte count. A worker that runs many long histories can use a lot of memory. Lower `workflow_cache_size` for such a worker. Decoded payloads stay in memory until the entry is evicted.
+| Setting | Default | Limit |
+|---|---|---|
+| `WorkerConfig::workflow_cache_size` | 1000 | Entries. |
+| `WorkerConfig::workflow_cache_bytes` | 256 MiB | Estimated heap bytes. |
 
-A resident entry also holds the parked handler future and its context. The context keeps its own copy of the history, so a resident entry holds two copies. Turn off resident workflows to drop the second copy.
+For large fleets with many concurrent executions per worker, tune the entry limit up proportionally.
+
+**Memory.** The cache is on by default. Each entry holds the full decoded history of one execution, with offloaded payloads loaded back in. Decoded payloads stay in memory until the entry is evicted. The byte limit keeps a worker that runs many long histories inside a known memory budget.
+
+The cache estimates the cost of an entry from the JSON size of its events. The parsed history costs about 1.5 times its JSON size for the bench workflow, and about 2.6 times for an agent loop. The estimate uses 3 times, plus 256 bytes for each entry. A parked workflow adds 8 KiB plus half the JSON size. [`rnd/2026-12-13-workflow-cache-entry-bytes.md`](rnd/2026-12-13-workflow-cache-entry-bytes.md) has the measurements.
+
+The cache does not keep an entry that is larger than the whole byte limit. The next decision of that run then loads its history again. The gauge `harvest.workflow.cache_bytes` shows the estimated bytes that the cache holds.
+
+A resident entry also holds the parked handler future and its context. The context holds no history between two decisions. Each decision lends it the history of the entry and takes that history back, so a resident entry holds one copy ([`performance-cold-decision-lent-history.md`](performance-cold-decision-lent-history.md)).
 
 ## Interaction with other features
 

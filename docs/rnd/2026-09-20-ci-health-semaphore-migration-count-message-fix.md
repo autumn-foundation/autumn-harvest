@@ -3,7 +3,7 @@
 # fourth time on a fifth branch and is now fixed, plus today's window census
 
 **Status:** diagnostic-clarity fix, shipped —
-`autumn-harvest/tests/integration/sqlite_feasibility_docs.rs`. Not a flake fix
+`crates/autumn-harvest/tests/integration/sqlite_feasibility_docs.rs`. Not a flake fix
 and not a product bug (see Diagnosis). Continues the series from
 `docs/rnd/2026-09-18-ci-health-semaphore-corpus-gate-diagnostic-fix.md`.
 
@@ -80,7 +80,7 @@ the report should state "**107 migrations**"; a live count finds 107 migration d
 ```
 
 Both halves of the sentence interpolate the *live* count
-(`std::fs::read_dir` over `autumn-harvest/migrations`), so the message can
+(`std::fs::read_dir` over `crates/autumn-harvest/migrations`), so the message can
 never show what the report currently states — only ever the live number,
 twice. A reader cannot tell from the panic alone whether the report is
 stale by one migration or ten, or in which direction. This has now cost at
@@ -117,7 +117,7 @@ without ever being the actual defect a contributor needed to see.
 
 ## 🔧 Treatment
 
-Fixed `autumn-harvest/tests/integration/sqlite_feasibility_docs.rs`: added
+Fixed `crates/autumn-harvest/tests/integration/sqlite_feasibility_docs.rs`: added
 `stated_migration_count()`, which parses the report text for its current
 bold `**N migrations**` figure (scanning back from the ` migrations**`
 suffix over a contiguous run of ASCII digits, and requiring the `**` open

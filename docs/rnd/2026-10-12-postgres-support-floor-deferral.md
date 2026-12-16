@@ -1,5 +1,43 @@
 # 🏛️ Keystone [deferred]: raise the documented Postgres floor (trigger: 2026-11-12 PG14 end of life, or a first feature outside the partitioned layout that needs SQL newer than 12)
 
+> **Decided (2026-12-07).** The maintainer chose to raise the floor to 13+.
+> The README, `skills/SKILL.md` and `docs/performance.md` now state 13+. The test
+> harnesses keep their version-neutral cleanup, so an older local server still
+> leaks no database. The migration comments that cite 12 are left as written,
+> because those migrations have shipped.
+
+> **Closed (2026-12-07, Keystone).** The deferral no longer holds. Its own test
+> said either result of the tier 3 run closes the question. Assay #18 gave a
+> failure, so the default path "keep 12+" is refuted as written.
+>
+> - Trigger 1 (2026-11-12) passed on that date. No owner was assigned.
+> - Trigger 2 has not fired. Git shows 55 core migrations added since
+>   2026-10-12. A grep of every core migration finds no PG 13+ syntax from the
+>   list below. Three of the 55 add a `gen_random_uuid()` default. So the
+>   surface of the assay #18 defect grew from 23 to 26 uses, in 17 files.
+> - Trigger 3 has not fired. The repository records no customer or contract.
+>
+> The smallest step that preserves every contract ships with this update. The
+> README keeps "12+" and states the measured `pgcrypto` condition. No operator
+> loses support. Whether to raise the floor to 13+ narrows a stated
+> requirement, so it is the maintainer's choice. It is still a two-way door:
+> one docs edit, reversal under one engineer-day. The engine fix in assay #18
+> option 3 (`throttle.rs` omits `id`) is independent and fixes S4 only.
+>
+> Reproduce the trigger 2 check from the repository root:
+>
+> ```sh
+> git log origin/trunk-dev --since=2026-10-12 --diff-filter=A --name-only \
+>   --format= -- 'crates/autumn-harvest/migrations/*/up.sql' \
+>   'autumn-harvest/migrations/*/up.sql' | sort -u
+> git grep -n -i -E 'NULLS NOT DISTINCT|MERGE INTO|range_agg|multirange|date_bin' \
+>   HEAD -- 'crates/autumn-harvest/migrations/*/up.sql'
+> git grep -n -i -E 'CREATE OR REPLACE TRIGGER|string_to_table|JSON_TABLE|any_value' \
+>   HEAD -- 'crates/autumn-harvest/migrations/*/up.sql'
+> git grep -c gen_random_uuid 9297ecc -- '*/migrations/*/up.sql'
+> git grep -c gen_random_uuid HEAD -- '*/migrations/*/up.sql'
+> ```
+
 > **Update (2026-11-16).** Assay #18 (`docs/assays/0018-postgres-12-pgcrypto-schema.md`)
 > measured a PG 12 failure. A harvest install outside `public` fails with
 > `gen_random_uuid() does not exist` in two of four setups. PG 14 and PG 16 pass. So
@@ -8,8 +46,8 @@
 
 > **Update (2026-10-19).** Assay #15 (`docs/assays/0015-postgres-12-floor.md`) ran
 > part of the evidence this record asked for. All 139 core migrations in
-> `autumn-harvest/migrations` apply on PG 12.22 and PG 14.24, and the schema matches
-> PG 16. The assay does not cover the two migrations in `autumn-harvest-plugin/migrations`
+> `crates/autumn-harvest/migrations` apply on PG 12.22 and PG 14.24, and the schema matches
+> PG 16. The assay does not cover the two migrations in `crates/autumn-harvest-plugin/migrations`
 > or engine query paths. The record still stands: "12+" holds for the core schema and
 > stays untested above it.
 

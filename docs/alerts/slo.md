@@ -212,6 +212,6 @@ promtool test rules docs/alerts/slo-pack-v0.1.0.test.yml
 ```
 
 CI runs both commands in the `lint` job with a pinned `promtool`. The
-guard suite `autumn-harvest/tests/integration/slo_pack_docs.rs` pins the
+guard suite `crates/autumn-harvest/tests/integration/slo_pack_docs.rs` pins the
 rest: the burn-rate pairs, the objectives in this file, the runbook links,
 and the metric names.

@@ -44,7 +44,7 @@ pub open spec fn spec_gate_step(event: GateEvent) -> GateStep {
     }
 }
 
-// mirror: autumn-harvest-agent/src/refine/gate.rs gate_step
+// mirror: crates/autumn-harvest-agent/src/refine/gate.rs gate_step
 pub fn gate_step(event: GateEvent) -> (r: GateStep)
     ensures
         r == spec_gate_step(event),

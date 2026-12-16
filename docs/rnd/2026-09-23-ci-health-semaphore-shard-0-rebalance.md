@@ -113,7 +113,7 @@ pre-existing, not caused by either PR.
 ## 🔍 What this session found -- and got wrong twice before landing here
 
 **First pass (wrong, corrected by Codex's first review round):** a quick
-weight simulation using `grep -c '^#\[tokio::test' autumn-harvest/tests/
+weight simulation using `grep -c '^#\[tokio::test' crates/autumn-harvest/tests/
 integration/<filter>.rs` per manifest row, counting only
 `autumn-harvest/integration` rows and treating every other row (including
 every `autumn-harvest-plugin` row) as flat weight 1. This found shard 0 at

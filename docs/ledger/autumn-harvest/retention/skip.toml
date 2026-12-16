@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/retention/skip.rs`. See `docs/ledger/README.md`.
+
+["routine_skip_candidate"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"
+
+["should_skip_candidate"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_signals", "harvest_task_queue", "harvest_timers", "harvest_workflow_executions"]
+measured = "docs/performance-retention-pass-statement-cache.md"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"

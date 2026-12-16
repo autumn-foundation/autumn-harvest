@@ -105,8 +105,9 @@ pub struct Args {}
 /// Runs `cargo xtask check preflight-declared-deps-example`.
 pub fn run(_args: Args) -> Result<ExitCode> {
     let root = util::repo_root();
-    let example =
-        ScratchExample::claim(root.join(format!("autumn-harvest/examples/{EXAMPLE_NAME}.rs")));
+    let example = ScratchExample::claim(
+        root.join(format!("crates/autumn-harvest/examples/{EXAMPLE_NAME}.rs")),
+    );
     let report = evaluate(&root, |source| {
         example.write(source)?;
         support::cargo_merged(

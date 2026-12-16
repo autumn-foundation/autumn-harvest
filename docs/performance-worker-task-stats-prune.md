@@ -61,7 +61,7 @@ heartbeat.
 
 ## Workload
 
-`autumn-harvest/tests/integration/worker_task_stats_prune_perf.rs` drives the
+`crates/autumn-harvest/tests/integration/worker_task_stats_prune_perf.rs` drives the
 capture.
 
 1. Start four real workers through `Worker::run`, at the production cadence:

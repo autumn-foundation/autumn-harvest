@@ -32,7 +32,7 @@ pub open spec fn spec_evictions(len: int, max: int) -> int {
     }
 }
 
-// mirror: autumn-harvest-agent/src/refine/lessons.rs evictions
+// mirror: crates/autumn-harvest-agent/src/refine/lessons.rs evictions
 pub fn evictions(len: usize, max: usize) -> (r: usize)
     ensures
         r == spec_evictions(len as int, max as int),
@@ -73,7 +73,7 @@ pub open spec fn spec_writes_lesson(status: RefineStatus) -> bool {
     status is Adopted || status is AutoAdopted
 }
 
-// mirror: autumn-harvest-agent/src/refine/lessons.rs writes_lesson
+// mirror: crates/autumn-harvest-agent/src/refine/lessons.rs writes_lesson
 pub fn writes_lesson(status: RefineStatus) -> (r: bool)
     ensures
         r == spec_writes_lesson(status),

@@ -122,7 +122,7 @@ which calls ran. `docs/design/DESIGN-2461.md` records the rule.
 
 ## 6. Acceptance criteria and their tests
 
-All tests are in `autumn-harvest-agent/tests/context_reset.rs`.
+All tests are in `crates/autumn-harvest-agent/tests/context_reset.rs`.
 
 | Criterion | Test |
 |---|---|

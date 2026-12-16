@@ -36,7 +36,7 @@ pub open spec fn after(len: int, max: int) -> int {
     len - evicted(len, max) + 1
 }
 
-// mirror: autumn-harvest-agent/src/bounds.rs episode_evictions
+// mirror: crates/autumn-harvest-agent/src/bounds.rs episode_evictions
 pub fn episode_evictions(len: u64, max: u64) -> (r: u64)
     ensures
         r == evicted(len as int, max as int),
@@ -58,7 +58,7 @@ pub open spec fn due(appended: int, every: int) -> bool {
     every > 0 && appended >= every
 }
 
-// mirror: autumn-harvest-agent/src/bounds.rs consolidation_due
+// mirror: crates/autumn-harvest-agent/src/bounds.rs consolidation_due
 pub fn consolidation_due(appended: u64, every: u32) -> (r: bool)
     ensures
         r == due(appended as int, every as int),

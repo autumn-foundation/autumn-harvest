@@ -1,0 +1,19 @@
+history|item|value
+7 days|runs|128800
+7 days|ledger rows|235319
+7 days|support runs|50400
+7 days|support runs that can hold a row in the daily window|5763
+7 days|runs heap pages|3301
+7 days|mesh index bytes|5324800
+30 days|runs|552000
+30 days|ledger rows|1008001
+30 days|support runs|216000
+30 days|support runs that can hold a row in the daily window|5772
+30 days|runs heap pages|14343
+30 days|mesh index bytes|22896640
+90 days|runs|1656000
+90 days|ledger rows|3021907
+90 days|support runs|648000
+90 days|support runs that can hold a row in the daily window|5782
+90 days|runs heap pages|43378
+90 days|mesh index bytes|68829184

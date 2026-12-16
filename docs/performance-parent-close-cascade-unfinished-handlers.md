@@ -85,7 +85,7 @@ Eighteen call sites carried this loop, across `worker.rs`, `timeout.rs`,
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.13 (Ubuntu), default `shared_buffers` |
-| Harness | `autumn-harvest/tests/integration/parent_close_cascade_unfinished_handlers_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/parent_close_cascade_unfinished_handlers_perf.rs` |
 | Artifacts | `docs/perf-artifacts/parent-close-cascade-unfinished-handlers/` (committed, this page's source) |
 
 ```bash

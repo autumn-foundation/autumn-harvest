@@ -67,7 +67,7 @@ testable) the test that pins it.
 | R15 | Hide a scenario that failed behind an averaged headline. | Every scenario prints its own soundness verdict; the run's exit summary lists unsound scenarios by name. |
 | R16 | Claim shard scaling that is really core count. | The doc states the reference box has 4 logical CPUs and that 1→4 shards on it holds hardware fixed, so the numbers bound *software* scaling only. AC2's "or honestly failing to demonstrate" is taken literally. |
 | R17 | Duplicate #786's claim/enqueue scenarios and its CI gate. | The suite contains no claim or enqueue scenario. The doc cross-references #786 as the component-level complement, and `benchmarks_docs.rs` asserts the cross-reference exists. |
-| R18 | Change the engine to make the benchmark look good — or at all. | Zero files under `autumn-harvest/src/` change in this slice. |
+| R18 | Change the engine to make the benchmark look good — or at all. | Zero files under `crates/autumn-harvest/src/` change in this slice. |
 
 ## 3. Six Thinking Hats
 
@@ -132,13 +132,13 @@ Postgres clusters, publish, and review from several angles before opening the PR
 ```
 benchmarks/docker-compose.yml            4 independent Postgres 16 services (shards 0..3)
 benchmarks/run.sh                        the one documented command
-autumn-harvest/tests/integration/e2e_bench_support.rs
+crates/autumn-harvest/tests/integration/e2e_bench_support.rs
                                          shared harness: pure section (unit-tested
                                          everywhere) + `#[cfg(feature = "db")]` section
-autumn-harvest/tests/integration/benchmarks_docs.rs
+crates/autumn-harvest/tests/integration/benchmarks_docs.rs
                                          docs-drift guard (pure, all-OS)
-autumn-harvest/benches/e2e_bench.rs      harness = false; runs the 4x3 matrix
-autumn-harvest/benches/replay_bench.rs   delegates its history builder to the shared harness
+crates/autumn-harvest/benches/e2e_bench.rs      harness = false; runs the 4x3 matrix
+crates/autumn-harvest/benches/replay_bench.rs   delegates its history builder to the shared harness
 docs/benchmarks.md                       framing, methodology, reproduction, index
 docs/benchmarks/results-v0.6.0.md        the immutable 0.6.0 snapshot
 ```

@@ -1,0 +1,84 @@
+--------------------------------------------------------------------------------
+Profile data file '/tmp/claude-0/meas/cg.value.20.out' (creator: callgrind-3.22.0)
+--------------------------------------------------------------------------------
+I1 cache: 
+D1 cache: 
+LL cache: 
+Timerange: Basic block 0 - 210260442
+Trigger: Program termination
+Profiled target:  target/release/deps/event_row_encode_profile-411d363bed8a5a5c (PID 16557, part 1)
+Events recorded:  Ir
+Events shown:     Ir
+Event sort order: Ir
+Thresholds:       95
+Include dirs:     
+User annotated:   
+Auto-annotation:  on
+
+--------------------------------------------------------------------------------
+Ir                     
+--------------------------------------------------------------------------------
+1,004,435,117 (100.0%)  PROGRAM TOTALS
+
+--------------------------------------------------------------------------------
+Ir                    file:function
+--------------------------------------------------------------------------------
+144,858,823 (14.42%)  ???:serde_json::ser::format_escaped_str::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+120,019,845 (11.95%)  ./malloc/./malloc/malloc.c:_int_free [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 78,220,574 ( 7.79%)  ./malloc/./malloc/malloc.c:malloc [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 56,948,000 ( 5.67%)  ???:<alloc::collections::btree::map::IntoIter<alloc::string::String, serde_json::value::Value>>::dying_next [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 50,138,824 ( 4.99%)  ./malloc/./malloc/malloc.c:free [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 41,916,255 ( 4.17%)  ???:<serde_json::value::Value as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 41,712,784 ( 4.15%)  ./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S:__memcpy_avx_unaligned_erms [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 40,581,024 ( 4.04%)  ./malloc/./malloc/malloc.c:_int_malloc [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 31,285,980 ( 3.11%)  ???:<alloc::string::String as core::clone::Clone>::clone [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 29,335,257 ( 2.92%)  ???:autumn_harvest::payload_codec::payload_or_a_descendant_is_a_codec_envelope'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 27,538,931 ( 2.74%)  ???:<alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>>::insert [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 24,700,313 ( 2.46%)  ???:<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<alloc::string::String, serde_json::value::Value>'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 23,046,534 ( 2.29%)  ???:<alloc::collections::btree::map::BTreeMap<_, _, _> as core::clone::Clone>::clone::clone_subtree::<alloc::string::String, serde_json::value::Value, alloc::alloc::Global>'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 17,617,152 ( 1.75%)  ???:<autumn_harvest::payload_codec::PayloadCodecs>::encode_event_owned [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 16,116,021 ( 1.60%)  ???:__rustc::__rdl_alloc [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 15,231,069 ( 1.52%)  ???:autumn_harvest::payload_codec::codec_envelope_parts [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 14,041,292 ( 1.40%)  ???:core::ptr::drop_glue::<serde_json::value::Value> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 13,024,044 ( 1.30%)  ???:core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>>'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+ 12,456,816 ( 1.24%)  ./string/../sysdeps/x86_64/multiarch/memcmp-avx2-movbe.S:__memcmp_avx2_movbe [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 11,985,380 ( 1.19%)  ???:<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, serde_json::value::Value, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::insert_recursing::<alloc::alloc::Global, <alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, serde_json::value::Value>>::insert_entry::{closure#0}> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  9,468,663 ( 0.94%)  ???:event_row_encode_profile::main [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  9,225,268 ( 0.92%)  ???:<serde_json::number::Number as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  9,015,048 ( 0.90%)  ???:<alloc::collections::btree::map::BTreeMap<_, _, _> as core::clone::Clone>::clone::clone_subtree::<alloc::string::String, serde_json::value::Value, alloc::alloc::Global> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  7,615,269 ( 0.76%)  ???:<serde_json::value::Value as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  6,493,146 ( 0.65%)  ???:<u64 as itoa::Unsigned>::fmt [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  6,252,821 ( 0.62%)  ???:serde_json::ser::format_escaped_str_contents::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  6,241,539 ( 0.62%)  ???:core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  6,237,000 ( 0.62%)  ???:uuid::fmt::encode_hyphenated [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  6,091,389 ( 0.61%)  ???:<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, _, _, _>, alloc::collections::btree::node::marker::KV>>::drop_key_val::Dropper<serde_json::value::Value> as core::ops::drop::Drop>::drop'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  5,779,809 ( 0.58%)  ???:<serde_json::value::Value as <[_]>::to_vec_in::ConvertVec>::to_vec::<alloc::alloc::Global> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  5,755,565 ( 0.57%)  ???:core::str::converts::from_utf8 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  5,525,352 ( 0.55%)  ???:autumn_harvest::payload_codec::payload_or_a_descendant_is_a_codec_envelope [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  5,372,013 ( 0.53%)  ./malloc/./malloc/arena.c:free
+  5,355,372 ( 0.53%)  ???:<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<alloc::string::String, serde_json::value::Value> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  4,760,952 ( 0.47%)  ???:<autumn_harvest::event::WorkflowEvent>::payload_slot [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  4,415,436 ( 0.44%)  ???:<serde_json::read::SliceRead>::skip_to_escape [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  3,754,242 ( 0.37%)  ???:<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::<&mut serde_json::de::Deserializer<serde_json::read::SliceRead>>'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  3,575,166 ( 0.36%)  ???:<alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, serde_json::value::Value>>::insert_entry [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  3,296,040 ( 0.33%)  ???:core::ptr::drop_glue::<alloc::collections::btree::map::IntoIter<alloc::string::String, serde_json::value::Value>> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  3,284,605 ( 0.33%)  ???:<alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value> as core::cmp::PartialEq>::eq'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  3,198,497 ( 0.32%)  ???:<serde_json::read::SliceRead as serde_json::read::Read>::parse_str [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  3,191,076 ( 0.32%)  ???:<serde_json::value::ser::SerializeMap as serde_core::ser::SerializeStruct>::serialize_field::<autumn_harvest::types::ActivityExecId> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  3,146,220 ( 0.31%)  ???:<serde_json::value::ser::SerializeMap as serde_core::ser::SerializeStruct>::serialize_field::<serde::private::ser::AdjacentlyTaggedEnumVariant> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  2,741,928 ( 0.27%)  ???:<<autumn_harvest::event::WorkflowEvent as serde_core::ser::Serialize>::serialize::__AdjacentlyTagged as serde_core::ser::Serialize>::serialize::<serde_json::value::ser::Serializer> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  2,717,190 ( 0.27%)  ???:<str as serde_json::value::index::Index>::index_into_mut [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  2,596,500 ( 0.26%)  ???:<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::collect_seq::<&alloc::vec::Vec<serde_json::value::Value>> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  2,574,180 ( 0.26%)  ???:<serde_json::value::ser::SerializeMap as serde_core::ser::SerializeStruct>::serialize_field::<<autumn_harvest::event::WorkflowEvent as serde_core::ser::Serialize>::serialize::__AdjacentlyTagged> [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  2,532,220 ( 0.25%)  ???:<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, _, _, _>, alloc::collections::btree::node::marker::KV>>::drop_key_val::Dropper<serde_json::value::Value> as core::ops::drop::Drop>::drop [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  2,343,327 ( 0.23%)  ???:<autumn_harvest::payload_codec::PayloadCodecs>::encode_event [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+  2,319,779 ( 0.23%)  ???:<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_map::<serde_json::de::MapAccess<serde_json::read::SliceRead>>'2 [target/release/deps/event_row_encode_profile-411d363bed8a5a5c]
+
+--------------------------------------------------------------------------------
+The following files chosen for auto-annotation could not be found:
+--------------------------------------------------------------------------------
+  ./malloc/./malloc/arena.c
+  ./malloc/./malloc/malloc.c
+  ./string/../sysdeps/x86_64/multiarch/memcmp-avx2-movbe.S
+  ./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S
+

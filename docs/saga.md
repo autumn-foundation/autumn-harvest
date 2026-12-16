@@ -1,6 +1,6 @@
 # Saga + Cancellation Semantics and Idempotency Contract
 
-`Saga` (`autumn-harvest/src/saga.rs`) composes multi-step distributed
+`Saga` (`crates/autumn-harvest/src/saga.rs`) composes multi-step distributed
 transactions with explicit LIFO compensation.  This document specifies the
 interaction between `Saga` and the workflow cancellation primitive, and the
 idempotency invariants that compensation activities must satisfy.
@@ -838,7 +838,7 @@ Starter alerts `harvest_saga_compensation_spike` and
 
 ## Test coverage
 
-The integration tests in `autumn-harvest/tests/integration/saga_tests.rs`
+The integration tests in `crates/autumn-harvest/tests/integration/saga_tests.rs`
 lock in these semantics:
 
 | Test | What it proves |
@@ -857,7 +857,7 @@ lock in these semantics:
 | `known_limitation_durable_compensation_after_recorded_cancel_fails_and_is_counted` | A durable (activity-backed) compensation after a recorded `WorkflowCancelled` fails at dispatch (pre-existing engine limitation, baseline-identical on pre-#801 builds) and the unwind truthfully counts both `compensated` and `compensation_failed` |
 
 The declarative DAG unwind (issue #780) is locked in by
-`autumn-harvest/tests/integration/dag_compensation_tests.rs`:
+`crates/autumn-harvest/tests/integration/dag_compensation_tests.rs`:
 
 | Test | What it proves |
 |------|----------------|
@@ -892,14 +892,14 @@ Added by the post-review hardening pass:
 | `failing_dag_without_compensators_emits_no_saga_commands_or_metrics` | The FAILURE path of an uncompensated DAG is unchanged: the empty unwind allocates no seq, records no marker, and emits no metric |
 
 Build-time and preflight guards are covered by unit tests in
-`autumn-harvest/src/dag.rs` (gate / empty / collision / shared-compensator /
+`crates/autumn-harvest/src/dag.rs` (gate / empty / collision / shared-compensator /
 last-wins / `compensate_named` trimming),
-`autumn-harvest/src/builder.rs` (classic-DAG and local-activity rejections),
-`autumn-harvest/src/saga.rs` (`push_compensation` registers without running;
+`crates/autumn-harvest/src/builder/validate_dags.rs` (classic-DAG and local-activity rejections),
+`crates/autumn-harvest/src/saga.rs` (`push_compensation` registers without running;
 `compensate_all_after` carries the caller's original error), and
-`autumn-harvest-plugin/src/preflight.rs` (unregistered compensator). A worked
+`crates/autumn-harvest-plugin/src/preflight.rs` (unregistered compensator). A worked
 example with embedded self-checks lives in
-`autumn-harvest/examples/dag_compensation.rs`.
+`crates/autumn-harvest/examples/dag_compensation.rs`.
 
 ---
 

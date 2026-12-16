@@ -2,11 +2,11 @@
 
 **Status: R&D spike, behind the `hot-code-swap` Cargo feature.** This is not a
 committed GA feature. This document is the written deliverable issue #967 asks
-for, backed by a working prototype: `autumn-harvest/src/hot_swap.rs` (host,
-registry, trampoline), `autumn-harvest/src/hot_swap_store.rs` (Postgres
-registry), the guests in `autumn-harvest/examples/workflow-modules/`, the worker
+for, backed by a working prototype: `crates/autumn-harvest/src/hot_swap.rs` (host,
+registry, trampoline), `crates/autumn-harvest/src/hot_swap_store.rs` (Postgres
+registry), the guests in `crates/autumn-harvest/examples/workflow-modules/`, the worker
 dispatch seam in `src/worker.rs`, and the suite in
-`autumn-harvest/tests/integration/hot_code_swap_tests.rs`.
+`crates/autumn-harvest/tests/integration/hot_code_swap_tests.rs`.
 
 It is written to be **readable without the spike code**: a reader who only wants
 the decision can read §1, §5 and §9.
@@ -65,7 +65,7 @@ placed on the mechanism side. That asymmetry is the whole finding.
 
 These are the constraints any hosting option must satisfy, derived from the live
 tree. The docs-guard suite
-(`autumn-harvest/tests/integration/hot_code_swap_docs.rs`) re-derives the
+(`crates/autumn-harvest/tests/integration/hot_code_swap_docs.rs`) re-derives the
 falsifiable ones at test time, so this inventory cannot quietly rot.
 
 ### C1 — Handlers are bare `fn` pointers
@@ -1156,13 +1156,13 @@ unaffected — asserted by `the_feature_exists_and_is_not_in_the_default_set` an
 
 | Piece | Where |
 |---|---|
-| Decide ABI, verification, in-process registry, trampoline | `autumn-harvest/src/hot_swap.rs` |
-| Postgres registry (publish / fetch / list / retire / sync) | `autumn-harvest/src/hot_swap_store.rs` |
+| Decide ABI, verification, in-process registry, trampoline | `crates/autumn-harvest/src/hot_swap.rs` |
+| Postgres registry (publish / fetch / list / retire / sync) | `crates/autumn-harvest/src/hot_swap_store.rs` |
 | Registry table | `migrations/*_harvest_workflow_modules/up.sql` |
 | Worker dispatch seam (binds the execution's build) | `src/worker.rs`, at the `run_workflow_with_state_history_policy_and_caps` call |
-| Guests CI actually executes | `autumn-harvest/examples/workflow-modules/` |
-| Suite | `autumn-harvest/tests/integration/hot_code_swap_tests.rs` |
-| Report guards | `autumn-harvest/tests/integration/hot_code_swap_docs.rs` |
+| Guests CI actually executes | `crates/autumn-harvest/examples/workflow-modules/` |
+| Suite | `crates/autumn-harvest/tests/integration/hot_code_swap_tests.rs` |
+| Report guards | `crates/autumn-harvest/tests/integration/hot_code_swap_docs.rs` |
 
 ### The AC3 demonstration, step by step
 

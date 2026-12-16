@@ -1,0 +1,8 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/abort.rs`. See `docs/ledger/README.md`.
+
+["abort_migration"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_shard_migrations", "harvest_workflow_executions"]
+measured = "unmeasured"

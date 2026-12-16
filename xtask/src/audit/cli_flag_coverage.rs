@@ -187,7 +187,7 @@ mod tests {
             std::fs::write(full, body).unwrap();
         };
         write(
-            "autumn-harvest-cli/src/lib.rs",
+            "crates/autumn-harvest-cli/src/lib.rs",
             "#[arg(long)]\npub wait: bool,\n#[arg(long)]\npub depth: u8,\n#[arg(long = \"dry-run\")]\nx: bool,\n#[arg(long)]\npub to_event: u8,\n#[arg(long)]\npub hidden: u8,\n",
         );
         write(

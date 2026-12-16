@@ -11,7 +11,7 @@ use vstd::prelude::*;
 
 verus! {
 
-// mirror: autumn-harvest/src/decision_owner.rs next_epoch
+// mirror: crates/autumn-harvest/src/decision_owner.rs next_epoch
 pub fn next_epoch(epoch: i64) -> (r: Option<i64>)
     ensures
         epoch < i64::MAX ==> r == Some((epoch + 1) as i64),
@@ -24,7 +24,7 @@ pub fn next_epoch(epoch: i64) -> (r: Option<i64>)
     }
 }
 
-// mirror: autumn-harvest/src/decision_owner.rs fence_passes
+// mirror: crates/autumn-harvest/src/decision_owner.rs fence_passes
 pub fn fence_passes(pinned: i64, row: i64, holder_matches: bool) -> (r: bool)
     ensures
         r == (holder_matches && pinned == row),

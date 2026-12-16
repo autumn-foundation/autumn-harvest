@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/agent_policy_log.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/agent_policy_log.rs`. See `docs/ledger/README.md`.
 
 ["pg::insert_policy_audit"]
 driver = "per_request"

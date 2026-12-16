@@ -12,7 +12,7 @@ ceilings and under operator policy.
 
 ## Decision
 
-1. **The example.** `autumn-harvest-agent/examples/agent_refine.rs` runs
+1. **The example.** `crates/autumn-harvest-agent/examples/agent_refine.rs` runs
    on SQLite with scripted models and no credentials.
    1. Op 1 is a recorded `agent_loop` run of the kind `support`. Its
       prompt lacks the refund rule, so its answer fails the check.
@@ -45,7 +45,7 @@ ceilings and under operator policy.
    index and ADR 0016.
 5. **The comparison.** No docs guard asks for a refinement row in
    `docs/comparison.md`, so the page does not change.
-6. **The guard.** `autumn-harvest-agent/tests/refine_docs.rs` checks the
+6. **The guard.** `crates/autumn-harvest-agent/tests/refine_docs.rs` checks the
    guide section, the ADR, both indexes, the fragment and the CI step.
 
 ## Brainstorm
@@ -108,6 +108,6 @@ How can the example lie, or the docs drift? Each failure has a guard.
 
 ## Tests
 
-- `autumn-harvest-agent/examples/agent_refine.rs`: op 1 fails, op 2
+- `crates/autumn-harvest-agent/examples/agent_refine.rs`: op 1 fails, op 2
   passes after the approval, and op 2 fails after a reject.
-- `autumn-harvest-agent/tests/refine_docs.rs`: the docs guards.
+- `crates/autumn-harvest-agent/tests/refine_docs.rs`: the docs guards.

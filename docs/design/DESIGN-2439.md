@@ -132,7 +132,7 @@ set|show|reset`.
 
 ## 6. Acceptance criteria
 
-The tests of issue #2439, each in `autumn-harvest-agent/tests/sampling_policy.rs`
+The tests of issue #2439, each in `crates/autumn-harvest-agent/tests/sampling_policy.rs`
 unless named otherwise:
 
 1. No policy: every default, and `best_of_n` with `n = 3` is refused with
@@ -147,6 +147,6 @@ unless named otherwise:
 6. A set from one process changes the next run of a second process.
 7. A set during a run does not change that run.
 8. A set without the operator role returns 403, and the row stays
-   (`autumn-harvest-plugin/tests/sampling_policy_integration.rs`).
+   (`crates/autumn-harvest-plugin/tests/sampling_policy_integration.rs`).
 9. `AgentTask`, `AgentOp` and `DrawsInput` with a policy field fail to
    decode.

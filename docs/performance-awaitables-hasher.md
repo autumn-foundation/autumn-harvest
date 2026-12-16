@@ -1,6 +1,6 @@
 # `project_awaitables` history index: hasher cost
 
-Issue: none. Harness: `autumn-harvest/benches/awaitables_profile.rs`
+Issue: none. Harness: `crates/autumn-harvest/benches/awaitables_profile.rs`
 (`N=400`, `REPS=1500`, 3000 `project_awaitables` calls).
 
 ## Baseline (commit 4b6ec95, release build)

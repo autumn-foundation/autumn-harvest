@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/scheduler/overdue.rs`. See `docs/ledger/README.md`.
+
+["overdue_schedule_pass"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "docs/performance-schedule-overdue-pass.md"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["schedule_running_basis"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-schedule-overdue-aux.md"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["schedule_running_basis_batch"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-schedule-overdue-aux.md"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"

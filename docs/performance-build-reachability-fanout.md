@@ -32,7 +32,7 @@ by the same migration). So each loop iteration's two worker subqueries
 entire worker fleet, repeated once per build.
 
 The harness is
-`autumn-harvest/tests/integration/build_reachability_fanout_perf.rs`,
+`crates/autumn-harvest/tests/integration/build_reachability_fanout_perf.rs`,
 seeding a deterministic, production-shaped fixture — 50 distinct build ids,
 60,000 workflow executions, 30,000 queued tasks, and 3,000 workers — into a
 real Postgres 16 with `pg_stat_statements` preloaded. Reproduce with:
@@ -94,7 +94,7 @@ source table converts that from `O(builds)` round trips and scans to `O(1)`
 
 ## 🔧 Change
 
-`autumn-harvest/src/build_routing.rs`: `all_build_reachability` no longer
+`crates/autumn-harvest/src/build_routing.rs`: `all_build_reachability` no longer
 calls `build_reachability` in a loop. It runs three new query-text constants
 — `all_build_open_executions_query`, `all_build_pending_tasks_query`,
 `all_build_worker_counts_query` — once each, folds each result set into a

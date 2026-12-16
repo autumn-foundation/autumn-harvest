@@ -173,5 +173,5 @@ every push to `trunk` and `trunk-dev` (issue #1800). It has the same draft and
 docs-only skips as the other jobs. The job sets `RUSTFLAGS="--cfg loom"` and
 runs the command in "TL;DR — running the models" above.
 
-The guard `autumn-harvest/tests/integration/concurrency_model_ci.rs` fails if
+The guard `crates/autumn-harvest/tests/integration/concurrency_model_ci.rs` fails if
 the job stops running the target, or loses its cfg.

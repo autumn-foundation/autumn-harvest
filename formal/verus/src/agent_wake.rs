@@ -45,7 +45,7 @@ pub open spec fn spec_next_heartbeat(
     }
 }
 
-// mirror: autumn-harvest-agent/src/agent/wake.rs next_heartbeat
+// mirror: crates/autumn-harvest-agent/src/agent/wake.rs next_heartbeat
 pub fn next_heartbeat(
     current: Option<i64>,
     every_ms: Option<i64>,

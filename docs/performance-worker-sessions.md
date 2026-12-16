@@ -98,7 +98,7 @@ A real worker-session row always carries `session_id`, `sticky_worker_id`,
 two-statement lifecycle established above -- unlike `schedule_to_close_at`, a
 single column set once at `INSERT` time in isolation.
 
-`autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_worker_session_claim_evidence`
+`crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_worker_session_claim_evidence`
 seeds `claim_bench_support`'s standard 4-queue backlog at the published
 `BACKLOG_SWEEP` depths (1,000 / 10,000 / 100,000 rows) in two data states,
 identical in every other column:
@@ -503,7 +503,7 @@ only) -- this pass did not separately measure CPU cost.
 
 ## What shipped
 
-- `autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_worker_session_claim_evidence`
+- `crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_worker_session_claim_evidence`
   -- an `#[ignore]`d evidence-capture test (not a CI-gated assertion) that
   seeds both data states at all three `BACKLOG_SWEEP` depths via server-side
   per-row seeding procedures matching `queue::enqueue()`'s real write

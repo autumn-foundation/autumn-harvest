@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/demand.rs`. See `docs/ledger/README.md`.
+
+["pending_queue_demand_by_queue_name"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"
+
+["sample_rate_limit_buckets"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "docs/performance-gauge-sample-interval.md"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"

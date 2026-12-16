@@ -292,7 +292,7 @@ proof fn lemma_push_member(fits: Seq<Fit>, bound: int, steps: Seq<Step>, at: int
     }
 }
 
-// mirror: autumn-harvest-agent/src/fan_out_plan.rs can_join
+// mirror: crates/autumn-harvest-agent/src/fan_out_plan.rs can_join
 pub fn can_join(fit: &Fit) -> (r: bool)
     ensures
         r == joins(*fit),
@@ -300,7 +300,7 @@ pub fn can_join(fit: &Fit) -> (r: bool)
     matches!(fit, Fit::Batchable)
 }
 
-// mirror: autumn-harvest-agent/src/fan_out_plan.rs fan_out_plan
+// mirror: crates/autumn-harvest-agent/src/fan_out_plan.rs fan_out_plan
 pub fn fan_out_plan(fits: &[Fit], bound: usize) -> (steps: Vec<Step>)
     ensures
         steps.len() == fits.len(),

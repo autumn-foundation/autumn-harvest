@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/mutex.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/mutex.rs`. See `docs/ledger/README.md`.
 
 ["acquire"]
 driver = "per_task"
@@ -12,6 +12,14 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/mutex.md"
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read", "write"]
+tables = ["harvest_mutex_waiters"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/mutex.md"
+
+["is_waiting"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
 tables = ["harvest_mutex_waiters"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/mutex.md"

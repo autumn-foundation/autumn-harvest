@@ -23,7 +23,7 @@ pub open spec fn spec_part_end(start: int, len: int, cap: int, cut: int) -> int 
     }
 }
 
-// mirror: autumn-harvest-agent/src/eval/evidence.rs part_end
+// mirror: crates/autumn-harvest-agent/src/eval/evidence.rs part_end
 pub fn part_end(start: usize, len: usize, cap: usize, cut: usize) -> (r: usize)
     requires
         start < len,

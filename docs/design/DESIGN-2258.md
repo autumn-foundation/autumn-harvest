@@ -54,7 +54,7 @@ gate (#2257) is still undecided, so the cache ships as an opt-in.
 | B12 | Purge at each terminal commit, each evict wake and each tenure end. | **Adopted.** |
 | B13 | A reconcile pass that purges each cached run that is not `RUNNING`. | **Adopted.** It is the backstop for a lost evict wake. |
 | B14 | Wipe the directory at open and at shutdown. | **Adopted.** The issue asks for the open wipe. |
-| B15 | An exclusive `flock` on a sidecar file, as in `autumn-harvest-sqlite/src/lock.rs`. | **Adopted.** Two processes cannot wipe each other. |
+| B15 | An exclusive `flock` on a sidecar file, as in `crates/autumn-harvest-sqlite/src/lock.rs`. | **Adopted.** Two processes cannot wipe each other. |
 | B16 | A counter `harvest.workflow.disk_cache{workflow, queue, outcome}`. | **Adopted.** An operator sees the hit rate and each purge. |
 | B17 | Rebuild the file for all runs at takeover. | Rejected. The issue asks for a lazy rebuild. |
 

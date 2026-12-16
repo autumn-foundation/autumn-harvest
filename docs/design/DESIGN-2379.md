@@ -11,7 +11,7 @@ After that, the stage inherits the current setup.
 
 ## Decision
 
-`autumn-harvest-agent/src/refine/propose.rs` holds the contract. The
+`crates/autumn-harvest-agent/src/refine/propose.rs` holds the contract. The
 activity `agent_refine_propose` runs one stage.
 
 - `OverlayProposer` is a trait that an app implements, as it does
@@ -165,6 +165,6 @@ asked again.
 
 ## Attribution
 
-`autumn-harvest-agent/third_party/harness2/` holds the Apache-2.0
-license and names the source commit. `autumn-harvest-agent/NOTICE`
+`crates/autumn-harvest-agent/third_party/harness2/` holds the Apache-2.0
+license and names the source commit. `crates/autumn-harvest-agent/NOTICE`
 points to it.

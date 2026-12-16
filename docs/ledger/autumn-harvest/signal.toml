@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/signal.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/signal.rs`. See `docs/ledger/README.md`.
 
 ["forward_signals_to_retry_attempt"]
 driver = "per_task"

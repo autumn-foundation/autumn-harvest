@@ -21,7 +21,7 @@
 //!   manifest that enables `64-column-tables` fails too.
 //!
 //! Do not add a ceiling. Split a wide table over a core and an extension
-//! declaration instead. `autumn-harvest/src/table_split.rs` shows how.
+//! declaration instead. `crates/autumn-harvest/src/table_split.rs` shows how.
 //!
 //! Usage: `cargo xtask audit diesel-table-width [--self-test]`.
 
@@ -54,7 +54,7 @@ const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules"];
 // Tables over `TARGET` columns, by name, with their column count. The list
 // is empty: every table fits the default tier (issue #2492). A table wider
 // than `TARGET` splits over two declarations instead, through
-// `autumn-harvest/src/table_split.rs`. Do not add an entry.
+// `crates/autumn-harvest/src/table_split.rs`. Do not add an entry.
 const WIDE_TABLES: &[(&str, usize)] = &[];
 
 // Manifests that the workspace never builds. The assay apparatus crates pin

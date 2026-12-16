@@ -148,7 +148,7 @@ Both are nullable and added by `schema::migrate`.
   survives a retry and a reopen; a panic is contained; `deadline()`; no
   cancellation.
 - `tests/integration/portable_activity.rs` (SQLite) and
-  `autumn-harvest/tests/integration/sqlite_portable_activity_tests.rs`
+  `crates/autumn-harvest/tests/integration/sqlite_portable_activity_tests.rs`
   (Postgres) run one shared fixture and assert the same report.
 - `examples/quickstart.rs` runs two `#[activity]` bodies on SQLite.
 - Every existing raw-closure test passes. Two-argument callers change only the method name.

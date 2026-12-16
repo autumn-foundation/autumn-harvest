@@ -1,0 +1,90 @@
+["balance"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["delete_row"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_throttle"]
+measured = "unmeasured"
+
+["drop_expired"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_throttle"]
+measured = "unmeasured"
+
+["due_rows"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_start_throttle", "harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["ensure_bucket"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["has_held_rows"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_start_throttle"]
+measured = "unmeasured"
+
+["held_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_start_throttle"]
+measured = "unmeasured"
+
+["hold"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_throttle"]
+measured = "unmeasured"
+
+["hold_until"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_throttle"]
+measured = "unmeasured"
+
+["set_balance"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["clear_override"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["set_override"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_start_throttle_buckets"]
+measured = "unmeasured"
+
+["stored_bucket"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_start_throttle_buckets"]
+measured = "unmeasured"

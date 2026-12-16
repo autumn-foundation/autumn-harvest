@@ -8,7 +8,7 @@
 -- picked its winner from a single batch-wide snapshot CTE
 -- (`running_counts`, computed once from a pre-claim read) instead of the
 -- production path's per-candidate `pg_try_advisory_xact_lock` +
--- fresh-COUNT recheck (`autumn-harvest/src/queue.rs:750-770`). That is a
+-- fresh-COUNT recheck (`crates/autumn-harvest/src/queue.rs:750-770`). That is a
 -- genuine correctness gap, not just an unmeasured-performance one: two
 -- concurrent callers landing on different candidates that share a
 -- concurrency key could both read the same stale count and both commit,

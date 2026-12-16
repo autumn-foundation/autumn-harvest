@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/counts.rs`. See `docs/ledger/README.md`.
+
+["count_workflow_executions_grouped"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["non_terminal_counts_by_workflow_name"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

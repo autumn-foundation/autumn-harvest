@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/gauge_election.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/gauge_election.rs`. See `docs/ledger/README.md`.
 
 ["db::fresh_gauge_sample"]
 driver = "per_tick"

@@ -54,13 +54,16 @@ affected.
 `.github/ci/coverage-baseline.json` records a line floor and a branch floor
 for each critical module:
 
-- `autumn-harvest/src/codec_rotation.rs`
-- `autumn-harvest/src/erase.rs`
-- `autumn-harvest/src/poison_pill.rs`
-- `autumn-harvest/src/queue.rs`
-- `autumn-harvest/src/scheduler.rs`
-- `autumn-harvest/src/timeout.rs`
-- `autumn-harvest/src/worker.rs`
+- `crates/autumn-harvest/src/codec_rotation.rs`
+- `crates/autumn-harvest/src/erase.rs`
+- `crates/autumn-harvest/src/poison_pill.rs`
+- `crates/autumn-harvest/src/queue/`
+- `crates/autumn-harvest/src/scheduler/`
+- `crates/autumn-harvest/src/timeout/`
+- `crates/autumn-harvest/src/worker/`
+
+A name that ends in `/` is a directory module. Its row sums the counts of
+each file under it, so a file that becomes a directory keeps its floor.
 
 The `report` job fails when one of these conditions is true:
 
@@ -72,6 +75,10 @@ The ratchet runs only when every test job passed. A failed test cuts
 coverage short, so a drop in that run is noise. The summary of such a run
 shows "Ratchet skipped", and the failed job fails the run. A shard that
 fails every night therefore turns the gate off. Fix that shard first.
+
+The ratchet step also reads the merged LCOV. For each failed module, its log
+lists the missed lines of each file, most missed first. That list names the
+code that needs a test.
 
 A failed scheduled run opens the issue "Coverage nightly: a scheduled run
 failed", or comments on it. The comment names the result of each job.
@@ -103,6 +110,20 @@ branch to check the new floors.
 Lower a floor only when code leaves the module, or when a test moves to a
 suite that the nightly does not measure. Edit the baseline by hand and
 state the reason in the PR.
+
+`cargo-llvm-cov` ignores each file named `tests.rs` or `*_tests.rs` by
+default. An inline `#[cfg(test)]` module counts, because it is part of its
+source file. So a split that moves inline tests into a `tests.rs` file
+lowers the line coverage of the module, but no code loses a test. Measure
+the module again after such a split, and set its floor from the new run.
+The `worker.rs` split (#2836) moved 10,348 test lines out of the report.
+Its floor went from 92.02 to 90.07 (#2846).
+The `timeout.rs` split (#2860) moved 1,868 test lines out. Its line floor
+went from 93.15 to 91.79. Its branch floor passed and stays.
+The `queue.rs` split (#2888) moved 6,959 test lines out. Its line floor
+went from 98.11 to 97.09. Its branch floor passed and stays.
+The `scheduler.rs` split (#2892) moved 3,330 test lines out. Its line
+floor went from 90.66 to 88.36. Its branch floor passed and stays.
 
 ### Add or remove a critical module
 
@@ -167,7 +188,7 @@ Run `cargo xtask ci coverage --self-test` after you change
 
 ## Guards
 
-`autumn-harvest/tests/integration/coverage_nightly_wiring.rs` checks the
+`crates/autumn-harvest/tests/integration/coverage_nightly_wiring.rs` checks the
 workflow and the baseline. It runs with the no-DB tests. It requires a
 recorded floor for each critical module, the toolchain pin of
 `fuzz-nightly.yml`, and the shard count of `test-db-linux`.

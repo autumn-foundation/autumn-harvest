@@ -144,7 +144,7 @@ pub trait AgentDirectory: Send + Sync + Debug {
 
 ## 8. Acceptance criteria and their tests
 
-The tests are in `autumn-harvest-agent/tests/consolidate_all.rs` unless
+The tests are in `crates/autumn-harvest-agent/tests/consolidate_all.rs` unless
 noted.
 
 | Criterion | Test |
@@ -159,4 +159,4 @@ noted.
 | `ledger-profiles.py` and `comment-hygiene.py` pass | CI `lint` job |
 
 The Postgres directory has its own test in
-`autumn-harvest-agent/tests/postgres_agents.rs`.
+`crates/autumn-harvest-agent/tests/postgres_agents.rs`.

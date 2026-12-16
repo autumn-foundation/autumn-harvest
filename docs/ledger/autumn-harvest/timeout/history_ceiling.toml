@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/timeout/history_ceiling.rs`. See `docs/ledger/README.md`.
+
+["enforce_workflow_history_ceiling_with_codecs"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_events", "harvest_task_queue", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/timeout.md"

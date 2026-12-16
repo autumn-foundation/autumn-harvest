@@ -183,7 +183,7 @@ In the example below, `approval_handler` runs a `prepare` activity, then
 waits for an `approve` signal. Its `seen` query returns each value the
 workflow has received. Its `set_limit` update accepts a positive number
 only. The full workflow is `approval_workflow` in
-`autumn-harvest/tests/integration/workflow_test_env_mid_run_tests.rs`.
+`crates/autumn-harvest/tests/integration/workflow_test_env_mid_run_tests.rs`.
 
 ```rust
 use autumn_harvest::error::HarvestError;

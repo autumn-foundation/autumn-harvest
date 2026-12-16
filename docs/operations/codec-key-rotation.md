@@ -53,7 +53,7 @@ history onto the new key.
 > - `ActivityCompleted.output` committed inline by `ctx.run_transactional`;
 > - `ActivityFailed.details` from a broken session;
 > - `WorkflowFailed.details` from the poison-pill reclaimer;
-> - `execution.rs`'s start paths — `WorkflowStarted.input` and
+> - the start paths in `execution/` — `WorkflowStarted.input` and
 >   `last_completion_result`, the first event of every execution;
 > - every payload-bearing `store::append_single_event` call:
 >   `ChildWorkflowStarted.input`, `ChildWorkflowCompleted.output`, a typed
@@ -61,7 +61,7 @@ history onto the new key.
 >   relay), and `ActivityCompletedExternally.output` (`external_task.rs`);
 > - `UpdateAdmitted.input` (`store::admit_update_event`) and a workflow rerun's
 >   own start input (`execution::rerun_workflow_execution`);
-> - `scheduler.rs`'s three dispatch paths: a schedule tick, a buffered-run
+> - `scheduler/`'s three dispatch paths: a schedule tick, a buffered-run
 >   drain, and a unified-DAG trigger;
 > - `completion_trigger.rs`'s relay-gate-checked start, both
 >   `evaluate_triggers_for_execution` variants, the outbox sweep, and a

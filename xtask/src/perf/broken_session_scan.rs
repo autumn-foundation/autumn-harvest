@@ -81,7 +81,7 @@ fn mv(from: &Path, to: &Path) -> Result<ExitCode> {
 /// Finds the one migration directory that the fix added.
 fn find_migration(root: &Path) -> Result<PathBuf> {
     let pattern = format!(
-        "{}/autumn-harvest/migrations/*{MIGRATION_SUFFIX}",
+        "{}/crates/autumn-harvest/migrations/*{MIGRATION_SUFFIX}",
         root.display()
     );
     let mut found: Vec<PathBuf> = fs::glob(&pattern)?

@@ -12,7 +12,7 @@ use vstd::prelude::*;
 
 verus! {
 
-// mirror: autumn-harvest-agent/src/refine/ledger.rs identity_holds
+// mirror: crates/autumn-harvest-agent/src/refine/ledger.rs identity_holds
 pub fn identity_holds(planned: u64, sessions: u64, probes: u64, skipped: u64) -> (r: bool)
     ensures
         r <==> (sessions == planned && skipped <= sessions && probes == sessions - skipped),

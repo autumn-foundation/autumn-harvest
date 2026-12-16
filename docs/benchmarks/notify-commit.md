@@ -20,7 +20,7 @@ HARVEST_NOTIFY_BENCH_WRITERS=1,4,16,32,64 cargo xtask bench notify-commit
 ```
 
 The script starts a throwaway `postgres:16` container, runs
-`autumn-harvest/benches/notify_commit_bench.rs`, and writes the report to
+`crates/autumn-harvest/benches/notify_commit_bench.rs`, and writes the report to
 `benchmarks/results/`. `HARVEST_NOTIFY_BENCH_SECS` sets the window of each
 scenario. `HARVEST_NOTIFY_BENCH_WRITERS` sets the writer counts, and the
 default is `1,4,16,32`.

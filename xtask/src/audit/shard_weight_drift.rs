@@ -748,10 +748,10 @@ pub fn linuxpart_rows_in_order(records: &[Record]) -> Vec<Record> {
 
 /// Returns the directory of a manifest `crate`.
 ///
-/// Library crates sit at the repository root. An example crate, such as
+/// Library crates sit under `crates/`. An example crate, such as
 /// `standalone-runner` (issue #1615), sits under `examples/`.
 pub fn crate_dir(root: &Path, krate: &str) -> PathBuf {
-    let root_dir = root.join(krate);
+    let root_dir = root.join("crates").join(krate);
     let example_dir = root.join("examples").join(krate);
     if !root_dir.exists() && example_dir.exists() {
         example_dir
@@ -854,7 +854,7 @@ pub fn weigh_rows(
         // count stays correct and cheaper there.
         let weight = if krate == "autumn-harvest" && target == "integration" {
             if index.is_none() {
-                let mod_rs = root.join("autumn-harvest/tests/integration/mod.rs");
+                let mod_rs = root.join("crates/autumn-harvest/tests/integration/mod.rs");
                 *index = Some(integration_test_index(patterns, &mod_rs)?);
             }
             integration_row_weight(patterns, index.as_deref().unwrap_or(&[]), filter, &enabled)
@@ -1140,14 +1140,14 @@ fn self_test_features(patterns: &Patterns) -> Result<()> {
     // `tls` joined it (issue #1717). That was a legitimate change, not a defect.
     let fixture_root = fs::temp_dir()?;
     let root = fixture_root.path();
-    fs::create_dir_all(root.join("fixture-crate"))?;
+    fs::create_dir_all(root.join("crates/fixture-crate"))?;
     fs::write_string(
-        root.join("fixture-crate/Cargo.toml"),
+        root.join("crates/fixture-crate/Cargo.toml"),
         "[features]\ndefault = [\"alpha\", \"beta\"]\n",
     )?;
-    fs::create_dir_all(root.join("no-features-crate"))?;
+    fs::create_dir_all(root.join("crates/no-features-crate"))?;
     fs::write_string(
-        root.join("no-features-crate/Cargo.toml"),
+        root.join("crates/no-features-crate/Cargo.toml"),
         "[package]\nname = \"no-features-crate\"\n",
     )?;
     ensure_eq(

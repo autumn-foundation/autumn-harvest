@@ -10,13 +10,13 @@ use smop::prelude::*;
 
 use super::pyjson::{self, Value};
 use super::{
-    BranchKey, FileRow, check, files_markdown, from_export, merge, parse_lcov, raised,
-    ratchet_markdown, render_lcov, round_down, summarize, summary_value,
+    BranchKey, FileRow, check, files_markdown, from_export, merge, missed_report, parse_lcov,
+    raised, ratchet_markdown, render_lcov, round_down, summarize, summary_value,
 };
 
 /// The first shard of the merge fixture.
 pub const SHARD_A: &str = "TN:
-SF:/w/r/autumn-harvest/src/queue.rs
+SF:/w/r/crates/autumn-harvest/src/queue.rs
 FN:3,f
 FNDA:1,f
 DA:3,1
@@ -28,7 +28,7 @@ BRH:1
 LF:2
 LH:1
 end_of_record
-SF:/w/r/autumn-harvest/src/erase.rs
+SF:/w/r/crates/autumn-harvest/src/erase.rs
 DA:1,0
 LF:1
 LH:0
@@ -36,7 +36,7 @@ end_of_record
 ";
 
 /// The second shard of the merge fixture.
-pub const SHARD_B: &str = "SF:/w/r/autumn-harvest/src/queue.rs
+pub const SHARD_B: &str = "SF:/w/r/crates/autumn-harvest/src/queue.rs
 DA:4,2
 DA:5,0
 BRDA:4,0,0,-
@@ -56,7 +56,7 @@ end_of_record
 pub const EXPORT: &str = r#"{
   "type": "llvm.coverage.json.export",
   "data": [{"files": [{
-    "filename": "/w/r/autumn-harvest/src/timeout.rs",
+    "filename": "/w/r/crates/autumn-harvest/src/timeout.rs",
     "segments": [
       [1, 1, 5, true, true, false], [1, 10, 0, false, false, false],
       [3, 1, 2, true, true, false], [3, 5, 7, true, true, false],
@@ -71,7 +71,7 @@ pub const EXPORT: &str = r#"{
     "branches": [[3, 5, 3, 8, 2, 0, 0, 0, 4], [3, 5, 3, 8, 1, 1, 0, 0, 4]],
     "expansions": [{
       "source_region": [6, 3, 6, 20, 1, 0, 1, 1],
-      "filenames": ["/w/r/autumn-harvest/src/timeout.rs", "/w/r/m.rs", "/w/r/n.rs"],
+      "filenames": ["/w/r/crates/autumn-harvest/src/timeout.rs", "/w/r/m.rs", "/w/r/n.rs"],
       "branches": [
         [40, 9, 40, 14, 1, 0, 1, 0, 4], [40, 9, 40, 14, 0, 2, 2, 0, 4],
         [40, 9, 40, 14, 4, 0, 1, 0, 4]
@@ -133,7 +133,7 @@ fn export_rules() -> Result<()> {
     let doc: serde_json::Value = serde_json::from_str(EXPORT)?;
     let records = from_export(&doc, "/w/r")?;
     let timeout = records
-        .get("autumn-harvest/src/timeout.rs")
+        .get("crates/autumn-harvest/src/timeout.rs")
         .ok_or_else(|| anyhow!("the export has no timeout.rs"))?;
     // Lines 2 and 4 follow a segment with no count. Line 6 follows a counted
     // region. Line 8 starts a skipped region. Line 10 starts with a gap, so
@@ -184,18 +184,24 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
     let b = parse_lcov(SHARD_B, "/w/r/")?;
     let keys: Vec<&str> = a.keys().map(String::as_str).collect();
     check_that!(
-        keys == ["autumn-harvest/src/erase.rs", "autumn-harvest/src/queue.rs"],
+        keys == [
+            "crates/autumn-harvest/src/erase.rs",
+            "crates/autumn-harvest/src/queue.rs"
+        ],
         "{keys:?}"
     );
     for root in ["", "/other"] {
         let parsed = parse_lcov(SHARD_B, root)?;
         let keys: Vec<&str> = parsed.keys().map(String::as_str).collect();
-        check_that!(keys == ["/w/r/autumn-harvest/src/queue.rs"], "{keys:?}");
+        check_that!(
+            keys == ["/w/r/crates/autumn-harvest/src/queue.rs"],
+            "{keys:?}"
+        );
     }
 
     let merged = merge(&[a.clone(), b]);
     let queue = merged
-        .get("autumn-harvest/src/queue.rs")
+        .get("crates/autumn-harvest/src/queue.rs")
         .ok_or_else(|| anyhow!("the merge has no queue.rs"))?;
     check_that!(
         queue.lines == lines(&[(3, 1), (4, 2), (5, 0)]),
@@ -209,7 +215,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
     );
     let twice = merge(&[a.clone(), a]);
     let twice_lines = twice
-        .get("autumn-harvest/src/queue.rs")
+        .get("crates/autumn-harvest/src/queue.rs")
         .map(|d| d.lines.clone())
         .unwrap_or_default();
     check_that!(twice_lines == lines(&[(3, 2), (4, 0)]), "{twice_lines:?}");
@@ -219,7 +225,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
 
     let files = summarize(&merged);
     let queue = files
-        .get("autumn-harvest/src/queue.rs")
+        .get("crates/autumn-harvest/src/queue.rs")
         .copied()
         .ok_or_else(|| anyhow!("the summary has no queue.rs"))?;
     check_that!(
@@ -235,7 +241,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
         "{queue:?}"
     );
     let erase = files
-        .get("autumn-harvest/src/erase.rs")
+        .get("crates/autumn-harvest/src/erase.rs")
         .copied()
         .ok_or_else(|| anyhow!("the summary has no erase.rs"))?;
     check_that!(
@@ -248,7 +254,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
 /// The ratchet: the floor check, the floor raise and the Markdown.
 #[allow(clippy::too_many_lines)]
 fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
-    const QUEUE: &str = "autumn-harvest/src/queue.rs";
+    const QUEUE: &str = "crates/autumn-harvest/src/queue.rs";
     let summary = summary_value(files);
     let queue_floor = r#"{"lines": 66.0, "branches": 100.0}"#;
 
@@ -268,7 +274,7 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
         "{found:?}"
     );
     let found = check(
-        &base("autumn-harvest/src/gone.rs", queue_floor, 0.5)?,
+        &base("crates/autumn-harvest/src/gone.rs", queue_floor, 0.5)?,
         &summary,
     )?;
     check_that!(
@@ -277,7 +283,7 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
     );
     let erase_floor = r#"{"lines": 0.0, "branches": 10.0}"#;
     let found = check(
-        &base("autumn-harvest/src/erase.rs", erase_floor, 0.5)?,
+        &base("crates/autumn-harvest/src/erase.rs", erase_floor, 0.5)?,
         &summary,
     )?;
     check_that!(
@@ -306,7 +312,9 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
 
     let text = ratchet_markdown(&low, &summary, &check(&low, &summary)?, false)?;
     check_that!(
-        text.contains("| `autumn-harvest/src/queue.rs` | 66.67% | 50.00% | 100.00% | 100.00% |"),
+        text.contains(
+            "| `crates/autumn-harvest/src/queue.rs` | 66.67% | 50.00% | 100.00% | 100.00% |"
+        ),
         "{text}"
     );
     check_that!(
@@ -315,7 +323,8 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
     );
     let text = ratchet_markdown(&high, &summary, &check(&high, &summary)?, false)?;
     check_that!(
-        text.contains("- FAIL: autumn-harvest/src/queue.rs: lines") && !text.contains("can rise"),
+        text.contains("- FAIL: crates/autumn-harvest/src/queue.rs: lines")
+            && !text.contains("can rise"),
         "{text}"
     );
     let text = files_markdown(files);
@@ -324,11 +333,11 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
         "{text}"
     );
     check_that!(
-        text.contains("| `autumn-harvest/src/erase.rs` | 0.00% (0/1) | n/a (0/0) |"),
+        text.contains("| `crates/autumn-harvest/src/erase.rs` | 0.00% (0/1) | n/a (0/0) |"),
         "{text}"
     );
     let erase = files
-        .get("autumn-harvest/src/erase.rs")
+        .get("crates/autumn-harvest/src/erase.rs")
         .copied()
         .ok_or_else(|| anyhow!("the summary has no erase.rs"))?;
     let root_crate = BTreeMap::from([("src/lib.rs".to_string(), erase)]);
@@ -368,6 +377,49 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
     check_that!(
         floors_of(&kept, QUEUE)?.get("tolerance") == Some(&Value::Float(1.5)),
         "raised must keep a module tolerance"
+    );
+
+    // A directory module sums the rows of its files (issue #2833).
+    let dir = json(
+        r#"{"files": {"d/a.rs": {"lines_hit": 1, "lines_total": 4, "lines_pct": 25.0, "branches_hit": 0, "branches_total": 0, "branches_pct": null}, "d/b.rs": {"lines_hit": 3, "lines_total": 4, "lines_pct": 75.0, "branches_hit": 1, "branches_total": 2, "branches_pct": 50.0}, "e.rs": {"lines_hit": 0, "lines_total": 8, "lines_pct": 0.0, "branches_hit": 0, "branches_total": 0, "branches_pct": null}}}"#,
+    )?;
+    let at_sum = base("d/", r#"{"lines": 50.0, "branches": 50.0}"#, 0.5)?;
+    check_that!(check(&at_sum, &dir)?.is_empty(), "a directory at its floor");
+    let above_sum = base("d/", r#"{"lines": 51.0, "branches": 50.0}"#, 0.5)?;
+    let found = check(&above_sum, &dir)?;
+    check_that!(
+        found.len() == 1 && found[0].contains("lines"),
+        "a directory below its floor: {found:?}"
+    );
+    let missing = check(
+        &base("f/", r#"{"lines": 1.0, "branches": null}"#, 0.5)?,
+        &dir,
+    )?;
+    check_that!(
+        missing.len() == 1 && missing[0].contains("no coverage data"),
+        "an empty directory: {missing:?}"
+    );
+
+    // A failed module names its missed lines, most missed file first.
+    let missed = parse_lcov(
+        "SF:d/a.rs\nDA:1,1\nDA:2,0\nDA:4,0\nDA:5,3\nDA:9,0\nend_of_record\n\
+         SF:d/b.rs\nDA:1,0\nDA:2,0\nDA:3,0\nend_of_record\n\
+         SF:d/c.rs\nDA:1,1\nend_of_record\n\
+         SF:e.rs\nDA:1,0\nend_of_record\n",
+        "",
+    )?;
+    let report = missed_report(&missed, "d/");
+    check_that!(
+        report
+            == "Missed lines under d/, most missed first:\n  \
+                d/a.rs: 3 of 5 lines missed: 2-4, 9\n  \
+                d/b.rs: 3 of 3 lines missed: 1-3\n",
+        "a directory report: {report:?}"
+    );
+    let report = missed_report(&missed, "d/c.rs");
+    check_that!(
+        report.ends_with("  none\n"),
+        "a file with no missed line: {report:?}"
     );
 
     // Float error must not move a floor or the tolerance edge.

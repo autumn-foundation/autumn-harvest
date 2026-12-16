@@ -207,6 +207,6 @@ None shipped, correctly:
 # in either.
 
 # INIT_SQL concatenation check:
-od -c "autumn-harvest/migrations/20260906014820_harvest_completion_trigger_outbox_backoff/up.sql" | tail -3
-head -c 200 "autumn-harvest/migrations/20260726000000_harvest_shard_generation/up.sql"
+od -c "crates/autumn-harvest/migrations/20260906014820_harvest_completion_trigger_outbox_backoff/up.sql" | tail -3
+head -c 200 "crates/autumn-harvest/migrations/20260726000000_harvest_shard_generation/up.sql"
 ```

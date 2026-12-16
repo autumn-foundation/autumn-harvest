@@ -1,0 +1,31 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/record.rs`. See `docs/ledger/README.md`.
+
+["begin_migration"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_shard_migrations"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["load_migration"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_migrations"]
+measured = "unmeasured"
+
+["record_attempt"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_shard_migrations"]
+measured = "unmeasured"
+
+["set_phase"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_shard_migrations"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"

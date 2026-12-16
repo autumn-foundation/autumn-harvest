@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/mutex.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/mutex.rs`. See `docs/ledger/README.md`.
 
 ["db_ops::advisory_lock"]
 driver = "per_task"
@@ -91,7 +91,7 @@ driver = "per_task"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_mutex_locks", "harvest_mutex_waiters"]
-measured = "docs/performance-hot-path-round-trips.md"
+measured = "docs/performance-mutex-waiter-holder-scan.md"
 
 ["db_ops::table_present"]
 driver = "setup"

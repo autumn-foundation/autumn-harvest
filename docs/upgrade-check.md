@@ -66,7 +66,7 @@ async fn main() {
 }
 ```
 
-The `upgrade_check` example in `autumn-harvest/examples/` is a complete
+The `upgrade_check` example in `crates/autumn-harvest/examples/` is a complete
 binary.
 
 The replay must run as the candidate worker runs. A workflow can branch on

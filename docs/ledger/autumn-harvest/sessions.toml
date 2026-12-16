@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/sessions.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/sessions.rs`. See `docs/ledger/README.md`.
 
 ["break_session_and_fail_members"]
 driver = "per_task"

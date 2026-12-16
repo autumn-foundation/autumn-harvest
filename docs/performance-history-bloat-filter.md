@@ -1,6 +1,6 @@
 # The `min_history_events` / `history_bloat_min_events` threshold filter
 
-Three query builders in `autumn-harvest-plugin/src/api.rs` — `load_workflows`,
+Three query builders in `crates/autumn-harvest-plugin/src/api.rs` — `load_workflows`,
 `load_stalled_workflows`, and `load_history_bloat_workflows` — answer the same
 question against `harvest_events`: *"does this execution's recorded history
 have at least N events?"* All three had independently hand-copied the same
@@ -249,7 +249,7 @@ shape. `N == 0` is handled as an explicit early return in
 which Postgres rejects.
 
 **In the committed test suite**
-(`autumn-harvest-plugin/tests/history_bloat_integration.rs`), two dedicated
+(`crates/autumn-harvest-plugin/tests/history_bloat_integration.rs`), two dedicated
 regression tests —
 `min_history_events_exact_boundary_and_off_by_one_are_precise` and
 `history_bloat_min_events_exact_boundary_and_off_by_one_are_precise` — pin
@@ -287,7 +287,7 @@ row that survives the rest of the `WHERE` clause — a structurally different
 execution shape the single-row synthetic benchmark never exercises (PR #1173
 review, [discussion_r3786205954][pr-1173-r3786205954]).
 
-To answer that directly, `autumn-harvest-plugin/tests/real_query_probe.rs`
+To answer that directly, `crates/autumn-harvest-plugin/tests/real_query_probe.rs`
 drives `GET /workflows?min_history_events=10000` and `GET
 /workflows?history_bloat_min_events=10000` through the actual
 `harvest_api_router` (`tower::ServiceExt::oneshot`, no network port bound,

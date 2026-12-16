@@ -78,7 +78,7 @@ The chosen option is in bold.
   dependencies outside its own project, and it is MIT or Apache-2.0.
 - **Yellow (benefits).** Each log capture test in the plugin library gets
   the fix: `durable_route`, `process_role`, `mcp_unserved` and `plugin`.
-  The binaries in `autumn-harvest-plugin/tests/` do not link the module.
+  The binaries in `crates/autumn-harvest-plugin/tests/` do not link the module.
   None of them captures logs today.
 - **Green (ideas).** A test subscriber can block in `register_callsite`.
   That holds thread X at step 1, so the race occurs each time.
@@ -87,7 +87,7 @@ The chosen option is in bold.
 
 ## 5. Decision
 
-- `autumn-harvest-plugin/src/trace_keepers.rs` is a test module. A
+- `crates/autumn-harvest-plugin/src/trace_keepers.rs` is a test module. A
   `#[ctor]` function makes two `NoSubscriber` dispatchers. A `static`
   keeps them for the whole process.
 - `capture()` in `durable_route.rs` loses its `KEEP`.

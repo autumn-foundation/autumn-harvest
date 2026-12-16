@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/task_type.rs`. See `docs/ledger/README.md`.
+
+["db_clock_now"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"

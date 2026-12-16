@@ -1,18 +1,26 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/schedule.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/schedule.rs`. See `docs/ledger/README.md`.
 
 ["active_runs"]
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_executions"]
+tables = ["harvest_executions", "harvest_start_throttle"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
-["advance"]
+["buffered_names"]
 driver = "per_tick"
 backend = ["sqlite"]
-kind = ["write"]
+kind = ["read"]
 tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["cleanup_targets"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
@@ -24,11 +32,19 @@ tables = ["harvest_schedule_overrides"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
+["decisions"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedule_decisions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
 ["delete"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["write"]
-tables = ["harvest_schedule_overrides", "harvest_schedules"]
+tables = ["harvest_backfill_log", "harvest_schedule_overrides", "harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
@@ -36,6 +52,30 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["exhaust"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["finish_drain"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["finish_fire"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
 tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
@@ -62,13 +102,6 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_schedules"]
 measured = "unmeasured"
-
-["load_due"]
-driver = "per_tick"
-backend = ["sqlite"]
-kind = ["read"]
-tables = ["harvest_schedules"]
-measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
 ["load_override"]
@@ -79,11 +112,83 @@ tables = ["harvest_schedule_overrides"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
-["set_override"]
+["load_row"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["on_run_closed"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions", "harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["record_catchup_drops"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["record_decision"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedule_decisions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["replace_override"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_schedule_overrides", "harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["reserve_manual_run"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["set_auto_paused"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["set_buffer"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["set_due_at"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["set_next"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 
@@ -94,6 +199,13 @@ kind = ["read", "write"]
 tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["stored_code"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
 
 ["write_row"]
 driver = "per_request"

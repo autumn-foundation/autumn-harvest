@@ -1,6 +1,6 @@
 //! A bulk redrive puts each row inside its own slot (issue #1832).
 //!
-//! `dlq::spread_offset_nanos` gives row `index` of `count` an offset in a
+//! `dlq_model::spread_offset_nanos` gives row `index` of `count` an offset in a
 //! window. The offset is the slot start plus a jitter of
 //! `floor(slot * mix / 2^64)`. These proofs show three things for every
 //! input:
@@ -126,7 +126,7 @@ pub proof fn lemma_offset_in_slot(index: int, count: int, window: int, mix: int)
     }
 }
 
-// mirror: autumn-harvest/src/dlq.rs spread_offset_nanos
+// mirror: crates/autumn-harvest/src/dlq_model.rs spread_offset_nanos
 pub fn spread_offset_nanos(index: u128, count: u128, window: u128, mix: u64) -> (r: u128)
     requires
         count > 0,

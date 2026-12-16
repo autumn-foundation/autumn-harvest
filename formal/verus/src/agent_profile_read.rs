@@ -30,7 +30,7 @@ pub open spec fn spec_op_profile<P, V, E>(base: P, active: Option<(V, Result<P, 
     }
 }
 
-// mirror: autumn-harvest-agent/src/agent/profile_read.rs op_profile
+// mirror: crates/autumn-harvest-agent/src/agent/profile_read.rs op_profile
 pub fn op_profile<P, V, E>(base: P, active: Option<(V, Result<P, E>)>) -> (r: Result<
     (P, Option<V>),
     (V, E),
@@ -88,7 +88,7 @@ pub open spec fn spec_reloaded<R, E>(current: R, read: Result<R, E>) -> (R, Opti
     }
 }
 
-// mirror: autumn-harvest-agent/src/agent/profile_read.rs reloaded
+// mirror: crates/autumn-harvest-agent/src/agent/profile_read.rs reloaded
 pub fn reloaded<R, E>(current: R, read: Result<R, E>) -> (r: (R, Option<E>))
     ensures
         r == spec_reloaded(current, read),

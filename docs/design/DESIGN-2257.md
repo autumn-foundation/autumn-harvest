@@ -46,7 +46,7 @@ decision path.**
 | B2 | A new histogram `harvest.workflow.resident.duration{workflow, queue, outcome}`. It times each decision from the start of the history load to the end of the first drive. | **Adopted.** It gives the cold p99 on a fleet. |
 | B3 | Add `outcome` to `harvest.workflow.duration`. | Rejected. That metric starts after the load. A label change also breaks dashboards. |
 | B4 | A histogram of the history load only. | Rejected for now. B2 covers the load. The bench splits load from replay. |
-| B5 | A bench in `autumn-harvest/benches`. | Rejected. The core crate cannot depend on `autumn-harvest-sqlite`. |
+| B5 | A bench in `crates/autumn-harvest/benches`. | Rejected. The core crate cannot depend on `autumn-harvest-sqlite`. |
 | B6 | A measurement crate `examples/history-load-gate`. It seeds a history through the real append paths of both stores and times the real load paths. | **Adopted.** |
 | B7 | Seed 100k runs through the start API. | Rejected. Too slow. The crate clones one template run in SQL. |
 | B8 | Time the owner restart as the cold load of every live run. | **Adopted.** After a restart, each live run replays cold once. |

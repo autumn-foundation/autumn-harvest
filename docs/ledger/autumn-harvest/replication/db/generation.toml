@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/replication/db/generation.rs`. See `docs/ledger/README.md`.
+
+["bump_generation"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"
+
+["current_generation"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"
+
+["ensure_generation_row"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"

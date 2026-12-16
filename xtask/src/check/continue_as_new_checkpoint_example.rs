@@ -16,7 +16,7 @@
 //! audit never catches it, because that audit only runs `rustfmt`. A syntax
 //! check does not see a type error. The identical broken snippet also lived,
 //! unenforced, in the module-doc comment of
-//! `autumn-harvest/examples/long_lived_entity_deadline.rs`. It was marked
+//! `crates/autumn-harvest/examples/long_lived_entity_deadline.rs`. It was marked
 //! `rust,ignore`, so nothing compiled it either.
 //!
 //! This guard compiles each pinned snippet with `cargo check`. It does not
@@ -43,7 +43,7 @@ use crate::util;
 
 const EXAMPLE_NAME: &str = "_onramp_doc_check_continue_as_new_checkpoint";
 const DOC: &str = "docs/getting-started/07-reliability-knobs.md";
-const RS: &str = "autumn-harvest/examples/long_lived_entity_deadline.rs";
+const RS: &str = "crates/autumn-harvest/examples/long_lived_entity_deadline.rs";
 
 /// The harness that precedes each snippet.
 ///
@@ -51,7 +51,7 @@ const RS: &str = "autumn-harvest/examples/long_lived_entity_deadline.rs";
 /// assumes context from the chapter. The `use autumn_harvest::prelude::*;`
 /// line of the `.rs` snippet repeats the one here, and an identical repeated
 /// glob import is not an error. `SubState` matches the real one in
-/// `autumn-harvest/examples/long_lived_entity_deadline.rs`.
+/// `crates/autumn-harvest/examples/long_lived_entity_deadline.rs`.
 const HARNESS_PRELUDE: &str = "#![allow(clippy::all, clippy::pedantic, clippy::nursery, dead_code)]
 use autumn_harvest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -69,8 +69,9 @@ pub struct Args {}
 /// Runs `cargo xtask check continue-as-new-checkpoint-example`.
 pub fn run(_args: Args) -> Result<ExitCode> {
     let root = util::repo_root();
-    let example =
-        ScratchExample::claim(root.join(format!("autumn-harvest/examples/{EXAMPLE_NAME}.rs")));
+    let example = ScratchExample::claim(
+        root.join(format!("crates/autumn-harvest/examples/{EXAMPLE_NAME}.rs")),
+    );
     let report = evaluate(&root, |source| {
         example.write(source)?;
         support::cargo_merged(
@@ -150,7 +151,7 @@ fn evaluate(
             report.err(output);
             report.err("");
             report.fail(
-                "See the real, compiling subscription_entity fn in autumn-harvest/examples/long_lived_entity_deadline.rs.",
+                "See the real, compiling subscription_entity fn in crates/autumn-harvest/examples/long_lived_entity_deadline.rs.",
             );
         }
         Ok(())

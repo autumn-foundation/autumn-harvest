@@ -5,7 +5,7 @@ timeout), lowering onto the existing #476 `receive_signal_timeout` /
 `match_signal_or_timer` machinery. **No new `WorkflowEvent` variant, no
 migration.**
 
-## 1. Node model (core `autumn-harvest/src/dag.rs`)
+## 1. Node model (core `crates/autumn-harvest/src/dag.rs`)
 
 A gate is a `DagTask` whose new `signal: Option<DagSignalGate>` field is `Some`.
 A gate has **no activity dispatch**; its node identity (`activity_name`) is the

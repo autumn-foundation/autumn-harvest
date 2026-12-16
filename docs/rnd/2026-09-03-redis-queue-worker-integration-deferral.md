@@ -9,7 +9,7 @@
 
 **Status:** deferral record — no RFC, no code change, no decision required from
 architecture review.
-**Scope examined:** `autumn-harvest-redis/`, `autumn-harvest/src/worker.rs`,
+**Scope examined:** `crates/autumn-harvest-redis/`, `crates/autumn-harvest/src/worker.rs`,
 `docs/autumn-workflow-architecture.md` (Phase 4 roadmap), `docs/performance.md`
 (issue #786 and its follow-up fixes), `docs/plans/vantage-spec-redis-adapter.md`,
 `docs/assays/0001-redis-adapter-throughput-ceiling.md`. Full history through
@@ -20,7 +20,7 @@ architecture review.
 Roadmap doc `docs/autumn-workflow-architecture.md` lists "Optional Redis-backed
 task queue adapter (`autumn-harvest-redis`)" under **Phase 4: Advanced Features
 (ongoing)** — no date, no owner. The crate exists (shipped, tested, 1,243
-lines) but its own module doc (`autumn-harvest-redis/src/lib.rs:55-65`) states
+lines) but its own module doc (`crates/autumn-harvest-redis/src/lib.rs:55-65`) states
 it is not wired into `worker.rs`: doing so requires **splitting the worker's
 transactional boundary** — today "append events + update queue row" happens in
 one Diesel transaction; wiring Redis changes that to "append events, commit,
@@ -52,7 +52,7 @@ boundary refactor be scheduled now? **No — deferred, pending a trigger below.*
   (`Sort Key` leads with a non-indexable `CASE` on `sticky_worker_id`/
   `sticky_until`, defeating `idx_harvest_tq_poll`'s ordering). Diagnosed,
   not designed. It is also Postgres-specific, not storage-agnostic: the
-  defect lives inside `claim_task_query()`'s SQL (`autumn-harvest/src/
+  defect lives inside `claim_task_query()`'s SQL (`crates/autumn-harvest/src/
   queue.rs:605-779`), tied to `idx_harvest_tq_poll`, `NOW()`, and `FOR
   UPDATE SKIP LOCKED`; a fix helps only the Postgres backend and may need
   a migration for a supporting index. That narrows the comparison: it is
@@ -76,7 +76,7 @@ undo. Building it now and reverting later: the standalone crate is already an
 isolated, optional workspace member, so ripping out an unshipped integration
 attempt is cheap in itself, but the refactor's natural landing zone is
 `worker.rs` — already the repo's second-largest file (36,170 lines, behind
-only `autumn-harvest-plugin/src/api.rs` at 55,261) and its second-most-coupled
+only `crates/autumn-harvest-plugin/src/api.rs` at 55,261) and its second-most-coupled
 by commit-touch frequency (170 touches, 31.0% of all
 commits with `*.rs` changes over full history; `worker.rs` × `context.rs` is
 the single strongest co-change edge in the repo at 87 commits). Landing an
@@ -107,7 +107,7 @@ fact — nothing sets a deadline this leaves unmet.
 Only half-drawn. `autumn-harvest-redis` defines a `TaskQueueAdapter` trait
 covering the same conceptual operations
 (`enqueue`/`claim`/`complete`/`fail`/`recover_pending`) as the Postgres path,
-but that trait's own doc comment (`autumn-harvest-redis/src/adapter.rs:3-9`)
+but that trait's own doc comment (`crates/autumn-harvest-redis/src/adapter.rs:3-9`)
 says it has exactly one production implementation — Redis — because
 adapting the Postgres function-shaped API in `worker.rs` to it is itself
 "a non-trivial refactor," not yet attempted. So what's kept is Redis-side

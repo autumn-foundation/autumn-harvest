@@ -172,7 +172,7 @@ The `autumn-harvest-plugin` crate ships adapters for `PayloadStore` and
 | `gcs` | `object_store::gcs::GcsBackend` on the GCS JSON API. It uses the `reqwest` client that the plugin already has. |
 
 ```toml
-autumn-harvest-plugin = { version = "0.11", features = ["s3"] }
+autumn-harvest-plugin = { version = "0.12", features = ["s3"] }
 ```
 
 ```rust
@@ -515,6 +515,15 @@ cache or with another writer.
 Give each retention process the full shard list. The sweep checks only the
 databases in its own pool set. A reference on an unlisted database is
 invisible, and the sweep deletes that blob.
+
+The purge of a run applies the same check before it releases a blob of that
+run. It deletes the blob only when no database of the pool set references
+it. A content-addressed store gives one key to equal bytes, so a run on
+another shard can hold the same key. A failed check deletes no blob, and
+the orphan sweep collects it later.
+
+The SQLite backend applies the same rule to the files that share one store.
+See [A store that several files share](sqlite-backend.md#a-store-that-several-files-share).
 
 ---
 

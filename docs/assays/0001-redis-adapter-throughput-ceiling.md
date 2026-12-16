@@ -16,7 +16,7 @@ to satisfy that spec's stated success line:
 > and claim operations.
 
 No benchmark for this crate exists anywhere in the repository (`grep -rn
-"throughput\|ops/sec\|tasks/sec\|bench" autumn-harvest-redis/` matches nothing
+"throughput\|ops/sec\|tasks/sec\|bench" crates/autumn-harvest-redis/` matches nothing
 but a doc comment). Meanwhile `docs/performance.md` — which *does* measure the
 Postgres claim path this crate is meant to escape — publishes real numbers far
 below the "~10k ops/sec ceiling" the crate's own module doc and
@@ -32,7 +32,7 @@ network hop — does `RedisTaskQueue` sustain ≥10,000 enqueue→claim→comple
 round trips/sec through its own public API?**
 
 A second, structural fact surfaced during prior-art reading and is reported
-regardless of the throughput number: `autumn-harvest-redis/src/lib.rs`'s own
+regardless of the throughput number: `crates/autumn-harvest-redis/src/lib.rs`'s own
 module doc states the crate is **not wired into `worker.rs`** — "this crate
 ships the adapter and its tests so the integration work can build on a stable
 foundation" — meaning no operator can use it as an escape hatch today, at any
@@ -113,7 +113,7 @@ worker-integration follow-up get scheduled), not a request to build anything.
 - `docs/benchmarks.md` — end-to-end workflow throughput (23.73-35.70
   workflows/sec at 1-2 shards); a different metric (completed workflows, not
   raw queue ops) and not directly comparable, noted for completeness only.
-- `autumn-harvest-redis/src/lib.rs` — the crate's own module doc, which is the
+- `crates/autumn-harvest-redis/src/lib.rs` — the crate's own module doc, which is the
   source of the "not wired into worker.rs" structural finding above.
 - No prior benchmark of `autumn-harvest-redis` exists (`git log --oneline
   --all -- autumn-harvest-redis` shows two commits: initial delivery and an
@@ -170,7 +170,7 @@ no`.
 >
 > Automated review then checked that approximation against the actual
 > Postgres harness source
-> (`autumn-harvest/tests/integration/claim_bench_support.rs`) and found it
+> (`crates/autumn-harvest/tests/integration/claim_bench_support.rs`) and found it
 > still wasn't matched: that harness spreads a scenario's backlog across
 > **4 queues** (`headline_scenario` and the backlog-depth sweep both use
 > `queues: 4`), and deliberately claims only a bounded fraction of it —
@@ -230,7 +230,7 @@ no`.
   This is the single largest stub and the reason the number below is a
   best-case ceiling, not a deployment-representative one: `autumn-harvest`'s
   worker does not call this adapter at all today (see Prior art). The
-  transactional-boundary refactor `autumn-harvest-redis/src/lib.rs` describes
+  transactional-boundary refactor `crates/autumn-harvest-redis/src/lib.rs` describes
   as a required follow-up is entirely unbuilt, so nothing measured here says
   anything about what throughput would survive that refactor.
 - Loopback only. A real deployment's Redis is typically a separate host; a
@@ -351,7 +351,7 @@ workers does not clear 10,000/sec on this hardware — a real, if
 narrower, finding, not a verdict on the crate as a whole.
 
 Separately, and unaffected by any of the above either way:
-`autumn-harvest-redis/src/lib.rs`'s own module doc states the crate has never
+`crates/autumn-harvest-redis/src/lib.rs`'s own module doc states the crate has never
 been wired into `worker.rs` — the transactional-boundary split it describes
 as a prerequisite is unbuilt. Whatever this adapter can sustain in isolation,
 no operator can turn it on as the "escape hatch"

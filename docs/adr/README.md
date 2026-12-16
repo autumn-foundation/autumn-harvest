@@ -3,7 +3,7 @@
 An ADR records one decision, its context and its consequences. Name a new
 ADR `NNNN-<slug>.md`, with the next free number. Add one row to this
 index, in file order, with the title of the ADR. The guard
-`autumn-harvest-agent/tests/refine_docs.rs` fails when an ADR has no row,
+`crates/autumn-harvest-agent/tests/refine_docs.rs` fails when an ADR has no row,
 or when a row holds another title.
 
 Some numbers name more than one ADR. Those records predate the rule of
@@ -36,3 +36,9 @@ them.
 | [0016](0016-agent-refinement.md) | Agent refinement is offline and operator-governed |
 | [0017](0017-inference-strategies.md) | Inference strategies are workflows over durable child runs |
 | [0018](0018-jiff-date-and-time.md) | Dates and times use jiff |
+| [0019](0019-sqlite-drive-path.md) | The SQLite drive path keeps plans, history and one sync fewer |
+| [0020](0020-consolidation-edit-verbs.md) | A consolidation pass can replace and remove facts |
+| [0021](0021-sqlite-driver-deadline-wait.md) | An idle SQLite driver waits for its next deadline |
+| [0022](0022-end-user-authorization.md) | A tool call can wait for the end user to connect an account |
+| [0023](0023-write-reversibility.md) | A tool call carries a reversibility class, and a unit of work allows one pivot |
+| [0024](0024-wasm-sandbox-crate.md) | The wasmtime sandbox is its own crate |

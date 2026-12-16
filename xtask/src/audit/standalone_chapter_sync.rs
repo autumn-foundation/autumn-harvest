@@ -69,17 +69,17 @@ const REQUIRED_RUN_KINDS: [&str; 3] = ["serve", "expect", "preflight"];
 /// Each pair is (file, line). The line must appear in the file, uncommented.
 const REQUIRED_WIRING: [(&str, &str); 5] = [
     (
-        "autumn-harvest-plugin/src/lib.rs",
+        "crates/autumn-harvest-plugin/src/lib.rs",
         r#"#[cfg(all(doctest, feature = "metrics", feature = "webhooks"))]"#,
     ),
     (
-        "autumn-harvest-plugin/src/lib.rs",
-        r#"#[doc = include_str!("../../docs/embedding.md")]"#,
+        "crates/autumn-harvest-plugin/src/lib.rs",
+        r#"#[doc = include_str!("../../../docs/embedding.md")]"#,
     ),
     (CI, "cargo xtask audit standalone-chapter-sync"),
     (
         CI,
-        "cargo test -p autumn-harvest-plugin --features metrics,webhooks --doc EmbeddingDocSnippets 2>&1 | tee embedding-doctests.log",
+        "cargo xtask ci expect-tests -- test -p autumn-harvest-plugin --features metrics,webhooks --doc EmbeddingDocSnippets",
     ),
     (CI, "run: cargo xtask dev run-standalone-chapter"),
 ];

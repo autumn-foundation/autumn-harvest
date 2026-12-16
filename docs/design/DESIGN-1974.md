@@ -151,11 +151,11 @@ The frames are the `/stream` frames. The SSE `id:` is the offset.
 | Acceptance criterion | Test |
 |---|---|
 | Design note | This file. |
-| Resume with no gap and no duplicate | `durable_stream_resume_has_no_gap_and_no_duplicate` in `autumn-harvest-plugin/tests/progress_stream_integration.rs`. |
+| Resume with no gap and no duplicate | `durable_stream_resume_has_no_gap_and_no_duplicate` in `crates/autumn-harvest-plugin/tests/progress_stream_integration.rs`. |
 | No drop under back-pressure | `durable_stream_slow_reader_receives_every_chunk` in the same file. |
 | Docs describe both modes | `docs/streaming-progress.md`. |
 
 Unit tests in `context.rs` cover the offset and the queue bound. Store tests in
-`autumn-harvest/tests/integration/durable_stream_tests.rs` cover the dedup, the
+`crates/autumn-harvest/tests/integration/durable_stream_tests.rs` cover the dedup, the
 monotonic insert, the cap, the batch insert and the `LISTEN` wake. Harness tests are in
 `publish_progress_tests.rs` and in `testing.rs`.

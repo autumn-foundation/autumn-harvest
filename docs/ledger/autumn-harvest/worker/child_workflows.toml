@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/child_workflows.rs`. See `docs/ledger/README.md`.
+
+["insert_awaited_child_execution"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["persist_all_started_child_workflows"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["persist_child_timeout_race"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_task_queue", "harvest_timers", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

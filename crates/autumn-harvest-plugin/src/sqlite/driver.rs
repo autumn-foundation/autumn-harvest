@@ -1,0 +1,2336 @@
+//! The SQLite driver task (issue #2467).
+//!
+//! One task owns the [`SqliteRuntime`], which is the only write handle on the
+//! Harvest file. It runs on the app's Tokio runtime, so an activity body runs
+//! there too, as on the Postgres worker.
+//!
+//! ```text
+//! HarvestSqlite (any task) ──► mpsc ──► driver task
+//!                                        loop:
+//!                                          take every queued command
+//!                                          poll_once()  ── progress? ──► loop
+//!                                          wait for a command or the next deadline
+//! ```
+//!
+//! SQLite has no `LISTEN`/`NOTIFY`. Each write of this process is a command,
+//! and a command drives at once. The next pass starts as soon as the command
+//! returns. Only time is left to watch. An idle driver therefore sleeps until
+//! the next deadline of the file. That is a due timer, a retry backoff, a run
+//! backoff, a run deadline or a schedule slot. A ceiling bounds each sleep,
+//! and a failed pass waits one tick. See [`idle_wait`] and ADR 0021
+//! (`docs/adr/0021-sqlite-driver-deadline-wait.md`).
+//!
+//! Exactly one command or one pass runs at a time. That is the single-writer
+//! contract of `autumn-harvest-sqlite`. A long activity body therefore delays
+//! the next command. Reads do not wait: they use a read-only connection.
+//!
+//! The retention pass runs between drive passes, on its own interval (issue
+//! #2471). So it is one more writer turn, never a second writer.
+
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use autumn_harvest::context::SharedState;
+use autumn_harvest::info::{ActivityInfo, WorkflowInfo};
+use autumn_harvest::payload_orphans::OrphanSweepState;
+use autumn_harvest::policy::WorkflowSchedule;
+use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
+use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
+use autumn_harvest_sqlite::{
+    Admission, AdmittedUpdate, PurgeCursor, PurgePolicy, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
+    UpdateWithStart, UpdateWithStartOutcome,
+};
+use autumn_web::fleet_layout::FleetDbKey;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use super::wake::WakeReport;
+
+/// The most commands the driver runs before each drive pass.
+///
+/// Without a bound, a steady stream of starts or signals keeps the queue
+/// non-empty, and the loop never reaches `poll_once`. Runs, due timers and
+/// retries would then stop moving while every request still succeeds.
+const COMMANDS_PER_PASS: usize = 32;
+
+/// How many commands may wait while the driver is busy.
+///
+/// A sender waits when the queue is full. The bound keeps a burst of HTTP
+/// starts from growing memory while one long activity runs.
+const COMMAND_BACKLOG: usize = 256;
+
+/// The longest wait of an idle driver, unless the tick is longer (ADR 0021).
+///
+/// The sleep runs on the monotonic clock, but a deadline is wall-clock time.
+/// So a jump of the wall clock delays a deadline by at most this ceiling.
+const IDLE_WAIT_CEILING: Duration = Duration::from_secs(5);
+
+/// How long an idle driver waits for a command before its next pass
+/// (ADR 0021).
+///
+/// `until` is the time to the next deadline or retention pass, or `None` when
+/// there is neither. The wait ends at `until` or at the ceiling, whichever
+/// comes first.
+///
+/// The ceiling is [`IDLE_WAIT_CEILING`] or `tick`, whichever is longer. When
+/// `failed` is `true`, the last pass or the read of the next deadline failed.
+/// The ceiling is then one `tick`, so a broken run cannot spin the driver.
+fn idle_wait(failed: bool, until: Option<Duration>, tick: Duration) -> Duration {
+    let ceiling = if failed {
+        tick
+    } else {
+        IDLE_WAIT_CEILING.max(tick)
+    };
+    until.map_or(ceiling, |until| until.min(ceiling))
+}
+
+/// The time from `now` to `at`, both in epoch milliseconds. A time in the
+/// past gives zero.
+fn until_ms(at: i64, now: i64) -> Duration {
+    Duration::from_millis(u64::try_from(at.saturating_sub(now)).unwrap_or(0))
+}
+
+/// The wait of an idle driver after a pass that started at `pass_started`, in
+/// epoch milliseconds. `failed` is `true` when that pass failed.
+///
+/// A deadline at or before `pass_started` is one that the pass could not
+/// clear. The read skips it, so it cannot spin the driver.
+fn next_wait(
+    runtime: &SqliteRuntime,
+    failed: bool,
+    pass_started: i64,
+    next_purge: Option<Instant>,
+    tick: Duration,
+) -> Duration {
+    let deadline = match runtime.next_wake_after(pass_started) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot read the next deadline");
+            return idle_wait(true, None, tick);
+        }
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
+    let purge = next_purge.map(|at| at.saturating_duration_since(Instant::now()));
+    let until = deadline
+        .map(|at| until_ms(at, now))
+        .into_iter()
+        .chain(purge)
+        .min();
+    idle_wait(failed, until, tick)
+}
+
+tokio::task_local! {
+    /// Set on a driver task. An activity and a workflow run on that task.
+    static DRIVER_TASK: ();
+}
+
+/// Whether the caller runs on a driver task, as an activity or a workflow
+/// does (issue #2470).
+///
+/// A call there that waits for the driver would wait for itself.
+pub fn on_driver() -> bool {
+    DRIVER_TASK.try_with(|()| ()).is_ok()
+}
+
+/// Run `future` as if on a driver task, for a test of [`on_driver`].
+#[cfg(test)]
+pub async fn scope_as_driver<F: Future>(future: F) -> F::Output {
+    DRIVER_TASK.scope((), future).await
+}
+
+/// A query replay, ready to run off the driver task.
+pub type QueryFuture = Pin<Box<dyn Future<Output = SqliteResult<Value>> + Send>>;
+
+/// What the driver registers before it opens the file.
+///
+/// The control driver and each tenant driver register from one registry.
+pub struct Registry {
+    /// The `#[workflow]` definitions.
+    pub workflows: Vec<WorkflowInfo>,
+    /// The `#[activity]` definitions.
+    pub activities: Vec<ActivityInfo>,
+    /// The declarative `#[update]` handlers.
+    pub updates: Vec<UpdateHandlerInfo>,
+    /// The declarative `#[signal]` handlers, for their payload schemas.
+    pub signals: Vec<autumn_harvest::SignalHandlerInfo>,
+    /// The declarative `#[query]` handlers (issue #2468).
+    pub queries: Vec<autumn_harvest::QueryHandlerInfo>,
+    /// The durable log sink policy. `None` stores no line (issue #2468).
+    pub log_policy: Option<autumn_harvest::context::WorkflowLogPolicy>,
+    /// The `HarvestPlugin::state` values.
+    pub state: SharedState,
+    /// The code schedules (issue #2471). Only the control Harvest gets them.
+    pub schedules: Vec<WorkflowSchedule>,
+    /// The `#[dag]` definitions (issue #2934). `workflows` holds the shadow
+    /// workflow of each one, as `HarvestBuilder::dags` adds it.
+    pub dags: Vec<autumn_harvest::DagInfo>,
+    /// `harvest.scheduler_enabled`. `false` fires no schedule.
+    pub scheduler_enabled: bool,
+    /// `WorkerConfig::max_concurrent_sessions`. `0` turns sessions off, as
+    /// on Postgres.
+    pub max_sessions: u32,
+    /// `WorkerConfig::labels`. An activity with `requires` runs only when
+    /// they meet it, as on Postgres.
+    pub worker_labels: std::collections::HashMap<String, String>,
+    /// `HarvestBuilder::write_ledger` (issue #3073). Each driver passes it to
+    /// its runtime, as the Postgres worker passes it to each attempt.
+    pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The cost hold of the worker configuration, or of
+    /// `HarvestPlugin::cost_deferrable_activities` (autumn#1720). Each
+    /// driver shares it, so one signal holds every file.
+    pub cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
+    /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
+    /// itself, as on Postgres.
+    pub max_workflow_pause_duration: Duration,
+    /// The worker id that hosts each worker session.
+    ///
+    /// One id serves each open of each file in this process. So a fleet that
+    /// closes a tenant and opens it again keeps the sessions of that tenant.
+    pub worker_id: String,
+    /// `HarvestPlugin::retention`. Each driver runs it on its own file.
+    pub retention: RetentionConfig,
+    /// The configuration that `GET /admin/config` reports. A test registry
+    /// has none, and the route then answers `503`.
+    pub effective_config: Option<Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
+    /// The payload codecs of the builder. Each runtime encodes with them on
+    /// append, and each reader decodes with them on replay, as on Postgres.
+    pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// The payload store of the builder, behind its offloader. The fan-out
+    /// result writer stores each result in it, as on Postgres.
+    pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The Harvest files that share the payload store. A fleet app sets it,
+    /// because each file of the fleet gets the same store.
+    pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
+    /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
+    /// file with it. `0` or less turns the sweep off, as on Postgres.
+    pub codec_rotation_batch_size: i64,
+    /// The engine metrics recorder. It is the scrape recorder of
+    /// `HarvestPlugin::with_metrics_scrape`, or else one that drops every
+    /// sample. Each driver records its runs, schedules and retention in it.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+}
+
+impl Registry {
+    /// A registry with no definition, for a test.
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self {
+            workflows: Vec::new(),
+            activities: Vec::new(),
+            updates: Vec::new(),
+            signals: Vec::new(),
+            queries: Vec::new(),
+            log_policy: None,
+            state: autumn_harvest::context::empty_shared_state(),
+            schedules: Vec::new(),
+            dags: Vec::new(),
+            scheduler_enabled: true,
+            max_sessions: 0,
+            worker_labels: std::collections::HashMap::new(),
+            write_ledger: None,
+            cost_hold: None,
+            max_workflow_pause_duration:
+                autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            worker_id: uuid::Uuid::new_v4().to_string(),
+            retention: RetentionConfig::default(),
+            effective_config: None,
+            codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
+            payload_offloader: None,
+            payload_ref_scope: None,
+            codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
+            metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+        }
+    }
+}
+
+/// A write that runs on the driver task, in turn with every other write
+/// (issue #2471). The admin routes send one for each schedule change.
+pub type Job = Box<dyn FnOnce(&mut SqliteRuntime) + Send>;
+
+/// The batches of one retention step. The driver yields between steps, so
+/// a large backlog never holds the task for long (issue #2471).
+const RETENTION_STEP_BATCHES: u32 = 8;
+
+/// The retention of one Harvest file (issue #2471).
+///
+/// The driver runs a pass on its interval, one step at a time. Each step
+/// removes at most [`RETENTION_STEP_BATCHES`] batches. `POST
+/// /admin/retention/run-now` queues a pass, as on Postgres. `GET
+/// /admin/retention` reads the status of the last finished pass.
+pub struct Retention {
+    config: RetentionConfig,
+    /// `None` when no age is set. A pass then removes nothing.
+    policy: Option<PurgePolicy>,
+    every: Duration,
+    status: Mutex<RetentionStatus>,
+    /// The pass in progress, if any.
+    pass: Mutex<Option<(Instant, RetentionTickResult)>>,
+    /// Where the next purge step starts, as the Postgres scan cursor of a
+    /// shard. A pass that reaches its end clears it.
+    cursor: Mutex<Option<PurgeCursor>>,
+    /// Set by run-now. The driver takes it on its next turn.
+    requested: AtomicBool,
+    /// Where the orphan sweep stopped, and whether it is off.
+    orphans: Mutex<OrphanSweepState>,
+    /// Whether this file runs the orphan sweep of the payload store.
+    sweeps_orphans: bool,
+}
+
+impl Retention {
+    pub fn new(config: &RetentionConfig) -> Self {
+        Self::with_sweep(config, true)
+    }
+
+    /// The retention of a tenant file of a fleet app.
+    ///
+    /// Every file of the fleet shares one payload store, and the sweep lists
+    /// the whole store. The control file sweeps it for every file, so a
+    /// tenant file runs no sweep. One sweep per pass then reads each tenant
+    /// file once, not once for each tenant. A purge release of a tenant
+    /// still runs, with the check of every sharing file.
+    pub fn for_tenant(config: &RetentionConfig) -> Self {
+        Self::with_sweep(config, false)
+    }
+
+    fn with_sweep(config: &RetentionConfig, sweeps_orphans: bool) -> Self {
+        Self {
+            config: config.clone(),
+            policy: purge_policy(config).map(|policy| policy.batch_limit(RETENTION_STEP_BATCHES)),
+            every: Duration::from_secs(config.tick_interval_secs.max(1)),
+            status: Mutex::new(RetentionStatus {
+                config: config.clone(),
+                // One file is one shard.
+                per_shard: vec![RetentionTickResult::default()],
+            }),
+            pass: Mutex::new(None),
+            cursor: Mutex::new(None),
+            requested: AtomicBool::new(false),
+            orphans: Mutex::new(OrphanSweepState::default()),
+            sweeps_orphans,
+        }
+    }
+
+    /// The status of the last finished pass, in the Postgres shape.
+    pub fn status(&self) -> RetentionStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Queue a pass. The driver runs it on its next turn.
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::Release);
+    }
+
+    fn take_request(&self) -> bool {
+        self.requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// The retention age of `workflow_name`, as on Postgres. An MCP task
+    /// reports it as its TTL.
+    #[cfg(feature = "mcp")]
+    pub fn effective_max_age(&self, workflow_name: &str) -> Option<Duration> {
+        self.policy
+            .as_ref()
+            .and_then(|_| self.config.effective_max_age(workflow_name))
+    }
+
+    /// Whether the driver runs a pass on its own.
+    ///
+    /// An orphan grace alone makes it periodic. So does a summary GC. The
+    /// Postgres loop runs each of them on each tick, with or without a
+    /// history age.
+    fn periodic(&self) -> bool {
+        self.policy.is_some()
+            || (self.sweeps_orphans && self.config.payload_orphan_sweep_active())
+            || self.collects_summaries()
+    }
+
+    /// Whether a pass runs the summary GC. A dry run removes nothing, so it
+    /// runs no GC, as on Postgres. An unbounded summary age keeps each row.
+    fn collects_summaries(&self) -> bool {
+        self.config.summary_gc_active() && !self.config.dry_run
+    }
+
+    /// Remove the summaries past the summary age, as the Postgres loop does
+    /// once per tick. A failure is logged and changes no tick count, as on
+    /// Postgres. The runtime records the deletion counter.
+    fn collect_summaries(&self, runtime: &mut SqliteRuntime) {
+        let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
+            return;
+        };
+        if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
+            tracing::warn!(%error, "harvest-sqlite execution-summary GC failed");
+        }
+    }
+
+    /// Run one step of the pass. Returns `true` while more remains.
+    ///
+    /// The counts add up over the steps of one pass. A dry run counts the
+    /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
+    /// step only, so its count is a lower bound on a large backlog.
+    /// The next dry pass starts where that step stopped, as the next Postgres
+    /// tick does.
+    ///
+    /// Each step starts where the step before stopped. Runs that an open
+    /// recorded fork reads can fill a whole step. A step that started at
+    /// the oldest run each time could then read them forever.
+    ///
+    /// Each step deletes the blobs that its purge released, as the Postgres
+    /// pass does after each delete. The last step of a pass then runs the
+    /// orphan sweep. `stop` ends the sweep between pages.
+    async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> bool {
+        let (started, mut tick) = self
+            .pass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| {
+                (
+                    Instant::now(),
+                    RetentionTickResult {
+                        ran_at: Some(jiff::Timestamp::now()),
+                        ..RetentionTickResult::default()
+                    },
+                )
+            });
+        let more = match &self.policy {
+            None => false,
+            Some(policy) => match runtime.purge_with(&self.resumed(policy)) {
+                Ok(mut report) => {
+                    // A failed step keeps the cursor, as a failed Postgres
+                    // tick does.
+                    *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
+                        report.next_cursor.take();
+                    release(runtime, &report.released_blobs).await;
+                    let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
+                    tick.candidate_count = tick.candidate_count.saturating_add(removed);
+                    tick.deleted_count = tick.deleted_count.saturating_add(removed);
+                    let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
+                    tick.summarized_count = tick.summarized_count.saturating_add(summarized);
+                    for (workflow, count) in report.by_workflow {
+                        *tick.deleted_by_workflow.entry(workflow).or_default() += count;
+                    }
+                    !report.complete && !report.dry_run
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "harvest-sqlite retention pass failed");
+                    tick.last_error = Some(error.to_string());
+                    false
+                }
+            },
+        };
+        if !more {
+            self.collect_summaries(runtime);
+            self.sweep_orphans(runtime, stop).await;
+        }
+        tick.duration_ms = started.elapsed().as_millis();
+        if more {
+            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
+        } else {
+            *self.status.lock().unwrap_or_else(PoisonError::into_inner) = RetentionStatus {
+                config: self.config.clone(),
+                per_shard: vec![tick],
+            };
+        }
+        more
+    }
+}
+
+impl Retention {
+    /// `policy` from the cursor of the step before.
+    fn resumed(&self, policy: &PurgePolicy) -> PurgePolicy {
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        policy.clone().resume_from(cursor)
+    }
+
+    /// Record the last finished pass as the Postgres retention loop does.
+    ///
+    /// A failed pass records nothing. A dry run records its tick but no
+    /// deletion, because the deletion counter confirms real deletes only.
+    fn record(&self, runtime: &SqliteRuntime) {
+        let status = self.status();
+        let Some(tick) = status.per_shard.first() else {
+            return;
+        };
+        if tick.last_error.is_some() {
+            return;
+        }
+        let metrics = runtime.metrics();
+        #[allow(clippy::cast_precision_loss)] // a pass of 2^53 ms is not a real case
+        metrics.record_retention_tick(
+            0,
+            tick.candidate_count as u64,
+            tick.deleted_count as u64,
+            tick.duration_ms as f64 / 1000.0,
+        );
+        if !self.config.dry_run {
+            for (name, count) in &tick.deleted_by_workflow {
+                metrics.record_retention_deleted(name, *count);
+            }
+        }
+    }
+
+    /// Run one pass of the orphan sweep with the grace of the config.
+    ///
+    /// The state leaves its lock for the pass, so no guard lives across an
+    /// await. Only the driver task runs a step, so no other pass reads it.
+    async fn sweep_orphans(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) {
+        if !self.sweeps_orphans {
+            return;
+        }
+        let mut state =
+            std::mem::take(&mut *self.orphans.lock().unwrap_or_else(PoisonError::into_inner));
+        runtime
+            .run_orphan_sweep_pass(&self.config, &mut state, stop)
+            .await;
+        *self.orphans.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+}
+
+/// Delete the blobs that a purge step released from the store.
+///
+/// A failed read only leaks storage, as a failed delete does. The orphan
+/// sweep deletes those blobs later.
+async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
+    if blobs.is_empty() {
+        return;
+    }
+    if let Err(error) = runtime.release_blobs(blobs).await {
+        tracing::warn!(%error, "harvest-sqlite retention left its released blobs in the store");
+    }
+}
+
+/// The purge policy of `config`, or `None` when it sets no age.
+///
+/// The ages are the Postgres ones: `max_age_secs`, the per-type `overrides`
+/// and the per-tenant `tenant_overrides`. A tenant age alone turns the purge
+/// on, as on Postgres. A summary policy demotes each purged run into a
+/// summary row.
+pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
+    if config.max_age_secs.is_none()
+        && config.overrides.is_empty()
+        && config.tenant_overrides.is_empty()
+    {
+        return None;
+    }
+    let mut policy = PurgePolicy::new().dry_run(config.dry_run);
+    if let Some(summary) = config.summary {
+        policy = policy.summary(summary);
+    }
+    if let Some(secs) = config.max_age_secs {
+        policy = policy.max_age(Duration::from_secs(secs));
+    }
+    for (workflow, secs) in &config.overrides {
+        policy = policy.override_age(workflow.clone(), Duration::from_secs(*secs));
+    }
+    for (tenant, secs) in &config.tenant_overrides {
+        policy = policy.tenant_age(tenant.clone(), Duration::from_secs(*secs));
+    }
+    Some(policy)
+}
+
+/// An owned signal-with-start request. See [`SignalWithStart`].
+#[derive(Debug, Clone)]
+pub struct SignalWithStartParams {
+    /// The registered workflow type.
+    pub workflow_name: String,
+    /// The business id. It must not be blank.
+    pub workflow_id: String,
+    /// The input of a fresh run. An attach ignores it.
+    pub input: Value,
+    /// The reuse policy for a prior run of the key.
+    pub reuse_policy: autumn_harvest::WorkflowIdReusePolicy,
+    /// The signal name.
+    pub signal_name: String,
+    /// The signal payload.
+    pub signal_payload: Value,
+    /// An optional idempotency key. An empty key is no key.
+    pub idempotency_key: Option<String>,
+}
+
+/// An owned update-with-start request. See [`UpdateWithStart`].
+#[derive(Debug, Clone)]
+pub struct UpdateWithStartParams {
+    /// The registered workflow type.
+    pub workflow_name: String,
+    /// The business id. It must not be blank.
+    pub workflow_id: String,
+    /// The input of a fresh run. An attach ignores it.
+    pub input: Value,
+    /// The reuse policy for a prior run of the key.
+    pub reuse_policy: autumn_harvest::WorkflowIdReusePolicy,
+    /// The update name.
+    pub update_name: String,
+    /// The update input.
+    pub update_input: Value,
+    /// The id that `UpdateAdmitted` records.
+    pub update_id: autumn_harvest::UpdateId,
+    /// An optional idempotency key. An empty key is no key.
+    pub idempotency_key: Option<String>,
+}
+
+/// The most continue-as-new hops that a `/result` walk follows, as on
+/// Postgres.
+pub const MAX_CHAIN_HOPS: usize = 128;
+
+/// The most retry hops that one walk of a retry chain follows, as on
+/// Postgres (issue #843).
+pub const MAX_RETRY_HOPS: usize = autumn_harvest::RETRY_CHAIN_MAX_DEPTH;
+
+/// A run that a start or a signal-with-start resolved to, with its state at
+/// that moment (issue #2489).
+///
+/// The driver reads the state in the same command, so no drive runs between
+/// the write and the read. The response then reports the state that the
+/// write left, as on Postgres.
+#[derive(Debug, Clone)]
+pub struct Started<T> {
+    /// The outcome of the write.
+    pub outcome: T,
+    /// The state of the run right after the write.
+    pub state: String,
+    /// The business id of the run. A start with no id gets one.
+    pub workflow_id: Option<String>,
+}
+
+/// The result of an admitted start, and the state of the run that it
+/// started, if any.
+#[derive(Debug)]
+pub struct Admitted {
+    /// What the runtime did with the start.
+    pub admission: Admission,
+    /// The run that the start created or found, or that a full batch
+    /// started. `None` while a debounce, a batch or a throttle holds it.
+    pub started: Option<Started<ExecutionId>>,
+}
+
+impl Admitted {
+    /// Read the state of the run of `admission`, if it has one.
+    fn read(runtime: &SqliteRuntime, admission: Admission) -> Self {
+        let exec = match &admission {
+            Admission::Started(outcome) => Some(outcome.exec_id),
+            Admission::Batched(batch) => batch.flushed,
+            _ => None,
+        };
+        Self {
+            started: exec.map(|exec| Started::read(runtime, exec, exec)),
+            admission,
+        }
+    }
+}
+
+impl<T> Started<T> {
+    /// Read the state and the business id of `exec` right after a write.
+    ///
+    /// A failed read reports `RUNNING` and no id, because a committed start
+    /// must not answer an error. A client would retry it and start a second
+    /// run.
+    fn read(runtime: &SqliteRuntime, exec: ExecutionId, outcome: T) -> Self {
+        let summary = runtime.describe(exec).ok().map(|row| row.summary);
+        Self {
+            outcome,
+            state: summary
+                .as_ref()
+                .and_then(|summary| summary.state.value().cloned())
+                .unwrap_or_else(|| "RUNNING".to_owned()),
+            workflow_id: summary.and_then(|summary| summary.workflow_id.into_value()),
+        }
+    }
+}
+
+/// A signal that reached a run (issue #2489).
+#[derive(Debug, Clone, Copy)]
+pub struct RoutedSignal {
+    /// The run that took the signal. It is a retry when the signal named a
+    /// failed run (issue #843).
+    pub exec: ExecutionId,
+    /// `false` when the idempotency key was already delivered.
+    pub delivered: bool,
+}
+
+/// The answer to a cancel or a terminate (issue #2489).
+#[derive(Debug, Clone)]
+pub struct StopAck {
+    /// The run that the request acted on.
+    pub exec: ExecutionId,
+    /// The state of that run after the request.
+    pub state: String,
+    /// The reason that the run keeps.
+    pub reason: String,
+    /// `false` when an earlier request already did the same.
+    pub newly: bool,
+}
+
+/// A signal by business key, with the run that the key resolved to
+/// (issue #2489).
+///
+/// The driver resolves the key and delivers the signal in one command, so
+/// no other write runs between them. The answer then names the run that
+/// governed the delivery.
+#[derive(Debug)]
+pub struct KeyedSignal {
+    /// The run that the key resolved to: the running run of the key, or
+    /// else the newest, as on Postgres. `None` when the key has no run.
+    pub resolved: Option<ExecutionId>,
+    /// The delivery, or the refusal.
+    pub delivery: SqliteResult<SignalDelivery>,
+}
+
+/// An update that the driver ran on a run (issue #2489).
+#[derive(Debug, Clone)]
+pub struct RoutedUpdate {
+    /// The run that took the update.
+    pub exec: ExecutionId,
+    /// The admitted update.
+    pub update: AdmittedUpdate,
+}
+
+/// One request to the driver task.
+pub enum Command {
+    Start {
+        workflow_name: String,
+        input: Value,
+        options: StartOptions,
+        reply: oneshot::Sender<SqliteResult<Started<StartOutcome>>>,
+    },
+    /// Start a run, or hold it under the admission options of its type.
+    Admit {
+        workflow_name: String,
+        input: Value,
+        options: StartOptions,
+        reply: oneshot::Sender<SqliteResult<Admitted>>,
+    },
+    /// Return any run of the key, or else start one (issue #2470).
+    StartOnce {
+        workflow_name: String,
+        input: Value,
+        options: StartOptions,
+        reply: oneshot::Sender<SqliteResult<StartOutcome>>,
+    },
+    SignalWithStart {
+        request: SignalWithStartParams,
+        reply: oneshot::Sender<SqliteResult<Started<SignalWithStartOutcome>>>,
+    },
+    UpdateWithStart {
+        request: UpdateWithStartParams,
+        reply: oneshot::Sender<SqliteResult<UpdateWithStartOutcome>>,
+    },
+    Signal {
+        exec: ExecutionId,
+        name: String,
+        payload: Value,
+        idempotency_key: Option<String>,
+        reply: oneshot::Sender<SqliteResult<RoutedSignal>>,
+    },
+    SignalByWorkflowId {
+        workflow_name: String,
+        workflow_id: String,
+        name: String,
+        payload: Value,
+        idempotency_key: Option<String>,
+        reply: oneshot::Sender<KeyedSignal>,
+    },
+    Cancel {
+        exec: ExecutionId,
+        reason: String,
+        reply: oneshot::Sender<SqliteResult<StopAck>>,
+    },
+    Terminate {
+        exec: ExecutionId,
+        reason: String,
+        reply: oneshot::Sender<SqliteResult<StopAck>>,
+    },
+    Query {
+        exec: ExecutionId,
+        name: String,
+        args: Value,
+        reply: oneshot::Sender<QueryFuture>,
+    },
+    Update {
+        exec: ExecutionId,
+        name: String,
+        input: Value,
+        reply: oneshot::Sender<SqliteResult<RoutedUpdate>>,
+    },
+    /// Run a [`Job`] on the runtime (issue #2471).
+    Run(Job),
+    /// Answer at the next idle point: after a pass that made no progress.
+    /// A wake sweep sends it to run a woken tenant until it blocks.
+    Settle { reply: oneshot::Sender<()> },
+    /// Stop the loop. `reply` fires once the runtime is dropped, so the
+    /// writer lock is free.
+    Shutdown { reply: Option<oneshot::Sender<()>> },
+}
+
+/// The running driver task.
+pub struct Driver {
+    pub sender: mpsc::Sender<Command>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Driver {
+    /// Open the Harvest file and register every definition on it.
+    ///
+    /// It blocks on file IO, so the caller runs it on a blocking thread. A
+    /// registration panic names the unsupported feature. It must fail the
+    /// boot, so it is caught and returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns the open error, such as a writer lock that another process
+    /// holds, or the registration panic message.
+    pub(crate) fn open(path: &Path, registry: &Registry) -> Result<SqliteRuntime, String> {
+        Self::open_with(path, registry, false)
+    }
+
+    /// As [`open`](Self::open). With `replicated`, the runtime never
+    /// checkpoints, because a replicator ships the file.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub(crate) fn open_with(
+        path: &Path,
+        registry: &Registry,
+        replicated: bool,
+    ) -> Result<SqliteRuntime, String> {
+        let opened = if replicated {
+            SqliteRuntime::open_replicated(path)
+        } else {
+            SqliteRuntime::open(path)
+        };
+        let mut runtime = opened.map_err(|error| {
+            format!(
+                "cannot open the Harvest SQLite database {}: {error}",
+                path.display()
+            )
+        })?;
+        // The recorder goes in before the first drive, so that no start
+        // goes to the default recorder.
+        runtime.set_metrics(Arc::clone(&registry.metrics));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            register(&mut runtime, registry);
+        }))
+        .map_err(autumn_harvest::error::panic_message)?;
+        runtime.set_schedules_enabled(registry.scheduler_enabled);
+        runtime.set_max_concurrent_sessions(registry.max_sessions);
+        runtime
+            .set_worker_labels(registry.worker_labels.clone())
+            .map_err(|error| format!("cannot set the worker labels: {error}"))?;
+        runtime.set_cost_hold(registry.cost_hold.clone());
+        runtime.set_worker_id(registry.worker_id.clone());
+        runtime.set_write_ledger(registry.write_ledger.clone());
+        runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
+        runtime
+            .set_payload_codecs(registry.codecs.clone())
+            .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
+        runtime.set_payload_offloader(registry.payload_offloader.clone());
+        runtime.set_payload_ref_scope(registry.payload_ref_scope.clone());
+        runtime.set_codec_rotation_batch_size(registry.codec_rotation_batch_size);
+        Ok(runtime)
+    }
+
+    /// Upsert each code schedule of `registry` (issue #2471).
+    ///
+    /// The control Harvest calls it once at open. A disabled scheduler
+    /// upserts none, as on Postgres, where the scheduler upserts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message that names the schedule and the refusal, such as an
+    /// unknown workflow or a field that this backend cannot honour.
+    pub(crate) fn upsert_code_schedules(
+        runtime: &mut SqliteRuntime,
+        registry: &Registry,
+    ) -> Result<(), String> {
+        if !registry.scheduler_enabled {
+            return Ok(());
+        }
+        for schedule in &registry.schedules {
+            runtime.upsert_schedule(schedule).map_err(|error| {
+                format!(
+                    "cannot register the schedule of {} on SQLite: {error}",
+                    schedule.workflow_name
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Start the drive loop as a task on the app's runtime.
+    ///
+    /// An activity then runs where the rest of the app runs. A task that it
+    /// spawns, such as a fleet open, lives on the app's runtime too.
+    pub(crate) fn start(runtime: SqliteRuntime, tick: Duration, retention: Arc<Retention>) -> Self {
+        let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(async move {
+            let reply = DRIVER_TASK
+                .scope((), drive(runtime, receiver, tick, &stop, &retention, None))
+                .await;
+            // `drive` owned the runtime, so the lock is released by now.
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+        });
+        Self {
+            sender,
+            task: Some(task),
+        }
+    }
+
+    /// Start the drive loop of one fleet tenant (issue #2472).
+    ///
+    /// The loop runs with `key` as [`HarvestTenant::current`]. It stops when
+    /// `stop` fires, after the command or pass in flight. The caller hands
+    /// the task to the fleet, which waits for it before the tenant closes.
+    /// `on_exit` runs when the task ends or is aborted. `wake` gets the
+    /// next wake time of the file at each idle point and at the stop.
+    ///
+    /// [`HarvestTenant::current`]: super::HarvestTenant::current
+    pub(crate) fn spawn_tenant(
+        runtime: SqliteRuntime,
+        tick: Duration,
+        retention: Arc<Retention>,
+        key: FleetDbKey,
+        stop: CancellationToken,
+        on_exit: Box<dyn FnOnce() + Send>,
+        wake: Option<WakeReport>,
+    ) -> (mpsc::Sender<Command>, tokio::task::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let task = tokio::spawn(super::fleet::scoped(key, async move {
+            // Declared first, so it runs last: after the runtime drops, on a
+            // return and on an abort alike.
+            let _exit = OnExit(Some(on_exit));
+            let reply = DRIVER_TASK
+                .scope((), drive(runtime, receiver, tick, &stop, &retention, wake))
+                .await;
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+        }));
+        (sender, task)
+    }
+
+    /// Stop the drive loop and wait for it.
+    ///
+    /// The loop finishes the command or pass in flight first. Dropping the
+    /// runtime releases the writer lock. A task still `RUNNING` is reclaimed
+    /// by the next open, so its activity runs again (at least once).
+    pub(crate) async fn shutdown(mut self) {
+        let _ = self.sender.send(Command::Shutdown { reply: None }).await;
+        if let Some(task) = self.task.take()
+            && task.await.is_err()
+        {
+            tracing::warn!("the harvest-sqlite driver did not stop cleanly");
+        }
+    }
+}
+
+/// Runs its closure when dropped.
+struct OnExit(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for OnExit {
+    fn drop(&mut self) {
+        if let Some(on_exit) = self.0.take() {
+            on_exit();
+        }
+    }
+}
+
+fn register(runtime: &mut SqliteRuntime, registry: &Registry) {
+    let is_dag = |name: &str| registry.dags.iter().any(|dag| dag.name == name);
+    // `register_dag` registers the shadow workflow of each DAG, with the
+    // DAG checks of the Postgres builder (issue #2934).
+    for workflow in registry.workflows.iter().filter(|info| !is_dag(info.name)) {
+        // The build warns once about an unserved `mcp` flag (issue #2609).
+        // A per-registration warning would repeat for each tenant reopen.
+        runtime.register_workflow_mcp_served(workflow);
+    }
+    for activity in &registry.activities {
+        runtime.register_activity(activity);
+    }
+    for dag in &registry.dags {
+        runtime.register_dag_mcp_served(dag);
+    }
+    for update in &registry.updates {
+        runtime.register_update(update);
+    }
+    for signal in &registry.signals {
+        runtime.register_signal_handler(signal);
+    }
+    for query in &registry.queries {
+        runtime.register_query(query);
+    }
+    runtime.set_workflow_log_policy(registry.log_policy);
+    runtime.set_shared_state(Arc::clone(&registry.state));
+}
+
+/// The drive loop. It returns on [`Command::Shutdown`], with its reply, when
+/// every sender is gone, or when `stop` fires. It drops the runtime as it
+/// returns.
+///
+/// A periodic retention runs its first pass at once, then on its interval.
+/// `wake` reports the next wake time at each idle point, and once at the
+/// return, before the runtime drops.
+async fn drive(
+    mut runtime: SqliteRuntime,
+    receiver: mpsc::Receiver<Command>,
+    tick: Duration,
+    stop: &CancellationToken,
+    retention: &Retention,
+    mut wake: Option<WakeReport>,
+) -> Option<oneshot::Sender<()>> {
+    let reply = drive_loop(&mut runtime, receiver, tick, stop, retention, wake.as_mut()).await;
+    if let Some(wake) = &wake {
+        wake.exit(&runtime);
+    }
+    drop(runtime);
+    reply
+}
+
+/// The body of [`drive`].
+async fn drive_loop(
+    runtime: &mut SqliteRuntime,
+    mut receiver: mpsc::Receiver<Command>,
+    tick: Duration,
+    stop: &CancellationToken,
+    retention: &Retention,
+    mut wake: Option<&mut WakeReport>,
+) -> Option<oneshot::Sender<()>> {
+    let mut settles: Vec<oneshot::Sender<()>> = Vec::new();
+    let mut last_error: Option<String> = None;
+    let mut next_purge = retention.periodic().then(Instant::now);
+    let mut purging = false;
+    let mut next_rotation = Instant::now();
+    loop {
+        if purging || next_purge.is_some_and(|at| Instant::now() >= at) || retention.take_request()
+        {
+            purging = retention.step(runtime, stop).await;
+            if !purging {
+                retention.record(runtime);
+                next_purge = retention
+                    .periodic()
+                    .then(|| Instant::now() + retention.every);
+            }
+        }
+        if stop.is_cancelled() {
+            return None;
+        }
+        for _ in 0..COMMANDS_PER_PASS {
+            match receiver.try_recv() {
+                Ok(Command::Shutdown { reply }) => return reply,
+                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                Ok(Command::Settle { reply }) => settles.push(reply),
+                Ok(command) => {
+                    touch(wake.as_deref_mut());
+                    handle(runtime, command).await;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+            }
+        }
+        if Instant::now() >= next_rotation {
+            rotate_codec_keys(runtime);
+            next_rotation = Instant::now() + tick;
+        }
+        let pass_started = jiff::Timestamp::now().as_millisecond();
+        // A pass can move a healthy run while another run fails. The
+        // progress then still counts, so a woken tenant never settles over
+        // due work.
+        let (progressed, error) = match runtime.poll_once_reporting().await {
+            Ok(pass) => (pass.progressed, pass.error),
+            Err(error) => (false, Some(error)),
+        };
+        let failed = error.is_some();
+        match error {
+            None => last_error = None,
+            Some(error) => {
+                // A broken run fails every pass. Log it once per change. A
+                // failed pass waits one tick, so a broken run cannot spin the
+                // task.
+                let text = error.to_string();
+                if last_error.as_deref() != Some(text.as_str()) {
+                    tracing::warn!(error = %text, "harvest-sqlite drive pass failed");
+                    last_error = Some(text);
+                }
+            }
+        }
+        if progressed {
+            touch(wake.as_deref_mut());
+        }
+        // A retention pass in progress takes its next step after a yield.
+        if progressed || purging {
+            // A pass can finish without awaiting anything: the store is
+            // synchronous SQLite. A chain of such passes, such as a workflow
+            // that keeps continuing as new, would then hold the executor. On
+            // a current-thread runtime that starves HTTP handlers, timers and
+            // the shutdown. Yield before the next pass.
+            tokio::task::yield_now().await;
+            continue;
+        }
+        // The idle point: the last pass made no progress.
+        if let Some(wake) = wake.as_deref_mut() {
+            wake.idle(runtime, pass_started);
+        }
+        for settle in std::mem::take(&mut settles) {
+            let _ = settle.send(());
+        }
+        let wait = next_wait(runtime, failed, pass_started, next_purge, tick);
+        tokio::select! {
+            () = stop.cancelled() => return None,
+            command = receiver.recv() => match command {
+                None => return None,
+                Some(Command::Shutdown { reply }) => return reply,
+                // The next turn runs a pass, then answers at its idle point.
+                Some(Command::Settle { reply }) => settles.push(reply),
+                Some(command) => {
+                    touch(wake.as_deref_mut());
+                    handle(runtime, command).await;
+                }
+            },
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// Run one batch of the codec re-encryption sweep, as the Postgres timeout
+/// scanner does on each of its ticks.
+///
+/// The batch runs on its own cadence, so a busy file still converges. With
+/// no keyed codec, the batch sends no statement. A failed batch logs a
+/// warning, and the next tick tries again from the stored cursor.
+fn rotate_codec_keys(runtime: &mut SqliteRuntime) {
+    if let Err(error) = runtime.sweep_codec_reencryption() {
+        tracing::warn!(error = %error, "harvest-sqlite codec re-encryption batch failed");
+    }
+}
+
+/// Mark the wake report dirty: work ran since the last idle point.
+fn touch(wake: Option<&mut WakeReport>) {
+    if let Some(wake) = wake {
+        wake.touch();
+    }
+}
+
+/// Run one command. A dropped reply means the caller left; the write stays.
+async fn handle(runtime: &mut SqliteRuntime, command: Command) {
+    match command {
+        command @ (Command::Start { .. } | Command::Admit { .. } | Command::StartOnce { .. }) => {
+            handle_start(runtime, command);
+        }
+        Command::SignalWithStart { request, reply } => {
+            let _ = reply.send(signal_with_start(runtime, request));
+        }
+        Command::Signal {
+            exec,
+            name,
+            payload,
+            idempotency_key,
+            reply,
+        } => {
+            let routed = signal(runtime, exec, &name, payload, idempotency_key.as_deref());
+            let _ = reply.send(routed);
+        }
+        Command::SignalByWorkflowId {
+            workflow_name,
+            workflow_id,
+            name,
+            payload,
+            idempotency_key,
+            reply,
+        } => {
+            let resolved = resolve_key(runtime, &workflow_name, &workflow_id);
+            let delivery = signal_by_workflow_id(
+                runtime,
+                &workflow_name,
+                &workflow_id,
+                &name,
+                payload,
+                idempotency_key.as_deref(),
+            );
+            let _ = reply.send(KeyedSignal { resolved, delivery });
+        }
+        Command::Cancel {
+            exec,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(cancel(runtime, exec, &reason));
+        }
+        Command::Terminate {
+            exec,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(terminate(runtime, exec, &reason));
+        }
+        Command::Query {
+            exec,
+            name,
+            args,
+            reply,
+        } => {
+            // The replay runs on the caller's task. The driver only reads the
+            // rows it needs, so a slow query never holds the writer.
+            let replay: QueryFuture = match live_attempt(runtime, exec) {
+                Ok(exec) => Box::pin(runtime.query(exec, &name, args)),
+                Err(error) => Box::pin(std::future::ready(Err(error))),
+            };
+            let _ = reply.send(replay);
+        }
+        Command::Update {
+            exec,
+            name,
+            input,
+            reply,
+        } => {
+            let routed = match live_attempt(runtime, exec) {
+                Ok(exec) => runtime
+                    .update_admitted(exec, &name, input)
+                    .await
+                    .map(|update| RoutedUpdate { exec, update }),
+                Err(error) => Err(error),
+            };
+            let _ = reply.send(routed);
+        }
+        Command::UpdateWithStart { request, reply } => {
+            let outcome = runtime
+                .update_with_start(UpdateWithStart {
+                    workflow_name: &request.workflow_name,
+                    workflow_id: &request.workflow_id,
+                    input: request.input,
+                    reuse_policy: request.reuse_policy,
+                    update_name: &request.update_name,
+                    update_input: request.update_input,
+                    update_id: request.update_id,
+                    idempotency_key: request.idempotency_key.as_deref(),
+                    tenant: None,
+                })
+                .await;
+            let _ = reply.send(outcome);
+        }
+        Command::Run(job) => run_job(runtime, job),
+        // `drive_loop` takes a shutdown and a settle before it calls
+        // `handle`.
+        Command::Shutdown { .. } | Command::Settle { .. } => {}
+    }
+}
+
+/// Handle a command that starts or holds a run.
+fn handle_start(runtime: &mut SqliteRuntime, command: Command) {
+    match command {
+        Command::Start {
+            workflow_name,
+            input,
+            options,
+            reply,
+        } => {
+            let started = runtime
+                .start_workflow_with_options(&workflow_name, input, options)
+                .map(|outcome| Started::read(runtime, outcome.exec_id, outcome));
+            let _ = reply.send(started);
+        }
+        Command::Admit {
+            workflow_name,
+            input,
+            options,
+            reply,
+        } => {
+            let admitted = runtime
+                .admit_start(&workflow_name, input, options)
+                .map(|admission| Admitted::read(runtime, admission));
+            let _ = reply.send(admitted);
+        }
+        Command::StartOnce {
+            workflow_name,
+            input,
+            options,
+            reply,
+        } => {
+            let _ = reply.send(start_once(runtime, &workflow_name, input, options));
+        }
+        _ => {}
+    }
+}
+
+/// Run one job. A panic in it must not end the driver. The job's reply
+/// drops, so its caller gets `Stopped` for that call only.
+fn run_job(runtime: &mut SqliteRuntime, job: Job) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(runtime))) {
+        tracing::error!(
+            panic = %autumn_harvest::error::panic_message(panic),
+            "a harvest-sqlite driver job panicked"
+        );
+    }
+}
+
+/// Signal the live attempt of `exec`.
+fn signal(
+    runtime: &mut SqliteRuntime,
+    exec: ExecutionId,
+    name: &str,
+    payload: Value,
+    idempotency_key: Option<&str>,
+) -> SqliteResult<RoutedSignal> {
+    let exec = live_attempt(runtime, exec)?;
+    runtime
+        .send_signal_idempotent(exec, name, payload, idempotency_key)
+        .map(|delivered| RoutedSignal { exec, delivered })
+}
+
+fn state_of(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<String> {
+    Ok(runtime
+        .describe(exec)?
+        .summary
+        .state
+        .into_value()
+        .unwrap_or_default())
+}
+
+/// The live attempt of `exec` (issue #843).
+///
+/// A `FAILED` run that started a workflow retry hands each write to that
+/// retry, as on Postgres. The walk follows the retry chain only. A
+/// `CONTINUED_AS_NEW` run is not routed, as on Postgres. A retry row that is
+/// gone ends the walk at the run before it.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::RetryChainTooDeep`] past [`MAX_RETRY_HOPS`]. The
+/// walk fails closed, so a write never lands on a failed run while its
+/// retry runs on.
+pub(super) fn live_attempt(
+    runtime: &SqliteRuntime,
+    exec: ExecutionId,
+) -> SqliteResult<ExecutionId> {
+    let mut current = exec;
+    for _ in 0..MAX_RETRY_HOPS {
+        if state_of(runtime, current)? != "FAILED" {
+            return Ok(current);
+        }
+        let Some(next) = runtime.successor(current)? else {
+            return Ok(current);
+        };
+        match runtime.describe(next) {
+            Ok(_) => current = next,
+            Err(SqliteError::ExecutionNotFound(_)) => return Ok(current),
+            Err(error) => return Err(error),
+        }
+    }
+    if state_of(runtime, current)? == "FAILED" && runtime.successor(current)?.is_some() {
+        return Err(SqliteError::RetryChainTooDeep {
+            exec_id: exec,
+            max_depth: MAX_RETRY_HOPS,
+        });
+    }
+    Ok(current)
+}
+
+/// Return the newest run of the key in `options`, in any state, or else
+/// start one (issue #2470).
+///
+/// The outbox relay starts each row with this. A sealed prior, such as a
+/// terminated run, counts too. A redelivery after a crash therefore never
+/// runs a start twice. The driver runs one command at a time, so no write
+/// comes between the check and the start.
+///
+/// A debounce, a batch or a throttle never holds the start, as on Postgres.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::BlankWorkflowId`] when the key has no id. A start
+/// with no id would run again on each redelivery.
+fn start_once(
+    runtime: &mut SqliteRuntime,
+    workflow_name: &str,
+    input: Value,
+    options: StartOptions,
+) -> SqliteResult<StartOutcome> {
+    let Some(workflow_id) = options
+        .workflow_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Err(SqliteError::BlankWorkflowId);
+    };
+    if let Some(exec_id) = runtime.newest_run_of_key(workflow_name, &workflow_id)? {
+        return Ok(StartOutcome {
+            exec_id,
+            created: false,
+        });
+    }
+    runtime.start_workflow_undeferred(workflow_name, input, options)
+}
+
+/// Run a signal-with-start, and read the state that it left.
+fn signal_with_start(
+    runtime: &mut SqliteRuntime,
+    request: SignalWithStartParams,
+) -> SqliteResult<Started<SignalWithStartOutcome>> {
+    let outcome = runtime.signal_with_start(SignalWithStart {
+        workflow_name: &request.workflow_name,
+        workflow_id: &request.workflow_id,
+        input: request.input,
+        reuse_policy: request.reuse_policy,
+        signal_name: &request.signal_name,
+        signal_payload: request.signal_payload,
+        idempotency_key: request.idempotency_key.as_deref(),
+        tenant: None,
+    })?;
+    Ok(Started::read(runtime, outcome.exec_id, outcome))
+}
+
+/// The run of a `(workflow_name, workflow_id)` key: the live run, `RUNNING`
+/// or `PAUSED`, or else the newest, as on Postgres. `None` when the key has no run or the read
+/// fails. The answer then carries no header, and the signal reports the
+/// error.
+fn resolve_key(
+    runtime: &SqliteRuntime,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> Option<ExecutionId> {
+    let key = autumn_harvest_sqlite::ExecutionFilter::new()
+        .workflow_name(workflow_name.to_owned())
+        .workflow_id(workflow_id.to_owned())
+        .limit(1);
+    [key.clone().state("RUNNING").state("PAUSED"), key]
+        .iter()
+        .find_map(|filter| {
+            runtime
+                .list_executions(filter)
+                .ok()?
+                .executions
+                .first()
+                .and_then(autumn_harvest_sqlite::ExecutionSummary::execution_id)
+        })
+}
+
+/// Signal the run of a `(workflow_name, workflow_id)` key.
+///
+/// A key that names a failed run hands the signal to its live retry, as on
+/// Postgres (issue #843). A retry has its own workflow id, so the key lookup
+/// cannot find it.
+fn signal_by_workflow_id(
+    runtime: &mut SqliteRuntime,
+    workflow_name: &str,
+    workflow_id: &str,
+    name: &str,
+    payload: Value,
+    idempotency_key: Option<&str>,
+) -> SqliteResult<SignalDelivery> {
+    let refused = match runtime.send_signal_by_workflow_id(
+        workflow_name,
+        workflow_id,
+        name,
+        payload.clone(),
+        idempotency_key,
+    ) {
+        Err(SqliteError::WorkflowNotRunning {
+            execution_id,
+            state,
+        }) => (execution_id, state),
+        other => return other,
+    };
+    let target = live_attempt(runtime, refused.0)?;
+    if target == refused.0 {
+        return Err(SqliteError::WorkflowNotRunning {
+            execution_id: refused.0,
+            state: refused.1,
+        });
+    }
+    let delivered = runtime.send_signal_idempotent(target, name, payload, idempotency_key)?;
+    Ok(SignalDelivery {
+        exec_id: target,
+        delivered,
+    })
+}
+
+/// The answer to a request that finds the run terminal: Postgres answers it
+/// as a no-op (issue #1456). The stored error wins over the state phrase.
+fn already_stopped(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<StopAck> {
+    let row = runtime.describe(exec)?;
+    let state = row.summary.state.into_value().unwrap_or_default();
+    let reason = row.error.into_value().unwrap_or_else(|| {
+        autumn_harvest::CancelledWorkflowExecution::default_idempotent_reason(&state)
+    });
+    Ok(StopAck {
+        exec,
+        state,
+        reason,
+        newly: false,
+    })
+}
+
+/// A cooperative cancel of the live attempt of `exec`. A paused run ends
+/// `CANCELLED` in the call, as on Postgres.
+///
+/// A cancelled run and a repeat request answer as no-ops, with the reason
+/// that the run keeps. A completed, failed or terminated run is refused, as
+/// on Postgres.
+fn cancel(runtime: &mut SqliteRuntime, exec: ExecutionId, reason: &str) -> SqliteResult<StopAck> {
+    let exec = live_attempt(runtime, exec)?;
+    // A run past its deadline ends `TIMED_OUT` first, as every other write
+    // does. A repeat cancel then answers `409`, not a stale `RUNNING`.
+    runtime.seal_if_overdue(exec)?;
+    if state_of(runtime, exec)? == "CANCELLED" {
+        return already_stopped(runtime, exec);
+    }
+    let newly = runtime.pending_cancel_reason(exec)?.is_none();
+    if newly {
+        runtime.cancel(exec, reason)?;
+    }
+    // A cancel of a paused run ends it at once, as on Postgres.
+    if state_of(runtime, exec)? == "CANCELLED" {
+        let mut ack = already_stopped(runtime, exec)?;
+        ack.newly = newly;
+        return Ok(ack);
+    }
+    let reason = runtime.pending_cancel_reason(exec)?.unwrap_or_default();
+    Ok(StopAck {
+        exec,
+        state: "RUNNING".to_owned(),
+        reason,
+        newly,
+    })
+}
+
+/// A terminate of the live attempt of `exec`. A terminal run answers as a
+/// no-op, as on Postgres.
+fn terminate(
+    runtime: &mut SqliteRuntime,
+    exec: ExecutionId,
+    reason: &str,
+) -> SqliteResult<StopAck> {
+    let exec = live_attempt(runtime, exec)?;
+    match runtime.terminate(exec, reason) {
+        Ok(()) => {
+            let mut ack = already_stopped(runtime, exec)?;
+            ack.newly = true;
+            Ok(ack)
+        }
+        // A run past its deadline ends `TIMED_OUT` in the same call.
+        Err(SqliteError::WorkflowNotRunning { .. }) => already_stopped(runtime, exec),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The `#[workflow]` macro needs an `async fn`.
+    #![allow(clippy::unused_async)]
+
+    use super::*;
+    use autumn_harvest::prelude::*;
+
+    /// Continues as new forever. Each pass makes progress, and no pass
+    /// awaits anything outside the store.
+    #[workflow]
+    async fn forever(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        ctx.continue_as_new(serde_json::json!(n + 1))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(n)
+    }
+
+    /// Waits for a signal that never comes, so a run stays `RUNNING`.
+    #[workflow]
+    async fn parked(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        ctx.wait_for_signal("never")
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(n)
+    }
+
+    /// Debounced on `input.k`.
+    #[workflow(debounce(key = "input.k", window = "1h"))]
+    async fn held(ctx: &WorkflowContext, input: serde_json::Value) -> Result<i64, String> {
+        let _ = ctx;
+        Ok(input["k"].as_i64().unwrap_or(0))
+    }
+
+    /// The outbox relay starts a run at once, as on Postgres. A debounce of
+    /// the type does not hold it, and a plain start is still refused.
+    #[test]
+    fn start_once_skips_the_options_that_hold_a_start() {
+        let mut runtime = SqliteRuntime::open_in_memory().expect("open");
+        runtime.register_workflow(&held_info());
+        let options = StartOptions::new().workflow_id("o-1");
+        let input = serde_json::json!({ "k": 1 });
+        let started = start_once(&mut runtime, "held", input, options).unwrap();
+        assert!(started.created);
+        assert_eq!(runtime.pending_starts().unwrap().len(), 0);
+        assert!(matches!(
+            runtime.start_workflow("held", serde_json::json!({ "k": 2 })),
+            Err(SqliteError::DeferrableStart { .. })
+        ));
+    }
+
+    /// `StartOnce` returns any run of the key, a sealed one too. It starts
+    /// a run only for a key with none (issue #2470).
+    #[test]
+    fn start_once_returns_any_run_of_the_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut runtime = SqliteRuntime::open(&dir.path().join("h.db")).expect("open");
+        runtime.register_workflow(&parked_info());
+        let key = |id: &str| StartOptions::new().workflow_id(id);
+
+        let first = start_once(&mut runtime, "parked", serde_json::json!(1), key("k")).unwrap();
+        assert!(first.created);
+        let again = start_once(&mut runtime, "parked", serde_json::json!(2), key("k")).unwrap();
+        assert_eq!(again.exec_id, first.exec_id);
+        assert!(!again.created);
+
+        // The default reuse policy starts over a terminated run. This must not.
+        runtime.terminate(first.exec_id, "operator").unwrap();
+        let sealed = start_once(&mut runtime, "parked", serde_json::json!(3), key("k")).unwrap();
+        assert_eq!(sealed.exec_id, first.exec_id);
+        assert!(!sealed.created);
+
+        // Another key starts its own run.
+        let other = start_once(&mut runtime, "parked", serde_json::json!(4), key("j")).unwrap();
+        assert!(other.created);
+        assert_ne!(other.exec_id, first.exec_id);
+
+        for blank in [StartOptions::new(), key("  ")] {
+            assert!(matches!(
+                start_once(&mut runtime, "parked", serde_json::json!(5), blank),
+                Err(SqliteError::BlankWorkflowId)
+            ));
+        }
+    }
+
+    /// On a current-thread runtime, a chain of passes that never awaits
+    /// must not hold the executor. Without a yield between passes, the test
+    /// task is never polled again, and the watchdog below fires.
+    #[test]
+    fn a_progress_chain_does_not_starve_a_current_thread_runtime() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let tokio = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            tokio.block_on(async move {
+                let registry = Registry {
+                    workflows: vec![forever_info()],
+                    ..Registry::empty()
+                };
+                let runtime = Driver::open(&path, &registry).expect("open");
+                let retention = Arc::new(Retention::new(&registry.retention));
+                let driver = Driver::start(runtime, Duration::from_millis(250), retention);
+                let (reply, started) = oneshot::channel();
+                driver
+                    .sender
+                    .send(Command::Start {
+                        workflow_name: "forever".to_owned(),
+                        input: serde_json::json!(0),
+                        options: StartOptions::new(),
+                        reply,
+                    })
+                    .await
+                    .expect("send");
+                started.await.expect("reply").expect("start");
+                // Another task on the same runtime must still run.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                driver.shutdown().await;
+                let _ = done_tx.send(());
+            });
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "the drive loop starved the current-thread runtime"
+        );
+    }
+
+    #[workflow]
+    async fn once(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        Ok(n)
+    }
+
+    fn every_second() -> WorkflowSchedule {
+        WorkflowSchedule::new(
+            "once",
+            autumn_harvest::policy::Schedule::Interval(Duration::from_secs(1)),
+        )
+    }
+
+    /// The open passes the worker-session cap of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_session_cap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            max_sessions: 3,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(runtime.max_concurrent_sessions(), 3);
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(runtime.max_concurrent_sessions(), 0, "the default is off");
+    }
+
+    /// The open passes the worker labels of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_worker_labels() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            worker_labels: std::collections::HashMap::from([("gpu".to_owned(), "a100".to_owned())]),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(
+            runtime.worker_labels().get("gpu").map(String::as_str),
+            Some("a100")
+        );
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert!(runtime.worker_labels().is_empty(), "the default is none");
+    }
+
+    /// The open passes the pause ceiling of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_pause_ceiling() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            max_workflow_pause_duration: Duration::from_secs(90),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(
+            runtime.max_workflow_pause_duration(),
+            Duration::from_secs(90)
+        );
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.max_workflow_pause_duration(),
+            autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            "the default is the Postgres default"
+        );
+    }
+
+    /// A store that lists, with blobs of a fixed age.
+    #[derive(Default)]
+    struct AgedStore {
+        blobs: std::sync::Mutex<std::collections::BTreeMap<String, jiff::Timestamp>>,
+    }
+
+    impl AgedStore {
+        fn add(&self, key: &str, age: Duration) {
+            let at = jiff::Timestamp::now() - jiff::SignedDuration::try_from(age).expect("age");
+            self.blobs.lock().expect("blobs").insert(key.to_owned(), at);
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.blobs.lock().expect("blobs").keys().cloned().collect()
+        }
+    }
+
+    impl autumn_harvest::payload_store::PayloadStore for AgedStore {
+        fn put(
+            &self,
+            bytes: &[u8],
+        ) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, String> {
+            let key = format!("blob-{}", bytes.len());
+            self.blobs
+                .lock()
+                .expect("blobs")
+                .insert(key.clone(), jiff::Timestamp::now());
+            Box::pin(async move { Ok(key) })
+        }
+
+        fn get(&self, key: &str) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, Vec<u8>> {
+            let key = key.to_owned();
+            Box::pin(async move {
+                Err(autumn_harvest::payload_store::PayloadStoreError(format!(
+                    "no bytes for {key}"
+                )))
+            })
+        }
+
+        fn delete(&self, key: &str) -> autumn_harvest::payload_store::PayloadStoreFuture<'_, ()> {
+            self.blobs.lock().expect("blobs").remove(key);
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn list(
+            &self,
+            prefix: &str,
+            created_before: jiff::Timestamp,
+            _cursor: Option<&str>,
+        ) -> Option<
+            autumn_harvest::payload_store::PayloadStoreFuture<
+                '_,
+                autumn_harvest::payload_store::BlobPage,
+            >,
+        > {
+            let blobs = self
+                .blobs
+                .lock()
+                .expect("blobs")
+                .iter()
+                .filter(|(key, at)| key.starts_with(prefix) && **at < created_before)
+                .map(|(key, at)| autumn_harvest::payload_store::StoredBlob {
+                    key: key.clone(),
+                    created_at: *at,
+                })
+                .collect();
+            Some(Box::pin(async move {
+                Ok(autumn_harvest::payload_store::BlobPage { blobs, next: None })
+            }))
+        }
+    }
+
+    /// A registry whose builder has `store`.
+    fn with_store(store: &Arc<AgedStore>, retention: RetentionConfig) -> Registry {
+        let store: Arc<dyn autumn_harvest::payload_store::PayloadStore> = store.clone();
+        Registry {
+            retention,
+            payload_offloader: Some(Arc::new(
+                autumn_harvest::payload_store::PayloadOffloader::new(
+                    store,
+                    1024,
+                    Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                ),
+            )),
+            ..Registry::empty()
+        }
+    }
+
+    /// The open passes the payload store of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_payload_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        let registry = with_store(&store, RetentionConfig::default());
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert!(runtime.payload_offloader().is_some());
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert!(runtime.payload_offloader().is_none(), "the default is none");
+    }
+
+    /// A retention pass sweeps the orphaned blobs of the store, as the
+    /// Postgres retention loop does. The grace alone makes it periodic.
+    #[tokio::test]
+    async fn a_retention_pass_sweeps_orphaned_blobs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        store.add("old", Duration::from_secs(7200));
+        store.add("young", Duration::ZERO);
+        let config = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..RetentionConfig::default()
+        };
+        let registry = with_store(&store, config);
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::new(&registry.retention);
+        assert!(retention.periodic(), "the sweep runs on the interval");
+        assert!(
+            !retention
+                .step(&mut runtime, &CancellationToken::new())
+                .await,
+            "one step ends the pass"
+        );
+        assert_eq!(store.keys(), ["young"]);
+    }
+
+    /// Ends at once.
+    #[workflow]
+    async fn done(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        let _ = ctx;
+        Ok(n)
+    }
+
+    /// A completed run of `done` that an open recorded fork reads.
+    async fn pinned_run(runtime: &mut SqliteRuntime, n: i64) -> ExecutionId {
+        let source = runtime
+            .start_workflow("done", serde_json::json!(n))
+            .unwrap();
+        runtime.run_until_blocked(source).await.unwrap();
+        let request = autumn_harvest::fork_plan::WorkflowForkRequest {
+            reason: "what-if".to_owned(),
+            operator_id: "tester".to_owned(),
+            ..autumn_harvest::fork_plan::WorkflowForkRequest::default()
+        };
+        runtime.fork(source, request).unwrap();
+        source
+    }
+
+    /// Runs steps until a pass ends. Returns the number of steps.
+    async fn steps_of_one_pass(retention: &Retention, runtime: &mut SqliteRuntime) -> u32 {
+        let mut steps = 1;
+        while retention.step(runtime, &CancellationToken::new()).await {
+            steps += 1;
+            assert!(steps <= 4, "the pass ends past the pinned runs");
+        }
+        steps
+    }
+
+    /// More pinned runs than one step reads do not hold the driver in its
+    /// purge loop. Each step starts where the step before stopped.
+    #[tokio::test]
+    async fn a_retention_pass_moves_past_pinned_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![done_info()],
+            retention: RetentionConfig {
+                max_age_secs: Some(0),
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let mut retention = Retention::new(&registry.retention);
+        retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
+        let total = i64::from(autumn_harvest_sqlite::PURGE_BATCH) + 1;
+        for n in 0..total {
+            pinned_run(&mut runtime, n).await;
+        }
+        let free = runtime
+            .start_workflow("done", serde_json::json!(-1))
+            .unwrap();
+        runtime.run_until_blocked(free).await.unwrap();
+
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 1);
+        assert!(matches!(
+            runtime.describe(free),
+            Err(SqliteError::ExecutionNotFound(_))
+        ));
+
+        // Only pinned runs are left. A new pass still ends.
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 0);
+    }
+
+    /// A tenant file of a fleet app runs no orphan sweep. The control file
+    /// sweeps the shared store for every file, so an orphan grace alone does
+    /// not make a tenant pass periodic.
+    #[tokio::test]
+    async fn a_tenant_retention_runs_no_orphan_sweep() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let store = Arc::new(AgedStore::default());
+        store.add("old", Duration::from_secs(7200));
+        let config = RetentionConfig {
+            payload_orphan_grace_secs: Some(3600),
+            ..RetentionConfig::default()
+        };
+        let registry = with_store(&store, config);
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::for_tenant(&registry.retention);
+        assert!(!retention.periodic(), "a grace alone starts no tenant pass");
+        assert!(
+            !retention
+                .step(&mut runtime, &CancellationToken::new())
+                .await
+        );
+        assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
+    }
+
+    /// Each open of one registry hosts its sessions under one worker id.
+    /// So a reopen in the same process keeps each live session.
+    #[test]
+    fn each_open_of_a_registry_keeps_its_worker_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry::empty();
+        let first = Driver::open(&path, &registry).expect("open");
+        assert_eq!(first.worker_id(), registry.worker_id);
+        drop(first);
+        let second = Driver::open(&path, &registry).expect("reopen");
+        assert_eq!(second.worker_id(), registry.worker_id);
+        assert_ne!(Registry::empty().worker_id, registry.worker_id);
+    }
+
+    /// `harvest.scheduler_enabled = false` upserts no code schedule, and a
+    /// stored schedule does not fire (issue #2471).
+    #[tokio::test]
+    async fn a_disabled_scheduler_upserts_and_fires_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let on = Registry {
+            workflows: vec![once_info()],
+            schedules: vec![every_second()],
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &on).expect("open");
+        Driver::upsert_code_schedules(&mut runtime, &on).expect("upsert");
+        assert_eq!(runtime.list_schedules().expect("list").len(), 1);
+        drop(runtime);
+
+        let off = Registry {
+            scheduler_enabled: false,
+            schedules: vec![every_second()],
+            ..on
+        };
+        let mut runtime = Driver::open(&path, &off).expect("reopen");
+        runtime.delete_schedule("once").expect("delete");
+        Driver::upsert_code_schedules(&mut runtime, &off).expect("no upsert");
+        assert!(runtime.list_schedules().expect("list").is_empty());
+
+        // A schedule from the admin API stays, and does not fire.
+        runtime
+            .upsert_schedule(&every_second())
+            .expect("admin upsert");
+        let later = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
+        runtime.poll_once_as_of(later).await.expect("poll");
+        let runs = runtime
+            .list_executions(&autumn_harvest_sqlite::ExecutionFilter::new())
+            .expect("runs");
+        assert!(runs.executions.is_empty(), "no slot fires");
+    }
+
+    /// Sleeps on a durable timer of `secs` seconds.
+    #[workflow]
+    async fn napping(ctx: &WorkflowContext, secs: u64) -> Result<(), String> {
+        ctx.timer("nap", secs)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// `Settle` answers at the next idle point. A tenant driver then reports
+    /// its next wake time, and writes it again when it stops.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settled_tenant_driver_reports_its_next_wake() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .expect("pool")
+        .expect("a url gives a pool");
+        let book = Arc::new(
+            super::super::wake::WakeBook::open(pool, None)
+                .await
+                .expect("wake table"),
+        );
+        let registry = Registry {
+            workflows: vec![napping_info()],
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&dir.path().join("t.harvest.db"), &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let key = FleetDbKey::Slot(7);
+        let stop = CancellationToken::new();
+        let report = super::super::wake::WakeReport::new(Arc::clone(&book), key.clone());
+        book.flush().await.expect("flush");
+        let first = jiff::Timestamp::now().as_millisecond();
+        let due = |at: i64| {
+            let book = Arc::clone(&book);
+            async move { book.due_names(at).await.expect("due") }
+        };
+        assert_eq!(due(first).await, vec![key.name()], "a start records now");
+        let (sender, task) = Driver::spawn_tenant(
+            runtime,
+            Duration::from_millis(250),
+            retention,
+            key.clone(),
+            stop.clone(),
+            Box::new(|| {}),
+            Some(report),
+        );
+        let before = jiff::Timestamp::now().as_millisecond();
+        let (reply, started) = oneshot::channel();
+        sender
+            .send(Command::Start {
+                workflow_name: "napping".to_owned(),
+                input: serde_json::json!(600),
+                options: StartOptions::new(),
+                reply,
+            })
+            .await
+            .expect("send");
+        started.await.expect("reply").expect("start");
+        let (reply, settled) = oneshot::channel();
+        sender.send(Command::Settle { reply }).await.expect("send");
+        tokio::time::timeout(Duration::from_secs(10), settled)
+            .await
+            .expect("the driver settles")
+            .expect("reply");
+
+        // The idle point recorded the timer. A flush writes it.
+        book.flush().await.expect("flush");
+        assert!(due(before + 599_000).await.is_empty(), "not due yet");
+        assert_eq!(due(before + 700_000).await, vec![key.name()]);
+
+        // A start with no settle, then a stop. The stop records either now
+        // or the new 60 s timer, and the sweep flush writes it.
+        let (reply, started) = oneshot::channel();
+        sender
+            .send(Command::Start {
+                workflow_name: "napping".to_owned(),
+                input: serde_json::json!(60),
+                options: StartOptions::new(),
+                reply,
+            })
+            .await
+            .expect("send");
+        started.await.expect("reply").expect("start");
+        stop.cancel();
+        task.await.expect("the driver stops");
+        book.flush().await.expect("flush");
+        assert_eq!(due(before + 61_000 + 10_000).await, vec![key.name()]);
+    }
+
+    /// An idle driver wakes at the next deadline, not at the next tick. A
+    /// timer of one second fires long before a tick of one minute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_driver_wakes_at_the_next_deadline_not_the_tick() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![napping_info()],
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_secs(60), retention);
+        let (reply, started) = oneshot::channel();
+        driver
+            .sender
+            .send(Command::Start {
+                workflow_name: "napping".to_owned(),
+                input: serde_json::json!(1),
+                options: StartOptions::new(),
+                reply,
+            })
+            .await
+            .expect("send");
+        let exec = started
+            .await
+            .expect("reply")
+            .expect("start")
+            .outcome
+            .exec_id;
+
+        let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = reader
+                .describe(exec)
+                .expect("describe")
+                .summary
+                .state
+                .into_value();
+            if state.as_deref() == Some("COMPLETED") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the timer did not fire before the tick: {state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        driver.shutdown().await;
+    }
+
+    /// The codecs of a driver: AES-256-GCM keys `k1` and `k2`, `k1` active.
+    fn two_key_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+        let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        for (key_id, byte) in [("k1", 0x11), ("k2", 0x22)] {
+            let key = DataKey::from_bytes(&[byte; 32]).expect("key");
+            AeadCodec::new(key_id, &key)
+                .expect("codec")
+                .register_with(&codecs)
+                .expect("register");
+        }
+        codecs.set_active_key("k1").expect("activate k1");
+        codecs
+    }
+
+    /// The key id of the stored `WorkflowStarted` input of `exec`.
+    fn stored_input_key_id(path: &std::path::Path, exec: autumn_harvest::ExecutionId) -> String {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        let text: String = conn
+            .query_row(
+                "SELECT event_json FROM harvest_events WHERE exec_id = ?1 AND seq = 0",
+                [exec.to_string()],
+                |row| row.get(0),
+            )
+            .expect("the started event");
+        let event: serde_json::Value = serde_json::from_str(&text).expect("json");
+        autumn_harvest::payload_codec::codec_envelope_key_id(&event["data"]["input"])
+            .expect("an envelope")
+            .to_owned()
+    }
+
+    /// Start a `parked` run on `driver` and return its id.
+    async fn start_parked(driver: &Driver) -> autumn_harvest::ExecutionId {
+        let (reply, started) = oneshot::channel();
+        driver
+            .sender
+            .send(Command::Start {
+                workflow_name: "parked".to_owned(),
+                input: serde_json::json!(7),
+                options: StartOptions::new(),
+                reply,
+            })
+            .await
+            .expect("send");
+        started
+            .await
+            .expect("reply")
+            .expect("start")
+            .outcome
+            .exec_id
+    }
+
+    /// The driver runs the codec re-encryption sweep on its tick, as the
+    /// Postgres timeout scanner does. A flip of the active key moves each
+    /// stored envelope onto the new key with no admin call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_driver_sweeps_stored_envelopes_onto_the_active_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let codecs = two_key_codecs();
+        let registry = Registry {
+            workflows: vec![parked_info()],
+            codecs: codecs.clone(),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let exec = start_parked(&driver).await;
+        assert_eq!(stored_input_key_id(&path, exec), "k1");
+
+        codecs.set_active_key("k2").expect("flip");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stored_input_key_id(&path, exec) != "k2" {
+            assert!(Instant::now() < deadline, "the driver did not sweep");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        driver.shutdown().await;
+    }
+
+    /// A batch size of `0` turns the sweep of the driver off, as on Postgres.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_batch_size_turns_the_driver_sweep_off() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let codecs = two_key_codecs();
+        let registry = Registry {
+            workflows: vec![parked_info()],
+            codecs: codecs.clone(),
+            codec_rotation_batch_size: 0,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let exec = start_parked(&driver).await;
+
+        codecs.set_active_key("k2").expect("flip");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(stored_input_key_id(&path, exec), "k1");
+        driver.shutdown().await;
+    }
+
+    /// A clean wait ends at the deadline, and never after the ceiling.
+    #[test]
+    fn a_clean_wait_ends_at_the_deadline_or_the_ceiling() {
+        let tick = Duration::from_millis(250);
+        let ms = Duration::from_millis;
+        assert_eq!(idle_wait(false, Some(ms(1200)), tick), ms(1200));
+        assert_eq!(idle_wait(false, Some(Duration::ZERO), tick), Duration::ZERO);
+        assert_eq!(idle_wait(false, None, tick), IDLE_WAIT_CEILING);
+        assert_eq!(
+            idle_wait(false, Some(Duration::from_secs(3600)), tick),
+            IDLE_WAIT_CEILING
+        );
+        // A tick longer than the ceiling is the ceiling.
+        let long = Duration::from_secs(60);
+        assert_eq!(idle_wait(false, None, long), long);
+        assert_eq!(idle_wait(false, Some(ms(1200)), long), ms(1200));
+    }
+
+    /// A failed pass waits one tick, unless a healthy deadline comes first.
+    #[test]
+    fn a_failed_wait_is_one_tick_at_most() {
+        let tick = Duration::from_millis(250);
+        let ms = Duration::from_millis;
+        assert_eq!(idle_wait(true, None, tick), tick);
+        assert_eq!(idle_wait(true, Some(Duration::from_secs(3600)), tick), tick);
+        assert_eq!(idle_wait(true, Some(ms(40)), tick), ms(40));
+    }
+
+    /// A time in the past gives zero, and no extreme overflows.
+    #[test]
+    fn until_ms_saturates_at_zero() {
+        assert_eq!(until_ms(1_500, 1_000), Duration::from_millis(500));
+        assert_eq!(until_ms(1_000, 1_000), Duration::ZERO);
+        assert_eq!(until_ms(999, 1_000), Duration::ZERO);
+        assert_eq!(until_ms(i64::MIN, i64::MAX), Duration::ZERO);
+        assert_eq!(
+            until_ms(i64::MAX, i64::MIN),
+            Duration::from_millis(u64::try_from(i64::MAX).expect("positive"))
+        );
+    }
+
+    proptest::proptest! {
+        /// Each wait is at most the ceiling and at most the deadline. A
+        /// failed wait is at most one tick.
+        #[test]
+        fn a_wait_never_passes_its_bounds(
+            failed: bool,
+            until in proptest::option::of(0_u64..10_000_000),
+            tick in 1_u64..=60_000,
+        ) {
+            let tick = Duration::from_millis(tick);
+            let until = until.map(Duration::from_millis);
+            let wait = idle_wait(failed, until, tick);
+            proptest::prop_assert!(wait <= IDLE_WAIT_CEILING.max(tick));
+            if failed {
+                proptest::prop_assert!(wait <= tick);
+            }
+            if let Some(until) = until {
+                proptest::prop_assert!(wait <= until);
+            }
+            // A wait ends early only at the deadline.
+            if until.is_none_or(|until| until >= IDLE_WAIT_CEILING.max(tick)) {
+                let ceiling = if failed { tick } else { IDLE_WAIT_CEILING.max(tick) };
+                proptest::prop_assert_eq!(wait, ceiling);
+            }
+        }
+    }
+
+    /// An unknown workflow in a code schedule fails the open, and names it.
+    #[test]
+    fn a_code_schedule_of_an_unknown_workflow_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let registry = Registry {
+            schedules: vec![every_second()],
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&dir.path().join("h.db"), &registry).expect("open");
+        let error = Driver::upsert_code_schedules(&mut runtime, &registry).unwrap_err();
+        assert!(error.contains("once"), "{error}");
+    }
+}

@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/wake.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/wake.rs`. See `docs/ledger/README.md`.
 # A tenant driver reads it at an idle point after work, or after a known
 # deadline passed. A quiet idle point skips it.
 
@@ -6,5 +6,14 @@
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_executions", "harvest_schedules", "harvest_tasks", "harvest_timers"]
+tables = ["harvest_activity_pauses", "harvest_batch_jobs", "harvest_debounce", "harvest_event_batches", "harvest_executions", "harvest_queue_pauses", "harvest_schedules", "harvest_start_throttle", "harvest_start_throttle_buckets", "harvest_tasks", "harvest_timers"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/wake.md"
+
+["has_ready_task_of"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_activity_pauses", "harvest_executions", "harvest_queue_pauses", "harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/wake.md"

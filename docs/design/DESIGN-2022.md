@@ -105,7 +105,7 @@ is polled.
 
 ## 2. Test plan
 
-`autumn-harvest-sqlite/tests/integration/workflow_queries.rs`:
+`crates/autumn-harvest-sqlite/tests/integration/workflow_queries.rs`:
 
 | Test | AC or risk |
 |------|----|

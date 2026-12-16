@@ -13,7 +13,7 @@ injection path.
 
 ## Decision
 
-`autumn-harvest-agent/src/refine/lessons.rs` holds the library.
+`crates/autumn-harvest-agent/src/refine/lessons.rs` holds the library.
 
 1. **The scope.** Each kind has the memory scope `kind:<kind>:lessons`.
    It holds one block, `lessons`. A new scope gets no default block. Each
@@ -162,6 +162,6 @@ How can the library leak or lose a taint? Each failure has a guard.
 
 ## Tests
 
-`autumn-harvest-agent/tests/refine_lessons.rs` covers each criterion on
+`crates/autumn-harvest-agent/tests/refine_lessons.rs` covers each criterion on
 SQLite. Unit tests and proptests in `refine/lessons.rs` cover the kernel,
 the entry format and the erase. `agents.rs` tests cover the CLI report.

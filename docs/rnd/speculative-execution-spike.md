@@ -14,10 +14,10 @@ discards that decision when the commit or the claim fence fails.
 
 The prototype files are:
 
-- `autumn-harvest/src/dst/speculate.rs`, the model.
-- `autumn-harvest/tests/dst/speculate.rs`, its tests.
+- `crates/autumn-harvest/src/dst/speculate.rs`, the model.
+- `crates/autumn-harvest/tests/dst/speculate.rs`, its tests.
 - `HARVEST_BENCH_COMMIT_PROBE` in
-  `autumn-harvest/tests/integration/e2e_bench_support.rs`, the probe.
+  `crates/autumn-harvest/tests/integration/e2e_bench_support.rs`, the probe.
 - `docs/design/DESIGN-2011.md`, the plan and the go criteria.
 
 ---

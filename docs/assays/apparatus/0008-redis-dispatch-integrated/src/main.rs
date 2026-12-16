@@ -12,7 +12,7 @@
 // from `docs/rnd/2026-09-07-redis-dispatch-integrated-throughput-preregistration.md`.
 // The worker construction, the handler registry, the side-effect table and
 // the Redis drain probe follow
-// `autumn-harvest-redis/tests/worker_dispatch_e2e.rs`.
+// `crates/autumn-harvest-redis/tests/worker_dispatch_e2e.rs`.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -288,6 +288,7 @@ fn act_noop(_ctx: &autumn_harvest::ActivityContext, _input: serde_json::Value) -
 
 fn workflow_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

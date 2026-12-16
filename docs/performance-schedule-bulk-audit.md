@@ -1,7 +1,7 @@
 # `POST /ui/schedules/bulk-pause` and `bulk-resume` — the audit-insert N+1
 
 `schedule_bulk_pause_ui` and `schedule_bulk_resume_ui` (in
-`autumn-harvest-plugin/src/ui.rs`) each batch their own row selection and
+`crates/autumn-harvest-plugin/src/ui.rs`) each batch their own row selection and
 `UPDATE ... RETURNING id` per shard, then audit the outcome one row at a
 time: a `for id in &updated_ids` loop calling `audit::insert_audit` once per
 updated schedule. Bulk-pausing or bulk-resuming N schedules on one shard
@@ -68,7 +68,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.13 (Ubuntu), default `shared_buffers`, `pg_stat_statements` preloaded |
-| Harness | `autumn-harvest-plugin/tests/schedule_bulk_audit_perf.rs` |
+| Harness | `crates/autumn-harvest-plugin/tests/schedule_bulk_audit_perf.rs` |
 
 `HARVEST_TEST_DATABASE_URL` is an **admin** URL: a fresh, uniquely-named
 database is created and migrated per run, matching the convention in
@@ -110,7 +110,7 @@ let records: Vec<NewAuditRecord<'_>> = id_strs
 let _ = insert_audit_batch(&mut conn, &records).await;
 ```
 
-`audit::insert_audit_batch` (`autumn-harvest/src/audit.rs`) is a thin
+`audit::insert_audit_batch` (`crates/autumn-harvest/src/audit.rs`) is a thin
 addition alongside the existing `insert_audit`: a multi-row
 `insert_into(harvest_audit_log::table).values(records)` per chunk of at
 most 4 999 records, returning the generated ids in the same order. An
@@ -236,7 +236,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 ```
 
 To reproduce the "before" numbers, revert
-`autumn-harvest-plugin/src/ui.rs` to its pre-fix per-row loop (the new
-`audit::insert_audit_batch` in `autumn-harvest/src/audit.rs` can stay — it
+`crates/autumn-harvest-plugin/src/ui.rs` to its pre-fix per-row loop (the new
+`audit::insert_audit_batch` in `crates/autumn-harvest/src/audit.rs` can stay — it
 is simply unused by the reverted handlers), run the capture with
 `PERF_LABEL=before`, then restore the file and re-run with `PERF_LABEL=after`.

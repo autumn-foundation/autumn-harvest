@@ -24,7 +24,7 @@ pub open spec fn spec_next_doc_version(current: Option<u64>) -> Option<u64> {
     }
 }
 
-// mirror: autumn-harvest/src/agent_store.rs next_doc_version
+// mirror: crates/autumn-harvest/src/agent_store.rs next_doc_version
 pub fn next_doc_version(current: Option<u64>) -> (r: Option<u64>)
     ensures
         r == spec_next_doc_version(current),

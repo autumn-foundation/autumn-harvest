@@ -133,7 +133,7 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 
 **Overall scale**
 
-- 4,299 `#[test]`/`#[tokio::test]` attributes in `autumn-harvest/tests/integration/*.rs`, and 3,928 in `autumn-harvest/src/*.rs` (grep count; this counts attributes, not executed tests). — `autumn-harvest/tests/integration/`, `autumn-harvest/src/`
+- 4,299 `#[test]`/`#[tokio::test]` attributes in `crates/autumn-harvest/tests/integration/*.rs`, and 3,928 in `crates/autumn-harvest/src/*.rs` (grep count; this counts attributes, not executed tests). — `crates/autumn-harvest/tests/integration/`, `crates/autumn-harvest/src/`
 
 **CI with real Postgres — present and tested**
 
@@ -143,8 +143,8 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 
 **DB suites that never run — present but not wired**
 
-- `ci_run_coverage.rs` exists to catch "silently-never-run DB test[s]". It cites `workflow_retry_tests`, where 6 of 9 tests never ran and 3 real bugs hid as a result. — `autumn-harvest/tests/integration/ci_run_coverage.rs:1-9`
-- Its `ALLOWLIST` holds 64 entries (36 core, 28 plugin). About 60 carry the "not yet wired … test-coverage debt" reasons, with a soft cap of 75. — `autumn-harvest/tests/integration/ci_run_coverage.rs:183-185`, `autumn-harvest/tests/integration/ci_run_coverage.rs:210-314`, `autumn-harvest/tests/integration/ci_run_coverage.rs:315`
+- `ci_run_coverage.rs` exists to catch "silently-never-run DB test[s]". It cites `workflow_retry_tests`, where 6 of 9 tests never ran and 3 real bugs hid as a result. — `crates/autumn-harvest/tests/integration/ci_run_coverage.rs:1-9`
+- Its `ALLOWLIST` holds 64 entries (36 core, 28 plugin). About 60 carry the "not yet wired … test-coverage debt" reasons, with a soft cap of 75. — `crates/autumn-harvest/tests/integration/ci_run_coverage.rs:183-185`, `crates/autumn-harvest/tests/integration/ci_run_coverage.rs:210-314`, `crates/autumn-harvest/tests/integration/ci_run_coverage.rs:315`
 - Resilience-relevant suites that never run in CI:
   - `poison_pill_tests` (`:227`)
   - `scheduler_ha_tests` (`:240`)
@@ -157,14 +157,14 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 
 **Chaos harness (issue #940)**
 
-- **Design.** The harness injects faults at named points. A seeded plan uses `splitmix64(seed ^ fnv1a(point))`. In a non-`chaos` build it compiles to nothing. — `autumn-harvest/src/chaos.rs:1-38`
+- **Design.** The harness injects faults at named points. A seeded plan uses `splitmix64(seed ^ fnv1a(point))`. In a non-`chaos` build it compiles to nothing. — `crates/autumn-harvest/src/chaos.rs:1-38`
 - **Catalogue.** There are 9 points (`chaos.rs:130-211`), but only 8 production call sites were found:
   - `queue.rs:4659`
   - `worker.rs:3868`, `worker.rs:22284`, `worker.rs:22347`, `worker.rs:29294`
   - `scheduler.rs:3284`, `scheduler.rs:4769`
   - `poison_pill.rs:901`
   - `NOTIFY_TASK_ENQUEUED` (`chaos.rs:198`) had no `chaos_point!` site in `src` under this grep.
-- **Fault primitives.** KILL is a panic inside a spawned tokio task. The others are an injected error, a dropped NOTIFY and a delay. — `autumn-harvest/src/chaos.rs:61-70`
+- **Fault primitives.** KILL is a panic inside a spawned tokio task. The others are an injected error, a dropped NOTIFY and a delay. — `crates/autumn-harvest/src/chaos.rs:61-70`
 - **Tests.** `chaos_tests.rs` contains 7 targeted reproducers and one seeded convergence sweep:
   - `chaos_tests.rs:386`: #601 lost wake.
   - `chaos_tests.rs:499`: #367 crash orphan reclaimed.
@@ -178,7 +178,7 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 - **Convergence oracle.** All executions COMPLETED, no RUNNING task on a dead worker, and no dangling external-signal requests. — `chaos_tests.rs:1571-1613`
 - **Runtime.** The suite uses a real multi-thread tokio runtime with 4 workers and a real Postgres (`chaos_tests.rs:1425`). So the seed fixes the fault *plan*, not the thread or transaction interleaving.
 - **Stated out of scope.** "network-partition / Jepsen / Antithesis-style testing". — `docs/testing/chaos.md:246-249`
-- **The integration suite is not wired (never ran).** It is gated `#[cfg(feature = "chaos")]` (`autumn-harvest/tests/integration/mod.rs:54-55`) and allowlisted on the grounds that it "DOES run in CI" via `chaos.yml` (`ci_run_coverage.rs:199-202`). But `chaos.yml` does not parse:
+- **The integration suite is not wired (never ran).** It is gated `#[cfg(feature = "chaos")]` (`crates/autumn-harvest/tests/integration/mod.rs:54-55`) and allowlisted on the grounds that it "DOES run in CI" via `chaos.yml` (`ci_run_coverage.rs:199-202`). But `chaos.yml` does not parse:
   - `python3 yaml.safe_load` raises `ScannerError: mapping values are not allowed here … line 57, column 72`. The unquoted `run:` scalars contain `chaos:: ` at `.github/workflows/chaos.yml:57` and `.github/workflows/chaos.yml:63`.
   - GitHub Actions shows every recent `chaos.yml` run as a `push`-event failure, although the file has no push trigger. The `schedule`-event run count is **0**.
   - Open PR #1773 (2026-09-29, unmerged) confirms that "the nightly chaos suite (issue #940) never ran" since the file landed in #1711. The PR also says the suite itself was not verified to compile or pass.
@@ -187,9 +187,9 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 
 **Simulators (component-level only)**
 
-- `WorkflowSimulator` is "a fast, in-memory execution environment for workflows that doesn't require Postgres or worker pools". It runs one workflow function with mocked activities. It has no clock, network, DB or scheduler faults. — `autumn-harvest/src/simulator.rs:1-5`, `autumn-harvest/src/simulator.rs:51-56`
-- `DagSimulator` checks DAG trigger rules and ordering in memory. — `autumn-harvest/src/dag_simulator.rs:1-5`
-- `WorkflowTestEnv` is a user-facing test environment with mocked activities and a virtual clock that advances with durable timers. — `autumn-harvest/src/testing.rs:5159-5167`, `autumn-harvest/src/testing.rs:5306`
+- `WorkflowSimulator` is "a fast, in-memory execution environment for workflows that doesn't require Postgres or worker pools". It runs one workflow function with mocked activities. It has no clock, network, DB or scheduler faults. — `crates/autumn-harvest/src/simulator.rs:1-5`, `crates/autumn-harvest/src/simulator.rs:51-56`
+- `DagSimulator` checks DAG trigger rules and ordering in memory. — `crates/autumn-harvest/src/dag_simulator.rs:1-5`
+- `WorkflowTestEnv` is a user-facing test environment with mocked activities and a virtual clock that advances with durable timers. — `crates/autumn-harvest/src/testing.rs:5159-5167`, `crates/autumn-harvest/src/testing.rs:5306`
 - These are Temporal-style SDK test aids, not engine DST.
 
 **Tool evaluation: DST rejected**
@@ -200,15 +200,15 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 
 **Loom**
 
-- The loom shim routes only `circuit_breaker` and `sessions`. — `autumn-harvest/src/loom_sync.rs:14-24`
-- There are 4 models, each with two threads doing at most two operations. — `autumn-harvest/tests/loom_models.rs:32-36`, `:89`, `:138`, `:212`, `:253`
-- The loom file itself says "The large majority of harvest's concurrency lives in Postgres … entirely out of loom's reach". — `autumn-harvest/tests/loom_models.rs:25-30`
+- The loom shim routes only `circuit_breaker` and `sessions`. — `crates/autumn-harvest/src/loom_sync.rs:14-24`
+- There are 4 models, each with two threads doing at most two operations. — `crates/autumn-harvest/tests/loom_models.rs:32-36`, `:89`, `:138`, `:212`, `:253`
+- The loom file itself says "The large majority of harvest's concurrency lives in Postgres … entirely out of loom's reach". — `crates/autumn-harvest/tests/loom_models.rs:25-30`
 - `loom.yml` is `workflow_dispatch`-only (`.github/workflows/loom.yml:1-18`). GitHub Actions shows **0 runs ever**. Status: present but not wired.
 
 **Property tests**
 
-- 8 proptest suites cover pure functions only: retry policy, DLQ signature, fairness, task duration, build routing, SSRF URL validation, completion-trigger conditions and event serde. — `autumn-harvest/tests/property/*_props.rs`
-- 128 cases by default, and regressions are not persisted. — `autumn-harvest/tests/property/prop_config.rs:5-28`
+- 8 proptest suites cover pure functions only: retry policy, DLQ signature, fairness, task duration, build routing, SSRF URL validation, completion-trigger conditions and event serde. — `crates/autumn-harvest/tests/property/*_props.rs`
+- 128 cases by default, and regressions are not persisted. — `crates/autumn-harvest/tests/property/prop_config.rs:5-28`
 - They run in CI as an `allos` row with `db`. — `.github/ci/integration-suites.txt:55`
 - There is no stateful or model-based property test of engine behaviour. Status: absent.
 
@@ -225,11 +225,11 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 
 **Determinism tooling — present and tested (a real strength)**
 
-- Compile-fail guardrails HVG001–HVG011 cover wall-clock, randomness, env, sleep, spawn, I/O, globals, `select!` and HashMap iteration. — `autumn-harvest/tests/compile_fail/hvg0*.rs`
-- The `det_check` static scanner. — `autumn-harvest/src/det_check.rs:1-4`
-- The MIR-level taint verifier `autumn-harvest-verify` runs in CI. — `.github/workflows/ci.yml:1752-1781`; `autumn-harvest-verify/README.md`
-- The in-flight history sampling and replay-drift gate. — `autumn-harvest/src/replay_sample.rs:1-15`
-- `test_generator` turns production histories into regression tests. — `autumn-harvest/src/test_generator.rs:1-4`
+- Compile-fail guardrails HVG001–HVG011 cover wall-clock, randomness, env, sleep, spawn, I/O, globals, `select!` and HashMap iteration. — `crates/autumn-harvest/tests/compile_fail/hvg0*.rs`
+- The `det_check` static scanner. — `crates/autumn-harvest/src/det_check.rs:1-4`
+- The MIR-level taint verifier `autumn-harvest-verify` runs in CI. — `.github/workflows/ci.yml:1752-1781`; `crates/autumn-harvest-verify/README.md`
+- The in-flight history sampling and replay-drift gate. — `crates/autumn-harvest/src/replay_sample.rs:1-15`
+- `test_generator` turns production histories into regression tests. — `crates/autumn-harvest/src/test_generator.rs:1-4`
 
 **Formal methods — absent**
 
@@ -242,7 +242,7 @@ There are no formal specifications or proofs (no `verus!`, no `#[kani::proof]`, 
 
 **Production-side steady-state probe — present**
 
-- The opt-in synthetic liveness canary (issue #796, PR #1119) exercises start → activity → timer → complete and emits `harvest.canary.*` metrics. — [issue #796](https://github.com/autumn-foundation/autumn-harvest/issues/796); `autumn-harvest/src/canary.rs`
+- The opt-in synthetic liveness canary (issue #796, PR #1119) exercises start → activity → timer → complete and emits `harvest.canary.*` metrics. — [issue #796](https://github.com/autumn-foundation/autumn-harvest/issues/796); `crates/autumn-harvest/src/canary.rs`
 
 **Flakiness evidence**
 
@@ -272,25 +272,25 @@ None of the five invariants has a formal proof or a model-checked specification.
 
 **1. Append-only `harvest_events`**
 
-- The initial migration declares an "append-only log". — `autumn-harvest/migrations/20260409000000_harvest_initial/up.sql:37`
-- The guard is a unit test that greps `src/` for `harvest_events::event_data.eq(` and `UPDATE harvest_events SET event_data`, and allows only `erase.rs` and `codec_rotation.rs`. — `autumn-harvest/src/lifecycle.rs:597-614`
+- The initial migration declares an "append-only log". — `crates/autumn-harvest/migrations/20260409000000_harvest_initial/up.sql:37`
+- The guard is a unit test that greps `src/` for `harvest_events::event_data.eq(` and `UPDATE harvest_events SET event_data`, and allows only `erase.rs` and `codec_rotation.rs`. — `crates/autumn-harvest/src/lifecycle.rs:597-614`
   - Status: **present and tested at the source-text level only.**
   - There is no DB trigger or `REVOKE UPDATE`. The only triggers found in migrations are unrelated (`migrations/20260906164501_shard_migration_legal_hold_guard/up.sql:67`).
   - The grep does not see `partition.rs:3783` (`UPDATE harvest_events SET cohort = '-infinity'` during layout disable). That is a third in-place writer, of a different column. The migration comment at `migrations/20260902131705_harvest_shard_rebalancing/up.sql:16` argues that rebalancing is "NOT a fourth exception".
   - The grep also would not catch writes through raw SQL built another way, or through another crate such as `autumn-harvest-plugin` or `autumn-harvest-sqlite`.
-- The lifecycle transition table is "not enforced by a database trigger". — `autumn-harvest/src/lifecycle.rs:18-20`
+- The lifecycle transition table is "not enforced by a database trigger". — `crates/autumn-harvest/src/lifecycle.rs:18-20`
 
 **2. Exactly-once completion (workflow terminal writes)**
 
-- `terminal_write_ownership_tests` is in CI (`.github/ci/integration-suites.txt:143`). It shows that every terminal writer makes no terminal decision when the claim has moved. — `autumn-harvest/tests/integration/terminal_write_ownership_tests.rs:269-609`
+- `terminal_write_ownership_tests` is in CI (`.github/ci/integration-suites.txt:143`). It shows that every terminal writer makes no terminal decision when the claim has moved. — `crates/autumn-harvest/tests/integration/terminal_write_ownership_tests.rs:269-609`
 - It includes the SKIP LOCKED false-positive case #1184. — `terminal_write_ownership_tests.rs:674`
-- The production guard is `claim_still_held_for_update(conn, task_id, worker_id, crash_strikes)`. — `autumn-harvest/src/worker.rs:13530`
+- The production guard is `claim_still_held_for_update(conn, task_id, worker_id, crash_strikes)`. — `crates/autumn-harvest/src/worker.rs:13530`
 - Status: **present and tested.**
 
 **3. Exactly-once completion (activities)**
 
-- `finalize_activity_completion` checks that the activity is still pending in history and that the task state is `RUNNING`, then calls `queue::complete_task`. — `autumn-harvest/src/worker.rs:13043-13083`
-- `complete_task` filters only on `state = 'RUNNING'`, with no `worker_id` or attempt fence. — `autumn-harvest/src/queue.rs:2476-2505`
+- `finalize_activity_completion` checks that the activity is still pending in history and that the task state is `RUNNING`, then calls `queue::complete_task`. — `crates/autumn-harvest/src/worker.rs:13043-13083`
+- `complete_task` filters only on `state = 'RUNNING'`, with no `worker_id` or attempt fence. — `crates/autumn-harvest/src/queue.rs:2476-2505`
 - Other queue paths *are* ownership-guarded on `state = 'RUNNING' AND worker_id = $2`. — `queue.rs:3701`, `queue.rs:3964`
 - History-level dedupe prevents a second `ActivityCompleted`. But which attempt's output wins after a reclaim and re-dispatch depends on timing.
 - No test was found that targets a zombie worker completing after its task was reclaimed (a grep for zombie, stale-worker and late-completion patterns found none in this path). Status: **present but untested** (a probable gap; hand to the execution-model researcher).
@@ -304,7 +304,7 @@ None of the five invariants has a formal proof or a model-checked specification.
 **5. Lease fencing**
 
 - Session lease expiry is covered by the chaos suite (`chaos_tests.rs:1206`), which is not wired.
-- Region and shard generation fencing: `cross_region_dr_tests` ("a fenced stale worker cannot claim or persist") is in CI. — `autumn-harvest/tests/integration/cross_region_dr_tests.rs:6`; `.github/ci/integration-suites.txt:162`
+- Region and shard generation fencing: `cross_region_dr_tests` ("a fenced stale worker cannot claim or persist") is in CI. — `crates/autumn-harvest/tests/integration/cross_region_dr_tests.rs:6`; `.github/ci/integration-suites.txt:162`
 - `mutex_tests` covers a mutex fencing token and is in CI. — `.github/ci/integration-suites.txt:112`
 - Poison-pill and heartbeat reclaim: `poison_pill_tests` is never run (`ci_run_coverage.rs:227`). `auto_heartbeat_tests` covers spurious reclaim and start-to-close reclaim. — `auto_heartbeat_tests.rs:412`, `auto_heartbeat_tests.rs:624`
 - Status: **mixed.**
@@ -312,15 +312,15 @@ None of the five invariants has a formal proof or a model-checked specification.
 **6. Replay determinism**
 
 - Static and MIR analysis plus compile-fail guardrails run in CI (see Q4).
-- `replay_fidelity_is_byte_identical_across_a_sweep` is at `autumn-harvest/tests/integration/codec_rotation_db_tests.rs:733`, and that suite is in CI (`.github/ci/integration-suites.txt:161`).
-- `replay_drift_tests` and `replay_verifier_tests` are `testing`-gated. — `autumn-harvest/tests/integration/mod.rs:190-194`
+- `replay_fidelity_is_byte_identical_across_a_sweep` is at `crates/autumn-harvest/tests/integration/codec_rotation_db_tests.rs:733`, and that suite is in CI (`.github/ci/integration-suites.txt:161`).
+- `replay_drift_tests` and `replay_verifier_tests` are `testing`-gated. — `crates/autumn-harvest/tests/integration/mod.rs:190-194`
 - `replayer_integration_tests` and `replay_canary_tests` are never run. — `ci_run_coverage.rs:229-230`
 - No fuzz target drives replay with arbitrary histories.
 - Status: **present and tested, strongest area.**
 
 **7. Codec-rotation CAS**
 
-- The CAS SQL is `UPDATE harvest_events SET event_data = $1 WHERE id = $2 AND event_data = $3`. — `autumn-harvest/src/codec_rotation.rs:1084`
+- The CAS SQL is `UPDATE harvest_events SET event_data = $1 WHERE id = $2 AND event_data = $3`. — `crates/autumn-harvest/src/codec_rotation.rs:1084`
 - Tests cover:
   - a tombstone written before the sweep (`codec_rotation_db_tests.rs:1034`);
   - the racing stale-read case `a_stale_read_can_never_overwrite_a_committed_erasure` (`codec_rotation_db_tests.rs:1091`);
@@ -332,7 +332,7 @@ None of the five invariants has a formal proof or a model-checked specification.
 
 **8. Crash recovery at the process, database and network level**
 
-- A search of `autumn-harvest/tests` and `autumn-harvest-plugin/tests` for Postgres restart, container stop or pause, toxiproxy, SIGKILL or network partition found no fault-injection use.
+- A search of `crates/autumn-harvest/tests` and `crates/autumn-harvest-plugin/tests` for Postgres restart, container stop or pause, toxiproxy, SIGKILL or network partition found no fault-injection use.
   - `pg_terminate_backend` appears only in harness cleanup. — `claim_budget_tests.rs:1004`
   - "failover" in `cross_region_dr_tests` means a logical generation bump. — `cross_region_dr_tests.rs:365`
 - Status: **absent.** The chaos KILL is an in-process tokio task panic (`chaos.rs:61-63`), not a process or database crash. There are no tests for:

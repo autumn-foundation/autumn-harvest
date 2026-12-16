@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/event_batch.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/event_batch.rs`. See `docs/ledger/README.md`.
 
 ["admit_batched_start_with_codecs"]
 driver = "per_request"
@@ -21,7 +21,7 @@ driver = "per_tick"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_event_batches"]
-measured = "unmeasured"
+measured = "docs/performance-event-batch-fire-scan.md"
 plan = "docs/ledger/plans/autumn-harvest/event_batch.md"
 
 ["list_pending_event_batches"]

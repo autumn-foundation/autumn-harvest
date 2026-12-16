@@ -52,21 +52,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # The check runs through `cargo xtask`, so the job needs Rust.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
       - name: Compare the merge tree with the head tree
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          merged="$(git rev-parse 'HEAD^{tree}')"
-          head="$(git rev-parse "${HEAD_SHA}^{tree}")"
-          if [ "$merged" != "$head" ]; then
-            echo "::error::The merge into trunk differs from the trunk-dev head." \
-                 "The push run on trunk-dev did not test it. Merge trunk into" \
-                 "trunk-dev, then push."
-            git diff --stat "$HEAD_SHA" HEAD
-            exit 1
-          fi
-          echo "The merge into trunk equals the trunk-dev head (tree ${head})."
+        run: cargo xtask ci release-pr merge-equals-head
 
   comment-hygiene:
     name: Release PR comment hygiene
@@ -92,18 +85,7 @@ jobs:
       - name: Comment hygiene over the whole release (cargo xtask audit comment-hygiene)
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          cargo xtask audit comment-hygiene --self-test
-          git fetch --no-tags origin "$BASE_REF"
-          BASE=FETCH_HEAD
-          GATE=$(git log --diff-filter=A --format=%H -1 -- docs/audits/comment-hygiene.py)
-          MB=$(git merge-base FETCH_HEAD HEAD || true)
-          if [ -n "$GATE" ] && [ -n "$MB" ] \
-            && ! git merge-base --is-ancestor "$GATE" "$MB"; then
-            BASE="$GATE"
-          fi
-          cargo xtask audit comment-hygiene --base "$BASE"
+        run: cargo xtask ci release-pr comment-hygiene
 
   schema-acknowledgement:
     name: Release PR schema acknowledgement
@@ -120,24 +102,9 @@ jobs:
       # push run already checked that the artifact is current, so this step
       # checks only that each change since trunk is acknowledged.
       - name: Check schema acknowledgements since trunk (issue #794)
-        shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          ARTIFACT: docs/workflow-schema-contract.json
-        run: |
-          set -euo pipefail
-          cargo run --quiet -p autumn-harvest --no-default-features --features schema \
-            --example schema_workflow -- --emit-contract > "${RUNNER_TEMP}/schema-current.json"
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          if git cat-file -e "${BASE_SHA}:${ARTIFACT}" 2>/dev/null; then
-            git show "${BASE_SHA}:${ARTIFACT}" > "${RUNNER_TEMP}/schema-base.json"
-            cargo run --quiet -p autumn-harvest-cli --bin harvest -- \
-              schema check --baseline "${RUNNER_TEMP}/schema-base.json" \
-                           --current "${RUNNER_TEMP}/schema-current.json" \
-                           --acknowledged-in "$ARTIFACT"
-          else
-            echo "no artifact at ${BASE_SHA}: first introduction, nothing to compare"
-          fi
+        run: cargo xtask ci release-pr schema-acknowledgement
 
   crate-packaging:
     name: Release PR crate packaging
@@ -156,11 +123,7 @@ jobs:
       # The verify builds compile the core crate again with several feature
       # sets. Free the disk as the ci.yml `test` jobs do.
       - name: Free runner disk before the verify builds
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       # No registry token. `cargo package` reads the public index only.
       - name: Package each publishable crate (cargo xtask check crate-packaging)
         env:

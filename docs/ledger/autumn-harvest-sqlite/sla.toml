@@ -1,0 +1,10 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/sla.rs`. See `docs/ledger/README.md`.
+# Each drive pass runs the breach scan once, after its runs.
+
+["enforce_breaches"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/sla.md"

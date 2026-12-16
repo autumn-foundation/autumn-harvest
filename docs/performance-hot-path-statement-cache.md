@@ -21,7 +21,7 @@ a statement trace. It then removes the largest cost that it finds.
   statement with a `sql::<T>()` fragment. An unnamed statement costs two
   round trips, and Postgres parses and plans it on every call.
 * **The fix keeps the hot statements prepared.** One adapter,
-  [`cached_stmt`](../autumn-harvest/src/cached_stmt.rs), marks a
+  [`cached_stmt`](../crates/autumn-harvest/src/cached_stmt.rs), marks a
   constant-text statement as safe to cache. Planner runs fall from 172,247
   to 11,795 per run, and planning time from 22.2 s to 2.9 s.
 * **The `throughput` cell moves from 47.8 to 82.0 workflows/s.** That is
@@ -121,7 +121,7 @@ full list is
 
 ### Keep constant-text statements prepared
 
-[`cached_stmt::CachePreparedDsl::cache_prepared`](../autumn-harvest/src/cached_stmt.rs)
+[`cached_stmt::CachePreparedDsl::cache_prepared`](../crates/autumn-harvest/src/cached_stmt.rs)
 wraps a statement and reports it as safe to cache. The cache key is the
 SQL text and the bind types, so two texts never share a statement.
 
@@ -138,7 +138,7 @@ The module states three rules for a marked statement:
    with the bind values. It then keeps the generic plan only when its
    estimate is lower. Most marked statements find one row by primary key.
 
-[`cached_stmt::ConstSql`](../autumn-harvest/src/cached_stmt.rs) is a
+[`cached_stmt::ConstSql`](../crates/autumn-harvest/src/cached_stmt.rs) is a
 `sql::<T>()` fragment with a type of its own. A statement that holds one
 stays cacheable with no mark. It carries the `RETURNING` stamp of each
 notifying write, `NOW()` in the due-timer reads and the stored-bytes

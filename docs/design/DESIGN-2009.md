@@ -166,7 +166,7 @@ codec envelopes stay ciphertext.
 
 ## 5. Delta encoding — measured, declined
 
-`autumn-harvest-agent/tests/history_delta_measure.rs` builds a 40-turn
+`crates/autumn-harvest-agent/tests/history_delta_measure.rs` builds a 40-turn
 agent loop from the real `ModelTurnRequest` and `ModelTurn` types. Each
 model turn records the whole transcript, so history grows with the square
 of the turn count. `docs/rnd/2026-10-11-agent-history-delta-encoding.md`

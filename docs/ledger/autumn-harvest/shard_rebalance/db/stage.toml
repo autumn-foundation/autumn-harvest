@@ -1,0 +1,32 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/stage.rs`. See `docs/ledger/README.md`.
+
+["insert_stream_chunk_pages"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_stream_chunks"]
+measured = "unmeasured"
+
+["read_json"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "docs/performance-signals-exec-index.md"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["read_stream_chunk_pages"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_stream_chunks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["stage_copy"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_events", "harvest_llm_ledger", "harvest_payload_refs", "harvest_shard_migrations", "harvest_signals", "harvest_task_queue", "harvest_timers", "harvest_workflow_executions", "harvest_workflow_logs"]
+measured = "docs/performance-signals-exec-index.md"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"

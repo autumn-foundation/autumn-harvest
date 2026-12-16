@@ -1,6 +1,6 @@
 //! The `attribute` step: map raw census lines to profiles.
 //!
-//! `autumn-harvest/src/ledger_census.rs` writes the raw census while the DB
+//! `crates/autumn-harvest/src/ledger_census.rs` writes the raw census while the DB
 //! suites run. Each line holds one statement and the source frames of its call
 //! stack. This step maps the innermost frame that falls in a profiled function
 //! to that profile.

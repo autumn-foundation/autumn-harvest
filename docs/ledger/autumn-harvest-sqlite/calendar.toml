@@ -1,0 +1,49 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/calendar.rs`. See `docs/ledger/README.md`.
+
+["create_calendar"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_calendars"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/calendar.md"
+
+["delete_calendar"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_calendar_exclusions", "harvest_calendars"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/calendar.md"
+
+["get_calendar"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_calendars"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/calendar.md"
+
+["list_calendars"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_calendars"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/calendar.md"
+
+["load_exclusions_for_calendar"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_calendar_exclusions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/calendar.md"
+
+["replace_calendar_exclusions"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_calendar_exclusions", "harvest_calendars"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/calendar.md"

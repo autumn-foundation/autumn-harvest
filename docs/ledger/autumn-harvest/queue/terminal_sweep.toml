@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/terminal_sweep.rs`. See `docs/ledger/README.md`.
+
+["sweep_terminal_tasks_into"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"

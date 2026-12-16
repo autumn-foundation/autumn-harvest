@@ -159,6 +159,9 @@ pub async fn drive_report(rt: &mut SqliteRuntime, run: &str) -> Result<(), Strin
             RunState::WaitingExternal(token) => {
                 return Err(format!("the report {run} waits on external token {token}"));
             }
+            RunState::Paused => {
+                return Err(format!("the report {run} is paused; resume it first"));
+            }
             RunState::Failed(why)
             | RunState::Cancelled(why)
             | RunState::TimedOut(why)
@@ -820,8 +823,13 @@ pub fn nightly(config: &SessionConfig) -> Result<WorkflowSchedule, String> {
         carry: None,
     };
     let input = serde_json::to_value(input).map_err(|e| e.to_string())?;
-    // `max_active_runs` is one by default: a night still running skips a slot.
-    Ok(WorkflowSchedule::new(SESSION, Schedule::Cron("0 23 * * *".into())).with_input(input))
+    // The run limit counts every active session, a `run` session too (issue
+    // #2951). Two let a night start beside a `run` session and wait for the
+    // lab mutex. A third active session skips the slot.
+    let mut schedule =
+        WorkflowSchedule::new(SESSION, Schedule::Cron("0 23 * * *".into())).with_input(input);
+    schedule.max_active_runs = 2;
+    Ok(schedule)
 }
 
 /// The heartbeat schedule: a tick every 30 minutes that watches `lab`.

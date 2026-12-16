@@ -341,7 +341,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 
 ## See also
 
-* `autumn-harvest/src/usage.rs` -- `usage_sql()`, the query this page
+* `crates/autumn-harvest/src/usage.rs` -- `usage_sql()`, the query this page
   measures.
 * `tests/integration/usage_report_activity_lookback_tests.rs` -- the harness
   and evidence-capture test.

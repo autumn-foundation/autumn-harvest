@@ -1,0 +1,1513 @@
+//! List and describe executions (issue #2027).
+//!
+//! [`SqliteRuntime`](crate::SqliteRuntime) and [`SqliteReader`] both expose
+//! these reads. The reader opens the file `READ_ONLY` and takes no writer lock.
+
+use std::path::Path;
+
+use autumn_harvest::ExecutionId;
+use jiff::Timestamp;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, Row, ToSql};
+use serde_json::{Map, Value};
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::llm_ledger::LlmLedgerRow;
+
+/// The page size when [`ExecutionFilter::limit`] is `None`.
+pub const DEFAULT_LIST_LIMIT: u32 = 100;
+
+/// The largest page. A larger [`ExecutionFilter::limit`] is cut to this.
+pub const MAX_LIST_LIMIT: u32 = 1000;
+
+/// The most states, and separately the most search attributes, one filter
+/// can hold. A larger list is [`SqliteError::InvalidFilter`].
+pub const MAX_FILTER_TERMS: usize = 64;
+
+/// How long a reader waits for the writer's transaction to commit.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The columns a file can lack. An older file reads each one as NULL.
+///
+/// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
+/// so a query fails on a table without them.
+const OPTIONAL_COLUMNS: [&str; 22] = [
+    "workflow_id",
+    "started_at",
+    "closed_at",
+    "search_attrs",
+    "memo",
+    "input_json",
+    "output_json",
+    "error",
+    "start_source",
+    "start_source_ref",
+    "owner",
+    "severity",
+    "triage_note",
+    "legal_hold_set_at",
+    "legal_hold_until",
+    "legal_hold_reason",
+    "legal_hold_actor",
+    "sla_ms",
+    "sla_deadline_at",
+    "sla_breached",
+    "sla_breached_at",
+    "tenant",
+];
+
+/// The columns that a describe reads after the columns of a summary, in
+/// the order that `description` reads them.
+const PAYLOAD_COLUMNS: [&str; 17] = [
+    "input_json",
+    "output_json",
+    "error",
+    "start_source",
+    "start_source_ref",
+    "owner",
+    "severity",
+    "triage_note",
+    "legal_hold_set_at",
+    "legal_hold_until",
+    "legal_hold_reason",
+    "legal_hold_actor",
+    "sla_ms",
+    "sla_deadline_at",
+    "sla_breached",
+    "sla_breached_at",
+    "tenant",
+];
+
+/// One stored field, read without failing its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stored<T> {
+    /// The field holds a value of the expected type.
+    Value(T),
+    /// The field is NULL, or the file has no such column.
+    Null,
+    /// The field holds a value this backend cannot read.
+    ///
+    /// A value in another storage class is unreadable. So is text that is not
+    /// UTF-8, or JSON that does not parse.
+    Unreadable,
+}
+
+impl<T> Stored<T> {
+    /// The value, or `None` for [`Stored::Null`] and [`Stored::Unreadable`].
+    pub const fn value(&self) -> Option<&T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Null | Self::Unreadable => None,
+        }
+    }
+
+    /// The owned value, or `None` for [`Stored::Null`] and
+    /// [`Stored::Unreadable`].
+    pub fn into_value(self) -> Option<T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Null | Self::Unreadable => None,
+        }
+    }
+
+    /// Is the field [`Stored::Unreadable`]?
+    pub const fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Unreadable)
+    }
+}
+
+/// The position of one row in a listing.
+///
+/// [`ExecutionFilter::before`] takes it to read the next page. It is the
+/// table `rowid`, which grows in insert order. A `VACUUM` can renumber it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListCursor(i64);
+
+impl ListCursor {
+    /// A cursor from its raw value, as [`ListCursor::raw`] gave it.
+    #[must_use]
+    pub const fn from_raw(raw: i64) -> Self {
+        Self(raw)
+    }
+
+    /// The raw value, to carry the cursor outside this process.
+    #[must_use]
+    pub const fn raw(self) -> i64 {
+        self.0
+    }
+}
+
+/// Which executions a listing returns. All set filters combine with AND.
+///
+/// A name, a state and a workflow id are matched by their bytes. A value
+/// stored in the wrong storage class therefore still matches.
+#[derive(Debug, Clone, Default)]
+pub struct ExecutionFilter {
+    /// Only runs of this workflow.
+    pub workflow_name: Option<String>,
+    /// Only the run with this execution id.
+    pub exec_id: Option<String>,
+    /// Only runs with exactly this business workflow id.
+    pub workflow_id: Option<String>,
+    /// Only runs whose business workflow id starts with these bytes.
+    pub workflow_id_prefix: Option<String>,
+    /// Only runs in one of these states. An empty list matches every state.
+    pub states: Vec<String>,
+    /// Only runs that started at or after this time.
+    pub started_after: Option<Timestamp>,
+    /// Only runs that started before this time.
+    pub started_before: Option<Timestamp>,
+    /// Only runs whose search attribute equals each value.
+    ///
+    /// A value must be a JSON string, number, boolean or `null`. Numbers
+    /// compare as numbers, so `1` matches `1.0`.
+    pub search_attributes: Vec<(String, Value)>,
+    /// Only runs with exactly this triage owner.
+    pub owner: Option<String>,
+    /// Only runs with exactly this triage severity.
+    pub severity: Option<String>,
+    /// Only runs under a legal hold that is active at this time.
+    pub legal_hold_at: Option<Timestamp>,
+    /// Only runs that breached their SLA. `false` matches every run.
+    pub sla_breached: bool,
+    /// Only rows before this cursor. `None` reads from the newest row.
+    pub before: Option<ListCursor>,
+    /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
+    pub limit: Option<u32>,
+}
+
+impl ExecutionFilter {
+    /// A filter that matches every execution.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only runs of `name`.
+    #[must_use]
+    pub fn workflow_name(mut self, name: impl Into<String>) -> Self {
+        self.workflow_name = Some(name.into());
+        self
+    }
+
+    /// Only the run with the execution id `exec_id`.
+    #[must_use]
+    pub fn exec_id(mut self, exec_id: impl Into<String>) -> Self {
+        self.exec_id = Some(exec_id.into());
+        self
+    }
+
+    /// Only runs with exactly the business workflow id `id`.
+    #[must_use]
+    pub fn workflow_id(mut self, id: impl Into<String>) -> Self {
+        self.workflow_id = Some(id.into());
+        self
+    }
+
+    /// Only runs whose business workflow id starts with `prefix`.
+    #[must_use]
+    pub fn workflow_id_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.workflow_id_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Also match runs in `state`.
+    #[must_use]
+    pub fn state(mut self, state: impl Into<String>) -> Self {
+        self.states.push(state.into());
+        self
+    }
+
+    /// Only runs that started at or after `at`.
+    #[must_use]
+    pub const fn started_after(mut self, at: Timestamp) -> Self {
+        self.started_after = Some(at);
+        self
+    }
+
+    /// Only runs that started before `at`.
+    #[must_use]
+    pub const fn started_before(mut self, at: Timestamp) -> Self {
+        self.started_before = Some(at);
+        self
+    }
+
+    /// Only runs whose search attribute `key` equals `value`.
+    #[must_use]
+    pub fn search_attribute(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.search_attributes.push((key.into(), value));
+        self
+    }
+
+    /// Only runs with the triage owner `owner`.
+    #[must_use]
+    pub fn owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    /// Only runs with the triage severity `severity`.
+    #[must_use]
+    pub fn severity(mut self, severity: impl Into<String>) -> Self {
+        self.severity = Some(severity.into());
+        self
+    }
+
+    /// Only runs under a legal hold that is active at `now`. A hold is
+    /// active when it is set and its end, if any, is after `now`.
+    #[must_use]
+    pub const fn legal_hold_at(mut self, now: Timestamp) -> Self {
+        self.legal_hold_at = Some(now);
+        self
+    }
+
+    /// Only runs that breached their SLA, as the Postgres list filter
+    /// `sla_breached=true` keeps them.
+    #[must_use]
+    pub const fn sla_breached(mut self) -> Self {
+        self.sla_breached = true;
+        self
+    }
+
+    /// Only rows before `cursor`.
+    #[must_use]
+    pub const fn before(mut self, cursor: ListCursor) -> Self {
+        self.before = Some(cursor);
+        self
+    }
+
+    /// At most `limit` rows. The limit is cut to the range 1 to
+    /// [`MAX_LIST_LIMIT`].
+    #[must_use]
+    pub const fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
+/// One execution as a listing shows it. It carries no payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionSummary {
+    /// The position of this row. Pass it to [`ExecutionFilter::before`].
+    pub cursor: ListCursor,
+    /// The execution id.
+    pub exec_id: Stored<String>,
+    /// The workflow name.
+    pub workflow_name: Stored<String>,
+    /// The business workflow id.
+    pub workflow_id: Stored<String>,
+    /// The state, such as `RUNNING` or `COMPLETED`.
+    pub state: Stored<String>,
+    /// The `WorkflowStarted` time. A row written before issue #2027 has none.
+    pub started_at: Stored<Timestamp>,
+    /// The time of the terminal write. A running run has none.
+    pub closed_at: Stored<Timestamp>,
+    /// The search attributes, as a JSON object.
+    pub search_attributes: Stored<Map<String, Value>>,
+    /// The memo that the start set.
+    pub memo: Stored<Value>,
+}
+
+impl ExecutionSummary {
+    /// The execution id, when it is readable and parses.
+    #[must_use]
+    pub fn execution_id(&self) -> Option<ExecutionId> {
+        self.exec_id.value().and_then(|id| id.parse().ok())
+    }
+}
+
+/// One execution with its payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionDescription {
+    /// The fields a listing shows.
+    pub summary: ExecutionSummary,
+    /// The workflow input, as the stored JSON text.
+    pub input_json: Stored<String>,
+    /// The workflow output, as the stored JSON text. A run that did not
+    /// complete has none.
+    pub output_json: Stored<String>,
+    /// The failure, cancel or terminate reason.
+    pub error: Stored<String>,
+    /// How the run started, such as `rerun` or `fork`. An ordinary start
+    /// on this backend has none.
+    pub start_source: Stored<String>,
+    /// The run that this run started from, if any.
+    pub start_source_ref: Stored<String>,
+    /// The triage owner tag.
+    pub owner: Stored<String>,
+    /// The triage severity tag.
+    pub severity: Stored<String>,
+    /// The triage note.
+    pub triage_note: Stored<String>,
+    /// When the legal hold was placed. A run with no hold has none.
+    pub legal_hold_set_at: Stored<Timestamp>,
+    /// When the legal hold ends. A hold with no end has none.
+    pub legal_hold_until: Stored<Timestamp>,
+    /// The reason of the legal hold.
+    pub legal_hold_reason: Stored<String>,
+    /// Who placed the legal hold.
+    pub legal_hold_actor: Stored<String>,
+    /// The soft SLA budget in milliseconds. A run with no SLA has none.
+    pub sla_ms: Stored<i64>,
+    /// The SLA deadline. A run with no SLA has none.
+    pub sla_deadline_at: Stored<Timestamp>,
+    /// Whether a drive pass saw the run pass its SLA deadline.
+    pub sla_breached: Stored<bool>,
+    /// When the breach scan flagged the run. A run with no breach has none.
+    pub sla_breached_at: Stored<Timestamp>,
+    /// The verified tenant of the run (issue #1977). A run with no tenant
+    /// has none.
+    pub tenant: Stored<String>,
+}
+
+/// One page of a listing, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionPage {
+    /// The rows of this page.
+    pub executions: Vec<ExecutionSummary>,
+    /// The cursor of the next page, or `None` when no row is left.
+    pub next: Option<ListCursor>,
+}
+
+/// A read-only handle on a database file (issue #2027).
+///
+/// It opens the file `READ_ONLY` and takes no writer lock, so it works beside
+/// a live [`SqliteRuntime`](crate::SqliteRuntime). It cannot migrate a file.
+/// A column that an older file does not have reads as [`Stored::Null`].
+pub struct SqliteReader {
+    pub(crate) conn: Connection,
+}
+
+impl SqliteReader {
+    /// Open the database at `path` for reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the file cannot be opened.
+    pub fn open(path: impl AsRef<Path>) -> SqliteResult<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // A read waits this long for the writer to commit, as the runtime's
+        // own connection does.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        crate::codec::install_identity(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Set the payload codecs of this reader.
+    ///
+    /// [`load_history`](Self::load_history) and
+    /// [`replay_input`](Self::replay_input) then decode with them. The
+    /// history page and the timed history serve the stored rows, as the
+    /// Postgres operator reads do. The default codecs are the identity
+    /// codecs, so a full load fails on an envelope of another codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the codec
+    /// functions.
+    pub fn set_payload_codecs(
+        &self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> SqliteResult<()> {
+        crate::codec::install(&self.conn, codecs)
+    }
+
+    /// Calls `observe` after each statement that this reader finishes, as
+    /// [`SqliteRuntime::observe_statements`](crate::SqliteRuntime::observe_statements)
+    /// does for a runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the trace
+    /// callback.
+    pub fn observe_statements<F>(&mut self, observe: F) -> SqliteResult<()>
+    where
+        F: FnMut(&crate::StatementTrace<'_>) + Send + 'static,
+    {
+        crate::statement_trace::observe(&mut self.conn, observe)
+    }
+
+    /// One page of executions, newest first, with no payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::InvalidSearchAttribute`] for a filter value that
+    /// is not a JSON primitive. Returns [`SqliteError::Sqlite`] if the query
+    /// fails.
+    pub fn list_executions(&self, filter: &ExecutionFilter) -> SqliteResult<ExecutionPage> {
+        list(&self.conn, filter)
+    }
+
+    /// The newest state snapshot of the entity key `(workflow_name,
+    /// workflow_id)`, from the projection (issue #2259). `None` when the
+    /// key recorded no snapshot since the projection exists, or on a file
+    /// that no runtime of this version opened yet. The caller then reads the
+    /// history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails, and
+    /// [`SqliteError::Json`] if a stored snapshot is not JSON.
+    pub fn entity_state(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> SqliteResult<Option<crate::EntityStateRow>> {
+        if !crate::entity_state::exists(&self.conn)? {
+            return Ok(None);
+        }
+        crate::entity_state::read(&self.conn, workflow_name, workflow_id)
+    }
+
+    /// Call `visit` once for each row of one page, newest first.
+    ///
+    /// Each row carries its payloads. Only one row is in memory at a time.
+    /// Returns the cursor of the next page. The read holds one snapshot until
+    /// it returns, so a slow `visit` stops the WAL file from shrinking.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`list_executions`](Self::list_executions).
+    pub fn visit_executions(
+        &self,
+        filter: &ExecutionFilter,
+        visit: impl FnMut(ExecutionDescription),
+    ) -> SqliteResult<Option<ListCursor>> {
+        visit_rows(&self.conn, filter, visit)
+    }
+
+    /// One execution with its payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn describe(&self, exec: ExecutionId) -> SqliteResult<ExecutionDescription> {
+        describe(&self.conn, exec)
+    }
+
+    /// The event history of `exec`, oldest first (issue #2467). See
+    /// [`SqliteRuntime::load_history`](crate::SqliteRuntime::load_history).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails, and
+    /// [`SqliteError::Corrupt`] for a row that does not parse.
+    pub fn load_history(
+        &self,
+        exec: ExecutionId,
+    ) -> SqliteResult<Vec<autumn_harvest::WorkflowEvent>> {
+        let history = crate::store::load_history(&self.conn, exec)?;
+        if history.is_empty() && !crate::store::execution_exists(&self.conn, exec)? {
+            return Err(SqliteError::ExecutionNotFound(exec));
+        }
+        Ok(history)
+    }
+
+    /// One page of the event history of `exec`, oldest first (issue #2489).
+    ///
+    /// It follows the Postgres cursor contract. See
+    /// [`HistoryPage`](crate::HistoryPage) for the ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails, and a JSON error for a row
+    /// that does not parse.
+    pub fn history_page(
+        &self,
+        exec: ExecutionId,
+        filter: &crate::HistoryFilter,
+    ) -> SqliteResult<crate::HistoryPage> {
+        crate::history_page::history_page(&self.conn, exec, filter)
+    }
+
+    /// The run that `exec` continued as, or the retry that it started, if
+    /// any (issue #2489). See
+    /// [`SqliteRuntime::successor`](crate::SqliteRuntime::successor).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn successor(&self, exec: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
+        crate::store::successor(&self.conn, exec)
+    }
+
+    /// The verified tenant of `exec`, or `None` for a run with no tenant
+    /// (issue #1977).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn run_tenant(&self, exec: ExecutionId) -> SqliteResult<Option<String>> {
+        crate::store::run_tenant(&self.conn, exec)
+    }
+
+    /// The parent run of `exec`, if it is a child run (issue #2489).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn parent(&self, exec: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
+        if !crate::store::execution_exists(&self.conn, exec)? {
+            return Err(SqliteError::ExecutionNotFound(exec));
+        }
+        Ok(crate::store::parent_link(&self.conn, exec)?.map(|(parent, _)| parent))
+    }
+
+    /// The cost ledger rows of `exec` (issue #2275). See
+    /// [`SqliteRuntime::llm_ledger`](crate::SqliteRuntime::llm_ledger).
+    ///
+    /// A file from before issue #2275 has no ledger table, and the reader
+    /// cannot add it. Its runs read as having no rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails, and
+    /// [`SqliteError::Corrupt`] for a row that does not parse.
+    pub fn llm_ledger(&self, exec: ExecutionId) -> SqliteResult<Vec<LlmLedgerRow>> {
+        let rows = crate::llm_ledger::rows_of(&self.conn, exec)?;
+        if rows.is_empty() && !crate::store::execution_exists(&self.conn, exec)? {
+            return Err(SqliteError::ExecutionNotFound(exec));
+        }
+        Ok(rows)
+    }
+
+    /// The cost ledger rows in a window of `recorded_at` (issue #2275). See
+    /// [`SqliteRuntime::llm_ledger_between`](crate::SqliteRuntime::llm_ledger_between).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails, and
+    /// [`SqliteError::Corrupt`] for a row that does not parse.
+    pub fn llm_ledger_between(
+        &self,
+        from: Timestamp,
+        until: Timestamp,
+    ) -> SqliteResult<Vec<LlmLedgerRow>> {
+        crate::llm_ledger::rows_between(&self.conn, from, until)
+    }
+
+    /// The summed ledger spend of the runs whose search attribute `key`
+    /// equals `value`, from `since` on (issue #2913).
+    ///
+    /// A row at or after `since` counts, with no upper bound. A child run
+    /// counts when its own search attributes match. A total saturates at
+    /// `i64::MAX`, as on Postgres. One statement reads the sum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::InvalidSearchAttribute`] for a `value` that is
+    /// not a JSON primitive. Returns [`SqliteError::Sqlite`] if the query
+    /// fails.
+    pub fn llm_spend_for_search_attribute(
+        &self,
+        key: &str,
+        value: &Value,
+        since: Timestamp,
+    ) -> SqliteResult<autumn_harvest::llm_ledger::LedgerTotal> {
+        crate::llm_ledger::spend_for_search_attribute(&self.conn, key, value, since)
+    }
+
+    /// Every named calendar, by name. See
+    /// [`SqliteRuntime::list_calendars`](crate::SqliteRuntime::list_calendars).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_calendars(&self) -> SqliteResult<Vec<crate::CalendarRow>> {
+        crate::calendar::list_calendars(&self.conn)
+    }
+
+    /// The calendar `name` and its excluded dates, if it exists. See
+    /// [`SqliteRuntime::calendar`](crate::SqliteRuntime::calendar).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored date that does not
+    /// parse, and [`SqliteError::Sqlite`] if a query fails.
+    pub fn calendar(&self, name: &str) -> SqliteResult<Option<crate::CalendarDetail>> {
+        crate::calendar::calendar_detail(&self.conn, name)
+    }
+
+    /// The schedule decisions that `filter` keeps, newest first. See
+    /// [`SqliteRuntime::list_schedule_decisions`](crate::SqliteRuntime::list_schedule_decisions).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn list_schedule_decisions(
+        &self,
+        filter: &crate::DecisionFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleDecision>> {
+        crate::schedule::decisions(&self.conn, filter)
+    }
+
+    /// The runs of the schedule `schedule`. See
+    /// [`SqliteRuntime::schedule_runs`](crate::SqliteRuntime::schedule_runs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_runs(
+        &self,
+        schedule: &str,
+        filter: &crate::ScheduleRunFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleRun>> {
+        crate::schedule_runs::list(&self.conn, schedule, filter)
+    }
+
+    /// The newest backfill log row of each schedule. See
+    /// [`SqliteRuntime::last_backfills`](crate::SqliteRuntime::last_backfills).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn last_backfills(&self) -> SqliteResult<Vec<crate::BackfillLog>> {
+        crate::schedule_backfill::last_backfills(&self.conn)
+    }
+
+    /// The scheduled runs of `schedule` by state. See
+    /// [`SqliteRuntime::schedule_run_summary`](crate::SqliteRuntime::schedule_run_summary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_run_summary(
+        &self,
+        schedule: &str,
+        since: Option<jiff::Timestamp>,
+        until: Option<jiff::Timestamp>,
+    ) -> SqliteResult<Vec<crate::ScheduleRunCount>> {
+        crate::schedule_runs::summary(&self.conn, schedule, since, until)
+    }
+
+    /// Every stored schedule, by workflow name (issue #2471). See
+    /// [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored value that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_schedules(&self) -> SqliteResult<Vec<crate::ScheduleSummary>> {
+        crate::schedule::list(&self.conn)
+    }
+
+    /// The stored operator override of the schedule of `workflow_name`, if
+    /// any (issue #2471).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored override that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_override(
+        &self,
+        workflow_name: &str,
+    ) -> SqliteResult<Option<crate::ScheduleOverride>> {
+        crate::schedule::load_override(&self.conn, workflow_name)
+    }
+}
+
+/// The operator reads of the admission options.
+impl SqliteReader {
+    /// Each start that a debounce holds, by type and key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn held_debounces(&self) -> SqliteResult<Vec<crate::HeldDebounce>> {
+        crate::runtime::admission_status::held_debounces(&self.conn)
+    }
+
+    /// Each open event batch, by type and key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn held_batches(&self) -> SqliteResult<Vec<crate::HeldBatch>> {
+        crate::runtime::admission_status::held_batches(&self.conn)
+    }
+
+    /// The held throttle starts of each key at `now`, the largest backlog
+    /// first. A start that expired at `now` is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn throttle_backlog(
+        &self,
+        now: jiff::Timestamp,
+    ) -> SqliteResult<Vec<crate::ThrottleBacklog>> {
+        crate::runtime::admission_status::throttle_backlog(&self.conn, now.as_millisecond())
+    }
+
+    /// The bucket of the static start throttle of `workflow_name`, or `None`
+    /// when no start or override made one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn throttle_bucket(
+        &self,
+        workflow_name: &str,
+    ) -> SqliteResult<Option<crate::ThrottleBucket>> {
+        let bucket = autumn_harvest::throttle::bucket_key(workflow_name, "");
+        crate::runtime::admission_status::throttle_bucket(&self.conn, &bucket)
+    }
+
+    /// Each token bucket, activity and start throttle, sorted by key.
+    ///
+    /// Postgres keeps both kinds in one table, so its list holds both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn rate_limit_buckets(&self) -> SqliteResult<Vec<crate::RateLimitBucketRow>> {
+        crate::rate_limit_admin::list_buckets(&self.conn)
+    }
+
+    /// The open runs of each concurrency key, as a supersede counts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn concurrency_usage(&self) -> SqliteResult<Vec<crate::ConcurrencyUsage>> {
+        crate::runtime::admission_status::concurrency_usage(&self.conn)
+    }
+
+    /// The stock of each quota key, as a quota check counts it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn quota_usage(&self) -> SqliteResult<Vec<crate::QuotaUsage>> {
+        crate::runtime::admission_status::quota_usage(&self.conn)
+    }
+}
+
+/// The operator reads of the management API (issue #2468).
+impl SqliteReader {
+    /// Every stored schedule override, by workflow name.
+    ///
+    /// A DAG schedule names its DAG. A row whose fields do not parse is
+    /// listed with its text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_overrides(&self) -> SqliteResult<Vec<crate::ScheduleOverrideRow>> {
+        crate::admin_reads::schedule_overrides(&self.conn)
+    }
+
+    /// Each table of the current schema that the file lacks.
+    /// A file that the runtime migrated lacks none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn missing_schema_tables(&self) -> SqliteResult<Vec<String>> {
+        crate::admin_reads::missing_schema_tables(&self.conn)
+    }
+
+    /// Each `version:` marker of each run, oldest run first.
+    ///
+    /// `workflow_name` and `change_id` narrow the rows when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn version_markers(
+        &self,
+        workflow_name: Option<&str>,
+        change_id: Option<&str>,
+    ) -> SqliteResult<Vec<crate::VersionMarkerRow>> {
+        crate::version_reads::version_markers(&self.conn, workflow_name, change_id)
+    }
+
+    /// Each run of `workflow_name` with no `version:{change_id}` marker,
+    /// oldest first. The retirement check counts these runs as version `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn runs_without_marker(
+        &self,
+        workflow_name: &str,
+        change_id: &str,
+    ) -> SqliteResult<Vec<crate::RunStartRow>> {
+        crate::version_reads::runs_without_marker(&self.conn, workflow_name, change_id)
+    }
+
+    /// The open runs of each workflow type, by name, with up to `sample` of
+    /// their ids. `workflow_name` narrows the rows to one type when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn open_runs_by_workflow(
+        &self,
+        workflow_name: Option<&str>,
+        sample: usize,
+    ) -> SqliteResult<Vec<crate::OpenRunCount>> {
+        crate::version_reads::open_runs_by_workflow(&self.conn, workflow_name, sample)
+    }
+
+    /// The usage of each group in the window of `query`, by group name.
+    /// It has the metrics of the Postgres usage report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if a query fails.
+    pub fn usage(&self, query: &crate::UsageQuery) -> SqliteResult<Vec<crate::UsageRow>> {
+        crate::admin_reads::usage(&self.conn, query)
+    }
+
+    /// The summaries that match `query`, up to `limit` rows, as the
+    /// Postgres `list_execution_summaries` reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_summaries(
+        &self,
+        query: &autumn_harvest::retention::SummaryQuery,
+        limit: u32,
+    ) -> SqliteResult<Vec<crate::SummaryRow>> {
+        crate::summaries::list(&self.conn, query, limit)
+    }
+
+    /// The number of runs per `(state, workflow_name)` group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn count_executions(
+        &self,
+        filter: &crate::CountFilter,
+    ) -> SqliteResult<Vec<crate::ExecutionCount>> {
+        crate::operator::count(&self.conn, filter)
+    }
+
+    /// The activity task counts of each queue that has a live task, by
+    /// queue name. A task is due when its run time is at or before `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn queue_task_counts(&self, now: Timestamp) -> SqliteResult<Vec<crate::QueueTaskCounts>> {
+        crate::operator::queue_task_counts(&self.conn, now)
+    }
+
+    /// The child runs of each of `parents`, oldest start first, as on
+    /// Postgres. `limit` caps the rows over all parents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails, and
+    /// [`SqliteError::Corrupt`] for a row that does not parse.
+    pub fn children(
+        &self,
+        parents: &[ExecutionId],
+        limit: Option<u32>,
+    ) -> SqliteResult<Vec<crate::ChildRun>> {
+        crate::operator::children(&self.conn, parents, limit)
+    }
+
+    /// The parent of `exec` and its close policy, for a child run.
+    ///
+    /// The policy is `None` for an awaited child, and names the policy of a
+    /// detached child, such as `abandon`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn parent_link(
+        &self,
+        exec: ExecutionId,
+    ) -> SqliteResult<Option<(ExecutionId, Option<String>)>> {
+        if !crate::store::execution_exists(&self.conn, exec)? {
+            return Err(SqliteError::ExecutionNotFound(exec));
+        }
+        crate::store::parent_link(&self.conn, exec)
+    }
+
+    /// The runs of `parents` that have at least one child.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`children`](Self::children).
+    pub fn parents_with_children(&self, parents: &[ExecutionId]) -> SqliteResult<Vec<ExecutionId>> {
+        crate::operator::parents_with_children(&self.conn, parents)
+    }
+
+    /// The history of `exec`, oldest first, with the append time of each
+    /// event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, and a
+    /// JSON error for a row that does not parse.
+    pub fn timed_history(&self, exec: ExecutionId) -> SqliteResult<Vec<crate::TimedEvent>> {
+        crate::operator::timed_history(&self.conn, exec)
+    }
+
+    /// The open tasks, the unfired timers and the undelivered signals of
+    /// `exec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, and
+    /// [`SqliteError::Corrupt`] for a row that does not parse.
+    pub fn pending_work(&self, exec: ExecutionId) -> SqliteResult<crate::PendingWork> {
+        crate::operator::pending_work(&self.conn, exec)
+    }
+
+    /// One page of the durable log lines of `exec`, in emission order.
+    ///
+    /// The caller checks that the run exists. A run with no line reads as an
+    /// empty page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn workflow_logs(
+        &self,
+        exec: ExecutionId,
+        filter: &crate::LogFilter,
+    ) -> SqliteResult<Vec<crate::LogLine>> {
+        crate::workflow_log::load(&self.conn, exec, filter)
+    }
+
+    /// The number of real log lines of `exec`. The marker does not count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn count_workflow_logs(&self, exec: ExecutionId) -> SqliteResult<i64> {
+        crate::workflow_log::count(&self.conn, exec)
+    }
+
+    /// Whether `exec` reached its log line cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn workflow_log_truncated(&self, exec: ExecutionId) -> SqliteResult<bool> {
+        crate::workflow_log::truncated(&self.conn, exec)
+    }
+
+    /// The rows that a replay of `exec` reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub fn replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
+        crate::query::ReplayInput::load_installed(&self.conn, exec)
+    }
+
+    /// As [`replay_input`](Self::replay_input), with the history as the store
+    /// holds it. A codec envelope stays an envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub fn stored_replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
+        crate::query::ReplayInput::load_stored(&self.conn, exec)
+    }
+}
+
+/// See [`SqliteReader::list_executions`].
+pub fn list(conn: &Connection, filter: &ExecutionFilter) -> SqliteResult<ExecutionPage> {
+    let mut executions = Vec::new();
+    let next = query(conn, filter, false, |row| {
+        executions.push(summary(row)?);
+        Ok(())
+    })?;
+    Ok(ExecutionPage { executions, next })
+}
+
+/// See [`SqliteReader::visit_executions`].
+pub fn visit_rows(
+    conn: &Connection,
+    filter: &ExecutionFilter,
+    mut visit: impl FnMut(ExecutionDescription),
+) -> SqliteResult<Option<ListCursor>> {
+    query(conn, filter, true, |row| {
+        visit(description(row)?);
+        Ok(())
+    })
+}
+
+/// See [`SqliteReader::describe`].
+pub fn describe(conn: &Connection, exec: ExecutionId) -> SqliteResult<ExecutionDescription> {
+    let filter = ExecutionFilter::new().exec_id(exec.to_string()).limit(1);
+    let mut found = None;
+    visit_rows(conn, &filter, |row| found = Some(row))?;
+    found.ok_or(SqliteError::ExecutionNotFound(exec))
+}
+
+/// The page size `filter` asks for, cut to the range 1 to [`MAX_LIST_LIMIT`].
+fn page_size(filter: &ExecutionFilter) -> u32 {
+    filter
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT)
+}
+
+/// Run one page of the listing query, and call `each` for each row.
+///
+/// The query reads one row past the page. That row is never passed on. It
+/// only says that a next page exists. The payload columns are selected only
+/// when `payloads` is set.
+fn query(
+    conn: &Connection,
+    filter: &ExecutionFilter,
+    payloads: bool,
+    mut each: impl FnMut(&Row<'_>) -> SqliteResult<()>,
+) -> SqliteResult<Option<ListCursor>> {
+    let (sql, params) = build_query(&present_columns(conn)?, filter, payloads)?;
+    // The text varies with the filter, but a caller repeats its filter. An
+    // agent asks for its current run on each drive, for one. The cache keeps
+    // the most recent texts, so a repeated filter compiles once.
+    let mut statement = conn.prepare_cached(&sql)?;
+    let bound: Vec<&dyn ToSql> = params.iter().map(|p| p as &dyn ToSql).collect();
+    let mut rows = statement.query(bound.as_slice())?;
+    let size = page_size(filter);
+    let mut passed = 0_u32;
+    let mut last = None;
+    while let Some(row) = rows.next()? {
+        if passed == size {
+            return Ok(last);
+        }
+        last = Some(ListCursor(row.get(0)?));
+        each(row)?;
+        passed += 1;
+    }
+    Ok(None)
+}
+
+/// The optional columns that the file has.
+///
+/// A reader cannot migrate a file. It therefore asks the file which columns
+/// exist, and selects NULL for the rest. The question is asked on each call,
+/// because a runtime can migrate the file while a reader is open.
+///
+/// The question reads the column names of a cached statement. The table
+/// function `pragma_table_info` prepares an inner `PRAGMA` on each call, so
+/// it costs a compile each time. A cached statement compiles again only
+/// after a schema change, and only when it steps. So the statement steps
+/// once before its names are read.
+pub fn present_columns(conn: &Connection) -> SqliteResult<Vec<&'static str>> {
+    let mut statement = conn.prepare_cached("SELECT * FROM harvest_executions LIMIT 0")?;
+    statement.query([])?.next()?;
+    let names: Vec<&str> = statement.column_names().collect();
+    Ok(OPTIONAL_COLUMNS
+        .into_iter()
+        .filter(|column| names.contains(column))
+        .collect())
+}
+
+/// One bound parameter of the listing query.
+pub type Param = rusqlite::types::Value;
+
+/// The SQL and the parameters of one page.
+///
+/// Every value is a bound parameter. Only column names from
+/// [`OPTIONAL_COLUMNS`] and fixed SQL reach the text.
+///
+/// The name, the state and the workflow id are compared as bytes. A `BLOB`
+/// with the same letters as a `TEXT` value never compares equal to it.
+/// Without the cast, a damaged row drops out of the listing.
+///
+/// The cast keeps the name out of the index choice, so the query walks the
+/// `rowid` backwards. That is the order of the listing, so the walk stops at
+/// the page size. An index on the name cannot answer `ORDER BY rowid`. A
+/// lookup through it sorts every matching row in a temporary B-tree before
+/// the limit applies. Measured on 20000 runs, the first page took 11.7 ms
+/// through the index and 0.1 ms by the walk.
+///
+/// The trade goes the other way for a rare name. A name with 50 runs in 20000
+/// took 2.9 ms by the walk, against 0.09 ms through the index. The walk wins
+/// for a file that holds mostly one workflow, which is the embedded case.
+///
+/// A single state uses `idx_harvest_executions_state`. It indexes the same
+/// cast, so it returns rows in `rowid` order and needs no sort either. The
+/// index also spares a state filter from reading past a large `input_json` on
+/// every row of the file.
+fn build_query(
+    present: &[&str],
+    filter: &ExecutionFilter,
+    payloads: bool,
+) -> SqliteResult<(String, Vec<Param>)> {
+    if filter.states.len() > MAX_FILTER_TERMS || filter.search_attributes.len() > MAX_FILTER_TERMS {
+        return Err(SqliteError::InvalidFilter(format!(
+            "a filter holds at most {MAX_FILTER_TERMS} states and \
+             {MAX_FILTER_TERMS} search attributes"
+        )));
+    }
+    let column = |name: &str| {
+        if present.contains(&name) {
+            name.to_string()
+        } else {
+            "NULL".to_string()
+        }
+    };
+    let mut select = vec![
+        "rowid".to_string(),
+        "exec_id".to_string(),
+        "workflow_name".to_string(),
+        column("workflow_id"),
+        "state".to_string(),
+        column("started_at"),
+        column("closed_at"),
+        column("search_attrs"),
+        column("memo"),
+    ];
+    if payloads {
+        select.extend(PAYLOAD_COLUMNS.map(column));
+    }
+
+    let mut params = vec![Param::Integer(
+        filter.before.map_or(i64::MAX, ListCursor::raw),
+    )];
+    // The cursor is a bound, and not `(? IS NULL OR rowid < ?)`. The planner
+    // cannot seek on an `OR`. The largest `rowid` stands in for no cursor,
+    // and no insert counter reaches it.
+    let mut terms = vec!["rowid < ?1".to_string()];
+    if let Some(name) = &filter.workflow_name {
+        let p = bind(&mut params, Param::Text(name.clone()));
+        terms.push(format!("cast(workflow_name as blob) = cast({p} as blob)"));
+    }
+    if let Some(exec_id) = &filter.exec_id {
+        // A plain compare, so the primary key answers it.
+        let p = bind(&mut params, Param::Text(exec_id.clone()));
+        terms.push(format!("exec_id = {p}"));
+    }
+    if let Some(id) = &filter.workflow_id {
+        let p = bind(&mut params, Param::Text(id.clone()));
+        terms.push(format!(
+            "cast({} as blob) = cast({p} as blob)",
+            column("workflow_id")
+        ));
+    }
+    if let Some(prefix) = &filter.workflow_id_prefix {
+        let len = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
+        let n = bind(&mut params, Param::Integer(len));
+        let p = bind(&mut params, Param::Text(prefix.clone()));
+        terms.push(format!(
+            "substr(cast({} as blob), 1, {n}) = cast({p} as blob)",
+            column("workflow_id")
+        ));
+    }
+    if !filter.states.is_empty() {
+        let any: Vec<String> = filter
+            .states
+            .iter()
+            .map(|state| {
+                let p = bind(&mut params, Param::Text(state.clone()));
+                format!("cast({p} as blob)")
+            })
+            .collect();
+        // One state seeks on `idx_harvest_executions_state`. Several states
+        // through that index come back out of `rowid` order, and the page
+        // then sorts every match. The `+` keeps several states off the index,
+        // so they walk the `rowid` and stop at the page size.
+        let state = if any.len() == 1 { "state" } else { "+state" };
+        terms.push(format!("cast({state} as blob) IN ({})", any.join(", ")));
+    }
+    let started = column("started_at");
+    if let Some(at) = filter.started_after {
+        let p = bind(&mut params, Param::Integer(at.as_microsecond()));
+        terms.push(format!(
+            "typeof({started}) = 'integer' AND {started} >= {p}"
+        ));
+    }
+    if let Some(at) = filter.started_before {
+        let p = bind(&mut params, Param::Integer(at.as_microsecond()));
+        terms.push(format!("typeof({started}) = 'integer' AND {started} < {p}"));
+    }
+    let attrs = column("search_attrs");
+    for (key, value) in &filter.search_attributes {
+        terms.push(search_attr_term(&mut params, &attrs, key, value)?);
+    }
+    triage_terms(&column, filter, &mut params, &mut terms);
+    let limit = bind(
+        &mut params,
+        Param::Integer(i64::from(page_size(filter)) + 1),
+    );
+    let sql = format!(
+        "SELECT {} FROM harvest_executions WHERE {} ORDER BY rowid DESC LIMIT {limit}",
+        select.join(", "),
+        terms.join(" AND ")
+    );
+    Ok((sql, params))
+}
+
+/// Add the terms of the triage tags and the legal hold of `filter`.
+///
+/// `column` gives the name of a column, or `NULL` when the file lacks it.
+fn triage_terms(
+    column: &impl Fn(&str) -> String,
+    filter: &ExecutionFilter,
+    params: &mut Vec<Param>,
+    terms: &mut Vec<String>,
+) {
+    for (name, value) in [("owner", &filter.owner), ("severity", &filter.severity)] {
+        if let Some(value) = value {
+            let p = bind(params, Param::Text(value.clone()));
+            terms.push(format!("{} = {p}", column(name)));
+        }
+    }
+    if let Some(now) = filter.legal_hold_at {
+        // The predicate of `legal_hold_active`, as the Postgres list uses.
+        let p = bind(params, Param::Integer(now.as_microsecond()));
+        let (set_at, until) = (column("legal_hold_set_at"), column("legal_hold_until"));
+        terms.push(format!(
+            "{set_at} IS NOT NULL AND ({until} IS NULL OR {until} > {p})"
+        ));
+    }
+    if filter.sla_breached {
+        terms.push(format!("{} = 1", column("sla_breached")));
+    }
+}
+
+/// The term that matches rows whose search attribute `key` equals `value`.
+///
+/// `json_each` raises on text that is not JSON, and that would fail the whole
+/// page. The guard gives such a row no attributes.
+pub fn search_attr_term(
+    params: &mut Vec<Param>,
+    attrs: &str,
+    key: &str,
+    value: &Value,
+) -> SqliteResult<String> {
+    let k = bind(params, Param::Text(key.to_string()));
+    let test = match value {
+        Value::Null => "type = 'null'".to_string(),
+        Value::Bool(true) => "type = 'true'".to_string(),
+        Value::Bool(false) => "type = 'false'".to_string(),
+        Value::Number(number) => {
+            // JSON1 reads a stored integer outside the `i64` range as a float,
+            // which cannot tell neighbouring values apart. A filter at that
+            // size would match the wrong runs, whether it is an integer or a
+            // float. So a filter of magnitude 2^63 or more is refused.
+            let v = match number.as_i64() {
+                Some(int) => Param::Integer(int),
+                None => match number.as_f64() {
+                    Some(float) if float.abs() < I64_RANGE_EDGE => Param::Real(float),
+                    _ => {
+                        return Err(SqliteError::InvalidSearchAttribute(format!(
+                            "the filter on `{key}` is outside the 64-bit signed range"
+                        )));
+                    }
+                },
+            };
+            let p = bind(params, v);
+            format!("type IN ('integer', 'real') AND atom = {p}")
+        }
+        Value::String(text) => {
+            let p = bind(params, Param::Text(text.clone()));
+            format!("type = 'text' AND atom = {p}")
+        }
+        Value::Array(_) | Value::Object(_) => {
+            return Err(SqliteError::InvalidSearchAttribute(format!(
+                "the filter on `{key}` must be a JSON string, number, boolean or null"
+            )));
+        }
+    };
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof({attrs}) = 'text' \
+         AND json_valid({attrs}) AND json_type({attrs}) = 'object' \
+         THEN {attrs} END) WHERE key = {k} AND {test})"
+    ))
+}
+
+/// 2^63, the first magnitude outside the `i64` range. A float holds it exactly.
+const I64_RANGE_EDGE: f64 = 9_223_372_036_854_775_808.0;
+
+/// Push `value` and return its placeholder.
+pub fn bind(params: &mut Vec<Param>, value: Param) -> String {
+    params.push(value);
+    format!("?{}", params.len())
+}
+
+/// Read one listed row. The column order is the one [`build_query`] selects.
+fn summary(row: &Row<'_>) -> SqliteResult<ExecutionSummary> {
+    Ok(ExecutionSummary {
+        cursor: ListCursor(row.get(0)?),
+        exec_id: text(row.get_ref(1)?),
+        workflow_name: text(row.get_ref(2)?),
+        workflow_id: text(row.get_ref(3)?),
+        state: text(row.get_ref(4)?),
+        started_at: time(row.get_ref(5)?),
+        closed_at: time(row.get_ref(6)?),
+        search_attributes: match json(row.get_ref(7)?) {
+            Stored::Value(Value::Object(map)) => Stored::Value(map),
+            Stored::Value(_) | Stored::Unreadable => Stored::Unreadable,
+            Stored::Null => Stored::Null,
+        },
+        memo: json(row.get_ref(8)?),
+    })
+}
+
+/// Read one visited row, with its payloads.
+fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
+    Ok(ExecutionDescription {
+        summary: summary(row)?,
+        input_json: text(row.get_ref(9)?),
+        output_json: text(row.get_ref(10)?),
+        error: text(row.get_ref(11)?),
+        start_source: text(row.get_ref(12)?),
+        start_source_ref: text(row.get_ref(13)?),
+        owner: text(row.get_ref(14)?),
+        severity: text(row.get_ref(15)?),
+        triage_note: text(row.get_ref(16)?),
+        legal_hold_set_at: time(row.get_ref(17)?),
+        legal_hold_until: time(row.get_ref(18)?),
+        legal_hold_reason: text(row.get_ref(19)?),
+        legal_hold_actor: text(row.get_ref(20)?),
+        sla_ms: integer(row.get_ref(21)?),
+        sla_deadline_at: millis_time(row.get_ref(22)?),
+        sla_breached: match integer(row.get_ref(23)?) {
+            Stored::Value(flag) => Stored::Value(flag != 0),
+            Stored::Null => Stored::Null,
+            Stored::Unreadable => Stored::Unreadable,
+        },
+        sla_breached_at: time(row.get_ref(24)?),
+        tenant: text(row.get_ref(25)?),
+    })
+}
+
+/// An integer field.
+const fn integer(value: ValueRef<'_>) -> Stored<i64> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(int) => Stored::Value(int),
+        ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
+}
+
+/// An epoch-millisecond field.
+fn millis_time(value: ValueRef<'_>) -> Stored<Timestamp> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(ms) => Stored::Value(autumn_harvest::time::from_millisecond_clamped(ms)),
+        ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
+}
+
+/// A text field. A value of another class, or bytes that are not UTF-8, is
+/// unreadable. The engine reads these columns as `String`, so it would refuse
+/// the same value.
+fn text(value: ValueRef<'_>) -> Stored<String> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .map_or(Stored::Unreadable, |text| Stored::Value(text.to_string())),
+        ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
+}
+
+/// An epoch-microsecond field.
+fn time(value: ValueRef<'_>) -> Stored<Timestamp> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(us) => Stored::Value(autumn_harvest::time::from_microsecond_clamped(us)),
+        ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
+}
+
+/// A JSON text field.
+fn json(value: ValueRef<'_>) -> Stored<Value> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Text(bytes) => {
+            serde_json::from_slice(bytes).map_or(Stored::Unreadable, Stored::Value)
+        }
+        ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::{ExecutionFilter, build_query, present_columns};
+    use crate::schema::SCHEMA;
+
+    /// The page query seeks on the cursor and never sorts in a temporary
+    /// B-tree. A sort would read every matching row before the limit.
+    #[test]
+    fn the_page_query_walks_the_rowid_without_a_sort() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let filter = ExecutionFilter::new()
+            .workflow_name("wf")
+            .state("RUNNING")
+            .workflow_id_prefix("order-")
+            .started_after(jiff::Timestamp::now())
+            .search_attribute("stage", serde_json::json!("done"))
+            .owner("alice")
+            .severity("sev1")
+            .legal_hold_at(jiff::Timestamp::now());
+        for payloads in [false, true] {
+            let (sql, params) =
+                build_query(&present_columns(&conn).unwrap(), &filter, payloads).unwrap();
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let bound: Vec<&dyn rusqlite::ToSql> =
+                params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+            let plan: Vec<String> = statement
+                .query_map(bound.as_slice(), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = plan.join("\n");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+            assert!(plan.contains("rowid<?"), "{plan}");
+        }
+    }
+
+    /// One state seeks on `idx_harvest_executions_state`, so a startup read
+    /// of the RUNNING rows does not read every row of the file. Several
+    /// states walk the `rowid`. No plan sorts.
+    #[test]
+    fn a_state_filter_seeks_on_the_state_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for filter in [
+            ExecutionFilter::new().state("RUNNING"),
+            ExecutionFilter::new().workflow_name("wf").state("RUNNING"),
+            ExecutionFilter::new().state("RUNNING").state("FAILED"),
+        ] {
+            let (sql, params) =
+                build_query(&present_columns(&conn).unwrap(), &filter, true).unwrap();
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let bound: Vec<&dyn rusqlite::ToSql> =
+                params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+            let plan: Vec<String> = statement
+                .query_map(bound.as_slice(), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = plan.join("\n");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+            let indexed = filter.states.len() == 1;
+            assert_eq!(
+                plan.contains("idx_harvest_executions_state"),
+                indexed,
+                "{plan}"
+            );
+        }
+    }
+}

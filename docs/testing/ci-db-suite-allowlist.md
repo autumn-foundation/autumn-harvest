@@ -2,7 +2,7 @@
 
 A DB suite must run in CI from a `linux` or `allos` row in
 `.github/ci/integration-suites.txt`. The guard
-`autumn-harvest/tests/integration/ci_run_coverage.rs` checks this. A suite
+`crates/autumn-harvest/tests/integration/ci_run_coverage.rs` checks this. A suite
 without a row must be on its `ALLOWLIST`, with a reason.
 
 This page is the tracking table for that allowlist (issue #1799). Each entry

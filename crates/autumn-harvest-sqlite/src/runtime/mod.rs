@@ -1,0 +1,269 @@
+//! The embedded, single-writer runtime: registration, start/signal ingress, the
+//! decision loop, and the two atomic-persist sites (dispatch + terminal).
+
+mod activity_ops;
+mod admission;
+mod apply;
+mod batch_jobs;
+mod batch_reset;
+mod batch_start;
+mod block;
+mod calendars;
+mod cancel;
+mod cancel_seal;
+mod checks;
+mod codec_rotation;
+mod commands;
+mod cycle;
+mod dags;
+mod dead_letters;
+mod dispatch_pause;
+mod drive;
+mod engine_metrics;
+mod erase;
+mod external;
+mod features;
+mod fork;
+mod ledger_export;
+mod ledger_key;
+mod loaded_cycle;
+mod local_activity;
+mod open;
+mod outcome;
+mod pause;
+mod payloads;
+mod purge;
+mod queries;
+mod rate_limits;
+mod read;
+mod register;
+mod rerun;
+mod reset;
+mod run_rows;
+mod schedule_activity;
+mod schedule_backfill;
+mod schedule_fire;
+mod schedules;
+mod sealed_runs;
+mod sessions;
+mod signal;
+mod spec;
+mod start;
+mod start_tx;
+mod successor;
+mod support;
+mod terminal;
+mod triage;
+mod updates;
+
+#[cfg(test)]
+mod parity;
+#[cfg(test)]
+mod resident_tests;
+#[cfg(test)]
+mod tests;
+
+pub use activity_ops::{ForceFailActivityOutcome, RetryActivityNowOutcome};
+pub use admission::producer_contract as admission_producer_contract;
+pub use admission::status as admission_status;
+pub use admission::{
+    Admission, BatchAdmission, DebounceAdmission, PendingKind, PendingStart, ThrottleAdmission,
+};
+pub use admission::{
+    ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
+    ThrottleBacklog, ThrottleBucket, ThrottleOverride,
+};
+pub use admission::{admit_child, llm_budget};
+pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
+pub use batch_start::{BatchStartReport, BatchStartRequest};
+pub use engine_metrics::QUEUE as METRICS_QUEUE;
+pub use ledger_export::deliver_write_ledger_claim;
+pub use outcome::{
+    AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    UpdateWithStart, UpdateWithStartOutcome,
+};
+pub use pause::{
+    AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
+};
+pub use rerun::SqliteRerunRequest;
+pub use spec::{
+    ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
+    WorkflowPolicy, fresh_run_config,
+};
+pub use support::duration_to_millis_saturating;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use autumn_harvest::context::{SharedState, WorkflowLogPolicy};
+use autumn_harvest::{
+    DagInfo, ExecutionId, QueryHandlerInfo, SignalHandlerInfo, UpdateHandlerInfo,
+    WorkflowHandlerFn, WorkflowHistoryPolicy, WorkflowInfo,
+};
+use jiff::Timestamp;
+use rusqlite::Connection;
+
+use crate::history_cache::HistoryCache;
+use crate::lock::WriterLock;
+use crate::worker::ClaimSync;
+
+/// A single-writer, single-server, embedded workflow runtime backed by one `SQLite`
+/// database.
+///
+/// All durable state lives in the database. So dropping a runtime and
+/// re-opening the same file is a faithful crash and restart.
+/// [`open`](Self::open) reclaims any task stranded `RUNNING` by the previous
+/// process (see the crash model in [`worker`](crate::worker)). The workflow
+/// then resumes purely by deterministic replay of the recorded history.
+///
+/// # Stack
+///
+/// A drive polls the workflow on the thread that awaits it. A debug build
+/// makes large poll frames there (issue #2752). Box a large child future of
+/// your own workflow with [`autumn_harvest::frame::boxed`]. The guide
+/// `docs/sqlite-backend.md` gives the stack need.
+pub struct SqliteRuntime {
+    conn: Connection,
+    workflows: HashMap<String, WorkflowHandlerFn>,
+    /// The `execution_timeout` and retry policy of each workflow (issue
+    /// #2029). A start freezes them on the run row.
+    workflow_policies: HashMap<String, WorkflowPolicy>,
+    activities: HashMap<String, ActivitySpec>,
+    /// Declarative `#[update]` handlers, keyed by workflow name (issue #2025).
+    update_handlers: HashMap<String, Vec<UpdateHandlerInfo>>,
+    /// Declarative `#[query]` handlers, keyed by workflow name (issue #2468).
+    query_handlers: HashMap<String, Vec<QueryHandlerInfo>>,
+    /// The durable log sink policy (issue #2468). `None` stores no line.
+    log_policy: Option<WorkflowLogPolicy>,
+    /// The time limit for one update handler (issue #2025).
+    update_timeout: std::time::Duration,
+    /// Consecutive contained-workflow-panic strike counter, keyed by execution
+    /// (issue #782 analog). It is in-process and resets on restart, like the
+    /// Postgres worker's strike map. Each panicked decision cycle increments it.
+    /// Any non-panic outcome clears it, so only *consecutive* panics count
+    /// against [`WORKFLOW_PANIC_MAX_ATTEMPTS`](outcome::WORKFLOW_PANIC_MAX_ATTEMPTS).
+    workflow_panic_strikes: HashMap<ExecutionId, u32>,
+    /// Wall-clock source for the public drivers (issue #1069).
+    /// [`run_until_blocked`](Self::run_until_blocked) and
+    /// [`poll_once`](Self::poll_once) read it **once per decision cycle**. A
+    /// timer can arm in a later cycle, e.g. after a real-time activity. It then
+    /// anchors its deadline to its true arm time, not to the start of the outer
+    /// call.
+    /// Defaults to [`Timestamp::now`]; tests install a controllable clock via
+    /// [`set_clock`](Self::set_clock). The `_as_of`
+    /// drivers bypass it: they take a caller-fixed timestamp, the
+    /// deterministic-simulation seam.
+    now_fn: NowFn,
+    /// The single-writer lock (issue #1834). It is released when the runtime
+    /// drops.
+    writer_lock: Option<WriterLock>,
+    /// The history caps and the soft continue-as-new threshold (issue #2023).
+    /// The defaults match the Postgres worker.
+    history_policy: WorkflowHistoryPolicy,
+    /// The waited-on runs that one `run_until_blocked` call found blocked
+    /// (issue #2026). The call clears it at its start and end. Any progress
+    /// also clears it, because progress can unblock a run.
+    drive_blocked: HashSet<ExecutionId>,
+    /// The time limit of one query replay (issue #2022).
+    query_timeout: std::time::Duration,
+    /// The app state that `ctx.state::<T>()` reads, in workflows, activities
+    /// and query replays (issue #2467). It is empty by default.
+    shared_state: SharedState,
+    /// The registered workflow definitions, for their `input_schema`
+    /// (issue #2467).
+    workflow_infos: HashMap<String, WorkflowInfo>,
+    /// The declarative `#[signal]` handlers that carry an `arg_schema`, by
+    /// `(workflow, signal)` (issue #2467).
+    signal_handlers: HashMap<(String, String), SignalHandlerInfo>,
+    /// `false` fires no schedule (issue #2471). The plugin sets it from
+    /// `harvest.scheduler_enabled`.
+    schedules_enabled: bool,
+    /// The registered `#[dag]` definitions, by name (issue #2934).
+    dags: BTreeMap<String, DagInfo>,
+    /// The names of the registered local activities. A DAG node must not
+    /// name one (issue #2934).
+    local_activities: HashSet<String>,
+    /// Whether a claim commit is synced. The open sets it from the journal
+    /// mode. See [`ClaimSync`].
+    claim_sync: ClaimSync,
+    /// The warm history of each run that a drive read last. See
+    /// [`history_cache`](crate::history_cache).
+    history_cache: HistoryCache,
+    /// Whether a parked workflow stays resident between decision cycles.
+    /// See [`SqliteRuntime::set_resident_workflows`].
+    resident_workflows: bool,
+    /// The metrics recorder of workflow code (issue #3009). The default
+    /// drops every sample.
+    metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    /// The worker id that hosts the sessions of this runtime. The open
+    /// sets a random one.
+    worker_id: String,
+    /// The most sessions that this worker hosts at one time.
+    max_sessions: u32,
+    /// The capability labels of this worker. A task runs here only when
+    /// they meet its `requires`.
+    worker_labels: std::sync::Arc<HashMap<String, String>>,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off, so no attempt stages an entry.
+    write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The stream id of the ledger export of this file (issue #3074). It is
+    /// `LEDGER_STREAM` unless a fleet gives each tenant file its own.
+    write_ledger_stream: autumn_harvest::write_ledger::LedgerCode,
+    /// The cost hold of this worker. While its signal is high, a claim
+    /// skips each task of a held activity type.
+    cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
+    /// The breaker policy of each registered activity that is not local.
+    breaker_policies: HashMap<String, autumn_harvest::policy::CircuitBreakerPolicy>,
+    /// The in-process circuit breakers, as on a Postgres worker. Each
+    /// registration builds them again from `breaker_policies`.
+    breakers: std::sync::Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
+    /// The declared input cap of each activity, by name. A schedule uses
+    /// the larger of it and the global cap.
+    activity_input_caps: HashMap<String, u64>,
+    /// The longest pause. A drive resumes a run paused for longer, as the
+    /// Postgres auto-resume scanner does.
+    max_workflow_pause_duration: std::time::Duration,
+    /// The payload store of the fan-out result writer.
+    /// `None` has no store, as a Postgres worker without one.
+    payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The files that share the payload store. `None` checks the own file
+    /// only.
+    payload_ref_scope: Option<std::sync::Arc<dyn crate::PayloadRefScope>>,
+    /// Whether the runtime logged that its scope cannot name every file.
+    /// The sweep and the release delete then stay off, with one log line.
+    payload_scope_off_logged: bool,
+    /// The payload codecs that the codec functions of `conn` hold. The result
+    /// writer encodes a blob with them, as the history encodes an event.
+    payload_codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// Where the codec-column pass of the re-encryption sweep stopped. It
+    /// lives in memory, as the column cursor of a Postgres worker does.
+    codec_column_cursor: crate::codec_rotation::ColumnCursor,
+    /// The rows of one batch of the re-encryption sweep. `0` or less turns
+    /// the sweep off.
+    codec_rotation_batch_size: i64,
+}
+
+impl Drop for SqliteRuntime {
+    fn drop(&mut self) {
+        if let Some(lock) = &self.writer_lock {
+            lock.release(&self.conn);
+        }
+    }
+}
+
+/// Who checkpoints the WAL of the runtime's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checkpointer {
+    /// `SQLite`, with its default auto checkpoint.
+    Sqlite,
+    /// An external replicator. The runtime never checkpoints.
+    External,
+}
+
+/// A wall-clock source for the public drivers — see [`SqliteRuntime::set_clock`].
+///
+/// It is an `Fn`, not a stored timestamp, so each decision cycle can re-read
+/// it. `Arc` + `Send`/`Sync` keeps [`SqliteRuntime`] cheaply cloneable in bound
+/// and usable across the async drivers. The closure runs synchronously and is
+/// never held across an `.await`.
+type NowFn = std::sync::Arc<dyn Fn() -> Timestamp + Send + Sync>;

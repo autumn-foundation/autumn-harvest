@@ -136,7 +136,8 @@ fn check_catalog_edits(patterns: &Patterns) -> Result<()> {
             .ends_with("measured = \"unmeasured\"\nplan = \"p.md\"\n")
     );
     ensure!(
-        source_of("docs/ledger/autumn-harvest/dst/mod.toml")? == "autumn-harvest/src/dst/mod.rs"
+        source_of("docs/ledger/autumn-harvest/dst/mod.toml")?
+            == "crates/autumn-harvest/src/dst/mod.rs"
     );
     Ok(())
 }

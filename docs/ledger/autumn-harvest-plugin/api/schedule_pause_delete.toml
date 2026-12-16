@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/schedule_pause_delete.rs`. See `docs/ledger/README.md`.
+
+["delete_schedule"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+
+["set_schedule_paused"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/scheduler/failure_counter.rs`. See `docs/ledger/README.md`.
+
+["maybe_increment_schedule_failure_counter"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["maybe_reset_schedule_failure_counter"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"

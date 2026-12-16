@@ -24,11 +24,11 @@ the harness total.
 
 ## Workload
 
-[`benches/fork_resolve_profile.rs`](../autumn-harvest/benches/fork_resolve_profile.rs)
+[`benches/fork_resolve_profile.rs`](../crates/autumn-harvest/benches/fork_resolve_profile.rs)
 drives the public `fork` API. One fork decision schedules K `charge`
 activities. Each input is a small order object with five keys. The harness
 resolves the batch through
-[`resolve_activity` and `settle_holds`](../autumn-harvest/src/fork.rs), in the
+[`resolve_activity` and `settle_holds`](../crates/autumn-harvest/src/fork.rs), in the
 order that `serve_recorded_activities` uses. `FORK_RESOLVE_PROFILE_SHAPE`
 picks the histories:
 
@@ -52,7 +52,7 @@ Each shape models one production decision:
   The fork timer must still be pending, or the loser fails closed
   (`fork.rs:1798`).
 - `scope` is a fork of a run that cancelled a
-  [cancellation scope](../autumn-harvest/src/cancellation_scope.rs) on a
+  [cancellation scope](../crates/autumn-harvest/src/cancellation_scope.rs) on a
   signal. No sibling resolves before the cancel. So `source_race_winner`
   finds no winner, and `settle_holds` serves the unavailable failure. The
   cancel marker carries only the reason and the horizon. The resolver never

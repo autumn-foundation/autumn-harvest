@@ -1,0 +1,152 @@
+-- 7 days: the search-attribute read of support/a-4 --
+Limit  (cost=83.15..83.16 rows=1 width=18) (actual time=0.116..0.117 rows=1 loops=1)
+  Output: state, started_at, ((state = 'RUNNING'::text))
+  Buffers: shared hit=19
+  ->  Sort  (cost=83.15..83.16 rows=1 width=18) (actual time=0.116..0.116 rows=1 loops=1)
+        Output: state, started_at, ((state = 'RUNNING'::text))
+        Sort Key: ((harvest_workflow_executions.state = 'RUNNING'::text)) DESC, harvest_workflow_executions.started_at DESC
+        Sort Method: top-N heapsort  Memory: 25kB
+        Buffers: shared hit=19
+        ->  Bitmap Heap Scan on public.harvest_workflow_executions  (cost=25.83..83.14 rows=1 width=18) (actual time=0.059..0.106 rows=9 loops=1)
+              Output: state, started_at, (state = 'RUNNING'::text)
+              Recheck Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "support/a-4"}'::jsonb)
+              Filter: (harvest_workflow_executions.workflow_name = 'agent_consolidate'::text)
+              Heap Blocks: exact=9
+              Buffers: shared hit=19
+              ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..25.83 rows=15 width=0) (actual time=0.051..0.052 rows=9 loops=1)
+                    Index Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "support/a-4"}'::jsonb)
+                    Buffers: shared hit=10
+Query Identifier: 8970601036569423450
+Planning:
+  Buffers: shared hit=43
+Planning Time: 0.280 ms
+Execution Time: 0.135 ms
+
+-- 7 days: the search-attribute read of research/a-57 --
+Limit  (cost=83.15..83.16 rows=1 width=18) (actual time=0.081..0.082 rows=1 loops=1)
+  Output: state, started_at, ((state = 'RUNNING'::text))
+  Buffers: shared hit=20
+  ->  Sort  (cost=83.15..83.16 rows=1 width=18) (actual time=0.080..0.081 rows=1 loops=1)
+        Output: state, started_at, ((state = 'RUNNING'::text))
+        Sort Key: ((harvest_workflow_executions.state = 'RUNNING'::text)) DESC, harvest_workflow_executions.started_at DESC
+        Sort Method: top-N heapsort  Memory: 25kB
+        Buffers: shared hit=20
+        ->  Bitmap Heap Scan on public.harvest_workflow_executions  (cost=25.83..83.14 rows=1 width=18) (actual time=0.051..0.074 rows=9 loops=1)
+              Output: state, started_at, (state = 'RUNNING'::text)
+              Recheck Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "research/a-57"}'::jsonb)
+              Filter: (harvest_workflow_executions.workflow_name = 'agent_consolidate'::text)
+              Heap Blocks: exact=10
+              Buffers: shared hit=20
+              ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..25.83 rows=15 width=0) (actual time=0.044..0.044 rows=10 loops=1)
+                    Index Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "research/a-57"}'::jsonb)
+                    Buffers: shared hit=10
+Query Identifier: 8970601036569423450
+Planning:
+  Buffers: shared hit=25
+Planning Time: 0.259 ms
+Execution Time: 0.096 ms
+
+-- 30 days: the search-attribute read of support/a-4 --
+Limit  (cost=266.97..266.98 rows=1 width=18) (actual time=0.278..0.279 rows=1 loops=1)
+  Output: state, started_at, ((state = 'RUNNING'::text))
+  Buffers: shared hit=55
+  ->  Sort  (cost=266.97..266.98 rows=3 width=18) (actual time=0.278..0.278 rows=1 loops=1)
+        Output: state, started_at, ((state = 'RUNNING'::text))
+        Sort Key: ((harvest_workflow_executions.state = 'RUNNING'::text)) DESC, harvest_workflow_executions.started_at DESC
+        Sort Method: top-N heapsort  Memory: 25kB
+        Buffers: shared hit=55
+        ->  Bitmap Heap Scan on public.harvest_workflow_executions  (cost=26.07..266.96 rows=3 width=18) (actual time=0.168..0.264 rows=35 loops=1)
+              Output: state, started_at, (state = 'RUNNING'::text)
+              Recheck Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "support/a-4"}'::jsonb)
+              Filter: (harvest_workflow_executions.workflow_name = 'agent_consolidate'::text)
+              Heap Blocks: exact=35
+              Buffers: shared hit=55
+              ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..26.07 rows=63 width=0) (actual time=0.157..0.158 rows=35 loops=1)
+                    Index Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "support/a-4"}'::jsonb)
+                    Buffers: shared hit=20
+Query Identifier: -4513940024058136128
+Planning:
+  Buffers: shared hit=43
+Planning Time: 0.305 ms
+Execution Time: 0.303 ms
+
+-- 30 days: the search-attribute read of research/a-57 --
+Limit  (cost=266.97..266.98 rows=1 width=18) (actual time=0.225..0.226 rows=1 loops=1)
+  Output: state, started_at, ((state = 'RUNNING'::text))
+  Buffers: shared hit=56
+  ->  Sort  (cost=266.97..266.98 rows=3 width=18) (actual time=0.224..0.225 rows=1 loops=1)
+        Output: state, started_at, ((state = 'RUNNING'::text))
+        Sort Key: ((harvest_workflow_executions.state = 'RUNNING'::text)) DESC, harvest_workflow_executions.started_at DESC
+        Sort Method: top-N heapsort  Memory: 25kB
+        Buffers: shared hit=56
+        ->  Bitmap Heap Scan on public.harvest_workflow_executions  (cost=26.07..266.96 rows=3 width=18) (actual time=0.152..0.211 rows=35 loops=1)
+              Output: state, started_at, (state = 'RUNNING'::text)
+              Recheck Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "research/a-57"}'::jsonb)
+              Filter: (harvest_workflow_executions.workflow_name = 'agent_consolidate'::text)
+              Heap Blocks: exact=36
+              Buffers: shared hit=56
+              ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..26.07 rows=63 width=0) (actual time=0.142..0.142 rows=36 loops=1)
+                    Index Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "research/a-57"}'::jsonb)
+                    Buffers: shared hit=20
+Query Identifier: -4513940024058136128
+Planning:
+  Buffers: shared hit=25
+Planning Time: 0.202 ms
+Execution Time: 0.241 ms
+
+-- 90 days: the search-attribute read of support/a-4 --
+Limit  (cost=754.23..754.23 rows=1 width=18) (actual time=0.632..0.633 rows=1 loops=1)
+  Output: state, started_at, ((state = 'RUNNING'::text))
+  Buffers: shared hit=153 read=3
+  I/O Timings: shared read=0.006
+  ->  Sort  (cost=754.23..754.25 rows=10 width=18) (actual time=0.632..0.632 rows=1 loops=1)
+        Output: state, started_at, ((state = 'RUNNING'::text))
+        Sort Key: ((harvest_workflow_executions.state = 'RUNNING'::text)) DESC, harvest_workflow_executions.started_at DESC
+        Sort Method: top-N heapsort  Memory: 25kB
+        Buffers: shared hit=153 read=3
+        I/O Timings: shared read=0.006
+        ->  Bitmap Heap Scan on public.harvest_workflow_executions  (cost=35.20..754.18 rows=10 width=18) (actual time=0.419..0.605 rows=104 loops=1)
+              Output: state, started_at, (state = 'RUNNING'::text)
+              Recheck Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "support/a-4"}'::jsonb)
+              Filter: (harvest_workflow_executions.workflow_name = 'agent_consolidate'::text)
+              Heap Blocks: exact=104
+              Buffers: shared hit=153 read=3
+              I/O Timings: shared read=0.006
+              ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..35.20 rows=188 width=0) (actual time=0.402..0.402 rows=104 loops=1)
+                    Index Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "support/a-4"}'::jsonb)
+                    Buffers: shared hit=52
+Query Identifier: -1138709192710314090
+Planning:
+  Buffers: shared hit=41 read=2
+  I/O Timings: shared read=0.008
+Planning Time: 0.286 ms
+Execution Time: 0.651 ms
+
+-- 90 days: the search-attribute read of research/a-57 --
+Limit  (cost=754.23..754.23 rows=1 width=18) (actual time=0.621..0.622 rows=1 loops=1)
+  Output: state, started_at, ((state = 'RUNNING'::text))
+  Buffers: shared hit=150 read=7
+  I/O Timings: shared read=0.017
+  ->  Sort  (cost=754.23..754.25 rows=10 width=18) (actual time=0.621..0.621 rows=1 loops=1)
+        Output: state, started_at, ((state = 'RUNNING'::text))
+        Sort Key: ((harvest_workflow_executions.state = 'RUNNING'::text)) DESC, harvest_workflow_executions.started_at DESC
+        Sort Method: top-N heapsort  Memory: 25kB
+        Buffers: shared hit=150 read=7
+        I/O Timings: shared read=0.017
+        ->  Bitmap Heap Scan on public.harvest_workflow_executions  (cost=35.20..754.18 rows=10 width=18) (actual time=0.437..0.594 rows=104 loops=1)
+              Output: state, started_at, (state = 'RUNNING'::text)
+              Recheck Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "research/a-57"}'::jsonb)
+              Filter: (harvest_workflow_executions.workflow_name = 'agent_consolidate'::text)
+              Heap Blocks: exact=105
+              Buffers: shared hit=150 read=7
+              I/O Timings: shared read=0.017
+              ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..35.20 rows=188 width=0) (actual time=0.419..0.419 rows=105 loops=1)
+                    Index Cond: (harvest_workflow_executions.search_attrs @> '{"agent_consolidation_of": "research/a-57"}'::jsonb)
+                    Buffers: shared hit=51 read=1
+                    I/O Timings: shared read=0.005
+Query Identifier: -1138709192710314090
+Planning:
+  Buffers: shared hit=25
+Planning Time: 0.220 ms
+Execution Time: 0.639 ms
+

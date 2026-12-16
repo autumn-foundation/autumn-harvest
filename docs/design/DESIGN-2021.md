@@ -151,6 +151,6 @@ signals. The body does not run again. A later drive returns
 
 ## 5. Tests
 
-`autumn-harvest-sqlite/tests/integration/cancel_terminate.rs` covers each
+`crates/autumn-harvest-sqlite/tests/integration/cancel_terminate.rs` covers each
 criterion, the crash window, idempotence, row cleanup and the reuse matrix.
 A core unit test pins the seam.

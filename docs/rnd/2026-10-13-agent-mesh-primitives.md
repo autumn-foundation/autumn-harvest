@@ -141,8 +141,8 @@ infrastructure, not the model, must bound and govern that delegation.
 | Remote agents | `ctx.call_remote_task` (MCP and A2A client), MCP Tasks server | No A2A server, no Agent Card |
 | Context to children | Headers, tenant and trace context | No depth, chain or budget |
 
-Sources: `autumn-harvest-agent/src/`, `autumn-harvest/src/remote_task.rs`,
-`autumn-harvest-plugin/src/mcp_tasks.rs`, `docs/remote-tasks.md`.
+Sources: `crates/autumn-harvest-agent/src/`, `crates/autumn-harvest/src/remote_task.rs`,
+`crates/autumn-harvest-plugin/src/mcp_tasks.rs`, `docs/remote-tasks.md`.
 
 ## 5. Verdicts
 

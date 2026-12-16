@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/partition/reclaim.rs`. See `docs/ledger/README.md`.
+
+["delete_orphan_rows"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_events", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"

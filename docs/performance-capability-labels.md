@@ -42,7 +42,7 @@ is non-null. In production this column is populated once at task-schedule
 time by any workflow using label-based worker routing (issue #382) and never
 mutated afterward.
 
-`autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_capability_labels_claim_evidence`
+`crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_capability_labels_claim_evidence`
 seeds `claim_bench_support`'s standard 4-queue backlog at the published
 `BACKLOG_SWEEP` depths (1,000 / 10,000 / 100,000 rows) in two data states,
 identical in every other column:
@@ -564,7 +564,7 @@ figures throughout this page are from the corrected harness.
 
 ## What shipped
 
-- `autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_capability_labels_claim_evidence`
+- `crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_capability_labels_claim_evidence`
   -- an `#[ignore]`d evidence-capture test (not a CI-gated assertion) that
   seeds both data states at all three `BACKLOG_SWEEP` depths, captures
   `EXPLAIN (ANALYZE, BUFFERS, VERBOSE, SETTINGS, TIMING OFF)` for each, drains

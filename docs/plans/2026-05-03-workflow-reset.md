@@ -13,10 +13,10 @@
 ### Task 1: Reset Domain Model And Validator
 
 **Files:**
-- Modify: `autumn-harvest/src/event.rs`
-- Create: `autumn-harvest/src/reset.rs`
-- Modify: `autumn-harvest/src/lib.rs`
-- Test: `autumn-harvest/src/reset.rs`
+- Modify: `crates/autumn-harvest/src/event.rs`
+- Create: `crates/autumn-harvest/src/reset.rs`
+- Modify: `crates/autumn-harvest/src/lib.rs`
+- Test: `crates/autumn-harvest/src/reset.rs`
 
 **Steps:**
 1. Add failing tests for `WorkflowResetFork` / `WorkflowResetTerminated` event names and reset-boundary validation.
@@ -27,10 +27,10 @@
 ### Task 2: Transactional Reset Operation
 
 **Files:**
-- Modify: `autumn-harvest/src/reset.rs`
-- Modify: `autumn-harvest/src/queue.rs`
-- Create: `autumn-harvest/migrations/20260503000000_harvest_workflow_reset/up.sql`
-- Create: `autumn-harvest/migrations/20260503000000_harvest_workflow_reset/down.sql`
+- Modify: `crates/autumn-harvest/src/reset.rs`
+- Modify: `crates/autumn-harvest/src/queue.rs`
+- Create: `crates/autumn-harvest/migrations/20260503000000_harvest_workflow_reset/up.sql`
+- Create: `crates/autumn-harvest/migrations/20260503000000_harvest_workflow_reset/down.sql`
 
 **Steps:**
 1. Add DB tests covering fork copy, terminal-source rejection, child-source rejection, signal buffering, and side-effect teardown.
@@ -41,10 +41,10 @@
 ### Task 3: API And CLI
 
 **Files:**
-- Modify: `autumn-harvest-plugin/src/api.rs`
-- Modify: `autumn-harvest-cli/src/lib.rs`
-- Test: `autumn-harvest-cli/tests/request_mapping.rs`
-- Test: `autumn-harvest-plugin/tests/workflow_reset_integration.rs`
+- Modify: `crates/autumn-harvest-plugin/src/api.rs`
+- Modify: `crates/autumn-harvest-cli/src/lib.rs`
+- Test: `crates/autumn-harvest-cli/tests/request_mapping.rs`
+- Test: `crates/autumn-harvest-plugin/tests/workflow_reset_integration.rs`
 
 **Steps:**
 1. Add failing CLI request-mapping tests for reset and dry-run.
@@ -55,7 +55,7 @@
 ### Task 4: Replay Helper And Runbook
 
 **Files:**
-- Modify: `autumn-harvest/src/testing.rs`
+- Modify: `crates/autumn-harvest/src/testing.rs`
 - Modify: `README.md`
 
 **Steps:**

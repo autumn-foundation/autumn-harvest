@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/llm_ledger.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/llm_ledger.rs`. See `docs/ledger/README.md`.
 
 ["insert_rows"]
 driver = "per_task"
@@ -23,6 +23,13 @@ kind = ["read"]
 tables = ["harvest_llm_ledger"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/llm_ledger.md"
+
+["spend_for_search_attribute"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_llm_ledger"]
+measured = "unmeasured"
 
 ["table_exists"]
 driver = "setup"

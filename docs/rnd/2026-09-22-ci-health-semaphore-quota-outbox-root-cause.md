@@ -22,7 +22,7 @@
 # is recorded further below, corrected in place rather than left standing.
 
 **Status:** two fixes shipped on this branch. This session's own fix
-touches `autumn-harvest/tests/integration/quota_enforcement_tests.rs` only
+touches `crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs` only
 — no `ci.yml`, timeout-constant, or sharding-manifest change — and closes
 out issue #1685's own recommendation ("whoever next has Docker available
 in-session should point the ≥20x rerun campaign at the outbox-retry-loop
@@ -101,7 +101,7 @@ occurrences.
 ## 🩺 Diagnosis: instrumented, not inferred
 
 Temporary `eprintln!`-based tracing (gated behind an env var, added to
-`autumn-harvest/src/completion_trigger.rs` for this investigation and fully
+`crates/autumn-harvest/src/completion_trigger.rs` for this investigation and fully
 reverted before the fix below — none of it ships) at three points: the
 scanner's tick entry and its pending-row count
 (`enforce_completion_triggers_outbox_with_codecs`), the per-row relay

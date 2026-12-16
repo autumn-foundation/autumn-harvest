@@ -1,0 +1,638 @@
+//! Operator admission gates. Mirrors `admission_gate_tests.rs` and
+//! `admission_gate_authoritative_tests.rs` of the core crate.
+//!
+//! A gate lives in the Harvest file. Each start producer reads the active
+//! gates in its start transaction. A start that creates a run faces the
+//! gate. A start that attaches to a live run does not, as on Postgres.
+
+#![allow(clippy::used_underscore_binding)]
+
+use std::time::Duration;
+
+use autumn_harvest::admission_gate::{AdmissionGate, GateScope, MAX_ACTIVE_GATES};
+use autumn_harvest::batch_start::{BatchStartItem, BatchStartItemStatus};
+use autumn_harvest::fork_plan::WorkflowForkRequest;
+use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+use autumn_harvest::prelude::*;
+use autumn_harvest::{UpdateId, WorkflowIdReusePolicy};
+use autumn_harvest_sqlite::{
+    Admission, BackfillRequest, BatchStartReport, BatchStartRequest, DecisionFilter,
+    ExecutionFilter, ExecutionId, ExecutionSummary, PendingKind, SignalWithStart, SqliteError,
+    SqliteRerunRequest, SqliteRuntime, StartOptions, UpdateWithStart,
+};
+use jiff::Timestamp;
+use serde_json::{Value, json};
+
+use super::{T0, assert_replays, runtime};
+
+#[workflow]
+async fn gated_plain(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow]
+async fn gated_other(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow(owner = "team-a")]
+async fn gated_owned(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+/// Waits for `go`, so it stays live. `add` admits one update.
+#[workflow]
+async fn gated_waiting(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.register_update_handler_no_validator("add", |input: Value| async move {
+        Ok(json!({ "added": input }))
+    });
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+#[workflow(throttle(rate = "1/s", burst = 1, key = "input.k"))]
+async fn gated_paced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow(debounce(key = "input.k", window = "1s"))]
+async fn gated_debounced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow(batch(key = "input.k", max_size = 5, max_wait = "1s"))]
+async fn gated_batched(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[activity]
+async fn gated_dag_step(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!(1))
+}
+
+#[dag]
+fn gated_dag(dag: &mut DagBuilder) {
+    let _step = dag.activity(gated_dag_step);
+}
+
+fn infos() -> Vec<WorkflowInfo> {
+    vec![
+        gated_plain_info(),
+        gated_other_info(),
+        gated_owned_info(),
+        gated_waiting_info(),
+        gated_paced_info(),
+        gated_debounced_info(),
+        gated_batched_info(),
+    ]
+}
+
+fn gate(rt: &mut SqliteRuntime, scope: &GateScope, reason: &str) -> AdmissionGate {
+    rt.create_admission_gate(scope, reason, None, "ops", None)
+        .unwrap()
+}
+
+fn by_name(name: &str) -> GateScope {
+    GateScope::WorkflowName(name.to_string())
+}
+
+/// Assert that `result` is the block of `gate`.
+#[track_caller]
+fn assert_blocked<T: std::fmt::Debug>(result: Result<T, SqliteError>, gate: &AdmissionGate) {
+    match result {
+        Err(SqliteError::AdmissionBlocked { gate_id, reason }) => {
+            assert_eq!(gate_id, gate.id.0);
+            assert_eq!(reason, gate.reason);
+        }
+        other => panic!("expected the block of gate {}, got {other:?}", gate.id),
+    }
+}
+
+fn run_count(rt: &SqliteRuntime, name: &str) -> usize {
+    rt.list_executions(&ExecutionFilter {
+        workflow_name: Some(name.to_string()),
+        ..ExecutionFilter::default()
+    })
+    .unwrap()
+    .executions
+    .len()
+}
+
+fn exec_of(run: &ExecutionSummary) -> ExecutionId {
+    run.exec_id.value().expect("a stored id").parse().unwrap()
+}
+
+fn throttle_rows(rt: &SqliteRuntime) -> usize {
+    rt.pending_starts()
+        .unwrap()
+        .iter()
+        .filter(|row| row.kind == PendingKind::Throttle)
+        .count()
+}
+
+fn keyed(id: &str) -> StartOptions {
+    StartOptions::new().workflow_id(id)
+}
+
+// ── The gate rows ────────────────────────────────────────────────────────────
+
+/// Mirrors the create, list and lift path of `api/gates.rs`.
+#[tokio::test]
+async fn a_gate_is_created_listed_and_lifted_once() {
+    let (mut rt, _clock) = runtime(&infos());
+    let expires = Timestamp::now() + Duration::from_secs(3600);
+    let created = rt
+        .create_admission_gate(
+            &GateScope::Queue("default".to_string()),
+            "incident-42",
+            Some("drain the queue"),
+            "ops",
+            Some(expires),
+        )
+        .unwrap();
+    assert_eq!(created.scope, GateScope::Queue("default".to_string()));
+    assert_eq!(created.reason, "incident-42");
+    assert_eq!(created.message.as_deref(), Some("drain the queue"));
+    assert_eq!(created.created_by, "ops");
+    assert_eq!(
+        created.expires_at.map(Timestamp::as_microsecond),
+        Some(expires.as_microsecond())
+    );
+
+    let listed = rt.admission_gates().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, created.id);
+    assert_eq!(listed[0].created_at, created.created_at);
+
+    assert!(rt.lift_admission_gate(created.id.0, "ops").unwrap());
+    assert!(
+        !rt.lift_admission_gate(created.id.0, "ops").unwrap(),
+        "a second lift finds no active gate, as on Postgres"
+    );
+    assert!(!rt.lift_admission_gate(uuid::Uuid::new_v4(), "ops").unwrap());
+    assert_eq!(rt.admission_gates().unwrap().len(), 0);
+}
+
+/// Mirrors `admission_gate_tests.rs`: an empty reason and the cap.
+#[tokio::test]
+async fn an_empty_reason_and_a_full_cap_refuse_a_gate() {
+    let (mut rt, _clock) = runtime(&infos());
+    let empty = rt.create_admission_gate(&GateScope::Fleet, "  ", None, "ops", None);
+    assert!(
+        matches!(&empty, Err(SqliteError::InvalidGate(message)) if message == "admission gate reason must not be empty"),
+        "{empty:?}"
+    );
+    for n in 0..MAX_ACTIVE_GATES {
+        gate(&mut rt, &by_name(&format!("wf-{n}")), "cap");
+    }
+    let over = rt.create_admission_gate(&GateScope::Fleet, "one more", None, "ops", None);
+    assert!(
+        matches!(over, Err(SqliteError::GateLimitReached { limit }) if limit == MAX_ACTIVE_GATES)
+    );
+    // A lifted gate frees its slot.
+    let first = rt.admission_gates().unwrap()[0].id.0;
+    rt.lift_admission_gate(first, "ops").unwrap();
+    gate(&mut rt, &GateScope::Fleet, "now it fits");
+}
+
+/// The gates persist in the file and bind after a reopen.
+#[tokio::test]
+async fn a_gate_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gates.db");
+    let gate_row = {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.register_workflow(&gated_plain_info());
+        gate(&mut rt, &GateScope::Fleet, "persisted")
+    };
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&gated_plain_info());
+    assert_eq!(rt.admission_gates().unwrap()[0].id, gate_row.id);
+    assert_blocked(rt.start_workflow("gated_plain", json!(1)), &gate_row);
+}
+
+// ── The start route ──────────────────────────────────────────────────────────
+
+/// Mirrors `scoped_gate_blocks_matching_start_and_passes_non_matching`.
+#[tokio::test]
+async fn a_scoped_gate_blocks_a_matching_start_and_passes_another() {
+    let (mut rt, _clock) = runtime(&infos());
+    gate(&mut rt, &by_name("gated_other"), "scoped-incident");
+    let exec = rt.start_workflow("gated_plain", json!(1)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, exec, &infos()).await;
+
+    let matching = gate(&mut rt, &by_name("gated_plain"), "scoped-incident-match");
+    assert_blocked(
+        rt.admit_start("gated_plain", json!(2), StartOptions::new()),
+        &matching,
+    );
+    assert_eq!(run_count(&rt, "gated_plain"), 1, "a block writes no run");
+}
+
+/// Each scope matches with the queue `default`, the shard 0 and the owner
+/// of the type.
+#[tokio::test]
+async fn each_scope_matches_the_backend_queue_shard_and_owner() {
+    let (mut rt, _clock) = runtime(&infos());
+    for (scope, blocks) in [
+        (GateScope::Queue("fast".to_string()), false),
+        (GateScope::ShardId(1), false),
+        (GateScope::Owner("team-b".to_string()), false),
+        (GateScope::Owner("team-a".to_string()), true),
+        (GateScope::Queue("default".to_string()), true),
+        (GateScope::ShardId(0), true),
+        (GateScope::Fleet, true),
+    ] {
+        let row = gate(&mut rt, &scope, "scope");
+        let owned = rt.start_workflow("gated_owned", json!(1));
+        if blocks {
+            assert_blocked(owned, &row);
+        } else {
+            owned.unwrap_or_else(|e| panic!("{scope} must not block: {e}"));
+        }
+        rt.lift_admission_gate(row.id.0, "ops").unwrap();
+    }
+    let owner = gate(&mut rt, &GateScope::Owner("team-a".to_string()), "owner");
+    rt.start_workflow("gated_plain", json!(1))
+        .expect("an owner gate passes a type with no owner");
+    rt.lift_admission_gate(owner.id.0, "ops").unwrap();
+}
+
+/// Mirrors `admission_gate_tests.rs`: an expired gate never matches. A
+/// lifted gate does not either.
+#[tokio::test]
+async fn an_expired_or_lifted_gate_does_not_block() {
+    let (mut rt, _clock) = runtime(&infos());
+    let past = Timestamp::now() - Duration::from_secs(60);
+    rt.create_admission_gate(&GateScope::Fleet, "expired", None, "ops", Some(past))
+        .unwrap();
+    rt.start_workflow("gated_plain", json!(1))
+        .expect("an expired gate passes a start");
+    let listed = rt.admission_gates().unwrap();
+    assert_eq!(listed.len(), 1, "the list keeps an expired gate");
+
+    let to_lift = gate(&mut rt, &GateScope::Fleet, "lifted");
+    rt.lift_admission_gate(to_lift.id.0, "ops").unwrap();
+    rt.start_workflow("gated_plain", json!(2))
+        .expect("a lifted gate passes a start");
+}
+
+/// Mirrors `gate_checked_start_attaches_to_live_run`: an attach admits no
+/// run, so it skips the gate. A fresh key is blocked.
+#[tokio::test]
+async fn gate_checked_start_attaches_to_a_live_run_and_skips_the_gate() {
+    let (mut rt, _clock) = runtime(&infos());
+    let live = match rt
+        .admit_start("gated_waiting", json!(1), keyed("w-1"))
+        .unwrap()
+    {
+        Admission::Started(outcome) => outcome.exec_id,
+        other => panic!("{other:?}"),
+    };
+    rt.run_until_idle().await.unwrap();
+    let fleet = gate(&mut rt, &GateScope::Fleet, "incident");
+
+    match rt
+        .admit_start("gated_waiting", json!(2), keyed("w-1"))
+        .unwrap()
+    {
+        Admission::Started(outcome) => {
+            assert_eq!(outcome.exec_id, live);
+            assert!(!outcome.created);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_blocked(
+        rt.admit_start("gated_waiting", json!(3), keyed("w-2")),
+        &fleet,
+    );
+    let replace = keyed("w-1").reuse_policy(WorkflowIdReusePolicy::TerminateIfRunning);
+    assert_blocked(rt.admit_start("gated_waiting", json!(4), replace), &fleet);
+    assert_eq!(run_count(&rt, "gated_waiting"), 1);
+
+    rt.send_signal(live, "go", json!(true)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, live, &infos()).await;
+}
+
+/// A debounce and an event batch face the gate at admission, as the
+/// Postgres start route does.
+#[tokio::test]
+async fn a_debounce_and_a_batch_admission_face_the_gate() {
+    let (mut rt, _clock) = runtime(&infos());
+    let fleet = gate(&mut rt, &GateScope::Fleet, "incident");
+    assert_blocked(
+        rt.admit_start("gated_debounced", json!({"k": "a"}), StartOptions::new()),
+        &fleet,
+    );
+    assert_blocked(
+        rt.admit_start("gated_batched", json!({"k": "a"}), StartOptions::new()),
+        &fleet,
+    );
+    assert!(
+        rt.pending_starts().unwrap().is_empty(),
+        "a block holds nothing"
+    );
+}
+
+/// Mirrors `throttle_scanner_re_defers_under_a_closed_gate`. A held start
+/// stays held while a gate matches, then fires once the gate lifts.
+#[tokio::test]
+async fn throttle_scanner_re_defers_under_a_closed_gate_and_fires_when_open() {
+    let (mut rt, clock) = runtime(&infos());
+    let first = rt
+        .admit_start("gated_paced", json!({"k": "a"}), keyed("t-1"))
+        .unwrap();
+    assert!(matches!(first, Admission::Started(_)), "{first:?}");
+    let held = rt
+        .admit_start("gated_paced", json!({"k": "a"}), keyed("t-2"))
+        .unwrap();
+    assert!(matches!(held, Admission::Throttled(_)), "{held:?}");
+
+    let closed = gate(&mut rt, &by_name("gated_paced"), "halt beats pace");
+    // A fresh admission is blocked. A retry of the held start finds its row.
+    assert_blocked(
+        rt.admit_start("gated_paced", json!({"k": "a"}), keyed("t-3")),
+        &closed,
+    );
+    let retry = rt
+        .admit_start("gated_paced", json!({"k": "a"}), keyed("t-2"))
+        .unwrap();
+    assert!(matches!(retry, Admission::Throttled(_)), "{retry:?}");
+
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 1, "the closed gate re-defers the row");
+    assert_eq!(run_count(&rt, "gated_paced"), 1);
+
+    rt.lift_admission_gate(closed.id.0, "ops").unwrap();
+    clock.set(10_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 0, "the open gate fires the row");
+    assert_eq!(run_count(&rt, "gated_paced"), 2);
+    let page = rt
+        .list_executions(&ExecutionFilter {
+            workflow_name: Some("gated_paced".to_string()),
+            ..ExecutionFilter::default()
+        })
+        .unwrap();
+    let fired = page
+        .executions
+        .iter()
+        .find(|run| run.workflow_id.value().map(String::as_str) == Some("t-2"))
+        .expect("the held start fired");
+    assert_replays(&rt, exec_of(fired), &infos()).await;
+}
+
+// ── Signal-with-start and update-with-start ──────────────────────────────────
+
+fn signal_with_start(workflow_id: &str) -> SignalWithStart<'_> {
+    SignalWithStart {
+        workflow_name: "gated_waiting",
+        workflow_id,
+        input: json!(1),
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        signal_name: "go",
+        signal_payload: json!(true),
+        idempotency_key: None,
+        tenant: None,
+    }
+}
+
+fn update_with_start(workflow_id: &str) -> UpdateWithStart<'_> {
+    UpdateWithStart {
+        workflow_name: "gated_waiting",
+        workflow_id,
+        input: json!(1),
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        update_name: "add",
+        update_input: json!(2),
+        update_id: UpdateId::new(),
+        idempotency_key: None,
+        tenant: None,
+    }
+}
+
+/// Mirrors `gate_blocks_fresh_signal_with_start_create`. The Postgres route
+/// checks the gate before its attach decision, so a live key is blocked too.
+#[tokio::test]
+async fn gate_blocks_fresh_signal_with_start_create() {
+    let (mut rt, _clock) = runtime(&infos());
+    let live = rt
+        .start_workflow_with_reuse_policy(
+            "gated_waiting",
+            "s-live",
+            json!(1),
+            WorkflowIdReusePolicy::AllowDuplicate,
+        )
+        .unwrap()
+        .exec_id;
+    rt.run_until_idle().await.unwrap();
+    let row = gate(&mut rt, &by_name("gated_waiting"), "incident");
+    assert_blocked(rt.signal_with_start(signal_with_start("s-new")), &row);
+    assert_blocked(rt.signal_with_start(signal_with_start("s-live")), &row);
+    assert_eq!(run_count(&rt, "gated_waiting"), 1);
+
+    rt.lift_admission_gate(row.id.0, "ops").unwrap();
+    let opened = rt.signal_with_start(signal_with_start("s-new")).unwrap();
+    assert!(opened.started_fresh);
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, opened.exec_id, &infos()).await;
+    rt.send_signal(live, "go", json!(true)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, live, &infos()).await;
+}
+
+/// Mirrors `gate_blocks_fresh_update_with_start_create`.
+#[tokio::test]
+async fn gate_blocks_fresh_update_with_start_create() {
+    let (mut rt, _clock) = runtime(&infos());
+    let row = gate(&mut rt, &by_name("gated_waiting"), "incident");
+    assert_blocked(rt.update_with_start(update_with_start("u-1")).await, &row);
+    assert_eq!(run_count(&rt, "gated_waiting"), 0);
+
+    rt.lift_admission_gate(row.id.0, "ops").unwrap();
+    let opened = rt
+        .update_with_start(update_with_start("u-1"))
+        .await
+        .unwrap();
+    rt.send_signal(opened.exec_id, "go", json!(true)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, opened.exec_id, &infos()).await;
+}
+
+// ── The other producers ──────────────────────────────────────────────────────
+
+/// Mirrors `scheduled_start_blocked_by_gate_records_admission_blocked`. The
+/// slot is skipped with an `admission_blocked` decision. The next slot
+/// fires once the gate lifts.
+#[tokio::test]
+async fn scheduled_start_blocked_by_gate_records_admission_blocked() {
+    let (mut rt, clock) = runtime(&infos());
+    let schedule =
+        WorkflowSchedule::new("gated_plain", Schedule::Interval(Duration::from_secs(60)))
+            .with_input(json!(7));
+    rt.upsert_schedule(&schedule).unwrap();
+    let row = gate(&mut rt, &by_name("gated_plain"), "freeze");
+
+    clock.set(60_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(run_count(&rt, "gated_plain"), 0);
+    let decisions = rt
+        .list_schedule_decisions(&DecisionFilter::new().schedule_name("gated_plain"))
+        .unwrap();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0].decision, "skipped");
+    assert_eq!(decisions[0].reason_code, "admission_blocked");
+    assert_eq!(
+        decisions[0].detail,
+        Some(json!({ "gate_id": row.id.0.to_string(), "reason": "freeze" }))
+    );
+
+    rt.lift_admission_gate(row.id.0, "ops").unwrap();
+    clock.set(120_000);
+    rt.run_until_idle().await.unwrap();
+    let page = rt
+        .list_executions(&ExecutionFilter {
+            workflow_name: Some("gated_plain".to_string()),
+            ..ExecutionFilter::default()
+        })
+        .unwrap();
+    assert_eq!(page.executions.len(), 1, "the next slot fires");
+    assert_replays(&rt, exec_of(&page.executions[0]), &infos()).await;
+}
+
+/// A manual trigger and each backfill slot face the gate, as the Postgres
+/// routes do.
+#[tokio::test]
+async fn a_gate_blocks_the_manual_trigger_and_each_backfill_slot() {
+    let (mut rt, _clock) = runtime(&infos());
+    let schedule =
+        WorkflowSchedule::new("gated_plain", Schedule::Interval(Duration::from_secs(60)))
+            .with_input(json!(7));
+    rt.upsert_schedule(&schedule).unwrap();
+    let row = gate(&mut rt, &GateScope::Fleet, "freeze");
+
+    assert_blocked(rt.trigger_schedule("gated_plain", false, None), &row);
+
+    let at = |m: i64| Timestamp::from_millisecond(T0 + m * 60_000).unwrap();
+    let slots = vec![(at(1), at(1)), (at(2), at(2))];
+    let report = rt
+        .backfill_schedule(
+            "gated_plain",
+            &BackfillRequest::new(at(1), at(2), slots).by("ops", "api"),
+        )
+        .unwrap();
+    assert_eq!(report.status, "partial");
+    assert_eq!((report.dispatched, report.failed), (0, 2));
+    let blocked = format!("admission blocked by gate {}: freeze", row.id);
+    assert_eq!(report.failures, vec![blocked.clone(), blocked]);
+    assert_eq!(run_count(&rt, "gated_plain"), 0);
+    let summary = rt.list_schedules().unwrap();
+    assert_eq!(summary[0].runs_started, 0, "a block spends no run budget");
+}
+
+/// The DAG trigger and a batch start item face the gate.
+#[tokio::test]
+async fn a_dag_trigger_and_a_batch_start_item_face_the_gate() {
+    let (mut rt, _clock) = runtime(&infos());
+    rt.register_activity(&gated_dag_step_info());
+    rt.register_dag(&__autumn_dag_info_gated_dag());
+    let dag_gate = gate(&mut rt, &by_name("gated_dag"), "dag freeze");
+    assert_blocked(rt.trigger_dag("gated_dag", None), &dag_gate);
+    rt.lift_admission_gate(dag_gate.id.0, "ops").unwrap();
+
+    let attached = rt.start_workflow_with_reuse_policy(
+        "gated_waiting",
+        "b-live",
+        json!(1),
+        WorkflowIdReusePolicy::AllowDuplicate,
+    );
+    let live = attached.unwrap().exec_id;
+    let row = gate(&mut rt, &GateScope::Fleet, "batch freeze");
+    let item = |id: &str| BatchStartItem {
+        workflow_name: "gated_waiting".to_string(),
+        workflow_id: Some(id.to_string()),
+        input: Some(json!(1)),
+        search_attributes: None,
+        idempotency_key: None,
+        context_headers: None,
+        priority: None,
+        fairness_key: None,
+    };
+    let report = rt
+        .batch_start(&BatchStartRequest {
+            items: vec![item("b-new"), item("b-live")],
+            atomic: false,
+        })
+        .unwrap();
+    let BatchStartReport::Results(results) = report else {
+        panic!("{report:?}");
+    };
+    assert_eq!(results[0].status, BatchStartItemStatus::Rejected);
+    assert_eq!(
+        results[0].error.as_deref(),
+        Some(format!("admission blocked by gate {}: batch freeze", row.id).as_str())
+    );
+    assert_eq!(
+        results[1].execution_id.as_deref(),
+        Some(live.to_string().as_str()),
+        "an item that attaches skips the gate"
+    );
+    assert_eq!(run_count(&rt, "gated_waiting"), 1);
+}
+
+/// A rerun and a fork admit a fresh run, so they face the gate, as on
+/// Postgres.
+#[tokio::test]
+async fn a_rerun_and_a_fork_face_the_gate() {
+    let (mut rt, _clock) = runtime(&infos());
+    let source = rt.start_workflow("gated_plain", json!(1)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    let row = gate(&mut rt, &by_name("gated_plain"), "freeze");
+    assert_blocked(rt.rerun(source, SqliteRerunRequest::default()), &row);
+    assert_blocked(rt.fork(source, WorkflowForkRequest::default()), &row);
+    assert_eq!(run_count(&rt, "gated_plain"), 1);
+    rt.lift_admission_gate(row.id.0, "ops").unwrap();
+    let rerun = rt.rerun(source, SqliteRerunRequest::default()).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, rerun.exec_id, &infos()).await;
+}
+
+/// The outbox relay is exempt by design, as on Postgres.
+#[tokio::test]
+async fn the_undeferred_relay_start_is_exempt() {
+    let (mut rt, _clock) = runtime(&infos());
+    gate(&mut rt, &GateScope::Fleet, "incident");
+    let started = rt
+        .start_workflow_undeferred("gated_plain", json!(1), StartOptions::new())
+        .unwrap();
+    assert!(started.created);
+}
+
+/// The producer contract of this backend lists each of its producers once.
+#[test]
+fn the_producer_contract_names_the_sqlite_producers() {
+    let contract = autumn_harvest_sqlite::admission_producer_contract();
+    let names: Vec<&str> = contract.iter().map(|entry| entry.producer).collect();
+    assert_eq!(
+        names,
+        [
+            "api",
+            "batch_start",
+            "webhook_delegate",
+            "scheduler",
+            "debounce",
+            "throttle",
+            "event_batch",
+            "outbox",
+        ]
+    );
+}

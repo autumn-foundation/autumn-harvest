@@ -93,7 +93,7 @@ job `107552406206`, `Test DB (linux, shard 0)`, 2026-09-24T08:36:04Z) failed
 with the byte-identical panic:
 
 ```
-thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' panicked at autumn-harvest/tests/integration/integration_e2e.rs:1383:6:
+thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' panicked at crates/autumn-harvest/tests/integration/integration_e2e.rs:1383:6:
 workflow should reach expected state within timeout: Elapsed(())
 ```
 
@@ -287,7 +287,7 @@ su postgres -c "psql -c \"ALTER USER postgres PASSWORD 'postgres';\""
 #   }
 cargo test -p autumn-harvest --test integration --features db \
   integration_e2e::semaphore_scratch_dump_init_sql -- --exact
-git checkout -- autumn-harvest/tests/integration/integration_e2e.rs   # revert the probe
+git checkout -- crates/autumn-harvest/tests/integration/integration_e2e.rs   # revert the probe
 
 # Confirm the CREATE TABLE statement's own columns -- this alone is NOT the
 # final table shape (see the Diagnosis correction on `outcome` above): a
@@ -303,7 +303,7 @@ grep -n "harvest_completion_trigger_fires" /tmp/semaphore_init_sql_unpatched.sql
 su postgres -c "psql -c 'CREATE DATABASE semaphore_unpatched OWNER postgres;'"
 su postgres -c "psql -d semaphore_unpatched -f /tmp/semaphore_init_sql_unpatched.sql"
 cat /tmp/semaphore_init_sql_unpatched.sql \
-  autumn-harvest/migrations/20260920215812_harvest_completion_trigger_fires_target/up.sql \
+  crates/autumn-harvest/migrations/20260920215812_harvest_completion_trigger_fires_target/up.sql \
   > /tmp/semaphore_init_sql_patched.sql
 su postgres -c "psql -c 'CREATE DATABASE semaphore_patched OWNER postgres;'"
 su postgres -c "psql -d semaphore_patched -f /tmp/semaphore_init_sql_patched.sql"

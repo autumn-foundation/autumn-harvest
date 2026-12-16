@@ -32,7 +32,7 @@ abstract:
 
 1. **The self-test itself now fails.** `enabled_features_for_row("autumn-harvest", "-")`
    asserted `{"db", "unified-dag-execution"}`; the crate's real default
-   feature set (read from `autumn-harvest/Cargo.toml`, not hand-copied) is
+   feature set (read from `crates/autumn-harvest/Cargo.toml`, not hand-copied) is
    now `{"db", "unified-dag-execution", "tls"}` — `tls` was added by
    `f53bb36` (issue #1717, merged 2026-09-24, two days after PR #1703 opened).
    The harness's own production code was never wrong; only the self-test's
@@ -198,7 +198,7 @@ rather than trusting the manifest alone.
 gap first named in `docs/rnd/2026-09-24-...-confirmed-fixed.md:254-266` and
 re-flagged in the 09-25 closure report. Verified again this session:
 `migration_hygiene.rs`'s `no_new_handrolled_migration_bundles_outside_allowlist`
-(autumn-harvest/tests/integration/migration_hygiene.rs:533) still only checks
+(crates/autumn-harvest/tests/integration/migration_hygiene.rs:533) still only checks
 (1) no new file outside `ALLOWED_HANDROLLED_MIGRATION_INCLUDES` reintroduces a
 hand-rolled bundle and (2) no allowlisted entry has gone stale — neither
 direction diffs an allowlisted bundle's included migrations against the full
@@ -245,7 +245,7 @@ git show origin/claude/youthful-mendel-oykopw:docs/audits/shard-weight-drift.py 
 python3 docs/audits/shard-weight-drift.py --self-test   # -> AssertionError
 
 # Confirm the real default feature set has "tls" now:
-grep -A3 '^\[features\]' autumn-harvest/Cargo.toml
+grep -A3 '^\[features\]' crates/autumn-harvest/Cargo.toml
 
 # After checking out this session's fix instead:
 python3 docs/audits/shard-weight-drift.py --self-test   # -> self-test: ok

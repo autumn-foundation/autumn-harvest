@@ -179,7 +179,7 @@ that this comfortably clears the ≥5% floor.
 
 ## Change
 
-`autumn-harvest/src/testing.rs`: introduced a private
+`crates/autumn-harvest/src/testing.rs`: introduced a private
 `OPAQUE_PAYLOAD_MARKER_PREFIX: &str = "_harvest_"` constant and a combining
 function
 

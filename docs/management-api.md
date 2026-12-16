@@ -39,9 +39,17 @@ New route families added in **0.5.0** (all in the contract; each has a CLI verb)
 - `GET` / `PATCH /admin/activity-types/{activity_name}/defaults` — runtime retry, timeout and `max_concurrent` override of an activity type. See [activity-default-overrides.md](operations/activity-default-overrides.md).
 - `GET /admin/overrides` — every schedule and run-default override, with actor, reason and time (#2388).
 - `GET` / `PUT` / `DELETE /admin/agents/{kind}/sampling-policy` — the sampling policy of an agent kind. Only an operator sets or resets it (#2439).
+- `GET` / `PUT` / `DELETE /admin/tls/key-exchange-policy` — the TLS key exchange policy of the fleet. Only an operator stores or resets it (#2920).
 - `GET /agents/{kind}/profile`, `.../versions`, `.../versions/{version}`, `.../diff` and `POST .../activate`, `.../rollback` — agent profile overlays (#2374).
 - `GET` and `PUT /agents/{kind}/profile/policy`, `POST .../policy/reset` and `GET .../policy/changes` — the refine policy of an agent kind (#2394).
 - `GET /dags/{dag_name}/runs/{run_exec_id}` — DAG run graph view (#690).
+- `POST /workflows/{id}/agent-answers/approval/{signal_name}`,
+  `.../authorization/{signal_name}`, `.../demotion/{signal_name}`,
+  `.../reconcile/{signal_name}` and `.../undo/{signal_name}`, plus their
+  by-id forms — the answer of an agent wait, the clear of a tool demotion,
+  the verdict on an unknown outcome and the live undo of a call. They need
+  the answer grant. See
+  [Agent answers](#agent-answers-issue-2972) (#2972, #3005, #3029, #3045).
 
 ## Authorization: token scopes and the authorizer hook
 
@@ -52,6 +60,8 @@ for the full model.
 - **Token scopes** (issue #942, #1803). A `read` token gets `403` on every
   mutation. A `mutate` token gets `403` on `POST /admin/tokens` and
   `DELETE /admin/tokens/{id}`. Only an `admin` token mints or revokes tokens.
+  A `mutate` token also gets `403` on the six
+  [agent answer routes](#agent-answers-issue-2972) (issue #2972).
 - **Authorizer hook** (issue #1803). An embedder policy that sees the
   principal, route class, tenant key and shard of each request. It can only
   deny. A deny answers `403` with
@@ -348,6 +358,11 @@ All routes are prefixed `P = /workflows/by-id/{workflow_name}/{workflow_id}`:
 | `GET`  | `P/stack` | `GET /workflows/{id}/stack` | read-only |
 | `GET`  | `P/children` | `GET /workflows/{id}/children` | read-only |
 | `POST` | `P/signal/{signal_name}` | `POST /workflows/{id}/signal/{signal_name}` | audited |
+| `POST` | `P/agent-answers/approval/{signal_name}` | `POST /workflows/{id}/agent-answers/approval/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/authorization/{signal_name}` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/demotion/{signal_name}` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/reconcile/{signal_name}` | `POST /workflows/{id}/agent-answers/reconcile/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/undo/{signal_name}` | `POST /workflows/{id}/agent-answers/undo/{signal_name}` | **answer grant** |
 | `GET`  | `P/query/{query_name}` | `GET /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/query/{query_name}` | `POST /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/cancel` | `POST /workflows/{id}/cancel` | **admin** |
@@ -976,6 +991,39 @@ Delivers a named signal to a running workflow execution. The request body is
 the signal payload itself (free-form JSON) — nothing else is ever smuggled
 into it.
 
+### Reserved signal names (issue #2972)
+
+A name under a reserved prefix answers an agent wait. This route, the by-id
+signal route, signal-with-start and a batch `Signal` action refuse it with
+`403`. The check runs on the decoded name, before any key check, replay
+probe, business id lookup or start. So a percent-encoded name is refused
+too, and a by-id forge against an unknown id gets `403`, not `404`.
+
+The prefixes are `tool_approval:`, `tool_authorization:`,
+`tool_reconcile:`, `tool_undo:`, `undo_authorization:` and `undo_request:`.
+The match is exact: case-sensitive, colon included, no trim. So
+`tool_approvals` and `Tool_Approval:x` are ordinary names.
+
+```
+403 Forbidden
+{
+  "error": "signal names under the reserved prefix 'tool_approval:' answer an agent wait, ...; send the answer to POST /workflows/{id}/agent-answers/approval/{signal_name} with the answer grant",
+  "error_code": "reserved_signal_namespace",
+  "reserved_prefix": "tool_approval:",
+  "answer_kind": "approval",
+  "answer_route": "POST /workflows/{id}/agent-answers/approval/{signal_name}"
+}
+```
+
+`answer_route` names the route in the form of the request, by id or by
+business id. It is `null` for a prefix that no route accepts yet. Each
+refusal writes one failed audit row under the operation of the route, with
+the `error_summary` `reserved_signal_namespace` and the actor. Send the
+answer to the [answer route](#agent-answers-issue-2972) of its kind.
+
+A key that starts with `agent_answer:` gets `400`, as a `conn:` key does.
+The answer routes keep that prefix for their own keys.
+
 ### Idempotent delivery (issues #521 / #753)
 
 Webhook and event sources deliver at-least-once. To make duplicate deliveries
@@ -1048,6 +1096,188 @@ for the full walkthrough and the
 [idempotency chapter](getting-started/06-idempotency.md#idempotent-signal-delivery)
 for the surrounding idempotency story (including `signal-with-start` for the
 first-delivery case).
+
+## Agent answers (issue #2972)
+
+A person answers an agent wait with a signal under a reserved name. The
+generic signal routes refuse such a name, so these routes deliver it. Each
+kind has two routes, and the kind is a literal path segment:
+
+| Kind | Routes | Names it accepts | Body |
+|---|---|---|---|
+| `approval` | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}` | `tool_approval:` | `Approval`: `{"verdict":"approve"}`, `{"verdict":"edit","arguments":{..}}` or `{"verdict":"reject","reason":".."}` |
+| `authorization` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}` | `tool_authorization:`, `undo_authorization:` | `AuthorizationAnswer`: `{"outcome":"connected"}` or `{"outcome":"declined","reason":".."}` |
+| `demotion` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}` | `tool_demotion:` | `DemotionClear`: `{"target":{"kind":"native","tool":"send","violations":2},"reason":".."}` |
+| `reconcile` | `POST /workflows/{id}/agent-answers/reconcile/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}` | `tool_reconcile:` | `ReconcileAnswer`: `{"verdict":"landed"}`, `{"verdict":"not_landed"}` or `{"verdict":"clear_all"}` |
+| `undo` | `POST /workflows/{id}/agent-answers/undo/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}` | `tool_undo:` | `UndoRequest`: `{}` |
+
+**The grant.** Each route is `Mutating`, is in `audit::ADMIN_SCOPE_ROUTES`
+and takes `require_admin` as a route layer. The answer grant is the `admin`
+scope, or a custom role that names the route of the kind. A `mutate` token
+and the `harvest-operator` role get `403`. An API token has a scope only, so
+a token relay needs an `admin` token.
+[The upgrade note](upgrading/agent-answer-routes.md#3-the-answer-grant)
+shows the roles `agent-approver` and `agent-connect-relay`.
+
+**The checks, in order.**
+
+1. The name must start with a prefix of the kind. Any other name, also a
+   reserved name of the other kind, gets `400` with the error code
+   `answer_kind_mismatch`.
+2. A bad `Idempotency-Key` header gets `400`.
+3. The body must decode as the type of the kind. Otherwise it gets `400`
+   with `undecodable_answer`, and no signal goes in.
+4. The by-id form resolves the business id. An unknown id gets `404`.
+
+Each `400` body is `{error, error_code, answer_kind, accepted_prefixes}`.
+
+**The delivery.** The route delivers the decoded answer, encoded again, so
+an unknown field is dropped and a default is filled in. It uses the
+delivery path of the signal route: retry-chain routing, the payload cap and
+the `202` response above. The by-id form also returns the resolved
+`execution_id` and the `X-Harvest-Execution-Id` header.
+
+**The key.** The `Idempotency-Key` header or the `?idempotency_key=`
+parameter makes the answer exactly-once. The route stores a key `K` as
+`agent_answer:{len}:{signal_name}:K`, where `len` is the byte length of the
+name. Two answers with one key never collide, and no generic route can
+claim the key first.
+
+**The audit row.** Each request writes one `workflow.agent_answer` row with
+the actor, also a refusal and an unknown by-id target. The row's route
+holds the decoded signal name in place of `{signal_name}`. One case writes
+no row: on Postgres, a body that is not JSON fails in the request
+extractor, before the handler runs. On SQLite it gets `400`
+`undecodable_answer` and a row.
+
+```bash
+harvest agents answer <exec-id> approval tool_approval:0:1:write_1 \
+  --payload-json '{"verdict":"approve"}'
+```
+
+`harvest workflow signal` with a reserved name prints the `403` and names
+this command. The SQLite API serves the same answer routes.
+
+**Demotion clears (issue #3005).** A tool whose live class is above its
+declared bound gets a demotion entry in the state of its durable agent. The
+gate then reads each call of the tool at the top cell, and a waiver of the
+tool matches nothing. The `demotion` kind clears one entry. The agent
+drains the one name `tool_demotion:clear` at the start of each work op. It
+applies a clear only in an op whose reversibility mode is not `off`.
+
+- The `target` names one exact entry: `native` with `tool`, or `mcp` with
+  `server`, `tool` and `entry_digest`. There is no wildcard.
+- The `violations` of the target must equal the count of the entry. So a
+  clear sent for an old demotion cannot erase a fresh violation.
+- The route sets `cleared_by` to the audit actor. It overwrites any value
+  that the client sent.
+- The route refuses an unknown target kind with `400`
+  `undecodable_answer`. The agent clears nothing for a missing entry or a
+  stale count. It sets `last_error`, so `harvest agents describe` shows it.
+
+```bash
+harvest agents demotion clear support/ada --tool send --reason "fixed in 1.4"
+```
+
+The command reads the state, then sends one checked clear with the count
+that it read. `--all` sends one checked clear for each entry.
+
+**Reconcile answers (issue #3029).** A write with an unknown outcome gets a
+pending entry in the state of its durable agent. The next call of the tool
+then waits for a person. The wait names the signal
+`tool_reconcile:{round}:{position}:{call_id}` first. The `reconcile` kind
+delivers the verdict on that write.
+
+- `landed` says that the write took effect, and its entry goes.
+  `not_landed` says that it did not. Its entry goes, but the next call of
+  the tool still asks once. `clear_all` lifts every entry of the tool and
+  its overflow flag, and the next call still asks once.
+- The route sets `answered_by` to the audit actor. It overwrites any value
+  that the client sent.
+- The route refuses any other verdict with `400` `undecodable_answer`, so
+  an unknown verdict never reaches the run.
+- A forged `tool_reconcile:` name on a generic signal route gets `403`
+  `reserved_signal_namespace`, and the entry stays.
+
+```bash
+harvest agents answer <exec-id> reconcile tool_reconcile:3:0:call_1 \
+  --payload-json '{"verdict":"landed"}'
+```
+
+**Live undo (issue #3045).** A run that opted in to phase 3 reversibility
+keeps a registry of each call that it can undo. A person undoes one call
+of a live run with the signal `tool_undo:{round}:{position}:{call_id}`.
+The `undo` kind delivers it.
+
+- The body is an `UndoRequest`. The signal name names the call, so the
+  body needs no field: send `{}`.
+- The route sets `requested_by` to the audit actor. It overwrites any
+  value that the client sent. The run keeps the actor in its history and
+  never shows it to the model.
+- The run reads the request before its next turn. It undoes the suffix
+  from the newest open call back to the named call, newest first. After a
+  pivot, the whole undo gets `unit_committed`, and nothing runs. A request
+  that arrives after the last turn stays unread.
+- A forged `tool_undo:` name on a generic signal route gets `403`
+  `reserved_signal_namespace`, and nothing reaches the registry.
+- The `undo` and `authorization` routes refuse an `undo_request:` name
+  with `400` `answer_kind_mismatch`. No answer route accepts that prefix.
+  The compensation route below sends it.
+
+```bash
+harvest agents answer --by-id agent support/ada undo tool_undo:3:0:call_1 \
+  --payload-json '{}'
+```
+
+### Post-terminal undo of a run tree (issue #3049)
+
+`POST /workflows/{id}/agent-compensation` undoes calls of an agent run tree
+after its root ended. The id is the root execution. The route starts or
+reaches the one `agent_compensation` run of the tree. Each generic start
+route refuses that type with `403` `reserved_workflow_type`, and each
+generic signal route refuses an `undo_request:` name with `403`
+`reserved_signal_namespace`. So this route is the only management API path
+to that run.
+
+**The grant.** The route is `Mutating`, is in `audit::ADMIN_SCOPE_ROUTES`
+and takes `require_admin` as a route layer, as each answer route does. A
+custom role that names `POST /workflows/{id}/agent-compensation` passes. A
+`mutate` token and the `harvest-operator` role get `403`.
+
+**The body.** A `TreeUndoRequest` names 1 to 1,024 calls. Each call names
+its run, the step of the call in that run, and its call id.
+
+```json
+{"calls": [{"exec": "<execution uuid>", "step": 3, "call_id": "call_1"}]}
+```
+
+**The checks, in order.**
+
+1. The id must be an execution UUID. Otherwise it gets `400`.
+2. The body must decode as a `TreeUndoRequest`. Otherwise it gets `400`
+   `undecodable_answer`. A body that names no valid call gets `400`
+   `invalid_undo_request`.
+3. The id must name a stored run. Otherwise it gets `404`.
+4. That run must have no parent. A child run gets `400` `not_root`. One
+   tree has one compensation run, so no token compensates twice.
+
+**The delivery.** The route calls signal-with-start with
+`id_reuse_policy` `allow_duplicate`, the business id
+`agent_compensation:{root}`, the input `{"root": "<root>"}` and the signal
+`undo_request:tree`. It sets `requested_by` to the audit actor, over any
+value that the client sent. A request that attaches to the run in flight
+gets `200`. A request after its close starts a fresh run with `201`. The
+body is the signal-with-start response above.
+
+The route takes no idempotency key. The run folds every recorded status of
+the tree, so a repeated request never compensates a token twice. The route
+does not check that the root ended: the run records `root_running`, and the
+tokens stay open.
+
+**The audit row.** Each request writes one `workflow.agent_answer` row with
+the actor, a refusal included. On Postgres, a body that is not JSON fails
+in the request extractor, before the handler runs, and writes no row. The
+SQLite API serves the same route.
 
 ## Schedule herd forecast
 
@@ -1137,7 +1367,8 @@ schedule by its row id, so two rows with one name stay two schedules.
 - a schedule whose jitter can carry a run past its next slot. Its catch-up
   policy then decides which later slots run.
 
-The SQLite backend answers `501` for this route. See
+The SQLite plugin serves this route with the same projection. One file is
+one shard, so the report names shard `0`. See
 [`sqlite-plugin.md`](sqlite-plugin.md#schedules).
 
 ### CLI usage

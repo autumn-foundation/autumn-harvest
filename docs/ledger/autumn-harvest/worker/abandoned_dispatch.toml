@@ -1,0 +1,8 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/abandoned_dispatch.rs`. See `docs/ledger/README.md`.
+
+["AbandonedDispatchPlan::resolve"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"

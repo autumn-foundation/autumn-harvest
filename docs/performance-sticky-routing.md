@@ -118,7 +118,7 @@ immediately by an `UPDATE` that sets them (`queue.rs`'s `sticky` block).
 `session_id` is untouched by either statement when only `with_sticky()` is
 used.
 
-`autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_sticky_routing_claim_evidence`
+`crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_sticky_routing_claim_evidence`
 seeds `claim_bench_support`'s standard 4-queue backlog at the published
 `BACKLOG_SWEEP` depths (1,000 / 10,000 / 100,000 rows) in two data states,
 identical in every other column:
@@ -345,7 +345,7 @@ measure CPU cost.
 
 ## What shipped
 
-- `autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_sticky_routing_claim_evidence`
+- `crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_sticky_routing_claim_evidence`
   -- an `#[ignore]`d evidence-capture test (not a CI-gated assertion) that
   seeds both data states at all three `BACKLOG_SWEEP` depths via a
   server-side per-row seeding procedure matching `queue::enqueue()`'s real

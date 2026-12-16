@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest/src/audit_export/apply.rs`. See `docs/ledger/README.md`.
+
+["apply_outcome"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["release_claim"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"

@@ -34,7 +34,7 @@ pub open spec fn reaches(len: int, cap: int, percent: int) -> bool {
     cap > 0 && len * 100 >= cap * clamped(percent)
 }
 
-// mirror: autumn-harvest-agent/src/bounds.rs reaches_percent
+// mirror: crates/autumn-harvest-agent/src/bounds.rs reaches_percent
 pub fn reaches_percent(len: u64, cap: u64, percent: u8) -> (r: bool)
     ensures
         r == reaches(len as int, cap as int, percent as int),
@@ -65,7 +65,7 @@ pub open spec fn due(resets: int, max_resets: int, len: int, cap: int, percent: 
     resets < max_resets && reaches(len, cap, percent)
 }
 
-// mirror: autumn-harvest-agent/src/bounds.rs reset_due
+// mirror: crates/autumn-harvest-agent/src/bounds.rs reset_due
 pub fn reset_due(resets: u32, max_resets: u32, len: u64, cap: u64, percent: u8) -> (r: bool)
     ensures
         r == due(resets as int, max_resets as int, len as int, cap as int, percent as int),
@@ -201,7 +201,7 @@ pub open spec fn full_round(resets: int, max_resets: int, after_len: int, cap: i
     resets < max_resets && cap > 0 && !reaches(after_len, cap, percent)
 }
 
-// mirror: autumn-harvest-agent/src/bounds.rs full_round_resets
+// mirror: crates/autumn-harvest-agent/src/bounds.rs full_round_resets
 pub fn full_round_resets(resets: u32, max_resets: u32, after_len: u64, cap: u64, percent: u8) -> (r: bool)
     ensures
         r == full_round(resets as int, max_resets as int, after_len as int, cap as int, percent as int),

@@ -38,7 +38,7 @@ Implicit-but-binding (from the repo's own invariants, not the issue text):
 
 | AC | Requirement |
 |----|-------------|
-| AC8 | No existing security assertion regresses. `autumn-harvest-plugin/tests/security.rs` already pins the dev-profile session-key semantics (`eris_builtin_guard_does_not_accept_hard_coded_admin_id`, `eris_builtin_guard_honors_configured_session_key`) and the unauthenticated-blocked set. All must still pass unchanged. |
+| AC8 | No existing security assertion regresses. `crates/autumn-harvest-plugin/tests/security.rs` already pins the dev-profile session-key semantics (`eris_builtin_guard_does_not_accept_hard_coded_admin_id`, `eris_builtin_guard_honors_configured_session_key`) and the unauthenticated-blocked set. All must still pass unchanged. |
 | AC9 | `has_harvest_admin_access` is not only the `require_harvest_admin` gate — it also drives Vantage UI redaction (`ui.rs`), payload decode-on-read (`read_path_decoder`, #608) and the high-impact route guards in `api.rs`. The change's blast radius across all of those must be deliberate, not incidental. |
 | AC10 | The read-only operator role (#776) boundary is unaffected: it is a separate, opt-in `enforce_read_only_class` layer keyed off `CLASSIFIED_ROUTES`, and nothing here touches it. |
 
@@ -167,7 +167,7 @@ against the design.
 ## 5. Six hats
 
 **⚪ White (facts).**
-`has_harvest_admin_access` (`autumn-harvest-plugin/src/api.rs`, ~5363) returns
+`has_harvest_admin_access` (`crates/autumn-harvest-plugin/src/api.rs`, ~5363) returns
 `true` on a declared boundary, else requires a `Session`. `dev` requires
 `contains_key(admin_auth_session_key)`; non-`dev` requires an admin role/flag
 claim. `require_harvest_admin` short-circuits on `TokenPrincipal` first.
@@ -253,7 +253,7 @@ the behaviour is byte-for-byte what it was.
 Reconciled against the tests as shipped (names are verbatim). No database is
 required for any of them — the gate answers before any handler runs.
 
-`autumn-harvest-plugin/tests/security.rs`:
+`crates/autumn-harvest-plugin/tests/security.rs`:
 
 | Test (`hermes_` prefix) | AC | Shape |
 |------|----|-------|

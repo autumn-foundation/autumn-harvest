@@ -98,9 +98,9 @@ A test opens the store through a factory on a WAL file with
 
 ## Tests
 
-- `autumn-harvest-agent/tests/overlay_store.rs`: the shared suite on a
+- `crates/autumn-harvest-agent/tests/overlay_store.rs`: the shared suite on a
   factory store, and the acceptance test.
-- `autumn-harvest-sqlite/tests/integration/overlay_log_connector.rs`: the factory
+- `crates/autumn-harvest-sqlite/tests/integration/overlay_log_connector.rs`: the factory
   calls, the last close, the close of a store connection after the
   replicator, the open under a writer, the 1000-page write, the control
   and the failed

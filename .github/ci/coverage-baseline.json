@@ -1,34 +1,34 @@
 {
   "tolerance": 0.5,
   "modules": {
-    "autumn-harvest/src/codec_rotation.rs": {
+    "crates/autumn-harvest/src/codec_rotation.rs": {
       "lines": 89.65,
       "branches": 85.79
     },
-    "autumn-harvest/src/erase.rs": {
+    "crates/autumn-harvest/src/erase.rs": {
       "lines": 89.82,
       "branches": 65.71,
       "tolerance": 1.5
     },
-    "autumn-harvest/src/poison_pill.rs": {
+    "crates/autumn-harvest/src/poison_pill.rs": {
       "lines": 93.08,
       "branches": 67.71,
       "tolerance": 1.5
     },
-    "autumn-harvest/src/queue.rs": {
-      "lines": 98.11,
+    "crates/autumn-harvest/src/queue/": {
+      "lines": 97.09,
       "branches": 77.74
     },
-    "autumn-harvest/src/scheduler.rs": {
-      "lines": 90.66,
+    "crates/autumn-harvest/src/scheduler/": {
+      "lines": 88.36,
       "branches": 73.25
     },
-    "autumn-harvest/src/timeout.rs": {
-      "lines": 93.15,
+    "crates/autumn-harvest/src/timeout/": {
+      "lines": 91.79,
       "branches": 79.49
     },
-    "autumn-harvest/src/worker.rs": {
-      "lines": 92.02,
+    "crates/autumn-harvest/src/worker/": {
+      "lines": 90.07,
       "branches": 75.53
     }
   }

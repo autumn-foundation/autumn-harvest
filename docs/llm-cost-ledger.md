@@ -48,7 +48,7 @@ async fn summarise(ctx: &ActivityContext, prompt: String) -> Result<String, Stri
 
 | Check | Limit |
 |---|---|
-| Model id | 1 to 200 bytes of ASCII letters, digits and `._:/@+-` |
+| Model id | 1 to 200 bytes of ASCII letters, digits and `._:/@+~-` |
 | Input or output tokens | At most 10^12 |
 | Cost | At most 10^15 millionths of a US dollar |
 | Latency | Saturates at 10^10 ms |

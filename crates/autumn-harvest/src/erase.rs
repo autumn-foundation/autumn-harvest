@@ -1,0 +1,2104 @@
+//! Targeted PII erasure for completed workflow executions (issue #495).
+//!
+//! ## Design
+//!
+//! This module implements **sanctioned in-place mutation exception #2** of
+//! `harvest_events.event_data` rows. There are exactly two such writers. One is
+//! this module. The other is codec key re-encryption (`crate::codec_rotation`,
+//! issue #948, exception #3). The "Engine Invariants" section of `CLAUDE.md`
+//! lists both with their scope guarantees. This comment once also named the
+//! heartbeat checkpoint. That checkpoint mutates `harvest_task_queue`, not the
+//! event log; see that section. Payload-bearing fields inside each event's
+//! `data` object are replaced with a tombstone marker. The append-only event
+//! log structure stays completely intact: variant `type`, event IDs,
+//! timestamps, sequence.
+//!
+//! Erasure always **wins** a race with the re-encryption sweep. That sweep
+//! writes with a compare-and-swap on the row's previous bytes. A tombstone
+//! committed between its read and its write makes its update match zero rows.
+//! So the sweep cannot resurrect the ciphertext this module just destroyed.
+//!
+//! Erasure is **terminal-only**: the gate rejects any execution that is not
+//! in a finished state (`COMPLETED`, `FAILED`, `CANCELLED`, `TIMED_OUT`,
+//! `CONTINUED_AS_NEW`, `TERMINATED`). This protects replay determinism — a
+//! resumable history must remain replayable.
+//!
+//! Erasure is **irreversible**. Once payload fields are tombstoned the
+//! original values cannot be recovered unless the operator independently
+//! maintains a backup.
+//!
+//! Erasure is **idempotent**: re-running against an already-erased execution
+//! reports zero newly-scrubbed events without returning an error.
+//!
+//! ## Scope
+//!
+//! A single call to [`erase_workflow_payloads`] tombstones:
+//! - All payload-bearing fields in `harvest_events.event_data` for the target
+//!   execution (and, recursively, all terminal child executions on the same
+//!   shard).
+//! - The target execution row's own `input`, `output`, `memo`,
+//!   `search_attrs`, and `context_headers` columns.
+//! - All `harvest_signals.payload` rows associated with the execution.
+//! - All `harvest_completion_deliveries.payload` rows associated with the
+//!   execution (issue #605). The frozen `CompletionEnvelope` JSON is
+//!   tombstoned in place. Delivery scheduling (`state`/`attempt`/
+//!   `next_attempt_at`) is untouched. So a still-pending, in-flight, or
+//!   later-redriven delivery posts the tombstone marker, not the erased
+//!   result/error.
+//! - All `harvest_dead_letters.input` rows for the execution, of every
+//!   `task_type`. A completion delivery that exhausted its retries writes a
+//!   second, independent copy of the frozen envelope here (issue #605). A
+//!   workflow or activity task that failed for good copies its input here.
+//!   A history cap writes such a row in the transaction that fails the run.
+//!   The row keeps its error text, its attempts and its triage tags.
+//! - The `harvest_entity_state.snapshot` row that the execution wrote last
+//!   (issue #2259). It copies the payload of an entity snapshot event.
+//! - The `input`, `heartbeat_details` and `output` of each
+//!   `harvest_task_queue` row of the execution and of each erased child. A
+//!   NULL checkpoint or output stays NULL. The terminal-task sweep deletes
+//!   these rows later, and never when that sweep is off.
+//! - The write ledger digest key of the execution (issue #3075). It is
+//!   destroyed, not tombstoned, and a marker row with no key material stays.
+//!   Each `harvest_write_ledger` row stays as it is, so the keyed chain still
+//!   verifies. The live store and the root cannot recompute an old digest
+//!   after that. A backup, a WAL archive or a dead tuple from before the
+//!   erasure keeps the sealed key until it expires (docs/audit-export.md).
+//!
+//! Non-terminal child executions are skipped and reported in
+//! [`EraseOutcome::skipped_children`]; they must be erased separately once
+//! they reach a terminal state.
+
+use serde_json::{Value, json};
+
+/// The JSON key inserted when a payload field is tombstoned.
+///
+/// Downstream code (exporters, UI) can detect erased fields by checking for
+/// this key rather than treating the field as absent.
+pub const ERASURE_TOMBSTONE_KEY: &str = "_harvest_erased";
+
+/// Payload-bearing field names inside an event's `data` object.
+///
+/// These are the same keys used by [`crate::payload_codec`] and
+/// [`crate::history_export`] so all three subsystems agree on what is
+/// considered a payload field.
+const PAYLOAD_FIELDS: &[&str] = &[
+    "input",
+    "output",
+    "payload",
+    "details",
+    "value",
+    "last_completion_result",
+];
+
+/// Returns the canonical tombstone value: `{"_harvest_erased": true}`.
+#[must_use]
+pub fn erasure_tombstone() -> Value {
+    json!({ ERASURE_TOMBSTONE_KEY: true })
+}
+
+/// Returns `true` if `value` is exactly the erasure tombstone
+/// `{"_harvest_erased": true}` — the FIELD-AGNOSTIC predicate (issue #495).
+///
+/// [`erase_workflow_payloads`] writes this same canonical value into the
+/// execution row's `input`, `memo`, and `search_attrs` columns. It also writes
+/// it into every payload-bearing event field. So a consumer that must not
+/// PROPAGATE an erased value can test it with this, whatever its column.
+/// [`execution_input_is_erased`] is the `input`-specific spelling used by the
+/// O(1) erased-row check; prefer this one for any other column.
+///
+/// Note `context_headers` is `NULL`ed rather than tombstoned by the row scrub,
+/// so it never needs this test.
+#[must_use]
+pub fn is_erasure_tombstone(value: &Value) -> bool {
+    is_tombstone(value)
+}
+
+/// Returns `true` if `value` is already the erasure tombstone.
+fn is_tombstone(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|m| m.len() == 1 && m.get(ERASURE_TOMBSTONE_KEY) == Some(&Value::Bool(true)))
+}
+
+/// Tombstone every payload-bearing field inside a serialised event value.
+///
+/// `event_value` must be the adjacently-tagged form stored in
+/// `harvest_events.event_data`: `{"type": "...", "data": {...}}`.
+///
+/// Returns the number of **newly** tombstoned fields (0 on an already-erased
+/// event, which makes the operation idempotent).
+///
+/// The `type` key and all structural fields outside of the known payload
+/// allowlist are left untouched.
+#[must_use]
+pub fn tombstone_payload_fields(event_value: &mut Value) -> usize {
+    let Some(data) = event_value.get_mut("data") else {
+        return 0;
+    };
+    let Some(data_obj) = data.as_object_mut() else {
+        return 0;
+    };
+    let tombstone = erasure_tombstone();
+    let mut count = 0usize;
+    for key in PAYLOAD_FIELDS {
+        if let Some(field) = data_obj.get_mut(*key)
+            && !is_tombstone(field)
+        {
+            *field = tombstone.clone();
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The canonical set of recognised terminal execution states.
+///
+/// This is the single source of truth for terminal-state classification across
+/// the engine. [`is_terminal_state`] is `TERMINAL_STATES.contains(&state)`. A
+/// consumer that needs the literal list for a SQL filter references this
+/// constant and does not re-declare the states. An example is
+/// `execution::resolve_execution_id_by_workflow_id` (issue #805). So the two
+/// can never drift. Raw SQL templates render a list from it with
+/// `render_states`.
+pub const TERMINAL_STATES: &[&str] = &[
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "TIMED_OUT",
+    "CONTINUED_AS_NEW",
+    "TERMINATED",
+    // Issue #964: the sealed source of a shard migration. It is terminal-shaped
+    // in exactly the sense this list means: nothing more happens to it on THIS
+    // shard. That lets an erasure reach the copy the migration left behind.
+    // Without it, the source's plaintext payloads are permanently unreachable.
+    // An erasure routed by ExecutionId follows the forwarding pointer to the
+    // target and tombstones that. It reports success while the source keeps
+    // every byte.
+    //
+    // Terminal for CLASSIFICATION is not the same as purgeable. The candidate
+    // queries of the retention janitor enumerate their own state list without
+    // `MIGRATED`. A hard delete of a sealed row would destroy the forwarding
+    // pointer that every pre-migration id resolves through.
+    "MIGRATED",
+];
+
+/// Returns `true` when `state` is one of the recognised terminal execution
+/// states.
+///
+/// These are the states for which payload erasure is permitted. The set is
+/// [`TERMINAL_STATES`], the single source of truth for terminal classification.
+#[must_use]
+pub fn is_terminal_state(state: &str) -> bool {
+    TERMINAL_STATES.contains(&state)
+}
+
+/// The terminal states except the `MIGRATED` seal (issue #964).
+///
+/// Retention purge lists and the reporting queries use this set. A `MIGRATED` seal
+/// is not purgeable, and the reporting queries still count it as active.
+/// A unit test keeps this list equal to [`TERMINAL_STATES`] minus `MIGRATED`.
+#[cfg(any(feature = "db", test))]
+pub(crate) const TERMINAL_STATES_WITHOUT_MIGRATED: &[&str] = &[
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "TIMED_OUT",
+    "CONTINUED_AS_NEW",
+    "TERMINATED",
+];
+
+/// Placeholder that [`render_states`] replaces in a SQL template.
+#[cfg(any(feature = "db", test))]
+pub(crate) const STATES_PLACEHOLDER: &str = "{states}";
+
+/// Renders `states` as a SQL literal list, for example `'A', 'B'`.
+///
+/// State names are code constants, never user input, so no escaping is needed.
+#[cfg(any(feature = "db", test))]
+#[must_use]
+pub(crate) fn sql_literal_list(states: &[&str]) -> String {
+    debug_assert!(states.iter().all(|state| !state.contains('\'')));
+    states
+        .iter()
+        .map(|state| format!("'{state}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Replaces every [`STATES_PLACEHOLDER`] in `template` with the literal list of `states`.
+///
+/// Raw SQL derives its state lists here, so the lists cannot drift from the constants.
+#[cfg(any(feature = "db", test))]
+#[must_use]
+pub(crate) fn render_states(template: &str, states: &[&str]) -> String {
+    debug_assert!(
+        template.contains(STATES_PLACEHOLDER),
+        "template has no placeholder"
+    );
+    template.replace(STATES_PLACEHOLDER, &sql_literal_list(states))
+}
+
+/// Returns `true` if a workflow execution row's payload has been PII-erased
+/// (issue #495), from an O(1) check of its already-loaded `input` column.
+///
+/// A PII-erased terminal history still replays *structurally*: event types,
+/// order, and IDs are untouched. So a post-mortem query (issue #612) would
+/// drive it to completion and compute against `{"_harvest_erased": true}`
+/// payloads. That answer is subtly wrong. Callers that serve queries on
+/// terminal executions use this to reject such histories explicitly. They do
+/// not return misleading state.
+///
+/// This is authoritative and O(1). [`erase_workflow_payloads`] **always**
+/// tombstones the execution row's own `input` column. It is the first column
+/// set in the row-scrub `UPDATE`. So a test of `input` alone is sufficient. It
+/// is far cheaper than a re-serialise and tree-walk of the entire event
+/// history on every terminal query (the 10k-events-under-200ms budget).
+///
+/// `_harvest_erased` is a **reserved payload key**. A workflow whose real input
+/// is literally `{"_harvest_erased": true}` looks like an erased row here. So
+/// authors must not use that key as a top-level input shape.
+#[must_use]
+pub fn execution_input_is_erased(input: &Value) -> bool {
+    is_tombstone(input)
+}
+
+// ── Gate ──────────────────────────────────────────────────────────────────────
+
+/// The state and the legal hold of one run, as an erasure reads them.
+///
+/// Each backend reads these columns inside its erase transaction. This type
+/// then makes the gate decision, so the backends give the same refusal text
+/// and the same skip reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseGate {
+    /// The state of the run.
+    pub state: String,
+    /// When the legal hold was placed. `None` = no hold.
+    pub legal_hold_set_at: Option<jiff::Timestamp>,
+    /// When the legal hold expires. `None` = no expiry.
+    pub legal_hold_until: Option<jiff::Timestamp>,
+    /// The recorded reason of the hold.
+    pub legal_hold_reason: Option<String>,
+}
+
+impl EraseGate {
+    /// The refusal text of an erasure that targets this run, or `None` when
+    /// the erasure can go on.
+    ///
+    /// A run that is not terminal is refused first. A run under a hold that
+    /// is active at `now` is refused next. The text is the text of the
+    /// `Config` error, which the API answers with `409`.
+    #[must_use]
+    pub fn refusal(
+        &self,
+        exec_id: &impl std::fmt::Display,
+        now: jiff::Timestamp,
+    ) -> Option<String> {
+        let state = &self.state;
+        if !is_terminal_state(state) {
+            return Some(format!(
+                "workflow execution {exec_id} is not in a terminal state \
+                 (current state: {state}); payload erasure is only permitted \
+                 for terminal executions"
+            ));
+        }
+        self.hold_reason(now).map(|reason| {
+            format!(
+                "workflow execution {exec_id} is under legal hold \
+                 (reason: {reason}); payload erasure rejected until the hold \
+                 is released"
+            )
+        })
+    }
+
+    /// The skip of this run as a child of a cascade, or `None` when the
+    /// cascade erases it.
+    ///
+    /// A child that is not terminal is a skip with no reason. A child under
+    /// an active hold is a skip that names the hold, not a failure.
+    #[must_use]
+    pub fn child_skip(
+        &self,
+        exec_id: &impl std::fmt::Display,
+        now: jiff::Timestamp,
+    ) -> Option<SkippedChild> {
+        let reason = if is_terminal_state(&self.state) {
+            Some(format!("legal hold ({})", self.hold_reason(now)?))
+        } else {
+            None
+        };
+        Some(SkippedChild {
+            execution_id: exec_id.to_string(),
+            state: self.state.clone(),
+            reason,
+        })
+    }
+
+    /// The reason of a hold that is active at `now`. A hold with no
+    /// recorded reason reads `no reason recorded`.
+    fn hold_reason(&self, now: jiff::Timestamp) -> Option<&str> {
+        crate::retention::legal_hold_active(self.legal_hold_set_at, self.legal_hold_until, now)
+            .then(|| {
+                self.legal_hold_reason
+                    .as_deref()
+                    .unwrap_or("no reason recorded")
+            })
+    }
+}
+
+// ── Outcome types ─────────────────────────────────────────────────────────────
+
+/// A child execution skipped during cascade erasure.
+///
+/// Either it is not yet terminal, or it is under an active legal hold (issue
+/// #747). The parent and other children still erase normally.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkippedChild {
+    /// Execution ID of the skipped child.
+    pub execution_id: String,
+    /// Current state of the skipped child.
+    pub state: String,
+    /// Why the child was skipped, when more specific than "not yet terminal" —
+    /// e.g. an active legal hold (issue #747). `None` for the ordinary
+    /// non-terminal skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A single failure encountered while erasing a child execution.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EraseFailure {
+    /// Execution ID for which the erasure attempt failed.
+    pub execution_id: String,
+    /// Human-readable description of the failure.
+    pub reason: String,
+}
+
+/// Result of a single [`erase_workflow_payloads`] call.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EraseOutcome {
+    /// The execution whose payloads were erased.
+    pub execution_id: String,
+    /// Number of event rows whose `event_data` was updated.
+    pub events_scrubbed: usize,
+    /// Total number of individual payload fields tombstoned across all events.
+    pub fields_tombstoned: usize,
+    /// Whether the execution row's own payload columns were scrubbed.
+    pub execution_row_scrubbed: bool,
+    /// Whether a matching `harvest_execution_summaries` row (issue #752) had
+    /// its captured `result` and `search_attrs` tombstoned. `true` even when
+    /// the original execution row was already retention-deleted and only the
+    /// summary remained (a summary-only erase). The summary's `error` column is
+    /// deliberately left intact, consistent with the #495 stance of keeping
+    /// operational error text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_scrubbed: bool,
+    /// Number of `harvest_signals` rows whose `payload` was tombstoned.
+    pub signals_scrubbed: usize,
+    /// Number of durable workflow log rows (issue #790) DELETED for this
+    /// execution. Unlike every other surface here, these are removed outright,
+    /// not tombstoned. A log line is a single free-form author string with no
+    /// field structure to preserve. So a tombstone carries no information that
+    /// a plain absence does not. Logs are observational and never replayed, so
+    /// their deletion cannot affect determinism.
+    #[serde(default)]
+    pub logs_deleted: usize,
+    /// Number of durable stream chunks (issue #1974) deleted for this
+    /// execution. Chunks are free-form author output, so erasure deletes them
+    /// like log rows. Replay never reads them.
+    #[serde(default)]
+    pub stream_chunks_deleted: usize,
+    /// Number of agent cost ledger rows (issue #1996) deleted for this
+    /// execution (issue #2267). A row holds the model id and the counts of
+    /// one LLM call. The spend of an erased run leaves the LLM budget sums.
+    #[serde(default)]
+    pub ledger_rows_deleted: usize,
+    /// Number of `harvest_entity_state` rows (issue #2259) whose `snapshot`
+    /// was tombstoned. A row belongs to the run that wrote it last, so an
+    /// erase of an older run of a live entity scrubs none.
+    #[serde(default)]
+    pub entity_states_scrubbed: usize,
+    /// Number of `harvest_completion_deliveries` rows (issue #605) whose
+    /// frozen `payload` envelope was tombstoned. The delivery row itself
+    /// (state, retry schedule) is left untouched. A still-pending, in-flight,
+    /// or redriven delivery now posts the tombstone marker, not the workflow's
+    /// erased result/error.
+    pub completion_deliveries_scrubbed: usize,
+    /// Number of `harvest_dead_letters` rows of the execution whose `input`
+    /// was tombstoned, of every `task_type`. A `CALLBACK` row (issue #605)
+    /// holds a second, independent copy of the frozen `CompletionEnvelope`.
+    /// A workflow or activity row holds a copy of the task input. Without
+    /// this scrub, the same PII stays in the DLQ until retention or redrive.
+    pub dead_letters_scrubbed: usize,
+    /// Outcomes for terminal child executions that were recursively erased.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Self>,
+    /// Child executions that were skipped because they are not yet terminal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_children: Vec<SkippedChild>,
+    /// Per-child failures (partial-failure reporting: the target itself
+    /// succeeded but one or more children could not be erased).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<EraseFailure>,
+    /// Erase outcomes for the **sealed source copies** a shard rebalance
+    /// (issue #964) left behind on shards that previously hosted this run.
+    ///
+    /// A rebalance copies an execution to a new shard and seals the original.
+    /// It does not delete the original. The original keeps its full event
+    /// payloads until the source shard's own retention collects it. An erase of
+    /// only the live residence would report success. Yet a complete, readable
+    /// copy of the subject's data would stay on another database. Each entry
+    /// here is the proof that one such copy was scrubbed too.
+    ///
+    /// Empty — and omitted from the JSON entirely — for every execution that has
+    /// never been rebalanced, which is every execution on a single-shard
+    /// deployment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_residences: Vec<ErasedResidence>,
+    /// Shards on this execution's residence chain that have been **retired**
+    /// (issue #964), and so were not visited.
+    ///
+    /// A retired shard is decommissioned. Its pools are removed from every
+    /// node, and its ids forward to a successor. This is reported, not
+    /// silently skipped. It is the one case where the erasure is complete only
+    /// if the decommission was done properly.
+    /// `docs/runbooks/shard-decommission.md` requires that the retired shard's
+    /// database is destroyed, or its payloads erased, before its pool is
+    /// dropped. A declared forward is the operator's assertion that it was. A
+    /// merely *unreachable* residence is a different thing entirely. It fails
+    /// the whole call and does not appear here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_residences: Vec<i32>,
+}
+
+/// One previously-hosting shard's contribution to a cross-residence erase
+/// (issue #964).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ErasedResidence {
+    /// The shard whose sealed source copy was scrubbed.
+    pub shard_id: i32,
+    /// What the erase found and tombstoned there.
+    pub outcome: EraseOutcome,
+}
+
+// ── DB-gated core function ────────────────────────────────────────────────────
+
+// The hooks live inline, so `erase` stays one flat module file.
+#[cfg(feature = "db")]
+mod hook {
+    //! The erasure hooks (issue #3047).
+    //!
+    //! An embedder can hold a copy of a payload outside Harvest. The agent
+    //! crate keeps a remote before-image in a third-party system, for example.
+    //! Harvest erasure does not reach such a copy, so an erasure hook deletes
+    //! it.
+    //!
+    //! - Each entry point of [`erase`](super) runs every registered hook once
+    //!   for each execution node, before it tombstones that node. The hook
+    //!   then still reads the payloads that name the copy.
+    //! - The hook gets refs only: the connection of the erase transaction and
+    //!   the execution id. It reads what it needs itself, inside that
+    //!   transaction, so it reads the exact rows that the erasure scrubs.
+    //! - A hook reports each copy that it could not delete as a failure text.
+    //!   The erasure goes on, and each text joins
+    //!   [`EraseOutcome::failures`](super::EraseOutcome::failures). So the
+    //!   Harvest copies go, and the response names the copy that stays.
+    //! - A hook error is a failure of the transaction, such as a failed read.
+    //!   The whole erasure then fails, and no Harvest row changes. A hook may
+    //!   already have deleted a remote copy for an earlier node. That delete is
+    //!   outside the transaction, so it stays. A later compensation of that
+    //!   token then finds no before-image, so a hook deletes only a copy that
+    //!   it can lose. A retry of the erasure is still safe.
+    //!
+    //! The hooks are process-wide, because the entry points take a connection
+    //! and no registry. A process that runs the erase route must register the
+    //! hook. A hook that the process does not hold does not run.
+
+    use std::fmt::Debug;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use diesel_async::AsyncPgConnection;
+
+    use crate::error::HarvestResult;
+    use crate::types::ExecutionId;
+
+    /// The future of one hook run: the failure texts of the copies that it
+    /// could not delete.
+    pub type HookFuture<'a> = Pin<Box<dyn Future<Output = HarvestResult<Vec<String>>> + Send + 'a>>;
+
+    /// A step that runs before the erasure tombstones one execution node
+    /// (issue #3047).
+    pub trait ErasureHook: Send + Sync + Debug {
+        /// Delete the copies outside Harvest that the payloads of `exec` name.
+        ///
+        /// `conn` is the connection of the erase transaction. The payloads are
+        /// not yet tombstoned there. The hook must not write through it.
+        ///
+        /// Return one failure text for each copy that stays. A text holds no
+        /// payload, only refs such as a locator that holds no secret.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when the hook cannot tell which copies exist, such
+        /// as a failed read. The erasure then fails as a whole.
+        fn before_scrub<'a>(
+            &'a self,
+            conn: &'a mut AsyncPgConnection,
+            exec: ExecutionId,
+        ) -> HookFuture<'a>;
+    }
+
+    /// The registered hooks, each with its id.
+    static HOOKS: Mutex<Vec<(u64, Arc<dyn ErasureHook>)>> = Mutex::new(Vec::new());
+
+    /// The id of the next registered hook.
+    static NEXT_HOOK: AtomicU64 = AtomicU64::new(0);
+
+    /// The registration of one hook. Dropping it removes the hook.
+    ///
+    /// Keep it for the life of the process with
+    /// [`keep`](ErasureHookHandle::keep).
+    #[derive(Debug)]
+    #[must_use = "dropping the handle removes the hook"]
+    pub struct ErasureHookHandle {
+        id: u64,
+    }
+
+    impl ErasureHookHandle {
+        /// Keep the hook for the life of the process.
+        pub const fn keep(self) {
+            std::mem::forget(self);
+        }
+    }
+
+    impl Drop for ErasureHookHandle {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(id, _)| *id != self.id);
+        }
+    }
+
+    /// Register `hook` with each erasure entry point of this process (issue
+    /// #3047).
+    pub fn register_erasure_hook(hook: Arc<dyn ErasureHook>) -> ErasureHookHandle {
+        let id = NEXT_HOOK.fetch_add(1, Ordering::Relaxed);
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, hook));
+        ErasureHookHandle { id }
+    }
+
+    /// Run each registered hook for `exec`. Returns the failure texts of all
+    /// of them.
+    ///
+    /// # Errors
+    ///
+    /// The first hook error.
+    pub(super) async fn run_hooks(
+        conn: &mut AsyncPgConnection,
+        exec: ExecutionId,
+    ) -> HarvestResult<Vec<String>> {
+        let hooks: Vec<Arc<dyn ErasureHook>> = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(_, hook)| Arc::clone(hook))
+            .collect();
+        let mut failures = Vec::new();
+        for hook in hooks {
+            failures.extend(hook.before_scrub(conn, exec).await?);
+        }
+        Ok(failures)
+    }
+}
+
+#[cfg(feature = "db")]
+pub use hook::{ErasureHook, ErasureHookHandle, HookFuture, register_erasure_hook};
+
+#[cfg(feature = "db")]
+mod db {
+    use crate::schema::harvest_workflow_executions_ext;
+    use crate::table_split::SetExt;
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use diesel::ExpressionMethods;
+    use diesel::OptionalExtension;
+    use diesel::QueryDsl;
+    use diesel_async::AsyncConnection;
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::RunQueryDsl;
+    use jiff::Timestamp;
+    use uuid::Uuid;
+
+    use crate::error::{HarvestError, HarvestResult, database_error};
+    use crate::schema::{
+        harvest_completion_deliveries, harvest_cross_shard_children, harvest_dead_letters,
+        harvest_events, harvest_execution_summaries, harvest_signals, harvest_workflow_executions,
+    };
+    use crate::shard::ShardedDbPool;
+    use crate::types::{ExecutionId, ShardId};
+
+    use super::{
+        EraseFailure, EraseGate, EraseOutcome, ErasedResidence, SkippedChild, erasure_tombstone,
+        is_tombstone, tombstone_payload_fields,
+    };
+
+    type EraseFuture<'a> = Pin<Box<dyn Future<Output = HarvestResult<EraseOutcome>> + Send + 'a>>;
+
+    /// Erase the payload contents of a completed workflow execution and its
+    /// terminal children on the same shard, within a single transaction.
+    ///
+    /// Children placed on another shard (issue #956) are NOT reachable this
+    /// way. This call has no [`ShardedDbPool`] to route to them. They are
+    /// reported as [`EraseFailure`] rather than silently skipped. Use
+    /// [`erase_workflow_payloads_with_pool`] or
+    /// [`erase_workflow_payloads_all_residences`] to reach them.
+    ///
+    /// # Errors
+    ///
+    /// - [`HarvestError::NotFound`] when the execution does not exist (→ HTTP 404).
+    /// - [`HarvestError::Config`] when the execution is not in a terminal state
+    ///   (→ HTTP 409 via `conflict_from` in the API layer).
+    /// - [`HarvestError::Database`] on any persistence failure.
+    pub async fn erase_workflow_payloads(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        reason: &str,
+    ) -> HarvestResult<EraseOutcome> {
+        erase_workflow_payloads_with_pool(conn, exec_id, reason, None).await
+    }
+
+    /// Like [`erase_workflow_payloads`], but also cascades into children
+    /// placed on another shard (issue #956). Routes each to its own target
+    /// shard via `pool` (issue #1263 item 10).
+    ///
+    /// PII erasure is sanctioned exception #2 to `harvest_events` being
+    /// append-only (see `CLAUDE.md`). That exception is only meaningful if
+    /// it actually reaches every payload it claims to. Before this, a
+    /// cross-shard child's row lived entirely outside the query
+    /// (`parent_id.eq`) this module used to find children. An erase request
+    /// against a parent with a cross-shard child returned success. That
+    /// happened while the child's input, output, history, and signals
+    /// stayed unscrubbed on its own shard — a false success on a
+    /// data-protection operation.
+    ///
+    /// `pool` is `None` on a single-shard deployment, or when the caller has
+    /// no [`ShardedDbPool`] to hand. A cross-shard child is then reported
+    /// through [`EraseFailure`] rather than silently skipped. An erase must
+    /// never claim success while PII a caller could not reach still
+    /// survives.
+    ///
+    /// Two follow-up gaps, closed by this pass. The outbox row's own
+    /// `child_spec` copy of the child's input is a second, always-reachable
+    /// PII residence on the parent's own shard. It is scrubbed only once
+    /// the target-side gate confirms the child was actually erased. A
+    /// `STARTED` child still running, or under an active legal hold, is
+    /// correctly preserved there instead, and its outbox copy must stay
+    /// untouched too. And a cross-shard child not yet visible on its
+    /// target shard is reported as [`SkippedChild`] instead of passed over
+    /// as a clean success.
+    ///
+    /// # Scope boundary
+    ///
+    /// A cross-shard child is discovered through its still-live
+    /// `harvest_cross_shard_children` outbox row on the parent's shard. That
+    /// row is deleted once the child is fully settled and its terminal
+    /// delivered, or its parent-close cascade applied — see
+    /// `docs/sharding.md`. A parent erased long after that point has no
+    /// local trace left to route from, once retention has also collected the
+    /// pointer. Reaching it needs a cluster-wide fan-out, the same gap issue
+    /// #1263 item 14 names for `GET /workflows/{id}/stack`. This fix covers
+    /// the common, realistic window instead: an erasure requested at or
+    /// shortly after both parent and child are terminal.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`erase_workflow_payloads`] returns.
+    pub async fn erase_workflow_payloads_with_pool(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        _reason: &str,
+        pool: Option<&ShardedDbPool>,
+    ) -> HarvestResult<EraseOutcome> {
+        Box::pin(
+            conn.transaction::<EraseOutcome, HarvestError, _>(async |conn| {
+                // A `visited` set guards the unified downward traversal against
+                // diamonds and any pathological `parent_id` cycle across all
+                // three child sources (`harvest_workflow_executions`,
+                // `harvest_execution_summaries`, and cross-shard pointers).
+                let mut visited: HashSet<Uuid> = HashSet::new();
+                erase_top_level(conn, exec_id, &mut visited, pool).await
+            }),
+        )
+        .await
+    }
+
+    /// Top-level erase entry with gate-REJECT semantics (issue #495): a
+    /// non-terminal execution → `Config` (409), a legal-held execution →
+    /// `Config` (409). It falls back to a summary-only erase when retention has
+    /// already deleted the execution row (issue #752, AC6). A terminal
+    /// execution may be demoted into a `harvest_execution_summaries` row, with
+    /// its full row collected. So a PII erase must scrub the summary too. It
+    /// must SUCCEED when only the summary (or a lingering child-summary
+    /// subtree) remains. A truly-unknown id still returns `NotFound` (404).
+    async fn erase_top_level(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        visited: &mut HashSet<Uuid>,
+        pool: Option<&ShardedDbPool>,
+    ) -> HarvestResult<EraseOutcome> {
+        visited.insert(exec_id.as_uuid());
+        let now = Timestamp::now();
+        match load_erase_gate_row(conn, exec_id).await {
+            Ok(gate) => {
+                if let Some(refusal) = gate.refusal(&exec_id, now) {
+                    return Err(HarvestError::Config(refusal));
+                }
+                let mut outcome = scrub_execution_node(conn, exec_id, now, visited, pool).await?;
+                // Scrub the matching summary (if any) in the same tx. A live
+                // execution row and a summary are mutually exclusive in the
+                // steady state, but this is harmless and idempotent.
+                outcome.summary_scrubbed = erase_execution_summary(conn, exec_id).await?;
+                Ok(outcome)
+            }
+            Err(HarvestError::NotFound(_)) => {
+                // No execution row: scrub a lingering summary (and any
+                // summarized child subtree) and report success on that basis.
+                // Nothing at all found → NotFound (404).
+                erase_summary_only_node(conn, exec_id, now, visited, pool)
+                    .await?
+                    .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))
+            }
+            // A non-terminal execution (Config → 409) or a DB error propagates
+            // unchanged.
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Erase an execution's payloads at **every shard that still holds a copy
+    /// of them**.
+    ///
+    /// Those are the live residence and every sealed source that a shard
+    /// rebalance (issue #964) left behind. This is the entry point an erasure
+    /// request must use on a sharded deployment. [`erase_workflow_payloads`]
+    /// takes a connection, so it scrubs exactly one database. After a
+    /// rebalance, an execution's bytes exist in two. The live copy is on the
+    /// target. The sealed copy is on the source, and it stays readable until
+    /// the source shard's own retention collects it. A scrub of only the shard
+    /// the id currently routes to would report a clean erasure. Yet a complete
+    /// copy of the subject's data would sit on another database. The erasure
+    /// exists to prevent exactly that outcome.
+    ///
+    /// **The live residence is erased first, and its result is the answer.**
+    /// It is the only copy whose state can answer the gate questions. A
+    /// non-terminal run must be refused (409), and a legal hold must be
+    /// honoured, *before* anything is destroyed anywhere. A sealed source
+    /// always reads as terminal. A gate on it would let a live run be erased
+    /// through its own stale shadow.
+    ///
+    /// Prior residences are then scrubbed in order and reported individually in
+    /// [`EraseOutcome::prior_residences`]. A source copy that is already
+    /// collected yields `NotFound` there, which is success. Nothing to scrub is
+    /// not a gap. Every other failure propagates: an unscrubbed source copy is a
+    /// compliance failure, not a partial one, so the caller must see it. The
+    /// whole operation is idempotent, so a retry after such a failure is safe.
+    ///
+    /// On a single-shard deployment, and for any execution that has never been
+    /// rebalanced, this is [`erase_workflow_payloads`] plus one pointer read.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`erase_workflow_payloads`] returns. It also returns
+    /// [`HarvestError::ShardUnavailable`] when a shard on the residence chain
+    /// has no pool on this node. Then the erase cannot be shown to be complete,
+    /// so it is not reported as complete.
+    pub async fn erase_workflow_payloads_all_residences(
+        pool: &ShardedDbPool,
+        exec_id: ExecutionId,
+        reason: &str,
+    ) -> HarvestResult<EraseOutcome> {
+        let chain = crate::shard_rebalance::residence_chain(pool, exec_id).await?;
+        // `residence_chain` always yields at least the origin shard.
+        let Some((live, priors)) = chain.split_last() else {
+            return Err(HarvestError::Database(
+                "residence chain resolved to no shard at all".to_string(),
+            ));
+        };
+
+        // The live residence resolves tolerantly. A single-pool deployment
+        // registers one pool under one shard id. The run's row is in it,
+        // whatever its id's shard bits say. Prior residences below keep the
+        // exact form. A sealed source is one specific database, and a fallback
+        // to the default there would scrub the wrong copy.
+        let mut conn = crate::shard_rebalance::conn_for_live_shard(pool, *live).await?;
+        let mut outcome =
+            erase_workflow_payloads_with_pool(&mut conn, exec_id, reason, Some(pool)).await?;
+        drop(conn);
+
+        for shard in priors {
+            // A RETIRED shard is not an unreachable one. `with_shard_forwards`
+            // refuses a forward for a shard that is still readable. So the
+            // declaration is the operator's assertion that the shard is
+            // decommissioned and its database gone. The decommission runbook
+            // requires that before the pool is dropped. A fail-closed answer
+            // would make every run that ever lived on a retired shard
+            // permanently un-erasable, which is worse than no answer. It is
+            // reported, not skipped silently. So the response never implies a
+            // scrub of a copy that this node could not see.
+            if crate::shard::ShardedDbPool::shard_is_retired(*shard) {
+                outcome.retired_residences.push(shard.as_i32());
+                continue;
+            }
+            let mut conn = crate::shard_rebalance::conn_for_shard(pool, *shard).await?;
+            match erase_workflow_payloads_with_pool(&mut conn, exec_id, reason, Some(pool)).await {
+                Ok(prior) => outcome.prior_residences.push(ErasedResidence {
+                    shard_id: shard.as_i32(),
+                    outcome: prior,
+                }),
+                // The sealed copy can legitimately be gone already. Retention on
+                // the source shard collects it on its own schedule. A collected
+                // copy holds nothing left to erase.
+                Err(HarvestError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Scrub the payload of a matching `harvest_execution_summaries` row
+    /// (issue #752, AC6).
+    ///
+    /// Tombstones `result` and `search_attrs`, leaving `error` intact
+    /// (consistent with the #495 stance of retaining operational error text).
+    /// Returns `true` when a summary row existed and was scrubbed, `false` when
+    /// none exists. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`HarvestError::Database`] on any persistence failure.
+    pub async fn erase_execution_summary(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        let tombstone = erasure_tombstone();
+        let updated = diesel::update(harvest_execution_summaries::table.find(exec_id.as_uuid()))
+            .set((
+                harvest_execution_summaries::result.eq(Some(&tombstone)),
+                harvest_execution_summaries::search_attrs.eq(Some(&tombstone)),
+            ))
+            .execute(conn)
+            .await
+            .map_err(database_error)?;
+        Ok(updated > 0)
+    }
+
+    /// A boxed future yielding an optional erase outcome (a summary-only node
+    /// that turns out to reference nothing yields `None`).
+    type OptEraseFuture<'a> =
+        Pin<Box<dyn Future<Output = HarvestResult<Option<EraseOutcome>>> + Send + 'a>>;
+
+    /// Erase one CHILD execution (row present, terminal, not held) and cascade.
+    ///
+    /// Scrubs the child's events/row/signals/deliveries/DLQ and its own summary
+    /// (if any), then recurses into its children. Boxed to satisfy the async
+    /// recursion requirement.
+    fn erase_child_execution_node<'a>(
+        conn: &'a mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        now: Timestamp,
+        visited: &'a mut HashSet<Uuid>,
+        pool: Option<&'a ShardedDbPool>,
+    ) -> EraseFuture<'a> {
+        Box::pin(async move {
+            let mut outcome = scrub_execution_node(conn, exec_id, now, visited, pool).await?;
+            outcome.summary_scrubbed = erase_execution_summary(conn, exec_id).await?;
+            Ok(outcome)
+        })
+    }
+
+    /// Erase a summary-ONLY node (issue #752, AC6): the execution row is gone
+    /// (retention-collected), only a `harvest_execution_summaries` row remains.
+    ///
+    /// Tombstones the summary's `result`/`search_attrs` and recurses into its
+    /// children via the same two-source lookup (a summarized child may itself
+    /// have summarized grandchildren, linked by `parent_id`). Returns `None`
+    /// only when nothing at all is found for `exec_id`: no summary, children,
+    /// skips, or failures. So a truly-unknown top-level id still 404s.
+    fn erase_summary_only_node<'a>(
+        conn: &'a mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        now: Timestamp,
+        visited: &'a mut HashSet<Uuid>,
+        pool: Option<&'a ShardedDbPool>,
+    ) -> OptEraseFuture<'a> {
+        Box::pin(async move {
+            // Issue #3047: each erasure hook reads the history before the
+            // tombstone. A copy that a hook cannot delete is a failure.
+            let hooked = hook_failures(conn, exec_id).await?;
+            let summary_scrubbed = erase_execution_summary(conn, exec_id).await?;
+
+            // Issue #958: on the opt-in partitioned layout, the execution row's
+            // deletion no longer cascades into `harvest_events`. So the full
+            // PII-bearing `event_data` of a retention-collected (or summarized,
+            // #752) execution can stay there as orphan rows. They stay until the
+            // partition sweeper reclaims the whole cohort. A legal hold or a
+            // long-running sibling can defer that indefinitely.
+            //
+            // Without this, a data-subject erasure request for such an
+            // execution returned 200 with `events_scrubbed: 0` and "summary
+            // scrubbed". The plaintext survived in the event log. That broke
+            // the #495 tombstoning contract exactly where #752 promised it
+            // still held. `scrub_events` already works on orphans, because it
+            // filters on `workflow_exec_id` alone. So it only had to be called.
+            let (events_scrubbed, fields_tombstoned) = scrub_events(conn, exec_id).await?;
+            // The live execution row is gone. But retention deliberately leaves
+            // non-DELIVERED completion deliveries and CALLBACK DLQ rows behind,
+            // both keyed on `workflow_exec_id`. Each holds a frozen copy of the
+            // workflow's own result/error PII. Scrub them here too (issue
+            // #752). Else a summarized run returns 200 while retryable /
+            // redrivable PII survives.
+            let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
+                scrub_payload_copies(conn, exec_id).await?;
+            // Issue #3075: a live key is data to erase, even with no row
+            // left. Retention deletes the key with the run, so a key here
+            // is rare. The run row is gone, so no later attempt can add a
+            // key. So this path leaves no marker: no retention pass would
+            // ever delete one.
+            let key_destroyed = drop_write_ledger_keys(conn, exec_id).await?;
+            let (children, skipped_children, mut failures) =
+                cascade_children(conn, exec_id, now, visited, pool).await?;
+            failures.splice(0..0, hooked);
+            if !summary_scrubbed
+                && !key_destroyed
+                && completion_deliveries_scrubbed == 0
+                && dead_letters_scrubbed == 0
+                && children.is_empty()
+                && skipped_children.is_empty()
+                && failures.is_empty()
+                && events_scrubbed == 0
+            {
+                return Ok(None);
+            }
+            Ok(Some(EraseOutcome {
+                execution_id: exec_id.to_string(),
+                events_scrubbed,
+                fields_tombstoned,
+                execution_row_scrubbed: false,
+                summary_scrubbed,
+                signals_scrubbed: 0,
+                // A summary-only node has no live execution row, but its log
+                // rows cascade-deleted with it, so there is nothing to remove.
+                logs_deleted: 0,
+                stream_chunks_deleted: 0,
+                // The ledger rows cascade-deleted with the execution row.
+                ledger_rows_deleted: 0,
+                // The cascade from the execution row removed its projection
+                // row (issue #2259).
+                entity_states_scrubbed: 0,
+                completion_deliveries_scrubbed,
+                dead_letters_scrubbed,
+                children,
+                skipped_children,
+                failures,
+                prior_residences: Vec::new(),
+                retired_residences: Vec::new(),
+            }))
+        })
+    }
+
+    /// Scrub event rows for one execution; return `(events_scrubbed, fields_tombstoned)`.
+    async fn scrub_events(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<(usize, usize)> {
+        let raw_events = harvest_events::table
+            .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
+            .select((harvest_events::id, harvest_events::event_data))
+            .load::<(i64, serde_json::Value)>(conn)
+            .await
+            .map_err(database_error)?;
+
+        let mut events_scrubbed = 0usize;
+        let mut fields_tombstoned = 0usize;
+        // The append-only guard trigger rejects an `event_data` rewrite
+        // without this sanction (issue #1817). Every caller runs inside the
+        // erase transaction, so the setting reaches each UPDATE below.
+        crate::append_only::sanction(conn, crate::append_only::EventRewrite::Erase).await?;
+        for (row_id, mut event_data) in raw_events {
+            let count = tombstone_payload_fields(&mut event_data);
+            if count > 0 {
+                // Keyed on `workflow_exec_id` as well as the row id.
+                //
+                // This does NOT prune partitions. The partition key is
+                // `cohort`, the row's append instant. So an execution's history
+                // genuinely spans partitions, and no predicate on
+                // `workflow_exec_id` can narrow the set. It does buy a usable
+                // index. On the partitioned layout, a bare `id` predicate has no
+                // index at all, because the primary key is `(id, cohort)`. Then
+                // every partition would be sequentially scanned per row.
+                // `(workflow_exec_id, id)` matches
+                // `idx_harvest_events_history_page` in each of them.
+                //
+                // The predicate is strictly narrower than `find(row_id)`. The
+                // rows were just selected FOR this execution, and `id` is
+                // globally unique from a single sequence. So the unpartitioned
+                // layout behaves identically.
+                diesel::update(
+                    harvest_events::table
+                        .filter(harvest_events::id.eq(row_id))
+                        .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid())),
+                )
+                .set(harvest_events::event_data.eq(event_data))
+                .execute(conn)
+                .await
+                .map_err(database_error)?;
+                events_scrubbed += 1;
+                fields_tombstoned += count;
+            }
+        }
+        crate::append_only::revoke(conn).await?;
+        Ok((events_scrubbed, fields_tombstoned))
+    }
+
+    /// Collect child execution ids from BOTH the live-execution table and the
+    /// summary table (issue #752), deduped and in a stable order.
+    ///
+    /// A terminal child is independently retention-eligible. So when a parent
+    /// is erased, a child may exist as a live row, as a summary-only row, or
+    /// (transiently) neither. The union of both sources lets the erase cascade
+    /// reach a child that is already demoted into a summary, with its own
+    /// execution row collected.
+    async fn collect_child_ids(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Vec<Uuid>> {
+        let exec_children = harvest_workflow_executions::table
+            .filter(harvest_workflow_executions::parent_id.eq(Some(exec_id.as_uuid())))
+            .select(harvest_workflow_executions::id)
+            .load::<Uuid>(conn)
+            .await
+            .map_err(database_error)?;
+        let summary_children = harvest_execution_summaries::table
+            .filter(harvest_execution_summaries::parent_id.eq(Some(exec_id.as_uuid())))
+            .select(harvest_execution_summaries::execution_id)
+            .load::<Uuid>(conn)
+            .await
+            .map_err(database_error)?;
+
+        let mut seen: HashSet<Uuid> = HashSet::new();
+        let mut ids = Vec::with_capacity(exec_children.len() + summary_children.len());
+        for id in exec_children.into_iter().chain(summary_children) {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Children placed on another shard (issue #956), read from the outbox
+    /// pointer on `exec_id`'s OWN shard (issue #1263 item 10).
+    ///
+    /// Neither of [`collect_child_ids`]'s two sources can ever hold a
+    /// cross-shard child's id: that child's row lives entirely on its target
+    /// shard, never on the parent's. `harvest_cross_shard_children` is the
+    /// only pointer to it that this shard has.
+    ///
+    /// Returns `(child_exec_id, target_shard, status)` triples so the caller
+    /// can route each to its own database. See
+    /// [`erase_workflow_payloads_with_pool`]'s scope-boundary note for the
+    /// one case this cannot see: a child whose outbox row has already been
+    /// retired.
+    async fn collect_cross_shard_child_ids(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Vec<(Uuid, i32, String)>> {
+        harvest_cross_shard_children::table
+            .filter(harvest_cross_shard_children::parent_exec_id.eq(exec_id.as_uuid()))
+            .select((
+                harvest_cross_shard_children::child_exec_id,
+                harvest_cross_shard_children::target_shard,
+                harvest_cross_shard_children::status,
+            ))
+            .load::<(Uuid, i32, String)>(conn)
+            .await
+            .map_err(database_error)
+    }
+
+    /// Tombstone the payload-bearing fields inside a cross-shard child's own
+    /// outbox `child_spec` copy (issue #1263 item 10 follow-up).
+    ///
+    /// `child_spec` carries the child's `input` un-encoded — never through
+    /// [`crate::payload_codec::PayloadCodecs`] — plus its `context_headers`.
+    /// This row lives on the PARENT's own shard. It is a second, fully
+    /// reachable copy of the child's PII. The target-shard scrub never
+    /// touches it.
+    ///
+    /// Only called once the target-shard gate has confirmed the child was
+    /// ACTUALLY erased. Not merely on `status = STARTED` (issue #1263 item
+    /// 10 follow-up). A `STARTED` child still running, or under an active
+    /// legal hold, is correctly preserved by that gate. Scrubbing its
+    /// outbox copy regardless would destroy PII for a child this call must
+    /// report as preserved, not erased. A `PENDING_START` row must NOT be
+    /// touched either way: the relay still needs that exact input to
+    /// create the child. See [`cascade_children`].
+    ///
+    /// Best-effort on a concurrent retire. If the row is gone by the time
+    /// this runs, there is nothing left to scrub. The caller's own remote
+    /// lookup independently reports whatever that implies.
+    async fn scrub_cross_shard_child_spec(
+        conn: &mut AsyncPgConnection,
+        child_exec_id: Uuid,
+    ) -> HarvestResult<()> {
+        let Some(mut spec_json): Option<serde_json::Value> = harvest_cross_shard_children::table
+            .find(child_exec_id)
+            .select(harvest_cross_shard_children::child_spec)
+            .first(conn)
+            .await
+            .optional()
+            .map_err(database_error)?
+        else {
+            return Ok(());
+        };
+        if crate::payload_codec::is_codec_envelope(&spec_json) {
+            // An encoded spec is one opaque cell. Erasure needs no key, so it
+            // replaces the whole cell (issue #2043).
+            spec_json = erasure_tombstone();
+        } else if let Some(obj) = spec_json.as_object_mut() {
+            if let Some(input) = obj.get_mut("input")
+                && !is_tombstone(input)
+            {
+                *input = erasure_tombstone();
+            }
+            obj.insert("context_headers".to_string(), serde_json::Value::Null);
+        }
+        diesel::update(harvest_cross_shard_children::table.find(child_exec_id))
+            .set(harvest_cross_shard_children::child_spec.eq(spec_json))
+            .execute(conn)
+            .await
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    /// Resolve ONE child, already known to live on `conn`, into exactly one of
+    /// erased / skipped / failed.
+    ///
+    /// Shared by [`cascade_children`]'s same-shard and cross-shard branches
+    /// (issue #1263 item 10). A child found live-and-terminal,
+    /// live-and-held, live-and-non-terminal, or summary-only is resolved
+    /// identically either way. It does not matter whether `conn` is the
+    /// parent's own connection, or a freshly checked-out one for the
+    /// child's target shard.
+    ///
+    /// Never propagates a `HarvestResult` error itself. Every failure
+    /// becomes an [`EraseFailure`] entry instead, so one child's database
+    /// error never stops the check on any other child.
+    async fn erase_one_child(
+        conn: &mut AsyncPgConnection,
+        child_exec_id: ExecutionId,
+        now: Timestamp,
+        visited: &mut HashSet<Uuid>,
+        pool: Option<&ShardedDbPool>,
+    ) -> (
+        Option<EraseOutcome>,
+        Option<SkippedChild>,
+        Option<EraseFailure>,
+    ) {
+        // Re-read state + hold under a FOR UPDATE row lock (issue #747). The
+        // parent's erase tx only locks the parent. A hold placed directly on
+        // this child after the unlocked list read above must still be caught.
+        // The lock here serializes against `set_legal_hold`.
+        match load_erase_gate_row(conn, child_exec_id).await {
+            Ok(gate) => {
+                // A child that is not terminal is a skip. A held child is a
+                // deliberate SKIP, not a failure (issue #747). Its events stay
+                // intact while the parent and other children erase normally.
+                if let Some(skip) = gate.child_skip(&child_exec_id, now) {
+                    return (None, Some(skip), None);
+                }
+                match erase_child_execution_node(conn, child_exec_id, now, visited, pool).await {
+                    Ok(outcome) => (Some(outcome), None, None),
+                    Err(e) => (
+                        None,
+                        None,
+                        Some(EraseFailure {
+                            execution_id: child_exec_id.to_string(),
+                            reason: e.to_string(),
+                        }),
+                    ),
+                }
+            }
+            // No execution row: a summary-only child (issue #752, AC6). Same
+            // treatment whether it is same-shard or cross-shard. A
+            // cross-shard child's summary row, if any, is on ITS OWN
+            // target shard — exactly where `conn` already is.
+            Err(HarvestError::NotFound(_)) => {
+                match erase_summary_only_node(conn, child_exec_id, now, visited, pool).await {
+                    // `None` = the summary vanished between the listing read
+                    // and here (a concurrent GC race): nothing to do.
+                    Ok(None) => (None, None, None),
+                    Ok(Some(outcome)) => (Some(outcome), None, None),
+                    Err(e) => (
+                        None,
+                        None,
+                        Some(EraseFailure {
+                            execution_id: child_exec_id.to_string(),
+                            reason: e.to_string(),
+                        }),
+                    ),
+                }
+            }
+            Err(e) => (
+                None,
+                None,
+                Some(EraseFailure {
+                    execution_id: child_exec_id.to_string(),
+                    reason: e.to_string(),
+                }),
+            ),
+        }
+    }
+
+    /// Cascade erasure to child executions, child summaries, AND cross-shard
+    /// children; return (children, skipped, failures).
+    ///
+    /// Long by construction. The cross-shard branch alone must gate
+    /// outbox scrubbing on erase eligibility, detect pool aliasing, bound
+    /// its own checkout, and branch on outbox status. Splitting it into
+    /// smaller helpers would scatter one decision across several
+    /// functions a reader would have to reassemble.
+    ///
+    /// For each SAME-shard child id (from either of [`collect_child_ids`]'s
+    /// two sources, deduped): a live terminal, non-held execution row is
+    /// scrubbed and recursed. A non-terminal or held row is skipped. A child
+    /// with no execution row is a summary-only node, whose summary (and any
+    /// summarized grandchildren) is scrubbed recursively.
+    ///
+    /// Each CROSS-SHARD child (issue #1263 item 10) is routed to its own
+    /// target shard via `pool` and resolved by the identical
+    /// [`erase_one_child`] logic there. A target this call cannot reach —
+    /// no `pool`, an unreachable shard, or a genuine failure mid-erase —
+    /// is reported as an [`EraseFailure`]. Never silently dropped: an erase
+    /// must not claim success over PII it could not verify was scrubbed.
+    #[allow(clippy::too_many_lines)]
+    async fn cascade_children(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        now: Timestamp,
+        visited: &mut HashSet<Uuid>,
+        pool: Option<&ShardedDbPool>,
+    ) -> HarvestResult<(Vec<EraseOutcome>, Vec<SkippedChild>, Vec<EraseFailure>)> {
+        let mut children = Vec::new();
+        let mut skipped_children = Vec::new();
+        let mut failures = Vec::new();
+        // Rows this call itself confirmed erased, tracked separately from
+        // `visited` (issue #1263 item 10 follow-up). Pool aliasing (issue
+        // #1146) can put a cross-shard child's execution row in the SAME
+        // physical database as this parent. The loop below can then see it
+        // through `parent_id`, before the cross-shard loop ever runs.
+        // The cross-shard loop still needs to know whether that first
+        // sighting erased the row, not merely that it saw the id. That is
+        // what decides whether to scrub the outbox's own `child_spec` copy.
+        let mut erased_ids: HashSet<Uuid> = HashSet::new();
+
+        for child_uuid in collect_child_ids(conn, exec_id).await? {
+            // Guard against diamonds / pathological parent_id cycles.
+            if !visited.insert(child_uuid) {
+                continue;
+            }
+            let child_exec_id = ExecutionId::from_uuid(child_uuid);
+            let (erased, skipped, failed) =
+                erase_one_child(conn, child_exec_id, now, visited, pool).await;
+            if erased.is_some() {
+                erased_ids.insert(child_uuid);
+            }
+            children.extend(erased);
+            skipped_children.extend(skipped);
+            failures.extend(failed);
+        }
+
+        for (child_uuid, target_shard, status) in
+            collect_cross_shard_child_ids(conn, exec_id).await?
+        {
+            if !visited.insert(child_uuid) {
+                // The same-shard loop above already resolved this exact row
+                // (pool aliasing put it in both places). Do not erase it a
+                // second time. Still scrub its outbox `child_spec` copy if
+                // that first pass actually erased it. This loop is the only
+                // place that touches the outbox row at all.
+                if erased_ids.contains(&child_uuid)
+                    && let Err(e) = scrub_cross_shard_child_spec(conn, child_uuid).await
+                {
+                    failures.push(EraseFailure {
+                        execution_id: ExecutionId::from_uuid(child_uuid).to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                continue;
+            }
+            let child_exec_id = ExecutionId::from_uuid(child_uuid);
+            let Some(pool) = pool else {
+                failures.push(EraseFailure {
+                    execution_id: child_exec_id.to_string(),
+                    reason: format!(
+                        "child is on shard {target_shard}; this erase call was given no \
+                         ShardedDbPool to reach it, so it could not be scrubbed — retry \
+                         through erase_workflow_payloads_with_pool or \
+                         erase_workflow_payloads_all_residences"
+                    ),
+                });
+                continue;
+            };
+            // Bounded, not a bare `pool.get().await` (issue #1263 item 10
+            // follow-up). The caller's own parent-shard connection stays
+            // checked out for the whole recursive descent below. For the
+            // top-level call, it is also inside an open transaction.
+            // Picture shard A's child on B, with its own child back on A.
+            // Once a pool is small or busy, that reciprocal chain can
+            // deadlock right here. This is the same class of bug
+            // `worker::shard_acquire_bound` (issue #961) exists to convert
+            // from a permanent hang into a reportable failure.
+            // A small deployment can map two logical shards onto the SAME
+            // physical pool (issue #1146's aliasing). A second connection
+            // checkout from a pool this call already holds one from can
+            // starve a `max_size = 1` pool outright. The bound above only
+            // turns that into a reportable failure, five seconds later, on
+            // every retry. Detecting the alias and reusing `conn` directly
+            // avoids the wait entirely: it is
+            // already connected to the exact same database.
+            let aliased = pool
+                .exact_pool_for_execution(exec_id)
+                .zip(pool.exact_pool_for(ShardId::new(target_shard)))
+                .is_some_and(|(parent_pool, target_pool)| {
+                    crate::external_target_location::same_underlying_pool(parent_pool, target_pool)
+                });
+            let outcome = if aliased {
+                Ok(erase_one_child(conn, child_exec_id, now, visited, Some(pool)).await)
+            } else {
+                let checkout = tokio::time::timeout(
+                    crate::worker::MIN_SHARD_ACQUIRE_BOUND,
+                    crate::shard_rebalance::conn_for_shard(pool, ShardId::new(target_shard)),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(HarvestError::ShardUnavailable {
+                        shard_id: target_shard,
+                        reason: format!(
+                            "pool checkout did not complete within {:?}",
+                            crate::worker::MIN_SHARD_ACQUIRE_BOUND
+                        ),
+                    })
+                });
+                match checkout {
+                    Ok(mut target_conn) => {
+                        Box::pin(target_conn.transaction::<_, HarvestError, _>(
+                            async |target_conn| {
+                                Ok(erase_one_child(
+                                    target_conn,
+                                    child_exec_id,
+                                    now,
+                                    visited,
+                                    Some(pool),
+                                )
+                                .await)
+                            },
+                        ))
+                        .await
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match outcome {
+                // Nothing at all on the target shard. What this means
+                // depends on `status` (issue #1263 item 10 follow-up).
+                //
+                // `PENDING_START`: the relay has not created the child yet
+                // (Finding B). The outbox row is still live, so this is not
+                // the retired-pointer case
+                // [`erase_workflow_payloads_with_pool`]'s scope-boundary
+                // note describes. Report it as outstanding rather than
+                // silently passing over it as a clean success.
+                //
+                // `STARTED`: creation already committed. Absence now means
+                // the target shard's own retention already purged the
+                // execution and its summary. Most often that is because
+                // terminal delivery to the parent ran later than that
+                // horizon. Retrying can never make the row reappear, so
+                // this is NOT the `PENDING_START` case above. Scrub the
+                // outbox's own
+                // surviving `child_spec` copy, the one thing still
+                // reachable, and stop: there is nothing left to wait for.
+                Ok((None, None, None)) => {
+                    if status == crate::shard::CrossShardChildStatus::Started.as_db_str() {
+                        if let Err(e) = scrub_cross_shard_child_spec(conn, child_uuid).await {
+                            failures.push(EraseFailure {
+                                execution_id: child_exec_id.to_string(),
+                                reason: e.to_string(),
+                            });
+                        }
+                    } else {
+                        skipped_children.push(SkippedChild {
+                            execution_id: child_exec_id.to_string(),
+                            state: status,
+                            reason: Some(
+                                "cross-shard child not yet visible on its target shard; retry \
+                                 this erasure once the relay creates it"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
+                Ok((erased, skipped, failed)) => {
+                    // The outbox's own `child_spec` copy of the child's
+                    // `input` is a second, always-locally-reachable PII
+                    // residence (Finding A). Scrub it only once
+                    // `erase_one_child` on the target shard confirms this
+                    // child was ACTUALLY erased. Not merely `STARTED`
+                    // (issue #1263 item 10 follow-up). A `STARTED` child
+                    // still running, or under an active legal hold, is
+                    // correctly preserved on its own shard by that same
+                    // gate. Scrubbing the outbox copy regardless would
+                    // destroy PII for a child this erase just reported as
+                    // skipped, not erased.
+                    if erased.is_some()
+                        && let Err(e) = scrub_cross_shard_child_spec(conn, child_uuid).await
+                    {
+                        failures.push(EraseFailure {
+                            execution_id: child_exec_id.to_string(),
+                            reason: e.to_string(),
+                        });
+                    }
+                    children.extend(erased);
+                    skipped_children.extend(skipped);
+                    failures.extend(failed);
+                }
+                Err(e) => failures.push(EraseFailure {
+                    execution_id: child_exec_id.to_string(),
+                    reason: e.to_string(),
+                }),
+            }
+        }
+
+        Ok((children, skipped_children, failures))
+    }
+
+    /// Load the execution's `state` and legal-hold columns for the erase gates,
+    /// acquiring a `FOR UPDATE` row lock.
+    ///
+    /// The lock is taken for BOTH the top-level execution and each cascaded
+    /// child (issue #747). The outer transaction only locks the parent row. A
+    /// hold placed directly on a child between an unlocked read and its scrub
+    /// could otherwise be missed. The row lock here serializes the gate
+    /// against `set_legal_hold`. A re-entrant lock on a row already locked
+    /// by the same transaction is a no-op in Postgres.
+    async fn load_erase_gate_row(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<EraseGate> {
+        harvest_workflow_executions::table
+            .find(exec_id.as_uuid())
+            .select((
+                harvest_workflow_executions::state,
+                harvest_workflow_executions_ext::legal_hold_set_at,
+                harvest_workflow_executions::legal_hold_until,
+                harvest_workflow_executions_ext::legal_hold_reason,
+            ))
+            .for_update()
+            .first::<(
+                String,
+                Option<crate::time::sql::SqlTimestamp>,
+                Option<crate::time::sql::SqlTimestamp>,
+                Option<String>,
+            )>(conn)
+            .await
+            .optional()
+            .map_err(database_error)?
+            .map(|(state, set_at, until, reason)| EraseGate {
+                state,
+                legal_hold_set_at: set_at.map(crate::time::sql::SqlTimestamp::to_jiff),
+                legal_hold_until: until.map(crate::time::sql::SqlTimestamp::to_jiff),
+                legal_hold_reason: reason,
+            })
+            .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))
+    }
+
+    /// Scrub the frozen payload copies of one execution, keyed only on
+    /// `workflow_exec_id`, and return `(deliveries_scrubbed, dead_letters_scrubbed)`.
+    ///
+    /// The execution-exists path (`scrub_execution_node`) and the summary-only
+    /// path (`erase_summary_only_node`) share it. So a summarized execution
+    /// whose live row is already gone still has its lingering callback PII
+    /// erased (issue #752). Two independent copies of the workflow's own
+    /// `result`/`error` can survive after retention:
+    ///
+    /// * `harvest_completion_deliveries.payload`, the frozen
+    ///   `CompletionEnvelope` (issue #605 / PR #921). Retention leaves
+    ///   non-`DELIVERED` deliveries in place. A still-`PENDING`/`INFLIGHT`/
+    ///   `FAILED` delivery could still be `POST`ed to the external receiver, or
+    ///   redriven by an operator, after the erase. Only `payload` is
+    ///   tombstoned. `state`/`attempt`/`next_attempt_at`/`last_status` are
+    ///   untouched, so delivery scheduling is unaffected. A pending delivery
+    ///   simply posts the tombstone marker, not the real data.
+    /// * `harvest_dead_letters.input` of every `task_type`. A `CALLBACK` row
+    ///   is a second, independent copy that the callback-delivery scanner
+    ///   writes on retry exhaustion (issue #921). A workflow or activity row
+    ///   copies the input of a task that failed for good. A history cap
+    ///   writes one when it fails the run. Only `input` is tombstoned. The
+    ///   error text, the attempts and the triage tags stay, as the delivery
+    ///   scheduling does.
+    async fn scrub_payload_copies(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<(usize, usize)> {
+        let tombstone = erasure_tombstone();
+        let completion_deliveries_scrubbed = diesel::update(
+            harvest_completion_deliveries::table
+                .filter(harvest_completion_deliveries::workflow_exec_id.eq(exec_id.as_uuid())),
+        )
+        .set(harvest_completion_deliveries::payload.eq(&tombstone))
+        .execute(conn)
+        .await
+        .map_err(database_error)?;
+
+        let dead_letters_scrubbed = diesel::update(
+            harvest_dead_letters::table
+                .filter(harvest_dead_letters::workflow_exec_id.eq(Some(exec_id.as_uuid()))),
+        )
+        .set(harvest_dead_letters::input.eq(&tombstone))
+        .execute(conn)
+        .await
+        .map_err(database_error)?;
+
+        Ok((completion_deliveries_scrubbed, dead_letters_scrubbed))
+    }
+
+    /// Tombstone the input, the heartbeat checkpoint and the output of each
+    /// task row of `exec_id`. Returns the number of rows that changed.
+    ///
+    /// A task row keeps the three columns after the run ends. An activity
+    /// task holds the activity result in `output`. The workflow task holds a
+    /// copy of the run output there. The terminal-task sweep deletes the row
+    /// later, and never when that sweep is off. So the erasure tombstones the
+    /// three columns in its own transaction. A NULL checkpoint or output stays
+    /// NULL. The error text of the task stays, as it does on the execution
+    /// row.
+    ///
+    /// A stored-result reference in `output` takes the tombstone too, as the
+    /// execution output does. The run is terminal, so no reader follows it.
+    ///
+    /// The last filter skips a row that holds the tombstone already. So a
+    /// second erasure writes no row. The keyed index of `workflow_exec_id`
+    /// serves the update, and the run is terminal, so no claim waits on it.
+    async fn scrub_task_rows(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<usize> {
+        diesel::sql_query(
+            "UPDATE harvest_task_queue \
+             SET input = $2, \
+                 heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE $2 END, \
+                 output = CASE WHEN output IS NULL THEN NULL ELSE $2 END \
+             WHERE workflow_exec_id = $1 \
+               AND (input IS DISTINCT FROM $2 \
+                    OR (heartbeat_details IS NOT NULL AND heartbeat_details IS DISTINCT FROM $2) \
+                    OR (output IS NOT NULL AND output IS DISTINCT FROM $2))",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Jsonb, _>(erasure_tombstone())
+        .execute(conn)
+        .await
+        .map_err(database_error)
+    }
+
+    /// Destroy the write ledger digest key of the node `exec_id` (issue
+    /// #3075). Returns `true` when a live key was deleted.
+    ///
+    /// Each ledger digest is an HMAC under this key (R29). With the key
+    /// gone, nobody can test a guess against an old digest. A marker with no
+    /// key material stays, so a later attempt adds no fresh key.
+    ///
+    /// No ledger row changes. A delivered record cannot be recalled, and the
+    /// keyed chain shows a changed row as a break. So the chain still
+    /// verifies after the erasure. A run with no key gets the marker too.
+    /// Erasure has no ledger config, so it cannot tell whether the run
+    /// opted in.
+    async fn destroy_write_ledger_key(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        Ok(crate::write_ledger::pg::destroy_key(conn, exec_id).await?)
+    }
+
+    /// Delete every write ledger key row of `exec_id`, whose run row is
+    /// gone, and leave no marker (issue #3075).
+    ///
+    /// Returns `true` when a live key was deleted.
+    async fn drop_write_ledger_keys(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<bool> {
+        Ok(crate::write_ledger::pg::delete_keys_of_run(conn, exec_id).await?)
+    }
+
+    /// The failures of each erasure hook on the node `exec_id`, as erase
+    /// failures of that node (issue #3047).
+    async fn hook_failures(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Vec<EraseFailure>> {
+        let reasons = super::hook::run_hooks(conn, exec_id).await?;
+        Ok(reasons
+            .into_iter()
+            .map(|reason| EraseFailure {
+                execution_id: exec_id.to_string(),
+                reason,
+            })
+            .collect())
+    }
+
+    /// Scrub a single execution node's own data (events, row columns, signals,
+    /// task rows, completion deliveries, dead letters) and cascade to
+    /// its children. Does NOT check the terminal/hold gate — the caller
+    /// (`erase_top_level` for the top node, `cascade_children` for a child) has
+    /// already gated. `summary_scrubbed` is left `false`; the caller sets it.
+    async fn scrub_execution_node(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        now: Timestamp,
+        visited: &mut HashSet<Uuid>,
+        pool: Option<&ShardedDbPool>,
+    ) -> HarvestResult<EraseOutcome> {
+        // Issue #3047: each erasure hook reads the history before the
+        // tombstone. A copy that a hook cannot delete is a failure.
+        let hooked = hook_failures(conn, exec_id).await?;
+        // ── Scrub events, execution row, signals ──────────────────────────────
+        let (events_scrubbed, fields_tombstoned) = scrub_events(conn, exec_id).await?;
+        let tombstone = erasure_tombstone();
+        diesel::update(harvest_workflow_executions::table.find(exec_id.as_uuid()))
+            .set((
+                harvest_workflow_executions::input.eq(&tombstone),
+                harvest_workflow_executions::output.eq(Some(&tombstone)),
+                SetExt(harvest_workflow_executions_ext::memo.eq(Some(&tombstone))),
+                harvest_workflow_executions::search_attrs.eq(Some(&tombstone)),
+                SetExt(
+                    harvest_workflow_executions_ext::context_headers.eq(None::<serde_json::Value>),
+                ),
+            ))
+            .execute(conn)
+            .await
+            .map_err(database_error)?;
+        let signals_scrubbed = diesel::update(
+            harvest_signals::table.filter(harvest_signals::workflow_exec_id.eq(exec_id.as_uuid())),
+        )
+        .set(harvest_signals::payload.eq(&tombstone))
+        .execute(conn)
+        .await
+        .map_err(database_error)?;
+        scrub_task_rows(conn, exec_id).await?;
+        // Issue #2258: send the owner of the run an evict wake after the
+        // commit. Its disk cache then purges any copy that a missed purge left.
+        crate::notify::notify_owner(conn, exec_id.as_uuid(), true).await?;
+
+        // Durable per-execution workflow logs (issue #790). Author-emitted log
+        // messages are free-form text that can carry personal data, so a
+        // payload erasure must remove them too.
+        let logs_deleted = crate::store::delete_workflow_logs(conn, exec_id).await?;
+        // Durable stream chunks (issue #1974) are author output too.
+        let stream_chunks_deleted = crate::store::delete_stream_chunks(conn, exec_id).await?;
+        // The cost ledger (issue #1996) names the run and its models
+        // (issue #2267).
+        let ledger_rows_deleted = crate::store::delete_llm_ledger(conn, exec_id).await?;
+        // Issue #3075: destroy the write ledger digest key of the run.
+        destroy_write_ledger_key(conn, exec_id).await?;
+        // The entity state projection (issue #2259) copies the snapshot
+        // payloads of this run.
+        let entity_states_scrubbed =
+            crate::entity_state::erase_for_execution(conn, exec_id).await?;
+
+        // Completion-callback PII and dead letters, keyed only on
+        // `workflow_exec_id`. So it applies whether or not a live execution row
+        // exists (issue #752). The summary-only path must scrub these too.
+        // Retention deliberately leaves non-DELIVERED deliveries and CALLBACK
+        // DLQ rows behind.
+        let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
+            scrub_payload_copies(conn, exec_id).await?;
+
+        // ── Cascade to child executions, child summaries, AND cross-shard children ──
+        let (children, skipped_children, mut failures) =
+            cascade_children(conn, exec_id, now, visited, pool).await?;
+        failures.splice(0..0, hooked);
+
+        Ok(EraseOutcome {
+            execution_id: exec_id.to_string(),
+            events_scrubbed,
+            fields_tombstoned,
+            execution_row_scrubbed: true,
+            // Set by the caller (`erase_workflow_payloads`) after this returns,
+            // which scrubs the matching summary in the same transaction.
+            summary_scrubbed: false,
+            signals_scrubbed,
+            logs_deleted,
+            stream_chunks_deleted,
+            ledger_rows_deleted,
+            entity_states_scrubbed,
+            completion_deliveries_scrubbed,
+            dead_letters_scrubbed,
+            children,
+            skipped_children,
+            failures,
+            prior_residences: Vec::new(),
+            retired_residences: Vec::new(),
+        })
+    }
+}
+
+#[cfg(feature = "db")]
+pub use db::{
+    erase_execution_summary, erase_workflow_payloads, erase_workflow_payloads_all_residences,
+    erase_workflow_payloads_with_pool,
+};
+
+// ── Unit tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn sql_literal_list_quotes_each_state_in_order() {
+        assert_eq!(sql_literal_list(&["A", "B"]), "'A', 'B'");
+        assert_eq!(sql_literal_list(&[]), "");
+    }
+
+    #[test]
+    fn render_states_replaces_every_placeholder() {
+        let sql = render_states("x IN ({states}) OR y IN ({states})", &["A", "B"]);
+        assert_eq!(sql, "x IN ('A', 'B') OR y IN ('A', 'B')");
+    }
+
+    #[test]
+    fn states_without_migrated_equal_terminal_states_minus_migrated() {
+        let expected: Vec<&str> = TERMINAL_STATES
+            .iter()
+            .copied()
+            .filter(|state| *state != "MIGRATED")
+            .collect();
+        assert_eq!(
+            TERMINAL_STATES_WITHOUT_MIGRATED, expected,
+            "a new terminal state needs a decision: add it to both lists or document why not"
+        );
+    }
+
+    // ── tombstone_payload_fields ──────────────────────────────────────────────
+
+    #[test]
+    fn tombstones_input_field() {
+        let mut event = json!({
+            "type": "WorkflowStarted",
+            "data": { "input": { "user_id": 42, "email": "alice@example.com" } }
+        });
+        let count = tombstone_payload_fields(&mut event);
+        assert_eq!(count, 1);
+        assert_eq!(event["data"]["input"], erasure_tombstone());
+        // structural fields untouched
+        assert_eq!(event["type"], "WorkflowStarted");
+    }
+
+    #[test]
+    fn tombstones_output_field() {
+        let mut event = json!({
+            "type": "WorkflowCompleted",
+            "data": { "output": { "result": "ok" } }
+        });
+        let count = tombstone_payload_fields(&mut event);
+        assert_eq!(count, 1);
+        assert_eq!(event["data"]["output"], erasure_tombstone());
+    }
+
+    #[test]
+    fn tombstones_signal_payload() {
+        let mut event = json!({
+            "type": "SignalReceived",
+            "data": { "signal_name": "approved", "payload": { "approver": "bob" } }
+        });
+        let count = tombstone_payload_fields(&mut event);
+        assert_eq!(count, 1);
+        assert_eq!(event["data"]["payload"], erasure_tombstone());
+        // non-payload fields left intact
+        assert_eq!(event["data"]["signal_name"], "approved");
+    }
+
+    #[test]
+    fn tombstones_all_payload_fields_present() {
+        let mut event = json!({
+            "type": "ActivityScheduled",
+            "data": {
+                "input": "secret",
+                "output": "result",
+                "payload": "sig",
+                "details": {"key": "val"},
+                "value": 99,
+                "last_completion_result": "prev"
+            }
+        });
+        let count = tombstone_payload_fields(&mut event);
+        assert_eq!(count, 6);
+        for key in PAYLOAD_FIELDS {
+            assert_eq!(
+                event["data"][key],
+                erasure_tombstone(),
+                "field '{key}' not tombstoned"
+            );
+        }
+    }
+
+    #[test]
+    fn idempotent_on_already_erased_event() {
+        let mut event = json!({
+            "type": "WorkflowStarted",
+            "data": { "input": { "_harvest_erased": true } }
+        });
+        let count = tombstone_payload_fields(&mut event);
+        assert_eq!(
+            count, 0,
+            "re-running on an already-erased event must be idempotent"
+        );
+    }
+
+    #[test]
+    fn leaves_events_without_payload_fields_untouched() {
+        let mut event = json!({
+            "type": "TimerStarted",
+            "data": { "timer_id": "t-1", "fires_at": "2026-06-01T00:00:00Z" }
+        });
+        let count = tombstone_payload_fields(&mut event);
+        assert_eq!(count, 0);
+        // The event is entirely unchanged
+        assert_eq!(event["data"]["timer_id"], "t-1");
+    }
+
+    #[test]
+    fn returns_zero_for_event_without_data_key() {
+        let mut event = json!({ "type": "WorkflowStarted" });
+        let count = tombstone_payload_fields(&mut event);
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn tombstone_constant_key_is_correct() {
+        assert_eq!(ERASURE_TOMBSTONE_KEY, "_harvest_erased");
+    }
+
+    #[test]
+    fn erasure_tombstone_shape() {
+        let t = erasure_tombstone();
+        assert!(t.is_object());
+        assert_eq!(t[ERASURE_TOMBSTONE_KEY], true);
+        assert_eq!(t.as_object().unwrap().len(), 1);
+    }
+
+    // ── is_terminal_state ─────────────────────────────────────────────────────
+
+    fn gate(state: &str, reason: Option<&str>, until: Option<jiff::Timestamp>) -> EraseGate {
+        EraseGate {
+            state: state.to_string(),
+            legal_hold_set_at: reason.map(|_| jiff::Timestamp::UNIX_EPOCH),
+            legal_hold_until: until,
+            legal_hold_reason: reason.filter(|r| !r.is_empty()).map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_gate_refuses_a_live_run_then_a_held_run() {
+        let now = jiff::Timestamp::now();
+        assert_eq!(
+            gate("RUNNING", Some("case"), None)
+                .refusal(&"e1", now)
+                .as_deref(),
+            Some(
+                "workflow execution e1 is not in a terminal state (current state: RUNNING); \
+                 payload erasure is only permitted for terminal executions"
+            )
+        );
+        assert_eq!(
+            gate("COMPLETED", Some(""), None)
+                .refusal(&"e1", now)
+                .as_deref(),
+            Some(
+                "workflow execution e1 is under legal hold (reason: no reason recorded); \
+                 payload erasure rejected until the hold is released"
+            )
+        );
+        assert_eq!(gate("COMPLETED", None, None).refusal(&"e1", now), None);
+        let expired = gate("COMPLETED", Some("case"), Some(jiff::Timestamp::UNIX_EPOCH));
+        assert_eq!(expired.refusal(&"e1", now), None);
+    }
+
+    #[test]
+    fn the_gate_skips_a_live_child_and_a_held_child() {
+        let now = jiff::Timestamp::now();
+        let live = gate("RUNNING", None, None).child_skip(&"c1", now).unwrap();
+        assert_eq!((live.state.as_str(), live.reason), ("RUNNING", None));
+        let held = gate("COMPLETED", Some("subpoena"), None)
+            .child_skip(&"c1", now)
+            .unwrap();
+        assert_eq!(held.reason.as_deref(), Some("legal hold (subpoena)"));
+        assert!(
+            gate("COMPLETED", None, None)
+                .child_skip(&"c1", now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn terminal_states_accepted() {
+        for state in &[
+            "COMPLETED",
+            "FAILED",
+            "CANCELLED",
+            "TIMED_OUT",
+            "CONTINUED_AS_NEW",
+            "TERMINATED",
+        ] {
+            assert!(
+                is_terminal_state(state),
+                "expected '{state}' to be terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn non_terminal_states_rejected() {
+        for state in &["RUNNING", "PAUSED", "SUSPENDED", "PENDING", ""] {
+            assert!(
+                !is_terminal_state(state),
+                "expected '{state}' to be non-terminal"
+            );
+        }
+    }
+
+    // ── is_tombstone ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn detects_tombstone_value() {
+        assert!(is_tombstone(&erasure_tombstone()));
+    }
+
+    #[test]
+    fn does_not_treat_other_objects_as_tombstones() {
+        assert!(!is_tombstone(&json!({ "key": "value" })));
+        assert!(!is_tombstone(&json!({ "_harvest_erased": false })));
+        assert!(!is_tombstone(
+            &json!({ "_harvest_erased": true, "extra": 1 })
+        ));
+        assert!(!is_tombstone(&json!("string")));
+        assert!(!is_tombstone(&json!(null)));
+    }
+
+    // ── execution_input_is_erased (issue #612 O(1) row check) ─────────────────
+
+    #[test]
+    fn detects_erased_execution_row_input() {
+        // Production tombstones the row's `input` column to exactly this shape.
+        assert!(execution_input_is_erased(&erasure_tombstone()));
+    }
+
+    #[test]
+    fn does_not_flag_a_clean_execution_row_input() {
+        assert!(!execution_input_is_erased(
+            &json!({ "user_id": 42, "email": "alice@example.com" })
+        ));
+        assert!(!execution_input_is_erased(&json!(null)));
+        assert!(!execution_input_is_erased(&json!("plain string input")));
+        // A nested-but-not-top-level tombstone is NOT an erased row: the row
+        // check keys off the top-level column value only.
+        assert!(!execution_input_is_erased(
+            &json!({ "nested": { "_harvest_erased": true } })
+        ));
+    }
+
+    // ── EraseOutcome serde ────────────────────────────────────────────────────
+
+    #[test]
+    fn erase_outcome_serialises_without_optional_vecs() {
+        let outcome = EraseOutcome {
+            execution_id: "exec-1".into(),
+            events_scrubbed: 5,
+            fields_tombstoned: 7,
+            execution_row_scrubbed: true,
+            summary_scrubbed: false,
+            signals_scrubbed: 2,
+            logs_deleted: 4,
+            stream_chunks_deleted: 6,
+            ledger_rows_deleted: 9,
+            entity_states_scrubbed: 8,
+            completion_deliveries_scrubbed: 3,
+            dead_letters_scrubbed: 1,
+            children: vec![],
+            skipped_children: vec![],
+            failures: vec![],
+            prior_residences: vec![],
+            retired_residences: vec![],
+        };
+        let v = serde_json::to_value(&outcome).unwrap();
+        // empty vecs are omitted
+        assert!(v.get("children").is_none());
+        assert!(v.get("skipped_children").is_none());
+        assert!(v.get("failures").is_none());
+        assert_eq!(v["events_scrubbed"], 5);
+        assert_eq!(v["execution_row_scrubbed"], true);
+        // A false summary_scrubbed is omitted (issue #752).
+        assert!(v.get("summary_scrubbed").is_none());
+        // Durable workflow logs deleted by the erase (issue #790).
+        assert_eq!(v["logs_deleted"], 4);
+        assert_eq!(v["stream_chunks_deleted"], 6);
+        assert_eq!(v["ledger_rows_deleted"], 9);
+        assert_eq!(v["entity_states_scrubbed"], 8);
+    }
+
+    // ── summary scrub value (issue #752) ──────────────────────────────────────
+
+    #[test]
+    fn summary_scrub_uses_the_shared_erasure_tombstone() {
+        // The summary `result`/`search_attrs` are tombstoned with the SAME
+        // canonical tombstone as the execution-row erase, so a downstream
+        // reader detects an erased summary field identically.
+        let t = erasure_tombstone();
+        assert!(execution_input_is_erased(&t));
+    }
+
+    #[test]
+    fn summary_scrubbed_true_serialises() {
+        let outcome = EraseOutcome {
+            execution_id: "exec-2".into(),
+            events_scrubbed: 0,
+            fields_tombstoned: 0,
+            execution_row_scrubbed: false,
+            summary_scrubbed: true,
+            signals_scrubbed: 0,
+            logs_deleted: 0,
+            stream_chunks_deleted: 0,
+            ledger_rows_deleted: 0,
+            entity_states_scrubbed: 0,
+            completion_deliveries_scrubbed: 0,
+            dead_letters_scrubbed: 0,
+            children: vec![],
+            skipped_children: vec![],
+            failures: vec![],
+            prior_residences: vec![],
+            retired_residences: vec![],
+        };
+        let v = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(v["summary_scrubbed"], true);
+        assert_eq!(v["execution_row_scrubbed"], false);
+    }
+}

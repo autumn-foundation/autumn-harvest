@@ -39,7 +39,7 @@ const SNIFF_BYTES: usize = 8000;
 
 /// Each binary file that the repository needs, with the reason.
 const ALLOWED: &[(&str, &str)] = &[(
-    "autumn-harvest/examples/wasm-guests/echo.wasm",
+    "crates/autumn-harvest/examples/wasm-guests/echo.wasm",
     "a compiled guest that a test runs; see its README",
 )];
 

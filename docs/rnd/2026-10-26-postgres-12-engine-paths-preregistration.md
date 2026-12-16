@@ -24,7 +24,7 @@ a CI matrix entry. **Decider:** the owner of the PR #2144 deferral (unassigned;
 - The PR #2144 deferral record. Its "cheapest evidence" is this run, and it
   predicts that "a pass makes it a tested one".
 - Ledger #15 covers the schema layer only. It names the engine run as its stub.
-- A grep of `autumn-harvest/src`, the plugin `src` and the migrations for PG 13 and later
+- A grep of `crates/autumn-harvest/src`, the plugin `src` and the migrations for PG 13 and later
   syntax (`date_bin`, `MERGE`, `WITH (FORCE)`, `trim_array`, multirange, `NULLS NOT DISTINCT`)
   finds three things. `NULLS NOT DISTINCT` appears only in catalog checks in
   `partition.rs`. `unnest ... WITH ORDINALITY` is PG 9.4 syntax. One test fixture,
@@ -34,7 +34,7 @@ a CI matrix entry. **Decider:** the owner of the PR #2144 deferral (unassigned;
 ## Scope — what this result does not mean
 
 The suites read `HARVEST_TEST_DATABASE_URL` in 150 of 329 files under
-`autumn-harvest/tests/integration/` (count at registration). The rest start a
+`crates/autumn-harvest/tests/integration/` (count at registration). The rest start a
 container with testcontainers, and this box has no Docker daemon. Those
 modules are **not run**. A pass covers only the in-scope modules. The report states
 the in-scope share of test files and test functions. It does not claim "12+ is
@@ -52,7 +52,7 @@ supported". The plugin crate, the SQLite backend and the Redis adapter are out o
   `syntax error`, `does not exist` or `not supported` from the server. A failure with no
   server error is **unclassified**.
 - **Excluded from L1 and L2, but reported:**
-  1. Failing SQL that lives in a test fixture, not in `autumn-harvest/src`. The one known
+  1. Failing SQL that lives in a test fixture, not in `crates/autumn-harvest/src`. The one known
      case is `DROP DATABASE ... WITH (FORCE)` in `audit_chain_tests.rs`.
   2. On PG 12 only, the partitioned-layout modules `event_partitioning_tests`,
      `partition_archive_tests` and `partitioned_events_docs`. `docs/partitioned-events.md`

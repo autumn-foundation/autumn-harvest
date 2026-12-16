@@ -5,8 +5,8 @@
 //! #2358).
 //!
 //! Two files each define `required_migration_versions()`:
-//! `autumn-harvest-plugin/src/preflight.rs` and
-//! `autumn-harvest-plugin/src/shard_health.rs`. The two bodies are
+//! `crates/autumn-harvest-plugin/src/preflight.rs` and
+//! `crates/autumn-harvest-plugin/src/shard_health.rs`. The two bodies are
 //! byte-identical. Two copies are below the rule-of-three merge bar, so they
 //! stay linked, not merged.
 //!
@@ -51,8 +51,8 @@ static SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 const TARGETS: [&str; 2] = [
-    "autumn-harvest-plugin/src/preflight.rs",
-    "autumn-harvest-plugin/src/shard_health.rs",
+    "crates/autumn-harvest-plugin/src/preflight.rs",
+    "crates/autumn-harvest-plugin/src/shard_health.rs",
 ];
 
 /// Returns true when the comment block just above `start` names this issue.

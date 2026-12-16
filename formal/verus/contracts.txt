@@ -17,6 +17,23 @@ pub fn id_width(shared:& [usize], floor: usize, cap: usize) -> (r: usize) requir
 pub proof fn theorem_the_width_is_the_least_safe_width(shared: Seq < usize >, floor: int, cap: int, r: int) requires floor <= r <= cap, safe(shared, cap, r), r == floor || exists | i: int | 0 <= i < shared.len() && #[trigger] shared [i] < cap && r == shared [i] + 1, ensures forall | w: int | floor <= w < r ==>! safe(shared, cap, w),
 pub proof fn theorem_a_width_above_the_shared_count_splits_a_pair(a: Seq < u8 >, b: Seq < u8 >, width: int) requires common(a, b) < width, width <= a.len(), width <= b.len(), ensures a.subrange(0, width) != b.subrange(0, width),
 
+## formal/verus/src/agent_authorization.rs
+pub const MAX_AUTHORIZATION_WAITS: u32 = 3;
+pub enum AskStep { Wait, Refuse, }
+pub enum WaitEnd { Connected, Declined, Unreadable, TimedOut, Interrupted, }
+pub enum ResumeStep { Retry, Refuse, }
+pub open spec fn spec_ask_step(waits: int, can_wait: bool) -> AskStep { if can_wait && waits < MAX_AUTHORIZATION_WAITS as int { AskStep::Wait } else { AskStep::Refuse } }
+pub open spec fn spec_resume_step(end: WaitEnd) -> ResumeStep { match end { WaitEnd::Connected => ResumeStep::Retry, _ => ResumeStep::Refuse, } }
+pub fn ask_step(waits: u32, can_wait: bool) -> (r: AskStep) ensures r == spec_ask_step(waits as int, can_wait),
+pub fn resume_step(end: WaitEnd) -> (r: ResumeStep) ensures r == spec_resume_step(end),
+pub open spec fn runs(waits: int, can_wait: bool, ends: Seq < WaitEnd >) -> int decreases ends.len(), { match spec_ask_step(waits, can_wait) { AskStep::Refuse => 1, AskStep::Wait => if ends.len() == 0 { 1 } else { match spec_resume_step(ends [0]) { ResumeStep::Retry => 1 + runs(waits + 1, can_wait, ends.drop_first()), ResumeStep::Refuse => 1, } }, } }
+proof fn lemma_runs_bound(waits: int, can_wait: bool, ends: Seq < WaitEnd >) requires 0 <= waits <= MAX_AUTHORIZATION_WAITS as int, ensures 1 <= runs(waits, can_wait, ends) <= MAX_AUTHORIZATION_WAITS as int + 1 - waits, decreases ends.len(),
+pub proof fn theorem_a_call_runs_a_bounded_number_of_times(can_wait: bool, ends: Seq < WaitEnd >) ensures 1 <= runs(0, can_wait, ends) <= MAX_AUTHORIZATION_WAITS as int + 1,
+pub proof fn theorem_a_run_that_cannot_wait_never_parks(waits: int, ends: Seq < WaitEnd >) ensures spec_ask_step(waits, false) == AskStep::Refuse, runs(waits, false, ends) == 1,
+pub proof fn theorem_only_connected_retries(end: WaitEnd) ensures (spec_resume_step(end) == ResumeStep::Retry) <==> (end == WaitEnd::Connected),
+proof fn lemma_each_retry_follows_connected(waits: int, can_wait: bool, ends: Seq < WaitEnd >, k: int,) requires 0 <= k, k + 1 <= runs(waits, can_wait, ends), ensures k <= ends.len(), forall | i: int | 0 <= i < k ==> ends [i] == WaitEnd::Connected, decreases ends.len(),
+pub proof fn theorem_a_retry_needs_a_connected_answer(can_wait: bool, ends: Seq < WaitEnd >, k: int,) requires 0 <= k, k + 1 <= runs(0, can_wait, ends), ensures forall | i: int | 0 <= i < k ==> ends [i] == WaitEnd::Connected,
+
 ## formal/verus/src/agent_dedupe.rs
 pub open spec fn spec_is_new(floor: int, seq: int, in_above: bool) -> bool { seq > floor &&! in_above }
 pub open spec fn spec_next_floor(floor: int, next_in_above: bool) -> int { if next_in_above && floor < u64::MAX { floor + 1 } else { floor } }
@@ -137,10 +154,8 @@ pub open spec fn from_profile(p: Profile) -> Ceilings { Ceilings { max_steps: So
 pub open spec fn allows(allowed: Option < Set < int >>, model: int) -> bool { allowed.is_none() || allowed.unwrap().contains(model) }
 pub open spec fn apply(p: Profile, o: Overlay, c: Ceilings, registry: Set < int >, tools: Set < int >) -> Option < Profile, > { let steps = spec_merged_bound(Some(p.max_steps), o.max_steps, c.max_steps); let total = spec_merged_bound(p.max_total_tokens, o.max_total_tokens, c.max_total_tokens); let output = spec_merged_bound(p.max_output_tokens, o.max_output_tokens, c.max_output_tokens); let read_only = spec_merged_read_only(p.read_only, o.read_only, c.allow_clear_read_only); let model = if o.model.is_some() { o.model } else { p.model }; let forbidden = o.model.is_some() &&! allows(p.allowed, o.model.unwrap()); if ! (steps is Ok) || (steps -> Ok_0).is_none() ||! (total is Ok) ||! (output is Ok) || read_only.is_none() { None } else if forbidden ||! c.models.contains(name(model)) { None } else if o.model.is_some() &&! registry.contains(o.model.unwrap()) { None } else if ! p.guidance.union(o.guidance).subset_of(tools) { None } else { Some(Profile { max_steps: (steps -> Ok_0).unwrap(), max_total_tokens: total -> Ok_0, max_output_tokens: output -> Ok_0, read_only: read_only.unwrap(), model, allowed: p.allowed, guidance: p.guidance.union(o.guidance), rest: p.rest, },) } }
 pub proof fn theorem_apply_refuses_exactly(p: Profile, o: Overlay, c: Ceilings, registry: Set < int >, tools: Set < int >,) ensures ({ let steps = if o.max_steps.is_some() { o.max_steps.unwrap() } else { p.max_steps }; let total = if o.max_total_tokens.is_some() { o.max_total_tokens } else { p.max_total_tokens }; let output = if o.max_output_tokens.is_some() { o.max_output_tokens } else { p.max_output_tokens }; let read_only = if o.read_only.is_some() { o.read_only.unwrap() } else { p.read_only }; let model = if o.model.is_some() { o.model } else { p.model }; let ok = within(Some(steps), c.max_steps) && within(total, c.max_total_tokens) && within(output, c.max_output_tokens) &&! (p.read_only &&! read_only &&! c.allow_clear_read_only) && (o.model.is_some() ==> allows(p.allowed, o.model.unwrap(),) && registry.contains(o.model.unwrap())) && c.models.contains(name(model)) && p.guidance.union(o.guidance).subset_of(tools); &&& apply(p, o, c, registry, tools).is_some() == ok &&& ok ==> apply(p, o, c, registry, tools) == Some(Profile { max_steps: steps, max_total_tokens: total, max_output_tokens: output, read_only, model, allowed: p.allowed, guidance: p.guidance.union(o.guidance), rest: p.rest, },) }),
-pub proof fn theorem_a_result_stays_under_the_ceilings(p: Profile, o: Overlay, c: Ceilings, registry: Set < int >, tools: Set < int >,) ensures apply(p, o, c, registry, tools).is_some() ==>
-, { }
-pub proof fn theorem_default_ceilings_only_narrow(p: Profile, o: Overlay, registry: Set < int >, tools: Set < int >,) ensures apply(p, o, from_profile(p), registry, tools).is_some() ==>
-, { theorem_a_result_stays_under_the_ceilings(p, o, from_profile(p), registry, tools); }
+pub proof fn theorem_a_result_stays_under_the_ceilings(p: Profile, o: Overlay, c: Ceilings, registry: Set < int >, tools: Set < int >,) ensures apply(p, o, c, registry, tools).is_some() ==> ({ let q = apply(p, o, c, registry, tools).unwrap(); &&& within(Some(q.max_steps), c.max_steps) &&& within(q.max_total_tokens, c.max_total_tokens) &&& within(q.max_output_tokens, c.max_output_tokens) &&& (p.read_only &&! q.read_only ==> c.allow_clear_read_only) &&& c.models.contains(name(q.model)) &&& (o.model.is_some() ==> registry.contains(o.model.unwrap())) &&& (o.model.is_some() ==> allows(p.allowed, o.model.unwrap())) &&& q.allowed == p.allowed &&& q.rest == p.rest &&& q.guidance.subset_of(tools) &&& o.guidance.subset_of(q.guidance) }),
+pub proof fn theorem_default_ceilings_only_narrow(p: Profile, o: Overlay, registry: Set < int >, tools: Set < int >,) ensures apply(p, o, from_profile(p), registry, tools).is_some() ==> ({ let q = apply(p, o, from_profile(p), registry, tools).unwrap(); &&& q.max_steps <= p.max_steps &&& within(q.max_total_tokens, p.max_total_tokens) &&& within(q.max_output_tokens, p.max_output_tokens) &&& (p.read_only ==> q.read_only) &&& name(q.model) == name(p.model) &&& q.allowed == p.allowed &&& q.rest == p.rest }),
 pub proof fn theorem_apply_is_idempotent(p: Profile, o: Overlay, c: Ceilings, registry: Set < int >, tools: Set < int >,) ensures apply(p, o, c, registry, tools).is_some() ==> apply(apply(p, o, c, registry, tools).unwrap(), o, c, registry, tools,) == apply(p, o, c, registry, tools),
 pub proof fn theorem_an_empty_overlay_keeps_the_profile(p: Profile, registry: Set < int >, tools: Set < int, >) requires p.guidance.subset_of(tools), ensures apply(p, Overlay { max_steps: None, max_total_tokens: None, max_output_tokens: None, read_only: None, model: None, guidance: Set::empty(), }, from_profile(p), registry, tools,) == Some(p),
 pub struct ToolDef { pub name: int, pub description: int, pub effect: int, pub builtin: bool, }
@@ -203,6 +218,432 @@ pub proof fn theorem_a_zero_cap_never_resets_a_round(resets: int, max_resets: in
 pub open spec fn after_event(resets: int, max_resets: int, event: (bool, int), cap: int, percent: int,) -> int { if event.0 { if full_round(resets, max_resets, event.1, cap, percent) { resets + 1 } else { resets } } else { after(resets, max_resets, event.1, cap, percent) } }
 pub open spec fn count_events(resets: int, max_resets: int, events: Seq < (bool, int) >, cap: int, percent: int,) -> int decreases events.len(), { if events.len() == 0 { resets } else { count_events(after_event(resets, max_resets, events [0], cap, percent), max_resets, events.subrange(1, events.len() as int), cap, percent,) } }
 pub proof fn theorem_mixed_resets_never_pass_the_cap(resets: int, max_resets: int, events: Seq < (bool, int) >, cap: int, percent: int,) requires 0 <= resets <= max_resets, ensures resets <= count_events(resets, max_resets, events, cap, percent) <= max_resets, decreases events.len(),
+
+## formal/verus/src/agent_reversibility.rs
+pub enum ToolEffect { ReadOnly, Internal, Write, External, }
+impl Clone for ToolEffect {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for ToolEffect {
+}
+pub enum Reversibility { Clean, Residue, Irreversible, Unknown, }
+impl Clone for Reversibility {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Reversibility {
+}
+pub enum Gate { Allow, Ask, Deny, }
+impl Clone for Gate {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Gate {
+}
+pub struct Cell { pub scope: ToolEffect, pub class: Reversibility, }
+impl Clone for Cell {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Cell {
+}
+pub enum Gated { Known(Cell), Top, }
+impl Clone for Gated {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Gated {
+}
+pub open spec fn spec_class_rank(class: Reversibility) -> u8 { match class { Reversibility::Clean => 0, Reversibility::Residue => 1, Reversibility::Irreversible => 2, Reversibility::Unknown => 3, } }
+pub open spec fn spec_gate_rank(gate: Gate) -> u8 { match gate { Gate::Allow => 0, Gate::Ask => 1, Gate::Deny => 2, } }
+pub open spec fn spec_scope_rank(scope: ToolEffect) -> u8 { match scope { ToolEffect::ReadOnly => 0, ToolEffect::Internal => 1, ToolEffect::Write => 2, ToolEffect::External => 3, } }
+impl Reversibility {
+pub fn rank(self) -> (r: u8) ensures r == spec_class_rank(self),
+}
+impl Gate {
+pub fn rank(self) -> (r: u8) ensures r == spec_gate_rank(self),
+}
+pub fn scope_rank(scope: ToolEffect) -> (r: u8) ensures r == spec_scope_rank(scope),
+pub open spec fn spec_leq(a: Cell, b: Cell) -> bool { spec_scope_rank(a.scope) <= spec_scope_rank(b.scope) && spec_class_rank(a.class) <= spec_class_rank(b.class) }
+pub open spec fn spec_join(a: Cell, b: Cell) -> Cell { Cell { scope: if spec_scope_rank(a.scope) >= spec_scope_rank(b.scope) { a.scope } else { b.scope }, class: if spec_class_rank(a.class) >= spec_class_rank(b.class) { a.class } else { b.class }, } }
+pub fn leq(a: Cell, b: Cell) -> (r: bool) ensures r == spec_leq(a, b),
+pub fn join(a: Cell, b: Cell) -> (r: Cell) ensures r == spec_join(a, b),
+pub open spec fn spec_clamp(class: Reversibility, verified: bool) -> Reversibility { if verified || class == Reversibility::Unknown { class } else { Reversibility::Irreversible } }
+pub fn clamp(class: Reversibility, verified: bool) -> (r: Reversibility) ensures r == spec_clamp(class, verified),
+pub open spec fn spec_gated(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool,) -> Gated { let c = spec_clamp(class, verified); if ! registered || c == Reversibility::Unknown { Gated::Top } else if scope == ToolEffect::ReadOnly && c != Reversibility::Clean { Gated::Known(Cell { scope: ToolEffect::Internal, class: c }) } else { Gated::Known(Cell { scope, class: c }) } }
+pub fn gated(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool) -> (r: Gated) ensures r == spec_gated(scope, class, verified, registered),
+pub open spec fn spec_table(cell: Cell) -> Gate { match cell.class { Reversibility::Clean => if cell.scope == ToolEffect::External { Gate::Ask } else { Gate::Allow }, Reversibility::Residue => if spec_scope_rank(cell.scope) <= 1 { Gate::Allow } else { Gate::Ask }, Reversibility::Irreversible => Gate::Ask, Reversibility::Unknown => Gate::Ask, } }
+pub fn table(cell: Cell) -> (r: Gate) ensures r == spec_table(cell),
+pub open spec fn spec_attendable(gated: Gated) -> bool { match gated { Gated::Known(cell) => cell.class == Reversibility::Clean || cell.class == Reversibility::Residue, Gated::Top => false, } }
+pub open spec fn spec_known(gated: Gated) -> bool { match gated { Gated::Known(_) => true, Gated::Top => false, } }
+pub open spec fn spec_cell_gate(gated: Gated, unwaived: bool, unattended: bool, denied: bool) -> Gate { if denied { Gate::Deny } else { match gated { Gated::Top => Gate::Ask, Gated::Known(cell) => if spec_table(cell) == Gate::Ask && (! unwaived || (! unattended && spec_attendable(gated))) { Gate::Allow } else { spec_table(cell) }, } } }
+pub fn cell_gate(gated: Gated, unwaived: bool, unattended: bool, denied: bool) -> (r: Gate) ensures r == spec_cell_gate(gated, unwaived, unattended, denied),
+pub open spec fn spec_stricter(a: Gate, b: Gate) -> Gate { if spec_gate_rank(a) >= spec_gate_rank(b) { a } else { b } }
+pub fn stricter(a: Gate, b: Gate) -> (r: Gate) ensures r == spec_stricter(a, b),
+pub open spec fn spec_final_gate(cell: Gate, app: Gate, speculative: Gate, pivot: Gate, pending: Gate) -> Gate { spec_stricter(spec_stricter(spec_stricter(spec_stricter(cell, app), speculative), pivot), pending,) }
+pub fn final_gate(cell: Gate, app: Gate, speculative: Gate, pivot: Gate, pending: Gate) -> (r: Gate) ensures r == spec_final_gate(cell, app, speculative, pivot, pending),
+pub open spec fn spec_gate(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool, unwaived: bool, unattended: bool, denied: bool,) -> Gate { spec_cell_gate(spec_gated(scope, class, verified, registered), unwaived, unattended, denied) }
+pub proof fn theorem_the_product_order_is_a_partial_order(a: Cell, b: Cell, c: Cell) ensures spec_leq(a, a), spec_leq(a, b) && spec_leq(b, a) ==> a == b, spec_leq(a, b) && spec_leq(b, c) ==> spec_leq(a, c),
+pub proof fn theorem_the_join_is_the_least_upper_bound(a: Cell, b: Cell, c: Cell) ensures spec_leq(a, spec_join(a, b)), spec_leq(b, spec_join(a, b)), spec_leq(a, c) && spec_leq(b, c) ==> spec_leq(spec_join(a, b), c), spec_join(a, b) == spec_join(b, a),
+pub proof fn theorem_the_product_order_is_not_total() ensures ! spec_leq(Cell { scope: ToolEffect::ReadOnly, class: Reversibility::Irreversible }, Cell { scope: ToolEffect::External, class: Reversibility::Clean },), ! spec_leq(Cell { scope: ToolEffect::External, class: Reversibility::Clean }, Cell { scope: ToolEffect::ReadOnly, class: Reversibility::Irreversible },),
+pub proof fn theorem_the_top_cell_bounds_every_known_cell(a: Cell) requires a.class != Reversibility::Unknown, ensures spec_leq(a, Cell { scope: ToolEffect::External, class: Reversibility::Irreversible }),
+pub proof fn theorem_the_table_is_monotone(a: Cell, b: Cell) requires spec_leq(a, b), ensures spec_gate_rank(spec_table(a)) <= spec_gate_rank(spec_table(b)),
+pub proof fn theorem_the_gate_is_monotone(s1: ToolEffect, c1: Reversibility, v1: bool, r1: bool, u1: bool, a1: bool, d1: bool, s2: ToolEffect, c2: Reversibility, v2: bool, r2: bool, u2: bool, a2: bool, d2: bool,) requires spec_scope_rank(s1) <= spec_scope_rank(s2), spec_class_rank(c1) <= spec_class_rank(c2), v2 ==> v1, r2 ==> r1, u1 ==> u2, a1 ==> a2, d1 ==> d2, ensures spec_gate_rank(spec_gate(s1, c1, v1, r1, u1, a1, d1)) <= spec_gate_rank(spec_gate(s2, c2, v2, r2, u2, a2, d2),),
+pub proof fn theorem_a_waiver_lowers_only_ask_to_allow(gated: Gated, unattended: bool, denied: bool,) ensures spec_cell_gate(gated, false, unattended, denied) == spec_cell_gate(gated, true, unattended, denied,) || (spec_cell_gate(gated, true, unattended, denied) == Gate::Ask && spec_cell_gate(gated, false, unattended, denied,) == Gate::Allow && spec_known(gated)),
+pub proof fn theorem_attended_lowers_only_ask_to_allow_in_two_rows(gated: Gated, unwaived: bool, denied: bool,) ensures spec_cell_gate(gated, unwaived, false, denied) == spec_cell_gate(gated, unwaived, true, denied,) || (spec_cell_gate(gated, unwaived, true, denied) == Gate::Ask && spec_cell_gate(gated, unwaived, false, denied,) == Gate::Allow && spec_attendable(gated)),
+pub proof fn theorem_no_modifier_lowers_deny(gated: Gated, unwaived: bool, unattended: bool, denied: bool,) ensures spec_cell_gate(gated, unwaived, unattended, true) == Gate::Deny, spec_cell_gate(gated, true, true, denied) == Gate::Deny ==> spec_cell_gate(gated, unwaived, unattended, denied,) == Gate::Deny,
+pub proof fn theorem_read_only_above_clean_gates_as_internal(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool,) ensures spec_clamp(class, verified) != Reversibility::Clean ==> spec_gated(ToolEffect::ReadOnly, class, verified, registered,) == spec_gated(ToolEffect::Internal, class, verified, registered), (match spec_gated(scope, class, verified, registered) { Gated::Known(cell) => cell.class != Reversibility::Unknown && (cell.scope != ToolEffect::ReadOnly || cell.class == Reversibility::Clean), Gated::Top => true, }),
+pub proof fn theorem_unknown_gates_as_top(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool, unwaived: bool, unattended: bool, denied: bool,) requires ! registered || class == Reversibility::Unknown, ensures spec_gated(scope, class, verified, registered) == Gated::Top, spec_cell_gate(Gated::Top, unwaived, unattended, denied) == spec_cell_gate(Gated::Known(Cell { scope: ToolEffect::External, class: Reversibility::Irreversible }), true, true, denied,),
+pub proof fn theorem_top_bounds_every_gate(gated: Gated, unwaived: bool, unattended: bool, top_unwaived: bool, top_unattended: bool, denied: bool,) ensures spec_gate_rank(spec_cell_gate(gated, unwaived, unattended, denied)) <= spec_gate_rank(spec_cell_gate(Gated::Top, top_unwaived, top_unattended, denied),),
+pub proof fn theorem_the_final_rule_is_never_laxer_than_a_term(cell: Gate, app: Gate, speculative: Gate, pivot: Gate, pending: Gate,) ensures spec_gate_rank(cell) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending)), spec_gate_rank(app) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending)), spec_gate_rank(speculative) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending),), spec_gate_rank(pivot) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending)), spec_gate_rank(pending) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending),), ({ let r = spec_final_gate(cell, app, speculative, pivot, pending); r == cell || r == app || r == speculative || r == pivot || r == pending }),
+pub open spec fn spec_inside(class: Reversibility, vocab: u32) -> bool { match class { Reversibility::Clean | Reversibility::Residue => vocab >= 1, Reversibility::Irreversible => true, Reversibility::Unknown => false, } }
+pub fn inside(class: Reversibility, vocab: u32) -> (r: bool) ensures r == spec_inside(class, vocab),
+pub open spec fn spec_emit(class: Reversibility, vocab: u32) -> Reversibility { if spec_inside(class, vocab) { class } else if class == Reversibility::Clean && spec_inside(Reversibility::Residue, vocab) { Reversibility::Residue } else { Reversibility::Irreversible } }
+pub fn emit(class: Reversibility, vocab: u32) -> (r: Reversibility) ensures r == spec_emit(class, vocab),
+pub proof fn theorem_an_emitted_class_is_inside_the_vocab_and_at_least_the_true_class(class: Reversibility, vocab: u32,) ensures spec_emit(class, vocab) != Reversibility::Unknown, spec_inside(spec_emit(class, vocab), vocab), class != Reversibility::Unknown ==> spec_class_rank(class) <= spec_class_rank(spec_emit(class, vocab),), spec_inside(class, vocab) ==> spec_emit(class, vocab) == class, class == Reversibility::Unknown ==> spec_emit(class, vocab) == Reversibility::Irreversible, spec_emit(spec_emit(class, vocab), vocab) == spec_emit(class, vocab),
+pub proof fn theorem_emit_raises_a_class_no_further_than_it_must(class: Reversibility, other: Reversibility, vocab: u32,) requires class != Reversibility::Unknown, other != Reversibility::Unknown, spec_inside(other, vocab), spec_class_rank(class) <= spec_class_rank(other), ensures spec_class_rank(spec_emit(class, vocab)) <= spec_class_rank(other),
+pub proof fn theorem_emit_is_monotone(a: Reversibility, b: Reversibility, vocab: u32) requires spec_class_rank(a) <= spec_class_rank(b), ensures spec_class_rank(spec_emit(a, vocab)) <= spec_class_rank(spec_emit(b, vocab)),
+pub open spec fn spec_exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool,) -> bool { ! spec_leq(live, bound) || (bound_retriable &&! live_retriable) }
+pub fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool) -> (r: bool) ensures r == spec_exceeds(live, live_retriable, bound, bound_retriable),
+pub proof fn theorem_a_call_that_passes_the_recheck_stays_within_its_bound(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool,) ensures ! spec_exceeds(live, live_retriable, live, live_retriable), ! spec_exceeds(live, live_retriable, bound, bound_retriable) ==> spec_leq(live, bound), ! spec_exceeds(live, live_retriable, bound, bound_retriable) && bound_retriable ==> live_retriable,
+pub proof fn theorem_the_recheck_is_monotone_in_the_live_class(a: Cell, a_retriable: bool, b: Cell, b_retriable: bool, bound: Cell, bound_retriable: bool,) requires spec_leq(a, b), b_retriable ==> a_retriable, spec_exceeds(a, a_retriable, bound, bound_retriable), ensures spec_exceeds(b, b_retriable, bound, bound_retriable),
+pub enum Role { Local, C, R, P, }
+impl Clone for Role {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Role {
+}
+pub enum Phase { Open, Committed, Breached, }
+impl Clone for Phase {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Phase {
+}
+pub enum Landed { Nothing, Effect, Unknown, }
+impl Clone for Landed {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Landed {
+}
+pub struct Ledger { pub seq: u32, pub phase: Phase, pub violations: u32, }
+impl Clone for Ledger {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Ledger {
+}
+pub open spec fn spec_role_rank(role: Role) -> u8 { match role { Role::Local => 0, Role::C => 1, Role::R => 2, Role::P => 3, } }
+pub open spec fn spec_phase_rank(phase: Phase) -> u8 { match phase { Phase::Open => 0, Phase::Committed => 1, Phase::Breached => 2, } }
+pub fn role_rank(role: Role) -> (r: u8) ensures r == spec_role_rank(role),
+pub fn phase_rank(phase: Phase) -> (r: u8) ensures r == spec_phase_rank(phase),
+pub open spec fn spec_trusted_retriable(listed: bool, declared: bool) -> bool { listed && declared }
+pub fn trusted_retriable(listed: bool, declared: bool) -> (r: bool) ensures r == spec_trusted_retriable(listed, declared),
+pub open spec fn spec_local(scope: ToolEffect, verified: bool, confined: bool) -> bool { spec_scope_rank(scope) <= 1 && (confined || verified) }
+pub open spec fn spec_role(scope: ToolEffect, class: Reversibility, verified: bool, confined: bool, retriable: bool,) -> Role { let c = spec_clamp(class, verified); if c == Reversibility::Unknown { Role::P } else if spec_local(scope, verified, confined) { Role::Local } else if c == Reversibility::Clean || c == Reversibility::Residue { Role::C } else if retriable { Role::R } else { Role::P } }
+pub fn role(scope: ToolEffect, class: Reversibility, verified: bool, confined: bool, retriable: bool,) -> (r: Role) ensures r == spec_role(scope, class, verified, confined, retriable),
+pub open spec fn spec_shared(role: Role) -> bool { role != Role::Local }
+pub open spec fn spec_pivotal(role: Role) -> bool { role == Role::P || role == Role::R }
+pub open spec fn spec_pivot_gate(phase: Phase, role: Role) -> Gate { if ! spec_shared(role) || phase == Phase::Open { Gate::Allow } else if phase == Phase::Committed && role == Role::R { Gate::Allow } else { Gate::Ask } }
+pub fn pivot_gate(phase: Phase, role: Role) -> (r: Gate) ensures r == spec_pivot_gate(phase, role),
+pub open spec fn spec_boundary(phase: Phase, role: Role, approved: bool) -> bool { approved && spec_pivot_gate(phase, role) == Gate::Ask }
+pub fn boundary(phase: Phase, role: Role, approved: bool) -> (r: bool) ensures r == spec_boundary(phase, role, approved),
+pub proof fn theorem_an_approval_is_a_boundary_exactly_where_the_pivot_rule_asks(phase: Phase, role: Role, approved: bool,) ensures spec_boundary(phase, role, approved) <==> (approved && spec_pivot_gate(phase, role) == Gate::Ask), ! spec_boundary(phase, role, false), ! spec_boundary(phase, Role::Local, approved), ! spec_boundary(Phase::Open, role, approved), spec_boundary(Phase::Committed, Role::C, true), spec_boundary(Phase::Committed, Role::P, true), ! spec_boundary(Phase::Committed, Role::R, approved), spec_shared(role) ==> spec_boundary(Phase::Breached, role, true),
+pub open spec fn spec_advance(phase: Phase, role: Role) -> Phase { if spec_pivotal(role) && phase == Phase::Open { Phase::Committed } else { phase } }
+pub fn advance(phase: Phase, role: Role) -> (r: Phase) ensures r == spec_advance(phase, role),
+pub open spec fn spec_opened(role: Role) -> Phase { if spec_pivotal(role) { Phase::Committed } else { Phase::Open } }
+pub fn opened(role: Role) -> (r: Phase) ensures r == spec_opened(role),
+pub open spec fn spec_outcome_role(landed: Landed, bound: Role, exec: Role, token: bool, verified: bool,) -> Option < Role > { match landed { Landed::Nothing => None, Landed::Effect => if exec == Role::C &&! token &&! verified { Some(Role::P) } else { Some(exec) }, Landed::Unknown => if bound == Role::Local { Some(Role::Local) } else if bound == Role::C && verified { Some(Role::C) } else { Some(Role::P) }, } }
+pub fn outcome_role(landed: Landed, bound: Role, exec: Role, token: bool, verified: bool) -> (r: Option < Role >) ensures r == spec_outcome_role(landed, bound, exec, token, verified),
+pub open spec fn spec_violated(bound: Role, actual: Role, bound_class: Reversibility, class: Reversibility, undo: bool, unapproved: bool,) -> bool { spec_role_rank(actual) > spec_role_rank(bound) || spec_class_rank(class) > spec_class_rank(bound_class,) || (spec_class_rank(class) < 2 &&! undo) || unapproved }
+pub fn violated(bound: Role, actual: Role, bound_class: Reversibility, class: Reversibility, undo: bool, unapproved: bool,) -> (r: bool) ensures r == spec_violated(bound, actual, bound_class, class, undo, unapproved),
+pub open spec fn spec_violate(phase: Phase) -> Phase { if phase == Phase::Open { Phase::Committed } else { Phase::Breached } }
+pub fn violate(phase: Phase) -> (r: Phase) ensures r == spec_violate(phase),
+pub open spec fn spec_settle(phase: Phase, role: Option < Role >, violation: bool) -> Phase { let moved = match role { Some(r) => spec_advance(phase, r), None => phase, }; if violation { spec_violate(moved) } else { moved } }
+pub fn settle(phase: Phase, role: Option < Role >, violation: bool) -> (r: Phase) ensures r == spec_settle(phase, role, violation),
+pub open spec fn spec_strike(count: u32, violation: bool) -> u32 { if violation && count < u32::MAX { (count + 1) as u32 } else { count } }
+pub fn strike(count: u32, violation: bool) -> (r: u32) ensures r == spec_strike(count, violation),
+pub open spec fn spec_record(ledger: Ledger, role: Option < Role >, violation: bool) -> Ledger { Ledger { seq: ledger.seq, phase: spec_settle(ledger.phase, role, violation), violations: spec_strike(ledger.violations, violation), } }
+pub fn record(ledger: Ledger, role: Option < Role >, violation: bool) -> (r: Ledger) ensures r == spec_record(ledger, role, violation),
+pub open spec fn spec_open_unit(ledger: Ledger, phase: Phase) -> Ledger { Ledger { seq: spec_strike(ledger.seq, true), phase, violations: ledger.violations } }
+pub fn open_unit(ledger: Ledger, phase: Phase) -> (r: Ledger) ensures r == spec_open_unit(ledger, phase),
+pub open spec fn spec_frozen(phase: Phase, shared_steps: u32) -> Phase { if phase == Phase::Open && shared_steps > 0 { Phase::Committed } else { phase } }
+pub fn frozen(phase: Phase, shared_steps: u32) -> (r: Phase) ensures r == spec_frozen(phase, shared_steps),
+pub open spec fn spec_resumed(seed: Option < Phase >) -> Phase { match seed { Some(phase) => phase, None => Phase::Committed, } }
+pub fn resumed(seed: Option < Phase >) -> (r: Phase) ensures r == spec_resumed(seed),
+pub proof fn theorem_a_followup_after_a_pivot_starts_committed(phase: Phase, shared_steps: u32, role: Role,) ensures spec_resumed(None) == Phase::Committed, spec_resumed(Some(phase)) == phase, spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(phase), shared_steps > 0 ==> spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(Phase::Committed,), shared_steps == 0 ==> spec_frozen(phase, shared_steps) == phase, spec_gate_rank(spec_pivot_gate(phase, role)) <= spec_gate_rank(spec_pivot_gate(spec_resumed(Some(spec_frozen(phase, shared_steps))), role),), phase != Phase::Breached ==> spec_gate_rank(spec_pivot_gate(phase, role)) <= spec_gate_rank(spec_pivot_gate(spec_resumed(None), role)), shared_steps > 0 && spec_shared(role) && role != Role::R ==> spec_pivot_gate(spec_resumed(Some(spec_frozen(phase, shared_steps))), role,) == Gate::Ask,
+pub open spec fn spec_receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> bool { read_only_mandate && scope == ToolEffect::Internal && role != Role::Local }
+pub fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> (r: bool) ensures r == spec_receiver_refuses(read_only_mandate, scope, role),
+pub proof fn theorem_a_durable_peer_ask_commits_its_unit(landed: Landed) requires landed != Landed::Nothing, ensures spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false) == Role::P, spec_outcome_role(landed, Role::P, Role::P, false, false) == Some(Role::P), ! spec_violated(Role::P, Role::P, Reversibility::Irreversible, Reversibility::Irreversible, false, false,), spec_settle(Phase::Open, Some(Role::P), false) == Phase::Committed, spec_pivot_gate(Phase::Committed, Role::P) == Gate::Ask,
+pub proof fn theorem_an_unverified_internal_call_is_never_local(class: Reversibility, retriable: bool,) ensures spec_role(ToolEffect::Internal, class, false, false, retriable) != Role::Local,
+pub proof fn theorem_the_receiver_rule_refuses_exactly_a_shared_internal_call(read_only_mandate: bool, scope: ToolEffect, role: Role, class: Reversibility, retriable: bool,) ensures spec_receiver_refuses(read_only_mandate, scope, role) == (read_only_mandate && scope == ToolEffect::Internal && role != Role::Local), ! spec_receiver_refuses(read_only_mandate, scope, Role::Local), ! spec_receiver_refuses(false, scope, role), spec_receiver_refuses(true, ToolEffect::Internal, spec_role(ToolEffect::Internal, class, false, false, retriable),), spec_receiver_refuses(true, ToolEffect::Internal, spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false),),
+pub open spec fn spec_speculative_refuses(speculative: bool, scope: ToolEffect, class: Reversibility, verified: bool,) -> bool { speculative &&! (verified && spec_scope_rank(scope) <= 1 && class == Reversibility::Clean) }
+pub fn speculative_refuses(speculative: bool, scope: ToolEffect, class: Reversibility, verified: bool,) -> (r: bool) ensures r == spec_speculative_refuses(speculative, scope, class, verified),
+pub proof fn theorem_a_speculative_run_passes_only_a_discarded_call(scope: ToolEffect, class: Reversibility, verified: bool, confined: bool, retriable: bool,) ensures ! spec_speculative_refuses(true, scope, class, verified) ==> (verified && class == Reversibility::Clean && spec_scope_rank(scope) <= 1 && spec_role(scope, class, verified, confined, retriable,) == Role::Local), ! spec_speculative_refuses(false, scope, class, verified),
+pub proof fn theorem_a_speculative_run_refuses_each_call_it_cannot_discard(scope: ToolEffect, class: Reversibility,) ensures spec_speculative_refuses(true, scope, class, false), spec_speculative_refuses(true, ToolEffect::ReadOnly, Reversibility::Clean, false), spec_speculative_refuses(true, ToolEffect::Internal, Reversibility::Clean, false), class != Reversibility::Clean ==> spec_speculative_refuses(true, ToolEffect::ReadOnly, class, true,), spec_speculative_refuses(true, ToolEffect::Write, class, true), spec_speculative_refuses(true, ToolEffect::External, class, true),
+pub proof fn theorem_the_speculative_rule_is_monotone(speculative: bool, a_scope: ToolEffect, a_class: Reversibility, a_verified: bool, b_scope: ToolEffect, b_class: Reversibility, b_verified: bool,) requires spec_speculative_refuses(speculative, a_scope, a_class, a_verified), spec_scope_rank(a_scope) <= spec_scope_rank(b_scope), spec_class_rank(a_class) <= spec_class_rank(b_class), b_verified ==> a_verified, ensures spec_speculative_refuses(speculative, b_scope, b_class, b_verified),
+pub enum RevMode { Off, Shadow, Enforce, Unknown, }
+impl Clone for RevMode {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for RevMode {
+}
+pub open spec fn spec_fan_out_bound(mode: RevMode, bound: u32) -> u32 { match mode { RevMode::Off | RevMode::Shadow => bound, RevMode::Enforce | RevMode::Unknown => if bound < 1 { bound } else { 1 }, } }
+pub fn fan_out_bound(mode: RevMode, bound: u32) -> (r: u32) ensures r == spec_fan_out_bound(mode, bound),
+pub proof fn theorem_enforce_fans_out_to_one_child_at_most(bound: u32) ensures spec_fan_out_bound(RevMode::Enforce, bound) <= 1, spec_fan_out_bound(RevMode::Unknown, bound) <= 1, spec_fan_out_bound(RevMode::Enforce, bound) <= bound, spec_fan_out_bound(RevMode::Unknown, bound) <= bound, spec_fan_out_bound(RevMode::Off, bound) == bound, spec_fan_out_bound(RevMode::Shadow, bound) == bound,
+pub struct UnitStep { pub bound: Role, pub landed: Landed, pub executed: Role, pub token: bool, pub verified: bool, pub bound_class: Reversibility, pub class: Reversibility, pub unapproved: bool, pub flagged: bool, }
+pub open spec fn spec_step_role(step: UnitStep) -> Option < Role > { spec_outcome_role(step.landed, step.bound, step.executed, step.token, step.verified) }
+pub open spec fn spec_step_violation(step: UnitStep) -> bool { step.flagged || match spec_step_role(step) { Some(actual) => spec_violated(step.bound, actual, step.bound_class, step.class, step.token || step.verified, step.unapproved,), None => step.unapproved, } }
+pub open spec fn spec_commits(step: UnitStep) -> bool { spec_step_violation(step) || match spec_step_role(step) { Some(r) => spec_pivotal(r), None => false, } }
+pub open spec fn spec_after(phase: Phase, step: UnitStep) -> Phase { spec_settle(phase, spec_step_role(step), spec_step_violation(step)) }
+pub open spec fn spec_allows(phase: Phase, steps: Seq < UnitStep >) -> bool decreases steps.len(), { if steps.len() == 0 { true } else { spec_pivot_gate(phase, steps [0].bound) == Gate::Allow && spec_allows(spec_after(phase, steps [0]), steps.drop_first(),) } }
+pub open spec fn spec_unit_shape(steps: Seq < UnitStep >) -> bool { forall | i: int, j: int | #! [trigger steps [i], steps [j]] 0 <= i < j < steps.len() && spec_commits(steps [i]) && spec_shared(steps [j].bound) ==> steps [j].bound == Role::R }
+pub open spec fn spec_one_pivot(steps: Seq < UnitStep >) -> bool { forall | i: int, j: int | #! [trigger steps [i], steps [j]] 0 <= i < j < steps.len() && spec_commits(steps [i]) && spec_step_role(steps [j]) == Some(Role::P,) ==> spec_step_violation(steps [j]) }
+pub open spec fn spec_only_r(steps: Seq < UnitStep >) -> bool { forall | j: int | #! [trigger steps [j]] 0 <= j < steps.len() && spec_shared(steps [j].bound) ==> steps [j].bound == Role::R }
+pub open spec fn spec_p_breaks(steps: Seq < UnitStep >) -> bool { forall | j: int | #! [trigger steps [j]] 0 <= j < steps.len() && spec_step_role(steps [j]) == Some(Role::P) ==> spec_step_violation(steps [j],) }
+pub proof fn theorem_a_step_above_its_bound_breaks_it(step: UnitStep, actual: Role) requires spec_step_role(step) == Some(actual), spec_role_rank(actual) > spec_role_rank(step.bound), ensures spec_step_violation(step),
+pub proof fn lemma_a_settled_phase_stays_past_open(phase: Phase, step: UnitStep) ensures phase != Phase::Open ==> spec_after(phase, step) != Phase::Open, spec_commits(step) ==> spec_after(phase, step) != Phase::Open,
+pub proof fn lemma_a_late_p_breaks_its_bound(phase: Phase, step: UnitStep) requires phase != Phase::Open, spec_pivot_gate(phase, step.bound) == Gate::Allow, ensures step.bound == Role::Local || step.bound == Role::R, spec_step_role(step) == Some(Role::P) ==> spec_step_violation(step),
+pub proof fn lemma_allowed_steps_keep_the_shape(phase: Phase, steps: Seq < UnitStep >) requires spec_allows(phase, steps), ensures spec_unit_shape(steps), spec_one_pivot(steps), phase != Phase::Open ==> spec_only_r(steps), phase != Phase::Open ==> spec_p_breaks(steps), decreases steps.len(),
+pub proof fn theorem_a_fresh_unit_matches_the_shape(steps: Seq < UnitStep >) requires spec_allows(Phase::Open, steps), ensures spec_unit_shape(steps), spec_one_pivot(steps),
+pub proof fn theorem_an_approved_unit_matches_the_shape(first: UnitStep, rest: Seq < UnitStep >) requires spec_allows(spec_after(spec_opened(first.bound), first), rest), ensures spec_unit_shape(seq ! [first] + rest), spec_one_pivot(seq ! [first] + rest),
+pub proof fn theorem_an_approval_opens_a_unit_like_a_fresh_step(role: Role) ensures spec_pivot_gate(Phase::Open, role) == Gate::Allow, spec_opened(role) == spec_advance(Phase::Open, role),
+pub proof fn theorem_an_app_retriable_call_is_a_pivot(scope: ToolEffect, class: Reversibility, declared: bool,) ensures spec_role(scope, class, false, false, spec_trusted_retriable(false, declared)) == Role::P, spec_role(scope, Reversibility::Irreversible, false, false, spec_trusted_retriable(false, declared,)) == Role::P,
+pub proof fn theorem_a_call_of_the_widest_scope_is_shared(class: Reversibility, verified: bool, confined: bool, retriable: bool,) ensures spec_shared(spec_role(ToolEffect::External, class, verified, confined, retriable)),
+pub proof fn theorem_a_waived_wide_call_after_a_pivot_asks(class: Reversibility, verified: bool, confined: bool, registered: bool, unattended: bool, denied: bool, app: Gate, speculative: Gate, pending: Gate, phase: Phase,) requires phase != Phase::Open, ensures spec_gate_rank(spec_final_gate(spec_cell_gate(spec_gated(ToolEffect::External, class, verified, registered), false, unattended, denied,), app, speculative, spec_pivot_gate(phase, spec_role(ToolEffect::External, class, verified, confined, false),), pending,),) >= 1,
+pub proof fn theorem_a_violation_only_raises_the_phase(phase: Phase, role: Option < Role >, violation: bool,) ensures spec_phase_rank(spec_violate(phase)) >= spec_phase_rank(phase), phase != Phase::Breached ==> spec_phase_rank(spec_violate(phase)) > spec_phase_rank(phase), spec_phase_rank(spec_settle(phase, role, violation)) >= spec_phase_rank(phase), violation ==> spec_phase_rank(spec_settle(phase, role, violation)) >= spec_phase_rank(spec_violate(phase),),
+pub proof fn theorem_the_pivot_rule_is_monotone_in_the_phase(a: Phase, b: Phase, role: Role) requires spec_phase_rank(a) <= spec_phase_rank(b), ensures spec_gate_rank(spec_pivot_gate(a, role)) <= spec_gate_rank(spec_pivot_gate(b, role)),
+pub proof fn theorem_breached_asks_until_a_boundary(steps: Seq < UnitStep >) requires spec_allows(Phase::Breached, steps), ensures forall | j: int | #! [trigger steps [j]] 0 <= j < steps.len() ==>! spec_shared(steps [j].bound), decreases steps.len(),
+pub enum UnitEvent { Step { role: Option < Role >, violation: bool }, Boundary { phase: Phase }, }
+pub open spec fn spec_apply(ledger: Ledger, event: UnitEvent) -> Ledger { match event { UnitEvent::Step { role, violation } => spec_record(ledger, role, violation), UnitEvent::Boundary { phase } => spec_open_unit(ledger, phase), } }
+pub open spec fn spec_replay(ledger: Ledger, events: Seq < UnitEvent >) -> Ledger decreases events.len(), { if events.len() == 0 { ledger } else { spec_replay(spec_apply(ledger, events [0]), events.drop_first()) } }
+pub open spec fn spec_strikes(events: Seq < UnitEvent >) -> int decreases events.len(), { if events.len() == 0 { 0 } else { let here = match events [0] { UnitEvent::Step { role: _, violation } => if violation { 1int } else { 0int }, UnitEvent::Boundary { phase: _ } => 0int, }; here + spec_strikes(events.drop_first()) } }
+pub open spec fn spec_capped(count: int, strikes: int) -> int { if count + strikes >= u32::MAX as int { u32::MAX as int } else { count + strikes } }
+pub proof fn theorem_a_strike_never_lowers_a_count(count: u32, violation: bool) ensures spec_strike(count, violation) >= count, spec_strike(count, violation) as int == spec_capped(count as int, if violation { 1int } else { 0int },),
+pub proof fn theorem_the_count_crosses_every_boundary(ledger: Ledger, events: Seq < UnitEvent >) ensures spec_strikes(events) >= 0, spec_replay(ledger, events).violations as int == spec_capped(ledger.violations as int, spec_strikes(events),), spec_replay(ledger, events).violations >= ledger.violations, decreases events.len(),
+pub enum OutcomeKind { NoEffect, Effect, Unknown, AwaitingAuthorization, Other, }
+impl Clone for OutcomeKind {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for OutcomeKind {
+}
+pub open spec fn spec_may_execute(earlier_starts: u32, confined: bool, read_only_trusted: bool, idempotent: bool,) -> bool { earlier_starts == 0 || confined || read_only_trusted || idempotent }
+pub fn may_execute(earlier_starts: u32, confined: bool, read_only_trusted: bool, idempotent: bool,) -> (r: bool) ensures r == spec_may_execute(earlier_starts, confined, read_only_trusted, idempotent),
+pub proof fn theorem_a_plain_write_never_runs_again(earlier_starts: u32, confined: bool, read_only_trusted: bool, idempotent: bool,) ensures earlier_starts > 0 ==>! spec_may_execute(earlier_starts, false, false, false), spec_may_execute(0, confined, read_only_trusted, idempotent), spec_may_execute(earlier_starts, confined, read_only_trusted, idempotent) ==> (earlier_starts == 0 || confined || read_only_trusted || idempotent),
+pub enum CallPath { Refused, AuthorizationRefused, Succeeded, Discarded, Authorization, ToolRefused, ToolError, Timeout, Rerun, Interrupted, }
+impl Clone for CallPath {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for CallPath {
+}
+pub open spec fn spec_classify_outcome(path: CallPath, confined: bool, read_only_trusted: bool, refusal_trusted: bool,) -> OutcomeKind { let held = confined || read_only_trusted; match path { CallPath::Refused | CallPath::AuthorizationRefused => OutcomeKind::NoEffect, CallPath::Succeeded => OutcomeKind::Effect, CallPath::Authorization => OutcomeKind::AwaitingAuthorization, CallPath::Discarded => if held { OutcomeKind::NoEffect } else { OutcomeKind::Effect }, CallPath::ToolRefused => if held || refusal_trusted { OutcomeKind::NoEffect } else { OutcomeKind::Unknown }, CallPath::ToolError | CallPath::Timeout | CallPath::Rerun | CallPath::Interrupted => if held { OutcomeKind::NoEffect } else { OutcomeKind::Unknown }, } }
+pub fn classify_outcome(path: CallPath, confined: bool, read_only_trusted: bool, refusal_trusted: bool,) -> (r: OutcomeKind) ensures r == spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted),
+pub open spec fn spec_failure(path: CallPath) -> bool { ! (path is Refused || path is AuthorizationRefused || path is Succeeded || path is Authorization) }
+pub open spec fn spec_basis(path: CallPath, confined: bool, read_only_trusted: bool, refusal_trusted: bool,) -> bool { path is Refused || path is AuthorizationRefused || (spec_failure(path) && confined) || (spec_failure(path) && read_only_trusted) || (path is ToolRefused && refusal_trusted) }
+pub open spec fn spec_in_doubt(path: CallPath, refusal_trusted: bool) -> bool { path is ToolError || path is Timeout || path is Rerun || path is Interrupted || (path is ToolRefused &&! refusal_trusted) }
+pub proof fn theorem_no_effect_comes_only_from_a_basis(path: CallPath, confined: bool, read_only_trusted: bool, refusal_trusted: bool,) ensures (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted) == OutcomeKind::NoEffect) <==> spec_basis(path, confined, read_only_trusted, refusal_trusted,),
+pub proof fn theorem_the_authorization_arm_is_never_unknown(path: CallPath, confined: bool, read_only_trusted: bool, refusal_trusted: bool,) ensures spec_classify_outcome(CallPath::Authorization, confined, read_only_trusted, refusal_trusted) == OutcomeKind::AwaitingAuthorization, (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted) == OutcomeKind::AwaitingAuthorization) <==> (path is Authorization), spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted) != OutcomeKind::Other,
+pub proof fn theorem_a_call_in_doubt_is_unknown(path: CallPath, confined: bool, read_only_trusted: bool, refusal_trusted: bool,) ensures (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted) == OutcomeKind::Unknown) <==> (spec_in_doubt(path, refusal_trusted) &&! confined &&! read_only_trusted), spec_classify_outcome(CallPath::Timeout, false, false, refusal_trusted) == OutcomeKind::Unknown, spec_classify_outcome(CallPath::ToolError, false, false, refusal_trusted) == OutcomeKind::Unknown,
+pub proof fn theorem_the_post_execute_discard_is_never_unknown(confined: bool, read_only_trusted: bool, refusal_trusted: bool,) ensures spec_classify_outcome(CallPath::Discarded, confined, read_only_trusted, refusal_trusted) == (if confined || read_only_trusted { OutcomeKind::NoEffect } else { OutcomeKind::Effect }),
+pub open spec fn spec_refused_path(earlier_starts: u32, confined: bool, read_only_trusted: bool,) -> CallPath { if earlier_starts == 0 || confined || read_only_trusted { CallPath::Refused } else { CallPath::Rerun } }
+pub fn refused_path(earlier_starts: u32, confined: bool, read_only_trusted: bool) -> (r: CallPath) ensures r == spec_refused_path(earlier_starts, confined, read_only_trusted),
+pub proof fn theorem_a_refusal_after_an_earlier_start_is_never_no_effect(earlier_starts: u32, confined: bool, read_only_trusted: bool, refusal_trusted: bool,) ensures (spec_classify_outcome(spec_refused_path(earlier_starts, confined, read_only_trusted), confined, read_only_trusted, refusal_trusted,) == OutcomeKind::NoEffect) <==> (earlier_starts == 0 || confined || read_only_trusted), earlier_starts > 0 &&! confined &&! read_only_trusted ==> spec_classify_outcome(spec_refused_path(earlier_starts, confined, read_only_trusted), confined, read_only_trusted, refusal_trusted,) == OutcomeKind::Unknown, spec_refused_path(earlier_starts, confined, read_only_trusted) is Rerun <==>! spec_may_execute(earlier_starts, confined, read_only_trusted, false),
+pub proof fn theorem_an_authorization_rerun_runs_and_is_never_unknown(can_wait: bool, ends: Seq < crate::agent_authorization::WaitEnd >, confined: bool, read_only_trusted: bool, idempotent: bool, refusal_trusted: bool,) ensures 1 <= crate::agent_authorization::runs(0, can_wait, ends) <= crate::agent_authorization::MAX_AUTHORIZATION_WAITS as int + 1, spec_may_execute(0, confined, read_only_trusted, idempotent), spec_classify_outcome(CallPath::Authorization, confined, read_only_trusted, refusal_trusted) != OutcomeKind::Unknown, spec_classify_outcome(CallPath::AuthorizationRefused, confined, read_only_trusted, refusal_trusted,) == OutcomeKind::NoEffect,
+pub enum Verdict { Landed, NotLanded, Unknowable, }
+impl Clone for Verdict {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Verdict {
+}
+pub open spec fn spec_merge(kind: OutcomeKind, verdict: Verdict) -> OutcomeKind { match kind { OutcomeKind::Unknown => match verdict { Verdict::Landed => OutcomeKind::Effect, Verdict::NotLanded => OutcomeKind::NoEffect, Verdict::Unknowable => OutcomeKind::Unknown, }, _ => kind, } }
+pub fn merge(kind: OutcomeKind, verdict: Verdict) -> (r: OutcomeKind) ensures r == spec_merge(kind, verdict),
+pub proof fn theorem_the_merge_reads_a_kind_only_from_its_verdict(kind: OutcomeKind, verdict: Verdict,) ensures (spec_merge(OutcomeKind::Unknown, verdict) == OutcomeKind::NoEffect) <==> (verdict == Verdict::NotLanded), (spec_merge(OutcomeKind::Unknown, verdict) == OutcomeKind::Effect) <==> (verdict == Verdict::Landed), (spec_merge(OutcomeKind::Unknown, verdict) == OutcomeKind::Unknown) <==> (verdict == Verdict::Unknowable), kind != OutcomeKind::Unknown ==> spec_merge(kind, verdict) == kind,
+pub proof fn theorem_a_merged_no_effect_comes_only_from_a_basis(path: CallPath, confined: bool, read_only_trusted: bool, refusal_trusted: bool, verdict: Verdict,) ensures spec_merge(spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted), verdict,) == OutcomeKind::NoEffect ==> (spec_basis(path, confined, read_only_trusted, refusal_trusted,) || (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted) == OutcomeKind::Unknown && verdict == Verdict::NotLanded)),
+pub open spec fn spec_pending_gate(decision: Gate, pending: bool, probe: bool) -> Gate { if pending { if probe { Gate::Deny } else { spec_stricter(decision, Gate::Ask) } } else { decision } }
+pub fn gate(decision: Gate, pending: bool, probe: bool) -> (r: Gate) ensures r == spec_pending_gate(decision, pending, probe),
+pub proof fn theorem_the_pending_gate_is_monotone(a: Gate, b: Gate, a_pending: bool, b_pending: bool, a_probe: bool, b_probe: bool,) requires spec_gate_rank(a) <= spec_gate_rank(b), a_pending ==> b_pending, a_probe ==> b_probe, ensures spec_gate_rank(spec_pending_gate(a, a_pending, a_probe)) <= spec_gate_rank(spec_pending_gate(b, b_pending, b_probe),), spec_gate_rank(a) <= spec_gate_rank(spec_pending_gate(a, a_pending, a_probe)),
+pub proof fn theorem_a_pending_tool_asks_and_a_probe_refuses(decision: Gate, pending: bool, probe: bool,) ensures spec_pending_gate(Gate::Deny, pending, probe) == Gate::Deny, spec_pending_gate(decision, true, true) == Gate::Deny, spec_gate_rank(spec_pending_gate(decision, true, false)) >= 1, decision != Gate::Deny ==> spec_pending_gate(decision, true, false) == Gate::Ask, spec_pending_gate(decision, false, probe) == decision,
+pub proof fn theorem_the_pending_gate_is_the_pending_term_of_the_final_rule(decision: Gate, pending: bool, probe: bool,) ensures spec_pending_gate(decision, pending, probe) == spec_stricter(decision, spec_pending_gate(Gate::Allow, pending, probe),),
+pub const MAX_PENDING: usize = 4;
+pub struct PendingTool < E > { pub entries: Vec < E >, pub overflowed: bool, pub overflow_signal: Option < E >, pub ask_once: bool, }
+pub enum PendingEvent < E > { Outcome { kind: OutcomeKind, mode: RevMode, entry: E }, Reconciled { at: usize, verdict: Verdict }, Answered { at: usize, landed: bool }, Unreadable, ClearAll, Approved, }
+pub struct PendingView < E > { pub entries: Seq < E >, pub overflowed: bool, pub overflow_signal: Option < E >, pub ask_once: bool, }
+pub open spec fn spec_pending_view < E > (tool: PendingTool < E >) -> PendingView < E > { PendingView { entries: tool.entries @, overflowed: tool.overflowed, overflow_signal: tool.overflow_signal, ask_once: tool.ask_once, } }
+pub open spec fn spec_pends(kind: OutcomeKind, mode: RevMode) -> bool { kind == OutcomeKind::Unknown && mode == RevMode::Enforce }
+pub fn pends(kind: OutcomeKind, mode: RevMode) -> (r: bool) ensures r == spec_pends(kind, mode),
+pub open spec fn spec_gates < E > (tool: PendingView < E >) -> bool { tool.entries.len() > 0 || tool.overflowed || tool.ask_once }
+pub fn gates < E > (tool:& PendingTool < E >) -> (r: bool) ensures r == spec_gates(spec_pending_view(* tool)),
+pub open spec fn spec_fold < E > (tool: PendingView < E >, event: PendingEvent < E >) -> PendingView < E > { match event { PendingEvent::Outcome { kind, mode, entry } => if spec_pends(kind, mode) { if tool.entries.len() < MAX_PENDING { PendingView { entries: tool.entries.push(entry),..tool } } else if ! tool.overflowed { PendingView { overflowed: true, overflow_signal: Some(entry),..tool } } else { tool } } else { tool }, PendingEvent::Reconciled { at, verdict } => if verdict != Verdict::Unknowable && at < tool.entries.len() { PendingView { entries: tool.entries.remove(at as int),..tool } } else { tool }, PendingEvent::Answered { at, landed } => if at < tool.entries.len() { PendingView { entries: tool.entries.remove(at as int), ask_once: tool.ask_once ||! landed,..tool } } else { tool }, PendingEvent::ClearAll => PendingView { entries: Seq::empty(), overflowed: false, overflow_signal: None, ask_once: true, }, PendingEvent::Approved => PendingView { ask_once: false,..tool }, PendingEvent::Unreadable => tool, } }
+pub fn fold_pending < E > (mut tool: PendingTool < E >, event: PendingEvent < E >) -> (r: PendingTool < E >) ensures spec_pending_view(r) == spec_fold(spec_pending_view(tool), event),
+pub open spec fn spec_resolves < E > (event: PendingEvent < E >) -> bool { match event { PendingEvent::Reconciled { verdict,..} => verdict != Verdict::Unknowable, PendingEvent::Answered {..} => true, PendingEvent::ClearAll => true, _ => false, } }
+pub open spec fn spec_adds < E > (event: PendingEvent < E >) -> bool { match event { PendingEvent::Outcome { kind, mode,..} => spec_pends(kind, mode), _ => false, } }
+pub proof fn theorem_the_fold_adds_only_for_an_unknown_outcome_under_enforce < E > (tool: PendingView < E >, event: PendingEvent < E >, entry: E,) ensures (spec_fold(tool, event).entries.len() > tool.entries.len() || (spec_fold(tool, event,).overflowed &&! tool.overflowed)) ==> spec_adds(event), spec_gates(spec_fold(tool, PendingEvent::Outcome { kind: OutcomeKind::Unknown, mode: RevMode::Enforce, entry, },),),
+pub proof fn theorem_only_an_answer_or_a_result_removes_an_entry < E > (tool: PendingView < E >, event: PendingEvent < E >,) ensures ! spec_resolves(event) ==> (spec_fold(tool, event).entries.len() >= tool.entries.len() && forall | i: int | 0 <= i < tool.entries.len() ==> #[trigger] spec_fold(tool, event).entries [i] == tool.entries [i]),
+pub proof fn theorem_an_approval_never_removes_an_entry < E > (tool: PendingView < E >) ensures spec_fold(tool, PendingEvent::Approved).entries == tool.entries, spec_fold(tool, PendingEvent::Approved).overflowed == tool.overflowed, spec_fold(tool, PendingEvent::Approved).overflow_signal == tool.overflow_signal, ! spec_fold(tool, PendingEvent::Approved).ask_once, spec_fold(tool, PendingEvent::Unreadable) == tool,
+pub proof fn theorem_a_persons_not_landed_asks_once < E > (tool: PendingView < E >, event: PendingEvent < E >, at: usize,) ensures at < tool.entries.len() ==> spec_fold(tool, PendingEvent::Answered { at, landed: false },).ask_once, at < tool.entries.len() ==> spec_pending_gate(Gate::Allow, spec_gates(spec_fold(tool, PendingEvent::Answered { at, landed: false })), false,) == Gate::Ask, (tool.ask_once &&! (event is Approved)) ==> spec_fold(tool, event).ask_once,
+pub proof fn theorem_only_clear_all_clears_the_overflow_flag < E > (tool: PendingView < E >, event: PendingEvent < E >,) ensures (tool.overflowed &&! (event is ClearAll)) ==> spec_fold(tool, event).overflowed, ! spec_fold(tool, PendingEvent::ClearAll).overflowed, spec_fold(tool, PendingEvent::ClearAll).entries.len() == 0,
+pub proof fn theorem_the_fold_keeps_at_most_four_entries < E > (tool: PendingView < E >, event: PendingEvent < E >,) requires tool.entries.len() <= MAX_PENDING, ensures spec_fold(tool, event).entries.len() <= MAX_PENDING,
+pub open spec fn spec_fold_all < E > (tool: PendingView < E >, events: Seq < PendingEvent < E >>) -> PendingView < E, > decreases events.len(), { if events.len() == 0 { tool } else { spec_fold_all(spec_fold(tool, events [0]), events.drop_first()) } }
+pub proof fn theorem_an_overflow_gates_until_clear_all < E > (tool: PendingView < E >, events: Seq < PendingEvent < E >>,) ensures (tool.overflowed && forall | i: int | 0 <= i < events.len() ==>! (#[trigger] events [i] is ClearAll)) ==> (spec_fold_all(tool, events).overflowed && spec_gates(spec_fold_all(tool, events),)), tool.entries.len() <= MAX_PENDING ==> spec_fold_all(tool, events).entries.len() <= MAX_PENDING, decreases events.len(),
+pub enum KeyPurpose { Forward, Undo, Fence, }
+impl Clone for KeyPurpose {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for KeyPurpose {
+}
+pub open spec fn spec_purpose_byte(purpose: KeyPurpose) -> u8 { match purpose { KeyPurpose::Forward => 0, KeyPurpose::Undo => 1, KeyPurpose::Fence => 2, } }
+pub fn purpose_byte(purpose: KeyPurpose) -> (r: u8) ensures r == spec_purpose_byte(purpose),
+pub open spec fn spec_be64(value: u64) -> Seq < u8 > { seq ! [(value >> 56u64) as u8, (value >> 48u64) as u8, (value >> 40u64) as u8, (value >> 32u64) as u8, (value >> 24u64) as u8, (value >> 16u64) as u8, (value >> 8u64) as u8, value as u8,] }
+pub open spec fn spec_be32(value: u32) -> Seq < u8 > { seq ! [(value >> 24u32) as u8, (value >> 16u32) as u8, (value >> 8u32) as u8, value as u8,] }
+pub open spec fn spec_preimage(purpose: KeyPurpose, run_id: Seq < u8 >, step: u32, call_id: Seq < u8 >) -> Seq < u8 > { seq ! [0x41u8, 0x48u8, 1u8, spec_purpose_byte(purpose)] + spec_be64(run_id.len() as u64) + run_id + spec_be32(step) + spec_be64(call_id.len() as u64) + call_id }
+fn push_u64(out:& mut Vec < u8 >, value: u64) ensures final(out) @== old(out) @+ spec_be64(value),
+fn push_u32(out:& mut Vec < u8 >, value: u32) ensures final(out) @== old(out) @+ spec_be32(value),
+fn push_bytes(out:& mut Vec < u8 >, bytes:& [u8]) ensures final(out) @== old(out) @+ bytes @,
+pub fn key_preimage(purpose: KeyPurpose, run_id:& [u8], step: u32, call_id:& [u8]) -> (r: Vec < u8 >) ensures r @== spec_preimage(purpose, run_id @, step, call_id @),
+proof fn lemma_be64_injective(a: u64, b: u64) requires spec_be64(a) == spec_be64(b), ensures a == b,
+proof fn lemma_be32_injective(a: u32, b: u32) requires spec_be32(a) == spec_be32(b), ensures a == b,
+pub proof fn theorem_the_key_preimage_is_injective(p1: KeyPurpose, r1: Seq < u8 >, s1: u32, c1: Seq < u8 >, p2: KeyPurpose, r2: Seq < u8 >, s2: u32, c2: Seq < u8 >,) requires r1.len() <= u64::MAX, c1.len() <= u64::MAX, r2.len() <= u64::MAX, c2.len() <= u64::MAX, spec_preimage(p1, r1, s1, c1) == spec_preimage(p2, r2, s2, c2), ensures p1 == p2, r1 == r2, s1 == s2, c1 == c2,
+pub proof fn theorem_a_forward_key_never_equals_an_undo_key(r1: Seq < u8 >, s1: u32, c1: Seq < u8 >, r2: Seq < u8 >, s2: u32, c2: Seq < u8 >,) ensures spec_preimage(KeyPurpose::Forward, r1, s1, c1) != spec_preimage(KeyPurpose::Undo, r2, s2, c2),
+pub enum Compensation { Restored, AlreadyRestored, Fenced, NotLanded, Expired, Conflict, Erased, NeedsAuthorization, Refused, RefusedOpen, Unsupported, InDoubt, Unknown, }
+impl Clone for Compensation {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Compensation {
+}
+pub enum TokenState { Open, Settled, }
+impl Clone for TokenState {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for TokenState {
+}
+pub enum AfterFailure { Retry, InDoubt, }
+impl Clone for AfterFailure {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for AfterFailure {
+}
+pub open spec fn spec_settles(status: Compensation) -> bool { ! (status == Compensation::NeedsAuthorization || status == Compensation::RefusedOpen) }
+pub fn settles(status: Compensation) -> (r: bool) ensures r == spec_settles(status),
+pub open spec fn spec_fold_token(state: TokenState, status: Compensation) -> TokenState { if state == TokenState::Settled || spec_settles(status) { TokenState::Settled } else { TokenState::Open } }
+pub fn fold_token(state: TokenState, status: Compensation) -> (r: TokenState) ensures r == spec_fold_token(state, status),
+pub open spec fn spec_may_compensate(state: TokenState, earlier_starts: u32, inverse_idempotent: bool,) -> bool { state == TokenState::Open && spec_may_execute(earlier_starts, false, false, inverse_idempotent) }
+pub fn may_compensate(state: TokenState, earlier_starts: u32, inverse_idempotent: bool) -> (r: bool) ensures r == spec_may_compensate(state, earlier_starts, inverse_idempotent),
+pub open spec fn spec_after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFailure { if retryable && inverse_idempotent { AfterFailure::Retry } else { AfterFailure::InDoubt } }
+pub fn after_failure(retryable: bool, inverse_idempotent: bool) -> (r: AfterFailure) ensures r == spec_after_failure(retryable, inverse_idempotent),
+pub open spec fn spec_fold_tokens(state: TokenState, statuses: Seq < Compensation >) -> TokenState decreases statuses.len(), { if statuses.len() == 0 { state } else { spec_fold_tokens(spec_fold_token(state, statuses [0]), statuses.drop_first()) } }
+pub open spec fn spec_token_rank(state: TokenState) -> int { match state { TokenState::Open => 0, TokenState::Settled => 1, } }
+pub proof fn theorem_in_doubt_and_each_terminal_status_settle(status: Compensation) ensures spec_settles(Compensation::InDoubt), spec_settles(Compensation::Unknown), spec_settles(Compensation::Restored), spec_settles(Compensation::Expired), spec_settles(Compensation::Erased), spec_settles(Compensation::Refused), ! spec_settles(Compensation::RefusedOpen), ! spec_settles(Compensation::NeedsAuthorization), spec_settles(status) ==> spec_fold_token(TokenState::Open, status) == TokenState::Settled,
+pub proof fn theorem_a_settled_token_never_compensates_again(earlier_starts: u32, inverse_idempotent: bool,) ensures ! spec_may_compensate(TokenState::Settled, earlier_starts, inverse_idempotent),
+pub proof fn theorem_the_fold_never_goes_back(state: TokenState, status: Compensation) ensures spec_token_rank(spec_fold_token(state, status)) >= spec_token_rank(state), spec_fold_token(TokenState::Settled, status) == TokenState::Settled,
+pub proof fn lemma_a_settled_fold_stays_settled(statuses: Seq < Compensation >) ensures spec_fold_tokens(TokenState::Settled, statuses) == TokenState::Settled, decreases statuses.len(),
+pub proof fn theorem_one_settling_status_settles_the_whole_fold(state: TokenState, statuses: Seq < Compensation >, i: int,) requires 0 <= i < statuses.len(), spec_settles(statuses [i]), ensures spec_fold_tokens(state, statuses) == TokenState::Settled, ! spec_may_compensate(spec_fold_tokens(state, statuses), 0, true), decreases statuses.len(),
+pub proof fn theorem_a_carried_fold_equals_the_whole_fold(state: TokenState, earlier: Seq < Compensation >, later: Seq < Compensation >,) ensures spec_fold_tokens(spec_fold_tokens(state, earlier), later) == spec_fold_tokens(state, earlier + later), decreases earlier.len(),
+pub proof fn theorem_a_plain_inverse_runs_at_most_once(earlier_starts: u32, retryable: bool) ensures earlier_starts > 0 ==>! spec_may_compensate(TokenState::Open, earlier_starts, false), spec_may_compensate(TokenState::Open, 0, false), spec_after_failure(retryable, false) == AfterFailure::InDoubt, spec_after_failure(retryable, true) == AfterFailure::Retry ==> retryable,
+pub enum Pass { Running, Stopped, }
+impl Clone for Pass {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Pass {
+}
+pub open spec fn spec_compensated(status: Compensation) -> bool { status == Compensation::Restored || status == Compensation::AlreadyRestored || status == Compensation::Fenced || status == Compensation::NotLanded }
+pub fn compensated(status: Compensation) -> (r: bool) ensures r == spec_compensated(status),
+pub open spec fn spec_pass_step(pass: Pass, status: Compensation) -> Pass { if pass == Pass::Running && spec_compensated(status) { Pass::Running } else { Pass::Stopped } }
+pub fn pass_step(pass: Pass, status: Compensation) -> (r: Pass) ensures r == spec_pass_step(pass, status),
+pub open spec fn spec_pass_runs(pass: Pass) -> bool { pass == Pass::Running }
+pub fn pass_runs(pass: Pass) -> (r: bool) ensures r == spec_pass_runs(pass),
+pub open spec fn spec_undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool { step_unit == unit && phase == Phase::Open }
+pub fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> (r: bool) ensures r == spec_undo_allowed(step_unit, unit, phase),
+pub open spec fn spec_pass(pass: Pass, statuses: Seq < Compensation >) -> Pass decreases statuses.len(), { if statuses.len() == 0 { pass } else { spec_pass(spec_pass_step(pass, statuses [0]), statuses.drop_first()) } }
+pub proof fn lemma_a_stopped_pass_stays_stopped(statuses: Seq < Compensation >) ensures spec_pass(Pass::Stopped, statuses) == Pass::Stopped, decreases statuses.len(),
+pub proof fn theorem_only_a_gone_or_fenced_effect_is_a_success() ensures spec_compensated(Compensation::Restored), spec_compensated(Compensation::NotLanded), ! spec_compensated(Compensation::InDoubt), ! spec_compensated(Compensation::Conflict), ! spec_compensated(Compensation::Expired), ! spec_compensated(Compensation::RefusedOpen), ! spec_compensated(Compensation::NeedsAuthorization), ! spec_compensated(Compensation::Unknown),
+pub proof fn theorem_a_step_runs_only_after_newer_successes(statuses: Seq < Compensation >, i: int, j: int,) requires 0 <= j < i <= statuses.len(), spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))), ensures spec_compensated(statuses [j]), decreases i,
+pub proof fn theorem_no_step_runs_after_a_failure(statuses: Seq < Compensation >, j: int, i: int) requires 0 <= j < i <= statuses.len(), ! spec_compensated(statuses [j]), ensures ! spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))),
+pub proof fn theorem_no_backward_undo_follows_a_pivot(seq: u32, pivot: Role, violation: bool,) requires pivot == Role::P || pivot == Role::R, seq < u32::MAX, ensures ! spec_undo_allowed(seq, seq, spec_settle(Phase::Open, Some(pivot), violation)), ! spec_undo_allowed(seq, spec_strike(seq, true), Phase::Open), spec_undo_allowed(seq, seq, Phase::Open), ! spec_undo_allowed(seq, seq, Phase::Committed), ! spec_undo_allowed(seq, seq, Phase::Breached),
+pub enum Fence { None, VersionCas, KeyedCreate, HarnessHistory, Unknown, }
+impl Clone for Fence {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Fence {
+}
+pub enum FenceStep { Undo, Bump, Conflict, }
+impl Clone for FenceStep {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for FenceStep {
+}
+pub enum FenceGuard { Post, Before, }
+impl Clone for FenceGuard {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for FenceGuard {
+}
+pub open spec fn spec_remote_fence(fence: Fence) -> bool { fence == Fence::VersionCas || fence == Fence::KeyedCreate }
+pub fn remote_fence(fence: Fence) -> (r: bool) ensures r == spec_remote_fence(fence),
+pub open spec fn spec_fenced_class(class: Reversibility, fence: Fence) -> Reversibility { if class == Reversibility::Clean &&! spec_remote_fence(fence) { Reversibility::Residue } else { class } }
+pub fn fenced_class(class: Reversibility, fence: Fence) -> (r: Reversibility) ensures r == spec_fenced_class(class, fence),
+pub open spec fn spec_fence_step(at_post: bool, at_before: bool) -> FenceStep { if at_post &&! at_before { FenceStep::Undo } else if at_before &&! at_post { FenceStep::Bump } else { FenceStep::Conflict } }
+pub fn fence_step(at_post: bool, at_before: bool) -> (r: FenceStep) ensures r == spec_fence_step(at_post, at_before),
+pub open spec fn spec_fence_guard(step: FenceStep) -> Option < FenceGuard > { match step { FenceStep::Undo => Some(FenceGuard::Post), FenceStep::Bump => Some(FenceGuard::Before), FenceStep::Conflict => None, } }
+pub fn fence_guard(step: FenceStep) -> (r: Option < FenceGuard >) ensures r == spec_fence_guard(step),
+pub open spec fn spec_fence_status(step: FenceStep, landed: bool) -> Compensation { if step == FenceStep::Undo && landed { Compensation::Restored } else if step == FenceStep::Bump && landed { Compensation::Fenced } else { Compensation::Conflict } }
+pub fn fence_status(step: FenceStep, landed: bool) -> (r: Compensation) ensures r == spec_fence_status(step, landed),
+pub open spec fn spec_guarded_write(ver: nat, guard: Option < FenceGuard >, v0: nat, post: nat) -> nat { match guard { Some(FenceGuard::Post) => if ver == post { ver + 1 } else { ver }, Some(FenceGuard::Before) => if ver == v0 { ver + 1 } else { ver }, None => ver, } }
+pub open spec fn spec_step_at(read: nat, v0: nat, post: nat) -> FenceStep { spec_fence_step(read == post, read == v0) }
+pub open spec fn spec_after_compensation(read: nat, write: nat, v0: nat, post: nat) -> nat { spec_guarded_write(write, spec_fence_guard(spec_step_at(read, v0, post)), v0, post) }
+pub proof fn theorem_the_fence_branch_leaves_the_forward_precondition_false(read: nat, write: nat, v0: nat, post: nat,) requires v0 < post, v0 <= read, read <= write, ensures spec_step_at(read, v0, post) == FenceStep::Undo ==> read == post, spec_step_at(read, v0, post) == FenceStep::Bump ==> read == v0, spec_after_compensation(read, write, v0, post) != write ==> write == read, spec_after_compensation(read, write, v0, post) != write ==> spec_step_at(read, v0, post) != FenceStep::Conflict, spec_after_compensation(read, write, v0, post) >= write, spec_after_compensation(read, write, v0, post) > v0,
+pub proof fn theorem_a_fence_status_reports_only_a_landed_write(read: nat, write: nat, v0: nat, post: nat,) requires v0 < post, v0 <= read, read <= write, ensures spec_fence_status(spec_step_at(read, v0, post), spec_after_compensation(read, write, v0, post) != write,) == Compensation::Restored ==> write == post, spec_fence_status(spec_step_at(read, v0, post), spec_after_compensation(read, write, v0, post) != write,) == Compensation::Fenced ==> write == v0, spec_fence_status(spec_step_at(read, v0, post), spec_after_compensation(read, write, v0, post) != write,) == Compensation::Conflict ==> spec_after_compensation(read, write, v0, post) == write,
+pub proof fn theorem_a_late_forward_never_lands_after_a_compensation(read: nat, write: nat, later: nat, v0: nat, post: nat,) requires v0 < post, v0 <= read, read <= write, spec_after_compensation(read, write, v0, post) <= later, ensures later != v0, spec_guarded_write(later, Some(FenceGuard::Before), v0, post) == later,
+pub proof fn theorem_a_remote_target_is_clean_only_with_a_fence(class: Reversibility, fence: Fence) ensures spec_fenced_class(class, fence) == Reversibility::Clean ==> spec_remote_fence(fence), spec_class_rank(spec_fenced_class(class, fence)) >= spec_class_rank(class), class != Reversibility::Clean ==> spec_fenced_class(class, fence) == class, ! spec_remote_fence(Fence::None), ! spec_remote_fence(Fence::HarnessHistory), ! spec_remote_fence(Fence::Unknown),
+pub enum Lookup { None, Eventual, Strong, }
+impl Clone for Lookup {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Lookup {
+}
+pub enum Provenance { None, KeyName, KeyStamp, }
+impl Clone for Provenance {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Provenance {
+}
+pub open spec fn spec_strong_lookup(lookup: Lookup) -> bool { lookup == Lookup::Strong }
+pub fn strong_lookup(lookup: Lookup) -> (r: bool) ensures r == spec_strong_lookup(lookup),
+pub open spec fn spec_key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> bool { (provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp && stamp_at_post) }
+pub fn key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> (r: bool) ensures r == spec_key_proved(provenance, name_keyed, stamp_at_post),
+pub open spec fn spec_kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> Verdict { if verdict == Verdict::Landed { Verdict::Landed } else if verdict == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0 { Verdict::NotLanded } else { Verdict::Unknowable } }
+pub fn kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> (r: Verdict) ensures r == spec_kept_verdict(lookup, verdict, at_v0),
+pub open spec fn spec_if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> bool { spec_strong_lookup(lookup) && proved && verdict == Verdict::Landed }
+pub fn if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> (r: bool) ensures r == spec_if_present(lookup, verdict, proved),
+pub open spec fn spec_readback_due(status: Compensation, fenced: bool) -> bool { ! fenced && status == Compensation::NotLanded }
+pub fn readback_due(status: Compensation, fenced: bool) -> (r: bool) ensures r == spec_readback_due(status, fenced),
+pub proof fn theorem_if_present_needs_a_proof_by_key(lookup: Lookup, verdict: Verdict, provenance: Provenance, name_keyed: bool, stamp_at_post: bool,) ensures spec_if_present(lookup, verdict, spec_key_proved(provenance, name_keyed, stamp_at_post)) ==> spec_strong_lookup(lookup) && verdict == Verdict::Landed && ((provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp && stamp_at_post)), ! spec_if_present(lookup, verdict, spec_key_proved(Provenance::None, name_keyed, stamp_at_post)), ! spec_if_present(Lookup::Eventual, verdict, true), ! spec_if_present(Lookup::None, verdict, true),
+pub proof fn theorem_a_kept_not_landed_needs_a_strong_lookup_at_v0(lookup: Lookup, verdict: Verdict, at_v0: bool,) ensures spec_kept_verdict(lookup, verdict, at_v0) == Verdict::NotLanded ==> verdict == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0, spec_kept_verdict(Lookup::Eventual, verdict, at_v0) != Verdict::NotLanded, spec_kept_verdict(lookup, verdict, at_v0) == Verdict::Landed ==> verdict == Verdict::Landed,
+pub proof fn theorem_an_unknown_reconcile_gives_p_and_escalation(lookup: Lookup, at_v0: bool, bound: Role, exec: Role, token: bool,) requires bound != Role::Local, ensures spec_merge(OutcomeKind::Unknown, spec_kept_verdict(lookup, Verdict::Unknowable, at_v0)) == OutcomeKind::Unknown, spec_pends(OutcomeKind::Unknown, RevMode::Enforce), spec_outcome_role(Landed::Unknown, bound, exec, token, false) == Some(Role::P),
+pub proof fn theorem_a_landed_reconcile_without_a_proof_is_p(lookup: Lookup, bound: Role) ensures spec_outcome_role(Landed::Effect, bound, Role::C, spec_if_present(lookup, Verdict::Landed, false), false,) == Some(Role::P),
+pub proof fn theorem_only_an_unfenced_not_landed_schedules_a_readback(status: Compensation, fenced: bool,) ensures spec_readback_due(status, fenced) ==> status == Compensation::NotLanded &&! fenced, ! spec_readback_due(status, true),
+pub open spec fn spec_undo_valid_until(tool: Option < i64 >, anchor: i64, window: i64) -> Option < i64 > { if window <= 0 { None } else { let horizon: i64 = if anchor as int + window as int > i64::MAX as int { i64::MAX } else { (anchor + window) as i64 }; match tool { Some(bound) => if bound < horizon { Some(bound) } else { Some(horizon) }, None => Some(horizon), } } }
+pub fn undo_valid_until(tool: Option < i64 >, anchor: i64, window: i64) -> (r: Option < i64 >) ensures r == spec_undo_valid_until(tool, anchor, window),
+pub open spec fn spec_remote_expiry_kept(expiry: Option < i64 >, valid_until: i64) -> bool { match expiry { Some(at) => at <= valid_until, None => false, } }
+pub fn remote_expiry_kept(expiry: Option < i64 >, valid_until: i64) -> (r: bool) ensures r == spec_remote_expiry_kept(expiry, valid_until),
+pub proof fn theorem_the_clamp_never_raises_a_tool_bound(tool: Option < i64 >, anchor: i64, window: i64,) ensures window <= 0 ==> spec_undo_valid_until(tool, anchor, window) == None::< i64 >, window > 0 ==> spec_undo_valid_until(tool, anchor, window) is Some, spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> kept as int <= anchor as int + window as int, spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (tool matches Some(bound,) ==> kept <= bound), spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (tool == Some(kept) || kept == i64::MAX || kept as int == anchor as int + window as int),
+pub proof fn theorem_a_kept_copy_never_outlives_its_token(expiry: Option < i64 >, valid_until: i64) ensures spec_remote_expiry_kept(expiry, valid_until) ==> (expiry matches Some(at) && at <= valid_until), ! spec_remote_expiry_kept(None, valid_until),
+pub proof fn theorem_the_window_bounds_each_kept_copy(tool: Option < i64 >, anchor: i64, window: i64, expiry: Option < i64 >,) ensures spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (spec_remote_expiry_kept(expiry, kept) ==> (expiry matches Some(at) && at as int <= anchor as int + window as int)),
+pub open spec fn spec_root_undoable(terminal: bool, continued: bool, migrated: bool, durable: bool,) -> bool { terminal &&! continued &&! migrated &&! durable }
+pub fn root_undoable(terminal: bool, continued: bool, migrated: bool, durable: bool) -> (r: bool) ensures r == spec_root_undoable(terminal, continued, migrated, durable),
+pub open spec fn spec_token_undoable(unit_open: bool, state: TokenState, valid_until: Option < i64 >, now: i64,) -> bool { unit_open && state == TokenState::Open && (valid_until matches Some(until) && until > now) }
+pub fn token_undoable(unit_open: bool, state: TokenState, valid_until_ms: Option < i64 >, now_ms: i64) -> (r: bool) ensures r == spec_token_undoable(unit_open, state, valid_until_ms, now_ms),
+pub proof fn theorem_admission_refuses_a_live_continued_or_durable_root(terminal: bool, continued: bool, migrated: bool, durable: bool,) ensures ! spec_root_undoable(false, continued, migrated, durable), ! spec_root_undoable(terminal, true, migrated, durable), ! spec_root_undoable(terminal, continued, true, durable), ! spec_root_undoable(terminal, continued, migrated, true), spec_root_undoable(true, false, false, false),
+pub proof fn theorem_admission_refuses_a_committed_unbounded_or_settled_token(unit_open: bool, state: TokenState, valid_until: Option < i64 >, now: i64,) ensures ! spec_token_undoable(false, state, valid_until, now), ! spec_token_undoable(unit_open, state, None, now), ! spec_token_undoable(unit_open, TokenState::Settled, valid_until, now), valid_until matches Some(until) && until <= now ==>! spec_token_undoable(unit_open, state, valid_until, now,), spec_token_undoable(unit_open, state, valid_until, now) ==> (valid_until matches Some(until,) && until > now),
+pub proof fn theorem_a_restart_takes_no_settled_token(earlier: Seq < Compensation >, i: int, valid_until: Option < i64 >, now: i64,) requires 0 <= i < earlier.len(), spec_settles(earlier [i]), ensures ! spec_token_undoable(true, spec_fold_tokens(TokenState::Open, earlier), valid_until, now),
+pub open spec fn spec_lift(class: Reversibility, verified: bool, compensable: bool) -> Reversibility { spec_clamp(class, verified || compensable) }
+pub fn lift(class: Reversibility, verified: bool, compensable: bool) -> (r: Reversibility) ensures r == spec_lift(class, verified, compensable),
+pub open spec fn spec_accepted_class(bound: Reversibility, captured: Reversibility, enforced: bool,) -> Reversibility { if enforced && bound != Reversibility::Unknown && spec_class_rank(captured) < spec_class_rank(bound) { captured } else { bound } }
+pub fn accepted_class(bound: Reversibility, captured: Reversibility, enforced: bool) -> (r: Reversibility) ensures r == spec_accepted_class(bound, captured, enforced),
+pub open spec fn spec_harness_verified(listed: bool, confined: bool, workspace: bool) -> bool { confined || (listed &&! workspace) }
+pub fn harness_verified(listed: bool, confined: bool, workspace: bool) -> (r: bool) ensures r == spec_harness_verified(listed, confined, workspace),
+pub open spec fn spec_rev_at(class: Reversibility, valid_until: Option < i64 >, t: i64) -> Reversibility { match valid_until { Some(until) => if t < until { class } else { spec_clamp(class, false) }, None => spec_clamp(class, false), } }
+pub fn rev_at(class: Reversibility, valid_until: Option < i64 >, t: i64) -> (r: Reversibility) ensures r == spec_rev_at(class, valid_until, t),
+pub open spec fn spec_lifted_role(scope: ToolEffect, class: Reversibility, verified: bool, lifted: bool, confined: bool, retriable: bool,) -> Role { let c = spec_clamp(class, verified || lifted); if c == Reversibility::Unknown { Role::P } else if spec_local(scope, verified, confined) { Role::Local } else if c == Reversibility::Clean || c == Reversibility::Residue { Role::C } else if retriable { Role::R } else { Role::P } }
+pub fn lifted_role(scope: ToolEffect, class: Reversibility, verified: bool, lifted: bool, confined: bool, retriable: bool,) -> (r: Role) ensures r == spec_lifted_role(scope, class, verified, lifted, confined, retriable),
+pub proof fn theorem_the_lift_is_the_clamp_without_a_held_undo(class: Reversibility, verified: bool, compensable: bool,) ensures spec_lift(class, verified, false) == spec_clamp(class, verified), verified || compensable ==> spec_lift(class, verified, compensable) == class, spec_class_rank(spec_lift(class, verified, compensable)) <= spec_class_rank(spec_clamp(class, verified),), spec_class_rank(class) <= spec_class_rank(spec_lift(class, verified, compensable)),
+pub proof fn theorem_only_an_enforced_precondition_lowers_a_class(bound: Reversibility, captured: Reversibility, enforced: bool,) ensures spec_class_rank(spec_accepted_class(bound, captured, enforced)) <= spec_class_rank(bound), ! enforced ==> spec_accepted_class(bound, captured, enforced) == bound, spec_accepted_class(Reversibility::Unknown, captured, enforced) == Reversibility::Unknown, spec_accepted_class(bound, captured, enforced) == bound || spec_accepted_class(bound, captured, enforced,) == captured,
+pub proof fn theorem_an_unconfined_workspace_tool_is_not_harness_verified(listed: bool) ensures ! spec_harness_verified(listed, false, true), spec_harness_verified(listed, true, true), spec_harness_verified(true, false, false), ! spec_harness_verified(false, false, false),
+pub proof fn theorem_the_lift_changes_no_unlifted_role(scope: ToolEffect, class: Reversibility, verified: bool, compensable: bool, confined: bool, retriable: bool,) ensures spec_lifted_role(scope, class, verified, false, confined, retriable) == spec_role(scope, class, verified, confined, retriable,), spec_lifted_role(scope, spec_lift(class, verified, compensable), verified, true, confined, retriable,) == Role::C ==> (verified || compensable) && class != Reversibility::Unknown && class != Reversibility::Irreversible,
+pub proof fn theorem_the_class_at_a_time_never_falls(class: Reversibility, valid_until: Option < i64 >, t: i64, u: i64,) requires t <= u, ensures spec_class_rank(spec_rev_at(class, valid_until, t)) <= spec_class_rank(spec_rev_at(class, valid_until, u),), valid_until matches Some(until) && t < until ==> spec_rev_at(class, valid_until, t) == class, valid_until matches Some(until) && until <= t ==> spec_rev_at(class, valid_until, t) == spec_clamp(class, false), spec_rev_at(class, None, t) == spec_clamp(class, false),
 
 ## formal/verus/src/agent_sampling.rs
 pub const MAX_PARALLEL_CHILDREN: u32 = 16;
@@ -270,6 +711,35 @@ pub open spec fn spec_next_doc_version(current: Option < u64 >) -> Option < u64 
 pub fn next_doc_version(current: Option < u64 >) -> (r: Option < u64 >) ensures r == spec_next_doc_version(current), current.is_none() ==> r == Some(1u64), current.is_some() && r.is_some() ==> r.unwrap() == current.unwrap() + 1, r.is_none() ==> current == Some(u64::MAX),
 pub proof fn a_version_only_grows(current: u64) requires current < u64::MAX, ensures spec_next_doc_version(Some(current)).unwrap() > current, spec_next_doc_version(Some(current)).unwrap() >= 1,
 
+## formal/verus/src/agent_swarm.rs
+pub enum ItemStatus { Open, Claimed, Merged, Dropped, }
+pub enum ClaimRefusal { Taken, Closed, AtCap, EpochFull, }
+pub enum ClaimDecision { Take { epoch: u64, }, Keep, Refuse(ClaimRefusal), }
+pub open spec fn spec_take(epoch: u64, held: u32, cap: u32) -> ClaimDecision { if held >= cap { ClaimDecision::Refuse(ClaimRefusal::AtCap) } else if epoch == u64::MAX { ClaimDecision::Refuse(ClaimRefusal::EpochFull) } else { ClaimDecision::Take { epoch: (epoch + 1) as u64 } } }
+pub open spec fn spec_decide_claim(status: ItemStatus, mine: bool, live: bool, epoch: u64, held: u32, cap: u32,) -> ClaimDecision { match status { ItemStatus::Merged => ClaimDecision::Refuse(ClaimRefusal::Closed), ItemStatus::Dropped => ClaimDecision::Refuse(ClaimRefusal::Closed), ItemStatus::Claimed => if mine { ClaimDecision::Keep } else if live { ClaimDecision::Refuse(ClaimRefusal::Taken) } else { spec_take(epoch, held, cap) }, ItemStatus::Open => spec_take(epoch, held, cap), } }
+pub fn take(epoch: u64, held: u32, cap: u32) -> (r: ClaimDecision) ensures r == spec_take(epoch, held, cap),
+pub fn decide_claim(status: ItemStatus, mine: bool, live: bool, epoch: u64, held: u32, cap: u32,) -> (r: ClaimDecision) ensures r == spec_decide_claim(status, mine, live, epoch, held, cap),
+pub proof fn theorem_a_take_respects_a_live_lease(status: ItemStatus, mine: bool, live: bool, epoch: u64, held: u32, cap: u32, next: u64,) requires spec_decide_claim(status, mine, live, epoch, held, cap) == (ClaimDecision::Take { epoch: next }), ensures status == ItemStatus::Open || (status == ItemStatus::Claimed &&! mine &&! live), held < cap, next as int == epoch as int + 1,
+pub proof fn theorem_closed_items_refuse_and_holders_keep(status: ItemStatus, mine: bool, live: bool, epoch: u64, held: u32, cap: u32,) ensures (status == ItemStatus::Merged || status == ItemStatus::Dropped) ==> spec_decide_claim(status, mine, live, epoch, held, cap,) == ClaimDecision::Refuse(ClaimRefusal::Closed), status == ItemStatus::Claimed && mine ==> spec_decide_claim(status, mine, live, epoch, held, cap,) == ClaimDecision::Keep,
+pub open spec fn spec_lease_end(now_ms: i64, lease_ms: i64) -> i64 { let step: int = if lease_ms < 1 { 1 } else { lease_ms as int }; if now_ms + step > i64::MAX { i64::MAX } else { (now_ms + step) as i64 } }
+pub fn lease_end(now_ms: i64, lease_ms: i64) -> (r: i64) ensures r == spec_lease_end(now_ms, lease_ms), now_ms < i64::MAX ==> now_ms < r, now_ms <= r,
+pub enum FenceRefusal { NotClaimed, NotHolder, StaleEpoch, }
+pub open spec fn spec_fence(status: ItemStatus, holder_matches: bool, epoch_matches: bool) -> Option < FenceRefusal, > { match status { ItemStatus::Claimed => if ! holder_matches { Some(FenceRefusal::NotHolder) } else if ! epoch_matches { Some(FenceRefusal::StaleEpoch) } else { None }, _ => Some(FenceRefusal::NotClaimed), } }
+pub fn fence(status: ItemStatus, holder_matches: bool, epoch_matches: bool) -> (r: Option < FenceRefusal, >) ensures r == spec_fence(status, holder_matches, epoch_matches), r.is_none() <==> (status == ItemStatus::Claimed && holder_matches && epoch_matches),
+pub struct Item { pub status: ItemStatus, pub holder: int, pub epoch: u64, pub lease_until: i64, pub base: u64, }
+pub open spec fn claimed(item: Item, member: int, now: i64, lease: i64, held: u32, cap: u32, main: u64,) -> Item { let decision = spec_decide_claim(item.status, item.holder == member, now < item.lease_until, item.epoch, held, cap,); match decision { ClaimDecision::Take { epoch } => Item { status: ItemStatus::Claimed, holder: member, epoch, lease_until: spec_lease_end(now, lease), base: main, }, ClaimDecision::Keep => Item { status: item.status, holder: item.holder, epoch: item.epoch, lease_until: spec_lease_end(now, lease), base: main, }, ClaimDecision::Refuse(_) => item, } }
+pub proof fn theorem_a_new_holder_fences_out_the_old_one(item: Item, member: int, now: i64, lease: i64, held: u32, cap: u32, main: u64, old_epoch: u64,) requires item.status == ItemStatus::Claimed, old_epoch <= item.epoch, ensures ({ let next = claimed(item, member, now, lease, held, cap, main); &&& item.epoch <= next.epoch &&& next.holder != item.holder ==> item.epoch < next.epoch &&& next.holder != item.holder ==> spec_fence(next.status, item.holder == next.holder, old_epoch == next.epoch,).is_some() &&& next.holder != item.holder ==> spec_fence(next.status, true, old_epoch == next.epoch,) == Some(FenceRefusal::StaleEpoch) }),
+pub proof fn theorem_a_live_lease_keeps_its_holder(item: Item, member: int, now: i64, lease: i64, held: u32, cap: u32, main: u64,) requires item.status == ItemStatus::Claimed, item.holder != member, now < item.lease_until, ensures claimed(item, member, now, lease, held, cap, main) == item,
+pub proof fn theorem_a_claim_records_main_as_base(item: Item, member: int, now: i64, lease: i64, held: u32, cap: u32, main: u64,) ensures ({ let next = claimed(item, member, now, lease, held, cap, main); let decision = spec_decide_claim(item.status, item.holder == member, now < item.lease_until, item.epoch, held, cap,); &&&! (decision is Refuse) ==> next.base == main &&& item.status == ItemStatus::Claimed && item.holder == member ==> { &&& next.base == main &&& next.holder == item.holder &&& next.epoch == item.epoch &&& next.status == ItemStatus::Claimed } }),
+pub enum Pick { Ours, Theirs, Conflict, }
+pub open spec fn spec_pick(ours_is_base: bool, theirs_is_base: bool, ours_is_theirs: bool) -> Pick { if ours_is_base { Pick::Theirs } else if theirs_is_base || ours_is_theirs { Pick::Ours } else { Pick::Conflict } }
+pub fn pick(ours_is_base: bool, theirs_is_base: bool, ours_is_theirs: bool) -> (r: Pick) ensures r == spec_pick(ours_is_base, theirs_is_base, ours_is_theirs),
+pub open spec fn chosen(base: int, ours: int, theirs: int) -> Option < int > { match spec_pick(ours == base, theirs == base, ours == theirs) { Pick::Ours => Some(ours), Pick::Theirs => Some(theirs), Pick::Conflict => None, } }
+pub proof fn theorem_a_merge_keeps_every_change(base: int, ours: int, theirs: int) ensures chosen(base, ours, theirs).is_none() <==> (ours != base && theirs != base && ours != theirs), chosen(base, ours, theirs).is_some() && ours != base ==> chosen(base, ours, theirs) == Some(ours,), chosen(base, ours, theirs).is_some() && theirs != base ==> chosen(base, ours, theirs) == Some(theirs), ours == base && theirs == base ==> chosen(base, ours, theirs) == Some(base),
+pub enum Bar { Improve { margin: i64, }, NoRegression, }
+pub open spec fn spec_passes(bar: Bar, candidate: i64, main: i64) -> bool { match bar { Bar::NoRegression => candidate >= main, Bar::Improve { margin } => { let gain: int = if margin < 0 { 0 } else { margin as int }; candidate > main + gain }, } }
+pub fn passes(bar: Bar, candidate: i64, main: i64) -> (r: bool) ensures r == spec_passes(bar, candidate, main), r && bar == (Bar::Improve { margin: 0 }) ==> candidate > main,
+
 ## formal/verus/src/agent_sweep.rs
 pub const MAX_PARALLEL_CHILDREN: u32 = 16;
 pub enum SweepPlan { Run { items: u32, draws: u32 }, TooManyConcurrent, }
@@ -293,9 +763,7 @@ proof fn lemma_winner_upto(s: Seq < (u32, Option < u32 >) >, n: u32) requires s.
 pub proof fn theorem_the_winner_has_the_most_votes(s: Seq < (u32, Option < u32 >) >, keys: u32) requires s.len() <= u32::MAX, ensures winner_upto(s, keys) is None <==> forall | j: u32 | j < keys ==> #[trigger] votes_of(s, j) == 0, winner_upto(s, keys) matches Some(w) ==> w.0 < keys && w.1 > 0 && w.1 as nat == votes_of(s, w.0,) && w.2 == first_of(s, w.0), winner_upto(s, keys) matches Some(w) ==> forall | j: u32 | j < keys ==> votes_of(s, j) <= w.1 as nat && (#[trigger] votes_of(s, j) == w.1 as nat ==> w.2 <= first_of(s, j)),
 pub proof fn theorem_an_early_stop_keeps_the_winner(s: Seq < (u32, Option < u32 >) >, e: Seq < (u32, Option < u32 >) >, keys: u32, all_keys: u32, second: u32, left: u32,) requires s.len() + e.len() <= u32::MAX, keyed_below(s, keys), keys <= all_keys, winner_upto(s, keys) is Some, forall | j: u32 | j < keys && j != winner_upto(s, keys).unwrap().0 ==> #[trigger] votes_of(s, j) <= second, winner_upto(s, keys).unwrap().1 as int > second as int + left as int, e.len() <= left, ensures winner_upto(s + e, all_keys) is Some, winner_upto(s + e, all_keys).unwrap().0 == winner_upto(s, keys).unwrap().0,
 proof fn lemma_first_steps_commute(f: u32, a: (u32, Option < u32 >), b: (u32, Option < u32 >), key: u32) ensures first_step(first_step(f, a, key), b, key) == first_step(first_step(f, b, key), a, key),
-proof fn lemma_remove(s: Seq < (u32, Option < u32 >) >, i: int, key: u32) requires 0 <= i < s.len(), ensures votes_of(s, key) == votes_of(s.remove(i), key) + if s [i].1 == Some(key)
-else { 0nat }
-, first_of(s, key) == first_step(first_of(s.remove(i), key), s [i], key), decreases s.len(), { if i == s.len() - 1 { assert(s.remove(i) =~= s.drop_last()); } else { let t = s.drop_last(); lemma_remove(t, i, key); assert(s.remove(i).drop_last() =~= t.remove(i)); assert(s.remove(i).last() == s.last()); assert(t [i] == s [i]); lemma_first_steps_commute(first_of(t.remove(i), key), s [i], s.last(), key); } }
+proof fn lemma_remove(s: Seq < (u32, Option < u32 >) >, i: int, key: u32) requires 0 <= i < s.len(), ensures votes_of(s, key) == votes_of(s.remove(i), key) + (if s [i].1 == Some(key) { 1nat } else { 0nat }), first_of(s, key) == first_step(first_of(s.remove(i), key), s [i], key), decreases s.len(),
 proof fn lemma_permutation(s1: Seq < (u32, Option < u32 >) >, s2: Seq < (u32, Option < u32 >) >) requires s1.to_multiset() =~= s2.to_multiset(), ensures forall | key: u32 | #[trigger] votes_of(s1, key) == votes_of(s2, key) && first_of(s1, key) == first_of(s2, key,), decreases s1.len(),
 proof fn lemma_same_tally_same_winner(s1: Seq < (u32, Option < u32 >) >, s2: Seq < (u32, Option < u32 >) >, n: u32) requires forall | key: u32 | #[trigger] votes_of(s1, key) == votes_of(s2, key) && first_of(s1, key) == first_of(s2, key,), ensures winner_upto(s1, n) == winner_upto(s2, n), decreases n,
 pub proof fn theorem_the_winner_does_not_depend_on_the_order(s1: Seq < (u32, Option < u32 >) >, s2: Seq < (u32, Option < u32 >) >, keys: u32,) requires s1.to_multiset() =~= s2.to_multiset(), ensures winner_upto(s1, keys) == winner_upto(s2, keys),
@@ -360,6 +828,43 @@ pub open spec fn split_claim(first: Snapshot, second: Snapshot) -> Option < int 
 proof fn lemma_a_clear_flag_means_no_row(s: Snapshot) requires s.window is None, ! window_flag(s), ensures full_statement(s) is None,
 proof fn lemma_a_set_flag_took_no_row(s: Snapshot) requires window_flag(s), ensures s.window is None,
 pub proof fn theorem_the_split_claim_takes_the_full_statement_row(first: Snapshot, second: Snapshot,) ensures split_claim(first, first) == full_statement(first), window_flag(first) ==> split_claim(first, second) == full_statement(second), ! window_flag(first) ==> split_claim(first, second) == full_statement(first),
+pub struct WindowRow { pub id: int, pub plain: bool, pub kept_gates: bool, pub dropped_gates: bool, pub run_live: bool, pub key_tests: bool, }
+pub struct Window { pub rows: Seq < WindowRow >, pub contended: bool, pub bounds: bool, pub ageing: bool, }
+pub open spec fn well_formed(w: Window) -> bool { &&& forall | i: int | 0 <= i < w.rows.len() && (#[trigger] w.rows [i]).plain ==> w.rows [i].dropped_gates && w.rows [i].key_tests &&& w.rows.len() == 0 ==>! w.contended &&! w.bounds }
+pub open spec fn all_plain(rows: Seq < WindowRow >) -> bool { forall | i: int | 0 <= i < rows.len() ==> (#[trigger] rows [i]).plain }
+pub open spec fn passes(r: WindowRow, lean: bool) -> bool { r.kept_gates && if lean { r.plain } else { r.dropped_gates } }
+pub open spec fn first_row(rows: Seq < WindowRow >, lean: bool) -> Option < WindowRow > decreases rows.len(), { if rows.len() == 0 { None } else if passes(rows [0], lean) { Some(rows [0]) } else { first_row(rows.drop_first(), lean) } }
+pub enum Outcome { Claimed(int), Empty, Fallback, }
+pub open spec fn outcome(row: Option < int >, flag: bool) -> Outcome { match row { Some(id) => Outcome::Claimed(id), None => if flag { Outcome::Fallback } else { Outcome::Empty }, } }
+pub open spec fn window_candidate(w: Window) -> Option < WindowRow > { first_row(w.rows, false) }
+pub open spec fn window_form(w: Window) -> Outcome { match window_candidate(w) { Some(c) => outcome(if c.run_live && c.key_tests { Some(c.id) } else { None }, false,), None => outcome(None, w.contended || w.bounds || w.ageing), } }
+pub open spec fn lean_candidate(w: Window) -> Option < WindowRow > { if all_plain(w.rows) { first_row(w.rows, true) } else { None } }
+pub open spec fn lean_form(w: Window) -> Outcome { match lean_candidate(w) { Some(c) => outcome(if c.run_live { Some(c.id) } else { None }, false,), None => outcome(None, w.rows.len() > 0 || w.ageing), } }
+pub open spec fn lean_then_window(first: Window, second: Window) -> Outcome { match lean_form(first) { Outcome::Fallback => window_form(second), taken => taken, } }
+proof fn lemma_an_outcome_is_its_window_step(row: Option < int >, flag: bool) ensures outcome(row, flag) is Claimed <==> spec_window_step(row is Some, flag) is Claimed, outcome(row, flag) is Fallback <==> spec_window_step(row is Some, flag) is Fallback, outcome(row, flag) is Empty <==> spec_window_step(row is Some, flag) is Empty,
+proof fn lemma_the_first_row_is_a_window_row(rows: Seq < WindowRow >, lean: bool) ensures (match first_row(rows, lean) { Some(c) => exists | i: int | 0 <= i < rows.len() && #[trigger] rows [i] == c && passes(c, lean), None => forall | i: int | 0 <= i < rows.len() ==>! passes(#[trigger] rows [i], lean), }), decreases rows.len(),
+proof fn lemma_plain_rows_pass_the_same_gates(rows: Seq < WindowRow >) requires forall | i: int | 0 <= i < rows.len() ==> (#[trigger] rows [i]).plain && rows [i].dropped_gates, ensures first_row(rows, true) == first_row(rows, false), decreases rows.len(),
+pub proof fn theorem_a_plain_window_takes_the_window_form_row(w: Window) requires well_formed(w), all_plain(w.rows), ensures lean_candidate(w) == window_candidate(w), lean_form(w) is Claimed ==> lean_form(w) == window_form(w), window_form(w) is Claimed ==> lean_form(w) == window_form(w), lean_form(w) is Empty ==> window_form(w) is Empty,
+pub proof fn theorem_a_keyed_window_falls_back(w: Window) requires ! all_plain(w.rows), ensures lean_candidate(w) is None, lean_form(w) is Fallback,
+pub proof fn theorem_a_lean_fallback_took_no_row(w: Window) requires lean_form(w) is Fallback, ensures lean_candidate(w) is None,
+pub proof fn theorem_the_lean_claim_takes_the_window_form_row(first: Window, second: Window) requires well_formed(first), ensures lean_then_window(first, first) == window_form(first), lean_form(first) is Fallback ==> lean_then_window(first, second) == window_form(second), ! (lean_form(first) is Fallback) ==> lean_then_window(first, second) == window_form(first),
+pub const LEAN_SKIP_CAP: u32 = 64;
+pub const LEAN_SKIP_STEP: u32 = 4;
+pub struct LeanSkip { pub left: u32, pub span: u32, }
+pub open spec fn skip_ok(s: LeanSkip) -> bool { s.left <= s.span <= LEAN_SKIP_CAP }
+pub open spec fn spec_lean_skip_span(span: int) -> int { if span >= 60 { 64 } else { span + 4 } }
+pub open spec fn spec_lean_skip_after(skip: LeanSkip, lean: Option < WindowStep >) -> LeanSkip { match lean { None => if skip.left == 0 { skip } else { LeanSkip { left: (skip.left - 1) as u32, span: skip.span } }, Some(WindowStep::Claimed) => LeanSkip { left: 0, span: if skip.span == 0 { 0 } else { (skip.span - 1) as u32 }, }, Some(WindowStep::Empty) => skip, Some(WindowStep::Fallback) => LeanSkip { left: spec_lean_skip_span(skip.span as int) as u32, span: spec_lean_skip_span(skip.span as int) as u32, }, } }
+pub fn lean_first(skip: LeanSkip) -> (r: bool) ensures r == (skip.left == 0),
+pub fn lean_skip_span(span: u32) -> (r: u32) ensures r == spec_lean_skip_span(span as int), LEAN_SKIP_STEP <= r <= LEAN_SKIP_CAP, span <= LEAN_SKIP_CAP ==> span <= r,
+pub fn lean_skip_after(skip: LeanSkip, lean: Option < WindowStep >) -> (r: LeanSkip) ensures r == spec_lean_skip_after(skip, lean), skip_ok(skip) ==> skip_ok(r),
+pub open spec fn after_skips(skip: LeanSkip, n: nat) -> LeanSkip decreases n, { if n == 0 { skip } else { after_skips(spec_lean_skip_after(skip, None), (n - 1) as nat) } }
+pub proof fn theorem_the_skip_stays_in_its_bound(skip: LeanSkip, lean: Option < WindowStep >) requires skip_ok(skip), ensures skip_ok(LeanSkip { left: 0, span: 0 }), skip_ok(spec_lean_skip_after(skip, lean)), spec_lean_skip_after(skip, lean).left <= LEAN_SKIP_CAP,
+pub proof fn theorem_a_fallback_lengthens_the_skip_and_a_claim_shortens_it(skip: LeanSkip) requires skip_ok(skip), ensures spec_lean_skip_after(skip, Some(WindowStep::Fallback)).left >= LEAN_SKIP_STEP, spec_lean_skip_after(skip, Some(WindowStep::Fallback)).left == spec_lean_skip_after(skip, Some(WindowStep::Fallback),).span, skip.span < 60 ==> spec_lean_skip_after(skip, Some(WindowStep::Fallback)).span == skip.span + LEAN_SKIP_STEP, skip.span >= 60 ==> spec_lean_skip_after(skip, Some(WindowStep::Fallback)).span == LEAN_SKIP_CAP, spec_lean_skip_after(skip, Some(WindowStep::Claimed)).left == 0, skip.span == 0 ==> spec_lean_skip_after(skip, Some(WindowStep::Claimed)).span == 0, skip.span > 0 ==> spec_lean_skip_after(skip, Some(WindowStep::Claimed)).span == skip.span - 1, spec_lean_skip_after(skip, Some(WindowStep::Empty)) == skip,
+pub proof fn theorem_four_claims_follow_each_fallback(skip: LeanSkip, n: nat) requires skip_ok(skip), n < LEAN_SKIP_STEP, ensures after_skips(spec_lean_skip_after(skip, Some(WindowStep::Fallback)), n).left > 0,
+proof fn lemma_each_skipped_claim_counts_down(skip: LeanSkip, n: nat) requires n <= skip.left, ensures after_skips(skip, n).left == skip.left - n, after_skips(skip, n).span == skip.span, decreases n,
+pub proof fn theorem_the_lean_form_returns_within_the_cap(skip: LeanSkip, n: nat) requires skip_ok(skip), n <= skip.left, ensures skip.left <= LEAN_SKIP_CAP, n < skip.left ==> after_skips(skip, n).left > 0, after_skips(skip, skip.left as nat).left == 0,
+pub open spec fn skipped_claim(skip: LeanSkip, first: Window, second: Window) -> Outcome { if skip.left == 0 { lean_then_window(first, second) } else { window_form(first) } }
+pub proof fn theorem_the_skip_never_changes_the_row(skip: LeanSkip, first: Window, second: Window) requires well_formed(first), ensures skipped_claim(skip, first, first) == window_form(first), skipped_claim(skip, first, second) == window_form(first) || skipped_claim(skip, first, second,) == window_form(second),
 
 ## formal/verus/src/depth_cap.rs
 pub open spec fn capped(n: int, cap: int) -> int { if n > cap { cap } else { n } }
@@ -648,9 +1153,7 @@ pub proof fn theorem_an_open_applies_the_wanted_target < T > (w: World < T >) re
 pub open spec fn run_all < T > (w: World < T >, steps: Seq < Step < T >>) -> Option < World < T >> decreases steps.len(), { if steps.len() == 0 { Some(w) } else if valid(w, steps [0]) { run_all(step(w, steps [0]), steps.drop_first()) } else { None } }
 pub proof fn theorem_every_run_keeps_the_invariant < T > (w: World < T >, steps: Seq < Step < T >>) requires inv(w), ensures run_all(w, steps) matches Some(end) ==> inv(end) && (! refused(end) ==> opens(end) == end.want), decreases steps.len(),
 pub open spec fn restore_then_direct < T > (w: World < T >, target: T, to: nat, ok: bool, again: nat) -> World < T > { let asked = step(w, Step::Ask { target }); let drained = step(asked, Step::Release); let published = step(drained, Step::Publish { ok: true, to }); let returned = step(published, Step::Return); let ended = step(returned, Step::End); step(ended, Step::Direct { ok, to: again }) }
-proof fn lemma_restore_then_direct < T > (w: World < T >, target: T, to: nat, ok: bool, again: nat) requires inv(w), w.run is Idle, to != w.db, ok ==> again != to, ensures inv(restore_then_direct(w, target, to, ok, again)), restore_then_direct(w, target, to, ok, again).run is Idle, restore_then_direct(w, target, to, ok, again).want == if ok
-else { Some(target) }
-, { let asked = step(w, Step::Ask { target }); theorem_each_step_keeps_the_invariant(w, Step::Ask { target }); let drained = step(asked, Step::Release); theorem_each_step_keeps_the_invariant(asked, Step::Release); let published = step(drained, Step::Publish { ok: true, to }); theorem_each_step_keeps_the_invariant(drained, Step::Publish { ok: true, to }); let returned = step(published, Step::Return); theorem_each_step_keeps_the_invariant(published, Step::Return); let ended = step(returned, Step::End); theorem_each_step_keeps_the_invariant(returned, Step::End); theorem_each_step_keeps_the_invariant(ended, Step::Direct { ok, to: again }); }
+proof fn lemma_restore_then_direct < T > (w: World < T >, target: T, to: nat, ok: bool, again: nat) requires inv(w), w.run is Idle, to != w.db, ok ==> again != to, ensures inv(restore_then_direct(w, target, to, ok, again)), restore_then_direct(w, target, to, ok, again).run is Idle, restore_then_direct(w, target, to, ok, again).want == (if ok { None::< T > } else { Some(target) }),
 pub proof fn theorem_a_direct_restore_supersedes_the_target < T > (w: World < T >, target: T, to: nat, again: nat,) requires inv(w), w.run is Idle, to != w.db, again != to, ensures opens(restore_then_direct(w, target, to, true, again)) == None::< T >,
 pub proof fn theorem_a_superseded_target_shows_a_new_file < T > (w: World < T >, target: T, to: nat, again: nat,) requires inv(w), w.run is Idle, to != w.db, again != to, ensures resolves(restore_then_direct(w, target, to, true, again)) is Superseded, spec_replaced(resolves(restore_then_direct(w, target, to, true, again)), false),
 pub proof fn theorem_a_failed_direct_restore_keeps_the_target < T > (w: World < T >, target: T, to: nat, again: nat,) requires inv(w), w.run is Idle, to != w.db, ensures opens(restore_then_direct(w, target, to, false, again)) == Some(target),
@@ -669,6 +1172,17 @@ pub fn first_live(next:& mut [usize], from: usize, is_dead: impl Fn(usize) -> bo
 pub proof fn theorem_a_new_list_is_sound(next: Seq < usize >, dead: Set < int >) requires next.len() > 0, forall | k: int | 0 <= k < next.len() ==> #[trigger] next [k] == k, ensures links(next, dead),
 pub proof fn theorem_an_added_entry_keeps_the_links(next: Seq < usize >, dead: Set < int >) requires links(next, dead), next.len() < usize::MAX, ensures links(next.push(next.len() as usize), dead),
 pub proof fn theorem_more_dead_entries_keep_the_links(next: Seq < usize >, dead: Set < int >, more: Set < int >,) requires links(next, dead), dead.subset_of(more), ensures links(next, more),
+
+## formal/verus/src/session_steps.rs
+pub enum AcquireRow { Missing, OwnActive, Other, }
+pub enum AcquireStep { TimeOut, Rejoin, Refuse, Grant, Defer, }
+pub enum MemberStep { Admit, Refuse, BreakHostLost, BreakLeaseExpired, }
+pub open spec fn spec_acquire_step(past_deadline: bool, row: AcquireRow, in_use: u32, cap: u32,) -> AcquireStep { if past_deadline { AcquireStep::TimeOut } else { match row { AcquireRow::OwnActive => AcquireStep::Rejoin, AcquireRow::Other => AcquireStep::Refuse, AcquireRow::Missing => if in_use < cap { AcquireStep::Grant } else { AcquireStep::Defer }, } } }
+pub fn acquire_step(past_deadline: bool, row: AcquireRow, in_use: u32, cap: u32) -> (r: AcquireStep) ensures r == spec_acquire_step(past_deadline, row, in_use, cap), past_deadline ==> r == AcquireStep::TimeOut, r == AcquireStep::Grant ==>! past_deadline && row == AcquireRow::Missing && in_use < cap, r == AcquireStep::Grant ==> in_use + 1 <= cap, cap == 0 ==> r != AcquireStep::Grant, r == AcquireStep::Defer ==>! past_deadline && row == AcquireRow::Missing && in_use >= cap, r == AcquireStep::Rejoin ==>! past_deadline && row == AcquireRow::OwnActive, r == AcquireStep::Refuse ==>! past_deadline && row == AcquireRow::Other,
+pub open spec fn spec_member_step(active: bool, on_this_worker: bool, lease_live: bool) -> MemberStep { if ! active { MemberStep::Refuse } else if ! on_this_worker { MemberStep::BreakHostLost } else if ! lease_live { MemberStep::BreakLeaseExpired } else { MemberStep::Admit } }
+pub fn member_step(active: bool, on_this_worker: bool, lease_live: bool) -> (r: MemberStep) ensures r == spec_member_step(active, on_this_worker, lease_live), (r == MemberStep::Admit) == (active && on_this_worker && lease_live), r == MemberStep::BreakHostLost ==> active &&! on_this_worker, r == MemberStep::BreakLeaseExpired ==> active && on_this_worker &&! lease_live, (r == MemberStep::Refuse) ==! active,
+pub open spec fn granted(steps: nat, cap: u32) -> nat decreases steps, { if steps == 0 { 0 } else { let before = granted((steps - 1) as nat, cap); if spec_acquire_step(false, AcquireRow::Missing, before as u32, cap) == AcquireStep::Grant { before + 1 } else { before } } }
+pub proof fn theorem_grants_stay_under_the_cap(steps: nat, cap: u32) ensures granted(steps, cap) <= cap as nat, decreases steps,
 
 ## formal/verus/src/set_aside.rs
 pub enum Place { Absent, From, To, }
@@ -692,6 +1206,28 @@ pub proof fn theorem_a_success_moves_each_file(f: Files, fails: Seq < bool >, ba
 pub proof fn theorem_a_failure_keeps_the_files(f: Files, fails: Seq < bool >, back: Seq < bool >) requires start(f), ! set_aside(f, fails, back).moved, ensures set_aside(f, fails, back).files.main == f.main, forall | j: int | 0 <= j < f.sides.len() ==> #[trigger] kept(f.sides, back, set_aside(f, fails, back).files.sides, j),
 pub proof fn theorem_a_clean_failure_restores_each_file(f: Files, fails: Seq < bool >, back: Seq < bool >) requires start(f), ! set_aside(f, fails, back).moved, forall | j: int | 0 <= j < f.sides.len() ==>! #[trigger] fails_at(back, j), ensures set_aside(f, fails, back).files.main == f.main, set_aside(f, fails, back).files.sides =~= f.sides,
 pub proof fn theorem_a_clean_run_moves(f: Files, fails: Seq < bool >, back: Seq < bool >) requires start(f), forall | m: int | 0 <= m ==>! #[trigger] fails_at(fails, m), ensures set_aside(f, fails, back).moved,
+
+## formal/verus/src/wasm_sandbox.rs
+pub const KERNEL_MAX_HOST_CALLS: u64 = 256;
+pub const KERNEL_MAX_NAME_BYTES: u64 = 128;
+pub const KERNEL_MAX_CALL_BYTES: u64 = 65536;
+pub const KERNEL_MAX_JOURNAL_BYTES: u64 = 1048576;
+pub const KERNEL_ENTRY_FRAMING_BYTES: u64 = 96;
+pub enum OutputCheck { TooLarge, OutOfBounds, Within { start: u64, end: u64 }, }
+pub enum ReplayStep { Serve, Diverge, }
+proof fn lemma_div_parts(want: int, interval: int) requires 0 <= want, 0 < interval, ensures want == interval * (want / interval) + want % interval, 0 <= want % interval < interval, 0 <= want / interval,
+pub fn deadline_ticks_nanos(want: u128, interval: u128) -> (r: u64) ensures r >= 1, interval == 0 ==> r == u64::MAX, interval > 0 && r < u64::MAX ==> (r as int) * (interval as int) >= (want as int),
+pub fn guest_budget_nanos(deadline: Option < u128 >, elapsed: u128, ceiling: u128) -> (r: Option < u128, >) ensures deadline is None ==> r == Some(ceiling), deadline is Some ==> (r is None <==> elapsed >= deadline -> 0), r is Some ==> r -> 0 <= ceiling, deadline is Some && r is Some ==> elapsed + r -> 0 <= deadline -> 0, deadline is Some && r is Some && ceiling > 0 ==> r -> 0 > 0,
+pub fn guest_range(ptr: u64, len: u64, mem_len: u64) -> (r: Option < (u64, u64) >) ensures r is Some <==> (ptr as int) + (len as int) <= (mem_len as int), r is Some ==> (r -> 0).0 == ptr && ((r -> 0).1 as int) == (ptr as int) + (len as int), r is Some ==> (r -> 0).0 <= (r -> 0).1 <= mem_len,
+pub fn check_output(ptr: u64, len: u64, mem_len: u64, max: u64) -> (r: OutputCheck) ensures len > max <==> r is TooLarge, r is OutOfBounds <==> (len <= max && (ptr as int) + (len as int) > (mem_len as int)), r is Within ==> r -> start == ptr && r -> end as int == ptr as int + len as int, r is Within ==> r -> end <= mem_len && r -> end - r -> start <= max,
+pub fn unpack_output(bits: u64) -> (r: (u64, u64)) ensures r.0 < 4294967296, r.1 < 4294967296, r.0 as int * 4294967296 + r.1 as int == bits as int,
+pub const KERNEL_CALL_BYTES_CEILING: u64 = 4194304;
+pub const KERNEL_JOURNAL_BYTES_CEILING: u64 = 268435456;
+pub struct CallBudget { pub calls: u64, pub call_bytes: u64, pub journal_bytes: u64, }
+pub open spec fn reserve(name_len: int, req_len: int, call_bytes: int) -> int { KERNEL_ENTRY_FRAMING_BYTES as int + (6 * name_len + 2) + (2 * req_len + 2) + (2 * call_bytes + 2) }
+pub fn host_call_fits(cursor: u64, recorded: u64, bytes: u64, name_len: u64, req_len: u64, budget: CallBudget,) -> (r: bool) ensures r ==> cursor < budget.calls, r ==> name_len <= KERNEL_MAX_NAME_BYTES && req_len <= budget.call_bytes, r ==> budget.call_bytes <= KERNEL_CALL_BYTES_CEILING && budget.journal_bytes <= KERNEL_JOURNAL_BYTES_CEILING, r && cursor >= recorded ==> bytes as int + reserve(name_len as int, req_len as int, budget.call_bytes as int,) <= budget.journal_bytes as int,
+pub fn replay_step(same_call: bool, recorded_denied: bool, granted: bool) -> (r: ReplayStep) ensures r is Serve <==> same_call && (recorded_denied || granted),
+pub proof fn theorem_fitting_calls_keep_the_journal_in_budget(bytes: int, name_len: int, req_len: int, call_bytes: int, journal_bytes: int, added: int,) requires 0 <= bytes, 0 <= added <= reserve(name_len, req_len, call_bytes), bytes + reserve(name_len, req_len, call_bytes) <= journal_bytes, ensures bytes + added <= journal_bytes,
 
 ## formal/verus/src/worker_queues.rs
 pub enum QueueSource { Code, Explicit, Role, }

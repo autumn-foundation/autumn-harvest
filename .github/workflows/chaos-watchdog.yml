@@ -7,7 +7,7 @@
 #
 # The logic is in `cargo xtask ci chaos-watchdog`
 # (xtask/src/ci/chaos_watchdog.rs). The chaos_watchdog tests in
-# autumn-harvest/tests/integration run it against a stub `gh`.
+# crates/autumn-harvest/tests/integration run it against a stub `gh`.
 name: Chaos watchdog
 
 on:

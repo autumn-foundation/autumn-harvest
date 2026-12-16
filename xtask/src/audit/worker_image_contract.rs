@@ -60,7 +60,7 @@ const LINT_VALUES: &str = "charts/autumn-harvest-worker/ci/lint-values.yaml";
 
 const IMAGE: &str = "ghcr.io/autumn-foundation/autumn-harvest";
 const BINARIES: [&str; 3] = ["harvest", "harvest-replay", "standalone-runner"];
-const MIGRATIONS_SRC: &str = "autumn-harvest-plugin/migrations/harvest";
+const MIGRATIONS_SRC: &str = "crates/autumn-harvest-plugin/migrations/harvest";
 const MIGRATIONS_DIR: &str = "/usr/share/autumn-harvest/migrations/harvest";
 const NONROOT: &str = "65532:65532";
 const LIVE: &str = "/api/harvest/health/live";

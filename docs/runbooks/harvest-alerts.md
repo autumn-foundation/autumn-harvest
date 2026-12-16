@@ -403,6 +403,8 @@ deferred concurrency work grows while downstream owners report elevated errors.
 utilisation (`slots_in_use / (slots_in_use + slots_available)`) for either
 `slot_type` (`workflow` or `activity`) stays above 90 % for 5 minutes. This
 means the worker itself is the bottleneck — not the queue or the database.
+The gauge counts the slots that a task holds. A permit that a poll holds
+across its claim is not in use.
 
 ### Triage steps
 
@@ -3236,7 +3238,7 @@ Check `sink_configured` first.
    its connection across the sink call (`export_once_via_pool`), so a
    `max_size` of `1` neither deadlocks permanently nor blocks the checker
    for the duration of a slow delivery. Either task can still exceed
-   `SHARD_ACQUIRE_BOUND` (in `audit_export.rs`) and skip a tick under
+   `SHARD_ACQUIRE_BOUND` (in `audit_export/runtime_config.rs`) and skip a tick under
    sustained contention.
 
 ### Likely causes

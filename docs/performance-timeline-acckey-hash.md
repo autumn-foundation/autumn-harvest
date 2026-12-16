@@ -6,7 +6,7 @@ Wall-clock timing is not admissible on this machine. Every number below is a
 ## Workload
 
 `GET /workflows/{id}/timeline` calls `derive_timeline` once per request over the
-full event history. `autumn-harvest/benches/timeline_profile.rs` drives that
+full event history. `crates/autumn-harvest/benches/timeline_profile.rs` drives that
 entry point with `TIMELINE_PROFILE_N=400` activities and 1,500 repetitions.
 
 ## Profile (baseline, commit before the change)
@@ -33,7 +33,7 @@ No new crate is needed.
 
 ## Change
 
-A manual `Hash` impl for `AccKey` in `autumn-harvest/src/timeline.rs`.
+A manual `Hash` impl for `AccKey` in `crates/autumn-harvest/src/timeline.rs`.
 
 ## Measurement (callgrind, same harness, same session)
 

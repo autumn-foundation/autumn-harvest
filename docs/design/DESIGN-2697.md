@@ -112,3 +112,25 @@ fails returns one errno, and the parent maps it to `SandboxUnavailable`.
 5. A host without support fails closed, and the probe reports it.
 6. `Shared` behaves as before.
 7. A mask path that does not exist refuses the run.
+
+## 7. Read-write directories (issue #2952)
+
+A coding agent keeps a checkout and a tool cache on the host. Each run
+builds there, and the result must outlive the run. So `Pivot` takes
+`read_write`, a list of host directories that the code can write.
+
+- Each one is an absolute directory with no link on its path. It must not
+  cover the root, `/tmp`, the work directory, `/proc` or a device node. It
+  must not overlap a `read_only` entry or another `read_write` entry. A
+  nested entry would make the child create a mount point on the host.
+- The parent opens each one before the fork with `O_NOFOLLOW`. It checks
+  that `/proc/self/fd/<n>` names the same path, so a rename during the
+  walk refuses the run.
+- A bind needs a source in the namespace of the child. So the child opens
+  the path again after `unshare`, checks that it is the same directory as
+  the open one, and binds that descriptor, as it does for the work
+  directory. The bind is `nosuid,nodev`.
+
+Acceptance: a file that a run writes in a `read_write` directory is on
+the host after the run, `/usr` stays read-only, a sibling of the directory
+stays out of reach, and each bad path above refuses the run.

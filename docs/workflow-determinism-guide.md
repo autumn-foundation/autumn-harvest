@@ -279,7 +279,7 @@ The workflow executor re-runs the function body from the top on every suspend/re
 
 #### The Harvest-safe alternative
 
-`ctx.logger()` returns a [`WorkflowLogger`](../autumn-harvest/src/context.rs) that:
+`ctx.logger()` returns a [`WorkflowLogger`](../crates/autumn-harvest/src/context/logger.rs) that:
 - **Suppresses** all output when `ctx.is_replaying()` is `true` — so each log statement fires at most once per execution, regardless of replay depth.
 - **Auto-tags** every event with `workflow_id`, `execution_id`, `workflow_type`, and `replay = false` — so a single `loki | jq 'select(.execution_id == "…")'` returns a clean chronological narrative of the run.
 
@@ -612,7 +612,7 @@ if ! cargo run -q -p autumn-harvest-cli --bin harvest -- det-check; then
 fi
 ```
 
-The shipped tree passes the check: a bare `harvest det-check` at the repo root reports zero hard-blocker findings (the deliberately non-deterministic trybuild fixtures under `autumn-harvest/tests/compile_fail/` are *true* positives that exist to be rejected by the compile-time guardrail — the scanner skips that directory, along with `target` and any hidden directory, automatically).
+The shipped tree passes the check: a bare `harvest det-check` at the repo root reports zero hard-blocker findings (the deliberately non-deterministic trybuild fixtures under `crates/autumn-harvest/tests/compile_fail/` are *true* positives that exist to be rejected by the compile-time guardrail — the scanner skips that directory, along with `target` and any hidden directory, automatically).
 
 ---
 
@@ -637,7 +637,7 @@ $ harvest schema check --current /tmp/current.json
 `dump-schema-contract` is a **short binary you add to your own crate** —
 Harvest is a library, so only your process can enumerate the workflow registry.
 [The schema-contract guide](workflow-schema-contract-guide.md#generating---current)
-has the snippet; `autumn-harvest/examples/schema_workflow.rs --emit-contract` is
+has the snippet; `crates/autumn-harvest/examples/schema_workflow.rs --emit-contract` is
 a working reference.
 
 Exit `0` when every delta is compatible, `1` when any is breaking. A deliberate
@@ -701,7 +701,7 @@ the false-positive metric over `examples/`, and a non-strict gate over
 `--test integration`; it is separate because it costs 478 s and a 7 GB target
 directory, which would blow the < 5 min budget the examples gate is measured
 against. Both are non-strict — `unknown` warns, only a finding fails — and both
-jobs' load-bearing steps are asserted by `autumn-harvest-verify/tests/ci_wiring.rs`,
+jobs' load-bearing steps are asserted by `crates/autumn-harvest-verify/tests/ci_wiring.rs`,
 so deleting a step cannot leave a green, silent build.
 
 > **Before you trust a clean verdict, check the toolchain.** During this issue a

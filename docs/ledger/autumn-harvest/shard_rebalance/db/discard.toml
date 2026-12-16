@@ -1,0 +1,24 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/discard.rs`. See `docs/ledger/README.md`.
+
+["discard_staged_copy"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_events", "harvest_external_outbox_pending", "harvest_llm_ledger", "harvest_payload_refs", "harvest_signals", "harvest_stream_chunks", "harvest_task_queue", "harvest_timers", "harvest_workflow_executions", "harvest_workflow_logs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["discard_staged_copy_restoring_seal"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_events", "harvest_external_outbox_pending", "harvest_llm_ledger", "harvest_payload_refs", "harvest_signals", "harvest_stream_chunks", "harvest_task_queue", "harvest_timers", "harvest_workflow_executions", "harvest_workflow_logs"]
+measured = "unmeasured"
+
+["existing_seal"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"

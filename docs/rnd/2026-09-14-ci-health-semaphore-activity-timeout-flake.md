@@ -352,10 +352,10 @@ mechanism, no clustering. Recorded so a repeat is recognized as a repeat.
 #     still shows only "FAILED SUITES:" with no panic detail above it.
 
 # Item 1 -- pre/post-hardening split (the correction):
-git show 7fbfebb -- autumn-harvest/tests/integration/integration_e2e.rs
+git show 7fbfebb -- crates/autumn-harvest/tests/integration/integration_e2e.rs
 # diff header: index 8eeeb87..27509aa -- the pre/post blobs.
 # Then, per occurrence commit, confirm which blob it carries:
-# get_file_contents(owner, repo, path="autumn-harvest/tests/integration/integration_e2e.rs",
+# get_file_contents(owner, repo, path="crates/autumn-harvest/tests/integration/integration_e2e.rs",
 #   sha=<403c0652|97969f2f|874784b9>) -- each result's "successfully
 #   downloaded text file (SHA: ...)" line names the blob directly.
 python3 -c "
@@ -372,8 +372,8 @@ print('fix merge to post-hardening failure:', d - c)
 # not confirmed for the post-hardening occurrence):
 grep -n "pool acquisition exceeded the tick interval" \
   <(curl -s "$SIGNED_LOG_URL_FOR_A_PASSING_workflow_retry_tests_LEG")
-sed -n '4594,4650p' autumn-harvest/src/timeout.rs
-sed -n '3386,3557p' autumn-harvest/tests/integration/integration_e2e.rs
+sed -n '4594,4650p' crates/autumn-harvest/src/timeout.rs
+sed -n '3386,3557p' crates/autumn-harvest/tests/integration/integration_e2e.rs
 
 # Item 2 fix-holding check, and the cancelled-run gap:
 git log --oneline -- docs/dashboards/starter-pack-v0.1.0.json | head -8
@@ -405,12 +405,12 @@ git show e98a676:docs/dashboards/starter-pack-v0.1.0.json | git hash-object --st
 #   -> blob 767bc5d... (does not match -- timestamp said "post-fix", tree didn't)
 
 # Item 1's four ruled-out candidates, verified against source:
-sed -n '3480,3495p' autumn-harvest/tests/integration/integration_e2e.rs   # heartbeat/schedule_to_start: None
-sed -n '9365,9410p' autumn-harvest/src/worker.rs                          # columns only written when configured
-sed -n '86,172p' autumn-harvest/src/timeout.rs                            # both queries require IS NOT NULL
-sed -n '1290,1401p' autumn-harvest/src/timeout.rs                         # re-check-under-lock prevents double enforcement
-sed -n '4015,4045p' autumn-harvest/src/worker.rs                          # effective_workflow_task_timeout raises 10s to the 60s local cap
-sed -n '3425,3445p' autumn-harvest/tests/integration/integration_e2e.rs   # max_local_activity_start_to_close: 60s
+sed -n '3480,3495p' crates/autumn-harvest/tests/integration/integration_e2e.rs   # heartbeat/schedule_to_start: None
+sed -n '9365,9410p' crates/autumn-harvest/src/worker.rs                          # columns only written when configured
+sed -n '86,172p' crates/autumn-harvest/src/timeout.rs                            # both queries require IS NOT NULL
+sed -n '1290,1401p' crates/autumn-harvest/src/timeout.rs                         # re-check-under-lock prevents double enforcement
+sed -n '4015,4045p' crates/autumn-harvest/src/worker.rs                          # effective_workflow_task_timeout raises 10s to the 60s local cap
+sed -n '3425,3445p' crates/autumn-harvest/tests/integration/integration_e2e.rs   # max_local_activity_start_to_close: 60s
 
 # search_issues("worker_fails_workflow_when_activity_start_to_close_timeout_elapses flaky")
 # on autumn-foundation/autumn-harvest before filing #1558 -- 5 hits, all

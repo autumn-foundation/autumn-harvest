@@ -3,7 +3,7 @@
 //!
 //! The guard fails if the cutover example of
 //! `docs/getting-started/13-broker-connectors.md` drifts from its compiled
-//! copy in `autumn-harvest-plugin/src/connector/binding.rs`.
+//! copy in `crates/autumn-harvest-plugin/src/connector/binding.rs`.
 //!
 //! Mechanism this guards against: the chapter has a section "Cutting a
 //! binding over to a new cluster or a recreated topic". Its example called
@@ -18,7 +18,7 @@
 //! module indentation aside. The copy sits between the `cutover-example-start`
 //! and `cutover-example-end` markers in
 //! `cutover_example_from_getting_started_ch13_type_checks`, an ordinary test
-//! in `autumn-harvest-plugin/src/connector/binding.rs`. CI's plugin feature
+//! in `crates/autumn-harvest-plugin/src/connector/binding.rs`. CI's plugin feature
 //! lib-test step compiles and runs it through its `connector` filter:
 //! `cargo test -p autumn-harvest-plugin --features connectors,... --lib -- connector ...`.
 //! So a real compile checks the example. This guard only catches the doc and
@@ -34,7 +34,7 @@ use super::support::Report;
 use crate::util;
 
 const DOC: &str = "docs/getting-started/13-broker-connectors.md";
-const SRC: &str = "autumn-harvest-plugin/src/connector/binding.rs";
+const SRC: &str = "crates/autumn-harvest-plugin/src/connector/binding.rs";
 const ANCHOR: &str = "SourceBinding::starts(\"orders\", \"orders\", \"order_flow\")";
 
 /// Arguments of `cargo xtask check broker-connector-cutover-example`.
@@ -203,7 +203,7 @@ mod tests {
         let report = evaluate(dir.path()).expect("evaluate");
         assert_eq!(report.code(), 1);
         assert!(report.stderr().contains(
-            "--- autumn-harvest-plugin/src/connector/binding.rs (dedented) ---\nSourceBinding"
+            "--- crates/autumn-harvest-plugin/src/connector/binding.rs (dedented) ---\nSourceBinding"
         ));
     }
 

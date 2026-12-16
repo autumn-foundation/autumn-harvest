@@ -57,7 +57,7 @@ neither, the bench prints a skip notice and exits 0.
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.13 (Ubuntu), default `shared_buffers` |
 | Profile | `bench` (release) |
-| Harness | `autumn-harvest-plugin/benches/diagnose_bench.rs` |
+| Harness | `crates/autumn-harvest-plugin/benches/diagnose_bench.rs` |
 
 Every table on this page is from one run, taken together, on that machine.
 120 measured requests per scenario, preceded by 15 warmup requests discarded
@@ -187,7 +187,7 @@ meaningfully past what is measured here.
 
 ## See also
 
-* `autumn-harvest-plugin/benches/diagnose_bench.rs` — the harness this page's
+* `crates/autumn-harvest-plugin/benches/diagnose_bench.rs` — the harness this page's
   numbers come from.
 * [`docs/performance.md`](performance.md) — the `claim_task`/enqueue
   benchmark (issue #786) this bench's harness conventions and report format

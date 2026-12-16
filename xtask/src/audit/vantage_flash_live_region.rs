@@ -2,7 +2,7 @@
 //! `docs/audits/vantage-flash-live-region.py`.
 //!
 //! This is the full-page-load status-message announcement audit for the
-//! Vantage dashboard's flash messages (`autumn-harvest-plugin/src/ui.rs`).
+//! Vantage dashboard's flash messages (`crates/autumn-harvest-plugin/src/ui/`).
 //!
 //! The audit is deterministic and reproducible on any checkout. It needs no
 //! server, no browser and no network access. Every mutating operator action
@@ -67,9 +67,62 @@ pub fn run(args: Args) -> Result<ExitCode> {
     run_status_audit(&FLASH)
 }
 
-/// The path of the Vantage dashboard source that each Vantage audit reads.
-pub(super) fn ui_rs() -> PathBuf {
-    repo_path("autumn-harvest-plugin/src/ui.rs")
+/// The Vantage dashboard source that each Vantage audit reads.
+///
+/// The dashboard is the module directory `ui/` (issue #2864). Its files are
+/// joined in path order. Each report names a line of the joined text, and
+/// `locate` maps that line back to its file.
+pub(super) struct UiSource {
+    /// The joined text of every file.
+    pub(super) text: String,
+    /// The name and the first joined line of each file.
+    files: Vec<(String, usize)>,
+}
+
+impl UiSource {
+    /// The directory that holds the dashboard source.
+    pub(super) fn dir() -> PathBuf {
+        repo_path("crates/autumn-harvest-plugin/src/ui")
+    }
+
+    /// Reads and joins each `.rs` file of the dashboard directory.
+    pub(super) fn read() -> Result<Self> {
+        let mut paths = std::fs::read_dir(Self::dir())?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<PathBuf>>>()?;
+        paths.retain(|path| path.extension().is_some_and(|ext| ext == "rs"));
+        paths.sort();
+        let mut text = String::new();
+        let mut files = Vec::new();
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |n| format!("ui/{}", n.to_string_lossy()));
+            files.push((name, text.matches('\n').count() + 1));
+            text.push_str(&py_read_text(&path)?);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        Ok(Self { text, files })
+    }
+
+    /// Rewrites each `ui.rs:<line>` of a report line to its file and line.
+    pub(super) fn locate(&self, report_line: &str) -> String {
+        static AT: LazyLock<Regex> = LazyLock::new(|| compile(r"ui\.rs:(\d+)"));
+        AT.replace_all(report_line, |caps: &Captures<'_>| {
+            let joined: usize = caps[1].parse().unwrap_or(0);
+            self.files
+                .iter()
+                .rev()
+                .find(|(_, first)| *first <= joined)
+                .map_or_else(
+                    || caps[0].to_string(),
+                    |(name, first)| format!("{name}:{}", joined - first + 1),
+                )
+        })
+        .into_owned()
+    }
 }
 
 /// Returns true for a character that the Python class `[\w-]` matches.
@@ -320,11 +373,10 @@ pub(super) fn report(src: &str, path: &str, spec: &StatusSpec) -> (Vec<String>, 
 
 /// Runs one status-message audit over `ui.rs` and prints its report.
 pub(super) fn run_status_audit(spec: &StatusSpec) -> Result<ExitCode> {
-    let path = ui_rs();
-    let src = py_read_text(&path)?;
-    let (lines, passed) = report(&src, &path.display().to_string(), spec);
+    let src = UiSource::read()?;
+    let (lines, passed) = report(&src.text, &UiSource::dir().display().to_string(), spec);
     for line in lines {
-        println!("{line}");
+        println!("{}", src.locate(&line));
     }
     Ok(crate::util::gate_exit(passed))
 }
@@ -332,6 +384,25 @@ pub(super) fn run_status_audit(spec: &StatusSpec) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locate_names_the_file_of_a_joined_line() {
+        let src = UiSource {
+            text: String::new(),
+            files: vec![("ui/a.rs".into(), 1), ("ui/b.rs".into(), 4)],
+        };
+        assert_eq!(src.locate("  ui.rs:2  gap"), "  ui/a.rs:2  gap");
+        assert_eq!(src.locate("  ui.rs:5  gap"), "  ui/b.rs:2  gap");
+        assert_eq!(src.locate("no site"), "no site");
+    }
+
+    #[test]
+    fn the_dashboard_source_holds_the_stylesheet() -> Result<()> {
+        let src = UiSource::read()?;
+        assert!(src.text.contains("const STYLE"));
+        assert!(src.files.len() > 1);
+        Ok(())
+    }
 
     #[test]
     fn a_complete_flash_passes() {

@@ -25,7 +25,7 @@ The harness is `benches/stall_diagnosis_profile.rs`, a `harness = false`
 binary with its own `main()` — no criterion wall-clock loop.
 
 The plugin handler for `GET /workflows/{id}/diagnose`
-(`autumn-harvest-plugin/src/api.rs`) calls `classify_execution` **twice**
+(`crates/autumn-harvest-plugin/src/api.rs`) calls `classify_execution` **twice**
 per HTTP request: once to compute `db_verdict` (deciding whether an
 additional replay pass could change the answer) and once more, after
 populating `inputs.awaited_signals`/`inputs.replay_waits`, to compute the
@@ -110,7 +110,7 @@ longer allocates 499 times more than it needs to on this fixture.
 
 ## Change
 
-`autumn-harvest/src/stall_diagnosis.rs` gains a new private function,
+`crates/autumn-harvest/src/stall_diagnosis.rs` gains a new private function,
 `activity_precedence_for_facts(facts: &PendingActivityFacts, now:
 DateTime<Utc>) -> u8` — a byte-for-byte structural mirror of
 `classify_pending_activity`'s branch order and guard conditions (including

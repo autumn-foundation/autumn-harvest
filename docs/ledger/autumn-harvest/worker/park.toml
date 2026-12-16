@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/park.rs`. See `docs/ledger/README.md`.
+
+["fail_activities_for_broken_sessions"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_sessions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["persist_activity_wait_park"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"

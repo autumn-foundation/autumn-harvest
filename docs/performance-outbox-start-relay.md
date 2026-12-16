@@ -1,6 +1,6 @@
 # The workflow-start outbox relay's per-row delivery-mark round trip
 
-`drain_workflow_start_outbox_batch` (`autumn-harvest-plugin/src/outbox.rs`) is
+`drain_workflow_start_outbox_batch` (`crates/autumn-harvest-plugin/src/outbox.rs`) is
 the core of the workflow-start outbox relay: the periodic drain that turns a
 durably-persisted `harvest_workflow_outbox` row into a real Harvest workflow
 start (`spawn_workflow_start_outbox_relay` ticks it on `poll_interval_ms`,
@@ -70,7 +70,7 @@ HARVEST_TEST_DATABASE_URL=postgres://harvest_test:harvest_test@localhost:5432/ha
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16 (Ubuntu package), default `shared_buffers`, `pg_stat_statements` preloaded |
-| Harness | `autumn-harvest-plugin/tests/outbox_start_relay_perf.rs` |
+| Harness | `crates/autumn-harvest-plugin/tests/outbox_start_relay_perf.rs` |
 
 `HARVEST_TEST_DATABASE_URL` is an admin URL: two fresh, uniquely-named
 databases (one standing in for the app database, one for the Harvest
@@ -382,8 +382,8 @@ HARVEST_TEST_DATABASE_URL=postgres://harvest_test:harvest_test@localhost:5432/ha
 # HARVEST_TEST_DATABASE_URL directly, not just an admin role -- these connect
 # to it without creating a fresh database):
 psql "$HARVEST_TEST_DATABASE_URL" \
-  -f autumn-harvest-plugin/migrations/app/20260409010000_harvest_workflow_outbox/up.sql
-for d in autumn-harvest/migrations/*/; do psql "$HARVEST_TEST_DATABASE_URL" -f "${d}up.sql"; done
+  -f crates/autumn-harvest-plugin/migrations/app/20260409010000_harvest_workflow_outbox/up.sql
+for d in crates/autumn-harvest/migrations/*/; do psql "$HARVEST_TEST_DATABASE_URL" -f "${d}up.sql"; done
 cargo test -p autumn-harvest-plugin --lib outbox::
 cargo test -p autumn-harvest-plugin --test admission_gate_authoritative_localpg
 ```

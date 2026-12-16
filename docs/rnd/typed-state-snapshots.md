@@ -1,7 +1,7 @@
 # Typed state snapshots — R&D spike report (issue #2013)
 
 **Status: R&D spike. No engine code.** The prototype lives in
-`autumn-harvest/tests/integration/typed_snapshot_spike_tests.rs`. The plan
+`crates/autumn-harvest/tests/integration/typed_snapshot_spike_tests.rs`. The plan
 and its brainstorms are in `docs/design/DESIGN-2013.md`.
 
 ## 1. The question

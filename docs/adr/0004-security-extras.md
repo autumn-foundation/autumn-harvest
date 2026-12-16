@@ -130,10 +130,27 @@ activity modules.
   table can reactivate any version a trusted key signed. Revoke by removing
   the key and re-signing the versions you keep.
 - `wasm_signing` re-exports `SigningKey` and `VerifyingKey` from
-  `ed25519-dalek` 2. A major version bump of that crate is an API change
+  `ed25519-dalek` 3. A major version bump of that crate is an API change
   here.
 - The signing helper needs the `wasm-activities` feature, so a publisher
   tool compiles `wasmtime`.
+
+**Post-quantum update (issue #2867).** A worker can also trust ML-DSA-87
+(FIPS 204) keys from `aws-lc-rs`, and require a post-quantum scheme.
+
+- An ML-DSA signature is `mldsa87:` then hex. A composite signature is
+  `ed25519+mldsa87:`, the Ed25519 hex, `.`, then the ML-DSA hex. Both parts
+  of a composite must verify, each by a trusted key of its algorithm.
+- Both new schemes sign a v2 message, with its own domain and the scheme
+  tag. So a v1 signature cannot pass as a v2 one, and a composite cannot be
+  stripped to one of its parts.
+- `SignatureRequirement` is `Any` by default, so Ed25519 signatures keep
+  verifying. `MlDsa` refuses an Ed25519-only module. `Composite` accepts only
+  a composite signature.
+- The composite form keeps Ed25519 as a hedge. ML-DSA is new, and a
+  composite signature stays sound if either algorithm breaks.
+- `aws-lc-rs` is the backend of the post-quantum TLS (epic #2870). It is
+  audited, so it was chosen over the unaudited pure-Rust ML-DSA crates.
 
 **Context correction.** No HTTP route publishes a WASM module today. Publish
 is a library call. A future route under `/modules` or `/admin/modules` needs

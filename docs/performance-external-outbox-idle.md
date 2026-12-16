@@ -133,7 +133,7 @@ run.
 
 ```bash
 cd docs/perf-artifacts/external-outbox-idle
-# Apply each autumn-harvest/migrations/*/up.sql in order to a fresh DB.
+# Apply each crates/autumn-harvest/migrations/*/up.sql in order to a fresh DB.
 psql "$DB" -f seed.sql
 psql "$DB" -v lo=1 -v hi=10000 -f history.sql   # then 10001..50000, 50001..200000
 psql "$DB" -f claim.sql                          # the shipped claim
