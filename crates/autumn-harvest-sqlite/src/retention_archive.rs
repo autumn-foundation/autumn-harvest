@@ -28,7 +28,7 @@
 use std::time::Duration;
 
 use autumn_harvest::WorkflowEvent;
-use autumn_harvest::history_export::{HistoryExportRun, export_history};
+use autumn_harvest::history_export::HistoryExportRun;
 use autumn_harvest::payload_store::PayloadOffloader;
 use autumn_harvest::retention::{HistoryArchiver, SummaryPolicy};
 use jiff::Timestamp;
@@ -71,6 +71,8 @@ struct ArchiveRun {
     /// The document fields, and the stored history. The archive takes
     /// them, so a shipped history leaves memory.
     document: Option<(HistoryExportRun, Vec<WorkflowEvent>)>,
+    /// The tenant of the run, which the archive keeps.
+    tenant: Option<String>,
 }
 
 /// One batch of retention candidates and their stored histories.
@@ -117,7 +119,15 @@ impl ArchiveBatch {
     }
 
     /// Stamp `tenant` on the document of each run that has no tenant.
-    pub const fn set_file_tenant(&mut self, _tenant: &str) {}
+    ///
+    /// A host that keeps one file for each tenant calls it with the tenant
+    /// of the file. A run of that file that no verified caller started then
+    /// keeps the tenant of its file. A run keeps its own tenant.
+    pub fn set_file_tenant(&mut self, tenant: &str) {
+        for run in &mut self.runs {
+            run.tenant.get_or_insert_with(|| tenant.to_owned());
+        }
+    }
 
     /// Ship the document of each run to `archiver`, oldest first.
     ///
@@ -169,7 +179,9 @@ async fn ship(
         Some(offloader) => inflate(offloader, events).await?,
         None => events,
     };
-    let document = export_history(export.archive_request(events)).map_err(|e| e.to_string())?;
+    let document = export
+        .archive_document(events, run.tenant.clone())
+        .map_err(|e| e.to_string())?;
     match tokio::time::timeout(timeout, archiver.archive(&document)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error.to_string()),
@@ -232,19 +244,24 @@ pub fn select(
     Ok(None)
 }
 
-/// Read the document fields and the stored history of the run `id`.
+/// Read the document fields, the stored history and the tenant of the run
+/// `id`.
 ///
 /// An id that does not parse gets no document. Its archive then fails, so
 /// the run stays.
 fn read_run(conn: &Connection, id: &str, name: &str) -> SqliteResult<ArchiveRun> {
-    let document = match id.parse::<ExecutionId>() {
-        Ok(exec) => Some(document(conn, exec)?),
-        Err(_) => None,
+    let (document, tenant) = match id.parse::<ExecutionId>() {
+        Ok(exec) => (
+            Some(document(conn, exec)?),
+            crate::store::run_tenant(conn, exec)?,
+        ),
+        Err(_) => (None, None),
     };
     Ok(ArchiveRun {
         id: id.to_owned(),
         workflow_name: name.to_owned(),
         document,
+        tenant,
     })
 }
 

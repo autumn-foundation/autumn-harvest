@@ -140,11 +140,22 @@ fn plain_event() -> Value {
     .unwrap()
 }
 
-/// The stored form of [`plain_event`] under the identity codec.
+/// A payload of the app that has the shape of a codec envelope. The
+/// identity codec stores it in an identity envelope. The plugin takes no
+/// keyed codec, so this is the envelope that a SQLite read can meet.
+fn lookalike() -> Value {
+    json!({
+        "_harvest_codec_envelope": 1,
+        "codec_id": "plain-vendor",
+        "data": "cGxhaW4=",
+    })
+}
+
+/// The stored form of a completion with [`lookalike`] as its output.
 fn encoded_event() -> Value {
     PayloadCodecs::default()
         .encode_event(&WorkflowEvent::WorkflowCompleted {
-            output: json!({ "secret": MARKER }),
+            output: lookalike(),
         })
         .unwrap()
 }
@@ -343,7 +354,7 @@ async fn payloads_decode_under_the_read_path_gate() {
     let answer = get(&client, &api_path(&id)).await;
     assert_eq!(answer.status, 200, "{answer:?}");
     let json = answer.json();
-    assert_eq!(json["events"][0]["data"]["output"]["secret"], MARKER);
+    assert_eq!(json["events"][0]["data"]["output"], lookalike());
     assert_eq!(
         json["size_limit"]["actual_bytes"],
         answer.text.len(),
@@ -356,7 +367,7 @@ async fn payloads_decode_under_the_read_path_gate() {
         rows[0]["route_or_command"],
         "GET /workflows/{id}/archived-history"
     );
-    assert!(!rows[0].to_string().contains(MARKER), "{rows:?}");
+    assert!(!rows[0].to_string().contains("cGxhaW4="), "{rows:?}");
 }
 
 /// Mirrors `payloads_stay_encoded_when_decode_on_read_is_off`.
@@ -371,7 +382,9 @@ async fn payloads_stay_encoded_when_decode_on_read_is_off() {
     let answer = get(&client, &api_path(&id)).await;
     assert_eq!(answer.status, 200, "{answer:?}");
     let json = answer.json();
-    assert!(is_codec_envelope(&json["events"][0]["data"]["output"]));
+    let output = &json["events"][0]["data"]["output"];
+    assert!(is_codec_envelope(output), "{output}");
+    assert_ne!(output, &lookalike(), "the stored envelope is served");
     assert_eq!(decode_audit_rows(&client, &id).await, Vec::<Value>::new());
 }
 
@@ -538,7 +551,8 @@ async fn vantage_links_a_missing_run_to_its_archive() {
             .contains(&format!("href=\"{id}/archived-history\"")),
         "{page:?}"
     );
-    let without = app(dir.path(), "dev", plugin(dir.path()));
+    let other = tempfile::tempdir().unwrap();
+    let without = app(other.path(), "dev", plugin(other.path()));
     let page = get(&without, &format!("/ui/workflows/{}", ExecutionId::new())).await;
     assert_eq!(page.status, 404, "{page:?}");
     assert!(!page.text.contains("archived-history"), "{page:?}");

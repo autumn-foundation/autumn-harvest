@@ -35,6 +35,7 @@ mod admission;
 pub mod agent;
 mod answers;
 mod api;
+mod archived_history;
 mod audit_export;
 mod batch;
 mod calendars;

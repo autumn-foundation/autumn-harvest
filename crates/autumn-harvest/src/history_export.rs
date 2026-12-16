@@ -434,6 +434,29 @@ impl HistoryExportRun {
         )
     }
 
+    /// The retention archive document of this run, with its `tenant`.
+    ///
+    /// Both backends build each archive here. The document is the export
+    /// of [`archive_request`](Self::archive_request). It also keeps the
+    /// tenant of the run, so the archived-history route can scope a read.
+    /// The size field counts the tenant too.
+    ///
+    /// # Errors
+    ///
+    /// As [`export_history`].
+    pub fn archive_document(
+        self,
+        events: Vec<WorkflowEvent>,
+        tenant: Option<String>,
+    ) -> Result<HistoryExportDocument, HistoryExportError> {
+        let mut document = export_history(self.archive_request(events))?;
+        if tenant.is_some() {
+            document.tenant = tenant;
+            document.remeasure()?;
+        }
+        Ok(document)
+    }
+
     /// The export document for `events` of this run.
     ///
     /// The decode runs before the size check, so `outcome` counts a decode

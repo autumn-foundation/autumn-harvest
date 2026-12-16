@@ -302,8 +302,12 @@ struct Archive {
     archiver: Arc<dyn autumn_harvest::HistoryArchiver>,
     /// The payload store, so each offloaded payload is inflated first.
     offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
-    /// `RetentionConfig::archival_timeout_secs`. It bounds each archive.
+    /// `RetentionConfig::archival_timeout_secs`. It bounds each archive and
+    /// each archived-history read.
     timeout: Duration,
+    /// The tenant of a per-tenant file. Each archive of a run with no
+    /// tenant keeps it, so a tenant route can scope its archive.
+    file_tenant: Option<String>,
     /// The batch in flight, if any.
     in_flight: Mutex<Option<tokio::task::JoinHandle<ArchiveBatch>>>,
     /// Woken when the batch in flight ends.
@@ -337,10 +341,31 @@ impl Retention {
             archiver,
             offloader: registry.payload_offloader.clone(),
             timeout: self.config.archival_timeout(),
+            file_tenant: None,
             in_flight: Mutex::new(None),
             done: Arc::new(tokio::sync::Notify::new()),
         });
         self
+    }
+
+    /// Stamp `tenant` on each archive of a run with no tenant.
+    ///
+    /// The per-tenant file of `tenant` calls it. A slot file holds runs of
+    /// many tenants, so it never does.
+    #[must_use]
+    pub fn in_tenant_file(mut self, tenant: Option<String>) -> Self {
+        if let Some(archive) = &mut self.archive {
+            archive.file_tenant = tenant;
+        }
+        self
+    }
+
+    /// The history archiver and its timeout, for the archived-history read.
+    pub(crate) fn archiver(&self) -> (Option<Arc<dyn autumn_harvest::HistoryArchiver>>, Duration) {
+        self.archive.as_ref().map_or_else(
+            || (None, self.config.archival_timeout()),
+            |archive| (Some(Arc::clone(&archive.archiver)), archive.timeout),
+        )
     }
 
     /// The retention of a tenant file of a fleet app.
@@ -569,6 +594,9 @@ impl Retention {
                 Step::Done
             }
             Ok(Some(mut batch)) => {
+                if let Some(tenant) = &archive.file_tenant {
+                    batch.set_file_tenant(tenant);
+                }
                 let archiver = Arc::clone(&archive.archiver);
                 let offloader = archive.offloader.clone();
                 let timeout = archive.timeout;

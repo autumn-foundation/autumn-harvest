@@ -499,8 +499,9 @@ pub(super) async fn run_shard_tick(
                                 candidate.continued_from_exec_id,
                             )),
                         };
-                        let req = run.archive_request(history.events);
-                        match crate::history_export::export_history(req) {
+                        // The archive keeps the tenant of the run, so the
+                        // archived-history route can scope a read.
+                        match run.archive_document(history.events, candidate.tenant.clone()) {
                             Ok(document) => {
                                 doc = Some((exec_id, document));
                             }
