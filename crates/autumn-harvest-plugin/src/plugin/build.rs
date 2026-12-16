@@ -141,6 +141,7 @@ impl HarvestPlugin {
             sqlite_path,
             sqlite_per_tenant,
             sqlite_tenant_replica,
+            sqlite_slots,
         } = self;
         #[cfg(not(feature = "mcp"))]
         let _ = (
@@ -163,6 +164,7 @@ impl HarvestPlugin {
                 path: sqlite_path,
                 per_tenant: sqlite_per_tenant,
                 tenant_replica: sqlite_tenant_replica,
+                slots: sqlite_slots,
                 auth: crate::api::AdminAuthLayers {
                     api_tokens: api_tokens_enabled,
                     read_only_role: role_auth_enabled,
@@ -284,6 +286,8 @@ impl HarvestPlugin {
                 sqlite_per_tenant: _,
             #[cfg(feature = "sqlite")]
                 sqlite_tenant_replica: _,
+            #[cfg(feature = "sqlite")]
+                sqlite_slots: _,
         } = self;
         crate::mcp_unserved::warn_for_builder(
             "postgres",

@@ -134,6 +134,8 @@ pub(crate) struct SqliteParts {
     pub per_tenant: bool,
     /// Where the tenant Harvest files ship, when the app sets it in code.
     pub tenant_replica: Option<TenantReplica>,
+    /// The shard count of slot mode, from `HarvestPlugin::sqlite_slots`.
+    pub slots: Option<u32>,
     /// The admin-auth layers (issue #2469). They run as on Postgres.
     pub auth: crate::api::AdminAuthLayers,
     /// The MCP tools and tasks (issue #2471). The build fills in the roles,
@@ -394,6 +396,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         path: code_path,
         per_tenant,
         tenant_replica,
+        slots: _slots,
         auth,
         #[cfg(feature = "mcp")]
         mut mcp,
@@ -795,6 +798,12 @@ pub(crate) fn split_refusal(
          effect: {}. Remove them, or use harvest.mode = \"embedded\" (autumn-harvest#2472)",
         set.join(", ")
     ))
+}
+
+/// The refusal of slot mode together with `sqlite_per_tenant`, or `None`.
+#[allow(dead_code, reason = "a stub of a failing test")]
+pub(crate) const fn slots_refusal(_per_tenant: bool, _slots: Option<u32>) -> Option<String> {
+    None
 }
 
 /// Where the Harvest file goes (issue #2467).
@@ -1722,6 +1731,20 @@ mod tests {
                 "{both}"
             );
         }
+    }
+
+    /// Slot mode and `sqlite_per_tenant` both write `slot:NNNNN` wake rows.
+    /// So the build refuses the two together, and either one alone passes.
+    #[test]
+    fn sqlite_slots_and_sqlite_per_tenant_refuse_together() {
+        assert!(slots_refusal(false, None).is_none());
+        assert!(slots_refusal(true, None).is_none());
+        assert!(slots_refusal(false, Some(4)).is_none());
+        let both = slots_refusal(true, Some(4)).expect("a refusal");
+        assert!(
+            both.contains("sqlite_slots") && both.contains("sqlite_per_tenant"),
+            "{both}"
+        );
     }
 
     #[test]

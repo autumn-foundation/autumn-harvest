@@ -432,8 +432,9 @@ impl HarvestFleet {
         }
     }
 
-    /// The fleet of the tenant databases.
-    pub(crate) fn database_fleet(&self) -> &DatabaseFleet {
+    /// The fleet of the tenant databases, or of the slots in slot mode.
+    #[must_use]
+    pub fn database_fleet(&self) -> &DatabaseFleet {
         &self.shared.fleet
     }
 

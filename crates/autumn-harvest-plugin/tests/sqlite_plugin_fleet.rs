@@ -766,6 +766,64 @@ async fn a_bad_tenant_key_is_a_bad_request() {
     fx.fleet.close_all().await;
 }
 
+/// A tenant file claims the routing slot of its tenant. So each id that
+/// the file mints encodes that slot, and a fan-out row has a real shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_run_mints_its_tenant_routing_slot() {
+    let fx = boot_with("dev", "tenant", &["acme"]);
+    let exec = start(&fx.client, "acme", false).await;
+    let acme = key(&fx.fleet, "acme");
+    let parsed: autumn_harvest::types::ExecutionId = exec.parse().unwrap();
+    assert_eq!(
+        parsed.shard(),
+        autumn_harvest::types::ShardId::new(i32::from(acme.routing_slot()))
+    );
+    completed(&fx.client, "acme", &exec).await;
+    assert_replays(&fx.client, "acme", &exec).await;
+    fx.fleet.close_all().await;
+}
+
+/// A tenant that cannot name a file is a `400`. Harvest never normalises
+/// it, so two tenants never share one file, and the refusal writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_tenant_is_refused_and_writes_nothing() {
+    let fx = boot("dev");
+    for tenant in ["Acme", "-acme", "ac%20me"] {
+        fx.client
+            .post(&format!(
+                "/harvest/tenants/{tenant}/workflows/tenant_flow/start"
+            ))
+            .json(&json!({ "input": false }))
+            .send()
+            .await
+            .assert_status(400);
+    }
+    let root = fx.dir.path().join("fleet");
+    let written: Vec<_> = walk(&root)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .collect();
+    assert!(written.is_empty(), "{written:?}");
+    fx.fleet.close_all().await;
+}
+
+/// Every file under `root`, depth first.
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
 /// Per-tenant Harvest needs a fleet. The boot refuses an app without one.
 #[test]
 #[should_panic(expected = "sqlite_per_tenant")]

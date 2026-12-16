@@ -52,6 +52,8 @@ impl HarvestPlugin {
             sqlite_per_tenant: false,
             #[cfg(feature = "sqlite")]
             sqlite_tenant_replica: None,
+            #[cfg(feature = "sqlite")]
+            sqlite_slots: None,
         }
     }
 
@@ -349,6 +351,20 @@ impl HarvestPlugin {
     #[must_use]
     pub const fn sqlite_per_tenant(mut self) -> Self {
         self.sqlite_per_tenant = true;
+        self
+    }
+
+    /// Spread the runs over `shard_count` Harvest files, one for each slot of
+    /// a named SQLite fleet.
+    ///
+    /// The count is a power of two from 1 to 16384. Each run lands on the
+    /// slot that the shard router picks, as a Postgres run lands on its
+    /// shard. `[harvest.sqlite.slots]` sets the same mode, and its values
+    /// win. It refuses [`Self::sqlite_per_tenant`].
+    #[cfg(feature = "sqlite")]
+    #[must_use]
+    pub const fn sqlite_slots(mut self, shard_count: u32) -> Self {
+        self.sqlite_slots = Some(shard_count);
         self
     }
 
