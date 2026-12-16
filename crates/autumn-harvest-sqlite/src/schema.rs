@@ -1278,6 +1278,20 @@ CREATE TRIGGER IF NOT EXISTS harvest_shard_identity_immutable
 BEGIN
     SELECT RAISE(ABORT, 'harvest_shard_identity rows are immutable');
 END;
+
+-- The TLS key exchange policy that an operator stored, as on Postgres. The
+-- control file holds the one row. A NULL `key_exchange` means that the
+-- config of each process decides: a reset writes it. `revision` counts
+-- every set and reset, so it never goes back. `updated_at_us` holds epoch
+-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it
+-- to an older file. An older file holds no row, so its config decides.
+CREATE TABLE IF NOT EXISTS harvest_tls_policy (
+    singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
+    key_exchange  TEXT    CHECK (key_exchange IN ('prefer-hybrid', 'require-pq')),
+    revision      INTEGER NOT NULL CHECK (revision > 0),
+    updated_by    TEXT    NOT NULL CHECK (updated_by <> ''),
+    updated_at_us INTEGER NOT NULL
+);
 "
 );
 

@@ -221,6 +221,8 @@ struct Slot {
     ledger_pump: Option<Relay>,
     /// The audit exporter of the control file (issue #953).
     audit_pump: Option<Relay>,
+    /// The refresh of the stored TLS key exchange policy (issue #2920).
+    tls_refresh: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -578,6 +580,17 @@ async fn stop(slot: &Mutex<Slot>) {
                 .connector_loops,
         );
         crate::plugin::stop_connectors(loops).await;
+    }
+    let tls_refresh = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tls_refresh
+        .take();
+    if let Some((stop, task)) = tls_refresh {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite TLS policy refresh did not stop cleanly");
+        }
     }
     let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump, fleet_loops) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1082,7 +1095,7 @@ async fn start(
     keep_control(state, slot, driver, &handle, handles, outbox, tick).await?;
     state.insert_extension(handle.clone());
     api_state.install_sqlite_handle(handle.clone());
-    start_audit_export(slot, parts.audit_export, &auth_store, tick);
+    start_control_loops(slot, parts.audit_export, &auth_store, tick);
     #[cfg(feature = "connectors")]
     start_connectors(slot, api_state, &registry, auth_store);
     let _ = handles.control.set(handle);
@@ -1403,6 +1416,20 @@ struct AuditStore {
     retention_days: i64,
     /// The rows that the purge keeps for the audit export.
     guard: autumn_harvest_sqlite::audit_export::PurgeGuard,
+}
+
+/// Start the loops of the control file: the audit exporter and the refresh
+/// of the stored TLS key exchange policy.
+fn start_control_loops(
+    slot: &Mutex<Slot>,
+    config: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
+    store: &Arc<autumn_harvest_sqlite::SqliteAuthStore>,
+    tick: Duration,
+) {
+    start_audit_export(slot, config, store, tick);
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(store)));
 }
 
 /// Publish the audit export config, and start its exporter (issue #953).

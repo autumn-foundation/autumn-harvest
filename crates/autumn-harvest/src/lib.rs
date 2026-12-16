@@ -637,6 +637,8 @@ pub mod throttle_forecast;
 pub mod time;
 /// Per-execution timeline read model (issue #739).
 pub mod timeline;
+/// The rules of a stored TLS key exchange policy. Shared by both backends.
+pub mod tls_policy_rules;
 #[cfg(any(test, feature = "testing"))]
 pub mod trace_export;
 /// The triage patch and its merge rule (issue #759). Shared by both backends.

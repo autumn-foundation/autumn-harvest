@@ -145,3 +145,21 @@ calls: `SqliteRuntime::batch_start_rejections` and
 `SqliteRuntime::batch_start_at`. Tests: three new tests and a trigger test
 in `sqlite_plugin_slots`, and `a_claim_counts_each_task_on_its_slot` in
 the SQLite suite.
+
+**The TLS key exchange policy runs on SQLite (issue #2941).** The SQLite
+plugin now serves `GET`, `PUT` and `DELETE /admin/tls/key-exchange-policy`
+with the Postgres bodies, status codes and audit rows. Before, these routes
+answered `501`. The row lives in the new `harvest_tls_policy` table of the
+control file. Each process reads it once per refresh interval, applies a
+changed row, and keeps its policy when a read fails. `GET /admin/config`
+now reports the stored row in `tls.stored`. The rules of a stored policy
+move to the backend-neutral core module `tls_policy_rules`, so both
+backends share them. Two Postgres defects are fixed. A change and its
+success audit row now commit in one transaction, and the process applies
+the policy only after the commit. Before, a failed audit insert left a
+stored change with no success row. `GET /admin/preflight` now probes the
+write grants on `harvest_tls_policy`. A bad body and a blank actor answer
+`400` on both backends. Tests: `tls_policy` in the SQLite suite,
+`tls_policy_parity` in the SQLite plugin suite, and
+`a_failed_success_audit_leaves_no_stored_change` and
+`a_blank_actor_is_an_audited_400` in `tls_policy_integration`.

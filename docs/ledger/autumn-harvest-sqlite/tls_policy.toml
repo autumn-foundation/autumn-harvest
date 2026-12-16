@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/tls_policy.rs`. See `docs/ledger/README.md`.
+
+["read"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tls_policy"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/tls_policy.md"
+
+["store"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write", "read"]
+tables = ["harvest_tls_policy"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/tls_policy.md"

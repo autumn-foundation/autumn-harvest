@@ -856,6 +856,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
+| `GET`, `PUT`, `DELETE /admin/tls/key-exchange-policy` | admin only. See [TLS key exchange policy](#tls-key-exchange-policy) |
 | `GET /openapi.json` | the Postgres document. It needs no admin |
 | `GET /admin/config`, `/admin/overrides`, `/admin/preflight` | admin only. See [Admin reads](#admin-reads) |
 | `GET /admin/usage` | admin only. `from`, `to`, `group_by` |
@@ -940,9 +941,9 @@ links the epic. These are the routes of these groups:
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
 - the canary routes (#2946);
-- the TLS policy, the activity and run defaults, the completion triggers and
-  deliveries, the history exports, the archived history, the diagnosis and
-  the stream routes (#2941).
+- the activity and run defaults, the completion triggers and deliveries,
+  the history exports, the archived history, the diagnosis and the stream
+  routes (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -955,9 +956,10 @@ steps. One file is one shard, so each body names shard `0`.
 
 - `GET /admin/config` reports the configuration that the plugin started
   with. The payload caps and the usage limits come from the builder, as on
-  Postgres. `tls.stored` is `null`, because this backend stores no TLS
-  policy. This backend enforces no payload cap and offloads no payload by
-  size, so those fields report the configuration only.
+  Postgres. `tls` carries the policy of the process, its counters and the
+  stored row, as on Postgres. `tls.stored` is `null` until an operator
+  stores a policy. This backend enforces no payload cap and offloads no
+  payload by size, so those fields report the configuration only.
 - `GET /admin/overrides` lists the schedule overrides. This backend has no
   run default or activity default override, so those lists are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
@@ -966,7 +968,29 @@ steps. One file is one shard, so each body names shard `0`.
   checks that read the file share the Postgres budget. `dlq_read_access`
   reads the dead-letter table and reports its row count, as on Postgres.
   The Postgres checks of the catalog, the schedules, the retention
-  visibility and the history ceiling do not run here yet.
+  visibility and the history ceiling do not run here yet. The Postgres
+  write privilege probe, which covers `harvest_tls_policy`, has no SQLite
+  twin. A SQLite file has no grants.
+
+### TLS key exchange policy
+
+`GET`, `PUT` and `DELETE /admin/tls/key-exchange-policy` keep the Postgres
+paths, bodies, status codes and audit rows. Each needs harvest admin. The
+row lives in `harvest_tls_policy` of the control file, so only the control
+router serves the routes.
+
+- A `PUT` stores `prefer-hybrid` or `require-pq`. A `DELETE` gives the
+  decision back to the config of each process.
+- A change and its success audit row commit in one write transaction. A
+  failed audit insert rolls the change back. The process applies the new
+  policy only after the commit.
+- A body that does not decode and a blank actor each answer `400`. Each
+  refusal adds one failed audit row, as on Postgres.
+- Each process reads the row once per refresh interval, as on Postgres. A
+  stored policy beats the config. A failed read keeps the policy that the
+  process has, so an unreadable file never turns `require-pq` off.
+- A refresh applies the row only when it changed since the last read. So a
+  file with no row leaves the policy of the boot alone.
 - `GET /admin/usage` counts the starts, the terminal events and the agent
   cost ledger rows of each group, as on Postgres. The worker records an
   `ActivityStarted` for each attempt that it runs, so the activity metrics

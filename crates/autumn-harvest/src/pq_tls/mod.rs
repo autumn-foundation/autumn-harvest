@@ -24,6 +24,7 @@
 pub mod policy;
 #[cfg(feature = "db")]
 pub mod store;
+pub mod stored;
 
 use std::sync::{Arc, LazyLock};
 
@@ -294,15 +295,18 @@ pub fn install_default() -> bool {
 /// A test runs two processes in one: the admin API writes the stored row,
 /// and an [`IsolatedPolicy`] refreshes from it as a peer would. Its handshakes
 /// leave the policy of the process alone.
-#[cfg(all(feature = "testing", feature = "db"))]
+#[cfg(feature = "testing")]
 pub mod testing {
     use std::sync::Arc;
 
+    #[cfg(feature = "db")]
     use diesel_async::AsyncPgConnection;
     use rustls::crypto::CryptoProvider;
 
     use super::policy::PolicyCell;
+    use super::stored::{StoredKxPolicy, effective};
     use super::{GatedParts, KxPolicy, KxStats};
+    #[cfg(feature = "db")]
     use crate::error::HarvestResult;
 
     /// The policy, the counters and the provider of one simulated process.
@@ -332,15 +336,20 @@ pub mod testing {
         /// # Errors
         ///
         /// As [`super::store::read`]. The policy then stays as it was.
+        #[cfg(feature = "db")]
         pub async fn refresh(&self, conn: &mut AsyncPgConnection) -> HarvestResult<KxPolicy> {
             super::store::refresh_cell(conn, self.cell, self.config).await
         }
 
-        /// Apply a stored row that another backend read.
+        /// Apply a stored row that a peer read, as the refresh loop does.
+        /// A SQLite test reads the row with its own connection.
+        ///
+        /// Returns the policy that this process applies now.
         #[must_use]
-        pub fn apply_stored(&self, stored: Option<&super::store::StoredKxPolicy>) -> KxPolicy {
-            let _ = stored;
-            self.cell.policy()
+        pub fn apply_stored(&self, stored: Option<&StoredKxPolicy>) -> KxPolicy {
+            let policy = effective(self.config, stored);
+            self.cell.set_policy(policy);
+            policy
         }
 
         /// The policy that this process applies now.

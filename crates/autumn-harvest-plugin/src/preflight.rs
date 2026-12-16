@@ -570,6 +570,10 @@ const HARVEST_WRITE_PRIVILEGE_REQUIREMENTS: &[(&str, &[&str])] = &[
         "harvest_rate_limit_buckets",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
     ),
+    // Each process reads the stored TLS key exchange policy, and the admin
+    // routes upsert it. Without these grants a role passes preflight. Then
+    // each change fails, and the refresh keeps a stale policy.
+    ("harvest_tls_policy", &["SELECT", "INSERT", "UPDATE"]),
 ];
 
 // The audit insert of a sampling policy change takes its id from a
