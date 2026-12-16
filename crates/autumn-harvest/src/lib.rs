@@ -575,6 +575,10 @@ pub mod shard_fence;
 /// Shard rebalancing: migrating quiescent workflow executions across shards
 /// (issue #964).
 pub mod shard_rebalance;
+/// Backend-neutral shard rules: placement, schedules, fan-out and slot sets.
+///
+/// Ungated, so a backend without the `db` feature places a run as Postgres does.
+pub mod shard_rules;
 /// Shared, immutable JSON payload for the workflow start path (issue #1733).
 pub mod shared_json;
 // The signal stash of the matcher (issue #2349).
