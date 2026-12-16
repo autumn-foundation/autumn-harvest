@@ -23,7 +23,12 @@ use autumn_harvest::audit::{
 use autumn_harvest::batch::{
     BATCH_EMPTY_FILTER_ERR, BatchAction, BatchJobStatus, BatchJobView, BatchSubmission, ListFilters,
 };
-use autumn_harvest::batch_start::{BATCH_START_BODY_HARD_LIMIT, BatchStartItemStatus};
+use autumn_harvest::batch_start::{
+    BATCH_START_BODY_HARD_LIMIT, BatchStartItem, BatchStartItemResult, BatchStartItemStatus,
+};
+use autumn_harvest::shard::ShardPlacement;
+use autumn_harvest::shard_rules::{StartPlacementInput, plan_start_shard};
+use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{BatchResetRequest, BatchStartReport, BatchStartRequest, SqliteError};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -226,8 +231,17 @@ async fn batch_start(State(state): State<ApiState>, headers: HeaderMap, body: By
         Err(error) => return error.into_response(),
     };
     let count = request.items.len();
-    let report = match on_driver(&handle, move |rt| rt.batch_start(&request)).await {
-        Ok(report) => report,
+    let started = match state.fleet.get() {
+        Some(fleet) if fleet.slot_placement().is_some() => {
+            start_on_slots(fleet, &handle, request).await
+        }
+        _ => on_driver(&handle, move |rt| rt.batch_start(&request))
+            .await
+            .map(Spread::Report),
+    };
+    let report = match started {
+        Ok(Spread::Report(report)) => report,
+        Ok(Spread::Unreachable(rejected)) => return unreachable(&state, &headers, rejected).await,
         Err(HarvestSqliteError::Sqlite(SqliteError::BatchTooLarge(message))) => {
             return error_body(StatusCode::PAYLOAD_TOO_LARGE, &message);
         }
@@ -264,6 +278,138 @@ async fn batch_start(State(state): State<ApiState>, headers: HeaderMap, body: By
             (StatusCode::CONFLICT, Json(body)).into_response()
         }
     }
+}
+
+/// The `409` of an atomic batch that stopped at a file that did not open,
+/// with its audit row. The message and the summary are those of Postgres.
+async fn unreachable(
+    state: &ApiState,
+    headers: &HeaderMap,
+    rejected: Vec<BatchStartItemResult>,
+) -> Response {
+    let row = batch_row(OP_BATCH_START, BATCH_START_ROUTE);
+    let outcome = AuditOutcome {
+        status: STATUS_FAILED,
+        summary: Some("atomic batch rejected: shard connection failure"),
+        ..AuditOutcome::default()
+    };
+    audit_outcome(state, headers, &row, &outcome).await;
+    let body = json!({
+        "message": "atomic batch aborted: shard connection failure",
+        "rejected": rejected,
+    });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
+/// The outcome of a batch start over the slot files.
+enum Spread {
+    /// The answer of the runtime, with the results of each file.
+    Report(BatchStartReport),
+    /// An atomic batch stopped at a file that did not open. It holds every
+    /// result so far, and a rejection for each item of that file.
+    Unreachable(Vec<BatchStartItemResult>),
+}
+
+/// Start the items of `request` on their slot files, as the Postgres batch
+/// starts its items on their shards.
+///
+/// The pre-validation runs over the whole batch on the control file first.
+/// So an atomic batch with a bad item starts nothing in any file. Each
+/// valid item then goes to the slot of `plan_start_shard`, and each slot
+/// runs its items in ascending slot order.
+///
+/// An atomic batch is atomic in each file only, as on Postgres, where each
+/// shard commits apart. A failure in one file leaves the runs of the files
+/// before it. The answer lists them with the item that stopped the batch.
+/// A file that does not open rejects each of its items.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::BatchTooLarge`] for a batch over the item cap.
+async fn start_on_slots(
+    fleet: &super::HarvestFleet,
+    control: &HarvestSqlite,
+    request: BatchStartRequest,
+) -> Result<Spread, HarvestSqliteError> {
+    let Some((router, _)) = fleet.slot_placement() else {
+        return on_driver(control, move |rt| rt.batch_start(&request))
+            .await
+            .map(Spread::Report);
+    };
+    let checked = request.clone();
+    let mut results = on_driver(control, move |rt| rt.batch_start_rejections(&checked)).await?;
+    if request.atomic && !results.is_empty() {
+        return Ok(Spread::Report(BatchStartReport::invalid(
+            request.items.len(),
+            results,
+        )));
+    }
+    let skipped: std::collections::BTreeSet<usize> =
+        results.iter().map(|result| result.index).collect();
+    let mut groups: std::collections::BTreeMap<ShardId, (Vec<usize>, Vec<BatchStartItem>)> =
+        std::collections::BTreeMap::new();
+    for (index, item) in request.items.into_iter().enumerate() {
+        if skipped.contains(&index) {
+            continue;
+        }
+        let plan = plan_start_shard(
+            router,
+            &StartPlacementInput {
+                workflow_name: &item.workflow_name,
+                workflow_id: item.workflow_id.as_deref(),
+                idempotency_key: None,
+                placement: &ShardPlacement::Auto,
+            },
+        )
+        .map_err(|error| HarvestSqliteError::Tenant(error.client_message()))?;
+        let group = groups.entry(plan.shard).or_default();
+        group.0.push(index);
+        group.1.push(BatchStartItem {
+            workflow_id: Some(plan.workflow_id),
+            ..item
+        });
+    }
+    for (shard, (at, items)) in groups {
+        let file = super::slots::start_file_on(fleet, shard).await;
+        let file =
+            match file {
+                Ok(file) => file,
+                Err(error) => {
+                    let error = error.to_string();
+                    results.extend(at.iter().zip(&items).map(|(index, item)| {
+                        BatchStartItemResult {
+                            index: *index,
+                            workflow_id: item.workflow_id.clone(),
+                            status: BatchStartItemStatus::Rejected,
+                            execution_id: None,
+                            error: Some(error.clone()),
+                        }
+                    }));
+                    if request.atomic {
+                        results.sort_by_key(|result| result.index);
+                        return Ok(Spread::Unreachable(results));
+                    }
+                    continue;
+                }
+            };
+        let group = BatchStartRequest {
+            items,
+            atomic: request.atomic,
+        };
+        match on_driver(&file, move |rt| rt.batch_start_at(&group, &at)).await? {
+            BatchStartReport::Results(started) => results.extend(started),
+            BatchStartReport::Rejected { message, rejected } => {
+                results.extend(rejected);
+                results.sort_by_key(|result| result.index);
+                return Ok(Spread::Report(BatchStartReport::Rejected {
+                    message,
+                    rejected: results,
+                }));
+            }
+        }
+    }
+    results.sort_by_key(|result| result.index);
+    Ok(Spread::Report(BatchStartReport::Results(results)))
 }
 
 // ── /batch-operations ────────────────────────────────────────────────────────

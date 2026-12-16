@@ -391,6 +391,9 @@ pub struct HarvestApiState {
 struct SqliteBackendSlot {
     on: std::sync::atomic::AtomicBool,
     handle: std::sync::OnceLock<crate::sqlite::HarvestSqlite>,
+    /// The slot fleet cell of the boot. A start surface outside the HTTP
+    /// routes reads its start files through it.
+    slots: std::sync::OnceLock<crate::sqlite::SlotCell>,
 }
 
 impl Default for HarvestApiState {
@@ -1393,6 +1396,33 @@ impl HarvestApiState {
         }
         Some(self.sqlite_backend.handle.get().cloned().ok_or_else(|| {
             AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")
+        }))
+    }
+
+    /// Install the slot fleet cell of a SQLite app.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn install_sqlite_slots(&self, cell: crate::sqlite::SlotCell) {
+        let _ = self.sqlite_backend.slots.set(cell);
+    }
+
+    /// The start files of a SQLite app: the control Harvest and, in slot
+    /// mode, the slot fleet.
+    ///
+    /// `None` on Postgres. `Some(Err)` is a `503` before startup, and in
+    /// slot mode before the slot fleet runs.
+    #[cfg(all(
+        feature = "sqlite",
+        any(feature = "mcp", feature = "webhooks", feature = "connectors")
+    ))]
+    pub(crate) fn sqlite_files(&self) -> Option<Result<crate::sqlite::StartFiles, AutumnError>> {
+        let control = self.sqlite_handle()?;
+        Some(control.and_then(|control| {
+            self.sqlite_backend
+                .slots
+                .get()
+                .cloned()
+                .unwrap_or_default()
+                .files(control)
         }))
     }
 

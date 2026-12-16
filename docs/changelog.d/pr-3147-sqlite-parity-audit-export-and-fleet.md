@@ -125,3 +125,23 @@ with `sqlite_per_tenant()`, and split and external mode refuse it. A tenant
 file now claims its routing slot and key name, so tenant runs mint ids on
 their slot. Tests: `sqlite_plugin_slots`, and two new tests in
 `sqlite_plugin_fleet`.
+
+**Every start surface of slot mode routes to its slot (issue #2949).**
+Signal-with-start and update-with-start attach to the live run of the key
+on any file, as the Postgres handlers scan each shard. With no live run,
+they start on the slot of `plan_start_shard`. A debounced or a batched
+start goes to the slot of its key, so the hold and the run it releases
+share one file. A batch start checks each item on the control file, then
+starts each item on its slot in ascending slot order. An atomic batch is
+atomic in each file only, as on Postgres. A slot file that does not open
+rejects its items, and an atomic batch then answers the Postgres `409`. A
+DAG trigger goes to the home slot of `pick_for_dag`, and the DAG run list
+reads that slot and the control file. The MCP tools, the webhooks, the
+connectors and the outbox relay pick the file of the matching route. A
+start from one of them before the slot fleet runs answers `503`, or backs
+off in the outbox. Each activity claim of the SQLite runtime now counts
+once on `harvest.shard.dispatched`, under the slot of its file. New runtime
+calls: `SqliteRuntime::batch_start_rejections` and
+`SqliteRuntime::batch_start_at`. Tests: three new tests and a trigger test
+in `sqlite_plugin_slots`, and `a_claim_counts_each_task_on_its_slot` in
+the SQLite suite.

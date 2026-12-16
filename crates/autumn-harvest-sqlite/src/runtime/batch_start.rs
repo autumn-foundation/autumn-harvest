@@ -177,6 +177,21 @@ fn start_item_in_tx(
     Ok(outcome)
 }
 
+impl BatchStartReport {
+    /// The answer to an atomic batch of `count` items whose pre-validation
+    /// rejected the items `rejected`: the batch starts nothing.
+    #[must_use]
+    pub fn invalid(count: usize, rejected: Vec<BatchStartItemResult>) -> Self {
+        Self::Rejected {
+            message: format!(
+                "{} of {count} items failed validation; no executions inserted (atomic=true)",
+                rejected.len()
+            ),
+            rejected,
+        }
+    }
+}
+
 impl SqliteRuntime {
     /// Start each item of `request`. See the module documentation.
     ///
@@ -191,24 +206,66 @@ impl SqliteRuntime {
     /// or a persistence error that stops the batch. The error of one item
     /// is its result.
     pub fn batch_start(&mut self, request: &BatchStartRequest) -> SqliteResult<BatchStartReport> {
+        let at: Vec<usize> = (0..request.items.len()).collect();
+        self.batch_start_at(request, &at)
+    }
+
+    /// The pre-validation of `request`: one rejection for each item that
+    /// fails its checks, in item order. It writes nothing.
+    ///
+    /// A caller that splits one batch over many files runs it over the
+    /// whole batch first. An atomic batch with a rejection then starts
+    /// nothing in any file. See [`BatchStartReport::invalid`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::BatchTooLarge`] for a batch over the item cap.
+    pub fn batch_start_rejections(
+        &self,
+        request: &BatchStartRequest,
+    ) -> SqliteResult<Vec<BatchStartItemResult>> {
+        check_batch_size(request.items.len())?;
+        Ok(request
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                self.pre_validate(item, request.atomic)
+                    .map(|reason| rejection(index, item.workflow_id.clone(), reason, None))
+            })
+            .collect())
+    }
+
+    /// Start each item of `request`, as [`batch_start`](Self::batch_start)
+    /// does. Item `i` is item `at[i]` of a larger batch, so each result and
+    /// each message names `at[i]`.
+    ///
+    /// # Errors
+    ///
+    /// See [`batch_start`](Self::batch_start).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `at` does not hold one index for each item.
+    pub fn batch_start_at(
+        &mut self,
+        request: &BatchStartRequest,
+        at: &[usize],
+    ) -> SqliteResult<BatchStartReport> {
+        assert_eq!(at.len(), request.items.len(), "one index for each item");
         let count = request.items.len();
-        if count > DEFAULT_BATCH_START_MAX_ITEMS {
-            return Err(SqliteError::BatchTooLarge(format!(
-                "batch contains {count} items; max_items_per_batch is \
-                 {DEFAULT_BATCH_START_MAX_ITEMS}"
-            )));
-        }
+        check_batch_size(count)?;
         let mut results = Vec::with_capacity(count);
         let mut planned = Vec::with_capacity(count);
-        for (index, item) in request.items.iter().enumerate() {
+        for (local, item) in request.items.iter().enumerate() {
             match self.pre_validate(item, request.atomic) {
                 Some(reason) => {
-                    results.push(rejection(index, item.workflow_id.clone(), reason, None));
+                    results.push(rejection(at[local], item.workflow_id.clone(), reason, None));
                 }
                 // An item with no workflow id takes a planned id in a
                 // claimed file, as the Postgres batch does.
                 None => planned.push((
-                    index,
+                    local,
                     item.workflow_id.clone().unwrap_or_else(|| {
                         self.id_mint()
                             .planned_workflow_id(&item.workflow_name)
@@ -218,19 +275,14 @@ impl SqliteRuntime {
             }
         }
         if request.atomic && !results.is_empty() {
-            return Ok(BatchStartReport::Rejected {
-                message: format!(
-                    "{} of {count} items failed validation; no executions inserted (atomic=true)",
-                    results.len()
-                ),
-                rejected: results,
-            });
+            return Ok(BatchStartReport::invalid(count, results));
         }
         if request.atomic {
-            return self.start_atomic(&request.items, planned);
+            return self.start_atomic(&request.items, planned, at);
         }
-        for (index, workflow_id) in planned {
-            let item = &request.items[index];
+        for (local, workflow_id) in planned {
+            let item = &request.items[local];
+            let index = at[local];
             let result = match self.start_best_effort(item, &workflow_id) {
                 Ok(ItemOutcome::Started(outcome)) if outcome.created => BatchStartItemResult {
                     index,
@@ -392,10 +444,13 @@ impl SqliteRuntime {
     }
 
     /// Start each planned item of an atomic batch in one transaction.
+    ///
+    /// Item `i` of `items` reports the index `at[i]`.
     fn start_atomic(
         &mut self,
         items: &[BatchStartItem],
         planned: Vec<(usize, String)>,
+        at: &[usize],
     ) -> SqliteResult<BatchStartReport> {
         let aborted =
             |index: usize, workflow_id: &str, error: &SqliteError| BatchStartReport::Rejected {
@@ -408,16 +463,17 @@ impl SqliteRuntime {
                 )],
             };
         let mut prepared = Vec::with_capacity(planned.len());
-        for (index, workflow_id) in planned {
-            match self.prepare_batch_item(&items[index], &workflow_id) {
-                Ok(item) => prepared.push((index, workflow_id, item)),
-                Err(error) => return Ok(aborted(index, &workflow_id, &error)),
+        for (local, workflow_id) in planned {
+            match self.prepare_batch_item(&items[local], &workflow_id) {
+                Ok(item) => prepared.push((local, workflow_id, item)),
+                Err(error) => return Ok(aborted(at[local], &workflow_id, &error)),
             }
         }
         let mut results = Vec::with_capacity(prepared.len());
         let tx = self.conn.transaction()?;
-        for (index, workflow_id, item) in prepared {
-            let name = items[index].workflow_name.as_str();
+        for (local, workflow_id, item) in prepared {
+            let name = items[local].workflow_name.as_str();
+            let index = at[local];
             let started = start_item_in_tx(
                 &tx,
                 self.workflow_policies.get(name),
@@ -453,4 +509,15 @@ impl SqliteRuntime {
         results.sort_by_key(|result| result.index);
         Ok(BatchStartReport::Results(results))
     }
+}
+
+/// Refuse a batch of `count` items over the item cap.
+fn check_batch_size(count: usize) -> SqliteResult<()> {
+    if count > DEFAULT_BATCH_START_MAX_ITEMS {
+        return Err(SqliteError::BatchTooLarge(format!(
+            "batch contains {count} items; max_items_per_batch is \
+             {DEFAULT_BATCH_START_MAX_ITEMS}"
+        )));
+    }
+    Ok(())
 }

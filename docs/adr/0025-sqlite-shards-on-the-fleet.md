@@ -5,9 +5,9 @@
 Proposed. Issues #2949 and #2948, epic #2019. It replaces the shared-file
 draft of the earlier plan for issue #2948. The commit-hook fence of
 decision 4 is built. Decisions 1, 2, 3 and 11 are built for tenant mode
-and slot mode. Slot mode routes the start route, an exec id and a by-id
-lookup. Other routes still read the control file, and slot files have no
-replica yet. The later decisions land slice by slice, and each slice keeps
+and slot mode. Slot mode routes each start surface, an exec id and a
+by-id lookup. Other routes still read the control file, and slot files
+have no replica yet. The later decisions land slice by slice, and each slice keeps
 this record true.
 
 ## Context

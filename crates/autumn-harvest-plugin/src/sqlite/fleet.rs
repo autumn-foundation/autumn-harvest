@@ -477,6 +477,20 @@ impl HarvestFleet {
             .any(|workflow| workflow.name == name)
     }
 
+    /// The definition of the workflow `name`, when the definitions hold it.
+    pub(crate) fn workflow_info(&self, name: &str) -> Option<&autumn_harvest::info::WorkflowInfo> {
+        self.shared
+            .catalog
+            .workflows
+            .iter()
+            .find(|workflow| workflow.name == name)
+    }
+
+    /// Whether the definitions hold the DAG `name`.
+    pub(crate) fn has_dag(&self, name: &str) -> bool {
+        self.shared.catalog.dags.iter().any(|dag| dag.name == name)
+    }
+
     /// The Harvest of the database `key`, only when it exists. It uses a
     /// background open, as [`open_existing_for`](Self::open_existing_for)
     /// does.

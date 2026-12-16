@@ -756,6 +756,11 @@ impl SqliteRuntime {
                         codecs: &codecs,
                     }),
                     metrics: metrics.as_ref(),
+                    shard_label: self
+                        .shard_identity
+                        .as_ref()
+                        .and_then(|identity| u16::try_from(identity.slot.as_i32()).ok())
+                        .unwrap_or(0),
                     write_ledger: write_ledger.as_ref(),
                 };
                 let mut kept = None;

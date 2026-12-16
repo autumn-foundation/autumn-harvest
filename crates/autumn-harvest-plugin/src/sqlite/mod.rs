@@ -96,7 +96,7 @@ pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox}
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
 pub(crate) use run_tenants::RunTenants;
-pub use slots::SLOT_FLEET_NAME;
+pub use slots::{SLOT_FLEET_NAME, SlotCell, StartFiles};
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
@@ -910,6 +910,9 @@ struct Handles {
     /// The per-tenant Harvests, when `sqlite_per_tenant` is on, or the slot
     /// Harvests in slot mode.
     fleet: Arc<OnceLock<HarvestFleet>>,
+    /// The slot fleet cell over `fleet`. The start surfaces outside the
+    /// HTTP routes read it.
+    slots: SlotCell,
 }
 
 impl Handles {
@@ -918,11 +921,17 @@ impl Handles {
     /// The tenant binding layer reads the run tenant from the file of the
     /// verified tenant (issue #1977).
     fn installed(api_state: &HarvestApiState) -> Self {
-        let handles = Self::default();
+        let fleet = Arc::default();
+        let handles = Self {
+            control: Arc::default(),
+            slots: SlotCell::new(Arc::clone(&fleet)),
+            fleet,
+        };
         api_state.install_sqlite_run_tenants(RunTenants::new(
             Arc::clone(&handles.control),
             Arc::clone(&handles.fleet),
         ));
+        api_state.install_sqlite_slots(handles.slots.clone());
         handles
     }
 }
@@ -1018,7 +1027,7 @@ async fn start(
         replica_set: tenant_replica.is_some(),
         slots: slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path),
     };
-    let files = choose_files(state, choice).await?;
+    let files = choose_files(state, choice, &handles.slots).await?;
     let tick = Duration::from_millis(sqlite_config.tick_ms);
     let effective_config = Arc::new(parts.effective_config(tick));
     let audit = parts.audit_store();
@@ -1068,7 +1077,8 @@ async fn start(
         catalog,
         retention,
     );
-    keep_control(state, slot, driver, &handle, runtime_config.outbox, tick).await?;
+    let outbox = runtime_config.outbox;
+    keep_control(state, slot, driver, &handle, handles, outbox, tick).await?;
     state.insert_extension(handle.clone());
     api_state.install_sqlite_handle(handle.clone());
     start_audit_export(slot, parts.audit_export, &auth_store, tick);
@@ -1120,12 +1130,20 @@ impl Files {
 
 /// Check `choice` and the layout row, then build the fleet of the files.
 ///
+/// A slot fleet is marked as expected in `slot_cell`. The outbox and the
+/// connectors start before the slot fleet. Each of their starts then waits
+/// for the fleet, so none lands on the control file.
+///
 /// # Errors
 ///
 /// Returns the refusal of slot mode beside `sqlite_per_tenant`, or of a
 /// layout change. Also returns the refusal of a tenant mode with no app
 /// fleet, or of a bad slot count.
-async fn choose_files(state: &AppState, choice: FileChoice) -> autumn_web::AutumnResult<Files> {
+async fn choose_files(
+    state: &AppState,
+    choice: FileChoice,
+    slot_cell: &SlotCell,
+) -> autumn_web::AutumnResult<Files> {
     let shard_count = choice.slots.as_ref().map(|setup| setup.shard_count);
     if let Some(message) = slots_refusal(choice.per_tenant, shard_count) {
         return Err(AutumnError::service_unavailable_msg(message));
@@ -1134,6 +1152,7 @@ async fn choose_files(state: &AppState, choice: FileChoice) -> autumn_web::Autum
     if let Some(setup) = &choice.slots {
         let (fleet, placement) =
             slots::build_fleet(setup).map_err(AutumnError::service_unavailable_msg)?;
+        slot_cell.expect();
         return Ok(Files::Slots(fleet, placement));
     }
     Ok(tenant_fleet(state, choice.per_tenant, choice.replica_set)
@@ -1468,10 +1487,11 @@ async fn keep_control(
     slot: &Mutex<Slot>,
     driver: Driver,
     handle: &HarvestSqlite,
+    handles: &Handles,
     config: crate::config::HarvestOutboxConfig,
     tick: Duration,
 ) -> autumn_web::AutumnResult<()> {
-    let relay = match start_outbox(state, handle, config).await {
+    let relay = match start_outbox(state, handle, &handles.slots, config).await {
         Ok(relay) => relay,
         Err(error) => {
             driver.shutdown().await;
@@ -1503,6 +1523,7 @@ async fn keep_control(
 async fn start_outbox(
     state: &AppState,
     harvest: &HarvestSqlite,
+    slots: &SlotCell,
     config: crate::config::HarvestOutboxConfig,
 ) -> Result<Option<Relay>, String> {
     let Some(pool) = state.pool() else {
@@ -1510,7 +1531,7 @@ async fn start_outbox(
     };
     outbox::ensure_schema(pool).await?;
     let enabled = config.enabled;
-    let relay = SqliteOutbox::new(pool.clone(), harvest.clone(), config);
+    let relay = SqliteOutbox::with_slots(pool.clone(), harvest.clone(), slots.clone(), config);
     state.insert_extension(relay.clone());
     if !enabled {
         tracing::info!(

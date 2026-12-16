@@ -452,7 +452,18 @@ directory `app.harvest-slots`.
   fleet creates it on its first start. A start with no workflow id takes a
   random slot, and the slot file mints a workflow id that hashes to it. A
   start of a workflow that the plugin does not register gets its refusal
-  from the control file, so it creates no slot file.
+  from the control file, so it creates no slot file. A debounced or a
+  batched start goes to the slot of its key, as on Postgres. So the hold
+  and the run it releases share one file.
+- **Each start surface picks its slot the same way.** Signal-with-start
+  and update-with-start attach to the live run of the key on any file.
+  With no live run, they start on the slot of the start route. A batch
+  start checks each item on the control file first, then starts each item
+  on its slot, in ascending slot order. An atomic batch is atomic in each
+  file only, as on Postgres, where each shard commits apart. A DAG trigger
+  goes to the home slot of the DAG, `pick_for_dag`. The MCP tools, the
+  webhooks, the connectors and the outbox relay use the rules of the
+  matching route.
 - **Each exec id names its file.** A slot file stamps its slot once, and
   mints each exec id on it. An id with no shard names the control file. A
   route under `{api}/workflows/{exec_id}/..` reads that one file, with no
@@ -465,9 +476,12 @@ directory `app.harvest-slots`.
   background work. It never goes past `max_open` and never evicts a slot
   that a request uses.
 - **The other routes read the control file.** A list, a search and a
-  batch see the runs of the control file only. App code that calls
-  `HarvestSqlite` runs in the control file too. `HarvestFleet` opens a slot
-  file by its `FleetDbKey`.
+  batch operation see the runs of the control file only. The DAG run list
+  reads the home slot and the control file. A schedule, its fires and the
+  pause of a DAG schedule stay on the control file. So in slot mode a DAG
+  trigger does not read the pause or the run limit of the code schedule.
+  App code that calls `HarvestSqlite` runs in the control file too.
+  `HarvestFleet` opens a slot file by its `FleetDbKey`.
 - **No tenant routes.** `{api}/tenants/{key}/..` answers `404` in slot
   mode. The run tenant of a verified caller is still stamped on each run,
   and the row check stays.
@@ -1682,8 +1696,8 @@ features. The
 fleet suite boots a tenant fleet. It covers each tenant's file and driver,
 the tenant routes, a close, a reopen and a delete.
 The slots suite, `sqlite_plugin_slots`, boots slot mode. It covers start
-placement, exec-id and by-id routing, `421`, `503`, the layout row and a
-wake.
+placement on each start surface, exec-id and by-id routing, `421`, `503`,
+the layout row and a wake.
 The agent suite runs the overlay read suite of the agent crate on the
 plugin, as a third backend. It covers ops, approvals and overlay reads
 through the handle.

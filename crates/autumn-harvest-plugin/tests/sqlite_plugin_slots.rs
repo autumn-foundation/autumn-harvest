@@ -892,9 +892,9 @@ async fn post(client: &TestClient, path: &str, body: &Value) -> (u16, Value) {
 }
 
 /// Each start surface of the HTTP API and the outbox places its run on the
-/// slot of the router, as each Postgres start surface places its run on
-/// the shard of the router. Twin of the start, signal-with-start, batch
-/// start, DAG trigger, debounce and outbox placements of the Postgres
+/// slot of the router. Each Postgres start surface places its run on the
+/// shard of the router the same way. Twin of the start, signal-with-start,
+/// batch start, DAG trigger, debounce and outbox placements of the Postgres
 /// `sharded_runtime_tests.rs` and `shard_placement_by_id_tests.rs`.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]

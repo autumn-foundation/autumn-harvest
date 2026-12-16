@@ -2612,7 +2612,10 @@ stamps the slot of the file, and its key name, once. A claim with another
 stamp fails with `SqliteError::ShardMismatch`, so a file that moves to
 another key never opens. A claimed file mints each exec id on its slot. A
 file with no claim, such as the control file, mints each exec id with no
-shard. The plugin claims the routing slot of each tenant file. In slot mode
+shard. Each activity claim counts once on `harvest.shard.dispatched`, under
+the slot of the file. A file with no claim counts under shard `0`, as the
+Postgres default shard does. A decision has no task row here, so only an
+activity counts. The plugin claims the routing slot of each tenant file. In slot mode
 (`HarvestPlugin::sqlite_slots`) it claims the slot of each slot file. A
 start then picks its slot with the Postgres shard rules. See
 [Slot mode](sqlite-plugin.md#slot-mode).
@@ -2690,10 +2693,10 @@ implementation does not ship. The silent gaps follow the list.
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding and the Vantage write pages: #2949. The runtime stores,
   replays and redrives dead letters, and the plugin serves their routes.
-  Slot mode places each start of `POST /workflows/{name}/start` on a slot
-  file. It routes an exec id and a by-id lookup to their file. A list, a search, a batch,
-  a schedule and the other start routes still use the control file only.
-  Slot files have no replica.
+  Slot mode places each start on a slot file, from each start surface. It
+  routes an exec id and a by-id lookup to their file. A list, a search, a
+  batch operation and a schedule still use the control file only. Slot
+  files have no replica.
 
 The silent gaps have issues too. An activity's `default_queue` routing
 (#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is

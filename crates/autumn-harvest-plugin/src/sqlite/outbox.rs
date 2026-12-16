@@ -327,6 +327,8 @@ struct Inner {
     pool: Pool<RuntimeConnection>,
     /// The control Harvest.
     harvest: HarvestSqlite,
+    /// The slot fleet cell. In slot mode each start goes to its slot.
+    slots: super::SlotCell,
     config: HarvestOutboxConfig,
     /// Serializes drains, so two drains never dispatch one row.
     drain: tokio::sync::Mutex<()>,
@@ -334,15 +336,32 @@ struct Inner {
 
 impl SqliteOutbox {
     /// A relay of the outbox in `pool` to the control Harvest `harvest`.
+    #[cfg(test)]
     pub fn new(
         pool: Pool<RuntimeConnection>,
         harvest: HarvestSqlite,
+        config: HarvestOutboxConfig,
+    ) -> Self {
+        Self::with_slots(pool, harvest, super::SlotCell::default(), config)
+    }
+
+    /// A relay that starts each run on the file that the slot fleet of
+    /// `slots` picks for it. The Postgres relay picks the shard of
+    /// `pick_for_new_workflow` the same way.
+    ///
+    /// A start before the slot fleet runs fails, and its row backs off. A
+    /// slot of another host refuses the open, so its row backs off too.
+    pub(crate) fn with_slots(
+        pool: Pool<RuntimeConnection>,
+        harvest: HarvestSqlite,
+        slots: super::SlotCell,
         config: HarvestOutboxConfig,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 pool,
                 harvest,
+                slots,
                 config,
                 drain: tokio::sync::Mutex::new(()),
             }),
@@ -439,8 +458,17 @@ impl SqliteOutbox {
         let options = options_of(row).map_err(HarvestSqliteError::Read)?;
         let input = serde_json::from_str(&row.input)
             .map_err(|error| HarvestSqliteError::Read(format!("input: {error}")))?;
-        self.inner
-            .harvest
+        let harvest = self
+            .inner
+            .slots
+            .start_file(
+                &self.inner.harvest,
+                &row.workflow_name,
+                Some(&row.workflow_id),
+                None,
+            )
+            .await?;
+        harvest
             .start_once(&row.workflow_name, input, options)
             .await
             .map(|outcome| outcome.exec_id.to_string())

@@ -8,20 +8,33 @@
 //!
 //! ```text
 //! POST /workflows/{name}/start ──► plan_start_shard ──► open the slot (create)
-//! /workflows/{exec}/..  ──► UNENCODED ──► the control file
+//!   (a debounced or batched start) ──► the slot of its key
+//! POST /workflows/{name}/signal-with-start ──► the live run of the key, if any
+//! POST /workflows/{name}/update-with-start ──► else plan_start_shard
+//! POST /dags/{name}/trigger ──► pick_for_dag ──► the home slot of the DAG
+//! /workflows/{exec}/.., /dags/{name}/runs/{exec}/..
+//!                       ──► UNENCODED ──► the control file
 //!                       ──► a slot of the set ──► that slot file, if it exists
 //!                       ──► any other slot ──► 404
 //! /workflows/by-id/{name}/{id}/.. ──► the hash slot, then every file
 //! any other route ──► the control file
 //! ```
 //!
+//! The batch start, MCP, the webhooks, the connectors and the outbox route
+//! each start by the same rules, through [`StartFiles`]. A batch start
+//! groups its items by slot. See `super::batch`.
+//!
 //! A read never creates a slot file: it uses a background open. A slot that
 //! another host owns answers `421`, the status of the fleet fence. A by-id
 //! fan-out that cannot read a slot answers `503`, never a false `404`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::debounce::resolve_debounce_key;
+use autumn_harvest::info::WorkflowInfo;
 use autumn_harvest::shard::{ShardPlacement, ShardRouter};
 use autumn_harvest::shard_rules::{
     ResolvedRun, StartPlacementInput, fleet_slot_shards, plan_start_shard, select_resolved_run,
@@ -32,6 +45,7 @@ use autumn_web::db::fleet::{DatabaseFleet, FleetError};
 use autumn_web::error::AutumnError;
 use autumn_web::fleet_layout::{FleetDbKey, FleetName};
 use autumn_web::reexports::axum;
+use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -199,6 +213,11 @@ pub enum SlotRoute {
     Exec(ExecutionId),
     /// A start of `workflow_name`. The body names the workflow id.
     Start(String),
+    /// A signal-with-start or an update-with-start of `workflow_name`. The
+    /// body names the workflow id.
+    WithStart(String),
+    /// A trigger of the DAG `dag_name`.
+    DagStart(String),
     /// A by-id route of the key.
     ById {
         /// The workflow type.
@@ -219,9 +238,17 @@ pub fn route_of(method: &axum::http::Method, path: &str) -> SlotRoute {
         ["workflows", name, "start"] if method == axum::http::Method::POST => {
             SlotRoute::Start(decode(name))
         }
-        ["workflows", id, ..] => id
+        ["workflows", name, "signal-with-start" | "update-with-start"]
+            if method == axum::http::Method::POST =>
+        {
+            SlotRoute::WithStart(decode(name))
+        }
+        ["workflows", id, ..] | ["dags", _, "runs", id, ..] => id
             .parse::<ExecutionId>()
             .map_or(SlotRoute::Control, SlotRoute::Exec),
+        ["dags", name, "trigger"] if method == axum::http::Method::POST => {
+            SlotRoute::DagStart(decode(name))
+        }
         _ => SlotRoute::Control,
     }
 }
@@ -291,8 +318,28 @@ pub async fn locate(
     workflow_name: &str,
     workflow_id: &str,
 ) -> Result<ByIdTarget, AutumnError> {
-    let Some((router, slots)) = fleet.slot_placement() else {
+    if fleet.slot_placement().is_none() {
         return Ok(ByIdTarget::Found(control.clone()));
+    }
+    Ok(find_run(fleet, control, workflow_name, workflow_id)
+        .await?
+        .map_or(ByIdTarget::Absent, |(_, handle)| ByIdTarget::Found(handle)))
+}
+
+/// The winning run of a by-id key and its file, after the fan-out of
+/// [`locate`]. `None` when no file holds a run of the key.
+///
+/// # Errors
+///
+/// Returns the `503` of an uninspected slot, or a read error.
+async fn find_run(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> Result<Option<(ResolvedRun, HarvestSqlite)>, AutumnError> {
+    let Some((router, slots)) = fleet.slot_placement() else {
+        return Ok(None);
     };
     let hash = router.pick_for_new_workflow(workflow_name, workflow_id);
     let mut order: Vec<ShardId> = vec![hash];
@@ -344,12 +391,358 @@ pub async fn locate(
             uninspected.join("; ")
         )));
     }
-    Ok(best
-        .and_then(|best| {
-            found
-                .into_iter()
-                .find(|(run, _)| run.exec_id == best.exec_id)
-                .map(|(_, handle)| ByIdTarget::Found(handle))
-        })
-        .unwrap_or(ByIdTarget::Absent))
+    Ok(best.and_then(|best| {
+        found
+            .into_iter()
+            .find(|(run, _)| run.exec_id == best.exec_id)
+    }))
+}
+
+/// The key that routes a start of `info` with `input`, when the start
+/// defers.
+///
+/// A debounced or a batched start fires later, on the slot of its key, as
+/// on Postgres. So each hold of one key lands in one file, and the holds
+/// collapse. A start that does not defer routes by its workflow id.
+pub fn deferred_key(info: &WorkflowInfo, input: &Value) -> Option<String> {
+    let debounce = info
+        .debounce
+        .as_ref()
+        .and_then(|policy| resolve_debounce_key(policy.key_expr, input));
+    debounce.or_else(|| {
+        info.batch
+            .as_ref()
+            .and_then(|policy| resolve_debounce_key(&policy.key_expr, input))
+    })
+}
+
+/// The slot file of `shard`. A request open creates the file.
+///
+/// # Errors
+///
+/// Returns the refusal of the fleet, such as `NotOwner` for a slot of
+/// another host, or [`HarvestSqliteError::Tenant`] for a slot outside the
+/// set.
+async fn open_slot(
+    fleet: &HarvestFleet,
+    slots: &[ShardId],
+    shard: ShardId,
+) -> Result<HarvestSqlite, HarvestSqliteError> {
+    let Some(key) = key_of(slots, shard) else {
+        return Err(HarvestSqliteError::Tenant(format!(
+            "shard {shard} is not a slot of this deployment"
+        )));
+    };
+    fleet.open(&key).await
+}
+
+/// The slot file of `shard`, for a start that planned its slot. A request
+/// open creates the file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open. See [`open_slot`].
+pub async fn start_file_on(
+    fleet: &HarvestFleet,
+    shard: ShardId,
+) -> Result<HarvestSqlite, HarvestSqliteError> {
+    let Some((_, slots)) = fleet.slot_placement() else {
+        return Err(HarvestSqliteError::Tenant(
+            "this deployment runs no slot fleet".to_owned(),
+        ));
+    };
+    open_slot(fleet, slots, shard).await
+}
+
+/// The file of a start of `workflow_name`.
+///
+/// A deferred start routes by its key, when `input` is given. Any other
+/// start routes by `plan_start_shard`, as the Postgres start does. An
+/// unknown type gets its refusal from the control file, so a refused start
+/// creates no slot file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open. See [`open_slot`].
+pub async fn start_file(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    workflow_name: &str,
+    workflow_id: Option<&str>,
+    input: Option<&Value>,
+) -> Result<HarvestSqlite, HarvestSqliteError> {
+    let Some((router, slots)) = fleet.slot_placement() else {
+        return Ok(control.clone());
+    };
+    let Some(info) = fleet.workflow_info(workflow_name) else {
+        return Ok(control.clone());
+    };
+    // The start handler answers an empty id with `400`.
+    if workflow_id == Some("") {
+        return Ok(control.clone());
+    }
+    let key = input.and_then(|input| deferred_key(info, input));
+    let shard = key.map_or_else(
+        || start_slot(router, workflow_name, workflow_id),
+        |key| router.pick_for_new_workflow(workflow_name, &key),
+    );
+    open_slot(fleet, slots, shard).await
+}
+
+/// The file of a signal-with-start or an update-with-start of the key.
+///
+/// The live run of the key wins, on any file. The Postgres handler scans
+/// each shard for it first, so the call never starts a second run. With no
+/// live run, the start goes to the slot of `plan_start_shard`. A terminal
+/// run on another slot does not anchor the start, as on Postgres.
+///
+/// # Errors
+///
+/// Returns the `503` of a file that cannot be read, or the refusal of the
+/// open.
+pub async fn with_start_file(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> Result<HarvestSqlite, AutumnError> {
+    // The handler refuses an unknown type and an empty id.
+    if fleet.slot_placement().is_none()
+        || !fleet.has_workflow(workflow_name)
+        || workflow_id.is_empty()
+    {
+        return Ok(control.clone());
+    }
+    if let Some((run, handle)) = find_run(fleet, control, workflow_name, workflow_id).await?
+        && !autumn_harvest::erase::is_terminal_state(&run.state)
+    {
+        return Ok(handle);
+    }
+    start_file(fleet, control, workflow_name, Some(workflow_id), None)
+        .await
+        .map_err(super::api::map_error)
+}
+
+/// The home file of the DAG `dag_name`: the slot of `pick_for_dag`, as on
+/// Postgres. An unknown DAG gets its refusal from the control file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open. See [`open_slot`].
+pub async fn dag_file(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    dag_name: &str,
+) -> Result<HarvestSqlite, HarvestSqliteError> {
+    let Some((router, slots)) = fleet.slot_placement() else {
+        return Ok(control.clone());
+    };
+    if !fleet.has_dag(dag_name) {
+        return Ok(control.clone());
+    }
+    open_slot(fleet, slots, router.pick_for_dag(dag_name)).await
+}
+
+/// The existing home file of the DAG `dag_name`, or `None` before its
+/// first run. A read never creates a slot file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open, such as `NotOwner`.
+pub async fn dag_home(
+    fleet: &HarvestFleet,
+    dag_name: &str,
+) -> Result<Option<HarvestSqlite>, HarvestSqliteError> {
+    let Some((router, slots)) = fleet.slot_placement() else {
+        return Ok(None);
+    };
+    let Some(key) = key_of(slots, router.pick_for_dag(dag_name)) else {
+        return Ok(None);
+    };
+    match fleet.open_existing(&key).await {
+        Ok(handle) => Ok(Some(handle)),
+        Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The file of the run `exec`, with a background open.
+///
+/// # Errors
+///
+/// Returns a `404` for a slot outside the set or a slot with no file, and
+/// the refusal of the open otherwise.
+pub async fn exec_file(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    exec: ExecutionId,
+) -> Result<HarvestSqlite, AutumnError> {
+    let Some((_, slots)) = fleet.slot_placement() else {
+        return Ok(control.clone());
+    };
+    match exec_target(slots, exec) {
+        ExecTarget::Control => Ok(control.clone()),
+        ExecTarget::Slot(key) => match fleet.open_existing(&key).await {
+            Ok(handle) => Ok(handle),
+            Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Err(
+                AutumnError::not_found_msg(format!("workflow execution {exec}")),
+            ),
+            Err(error) => Err(super::api::map_error(error)),
+        },
+        ExecTarget::Unknown(shard) => Err(AutumnError::not_found_msg(format!(
+            "workflow execution {exec} names shard {shard}, which holds no Harvest file of \
+             this deployment"
+        ))),
+    }
+}
+
+/// The slot fleet of a boot. The surfaces that start a run outside the
+/// HTTP routes share it: MCP, the webhooks, the connectors and the outbox.
+///
+/// The boot marks the fleet as expected before it starts the first such
+/// surface, and installs the fleet after the slot loops start. A start in
+/// between answers `503`, so it never lands on the control file.
+#[derive(Clone, Default)]
+pub struct SlotCell {
+    expected: Arc<AtomicBool>,
+    fleet: Arc<OnceLock<HarvestFleet>>,
+}
+
+impl SlotCell {
+    /// A cell that reads `fleet`, the fleet cell of the boot.
+    pub(crate) fn new(fleet: Arc<OnceLock<HarvestFleet>>) -> Self {
+        Self {
+            expected: Arc::default(),
+            fleet,
+        }
+    }
+
+    /// Mark that this boot runs a slot fleet.
+    pub(crate) fn expect(&self) {
+        self.expected.store(true, Ordering::Release);
+    }
+
+    /// The start files of `control`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `503` while the boot has not installed the expected slot
+    /// fleet.
+    pub fn files(&self, control: HarvestSqlite) -> Result<StartFiles, AutumnError> {
+        let fleet = self.fleet().map_err(super::api::map_error)?;
+        Ok(StartFiles { control, fleet })
+    }
+
+    /// The slot fleet, or `None` when the boot runs none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestSqliteError::Tenant`] while the boot has not
+    /// installed the expected slot fleet.
+    fn fleet(&self) -> Result<Option<HarvestFleet>, HarvestSqliteError> {
+        let fleet = self
+            .fleet
+            .get()
+            .filter(|fleet| fleet.slot_placement().is_some())
+            .cloned();
+        if fleet.is_none() && self.expected.load(Ordering::Acquire) {
+            return Err(HarvestSqliteError::Tenant(
+                "the harvest slot fleet is not running yet".to_owned(),
+            ));
+        }
+        Ok(fleet)
+    }
+
+    /// The file of a start of `workflow_name` on `control` or a slot. See
+    /// [`start_file`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the open, or the refusal of
+    /// [`fleet`](Self::fleet).
+    pub async fn start_file(
+        &self,
+        control: &HarvestSqlite,
+        workflow_name: &str,
+        workflow_id: Option<&str>,
+        input: Option<&Value>,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        match self.fleet()? {
+            Some(fleet) => start_file(&fleet, control, workflow_name, workflow_id, input).await,
+            None => Ok(control.clone()),
+        }
+    }
+}
+
+/// The files that a start surface writes: the control file and, in slot
+/// mode, the slot fleet. Without a slot fleet each method answers the
+/// control file.
+#[derive(Clone)]
+pub struct StartFiles {
+    control: HarvestSqlite,
+    fleet: Option<HarvestFleet>,
+}
+
+impl StartFiles {
+    /// The file of a start. See [`start_file`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the open.
+    pub async fn start(
+        &self,
+        workflow_name: &str,
+        workflow_id: Option<&str>,
+        input: Option<&Value>,
+    ) -> Result<HarvestSqlite, AutumnError> {
+        match &self.fleet {
+            Some(fleet) => start_file(fleet, &self.control, workflow_name, workflow_id, input)
+                .await
+                .map_err(super::api::map_error),
+            None => Ok(self.control.clone()),
+        }
+    }
+
+    /// The file of a signal-with-start. See [`with_start_file`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the `503` of an unread file, or the refusal of the open.
+    pub async fn with_start(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> Result<HarvestSqlite, AutumnError> {
+        match &self.fleet {
+            Some(fleet) => with_start_file(fleet, &self.control, workflow_name, workflow_id).await,
+            None => Ok(self.control.clone()),
+        }
+    }
+
+    /// The home file of a DAG trigger. See [`dag_file`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the open.
+    pub async fn dag(&self, dag_name: &str) -> Result<HarvestSqlite, AutumnError> {
+        match &self.fleet {
+            Some(fleet) => dag_file(fleet, &self.control, dag_name)
+                .await
+                .map_err(super::api::map_error),
+            None => Ok(self.control.clone()),
+        }
+    }
+
+    /// The file of the run named by the path segment `id`. An id that does
+    /// not parse goes to the control file, which answers its refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `404` or the refusal of [`exec_file`].
+    pub async fn exec(&self, id: &str) -> Result<HarvestSqlite, AutumnError> {
+        match (&self.fleet, id.parse::<ExecutionId>()) {
+            (Some(fleet), Ok(exec)) => exec_file(fleet, &self.control, exec).await,
+            _ => Ok(self.control.clone()),
+        }
+    }
 }

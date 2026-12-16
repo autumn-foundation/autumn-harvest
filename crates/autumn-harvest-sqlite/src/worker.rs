@@ -149,6 +149,7 @@ pub async fn drain_ready(
         else {
             break;
         };
+        owner.metrics.record_shard_dispatched(owner.shard_label);
 
         let gate = session_gate(conn, exec_id, &task, spec, owner, failure_now)?;
         let (session::Gate::Admit, Some(spec)) = (gate, spec) else {
@@ -646,6 +647,10 @@ pub struct RunOwner<'a> {
     /// The recorder of the catalogue metrics. Each attempt records its
     /// duration and its outcome on it.
     pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
+    /// The label of the slot of the file on the dispatch metric. Each claim
+    /// counts once on it, as each Postgres dispatch counts on its shard. An
+    /// unclaimed file counts on 0, the label of the Postgres default shard.
+    pub shard_label: u16,
 }
 
 /// The payload store and the codecs of the fan-out result writer.
@@ -2968,6 +2973,7 @@ mod tests {
             cost_hold: None,
             result_store: None,
             metrics: &autumn_harvest::telemetry::NoOpMetrics,
+            shard_label: 0,
             write_ledger: None,
         }
     }
