@@ -176,6 +176,20 @@ impl WorkflowPolicy {
     }
 }
 
+/// The fleet ceilings of the run timeouts, as `HarvestBuilder` sets them.
+///
+/// `max_workflow_execution_timeout` caps a declared `execution_timeout`. It
+/// is never a default. `max_workflow_chain_timeout` caps a declared
+/// `chain_execution_timeout` of a start, and it is also the chain cap of a
+/// start whose type declares none. The default sets no ceiling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunCeilings {
+    /// `HarvestBuilder::max_workflow_execution_timeout`.
+    pub max_workflow_execution_timeout: Option<std::time::Duration>,
+    /// `HarvestBuilder::max_workflow_chain_timeout`.
+    pub max_workflow_chain_timeout: Option<std::time::Duration>,
+}
+
 /// The [`store::RunConfig`] of a fresh run that starts at `now`, from its
 /// type's `policy` (issue #2029). A start and a child start share it.
 pub fn fresh_run_config(

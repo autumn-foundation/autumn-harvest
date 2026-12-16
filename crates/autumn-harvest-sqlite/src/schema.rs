@@ -2592,6 +2592,37 @@ mod tests {
         }
     }
 
+    // An old `harvest_executions` gets the two chain columns. The old row
+    // has no chain cap and no chain deadline.
+    #[test]
+    fn migrate_adds_the_chain_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT chain_execution_timeout_ms, chain_deadline_at \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["chain_execution_timeout_ms", "chain_deadline_at"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
     // An old `harvest_executions` gets the two start provenance columns. The
     // old row reads NULL in both, so it is an ordinary start.
     #[test]

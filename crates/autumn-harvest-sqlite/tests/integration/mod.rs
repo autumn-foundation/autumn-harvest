@@ -19,6 +19,7 @@ mod batch_reset;
 mod batch_start;
 mod cancel_terminate;
 mod cancellable_timers;
+mod chain_timeout;
 mod codec_rotation;
 mod composition;
 mod continue_as_new;

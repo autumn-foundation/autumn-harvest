@@ -307,6 +307,19 @@ impl SqliteRuntime {
         Ok(outcome)
     }
 
+    /// Set the fleet ceilings of the run timeouts, as `HarvestBuilder` sets
+    /// them on Postgres.
+    pub const fn set_run_ceilings(&mut self, ceilings: super::RunCeilings) {
+        self.run_ceilings = ceilings;
+    }
+
+    /// The fleet ceilings of the run timeouts. See
+    /// [`set_run_ceilings`](Self::set_run_ceilings).
+    #[must_use]
+    pub const fn run_ceilings(&self) -> super::RunCeilings {
+        self.run_ceilings
+    }
+
     /// The [`store::RunConfig`] of a fresh run of `workflow_name` that starts
     /// at `now` (issue #2029).
     pub(super) fn start_config(

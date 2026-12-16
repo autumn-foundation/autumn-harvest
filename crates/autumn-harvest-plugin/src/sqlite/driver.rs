@@ -188,6 +188,11 @@ pub struct Registry {
     /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
     /// itself, as on Postgres.
     pub max_workflow_pause_duration: Duration,
+    /// `HarvestBuilder::max_workflow_execution_timeout` and
+    /// `max_workflow_chain_timeout`. Each runtime applies them to its
+    /// starts, as the Postgres registry does.
+    #[allow(dead_code)]
+    pub run_ceilings: autumn_harvest_sqlite::RunCeilings,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -237,6 +242,7 @@ impl Registry {
             cost_hold: None,
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
             effective_config: None,
@@ -1777,6 +1783,30 @@ mod tests {
             runtime.max_workflow_pause_duration(),
             autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             "the default is the Postgres default"
+        );
+    }
+
+    /// The open passes the run ceilings of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_run_ceilings() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let ceilings = autumn_harvest_sqlite::RunCeilings {
+            max_workflow_execution_timeout: Some(Duration::from_secs(60)),
+            max_workflow_chain_timeout: Some(Duration::from_secs(3600)),
+        };
+        let registry = Registry {
+            run_ceilings: ceilings,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(runtime.run_ceilings(), ceilings);
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.run_ceilings(),
+            autumn_harvest_sqlite::RunCeilings::default(),
+            "the default sets no ceiling"
         );
     }
 

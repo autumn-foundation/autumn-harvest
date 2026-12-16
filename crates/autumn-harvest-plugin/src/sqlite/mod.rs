@@ -1004,6 +1004,27 @@ fn load_start_config(
     Ok((runtime_config, sqlite_config))
 }
 
+/// The inputs of a start that the slot holds: the definitions, the code
+/// path, the fleet modes and the replica. A second take gets no definitions.
+fn take_start_inputs(
+    slot: &Arc<Mutex<Slot>>,
+) -> (
+    Option<StartParts>,
+    Option<PathBuf>,
+    bool,
+    Option<TenantReplica>,
+    Option<u32>,
+) {
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    (
+        slot.parts.take(),
+        slot.code_path.clone(),
+        slot.per_tenant,
+        slot.tenant_replica.take(),
+        slot.slots,
+    )
+}
+
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -1011,16 +1032,7 @@ async fn start(
     api_state: &HarvestApiState,
 ) -> autumn_web::AutumnResult<()> {
     let (runtime_config, sqlite_config) = load_start_config(state, api_state)?;
-    let (parts, code_path, per_tenant, tenant_replica, code_slots) = {
-        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        (
-            slot.parts.take(),
-            slot.code_path.clone(),
-            slot.per_tenant,
-            slot.tenant_replica.take(),
-            slot.slots,
-        )
-    };
+    let (parts, code_path, per_tenant, tenant_replica, code_slots) = take_start_inputs(slot);
     let Some(mut parts) = parts else {
         // A second startup in one process keeps the running driver.
         return Ok(());
@@ -1062,6 +1074,7 @@ async fn start(
         write_ledger: parts.write_ledger,
         cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
+        run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
         codecs: parts.codecs,

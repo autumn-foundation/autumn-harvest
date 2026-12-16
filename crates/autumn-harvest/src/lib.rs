@@ -637,6 +637,12 @@ pub mod throttle_forecast;
 pub mod time;
 /// Per-execution timeline read model (issue #739).
 pub mod timeline;
+/// Backend-neutral workflow timeout rules: the chain cap of a start or a
+/// child, and the deadline that fired.
+///
+/// Ungated, so a backend without the `db` feature resolves a chain cap as
+/// Postgres does.
+pub mod timeout_rules;
 /// The rules of a stored TLS key exchange policy. Shared by both backends.
 pub mod tls_policy_rules;
 #[cfg(any(test, feature = "testing"))]

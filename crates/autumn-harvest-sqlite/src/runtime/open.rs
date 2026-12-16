@@ -383,6 +383,7 @@ impl SqliteRuntime {
             breakers: std::sync::Arc::default(),
             activity_input_caps: HashMap::new(),
             max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            run_ceilings: super::RunCeilings::default(),
             payload_offloader: None,
             payload_ref_scope: None,
             payload_scope_off_logged: false,

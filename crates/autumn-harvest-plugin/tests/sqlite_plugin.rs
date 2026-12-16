@@ -422,6 +422,27 @@ fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
     );
 }
 
+/// A workflow duration past the range of a Postgres interval fails the
+/// SQLite build, as `try_build` fails it on Postgres.
+#[test]
+fn an_out_of_range_chain_timeout_fails_the_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut info = greet_info();
+    info.chain_execution_timeout = Some(Duration::MAX);
+    let built = std::panic::catch_unwind(|| {
+        TestApp::new()
+            .config(config(dir.path()))
+            .plugin(plugin().workflows(vec![info]))
+    });
+    let payload = built.err().expect("the build refuses the duration");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains("chain_execution_timeout"), "{message}");
+    assert!(message.contains("greet"), "{message}");
+}
+
 /// The SQLite driver holds a cost-deferrable activity while the autumn cost
 /// signal is high, as the Postgres worker does (autumn#1720). The run waits
 /// with its task `PENDING`. When the signal falls, the next pass runs it.

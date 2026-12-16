@@ -1090,10 +1090,11 @@ pub use crate::runtime::{
     ExecutionOutcome, ForceFailActivityOutcome, HeldBatch, HeldDebounce, LedgerActivityBody,
     MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
     PendingKind, PendingStart, QuotaUsage, ResumedWorkflowExecution, RetryActivityNowOutcome,
-    RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRerunRequest,
-    SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
-    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
-    admission_producer_contract, deliver_write_ledger_claim,
+    RunCeilings, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome,
+    SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
+    ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    UpdateWithStart, UpdateWithStartOutcome, admission_producer_contract,
+    deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
