@@ -567,12 +567,10 @@ async fn replay_canary(
 ) -> Result<Json<autumn_harvest::testing::ReplayCanaryReport>, AutumnError> {
     let handle = state.handle()?;
     let result = run_replay_canary(&handle, options).await;
-    let error = result.as_ref().err().map(ToString::to_string);
-    let outcome = match (&result, &error) {
-        (Ok(report), _) => Ok(report),
-        (Err(_), error) => Err(error.as_deref().unwrap_or_default()),
+    let (status, summary) = match &result {
+        Ok(report) => crate::api::replay_canary_audit(Ok(report)),
+        Err(error) => crate::api::replay_canary_audit(Err(&error.to_string())),
     };
-    let (status, summary) = crate::api::replay_canary_audit(outcome);
     let row = super::ops::Audit {
         operation: autumn_harvest::audit::OP_WORKFLOW_REPLAY_CANARY,
         target_type: autumn_harvest::audit::TARGET_WORKFLOW,
