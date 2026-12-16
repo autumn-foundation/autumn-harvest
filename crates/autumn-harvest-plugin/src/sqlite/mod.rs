@@ -1172,11 +1172,13 @@ struct AuditStore {
 
 /// Publish the audit export config, and start its exporter (issue #953).
 ///
-/// The config goes to the process-wide slot, as on Postgres. The delivery
-/// compares its config with that slot, so a sink replaced in flight sends
-/// the batch again. With no export, nothing is published: the slot of
-/// another runtime in this process stays as it is. The exporter polls at
-/// `tick`, the interval of the driver.
+/// The config goes to the process-wide slot, as on Postgres. Each turn of
+/// the exporter reads that slot, so a replaced sink gets the backlog and a
+/// cleared slot stops the delivery. The delivery compares its config with
+/// the slot, so a sink replaced in flight sends the batch again. With no
+/// export, nothing is published: the slot of another runtime in this
+/// process stays as it is. The exporter polls at `tick`, the interval of
+/// the driver.
 fn start_audit_export(
     slot: &Mutex<Slot>,
     config: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
@@ -1186,8 +1188,8 @@ fn start_audit_export(
     let Some(config) = config else {
         return;
     };
-    autumn_harvest::audit_export::set_global_audit_export_config(Some(Arc::clone(&config)));
-    let pump = audit_export::start(Arc::clone(store), config, tick);
+    autumn_harvest::audit_export::set_global_audit_export_config(Some(config));
+    let pump = audit_export::start(Arc::clone(store), tick);
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .audit_pump = Some(pump);

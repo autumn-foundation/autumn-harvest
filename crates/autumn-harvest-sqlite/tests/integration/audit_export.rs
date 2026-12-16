@@ -496,6 +496,21 @@ fn retention_never_purges_an_unexported_record() {
     assert_eq!(export_seqs(&path), vec![None, None]);
 }
 
+/// The exporter updates the export gate on each turn. A cleared config then
+/// ends the protection of a file with no cursor, as `is_configured` does on
+/// Postgres. A config that comes back turns it on again.
+#[test]
+fn retention_follows_the_live_export_gate() {
+    let (_dir, _path, store) = store();
+    let store = store.with_audit_export_configured(true);
+    insert_rows(&store, 4);
+    assert_eq!(store.purge_audit_before(at(1)).expect("purge"), 0);
+    store.set_audit_export_configured(false);
+    assert_eq!(store.purge_audit_before(at(1)).expect("purge"), 1);
+    store.set_audit_export_configured(true);
+    assert_eq!(store.purge_audit_before(at(3)).expect("purge"), 0);
+}
+
 /// With no export, retention purges as before.
 #[test]
 fn retention_is_unchanged_when_export_is_unconfigured() {

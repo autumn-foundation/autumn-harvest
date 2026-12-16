@@ -45055,6 +45055,1697 @@ folds fragments in here.
     start).
   - `cache.rs` unit tests, `tests/workflow_cache_entry_bytes.rs`, and the
     builder, effective config and sampler tests for the byte budget.
+- **Agents** (implemented): The operator manifest of imported MCP tools — see issue #3054.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 3, 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The manifest.** The new module `autumn_harvest_agent::mcp_import` holds
+  `Manifest`, keyed `(server, tool)`. It comes from operator config
+  (`Manifest::from_json`) or operator code (`Manifest::load` over a
+  `ManifestConfig`). No database table holds it (O26). An `EntryConfig`
+  holds the overrides of section 5.1: the scope and class, the flags
+  `idempotent`, `reconciles`, `retriable` and `trusts_refusal`, the key and
+  precondition params that the harness fills, and an optional
+  `InverseConfig` with the source of each target param. Each config type
+  refuses an unknown key, so a typo never becomes a grant.
+
+  **Refusals at load.** `Manifest::load` refuses the whole manifest on the
+  first bad entry, with a typed `Refusal`:
+
+  - a target param from a constant, from model text (`$.text`, `$.content`
+    and the other `MODEL_TEXT_ROOTS`) or from any root other than `$.args`,
+    `$.key` and `$.result` (R28);
+  - a free param: a `null` or empty source;
+  - a `$.result` target with no `requires_key_readback`, or with a readback
+    but no forward key param;
+  - a `$.key` target when the forward sends no key;
+  - an inverse scope wider than the forward scope;
+  - a `Clean` grant, because MCP is never `Clean` (O25), and an unknown
+    class;
+  - an empty name, a malformed digest, an inverse with no target param, one
+    param named as both key and precondition, and two entries for one pair.
+
+  **Pins and digests.** Each entry pins `forward_digest` and
+  `inverse_digest`, each `sha256:` and the hex SHA-256 of a canonical
+  definition. `mcp_import::canonical` defines the form: RFC 8785 (JCS), with
+  keys sorted by UTF-16 code units, no whitespace, minimal string escapes
+  and ECMAScript number text. The module writes every form itself, so a new
+  `serde_json` version never moves a pin. `Entry::check_definitions` compares
+  live definitions with both pins. It also refuses an inverse whose schema
+  requires a param that no source fills. `Entry::entry_digest` hashes the
+  canonical text of the whole entry, with each default left out. So a
+  config that spells out a default pins the same entry, and a change of any
+  field gives a new digest.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new. Nothing reads the manifest yet. The gate (#3056), drift (#3057),
+  waiver matching (#3058) and the recorded digest (#3061) consume it. A run
+  that registers no imported tool records the same bytes.
+
+  **Tests.** `mcp_import/tests.rs` covers each refusal, starting with
+  `the_manifest_refuses_a_constant_or_model_text_target`. It also covers the
+  lookup by pair, the canonical form against pinned texts and digests
+  computed with `sha256sum`, and the ECMAScript number text checked against
+  Node. A property test checks that each double reads back unchanged.
+- **Agents** (implemented): The client of an imported MCP server — see issue #3055.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 2 and 5.1 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The client.** `autumn_harvest_agent::mcp_import::McpImportClient` lists
+  and calls the tools of one MCP server. An `ImportTransport` carries each
+  JSON-RPC request, in the shape of `remote_task::RemoteTaskTransport`. The
+  transport resolves the server name and owns the connection, the session
+  and the headers. So the client holds no network code, and its tests run
+  against an in-process server. Only an activity calls the client, so replay
+  never reaches a server.
+
+  - `list_tools` follows each `nextCursor` inside one deadline. It returns a
+    `Listing` of raw definitions, keyed by tool name, so a pin check hashes
+    what the server sent. It refuses a listing that names one tool twice, a
+    tool with no name, a repeated cursor, more than `MAX_LIST_PAGES` pages
+    and more than `MAX_LISTED_TOOLS` tools.
+  - `call_tool` sends plain `tools/call` params: the protocol version in
+    `_meta`, and no task capability and no start key. It reuses
+    `remote_task::mcp::parse_tools_call_result`. A result with
+    `isError: true` comes back whole in `CallResult`.
+  - `notifications/tools/list_changed` reaches the client through
+    `ListChanges::observe`, a count that never goes back. A listing records
+    the count before its first page. `tools` keeps the last listing until a
+    change comes after it, then lists again. A change during a listing
+    leaves that listing stale.
+
+  **Faults are never a success.** A transport fault after the send, a
+  timeout, a cancel, and an answer that is not a plain tool result are each
+  `ImportError::Unknown`. A task handle, an `isError` that is not a bool and
+  a `content` that is not an array are malformed. A JSON-RPC error is
+  `ImportError::Server`, and its untrusted text is cut to `MAX_ERROR_TEXT`
+  bytes. Each of them converts to `ErrorKind::Tool`, never to `Refused` and
+  never retryable. Only `ImportError::NotSent` is known to have done
+  nothing: arguments that are not an object, a past deadline or a fired
+  cancel before the send. It converts to `ErrorKind::Refused`.
+
+  **Deadlines.** `Bounds::of` takes the deadline and the cancel of a tool
+  call. A request ends at its deadline with no grace after it, and a cancel
+  ends it at once. A request with no deadline ends at the client timeout,
+  `DEFAULT_TIMEOUT` (one minute).
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new. Nothing calls the client yet. The adapter tool (#3056) and drift
+  (#3057) consume it. A run that registers no imported tool records the
+  same bytes.
+
+  **Tests.** `mcp_import/tests.rs` covers the client against `FakeServer`,
+  an in-process server, starting with
+  `a_fake_server_lists_and_calls_one_tool`. It also covers paging, an endless
+  or duplicate listing, `isError`, a transport fault, a malformed result, a
+  server error, `list_changed` before and during a listing, and the deadline,
+  cancel and client timeout under paused time. A call that cannot start
+  sends nothing.
+- **Agents** (implemented): The adapter tool of an imported MCP tool — see issue #3056.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 3, 5.1 and 8 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The adapter.** `autumn_harvest_agent::mcp_import::McpTool` is the `Tool`
+  of one `(server, tool)` pair. `McpTool::new` builds it from a `Listing` of
+  the server and the operator `Manifest`. Register it with
+  `AgentHarness::tool`. Each call goes to the server through its
+  `McpImportClient`, under the deadline and the cancel of the tool call.
+  `with_name` gives the model another name when two servers list one name.
+  The server still gets its own tool name.
+
+  **No entry fails closed (criterion 8).** An imported tool with no
+  manifest entry is `(External, Irreversible)`, not retriable, with
+  `idempotent()` and `reconciles()` false. Its basis is `Declared`. Under
+  `Enforce` the reversibility table asks for each call. A server hint cannot
+  lower it: `readOnlyHint: true` still gates as top, and
+  `idempotentHint: true` sets no flag.
+
+  **An entry sets the class.** An entry applies only when the live forward
+  definition, and the inverse definition of an entry with an inverse, match
+  their pins. A definition off its pin applies no entry, and `pin_error`
+  says why. An entry that applies sets the scope, the class and the
+  `idempotent`, `retriable` and `reconciles` flags.
+
+  - The class is `Residue` at best, because MCP is never `Clean` (O25). A
+    `Residue` grant with no inverse is `Irreversible`. The adapter does not
+    compensate yet, so the recorder keeps the bound at `Irreversible` and the
+    grant in `declared`.
+  - A server hint only raises the scope: `openWorldHint: true` to
+    `External`, and `readOnlyHint: false` or `destructiveHint: true` to
+    `Write`. A missing hint raises nothing.
+  - The adapter type is the sealed pinned value. `declared_class` reads an
+    adapter whose entry applies as a trusted basis for R (hub section 1.5).
+    So a pinned `retriable` and `idempotent` call records
+    `CallClass.retriable`. A wrapper that forwards the adapter is another
+    type and records nothing.
+
+  **Speculative runs.** Under `Enforce` a draw or a probe refuses each
+  imported tool, a pinned `ReadOnly` entry included. The speculative rule
+  admits only a `HarnessVerified` `Clean` call, and an imported tool is never
+  either. The phase 4 record holds this gap.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new. No stored shape changes. A run that registers no imported tool
+  derives each class as before, so it records the same bytes.
+
+  **Tests.** `mcp_import/tests.rs` covers the adapter against `FakeServer`,
+  starting with `a_missing_entry_fails_closed`. It also covers a hint with
+  no entry, the idempotent hint, a raised scope, the `Clean` cap, the R
+  basis and its wrapper, a definition off its pin, the speculative rule, the
+  call path, and the bounds on the description and the schema.
+- **Agents** (implemented): Demote an imported MCP pair whose definition drifts — see issue #3057.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  section 5.1 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The recheck.** A server can change a definition after the operator
+  pinned it. The adapter `McpTool` now checks both pins again at each first
+  list and after each `notifications/tools/list_changed`.
+
+  - `McpTool::new` checks the pins of the listing that builds it. A restart
+    builds the adapter again, so its first listing checks both digests, even
+    when the server changed a definition with no notification.
+  - `ListChanges::session_started` counts a new session of the server as a
+    change. A transport calls it, so the first listing of each session
+    checks the pins again.
+  - After a notification the definitions are unknown, so the pair reads as
+    `(External, Irreversible)` with no flag until the recheck.
+    `McpTool::refresh` lists again and checks the pins. `McpTool::recheck`
+    checks them against a listing. The tool-call activity checks a stale
+    pair again before it reads the class of an opted-in call, and the send
+    checks it again. So a notification for another tool raises no class.
+
+  **The demotion.** A diff demotes the pair until a new pin.
+
+  - `Demotions::demote` is the one call that demotes a pair. `McpTool::demote`
+    calls it with the entry of the adapter. A demotion is keyed by the
+    identity of the entry: server, tool and entry digest.
+  - A demoted pair reads as top on each path that reads its entry: the
+    class, the `idempotent`, `retriable` and `reconciles` flags, and the
+    trusted R basis. `McpTool::demotion` and `McpTool::pin_error` say why.
+  - A drift of the inverse demotes the pair too, and so does a forward or an
+    inverse that the server no longer lists (`PinError::ForwardMissing`,
+    `PinError::InverseMissing`).
+  - No listing lifts a demotion, a revert to the pinned definition included.
+    An entry that pins the new definition has a new entry digest, so it
+    applies. The old entry stays demoted.
+  - Each `McpImportClient` holds its demoted pairs, and its clones share
+    them. `McpImportClient::with_demotions` shares one set between clients.
+    No database table holds them (O26), so a restart forgets a demotion and
+    checks both digests again.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new. No stored shape changes. Only an activity reads the class of an
+  imported tool. A run that registers no imported tool records the same
+  bytes.
+
+  **Tests.** `mcp_import/tests.rs` covers the drift against `FakeServer`,
+  starting with `a_changed_definition_demotes_its_pair`. It also covers an
+  unrelated change, the drift or loss of the inverse and the loss of the
+  forward, a restart and a new session, a demotion that holds until a new
+  pin, the one call, and the recheck before a send.
+- **Agents** (implemented): Key the waiver of an imported MCP tool by its entry digest — see issue #3058.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Hub section
+  1.4 of `docs/design/DESIGN-2972.md` and record section 5.1 of
+  `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The match.** The model-turn activity now matches a waiver by the live key
+  of the tool, `reversibility::live_key`.
+
+  - An imported tool (`McpTool`) has the `mcp` key of its server, its tool on
+    the server and its live entry digest (`McpTool::key`). An `mcp` waiver
+    matches only that exact key. An alias keeps the key of its pair.
+  - Any other tool has the `native` key of its name. A `native` waiver never
+    matches an imported tool, whatever name the harness shows.
+  - A stale pair, a demoted pair and a pair with no manifest entry have no
+    live key, so no waiver lowers them. After drift, a waived tool asks
+    again. A new pin has a new digest, so a waiver of the old pin voids.
+  - `Waiver::matches` now takes the live key, and `turn::waived` takes the
+    key in place of the name and the `registered` flag.
+    `mcp_import::imported` returns the adapter that a tool is.
+
+  **Wire shape.** No field is new. Every waiver carries `kind`, so an old
+  waiver decodes as `native`, as before.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new. The match runs in the model-turn activity, only when the request
+  carries `rev`. A native waiver keeps the same answer, so a run that
+  registers no imported tool records the same bytes.
+
+  **Tests.** `mcp_import/tests.rs` adds `after_drift_a_waived_tool_asks_again`,
+  `a_native_waiver_never_matches_an_imported_tool` and
+  `an_old_waiver_decodes_as_native`.
+- **Agents** (implemented): Fill the key and precondition params of an imported MCP call — see issue #3059.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  section 5.1 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The fill.** The adapter of an imported tool (`McpTool`) fills the params
+  that its manifest entry names as `key_param` and `precondition_param`.
+
+  - The key param gets `ToolContext::effect_key`, the forward key of the call.
+    Each re-run of the call sends the same key.
+  - The precondition param gets `ToolContext::precondition` in its wire form.
+    A call with no precondition sends no such param. `execute_effect` echoes
+    the precondition that it sent. A precondition of an unknown kind is
+    refused before the send.
+  - A call whose model arguments set either param is refused before the send,
+    whatever the value, a null included. The refusal is `ErrorKind::Refused`.
+  - The model does not see either param: `input_schema` drops them from
+    `properties` and `required`.
+  - The fill reads the entry while the pair is stale or demoted too. It grants
+    nothing, so a drift never lets the model aim the call.
+  - The fill and the refusal hold in every mode, `Off` included. They make the
+    call of the adapter, and an imported tool is new surface.
+  - The new module `mcp_import::fill` exports `fill`, `model_schema`,
+    `Filled` and `FillError`.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id, SQL or
+  stored shape is new. The fill runs inside the tool, after the request is
+  recorded. A run that registers no imported tool records the same bytes.
+
+  **Tests.** `mcp_import/tests.rs` adds
+  `a_model_value_for_a_key_param_is_refused`,
+  `a_model_value_for_a_precondition_param_is_refused`,
+  `the_harness_fills_the_key_param`, `the_harness_fills_the_precondition_param`,
+  `the_model_does_not_see_a_filled_param` and
+  `the_activity_fills_the_key_in_every_mode`.
+- **Agents** (implemented): Classify the failure of an imported MCP tool as unknown — see issue #3060.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  section 5.1 of `docs/design/DESIGN-2972-4-mcp.md`, and section 5.4 and R8 of
+  `docs/design/DESIGN-2972-2-unknown-outcome.md`.
+
+  **The failure map.** The adapter of an imported tool (`McpTool`) maps each
+  JSON-RPC error of the server and each `isError` result to
+  `ErrorKind::Tool`. The call may have acted, so an opted-in call records the
+  kind `Unknown`.
+
+  - Only an entry that applies and sets `trusts_refusal` reads a code of
+    `mcp_import::REFUSAL_CODES` as `ErrorKind::Refused`. These are the parse
+    error, the invalid request, the unknown method and the invalid params.
+    Any other code and an `isError` result stay `Tool` under every entry.
+  - A stale or demoted pair applies no entry, so it trusts no refusal.
+  - A refusal that the adapter makes before the send stays `Refused`. It
+    carries a sealed mark, so the harness records `NoEffect` for it on a
+    first start. After an earlier start, that start may have sent the call,
+    so each refusal of an imported tool is a refused re-run (`Unknown`,
+    cause `rerun`).
+
+  **The imported-origin marker.** The classifier reads the concrete adapter
+  type as the sealed marker of an imported tool. A `Refused` of an imported
+  tool is basis 4 only with the mark of a refusal before the send, or with an
+  entry that trusts a refusal. Otherwise it is `Unknown`. A wrapper that
+  forwards an adapter is compiled-in code, so its refusal stays basis 4. An
+  imported `ReadOnly` entry is not a trusted read, so its failure is
+  `Unknown`.
+
+  **Authorization before the send (R8).** `ImportTransport` gains the
+  provided method `authorization`. The adapter asks it before each send, with
+  the principal of the call. A request from it parks the call, as a
+  compiled-in tool does, and nothing reaches the server. An answer of the
+  server that asks for an authorization is a failure after the send, so it is
+  `ErrorKind::Tool` and an unknown outcome. `McpImportClient::authorization`
+  bounds the check by the deadline and the cancel of the call.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id, SQL or
+  stored shape is new. A tool that is not an adapter keeps basis 4 as before.
+  A run that registers no imported tool records the same bytes.
+
+  **Tests.** `mcp_import/tests.rs` adds
+  `a_server_error_maps_to_tool_not_refused`,
+  `an_entry_that_trusts_refusal_maps_a_rejected_request_to_refused`,
+  `a_refusal_before_the_send_has_no_effect`,
+  `an_imported_read_only_failure_is_unknown` and
+  `a_late_authorization_is_a_tool_error`.
+- **Agents** (implemented): Record the entry digest of an imported MCP call — see issue #3061.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md`, and the wire table
+  of hub section 1.3.
+
+  **The recorded digest.** The model-turn activity records the digest of the
+  manifest entry that applies to an imported call, in the same pass as its
+  class. `ModelTurn.entry_digests` keys each digest by the index of its call.
+  The workflow copies the digest into the new field
+  `ToolCallRequest.entry_digest`. So a replay never reads the live manifest,
+  and a manifest change after the decision replays unchanged.
+
+  - Only a run where phase 3 acts records a digest: it passed the phase 3
+    patch, and its mode is `Enforce`. A `Shadow` run and a run with no opt-in
+    record none.
+  - A tool with no entry, a stale pair and a demoted pair have no live entry,
+    so they record none.
+  - The digests are part of the turn, so they count toward the result cap. A
+    turn that does not fit with them becomes the oversized turn, which ends
+    the run as `reply_too_large`.
+
+  **Only the effect route reads it.** A request with a digest goes to the
+  effect route. The harness passes the digest to the tool in the new field
+  `ToolContext::entry_digest`.
+
+  - The effect route refuses a digest of another shape, and a digest for a
+    tool that is not imported, before the tool runs.
+  - The plain route refuses a digest.
+  - The adapter compares the digest with its live entry after its recheck of
+    a stale pair. It refuses the send when they differ, with the mark of a
+    refusal before the send, so the activity records `NoEffect` on a first
+    start, and a refused re-run after an earlier start.
+  - A reconcile can run the forward again, so `agent_tool_reconcile` passes
+    the digest of the forward to the tool too. A changed entry refuses the
+    re-run, and the outcome stays `Unknown`.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new. Both new fields take `serde(default, skip_serializing_if)`. A run that
+  registers no imported tool records the same bytes.
+
+  **Tests.** `types.rs` adds
+  `an_old_tool_call_request_decodes_and_an_unset_entry_digest_is_omitted` and
+  `an_old_turn_decodes_and_unset_entry_digests_are_omitted`.
+  `tests/agent_reversibility.rs` adds
+  `a_manifest_change_after_the_decision_replays_unchanged` and
+  `a_run_that_does_not_act_records_no_entry_digest`. `mcp_import/tests.rs`
+  adds `the_turn_records_the_entry_digest_with_the_class`,
+  `the_adapter_refuses_a_digest_that_is_not_its_live_entry`,
+  `only_the_effect_route_reads_the_entry_digest`,
+  `the_entry_digests_count_toward_the_result_cap` and
+  `a_reconcile_checks_the_entry_digest_of_the_forward`.
+- **Agents** (implemented): Refuse an imported undo when the entry digest changed — see issue #3062.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  section 5.1 of `docs/design/DESIGN-2972-4-mcp.md`, and section 5.4 of the
+  phase 3 record.
+
+  **The check.** Before an inverse runs, `agent_tool_compensate` compares
+  three entry digests. These are the digest that the forward request recorded
+  (`ToolCallRequest.entry_digest`), the digest that an `Inverse::Mcp` token
+  names, and the live digest of the tool. They must agree.
+
+  - A mismatch gives `Refused { code: "entry_digest_changed" }`. The status
+    settles the token, so the pass stops and the run logs it for a person.
+  - A tool that is not an imported adapter has no live digest. So a forward or
+    a token that names a digest refuses its undo, a wrapper included. A call
+    with no digest anywhere is checked as before.
+  - A stale pair is checked again first, inside the stage budget of the
+    attempt. A benign `tools/list_changed` passes. A pair that cannot be
+    listed gives `Refused { code: "entry_unchecked" }`, which keeps the token
+    open, and demotes nothing.
+  - After an earlier start of the activity, a refusal gives `InDoubt`, as
+    for every other check (#2975).
+
+  **Every path.** Live undo, end compensation, the readback and the
+  post-terminal `agent_compensation` run each schedule
+  `agent_tool_compensate`, so the one check holds on each path. The
+  compensate context now carries the recorded digest in
+  `ToolContext::entry_digest`.
+
+  **Demotion.** A mismatched undo, and a failed inverse, demote the pair that
+  the forward recorded, keyed `(server, tool, entry_digest)`, with the new
+  cause `Drift::Undo(UndoFault)`. A forward of another pin demotes nothing,
+  because the live pin is a new decision of the operator. Only a run where
+  phase 3 acts records a digest, so a `Shadow` run demotes nothing. A refusal
+  before the send is no failure. A retry of an idempotent inverse counts as a
+  failure only on its last attempt.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id, SQL or
+  stored shape is new. A native tool keeps every status it had.
+
+  **Tests.** `mcp_import/tests.rs` adds `a_digest_mismatch_refuses_an_undo`,
+  `an_undo_rechecks_a_stale_pair`, `a_native_tool_refuses_an_imported_undo`,
+  `a_mismatched_undo_after_an_earlier_start_is_in_doubt` and
+  `a_failed_undo_demotes_the_pair`.
+- **Agents** (implemented): Bind an imported MCP inverse only to a proved target — see issue #3063.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 4 (R28) and 5.1 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The proof.** A target from `$.args` proves nothing about the prior
+  state: a forward `add_member` can succeed for a user who was already a
+  member. So the adapter of an imported tool admits an inverse only with one
+  of two proofs, given by `Entry::proof`.
+
+  - `Proof::Classify`: the new `EntryConfig::classify` read names a read
+    tool, its pinned digest, its params from `$.args` and `$.key`, and the
+    `present` pointer of its answer. The adapter runs it in
+    `agent_tool_effect`, before the send. A target that already holds the
+    effect makes the forward a no-op. It mints an `Inverse::Discard` token,
+    whose undo is `AlreadyRestored`, so the call lands under its bound. A
+    read that fails and a read of another shape refuse the forward before
+    the send, as `NoEffect`. A re-run refuses it as a refused re-run.
+    A classify read on an entry with a readback proof decides the token
+    too, so a no-op never mints an inverse.
+  - `Proof::Readback`: the new `InverseConfig::readback` read finds the
+    effect of the forward key. At compensation, each `$.result` target binds
+    only when the read gives the same value at the same pointer. A read that
+    fails or finds nothing gives `Unsupported`. A read that names another
+    target gives `Unsupported` and demotes the pair with the new
+    `UndoFault::Unconfirmed`.
+
+  **The class.** With no proof the forward gates as `Irreversible`,
+  `compensates()` is false and an undo is `Unsupported`. A proved entry is
+  `Residue` at best. A `$.result` target is unconfirmed at the decision, so a
+  readback proof raises the scope to `Write` and the table asks for the
+  forward at any scope. `granted` now takes the `Proof` of the entry.
+
+  **The token.** `McpTool::execute_effect` mints an `Inverse::Mcp` token only
+  for a call that carries its recorded entry digest, so only a run where
+  phase 3 acts mints one. The token names that digest, the inverse tool and
+  the bound arguments, and it is bounded by `MAX_INVERSE_ARGS` (2048 bytes).
+  `McpTool::compensate` checks the token against the entry, asks the
+  transport for an authorization first, runs the readback, then runs the
+  inverse. A success is `Restored`. A failed inverse demotes the pair
+  (#3062), now reachable end to end.
+
+  **Pins.** Each read pins its definition. `Entry::check_reads` runs at each
+  recheck, so a read that drifts or is no longer listed demotes the pair
+  (`PinError::Read`, `ReadMissing`, `ReadFreeParam`). Each read is part of the
+  entry, so it changes the entry digest. Load refuses a read that names the
+  forward or the inverse, a read param from `$.result`, a readback with no
+  `$.key` param or with an `$.args` param that the token does not carry, an
+  unused readback, and a classify read with no inverse.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new, and no stored shape changes. A run that registers no imported tool
+  records the same bytes.
+
+  **Tests.** `mcp_import/tests.rs` adds
+  `an_unconfirmed_result_target_is_refused`,
+  `a_failed_readback_gives_unsupported`,
+  `an_inverse_with_no_proof_is_unsupported`,
+  `a_no_op_forward_does_not_compensate`,
+  `a_no_op_forward_lands_as_c_with_a_discard_token`,
+  `a_classify_read_decides_the_token_of_a_readback_entry`,
+  `the_effect_route_keeps_an_imported_token_under_the_cap`,
+  `a_failed_imported_inverse_demotes_the_pair`, `a_read_drift_demotes_its_pair`,
+  `the_manifest_checks_each_read` and `the_manifest_checks_each_readback`. `tests/agent_reversibility.rs` adds
+  `a_proved_imported_call_records_a_token_and_compensates`, which runs a
+  SQLite workflow, replays it strictly and compensates the recorded call.
+- **Feature** (implemented): Macros: declare the MCP export hints of a workflow — see issue #3064.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 5.2 and 10 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The arguments.** `#[workflow(mcp)]` takes three new optional arguments
+  that describe its `start_{wf}` tool:
+
+  - `reversibility = "clean" | "residue" | "irreversible"` declares the class
+    of the workflow. The plugin will publish it under the vendor `_meta` key
+    `io.autumn-harvest/reversibility`. The class sets no hint.
+  - `additive_only` (bare, or `= true` / `= false`) declares that a start
+    never overwrites or deletes existing data. Only this argument will set
+    `destructiveHint: false`.
+  - `idempotent` (bare, or `= true` / `= false`) declares that a repeated
+    start with the same input has no effect beyond the first start. Only this
+    argument will set `idempotentHint: true`.
+
+  The macro refuses each argument without `mcp`, a second copy of an
+  argument, a class outside the three (`unknown` included) and a flag value
+  that is not a boolean literal. The unsupported-attribute message lists the
+  three arguments.
+
+  **The carrier.** New core types `autumn_harvest::McpHints` and
+  `autumn_harvest::McpReversibility` (module `mcp_hints`). `WorkflowInfo` has
+  a new field `mcp_hints: McpHints`, with `McpHints::DEFAULT`, the const
+  builders `McpHints::with_reversibility`, `with_additive_only` and
+  `with_idempotent`, and the `WorkflowInfo::with_mcp_hints` builder. `Debug`
+  prints the field. The `#[dag]` shadow `WorkflowInfo` sets the default.
+
+  **No behaviour change.** The core crate never reads the hints. No route
+  publishes them yet: #3065 adds them to the MCP Tasks route. No
+  `WorkflowEvent` variant, migration, patch id, SQL or wire shape is new.
+  `GET /workflows/registered` is unchanged.
+
+  **Migration note.** A `WorkflowInfo { .. }` struct literal outside the macro
+  must add `mcp_hints: McpHints::DEFAULT`. Every literal in the workspace now
+  does.
+
+  **Tests.** `tests/compile_fail/workflow_unsupported_attribute.stderr` lists
+  the arguments. New compile-fail cases: `workflow_mcp_hint_without_mcp`,
+  `workflow_mcp_bad_reversibility`, `workflow_mcp_bad_hint_flag` and
+  `workflow_mcp_duplicate_hint`. `macros_workflow.rs` checks each argument,
+  the default and the builder. `mcp_hints.rs` unit tests check the default,
+  the builders and the wire names.
+- **Plugin** (implemented): Publish the export hints of a workflow on the MCP Tasks route — see issue #3065.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 5.2 and 10 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **The hints.** Each `start_{wf}` tool in the `tools/list` result of the MCP
+  Tasks route (`mcp_tasks()`) now carries three literal annotations, set from
+  the `#[workflow(mcp)]` arguments of #3064:
+
+  - `readOnlyHint: false` always.
+  - `destructiveHint: true`, unless the workflow declares `additive_only`.
+  - `idempotentHint: false`, unless the workflow declares `idempotent`.
+
+  A declared `reversibility` class adds `_meta` with the vendor key
+  `io.autumn-harvest/reversibility` (new constant
+  `mcp_tasks::REVERSIBILITY_META`) and the wire name `clean`, `residue` or
+  `irreversible`. The class sets neither hint, because no analyser proves it.
+  A tool with no class sends no `_meta` object. Before this change the route
+  sent `readOnlyHint: false` only.
+
+  **The carrier.** `McpWorkflowDescriptor` has a new public field
+  `mcp_hints: McpHints`. `collect_descriptors` fills it from
+  `WorkflowInfo::mcp_hints`. A DAG descriptor always carries
+  `McpHints::DEFAULT`.
+
+  **Scope.** The workflow-tool route on `/mcp` is unchanged: autumn-web
+  0.12.0 builds its annotations, so each `start_{wf}` there still carries
+  `title` and `readOnlyHint: false` only. MCP reads that as destructive and
+  not idempotent, so the gap fails safe. #3066 asserts it. No
+  `WorkflowEvent` variant, migration, patch id, SQL or OpenAPI change.
+
+  **Migration note.** A `McpWorkflowDescriptor { .. }` struct literal outside
+  the plugin must add `mcp_hints: McpHints::DEFAULT`.
+
+  **Docs.** `docs/mcp-tools.md` has a new "Export hints (issue #3065)" block
+  in its Tasks section. Its Annotations bullet now names autumn-web 0.12.0
+  and links the Tasks route.
+
+  **Tests.** `mcp_tasks_http_tests.rs`: `a_start_tool_with_no_class_is_destructive`,
+  `a_declared_class_sets_only_the_meta_key`,
+  `only_additive_only_clears_the_destructive_hint`,
+  `only_idempotent_sets_the_idempotent_hint` and
+  `all_three_declarations_compose`. The `mcp_tools` unit test
+  `collect_descriptors_carries_the_mcp_hints_and_not_for_a_dag` checks the
+  descriptor.
+- **Plugin** (implemented): Guard the export hint gap of the MCP workflow-tool route — see issue #3066.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 5.2 and 11 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  **Decision.** #3053 chose option C. The MCP Tasks route emits the export
+  hints (#3065). The workflow-tool route on `/mcp` emits none, because
+  autumn-web 0.12.0 builds its annotations and its route API carries no hint
+  field. Each `start_{wf}` there carries `title` and `readOnlyHint: false`
+  only. MCP reads a missing `destructiveHint` as true and a missing
+  `idempotentHint` as false, so the gap fails safe.
+
+  **Change.** No plugin code changes. The new test
+  `a_workflow_tool_with_no_class_is_destructive` in `mcp_tools_http_tests.rs`
+  asserts the gap per key. It lists five hinted workflows beside one with no
+  declaration: a class only, `additive_only`, `idempotent`, all three
+  together, and explicit `= false` flags. Each `start_{wf}` must carry
+  `readOnlyHint: false` and no `destructiveHint`, `idempotentHint` or class
+  key. No tool on the route may carry the `_meta` key
+  `io.autumn-harvest/reversibility`. So a dependency bump that emits a hint
+  turns the test red. The later step (option A) then replaces the absence
+  check with the Tasks route assertions.
+
+  No `WorkflowEvent` variant, migration, patch id, SQL, OpenAPI or route
+  change. Replay and history are untouched.
+
+  **Docs.** The "Export hints (issue #3065)" block of `docs/mcp-tools.md`
+  names the test. Record section 5.2 has an "As built (#3066)" block.
+
+  **Tests.** `cargo test -p autumn-harvest-plugin --features
+  mcp,unified-dag-execution --test mcp_tools_http_tests`. A mutation that
+  sends each start tool as a `DELETE` doc turned the new case red on
+  `destructiveHint`.
+- **Agents** (implemented): Review fixes of the imported MCP tools — see epic #2972, phase 4 (PR #3122).
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  section 5.1 of `docs/design/DESIGN-2972-4-mcp.md`.
+
+  - **A refusal on a re-run.** A refusal of an imported tool before the send
+    proves only that this attempt sent nothing. After an earlier start the
+    tool-call activity now records it as a refused re-run, `Unknown` with the
+    cause `rerun` (V12), never `NoEffect`. That covers the classify read of
+    a re-run, a digest mismatch, a cancel, an expiry and a trusted refusal.
+  - **A benign `tools/list_changed`.** The tool-call activity checks a stale
+    pinned pair again before it reads the live class of an opted-in call
+    (`AgentHarness::refresh_imported`). A notification for another tool no
+    longer raises the class to the top cell, so it no longer fails the bound
+    re-check or demotes the tool in the run tree. A real diff still demotes
+    the pair.
+  - **A no-op forward.** A classify read that finds the effect present now
+    mints an `Inverse::Discard` token. Its undo is `AlreadyRestored` and
+    sends nothing. The call lands as C, so a benign no-op is no longer a
+    violation that demotes the tool. `proof::no_op` names the case.
+  - **A classify read on a readback entry.** `proof::mints` now reads the
+    prior state for each proof. A present target mints the no-op token, so
+    an undo never takes back an object that existed before the run.
+  - **The input schema.** An input schema over `MAX_INPUT_SCHEMA` (16 KiB of
+    canonical JSON) reaches the model as an open object, as the description
+    is cut at `MAX_DESCRIPTION`.
+  - **Gates.** The SQLite parity census and the runtime parameter inventory
+    (`docs/design/DESIGN-2391.md`) list `WorkflowInfo.mcp_hints`.
+  - **Records.** The hub wire table names the three activities that read
+    `entry_digest`. Hub section 1.3 states the run demotion key as built.
+    The record, the guide and the upgrade guide state that a demotion of the
+    import client is per worker.
+
+  **Determinism.** No `WorkflowEvent` variant, migration, patch id or SQL is
+  new, and no stored shape changes. A run that registers no imported tool
+  records the same bytes.
+
+  **Tests.** `mcp_import/tests.rs` adds
+  `an_imported_refusal_after_an_earlier_start_is_a_rerun`,
+  `a_benign_list_changed_keeps_the_pinned_class_of_a_call`,
+  `a_no_op_forward_lands_as_c_with_a_discard_token`,
+  `a_classify_read_decides_the_token_of_a_readback_entry` and
+  `an_oversized_input_schema_is_not_sent_to_the_model`.
+- **Agents** (implemented): Docs: imported MCP tools, and the phase 4 gate — see issue #3067.
+
+  Part of epic #2972, phase 4 ("MCP manifest and export hints"). Record
+  sections 9 and 10 of `docs/design/DESIGN-2972-4-mcp.md`, and hub sections
+  6.1 and 6.2 of `docs/design/DESIGN-2972.md`.
+
+  **The guide.** Section 29 of `docs/agent-adapter.md` gains the subsection
+  "Imported MCP tools (phase 4)". It tells an operator how to connect a
+  server over an `ImportTransport`, how to pin a manifest entry and how to
+  prove an inverse. It also covers the filled params, the failure map, drift,
+  the recorded entry digest, waivers and run demotions. Its two Rust fences
+  compile under `guide_snippets`.
+
+  **The upgrade guide.** The new `docs/upgrading/agent-mcp-import.md` states
+  the drain before an imported tool runs in an `Enforce` run. Phase 4 adds no
+  patch id, so the drain is the only guard against an old worker. It lists
+  each struct literal that breaks (`WorkflowInfo`, `McpWorkflowDescriptor`,
+  `ModelTurn`, `ToolCallRequest` and `ToolContext`) and each signature that
+  changes. The upgrading README links it.
+
+  **MCP tools page.** `docs/mcp-tools.md` gains a short section on importing
+  the tools of another MCP server, which links the guide.
+
+  **The gate.** The phase 4 record gains a gate walk in section 10. Each case
+  of the phase 4 rows of section 9 has a row that names its tests. It also
+  records the V5 revisit of phase 0 and the known limits of the phase. The hub
+  phase index marks phase 4 `landed`.
+
+  No code changes. No `WorkflowEvent` variant, migration, patch id or SQL.
+
+  **Tests.** `tests/reversibility_docs.rs` adds four guards:
+
+  - `the_phase_4_gate_walk_names_a_test_for_each_case` checks that each case
+    of the phase 4 test rows has a row in the gate walk, and that each named
+    test exists in its file.
+  - `the_hub_marks_phase_4_landed_with_its_gate_walk`.
+  - `the_phase_4_upgrade_guide_states_the_drain_and_the_struct_literals`.
+  - `the_guide_states_how_to_import_an_mcp_tool`. It reads the refusal codes,
+    the undo codes and `MAX_INVERSE_ARGS` from the code.
+
+  Run them with `cargo test -p autumn-harvest-agent --features
+  sqlite,eval,sandbox,postgres --test reversibility_docs`.
+- **Agents** (implemented): Write ledger, phase 5: keyed digests of the write ledger — see issue #3070.
+
+  Part of epic #2972, phase 5 (write ledger export). The new pure module
+  `autumn_harvest::ledger_digest` computes each digest of the opt-in write
+  ledger as an HMAC-SHA256 under a random per-execution key, never as a plain
+  SHA-256 (R29). It builds without the `db` feature, so the Postgres store and
+  the SQLite store share the same digest bytes.
+
+  - `LedgerKey` comes only from the operating system RNG. It has no byte
+    constructor, no byte accessor and no `Clone`. Its bytes clear on drop, and
+    `Debug` prints a placeholder. Two `compile_fail` doctests pin this.
+  - `LedgerKey::digest` computes
+    `HMAC(key, "harvest-write-ledger-digest-v1" || u8 len role || role || u64be len value || value)`.
+    A `DigestRole` is 1 to 64 bytes of `a-z`, `0-9` and `_`.
+  - `LedgerDigest` is a 32-byte newtype. Its `==` runs in constant time.
+  - `LedgerKey::seal` and `SealedLedgerKey::unseal` apply the recorded seal
+    `key XOR HMAC(root, "harvest-write-ledger-seal-v1" || execution uuid)`
+    under an operator-held `LedgerRoot`. So a store keeps only sealed keys.
+  - The domain tags differ from the audit chain tags, and no tag is a prefix
+    of another.
+
+  No new `WorkflowEvent` variant, no migration, no SQL and no patch id. The
+  module has no caller yet. Later phase 5 tickets store, export and destroy the
+  keys on both backends.
+
+  Tests: 18 unit tests in `ledger_digest.rs`, among them
+  `a_ledger_digest_differs_from_plain_sha256` (red first against a plain
+  SHA-256 stub), a formula test, a pinned vector checked against an
+  independent HMAC, seal round trips and `Debug` redaction.
+- **Agents** (implemented): Write ledger, phase 5: the write ledger record and its OCSF shape — see issue #3071.
+
+  Part of epic #2972, phase 5 (write ledger export). The new pure module
+  `autumn_harvest::write_ledger` defines one record shape for both backends.
+  It builds without the `db` feature. The Postgres store and the SQLite store
+  both keep a `WriteLedgerEntry`, so each backend stores and exports the same
+  fields.
+
+  - `WriteLedgerEntry` is one resolved tool step. It holds codes, ids, times
+    and keyed digests only, never a payload or a plain hash of a value (R29).
+    Its fields: execution, activity id and type, attempt, step (`call`,
+    `compensation`, `timeout` or `cancel`), time, call ref, tool, outcome
+    code, unknown-outcome facts, class, residue tags, irreversible-effect
+    tags, violation codes, waiver kind, compensation status, input and output
+    digests, and `truncated`.
+  - Only a `call` step carries a digest. `WriteLedgerEntry::check` refuses a
+    digest on a compensation, timeout or cancel step.
+  - `LedgerCode` and `LedgerId` check their length and charset when built and
+    when decoded. The charsets hold no space, quote or `@`. `LedgerTags` and
+    `LedgerCodes` hold at most 16 entries.
+  - A class carries the kind of its recorded basis only. The record has no
+    `proven_at` and no `canary_id` (issue #3069).
+  - `WriteLedgerRecord` is the exported form: an OCSF 1.10 `API Activity`
+    event (class 6003, activity `Other`) with the `ai_operation` profile.
+    Class, residue and waiver sit in the `harvest_write_ledger` extension,
+    beside the `LedgerStamp` (stream id, shard, seq and chain links). Each
+    unset field serializes as `null`. `WriteLedgerRecord::check` refuses a
+    decoded record whose OCSF fields disagree with its extension.
+  - `LedgerDigest` now serializes as 64 lowercase hex characters, and
+    `LedgerDigest::from_hex` reads that form only.
+  - The agent crate maps its types to codes in
+    `autumn_harvest_agent::reversibility::ledger`. Each code equals the serde
+    wire name, and an exhaustive test covers every variant. A tool code that
+    fails the check maps to `None`, and its kind still records.
+
+  No event, no migration, no SQL, no patch id. The audit export record and its
+  bytes do not change. No caller writes a record yet, so a run records the
+  same bytes as before.
+
+  Tests: 15 unit tests in `write_ledger::tests`, among them
+  `a_ledger_record_serializes_with_no_payload_field` and
+  `unset_fields_serialize_as_null`. 6 mapping tests in
+  `reversibility::ledger_tests`.
+- **Agents** (implemented): Write ledger, phase 5: the write ledger tables and stores on both backends — see issue #3072.
+
+  Part of epic #2972, phase 5 (write ledger export). The write ledger gets its
+  own tables on Postgres and on SQLite, with the same columns, rules and
+  guards. Nothing writes a row yet, so a run records the same bytes as before.
+
+  - Postgres migration `20261214173135_harvest_write_ledger` adds three new
+    tables: `harvest_write_ledger` (29 columns), `harvest_write_ledger_keys`
+    (4) and `harvest_write_ledger_cursor` (18). It changes no existing table
+    and locks none. `down.sql` drops the three tables and their functions.
+  - SQLite `schema.rs` adds the same three tables, their indexes and their
+    guards on each open, so an older file gains them.
+  - A ledger row holds codes, ids, times and keyed 32-byte digests only. Each
+    check refuses free text and JSON, a digest on a step other than `call`,
+    and a partial call reference, unknown outcome, class or stamp.
+  - A trigger lets the claim stamp the seq and the two chain links of an
+    unstamped row once. It refuses every other `UPDATE`. A unique index keeps
+    each seq on one row.
+  - A key row never changes. Destroying a key deletes it and leaves a marker
+    with no key material, so no later insert adds a fresh key for the run.
+  - The cursor never lowers its assigned seq or its claim epoch, and a
+    cursor row is never deleted.
+  - SQLite also refuses `INSERT OR REPLACE` over a stored ledger, key or
+    cursor row.
+  - `autumn_harvest::write_ledger::LedgerRow` maps an entry to its column
+    values and back, once for both backends. `StoredLedgerEntry`,
+    `LedgerExport` and `StoredLedgerKey` are the read forms.
+  - The stores have the same functions on both backends: `insert_entries`,
+    `entries_of`, `insert_key`, `load_key` and `destroy_key`, in
+    `autumn_harvest::write_ledger::pg` and
+    `autumn_harvest_sqlite::write_ledger`. Each checks its input before any
+    SQL, so a refused batch writes no row.
+  - Each store keeps microseconds. A finer time loses its sub-microsecond part
+    on each backend alike.
+  - New error variants: `WriteLedgerError::Row` names the broken rule, and
+    `SqliteError::WriteLedger` carries it on SQLite.
+
+  No event, no `harvest_events` writer, no patch id.
+
+  Tests: `write_ledger_export_db_tests` (Postgres) and `write_ledger_export`
+  (SQLite) hold the same cases, among them
+  `a_ledger_record_round_trips_through_the_store` and
+  `a_stamped_ledger_row_refuses_update`. `write_ledger::row_tests` covers the
+  column mapping.
+- **Agents** (implemented): Write ledger, phase 5: the opt-in write ledger writer on both backends — see issue #3073.
+
+  Part of epic #2972, phase 5 (write ledger export). A write-path activity of
+  the agent now records one ledger row per resolved step, when the deployment
+  opts in. The switch is off by default. A run that does not opt in writes no
+  row and no key, and records the same bytes as before.
+
+  - `HarvestBuilder::write_ledger(WriteLedgerConfig)` turns the ledger on for
+    Postgres workers. `HarvestPlugin::write_ledger` sets it on the builder of
+    the plugin, on either backend. The SQLite plugin passes the same config to
+    each runtime, a tenant runtime of `sqlite_per_tenant` included, and an
+    embedded app calls `SqliteRuntime::set_write_ledger`.
+  - `WriteLedgerConfig` holds the active root that seals each digest key, the
+    accepted earlier roots and the write-path activity names. A key under a
+    root that is in neither list stays sealed, so its run records rows with
+    no digest. Its `Debug` output names the root ids only.
+  - `ActivityContext::write_ledger_enabled`, `write_ledger_entry` and
+    `record_write` stage an entry. The engine stores the staged entries in
+    the transaction that completes the attempt, beside the LLM cost ledger
+    rows: the worker completion, a local activity and a transactional commit
+    on Postgres, and the completion and a local activity on SQLite. A failed
+    attempt drops them. A terminal timeout or a cancel records no row yet, on
+    either backend. After a transactional commit, `record_write` returns
+    `WriteLedgerError::AfterCommit`, and the worker logs a warning for each
+    entry that it cannot store.
+  - At that commit the engine loads the key of the run, or creates a random
+    one from the OS RNG and stores it sealed. Each digest is an HMAC under
+    that key. A step with no value to digest, such as a compensation, creates
+    no key.
+  - `agent_tool_call`, `agent_tool_effect` and `agent_tool_reconcile` stage a
+    `call` entry from the request and the outcome. The entry names the tool
+    only when the name resolves to a tool of the mandate that the harness
+    knows. The model chooses the name, so an unknown name stays out of the
+    ledger. `agent_tool_compensate`
+    stages a `compensation` entry with refs and codes only.
+    `autumn_harvest_agent::reversibility::ledger::write_ledger_config` names
+    the four write-path activities.
+  - No new event, no writer of `harvest_events`, no migration and no patch id.
+    Replay never runs an activity, so it never writes a row.
+- **Agents** (implemented): Write ledger, phase 5: the write ledger streams through the export under a keyed chain — see issue #3074.
+
+  Part of epic #2972, phase 5 (write ledger export). With an export in the
+  opt-in switch, the write ledger rows stream to a sink under their own dense
+  seq and their own keyed chain, on both backends. The switch and the export
+  are off by default. A run that does not opt in sends no ledger SQL and
+  records the same bytes as before.
+
+  - `WriteLedgerExport::new(sink, signing_secret, chain_key)` and
+    `WriteLedgerConfig::with_export` turn the stream on. `WriteLedgerSink` is
+    a new trait with a `WriteLedgerBatch`. `AuditSink` and `AuditBatch` do not
+    change. The plugin's `ReqwestAuditSink` implements both traits.
+    `try_build` refuses a ledger sink whose endpoint equals the audit webhook
+    URL.
+  - The claim stamps each unstamped row once with a dense seq and a link, in
+    one transaction under the cursor lock. Delivery runs with no lock, bounded
+    by the lease. The apply is guarded on the claim epoch. A receiver dedupes
+    on `(stream, shard, seq)`. A retry sends the same bytes.
+  - A link is `HMAC-SHA256(chain_key, "harvest-write-ledger-chain-v1" ||
+    chain_prev || canonical(record))`. The canonical bytes start with the tag
+    `harvest-write-ledger-entry-v1` and bind the stream, the shard and the
+    seq. They hold keyed digests and codes only: no payload and no plain
+    SHA-256. The chain never covers `harvest_events`. The audit chain bytes do
+    not change.
+  - The cursor keeps a checkpoint under a MAC with its own domain. A claim
+    extends only a checkpoint that a configured key signed. Otherwise it stamps
+    nothing until `reanchor_export_chain` starts a new chain. A key rotation
+    keeps each old link.
+  - `verify_export_chain` reports a gap, a changed row, a broken link, a moved
+    head and a restored older chain, on both stores.
+  - Postgres: the audit export checker of each shard runs the ledger pass after
+    the audit pass, under the same fence. `fire_due_write_ledger_exports`
+    drives every shard of a process.
+  - SQLite: `SqliteRuntime::export_write_ledger_once` runs one pass, and
+    `verify_write_ledger_chain` checks the chain. The plugin runs a pump at the
+    driver tick. The claim and the apply run on the driver, and the delivery on
+    its own task. Each fleet tenant file streams under its own stream id,
+    `harvest_write_ledger:<key name>`. A tenant id over 36 bytes does not fit
+    one, so that file is not streamed, and the plugin logs an error.
+  - One live cursor exports a database, because a ledger row names no shard.
+    A cursor is created only when no other live cursor is there. An advisory
+    lock serializes that check on Postgres. Of two live cursors, the lower `(stream_id, shard_id)` exports and the
+    other defers with `SharedDatabase`. A new cursor starts after the stamped
+    rows, so it never sends a row again. `retire_export_cursor` and
+    `SqliteRuntime::retire_write_ledger_cursor` hand a database to a new
+    stream id.
+  - Each SQLite file draws a random shard once, when it is created, and keeps
+    it in the new append-only table `harvest_write_ledger_file`. A fleet file
+    that is deleted and created again never repeats a record key.
+  - The plugin sends the backlog of a woken fleet tenant file before it closes
+    the file. A file that closes with a backlog records a wake.
+  - The Postgres pass stops at once on shutdown, and a hung apply releases
+    its connection after the ack bound.
+  - No retention deletes a ledger row, on either backend. The guide gives
+    sizing guidance. An operator purge is not built yet.
+  - No new event, no writer of `harvest_events`, no migration and no patch id.
+
+  Tests: `the_export_carries_no_payload_and_no_plain_digest` on both backends
+  and as a pure test; the dense seq and a receiver that recomputes each link;
+  a deleted row as a gap; a changed row as a break; an old chain that keeps its
+  links and verifies after a key rotation; a failed delivery that resends the
+  same bytes; a bad checkpoint that stops the stamp until a re-anchor; the
+  audit stream unchanged with the ledger on; a worker that streams through the
+  checker; the plugin pump; two fleet tenants that each stream seq 1 under
+  their own stream id; and the build refusal of a shared URL.
+- **Agents** (implemented): Write ledger, phase 5: erasure destroys the write ledger digest key — see issue #3075.
+
+  Part of epic #2972, phase 5 (write ledger export). Each ledger digest is an
+  HMAC under a random key of its execution. A live key lets its holder test a
+  guess against a digest. So erasure now destroys that key and leaves each
+  ledger row as it is, on both backends.
+
+  - Postgres erasure calls `write_ledger::pg::destroy_key` in
+    `scrub_execution_node` and in `erase_summary_only_node`. So the top-level
+    run, a summary-only run, each same-shard child, each cross-shard child on
+    its own shard and each prior residence lose their keys. A marker row with
+    no key material stays, so a later attempt records no digest. A
+    summary-only run cannot run again, so its erasure deletes the key and
+    adds no marker.
+  - A summary-only node whose only data is a live key still counts as erased
+    data. An id with nothing stored still answers `NotFound`.
+  - SQLite has no erase yet (#2945). The new
+    `SqliteRuntime::destroy_write_ledger_key` is the same key step, and the
+    later erase calls it. The delete runs with `secure_delete` on, so the
+    freed page holds zeros.
+  - Retention deletes the key with the run on both backends: the new
+    `write_ledger::pg::delete_keys_of_run` in `delete_candidate_execution`
+    (purge and demotion to a summary), and `harvest_write_ledger_keys` in the
+    SQLite `RUN_TABLES`. A fleet delete removes the tenant file, and the key
+    with it.
+  - No ledger row changes, stamped or not. The keyed chain still verifies
+    after an erasure. The live store and the root can no longer recompute an
+    old digest. A backup, a replica, a WAL archive or a point-in-time copy
+    from before the erasure still holds the sealed key until it expires.
+  - `EraseOutcome` and the erase route response do not change.
+  - No new `WorkflowEvent` variant, no writer of `harvest_events`, no
+    migration and no patch id. A run that does not opt in records the same
+    bytes as before. Erasure of such a run adds one key marker row, which
+    retention deletes with the run.
+  - Tests: `erasure_destroys_the_digest_key`,
+    `the_keyed_chain_verifies_after_erasure` and
+    `old_digests_match_no_recomputation_after_erasure` on both backends, plus
+    the summary-only, same-shard child and cross-shard child cases on
+    Postgres, and a retention case on each backend.
+- **Agents** (implemented): Write ledger, phase 5: the end-to-end case and gate walk — see issue #3076.
+
+  Part of epic #2972, phase 5 (write ledger export). This change adds tests
+  and docs only. No library code changes.
+
+  - The new case `an_opted_in_tool_call_exports_and_survives_erasure_end_to_end`
+    runs on both backends. An opted-in agent calls a write tool twice. The
+    rows are exported under the keyed chain, the digest key of the run is
+    destroyed, and the export is verified.
+  - On Postgres the export resident of a real worker streams the rows, and
+    `erase_workflow_payloads` destroys the key. On SQLite the runtime exports
+    the rows, and `SqliteRuntime::destroy_write_ledger_key` stands in for
+    erasure until #2945.
+  - The case checks that no exported record holds an argument, a result or a
+    plain SHA-256 of either. It checks that the stored chain verifies after
+    erasure, that a receiver recomputes each link from the records alone, and
+    that no guessed key matches an old digest. It also checks that no ledger
+    row changes.
+  - The shared checks live once in the agent test fixtures, so both backends
+    meet one bar.
+  - The phase 5 record gets a gate walk. It maps each case of section 9 to a
+    test on each backend. `reversibility_docs.rs` checks that each named test
+    exists, and that the hub marks phase 5 landed only when no row is open.
+  - The gate stays open. The codes-only row of a terminal timeout or cancel
+    is not built on either backend. No conformance scenario compares the two
+    backends, and no SQLite test checks the audit log rows with the ledger
+    on. The hub phase index now reads "built, gate open".
+- **Agents** (implemented): Write ledger, phase 5: operator docs of the write ledger — see issue #3077.
+
+  Part of epic #2972, phase 5 (write ledger export). The operator docs now
+  say what a write ledger record holds and what erasure does, on both
+  backends.
+
+  - `docs/audit-export.md` has a new section, "The write ledger of agent
+    writes". It states the opt-in switch on each backend, the fields of a
+    record, the OCSF shape, the keyed digest formula and its domain tags,
+    the root rotation, the erasure rule, and the chain field order with the
+    text form of each field, so a receiver can recompute a link. It says
+    that the export is not a Ledger profile of `docs/ledger/`.
+  - `docs/sqlite-backend.md` and `docs/sqlite-plugin.md` document the switch,
+    the export and the key destroy on SQLite. Both now say that the
+    `audit_export_*` options do nothing on SQLite until #2947.
+  - Section 29 of `docs/agent-adapter.md` has a new "The write ledger
+    (phase 5)" part, with a doctest of `write_ledger_config`.
+  - New upgrade guide `docs/upgrading/agent-write-ledger.md`. It moves the
+    migration note of `20261214173135_harvest_write_ledger` out of the
+    0.12.0 guide, because the migration lands after 0.12.0. It states the
+    grants, the roll order and the rollback.
+  - New `HarvestSqlite::destroy_write_ledger_key`. Before it, an app under
+    `HarvestPlugin` on SQLite could not reach the key destroy of #3075.
+    Test: `the_handle_destroys_the_write_ledger_key_of_a_run`.
+  - Guards in `audit_export_docs.rs`:
+    `the_write_ledger_section_names_the_opt_in_switch`,
+    `the_write_ledger_section_says_it_is_not_a_ledger_profile`,
+    `the_write_ledger_section_names_each_domain_tag_of_the_code`,
+    `the_write_ledger_section_names_each_entry_field`,
+    `the_write_ledger_section_states_the_ocsf_shape`,
+    `the_write_ledger_section_states_the_text_form_of_each_field`,
+    `the_write_ledger_section_describes_the_canonical_bytes_of_the_code` and
+    `the_sqlite_guides_name_the_write_ledger_and_the_audit_export_gap`. The
+    domain tag, field and OCSF guards read the values from the code. The
+    canonical bytes guard builds the chain bytes from the rules of the page
+    and compares them with the bytes of the code.
+  - No new `WorkflowEvent` variant, no writer of `harvest_events`, no
+    migration and no patch id.
+- **Feature** (implemented): SQLite parity: cross-type continue-as-new, batch shapes, pause, reset, batch and schedule routes — see epic #2019 (PR #3118).
+
+  Part of epic #2019. The plan is `docs/design/DESIGN-2019.md`.
+
+  **Cross-type continue-as-new (issue #2943).** `continue_as_new_as_type` now
+  runs on SQLite. The checks follow the Postgres order: a blank target, a DAG
+  target, an unregistered target, the successor slot, the input cap of the
+  target, then its quota key. A failed check ends the run `FAILED` with the
+  Postgres error text. The successor takes the defaults, the concurrency key
+  and the quota key of its type. `WorkflowContinuedAsNew` records the target
+  type. The plugin run chain follows a successor of another type.
+
+  **Batch shapes (issue #2944).** SQLite now accepts each batch shape that
+  Postgres accepts:
+
+  - Two local activities in one batch. The first one runs. The next one runs
+    on the next cycle.
+  - A cancellable timer await beside a mutex acquire or an external activity.
+    A run that waits for a key fires no timer, so `MutexGranted` replays.
+  - A side effect, a marker or a timer event beside an external activity.
+  - A command that the last cycle does not await. A completing run records no
+    event for it. A failing run records a fresh activity dispatch as
+    abandoned, with a non-retryable `ActivityFailed`.
+
+  **Workflow pause (issue #2938).** `SqliteRuntime::pause_workflow` and
+  `resume_workflow` follow the Postgres rules. A pause appends
+  `WorkflowExecutionPaused` and stores `paused_at`, `pause_reason` and
+  `pause_actor`. A resume appends `WorkflowExecutionResumed` and shifts the
+  open deadlines by the pause span, with the Postgres bound. A paused run
+  buffers signals, refuses updates, accepts cancel and terminate, and counts
+  toward its quota, its `max_active_runs` and its schedule limit. A pause past
+  `max_workflow_pause_duration` resumes with the actor `auto-resume(timeout)`.
+  `RunState` gains `Paused`. A paused SQLite run also holds its activities and
+  timers, because they run inside the cycle. Three nullable columns migrate an
+  older file. No new `WorkflowEvent` variant.
+
+  **Activity and queue pause (issue #2938).** `SqliteRuntime::pause_activity`,
+  `resume_activity`, `list_paused_activities`, `pause_queue`, `resume_queue`
+  and `list_paused_queues` follow the Postgres rules and return the Postgres
+  result types. A hold holds the pending tasks of one activity type or one
+  queue and writes nothing to the history. A held task does not time out on
+  its start budget, and its `schedule_to_close` deadline still applies. A
+  resume credits the held time to the start budget. A run has no queue on
+  SQLite, so a queue hold holds activity tasks only. Two new tables and two
+  partial indexes of the `PENDING` task rows reach an older file on its next
+  open. `SqliteError` gains `InvalidPause`.
+
+  **Pause routes on the SQLite plugin (issue #2938).** The SQLite
+  `HarvestPlugin` serves the workflow pause and resume routes, their by-id
+  forms, the activity and queue pause and resume routes, and
+  `GET /admin/queues/paused`. Each keeps the Postgres body, status codes,
+  admin gate and audit row. A call on a failed run with a live retry acts on
+  the retry. `HarvestSqlite` gains `pause_activity`, `resume_activity`,
+  `pause_queue`, `resume_queue` and `list_paused_queues`. The shared wire
+  contract gains a check for each pause answer, and the Postgres tests run
+  it too.
+
+  **Engine fixes.** The conformance suite found three Postgres defects:
+
+  - The external matcher stopped at a side effect, a marker or a timer event,
+    so replay wedged. It now reads past them.
+  - A batch with two local activities ran the last one, so the first call
+    read the result of the second. The worker now runs the first one.
+  - An external activity park dropped the deadline of an awaited timer, so
+    the timer never woke the run. The park now keeps it.
+
+  **Reset and batch routes (issue #2939).** The SQLite plugin now serves
+  `POST /workflows/{id}/reset`, `POST /workflows/batch_reset`,
+  `POST /workflows/batch_start`, `GET` and `POST /batch-operations`,
+  `GET /batch-operations/{id}` and
+  `POST /dags/{dag_name}/runs/{run_exec_id}/retry`. Each one answers the
+  Postgres body, status codes and texts, and writes the Postgres audit row.
+  The handlers reuse the Postgres request types, response types and error
+  maps. A DAG retry plans with the Postgres `resolve_retry_plan` and forks
+  through the SQLite reset. `/fork` and `/rerun` still answer `501`.
+
+  **Schedule fields and routes (issue #2940).** A schedule create and patch
+  on the SQLite plugin take each field of the Postgres body, with the
+  Postgres validation. The plugin serves `/calendars` and
+  `/calendars/{name}`, the schedule decision routes, the stored and
+  candidate previews and the herd forecast. Each route answers the Postgres
+  body and status codes. The preview and herd routes run the Postgres
+  projection, so both backends share it. `SqliteRuntime` gains
+  `list_calendars`, `calendar`, `create_calendar`,
+  `replace_calendar_exclusions`, `delete_calendar` and
+  `list_schedule_decisions`. `ScheduleSummary` gains `config`, the stored
+  spec. The plugin also serves `/admin/schedules/{id}/runs` and
+  `POST /admin/schedules/{id}/backfill`, and each schedule entry shows
+  `last_backfill`. Each SQLite run of a schedule records its origin and its
+  slot in two new columns of `harvest_executions`, which an old file gains on
+  open. `SqliteRuntime` gains `schedule_runs`, `schedule_run_summary`,
+  `backfill_schedule` and `last_backfills`, over the new
+  `harvest_backfill_log` table. A manual trigger takes the schedule
+  retry policy and spends a slot of `max_runs`. Past `end_at` or `max_runs`
+  it returns the new `ScheduleTrigger::Exhausted`, and the route answers
+  `409`, as on Postgres.
+
+  No new `WorkflowEvent` variant and no Postgres migration. The conformance rule N7
+  masks the `lock_seq` of a `MutexGranted`, because Postgres takes it from one
+  sequence for the whole database.
+
+  Tests: `crates/autumn-harvest-sqlite/tests/integration/continue_as_new.rs`,
+  `terminal_drain.rs`, `local_activities.rs`, `workflow_mutex.rs` and
+  `external_activities.rs`. The core replay and worker unit tests cover the
+  engine fixes. The conformance scenarios `cross_type_continue_as_new`,
+  `two_local_activities`, `acquire_beside_cancellable_timer`,
+  `external_beside_cancellable_timer`, `side_effect_after_external` and the
+  `unawaited_*` scenarios compare each shape with Postgres. The plugin test
+  `the_run_chain_follows_a_cross_type_successor` covers the chain read.
+  `crates/autumn-harvest-sqlite/tests/integration/workflow_pause.rs` covers
+  the pause rules, and each history there replays on the core replayer.
+  `activity_pause.rs` and `queue_pause.rs` there cover the hold rules. The
+  plugin test `crates/autumn-harvest-plugin/tests/sqlite_plugin/reset_parity.rs`
+  covers the reset and batch routes, and each new run there replays on the
+  core replayer. `schedule_calendars.rs` and `schedule_decision_log.rs` in
+  the SQLite integration tests cover the calendars and the decision filter.
+  `schedule_runs.rs` and `schedule_backfill.rs` there cover the run history
+  and the backfill, and each backfilled history replays on the core
+  replayer.
+  The plugin test `schedule_routes_parity.rs` covers the schedule routes.
+- **Performance** (implemented): The SQLite sealed-run drain reads before it deletes — see PR #3121.
+
+  `sealed_runs::drain` ran `DELETE ... RETURNING` after every cycle, start and
+  seal. Each call opened a write transaction on the `TEMP` database, and SQLite
+  built a new 87 KB page cache for it, even with nothing to drain. The drain
+  now reads with a `SELECT` and deletes only when it read a row.
+  `runtime_throughput_profile` (M=200): heap bytes -41.83% (dhat), `Ir` -3.59%
+  (callgrind). `runtime_drive_profile`: heap bytes -37.27%, `Ir` -2.54%. Three
+  unit tests lock the drain behavior. See
+  `docs/performance-sqlite-sealed-drain.md`.
+- **Feature** (implemented): SQLite parity: fork, rerun and the remaining routes — see epic #2019 (PR #3134).
+
+  Part of epic #2019. The plan is `docs/design/DESIGN-2019.md`.
+
+  **Fork and rerun on SQLite (issue #2939).** `SqliteRuntime::fork` forks a
+  run with the Postgres request, result and refusals. A recorded fork serves
+  each activity from its source record, and fails a cycle that asks for an
+  effect that the record cannot serve. Retention keeps each run that an open
+  recorded fork reads. `SqliteRuntime::rerun` starts a new run from the
+  recorded start parameters of a finished run, and seals the source when the
+  new run takes its key. The new pure module `autumn_harvest::rerun_plan`
+  holds the rerun gates and texts of both backends. The plugin serves
+  `POST /workflows/{id}/fork` and `POST /workflows/{id}/rerun` with the
+  Postgres bodies, status codes and audit rows. The describe body of a run on
+  SQLite gains `start_source` and `start_source_ref`.
+
+  **Quiet live forks do not pin retention.** A `live_quiet` fork runs each
+  activity for real and reads no source. The retention pin of both backends
+  treated it as recorded, so it kept the source lineage. The pin now skips
+  `live` and `live_quiet`. A fork with no marker, or a marker with no
+  `effects` key, still fails safe as recorded. Tests:
+  `retention_does_not_keep_the_source_of_a_quiet_live_fork` on Postgres and
+  on SQLite, and a unit test on each backend that ties the skipped labels to
+  `ForkEffects::is_live`.
+
+  **SQLite retention moves past pinned fork sources (issue #3135).** A
+  bounded SQLite purge call started at the oldest expired run each time.
+  When open recorded forks read enough of the oldest runs to fill a call,
+  each call read only those runs and removed nothing. The plugin driver then
+  never left its purge loop. A call now returns `PurgeReport::next_cursor`,
+  and `PurgePolicy::resume_from` starts the next call there. The plugin
+  driver keeps the cursor between steps, as the Postgres tick keeps its scan
+  cursor, and clears it when a pass reaches its end. Tests:
+  `retention_moves_past_more_pinned_sources_than_one_tick_reads` on Postgres,
+  `retention_moves_past_more_pinned_sources_than_one_call_reads` on SQLite
+  and `a_retention_pass_moves_past_pinned_runs` in the plugin driver.
+
+  **Fork payload depth.** A fork refuses an input or an activity override
+  output that nests past `MAX_PAYLOAD_DEPTH` (100) with `InvalidOverride`,
+  on both backends. Before this fix, a deep value from an embedder overflowed
+  the stack in the schema check or the serializer, and the process aborted.
+  A stored value past the cap also makes each later load of the history fail.
+  The shared check `fork_plan::refuse_deep_payloads` walks and drops the
+  value without recursion. On Postgres, a fork payload nested 101 to 125
+  levels was stored before and is now refused. Postgres still has no depth
+  cap on a start input. Tests: `a_fork_refuses_a_payload_nested_past_the_depth_cap`
+  on Postgres and on SQLite, and four unit tests in `fork_plan::request`.
+
+  **Rerun payload depth.** A rerun refuses an input override that nests past
+  `MAX_PAYLOAD_DEPTH` (100) before it clones or checks the value. SQLite
+  returns `PayloadTooDeep`. Postgres returns `HarvestError::PayloadTooDeep`
+  with the workflow type, and the Postgres plugin maps it to `400`, as the
+  SQLite plugin does. Before this fix, a Postgres rerun stored an override
+  nested 101 to 125 levels, and a very deep value overflowed the stack on
+  both backends. The shared `payload_depth::within_cap` checks and drops the
+  value without recursion. Tests: `a_rerun_refuses_an_input_nested_past_the_depth_cap`
+  on Postgres and on SQLite, `rerun_input_override_nested_past_the_depth_cap_is_rejected`
+  on both plugins, and three unit tests of `within_cap`.
+
+  **Circuit and rate-limit routes on SQLite (issue #2941).** The SQLite
+  plugin serves the circuit list, get, force-open and force-close routes,
+  the rate-limit list, the permanent baseline route and the TTL'd pacing
+  override routes. Each answers the Postgres body, status codes and audit
+  row. A force holds the next claim of the activity. The claim applies a
+  pacing override at once, and accrues piecewise when the override ends
+  mid-interval. The pure pacing rules move to `autumn_harvest::rate_pacing`,
+  so both backends share them. An old Harvest file gains the bucket columns
+  on open. The queue, worker and priority routes now name #2948 in the gap
+  list, and `/admin/status` names #2949. Tests: `circuit_rate_parity` in the
+  SQLite plugin suite, and the operator pacing tests in `dispatch_rate_limit`
+  and `dispatch_circuit_breaker`.
+
+  **Activity routes on SQLite (issue #2941).** The SQLite plugin serves the
+  activity list and get routes, the external token complete, fail and
+  heartbeat routes, the handoff list and get routes, and the retry-now and
+  fail-now routes. Each answers the Postgres body, status codes and audit
+  row. `SqliteRuntime` gains `retry_activity_now` and `fail_activity_now`.
+  A drain finalizes a result only while its claim is current, so a forced
+  task gets no second terminal event. The plugin driver runs one body at a
+  time, so a fail-now waits for a body in flight. A drive hands a `RUNNING`
+  row with no body back to the claim, so a fail-now finds one in practice
+  only in a paused run. Tests:
+  `activity_ops_parity` in the SQLite plugin suite and `activity_ops` in the
+  SQLite suite.
+
+  **Handler routes and update-with-start on SQLite (issue #2941).** The
+  SQLite plugin serves the by-id query `GET` and `POST`, the by-id cancel,
+  `GET /workflows/{id}/queries`, `GET /workflows/types/{workflow_name}/handlers`,
+  `GET /workflows/{id}/update/{update_id}/result` and
+  `POST /workflows/{workflow_name}/update-with-start`. Each answers the
+  Postgres body and status codes. The by-id cancel needs harvest admin, and
+  a failed resolution writes the Postgres audit row. The result route
+  searches the retry chain deepest first, as on Postgres.
+  `SqliteRuntime::update_with_start` starts a run or attaches to the live
+  one and admits one update. A fresh start and its update commit together,
+  so a refused update starts no run. A keyed retry answers its first
+  admission. A fresh start of a throttled or batched workflow is refused, as
+  a debounced one is. The update result answer and the handler list move to
+  pure functions that both plugins call. `SqliteRuntime::query_names` lists
+  the query handlers of a run. Tests: `handler_parity` in the SQLite plugin
+  suite and `update_with_start` in the SQLite suite.
+
+  **An empty update-with-start key dedups on SQLite.** The route derives the
+  update id from every key it gets, the empty key too. The SQLite runtime
+  skipped the replay lookup for an empty key. So a retry admitted the same
+  update id again, and a `reject_duplicate` retry answered `409`. Each
+  provided key now finds its first admission, as on Postgres. Tests:
+  `an_empty_idempotency_key_replays_the_first_admission` in the SQLite suite,
+  `an_empty_key_update_with_start_retry_answers_the_first_admission` in the
+  SQLite plugin suite and its Postgres twin
+  `uws_empty_idempotency_key_replays_the_first_admission`.
+
+  **A dropped update-with-start rolls back on SQLite.** A fresh start holds a
+  savepoint while the update handler runs. A caller that dropped the call at
+  that await left the savepoint open, and each later transaction failed. A
+  scope now holds the savepoint. If the scope drops while it is open, it
+  rolls the start back and closes the savepoint. A failed release keeps the
+  scope open, so its drop closes the savepoint too. Tests:
+  `a_cancelled_fresh_start_rolls_back_and_frees_the_connection` in the SQLite
+  suite and `a_failed_end_still_closes_the_savepoint` in its unit tests.
+
+  **Tenant routes read their path by name.** With `sqlite_per_tenant`, each
+  route also serves under `/tenants/{tenant}`, so axum hands a handler two
+  path parameters. The activity get, external token, handoff get, calendar
+  get, replace and delete, and schedule backfill, preview and history routes
+  read one bare `Path` value. So each answered `500` on a tenant before its
+  handler ran. Each now reads a named struct that ignores the tenant segment.
+  The Postgres routes have no tenant segment. Tests:
+  `the_activity_routes_read_their_path_on_a_tenant`,
+  `the_calendar_routes_read_their_path_on_a_tenant` and
+  `the_schedule_routes_read_their_path_on_a_tenant` in `sqlite_plugin_fleet`.
+
+  **Admission gates on SQLite (issue #2941).** The SQLite runtime stores
+  operator admission gates in `harvest_admission_gates` of the Harvest
+  file. `SqliteRuntime` gains `create_admission_gate`,
+  `lift_admission_gate` and `admission_gates`, with the Postgres cap and
+  reason check. Each start producer reads the active gates in its start
+  transaction and matches them with the Postgres `check_admission`: the
+  start paths, signal-with-start, update-with-start, batch start, rerun,
+  fork, the schedule tick and drain, the manual trigger, the backfill, the
+  DAG trigger and the debounce, batch and throttle admissions. A blocked
+  start returns `SqliteError::AdmissionBlocked` and writes no run. An
+  attach to a live run passes, except on the with-start routes, as on
+  Postgres. A throttle fire under a gate holds its row 5 s and drops
+  nothing. The outbox relay is exempt. The SQLite plugin serves
+  `GET`, `POST /admin/gates` and `DELETE /admin/gates/{id}` with the
+  Postgres bodies and audit rows, and answers a blocked start with the
+  Postgres `503` body. Tests: `gate_parity` in the SQLite plugin suite and
+  `admission::gates` in the SQLite suite.
+
+  **A pacing change wakes a gated retry on SQLite.** A SQLite claim moves a
+  task with no rate limit token to its next token time. A pacing change woke
+  only first attempts, so a gated retry kept that time after a raised rate. A
+  claim and the breaker admission now mark such a row `rate_deferred`, and a
+  pacing change wakes each marked row. A claim and each other move of
+  `run_at` clear the mark, so a retry in its backoff keeps its time, as on
+  Postgres. An old file gets the column on open. Tests:
+  `an_override_wakes_a_retry_the_rate_limit_holds`,
+  `a_new_baseline_wakes_a_retry_the_rate_limit_holds` and
+  `a_pacing_change_leaves_a_retry_in_its_backoff` in `circuit_rate_parity`,
+  with the Postgres twins in `pacing_override_integration`.
+
+  **Each SQLite entry point refuses a very deep payload without recursion.**
+  A `serde_json::Value` drops, clones, checks and serializes by recursion, so
+  an embedder value of 100,000 levels aborted the process. Each public
+  `SqliteRuntime` entry point now checks the depth cap first and drops a
+  refused value without recursion: the start paths with their memo and search
+  attributes, the signal paths, signal-with-start and update-with-start,
+  also on an attach or a keyed retry, update, query args, the DAG conf, an
+  external completion, a batch start item, a batch job filter and a schedule
+  override input. An activity or local activity result past the cap becomes
+  the `PayloadTooDeep` failure as soon as the body returns, as on Postgres.
+  The depth error now comes before the other refusals of a call. The shared
+  helpers are `capped`, `capped_pair` and `capped_start` in
+  `runtime/checks.rs`. On Postgres, `complete_externally` refused such an
+  output and then dropped it by recursion. It now drops the output without
+  recursion too. Tests: `ingress_depth` in the SQLite suite, and
+  `a_very_deep_external_completion_drops_without_recursion` in
+  `payload_depth_tests`.
+
+  **DAG overrides, triage tags and legal holds on SQLite (issue #2941).**
+  `SqliteRuntime` gains `set_dag_override`, `clear_dag_override` and
+  `set_dag_paused`. A DAG override merges with the shared
+  `ScheduleOverridePatch` rule, so an explicit `null` returns one field to
+  its code value. A trigger and a restart keep it. The SQLite plugin serves
+  `PATCH /dags/{dag_name}` with the Postgres body, answers and audit rows,
+  and a DAG schedule lists with `kind: "dag"`. `harvest_executions` gains
+  the Postgres triage and legal hold columns, and `migrate()` adds them to
+  an older file. `annotate_workflow`, `set_legal_hold` and
+  `release_legal_hold` follow the Postgres rules and append no event. The
+  plugin serves `PATCH /workflows/{id}/triage`,
+  `POST /workflows/{id}/legal-hold` and its release. Describe shows the tags
+  and the hold, and the list filters on `owner`, `severity` and
+  `legal_hold`. Retention keeps a run under an active hold. The triage patch
+  and the DAG override patch move to backend-neutral core modules, so both
+  backends share one rule. Tests: `dag_parity` and `triage_parity` in the
+  SQLite plugin suite, and `legal_hold` in the SQLite suite.
+
+  **Admin read models and replay diagnosis on SQLite (issue #2941).** The
+  SQLite plugin serves `GET /openapi.json`, `GET /admin/config`,
+  `GET /admin/overrides`, `GET /admin/preflight`, `GET /admin/usage`,
+  `GET /admin/version-gates/usage`, `GET /admin/version-gates/retirement-check`,
+  `GET /admin/workflow-types/reachability` and
+  `POST /workflows/{id}/replay-diagnosis`. Each body comes from the pure step
+  of its Postgres route, fed by new `SqliteReader` reads. The config view is
+  captured from the builder at startup, and `HarvestBuilder` gains the
+  resolved usage limits and the payload caps view, so both backends report
+  the same values. The diagnosis replays the stored history on the core
+  `WorkflowReplayer` with the history policy and app state of the drive, and
+  writes nothing. The SQLite worker now records an `ActivityStarted` for each
+  attempt that it runs, as Postgres does. So the usage report counts each
+  activity attempt, and a DAG retry sees which bodies ran. One gap remains:
+  the preflight report runs a subset of the Postgres checks. Tests:
+  `admin_read_parity` and `version_read_parity` in the SQLite plugin suite.
+
+  **Payload codec envelopes on SQLite (issue #2945).** `SqliteRuntime`
+  encodes the payload fields of each event on append and decodes them on
+  replay, with the `PayloadCodecs` that `set_payload_codecs` installs. The
+  default identity codec wraps a payload that has the shape of an envelope,
+  as on Postgres. A runtime without the codec of an envelope refuses the
+  history and names the codec. `SqliteReader` decodes its replay loads and
+  keeps each envelope in its operator reads, and `stored_replay_input` gives
+  the stored form. A fork with a new input encodes that input. The SQLite
+  plugin now accepts `decode_payloads_on_read()`. Describe, the history page,
+  the full history export and the replay diagnosis decode under the Postgres
+  gate and write a `payload.decode_read` audit row. The run columns still
+  hold plain values. Tests: `payload_codec` in the SQLite suite and
+  `payload_codec_parity` in the SQLite plugin suite.
+
+  **Payload store and the fan-out result writer on SQLite (issue #2945).**
+  `SqliteRuntime::set_payload_offloader` installs the `PayloadStore` of the
+  app, and the SQLite plugin passes the store of the builder. A fan-out with
+  `with_result_writer(true)` stores each result in the store under the
+  payload codecs, and history records a reference with one
+  `harvest_payload_refs` row, as on Postgres. A purge removes the reference
+  rows and deletes each blob that no run still names. A fork and a reset
+  share the blobs that their copied history names. The orphan sweep runs on
+  the shared core body, and the plugin accepts
+  `RetentionConfig::payload_orphan_grace_secs`. One gap remains: SQLite does
+  not move an over-threshold payload out of line, so the offload threshold
+  has no effect. Tests: `payload_store` and `payload_orphans` in the SQLite
+  suite, and the driver tests of the SQLite plugin.
+
+  **History caps count encoded bytes on SQLite.** Under a payload codec, the
+  SQLite byte cap counted the plain JSON of an update, an external result
+  and an ingested signal, while the file stored the encoded text. An
+  expanding codec could then commit a history past the cap, and a
+  compressing codec could refuse a history that fit. Each cap check now sums
+  the stored rows with SQL inside the transaction of the write, after its
+  appends. The new `store::stored_tail` reads only the rows after the stored
+  history, through the primary key. The history cache, the caps, the quota
+  and the usage report share one stored-size expression. A decision still
+  counts its ingested rows and not its own command events, as the Postgres
+  worker does. Identity-codec runs measure the same bytes as before. Tests:
+  `history_cap_codec` in the SQLite suite (an expanding and a compressing
+  codec for an update, an update-with-start, an external result and a
+  signal), `stored_tail_sums_only_the_encoded_rows_in_its_range` and
+  `the_cache_and_the_stored_mark_read_one_byte_measure`.
+
+  **A shared SQLite payload store keeps the blobs of every file.** With
+  `sqlite_per_tenant`, the control file and each tenant file share one
+  payload store. The orphan sweep and the purge release checked only their
+  own file, so one tenant could delete the live results of another. A
+  delete now checks the control file and the Harvest file of each tenant
+  database on disk, open or closed, as Postgres checks each shard. A file
+  that cannot be read deletes nothing. A fleet with ownership cannot read
+  the files of other hosts, so it deletes no blob and logs it once. A
+  fleet with `restore_missing` replication does the same, because a tenant
+  can exist only in its replica until its next open. The new
+  `PayloadRefScope` of a runtime names the sharing files, and the control
+  file runs the orphan sweep for the whole fleet. A recorded fork now also
+  takes its own reference to each stored result that its record serves, in
+  the transaction of the outcome. A served blob that no run references
+  fails the activity with `ForkEffectUnavailable`, as on Postgres. The
+  failure event now lives in `fork_plan`, so both backends build it. Tests:
+  `payload_orphans` and `payload_store` in the SQLite suite, and
+  `sqlite::payload_scope::tests` in the plugin.
+
+  **Sanctioned guard and PII erasure on SQLite (issue #2945).** The SQLite
+  append-only guard now keeps the Postgres rules. Only `event_json` changes,
+  and only while a sanctioned writer holds a row in
+  `harvest_event_rewrite_sanction`. The `type` key and every other column
+  stay fixed, and an update that changes nothing passes. Each open deletes a
+  sanction row that a crash left. `SqliteRuntime::erase_workflow_payloads`
+  erases a terminal run and its terminal children with the Postgres gate,
+  texts and `EraseOutcome`. A legal hold refuses the target and skips a held
+  child. The shared `EraseGate` in the core holds the gate decision. The
+  SQLite plugin serves `POST /workflows/{id}/erase-payloads`. Tests:
+  `append_only_guard` and `erasure` in the SQLite suite, and `erase_parity`
+  in the SQLite plugin suite.
+
+  **Codec key rotation on SQLite (issue #2945).**
+  `SqliteRuntime::sweep_codec_reencryption_once` runs the lazy re-encryption
+  sweep with the Postgres rules. It moves each stored envelope under another
+  key onto the active key, under the `codec_rotation` sanction of the guard.
+  A compare-and-swap makes it lose to an erasure. The new
+  `harvest_codec_rotation_cursor` table holds the progress of a pass, and a
+  census confirms its completion. The sweep also converts the entity
+  snapshot column. `codec_rotation_progress` reports the rows under each key
+  id. The SQLite plugin driver runs one batch per tick with
+  `WorkerConfig::codec_rotation_batch_size`, and the plugin serves
+  `GET /admin/codec/rotation` with the Postgres body. Both routes build that
+  body with one shared function. Key activation and retirement with the key
+  state table stay a gap. Tests: `codec_rotation` in the SQLite suite,
+  `codec_rotation_parity` in the SQLite plugin suite, and the two driver
+  sweep tests.
+
+  **Workflow SLA on SQLite (issue #2946).** The SQLite runtime honors
+  `#[workflow(sla)]`, which it used to accept and drop. A start stores the
+  budget, clamped to the execution timeout, and its deadline. A successor, a
+  child, a retry and a reset re-anchor the deadline, and a pause moves it, as
+  on Postgres. Each drive pass ends with a breach scan that flags a late run
+  once and records `harvest.workflow.sla_breached`. The scan ends no run and
+  appends no event. `next_wake_at` wakes a closed tenant for it. An old
+  Harvest file gains the SLA columns and the index of the scan on open.
+  Tests: `sla_breach` in the SQLite suite, and
+  `an_unbreached_sla_is_a_deadline` in `next_wake_at`.
+
+  **SQLite erasure of external inputs and heartbeat checkpoints.** A SQLite
+  erasure now tombstones the input of each external activity handoff of the
+  run, in every state, in the erase transaction. `list_external_handoffs` and
+  `GET /admin/external-handoffs` then serve the tombstone. The erasure also
+  tombstones the last heartbeat checkpoint of each task row. A task that sent
+  no heartbeat keeps its empty checkpoint. Tests:
+  `an_erasure_tombstones_the_input_of_a_settled_external_activity`,
+  `an_erasure_tombstones_the_input_of_a_terminated_external_activity`,
+  `an_erasure_keeps_the_external_input_of_another_run` and
+  `an_erasure_tombstones_the_heartbeat_checkpoint_of_a_task` in the SQLite
+  `erasure` suite.
+
+  **Postgres purge release checks every shard.** The retention purge of a run
+  now deletes a blob of that run only when no database of the pool set
+  references it, as the orphan sweep does. A failed check deletes no blob.
+  Before, the purge checked only its own shard, so it could delete a key of
+  a shared content-addressed store that another shard still read. The
+  Postgres purge and the SQLite release share one release rule,
+  `payload_orphans::release_unreferenced_blobs`. Tests:
+  `a_purge_release_keeps_a_key_that_another_shard_references` and
+  `a_failed_shard_check_releases_no_blob_of_a_purge` in
+  `payload_orphan_sweep_tests`, and the two `payload_orphans` unit tests.
+
+  **Engine metrics, the metrics scrape and `GET /admin/metrics` on SQLite
+  (issue #2946).** The SQLite runtime records the engine catalogue on its
+  metrics recorder, as Postgres does. A run records its start once, its
+  duration and its terminal status. Each activity attempt, each timer, each
+  schedule run and each retention pass records too. The plugin used to drop
+  every engine sample. Now `HarvestPlugin::with_metrics_scrape()` works on
+  SQLite, and `/actuator/prometheus` renders the samples of the driver. The
+  scrape recorder now also renders `harvest_workflow_sla_breached_total` on
+  both backends. `GET /admin/metrics` serves the four queue gauges with the
+  Postgres formatter. Describe returns `sla`, `sla_deadline_at`,
+  `sla_breached` and `sla_breached_at`, and the list takes
+  `?sla_breached=true`. A new partial index holds the live tasks of each
+  queue, so a scrape never reads the finished tasks. Tests: `engine_metrics`
+  in the SQLite suite, and `observability_parity` in the SQLite plugin
+  suite.
+
+  **The retention summary tier on SQLite (issue #2946).** The SQLite plugin
+  used to refuse `RetentionConfig::summary`. Now a purge with a summary policy
+  demotes each removed run into a `harvest_execution_summaries` row, in the
+  transaction of the delete, with the core payload caps. Each pass then
+  removes the rows past the summary age and records
+  `harvest.retention.summary_deleted`. `GET /admin/retention` reports
+  `summarized_count`, and `GET /workflows/summaries` serves the rows with the
+  Postgres filters, order and keyset cursor. An erasure of a summarized run
+  tombstones its summary, and the cascade reaches a summarized child. An old
+  Harvest file gains the table on open. Tests: `retention_summary` in the
+  SQLite suite, and `summary_parity` in the SQLite plugin suite.
+
+  **The run tenant on the SQLite runtime (issue #2947).** A SQLite run keeps
+  a verified tenant in the new `harvest_executions.tenant` column, as a
+  Postgres run does. `StartOptions::tenant`, `SignalWithStart::tenant` and
+  `UpdateWithStart::tenant` set it, and `validate_tenant` checks it. A start
+  with a tenant refuses a run of its key that has another tenant, with
+  `SqliteError::TenantConflict`, before any write. A start with no tenant
+  attaches as trusted code. A tenant start that a debounce, a batch or a
+  throttle would hold is refused. Children, continue-as-new successors,
+  retries, resets, forks and reruns copy the tenant. `ActivityContext::run_tenant`
+  reads it on SQLite, and history never holds it. An old Harvest file gains
+  the column on open. The tenant binding of the plugin reads this column.
+  Tests: `run_tenant` in the SQLite suite.
+
+  **Tenant retention on the SQLite plugin (issue #2947).** The SQLite plugin
+  used to refuse `RetentionConfig::tenant_overrides`. Now each tenant age runs
+  its own purge pass, and it wins over a type age and over the global age, as
+  on Postgres. The type and global passes leave the runs of such a tenant
+  alone. A tenant age alone turns retention on. `PurgePolicy::tenant_age` sets
+  one on the runtime. Tests: `retention_policy` in the SQLite suite, and
+  `ops_parity` in the SQLite plugin suite.
+
+  **Tenant binding on the SQLite plugin (issue #2947).** The SQLite plugin
+  used to refuse a token mint with a tenant (`400`) and each request of a
+  verified tenant (`501`). Now it binds the tenant as Postgres does. A start
+  stamps the verified tenant on the run, and a start that meets a run of
+  another tenant is `409`. A run of another tenant is `404`, and a route
+  outside the tenant scope is `403`, each with one audit row. With
+  `sqlite_per_tenant`, a tenant run lives in the fleet file of its tenant,
+  and a control route of a bound caller serves that file. `GET` of a run now
+  returns its `tenant`. Tests: `tenant_parity` and `auth_parity` in the SQLite
+  plugin suite, and the tenant token tests in `sqlite_plugin_fleet`.
+
+  **SQLite start metric on every start path.** A SQLite run now records
+  `harvest.workflow.started` once, on every start path. Before, a fork, a
+  reset, an update-with-start and an update before the first drive recorded
+  no start, because their first drive loads more than one event. A reopen of
+  the file also counted a waiting run again. Each start now writes the new
+  `harvest_executions.start_pending` marker, and the first drive clears it
+  before the body runs. A cancel in the retry backoff and a passed deadline
+  can end a run before its first drive, and that end records the start too.
+  The upgrade of an older file sets the marker on each open run whose history
+  holds one event. A fork or a reset whose carried history holds scheduled
+  work records its start on SQLite, and the Postgres worker does not count
+  it. `docs/telemetry.md` states that difference.
+  Tests: `an_update_with_start_records_its_start_once`,
+  `an_update_before_the_first_drive_records_its_start_once`,
+  `a_fork_records_its_start_once`, `a_reset_records_its_start_once`,
+  `a_reopened_runtime_does_not_count_a_counted_run_again`,
+  `a_reopened_runtime_counts_a_run_that_never_ran`,
+  `a_canary_run_records_no_start`,
+  `a_retry_successor_cancelled_in_its_backoff_records_its_start_once`,
+  `a_run_first_driven_after_its_deadline_records_its_start_once` and the
+  start path guards in the SQLite `engine_metrics` suite, and
+  `an_old_file_gains_the_start_marker`.
+
+  **Postgres erasure of task queue rows.** A Postgres erasure now tombstones
+  `harvest_task_queue.input`, `heartbeat_details` and `output` of the run and
+  of each erased child, in the erase transaction. The output holds the
+  activity result, and the workflow task holds a copy of the run output. A
+  NULL checkpoint or output stays NULL. A second erasure writes no row.
+  Before, the three columns kept the payload until the terminal-task sweep
+  deleted the row, and for good when that sweep was off. The SQLite erasure
+  already tombstoned the task input, the checkpoint and the activity result.
+  A second SQLite erasure now writes no task row or attempt row either.
+  Tests: `an_erasure_tombstones_the_task_queue_rows_of_the_run` in
+  `erasure_task_queue_db_tests`, and
+  `an_erasure_keeps_the_task_rows_of_another_run` and
+  `an_erasure_tombstones_the_task_rows_of_an_erased_child_once` in the SQLite
+  `erasure` suite.
+
+  **The write ledger key on SQLite erasure.** A SQLite erasure now destroys
+  the write ledger digest key of each run that it erases, each child
+  included, and leaves a marker, as the Postgres erasure does. An erasure of
+  a run that only a summary keeps deletes a stray key and leaves no marker.
+  No ledger row changes, so the keyed chain still verifies. Tests:
+  `an_erasure_destroys_the_digest_key_of_the_run` and
+  `a_summary_erasure_deletes_a_stray_key_and_leaves_no_marker` in the SQLite
+  `write_ledger_export` suite.
+
+  **Cost hold and stop audit rows on SQLite (issue #2947).** The SQLite plugin
+  used to refuse `cost_deferrable_activities` and `WorkerConfig::with_cost_hold`.
+  Now `SqliteRuntime::set_cost_hold` holds the named activity types while the
+  cost signal is high, as on Postgres. A held task stays `PENDING` and spends
+  no attempt, and the `harvest_cost_hold` gauge follows each change. A held
+  task wakes the driver at the recheck time of the hold. The build refuses a
+  local activity in the hold, as `try_build` does. Cancel and terminate now
+  write the Postgres audit rows: one succeeded row on the stopped run, and one
+  failed row for a malformed id or an unknown run. Tests: `cost_hold` in the
+  SQLite suite, and `audit_parity` and the cost hold tests in the SQLite plugin
+  suite.
+
+  **Start and signal audit rows on SQLite (issue #2947).** A start, a signal,
+  a by-id signal, a signal-with-start and an update-with-start on the SQLite
+  plugin wrote no audit row. Now each writes the Postgres row, with the same
+  action, status, target, route, summary, shard and key. A succeeded start
+  names its run, or the business id of a held start. A by-id signal writes the
+  row of the execution route, and a key with no run a failed row on the by-id
+  route. A DAG on a workflow start route now answers the Postgres `400` and
+  writes its failed row. Tests: `audit_parity` and
+  `a_workflow_route_refuses_a_dag_and_audits_it` in the SQLite plugin suite.
+
+  **Agent profile and sampling policy routes on SQLite (issue #2947).** The
+  SQLite plugin used to refuse `agent_overlay_store` and answer `501` on the
+  agent profile, refine policy and sampling policy routes. Now its control
+  router serves them with the Postgres handlers. The sampling policy lives in
+  the control Harvest file. Each route writes its audit row through the auth
+  store, so the row lands in the Harvest file on SQLite and in the default
+  shard on Postgres. No `/tenants/{key}/..` route serves them. Tests:
+  `agent_routes_parity` in the SQLite plugin suite.
+
+  **A keyed with-start retry of another tenant is refused (issue #1977).** A
+  keyed signal-with-start or update-with-start retry replayed its first
+  outcome before any tenant check. A caller with a tenant could so get the
+  run, and the recorded update result, of another tenant that used the same
+  key. Both backends now check the replayed run before they return it. A run
+  of another tenant, or a run with no tenant, gives `TenantConflict`. A
+  caller with no tenant is trusted code and still replays. The new
+  `autumn_harvest::tenant::crosses_tenant` holds the rule for both backends,
+  and the Postgres start conflict check calls it too.
+  `UpdateDedupeRow` gains the `tenant` of the run. Tests:
+  `a_keyed_retry_of_another_tenant_is_a_tenant_conflict_on_both_routes` in
+  the Postgres `with_start_shared_tests`, the two
+  `a_keyed_*retry_of_another_tenant_is_a_tenant_conflict` tests in the SQLite
+  `update_with_start` and `signal_with_start` suites, and the
+  `crosses_tenant` unit tests.
+
+  **The agent with a Harvest per tenant on SQLite (issue #2947).** The SQLite
+  plugin used to refuse `agent` with `sqlite_per_tenant()`, because each tenant
+  driver shares one harness. Now `AgentHarness::scope_stores` takes a
+  `StoreScope`, and the plugin passes one that names the fleet database of the
+  running driver. The memory, episode, transcript, workspace and response cache
+  keys of a tenant run go to the namespace of its tenant. A control run keeps
+  its keys. A store call off every driver is refused. Tests:
+  `two_tenants_with_one_agent_id_keep_their_own_memory` in `sqlite_plugin_fleet`,
+  and the `store_scope` unit tests of the agent crate.
+
+  **Dead letters on SQLite (issue #2949).** A SQLite run that reached a history
+  cap used to fail with no dead letter, and the quota dead letter stock was
+  always zero. Now the seal writes one row to `harvest_dead_letters`, in the
+  Postgres shape. Each Harvest file holds the dead letters of its own runs.
+  `SqliteRuntime` lists, counts and aggregates them, and replays, discards and
+  redrives them, as the Postgres routes do. A redrive appends
+  `WorkflowRedriven` and reopens the `FAILED` run. The quota check and
+  `GET /admin/quotas` count the dead letters of each key, and a purge deletes
+  the dead letters of a run. The pure dead letter model moves to
+  `autumn_harvest::dlq_model`, so it builds without the `db` feature. The
+  plugin dead letter routes still answer `501`. Tests: `dead_letters` and
+  `admission::quota` in the SQLite suite, and `admission_parity` in the SQLite
+  plugin suite.
+
+  **An activity deadline that passes during the result upload times out on
+  SQLite.** The SQLite worker checked the start-to-close and schedule-to-close
+  deadlines after the body. The upload of a result-writer output came after
+  those checks. So a slow upload that ended past a deadline still recorded
+  `ActivityCompleted`. Now the worker reads the clock again after the upload
+  and runs the same checks. The upload time counts toward start-to-close. A
+  deadline that passed ends the activity `ActivityTimedOut`, as the Postgres
+  timeout scanner does for a `RUNNING` row. A lost claim still writes nothing.
+  The blob is left for the orphan sweep. Tests:
+  `a_schedule_to_close_deadline_that_passes_during_the_upload_times_out` and
+  `a_start_to_close_budget_that_the_upload_overruns_times_out` in the SQLite
+  `payload_store` suite.
+- **Performance** (implemented): A replayed entity snapshot builds no live value — see PR #3144.
+
+  `record_snapshot` serialized the entity state to a live `Value` before each
+  snapshot. A replay returned the recorded snapshot and dropped the live one
+  unread. `record_entity_snapshot` now takes a closure and calls it only at the
+  frontier. The recorded history and the replayed state do not change.
+  `entity_snapshot_replay_profile` (cart, interleaved, N=800): `Ir` -28.07%
+  (callgrind), heap blocks -18.74% (dhat). Counter, N=800: `Ir` -14.52%. See
+  `docs/performance-entity-snapshot-lazy-live.md`.
 - **Phase 4** (next): production hardening -- sharding, observability, metrics, dashboard (Vantage UI — Workers tab shipped in issue #142; DLQ, schedules, and DAG visualization pages remain); Step 5 of issue #256 (remove classic DAG executor, drop `harvest_dag_runs`). Note: the cancellation primitive and `Saga` both ship; their interaction semantics, idempotency contract, and replay-determinism contract are documented in `docs/saga.md` and locked in by three integration tests in `tests/saga_tests.rs` (issue #238).
 
 ---

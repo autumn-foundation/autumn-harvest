@@ -632,9 +632,9 @@ Postgres:
   tenant.
 
 The build does not refuse the write ledger with `sqlite_per_tenant()`. The
-agent stays refused per tenant (see [The durable agent](#the-durable-agent)),
-so with a Harvest per tenant, only an activity of your own that calls
-`ActivityContext::record_write` records a row.
+agent runs per tenant too (see [The durable agent](#the-durable-agent)), so
+each tenant file records the ledger rows of its own agent runs, and of each
+activity of your own that calls `ActivityContext::record_write`.
 
 [The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
 section of the audit export guide has the fields, the OCSF shape, the
@@ -825,7 +825,22 @@ the Harvest file. `GET /workflows/{id}/logs` reads them. The cap and the
 marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
-Every other management route answers `501` and links the epic.
+The sections below list more served routes: the admin reads, the
+schedules and calendars, erasure, the codec rotation, the metrics and the
+agent routes. A route that the plugin does not serve yet answers `501` and
+links the epic. These are the routes of these groups:
+
+- the queue, worker, build routing and task eligibility routes, and
+  `PATCH /tasks/{id}` (#2948);
+- `GET /admin/status` and `GET /admin/shards/health` (#2949);
+- the canary routes (#2946);
+- the TLS policy, the activity and run defaults, the completion triggers and
+  deliveries, the history exports, the archived history, the diagnosis and
+  the stream routes (#2941).
+
+The test `route_parity` in the SQLite plugin suite holds this list. It fails
+when a listed route is served, or when a route answers `501` and is not
+listed.
 
 ### Admin reads
 
@@ -864,15 +879,16 @@ records the starts, the run durations and terminal statuses, the activity
 attempts, the timers, the schedule runs and skips, the retention passes and
 the SLA breaches. A plugin with no scrape records on a no-op recorder.
 
-The engine records differ from Postgres in three ways:
+The engine records differ from Postgres in two ways:
 
 - A run records its duration once, when it ends. Postgres records one
   sample for each executor cycle, a suspended cycle included.
-- A run records its start once, on its first drive, on every start path.
-  A restart does not count it again. A fork or a reset whose carried
-  history holds scheduled work records its start here. Postgres does not
-  count that fork or reset.
 - Each label `queue` is `default`, because the driver drains every queue.
+
+A run records its start once, on its first drive, on every start path. A
+restart does not count it again. A fork or a reset whose carried history
+holds scheduled work records its start once on both backends. A
+dead-letter redrive records no second start on either backend.
 
 `GET /admin/metrics` serves the four queue gauges in the Postgres text,
 built by the Postgres formatter. It needs no admin, as on Postgres. Two

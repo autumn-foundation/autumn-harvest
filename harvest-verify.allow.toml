@@ -100,3 +100,15 @@ file, and it sleeps, but it never changes a command. Outside the child, and \
 after the first hold, it returns at once. So a replay on the standby issues \
 the same commands. Remove this entry if the engine gains a test hook between \
 the tenure pin and the commit."""
+
+[[allow]]
+workflow = "integration::fork_start_metric_tests::sm_stall"
+justification = """\
+A test fixture for the start metric of a dead-letter redrive, \
+nondeterministic on purpose. Its first dispatch sleeps past the one-second \
+workflow task budget, so the worker quarantines the task and writes a dead \
+letter before the run schedules any work. A static flag makes the stall fire \
+once. No engine hook can hold a dispatch past its budget. The stall records \
+no command, and every later dispatch returns its input at once, so a replay \
+issues the same commands. Remove this entry if the engine gains a test hook \
+that holds a workflow task past its budget."""

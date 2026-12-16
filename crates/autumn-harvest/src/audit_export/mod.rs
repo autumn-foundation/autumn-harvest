@@ -198,6 +198,7 @@ pub use runtime_config::GLOBAL_AUDIT_EXPORT_CONFIG;
 pub use runtime_config::SHARD_ACQUIRE_BOUND;
 pub use runtime_config::install_global_audit_export_config_for_direct_worker;
 pub use runtime_config::is_configured;
+pub use runtime_config::read_global_audit_export_config;
 pub use runtime_config::runtime_chain_key;
 pub use runtime_config::set_global_audit_export_config;
 #[cfg(feature = "db")]

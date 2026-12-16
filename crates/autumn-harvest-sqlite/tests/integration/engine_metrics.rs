@@ -18,6 +18,7 @@ use std::time::Duration;
 use std::path::{Path, PathBuf};
 
 use autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
+use autumn_harvest::dlq_model::RedriveOutcome;
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::policy::{JitterPolicy, RetryPolicy, Schedule, WorkflowSchedule};
@@ -643,6 +644,54 @@ async fn a_reset_records_its_start_once() {
     );
 }
 
+/// A reset of a fork carries two markers. The reset run still records its
+/// own start once.
+#[tokio::test]
+async fn a_reset_of_a_fork_records_its_start_once() {
+    let mut f = Fixture::new();
+    let source = f.rt.start_workflow("em_flow", json!(1)).unwrap();
+    finish_flow(&mut f, source).await;
+    let at = completed_activity_at(&f.rt, source);
+
+    let fork =
+        f.rt.fork(
+            source,
+            WorkflowForkRequest {
+                fork_point: Some(ResetPoint::EventId { event_id: at }),
+                reason: "what-if".to_owned(),
+                operator_id: "tester".to_owned(),
+                effects: ForkEffects::Recorded,
+                ..WorkflowForkRequest::default()
+            },
+        )
+        .unwrap()
+        .new_exec_id;
+    let blocked = f.rt.run_until_blocked_as_of(fork, f.now()).await.unwrap();
+    assert!(matches!(blocked, RunState::WaitingTimer), "{blocked:?}");
+
+    let reset =
+        f.rt.reset(
+            fork,
+            WorkflowResetRequest {
+                reset_to_event_id: Some(at),
+                reset_point: None,
+                reason: "bad deploy".to_owned(),
+                operator_id: "oncall".to_owned(),
+                signal_reapply: ResetSignalReapplyPolicy::Drop,
+                allow_terminal_source: false,
+            },
+        )
+        .unwrap()
+        .new_exec_id;
+    finish_flow(&mut f, reset).await;
+
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_flow"), started("em_flow"), started("em_flow")],
+        "the source, the fork and the reset run each record one start"
+    );
+}
+
 /// A signal-with-start records the start of the run it creates. A second
 /// call attaches to that run and records no start.
 #[tokio::test]
@@ -835,6 +884,39 @@ async fn a_reopened_runtime_counts_a_run_that_never_ran() {
 
     assert_eq!(f.spy.started(), vec![started("em_waiter")]);
     assert_eq!(f.spy.terminals().len(), 1);
+}
+
+/// A redrive of a run that failed at a history cap on its first drive records
+/// no second start.
+///
+/// The twin of the Postgres test in `fork_start_metric_tests.rs`. The cap
+/// fails the run before it schedules any work, and the cap writes one dead
+/// letter. The redrive reopens the run, and its next drive completes it.
+#[tokio::test]
+async fn a_redrive_of_a_dead_lettered_first_drive_records_no_second_start() {
+    let mut f = Fixture::new();
+    f.rt.set_history_event_hard_cap(Some(1));
+    let exec = f.rt.start_workflow("em_tick", json!(1)).unwrap();
+    let failed = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
+    assert_eq!(f.spy.started(), vec![started("em_tick")]);
+    f.rt.set_history_event_hard_cap(None);
+
+    let rows = f.rt.list_dead_letters(10, None).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let outcome = f.rt.redrive_dead_letter(rows[0].id, Some("fixed")).unwrap();
+    assert!(
+        matches!(outcome, RedriveOutcome::Redriven(_)),
+        "{outcome:?}"
+    );
+    let done = f.rt.run_until_blocked_as_of(exec, f.now()).await.unwrap();
+    assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+
+    assert_eq!(
+        f.spy.started(),
+        vec![started("em_tick")],
+        "the redriven run records no second start"
+    );
 }
 
 /// A canary probe records no catalogue call. Its first drive still takes

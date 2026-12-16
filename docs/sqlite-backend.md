@@ -1294,13 +1294,17 @@ each skip for a gate or a calendar. Each label `queue` is `default`. Set
 the recorder before the first drive, so that no start goes to the default
 recorder.
 
-Two records differ from Postgres. A run records its duration once, when it
+One record differs from Postgres. A run records its duration once, when it
 ends, and Postgres records one sample for each executor cycle. A fork or a
-reset whose carried history holds scheduled work records its start here.
-The Postgres worker skips the start of a run whose first claim reads
-scheduled work, so it does not count that fork or reset. The upgrade of a
-file from before the marker sets it on each open run whose history holds
-one event. So a run that the old runtime never drove counts its start once.
+reset whose carried history holds scheduled work records its start once on
+both backends. The Postgres worker reads only the events after the fork or
+reset marker, so the carried work of the source does not hide the start.
+A dead-letter redrive records no second start on either backend. A redrive
+here does not set the start marker again. The Postgres worker reads the
+`WorkflowRedriven` event of the redrive as an earlier dispatch.
+The upgrade of a file from before the marker sets it on each open run whose
+history holds one event. So a run that the old runtime never drove counts
+its start once.
 
 **Workflow retry.** `#[workflow(retry = ..)]` freezes the policy at start.
 A run that returns a retryable error ends `FAILED`. The same transaction then
@@ -1582,7 +1586,10 @@ purge watermark. One file is one shard, so the exporter streams shard `0`.
 A claim stamps the next seq on each row with none, links each row into the
 keyed chain, and leases the batch. Each claim and each apply runs in one
 `BEGIN IMMEDIATE` turn, which takes the place of the Postgres row lock. The
-plugin runs the exporter at the driver tick. The delivery, the signature,
+plugin runs the exporter at the driver tick. Each turn reads the process
+config, as the Postgres scanner does on each tick. So a sink set with
+`set_global_audit_export_config` gets the backlog, and a cleared config
+sends nothing. The delivery, the signature,
 the sink fence and the outcome rule are the core ones, so a batch has the
 same bytes and headers on both backends.
 
