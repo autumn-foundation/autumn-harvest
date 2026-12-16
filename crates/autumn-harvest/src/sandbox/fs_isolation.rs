@@ -3077,7 +3077,8 @@ mod tests {
              > Cargo.toml\nprintf '{lib}' > src/lib.rs\n\
              cargo build --offline -q\ncargo test --offline 2>&1\n\
              cargo clippy --offline -q -- -D warnings\n\
-             grep -aq 'Linker: LLD' target/debug/deps/demo-* && echo lld-ok\necho all-ok\n"
+             find target/debug -type f -executable -name 'demo-*' \
+                 -exec grep -aq 'Linker: LLD' {{}} + && echo lld-ok\necho all-ok\n"
         );
         let request = SandboxRequest::new("sh", code)
             .with_env("RUSTUP_HOME", rustup.display().to_string())
