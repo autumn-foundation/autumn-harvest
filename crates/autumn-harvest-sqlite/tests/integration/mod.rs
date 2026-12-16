@@ -69,6 +69,7 @@ mod race_activities;
 mod race_buffered_signal;
 mod race_fairness;
 mod reopen_consistency;
+mod replay_canary;
 mod rerun;
 mod reset;
 mod retention;

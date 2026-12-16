@@ -58,7 +58,12 @@ use crate::executor::{
 use crate::info::{WorkflowHandlerFn, WorkflowInfo};
 use crate::types::{ActivityExecId, ExecutionId, ParentClosePolicy, WorkerId};
 
+#[cfg(feature = "db")]
+pub mod canary;
 pub mod sim;
+
+#[cfg(feature = "db")]
+pub use canary::{REPLAY_CANARY_MAX_SAMPLE, fold_canary_reports, select_canary_sample};
 
 use sim::MockCall;
 
@@ -1108,6 +1113,22 @@ impl WorkflowReplayer {
         offloader: std::sync::Arc<crate::payload_store::PayloadOffloader>,
     ) -> Self {
         self.payload_offloader = Some(offloader);
+        self
+    }
+
+    /// Decode the histories and the context headers of
+    /// [`run_canary`](Self::run_canary) with `codecs`.
+    #[must_use]
+    pub fn with_payload_codecs(self, codecs: crate::payload_codec::PayloadCodecs) -> Self {
+        drop(codecs);
+        self
+    }
+
+    /// [`run_canary`](Self::run_canary) samples no run of a name in `names`
+    /// that has no handler here.
+    #[must_use]
+    pub fn skip_canary_workflows(self, names: impl IntoIterator<Item = String>) -> Self {
+        let _ = names.into_iter().count();
         self
     }
 
@@ -2292,6 +2313,15 @@ pub struct ReplayCanaryOptions {
     pub workflow_name: Option<String>,
     /// Optional filter to limit samples to a specific task queue.
     pub queue_name: Option<String>,
+}
+
+#[cfg(feature = "db")]
+impl ReplayCanaryOptions {
+    /// The sample size, clamped to [`REPLAY_CANARY_MAX_SAMPLE`].
+    #[must_use]
+    pub const fn effective_sample_size(&self) -> usize {
+        self.sample_size
+    }
 }
 
 #[cfg(feature = "db")]

@@ -139,6 +139,9 @@ mod dlq_parity;
 #[path = "sqlite_plugin/tls_policy_parity.rs"]
 mod tls_policy_parity;
 
+#[path = "sqlite_plugin/replay_canary_parity.rs"]
+mod replay_canary_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

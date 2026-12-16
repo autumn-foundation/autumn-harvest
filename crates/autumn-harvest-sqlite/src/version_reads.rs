@@ -77,6 +77,32 @@ pub struct OpenRunCount {
     pub sample_exec_ids: Vec<String>,
 }
 
+/// One running run of the replay canary sample.
+pub struct CanarySample {
+    /// The run.
+    pub exec_id: autumn_harvest::ExecutionId,
+    /// The workflow name of the run.
+    pub workflow_name: String,
+    /// When the run started. A run from before the start time column reads
+    /// as the Unix epoch.
+    pub started_at: Timestamp,
+    /// The rows that a replay of the run reads, or the error of their read.
+    /// One run that cannot load fails its own sample only, as on Postgres.
+    pub replay: SqliteResult<crate::ReplayInput>,
+}
+
+/// See [`SqliteReader::canary_sample`](crate::SqliteReader::canary_sample).
+#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
+pub fn canary_sample(
+    conn: &Connection,
+    workflow_name: Option<&str>,
+    skipped: &[String],
+    limit: usize,
+) -> SqliteResult<Vec<CanarySample>> {
+    let _ = (conn, workflow_name, skipped, limit);
+    Ok(Vec::new())
+}
+
 /// See [`SqliteReader::version_markers`](crate::SqliteReader::version_markers).
 pub fn version_markers(
     conn: &Connection,

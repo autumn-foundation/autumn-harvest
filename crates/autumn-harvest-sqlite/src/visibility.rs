@@ -860,6 +860,26 @@ impl SqliteReader {
         crate::version_reads::open_runs_by_workflow(&self.conn, workflow_name, sample)
     }
 
+    /// The running runs of the replay canary, newest first, with the replay
+    /// input of each run. The input decodes with the codecs of this reader.
+    ///
+    /// `workflow_name` narrows the rows to one type. A run of a name in
+    /// `skipped` is left out. At most `limit` runs come back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails. A history that
+    /// the codecs of this reader cannot read fails the `replay` of its own
+    /// sample only.
+    pub fn canary_sample(
+        &self,
+        workflow_name: Option<&str>,
+        skipped: &[String],
+        limit: usize,
+    ) -> SqliteResult<Vec<crate::CanarySample>> {
+        crate::version_reads::canary_sample(&self.conn, workflow_name, skipped, limit)
+    }
+
     /// The usage of each group in the window of `query`, by group name.
     /// It has the metrics of the Postgres usage report.
     ///

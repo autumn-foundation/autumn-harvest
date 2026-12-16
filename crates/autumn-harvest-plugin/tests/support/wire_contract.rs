@@ -934,3 +934,91 @@ pub fn tls_policy_change_shape(body: &Value) {
     );
     is_kx_policy(&body["key_exchange"]);
 }
+
+// ── POST /admin/workflows/replay-canary ──────────────────────────────────────
+
+/// `POST /admin/workflows/replay-canary`: the verdict, the counts, the
+/// failure details and the summary by workflow type.
+pub fn replay_canary_report_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "verdict",
+            "sampled",
+            "replay_succeeded",
+            "replay_failed",
+            "details",
+            "summary_by_type",
+            "truncated",
+        ],
+    );
+    assert!(
+        body["verdict"] == "pass" || body["verdict"] == "fail",
+        "{body}"
+    );
+    for count in ["sampled", "replay_succeeded", "replay_failed"] {
+        assert!(body[count].is_u64(), "{count}: {body}");
+    }
+    assert_eq!(
+        body["sampled"].as_u64(),
+        body["replay_succeeded"]
+            .as_u64()
+            .zip(body["replay_failed"].as_u64())
+            .map(|(succeeded, failed)| succeeded + failed),
+        "each sample succeeds or fails: {body}"
+    );
+    assert!(body["truncated"].is_boolean(), "{body}");
+    let details = body["details"].as_array().expect("details is an array");
+    assert_eq!(
+        Some(details.len() as u64),
+        body["replay_failed"].as_u64(),
+        "one detail per failure: {body}"
+    );
+    for detail in details {
+        has_exactly(
+            detail,
+            &[
+                "execution_id",
+                "workflow_name",
+                "kind",
+                "expected",
+                "actual",
+                "event_index",
+                "error",
+            ],
+        );
+        assert!(detail["execution_id"].is_string(), "{detail}");
+        assert!(detail["workflow_name"].is_string(), "{detail}");
+        assert!(detail["error"].is_string(), "{detail}");
+    }
+    let by_type = body["summary_by_type"]
+        .as_object()
+        .expect("summary_by_type is an object");
+    for summary in by_type.values() {
+        has_exactly(summary, &["sampled", "replay_succeeded", "replay_failed"]);
+    }
+}
+
+/// The audit row of one replay canary. A `fail` verdict is a failed row.
+/// The summary names the verdict and each count.
+pub fn replay_canary_audit_row(row: &Value, report: &Value) {
+    assert_eq!(row["operation"], "workflow.replay_canary", "{row}");
+    assert_eq!(row["target_type"], "workflow", "{row}");
+    assert!(row["target_id"].is_null(), "{row}");
+    let status = if report["verdict"] == "fail" {
+        "failed"
+    } else {
+        "succeeded"
+    };
+    assert_eq!(row["status"], status, "{row}");
+    let verdict = if report["verdict"] == "fail" {
+        "Fail"
+    } else {
+        "Pass"
+    };
+    let summary = format!(
+        "verdict={verdict}, sampled={}, succeeded={}, failed={}, truncated={}",
+        report["sampled"], report["replay_succeeded"], report["replay_failed"], report["truncated"]
+    );
+    assert_eq!(row["error_summary"], summary.as_str(), "{row}");
+}
