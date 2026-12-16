@@ -1581,6 +1581,21 @@ control Harvest gets the code schedules.
 | `audit_retention_days` | honoured by the token and audit store |
 | `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass. With `sqlite_per_tenant`, the control file sweeps for every file |
 | `summary` | honoured: a pass demotes each removed run into a summary row, with the Postgres payload caps. Each pass then removes the rows past the summary age. A dry run writes and removes no row |
+| `archival_timeout_secs` | honoured: it bounds each archive of the history archiver, as on Postgres. A timeout keeps the run |
+
+`HarvestBuilder::history_archiver`, or `HarvestPlugin::history_archiver`,
+ships each run to cold storage before a pass removes it, as on Postgres.
+The document keeps the stored form of each payload, so a codec keeps it
+ciphertext. An offloaded payload is inflated first. A failed or a timed-out
+archive keeps the run and ends the pass. The next pass tries the run again.
+A dry run archives nothing.
+
+The archive runs on a task of its own, off the driver. A slow archiver then
+delays no run. The driver reads a batch of 32 runs with their histories,
+and commits it when the archive ends. The commit checks each run again in
+one write transaction. A run that gained a legal hold, an open recorded
+fork or a redrive in the meantime stays. Its archived copy then only leaks
+a cold-storage copy, as on Postgres.
 
 The other fields tune Postgres machinery, such as partitions and the
 task-queue janitor. They change nothing here.

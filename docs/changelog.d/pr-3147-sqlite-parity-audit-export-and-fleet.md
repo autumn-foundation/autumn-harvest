@@ -324,3 +324,19 @@ Tests: `the_chain_deadline_bounds_a_regular_activity`,
 `the_chain_deadline_bounds_a_local_activity_attempt` and
 `an_earlier_chain_deadline_bounds_a_local_attempt` in `chain_timeout`, and
 `earliest_deadline_takes_the_first_deadline_and_its_kind` in `store`.
+
+**SQLite retention now ships each run to the history archiver.** SQLite
+accepted `HarvestBuilder::history_archiver` and ignored it, so retention
+removed a run with no archive. Each pass now archives each run before it
+removes it, as on Postgres. The archive keeps codec ciphertext, inflates
+offloaded payloads, and waits at most `archival_timeout_secs`. A failed or
+a timed-out archive keeps the run and ends the pass. A dry run archives
+nothing. The archive runs off the driver task, so a slow archiver delays no
+run. The commit checks each run again, so a hold or a recorded fork that
+lands meanwhile keeps it. The embedded API is `purge_with_archiver`, over
+`select_archive_batch`, `ArchiveBatch::archive` and `commit_archive_batch`.
+Both backends build the document with `HistoryExportRun::archive_request`.
+`HarvestPlugin::history_archiver` forwards to the builder. Tests: the
+`retention_archive` module and the fork race twins in `fork` of
+`autumn-harvest-sqlite`, and `a_builder_archiver_receives_each_purged_run`
+and `the_driver_keeps_driving_while_the_archiver_hangs` in `summary_parity`.

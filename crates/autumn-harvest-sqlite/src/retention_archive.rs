@@ -414,3 +414,36 @@ pub async fn purge_with_archiver_as_of(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::STILL_CANDIDATE;
+    use crate::schema;
+
+    // The commit checks each archived run by its key. A scan of the run
+    // table would make each commit grow with the file.
+    #[test]
+    fn the_commit_check_reads_one_row_by_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+        let sql = STILL_CANDIDATE
+            .replace("?1", "'e1'")
+            .replace("?2", "0")
+            .replace("?3", "0");
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let plan = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("sqlite_autoindex_harvest_executions_1"),
+            "{plan}"
+        );
+        assert!(!plan.contains("SCAN harvest_executions"), "{plan}");
+    }
+}

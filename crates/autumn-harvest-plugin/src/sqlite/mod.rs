@@ -777,6 +777,10 @@ impl OptionCheck {
 /// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
 /// of the builder after each pass, as the Postgres retention loop does.
 ///
+/// The driver honours `HarvestBuilder::history_archiver` and
+/// `archival_timeout_secs`. Each pass ships each run to the archiver before
+/// it removes the run, as the Postgres tick does.
+///
 /// The other retention fields tune Postgres machinery, such as partitions
 /// and the task-queue janitor. They change nothing here.
 ///
