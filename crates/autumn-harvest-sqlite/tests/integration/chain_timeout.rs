@@ -1172,3 +1172,123 @@ async fn an_awaited_child_chain_timeout_fails_the_parent_with_its_text() {
     assert_replays(&chained_info(), f.rt.load_history(child).unwrap()).await;
     assert_replays(&awaits_child_info(), parent_history).await;
 }
+
+// ── The chain deadline bounds the work of a drive ───────────────────────────
+
+/// A regular activity that never returns.
+#[activity]
+async fn never_returns(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+    std::future::pending::<()>().await;
+    Ok(0)
+}
+
+/// A local activity that never returns. Its own budget is the 60-second cap.
+#[activity(local = true)]
+async fn never_returns_locally(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+    std::future::pending::<()>().await;
+    Ok(0)
+}
+
+/// Awaits a hung activity under a one-second chain cap and no run timeout.
+#[workflow(chain_execution_timeout = "1s")]
+async fn chain_hung_remote(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&never_returns_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Awaits a hung activity. The chain cap ends before the run timeout.
+#[workflow(execution_timeout = "1h", chain_execution_timeout = "1s")]
+async fn chain_first_remote(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&never_returns_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Awaits a hung local activity under a one-second chain cap and no run
+/// timeout.
+#[workflow(chain_execution_timeout = "1s")]
+async fn chain_hung_local(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&never_returns_locally_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Awaits a hung local activity. The chain cap ends before the run timeout.
+#[workflow(execution_timeout = "1h", chain_execution_timeout = "1s")]
+async fn chain_first_local(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&never_returns_locally_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Drive `info` on the real clock until it blocks. Assert that the drive
+/// ends the run as a chain timeout at its stored chain deadline.
+///
+/// The test bound is shorter than the run timeout and the local cap. So a
+/// drive that ignores the chain deadline fails here and does not hang.
+async fn assert_the_chain_deadline_ends_the_drive(info: &WorkflowInfo) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.db");
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(info);
+    rt.register_activity(&never_returns_info());
+    rt.register_activity(&never_returns_locally_info());
+    let exec = rt.start_workflow(info.name, json!(1)).unwrap();
+    let chain = chain_of(&path, exec);
+    assert_eq!(chain.timeout_ms, Some(1_000));
+
+    let state = tokio::time::timeout(Duration::from_secs(10), rt.run_until_blocked(exec))
+        .await
+        .expect("the chain deadline must end the drive")
+        .unwrap();
+    assert_timed_out(&state, &timeout_text(TimeoutType::WorkflowChain, info.name));
+    let history = rt.load_history(exec).unwrap();
+    let (deadline, at) = timed_out_at(&history);
+    assert_eq!(
+        Some(deadline),
+        chain.deadline_at,
+        "the event names the chain"
+    );
+    assert!(
+        at >= deadline,
+        "the run ends at or after its chain deadline"
+    );
+    assert!(
+        !history.iter().any(|e| matches!(
+            e,
+            WorkflowEvent::LocalActivityFailed { .. }
+                | WorkflowEvent::LocalActivityCompleted { .. }
+                | WorkflowEvent::ActivityCompleted { .. }
+                | WorkflowEvent::ActivityFailed { .. }
+        )),
+        "a late attempt records no result:\n{history:?}"
+    );
+    assert_replays(info, history).await;
+}
+
+/// The chain deadline bounds the activity drain of a run with no run
+/// timeout. A hung activity does not hold the drive past it.
+#[tokio::test]
+async fn the_chain_deadline_bounds_a_regular_activity() {
+    assert_the_chain_deadline_ends_the_drive(&chain_hung_remote_info()).await;
+}
+
+/// An earlier chain deadline bounds the drain, not the later run deadline.
+#[tokio::test]
+async fn an_earlier_chain_deadline_bounds_the_drain_before_the_run_deadline() {
+    assert_the_chain_deadline_ends_the_drive(&chain_first_remote_info()).await;
+}
+
+/// The chain deadline bounds a local attempt of a run with no run timeout.
+#[tokio::test]
+async fn the_chain_deadline_bounds_a_local_activity_attempt() {
+    assert_the_chain_deadline_ends_the_drive(&chain_hung_local_info()).await;
+}
+
+/// An earlier chain deadline bounds a local attempt, not the later run
+/// deadline.
+#[tokio::test]
+async fn an_earlier_chain_deadline_bounds_a_local_attempt() {
+    assert_the_chain_deadline_ends_the_drive(&chain_first_local_info()).await;
+}
