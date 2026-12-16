@@ -681,16 +681,19 @@ fn the_write_ledger_section_states_the_ocsf_shape() {
 }
 
 /// Issue #3077: the SQLite guides name the switch, the export and the key
-/// destroy of the write ledger. The plugin guide says that the audit export
-/// options do nothing on SQLite yet. So no page implies a parity that the
-/// code does not have.
+/// destroy of the write ledger. They also state that the audit export runs
+/// on SQLite. No page says that the SQLite plugin ignores the audit export
+/// options, so no page hides a feature that the code has.
 #[test]
-fn the_sqlite_guides_name_the_write_ledger_and_the_audit_export_gap() {
+fn the_sqlite_guides_name_the_write_ledger_and_the_audit_export() {
     let backend = read_normalized(&repo_root().join("docs/sqlite-backend.md"));
     for needle in [
         "SqliteRuntime::set_write_ledger",
         "export_write_ledger_once",
         "destroy_write_ledger_key",
+        "HarvestBuilder::audit_export",
+        "HarvestPlugin::audit_export",
+        "The plugin runs the exporter",
     ] {
         assert!(
             contains_collapsed(&backend, needle),
@@ -703,9 +706,29 @@ fn the_sqlite_guides_name_the_write_ledger_and_the_audit_export_gap() {
         "docs/sqlite-plugin.md must name the write ledger switch"
     );
     assert!(
-        markers_near(&plugin, "audit_export_webhook", "2947"),
-        "docs/sqlite-plugin.md must say that the audit export options wait for #2947"
+        markers_near(&plugin, "HarvestPlugin::audit_export", "runs an exporter"),
+        "docs/sqlite-plugin.md must say that the plugin runs the audit exporter"
     );
+    assert!(
+        !markers_near(&plugin, "audit_export_", "2947"),
+        "docs/sqlite-plugin.md must not say that the audit export options wait"
+    );
+    let guide = read_normalized(&repo_root().join("docs/audit-export.md"));
+    for (name, doc) in [
+        ("docs/sqlite-backend.md", &backend),
+        ("docs/sqlite-plugin.md", &plugin),
+        ("docs/audit-export.md", &guide),
+    ] {
+        for stale in [
+            "ignores the `audit_export_*` options",
+            "runs on Postgres only until #2947",
+        ] {
+            assert!(
+                !contains_collapsed(doc, stale),
+                "{name} must not say `{stale}`: the audit export runs on SQLite"
+            );
+        }
+    }
 }
 
 /// One canonical field as the write ledger section describes it: a

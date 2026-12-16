@@ -1046,8 +1046,8 @@ same record, the same digests and the same chain. It streams through the
 machinery of the audit trail, as a second stream with its own cursor, its
 own dense seq and its own keyed chain. The audit stream does not change:
 its rows, its cursor, its seq and its chain bytes stay as they were. The
-audit stream itself runs on Postgres only until #2947. The SQLite plugin
-ignores the `audit_export_*` options.
+audit stream also runs on both backends. On SQLite the plugin exporter
+streams the audit rows of the control file as shard `0`.
 
 ### Turning it on
 
