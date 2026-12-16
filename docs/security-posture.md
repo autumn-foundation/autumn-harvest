@@ -1878,8 +1878,15 @@ a `JSONB` column has no row here. Each clear column has a reason.
 | `harvest_execution_summaries.migrated_from_shards` | Clear | Shard bookkeeping, not payload. |
 | `harvest_shard_migrations.staged_task` | Clear | A verbatim task-row snapshot during a shard move. It can hold an envelope that the sweep does not reach. Do not retire a key during a shard move. |
 
-The SQLite and Redis backends do not use the codec. The connector dead-letter
-table, `harvest_connector_dead_letters`, stores raw message bytes in clear.
+The SQLite backend encodes the payload fields of each event with the codec
+that `SqliteRuntime::set_payload_codecs` installs (issue #2945). Its
+rotation sweep moves the events and the entity snapshot column onto the
+active key. Its run columns still hold plain values, so the input, the
+output and the memo of a run are in clear in the Harvest file. Key
+activation and retirement through the key state table are not ported. See
+[`sqlite-plugin.md`](sqlite-plugin.md). The Redis backend does not use the
+codec. The connector dead-letter table, `harvest_connector_dead_letters`,
+stores raw message bytes in clear.
 
 ### LLM cost ledger (issue #1996)
 
@@ -1917,7 +1924,8 @@ them to the standby. The history archive does not hold them.
 
 The SQLite backend keeps the same columns in its own `harvest_llm_ledger`
 (issue #2275). There, `exec_id` names the run and `event_seq` names the
-completion event. That backend has no codec, so its whole file is in clear.
+completion event. The codec does not cover this table there either, so
+every ledger column is in clear.
 
 ### Key providers
 
