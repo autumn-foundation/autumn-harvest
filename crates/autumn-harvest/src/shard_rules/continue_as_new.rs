@@ -77,7 +77,7 @@ pub fn classify_cross_shard_continue_as_new(
 /// # Errors
 ///
 /// Returns the failure reason of the run when another run of `target`
-/// occupies the key: a live run, or a terminal run that still holds the key.
+/// holds the key. That run is live, or terminal.
 pub fn classify_successor_slot(
     target: &str,
     workflow_id: &str,
