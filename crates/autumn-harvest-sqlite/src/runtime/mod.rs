@@ -157,6 +157,8 @@ pub struct SqliteRuntime {
     /// The single-writer lock (issue #1834). It is released when the runtime
     /// drops.
     writer_lock: Option<WriterLock>,
+    /// The write fence of a fenced open. `None` for an unfenced open.
+    fence: Option<crate::fence::FenceState>,
     /// The history caps and the soft continue-as-new threshold (issue #2023).
     /// The defaults match the Postgres worker.
     history_policy: WorkflowHistoryPolicy,

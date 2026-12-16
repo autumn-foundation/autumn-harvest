@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use autumn_harvest::WorkflowHistoryPolicy;
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION;
@@ -59,6 +60,92 @@ impl SqliteRuntime {
         let conn = Connection::open(path.as_ref())?;
         let writer_lock = lock::acquire(&conn, path.as_ref())?;
         Self::from_connection(conn, writer_lock, Checkpointer::External)
+    }
+
+    /// As [`open`](Self::open), behind a write fence. See
+    /// [`fence`](crate::fence).
+    ///
+    /// The commit hook goes in before the first write, so the schema step,
+    /// the migration and the open reclaim pass through it. When the fence
+    /// names an epoch, the open refuses a file that records a newer one,
+    /// before any write. It then records its own epoch in the file. It
+    /// never lowers the recorded epoch.
+    ///
+    /// ```rust,ignore
+    /// let fence: Arc<dyn WriteFence> = Arc::new(MyLease::new(epoch));
+    /// let mut rt = SqliteRuntime::open_fenced(&path, fence)?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open). Returns
+    /// [`SqliteError::Fenced`](crate::SqliteError::Fenced) when the fence is
+    /// closed, or when the file records a newer epoch.
+    pub fn open_fenced(
+        path: impl AsRef<Path>,
+        fence: Arc<dyn crate::fence::WriteFence>,
+    ) -> SqliteResult<Self> {
+        Self::open_fenced_with(path.as_ref(), fence, Checkpointer::Sqlite)
+    }
+
+    /// As [`open_fenced`](Self::open_fenced), for a file that an external
+    /// replicator ships. See [`open_replicated`](Self::open_replicated).
+    ///
+    /// # Errors
+    ///
+    /// As [`open_fenced`](Self::open_fenced).
+    pub fn open_replicated_fenced(
+        path: impl AsRef<Path>,
+        fence: Arc<dyn crate::fence::WriteFence>,
+    ) -> SqliteResult<Self> {
+        Self::open_fenced_with(path.as_ref(), fence, Checkpointer::External)
+    }
+
+    fn open_fenced_with(
+        path: &Path,
+        fence: Arc<dyn crate::fence::WriteFence>,
+        checkpointer: Checkpointer,
+    ) -> SqliteResult<Self> {
+        let mut conn = Connection::open(path)?;
+        let writer_lock = lock::acquire(&conn, path)?;
+        // The checks before the runtime exists release the lock on a refusal.
+        let checked = crate::fence::install(&mut conn, fence).and_then(|state| {
+            if let Some(epoch) = state.epoch() {
+                let stamped = crate::fleet_epoch::read_on(&conn)?;
+                if stamped > epoch {
+                    return Err(crate::fence::newer_epoch(stamped, epoch));
+                }
+            }
+            Ok(state)
+        });
+        let state = match checked {
+            Ok(state) => state,
+            Err(error) => {
+                if let Some(lock) = &writer_lock {
+                    lock.release(&conn);
+                }
+                return Err(error);
+            }
+        };
+        let epoch = state.epoch();
+        let mut runtime = Self::from_connection(conn, writer_lock, checkpointer)?;
+        runtime.fence = Some(state);
+        if let Some(epoch) = epoch {
+            runtime.raise_fleet_epoch(epoch)?;
+        }
+        Ok(runtime)
+    }
+
+    /// Whether the write fence has refused a commit of this runtime.
+    ///
+    /// A refusal is final. The runtime then refuses each write with
+    /// [`SqliteError::Fenced`](crate::SqliteError::Fenced). Reads still
+    /// serve. An unfenced runtime is never fenced.
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        self.fence
+            .as_ref()
+            .is_some_and(crate::fence::FenceState::refused)
     }
 
     /// Calls `observe` after each statement that the connection of this
@@ -219,8 +306,9 @@ impl SqliteRuntime {
             log_policy: None,
             update_timeout: UPDATE_TIMEOUT,
             workflow_panic_strikes: HashMap::new(),
-            now_fn: std::sync::Arc::new(Timestamp::now),
+            now_fn: Arc::new(Timestamp::now),
             writer_lock,
+            fence: None,
             history_policy: WorkflowHistoryPolicy::default(),
             drive_blocked: HashSet::new(),
             query_timeout: DEFAULT_QUERY_TIMEOUT,

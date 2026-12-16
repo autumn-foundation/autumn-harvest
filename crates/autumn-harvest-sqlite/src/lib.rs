@@ -30,6 +30,10 @@
 //!   The lock dies with its process, so a crash leaves no stale lock. A read-only
 //!   inspector connection still works. Do not delete the lock file while a
 //!   runtime runs.
+//! - **A fleet file fences each commit.** [`SqliteRuntime::open_fenced`] puts
+//!   a commit hook in front of each write, migration included. A closed
+//!   [`fence::WriteFence`] rolls the commit back with [`SqliteError::Fenced`].
+//!   The first refusal is final, so a stale owner never commits again.
 //! - **`BEGIN IMMEDIATE` replaces `SELECT … FOR UPDATE SKIP LOCKED`.** A task
 //!   claim takes `SQLite`'s database-level write lock up front, selects the oldest
 //!   ready task, and flips it to `RUNNING`. Under the single-writer assumption
@@ -993,6 +997,7 @@ mod entity_state;
 mod erase;
 mod error;
 mod external_task;
+pub mod fence;
 pub mod fleet_epoch;
 mod fork;
 mod history_cache;

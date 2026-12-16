@@ -31,6 +31,7 @@ use autumn_web::reexports::axum;
 use tokio_util::sync::CancellationToken;
 
 use super::driver::{Driver, Registry, Retention};
+use super::fence::FleetWriteFence;
 use super::handle::Catalog;
 use super::handle::{HarvestSqlite, HarvestSqliteError};
 use super::replica::{IDENTITY_SUFFIX, Replicas, TARGET_SUFFIX};
@@ -128,6 +129,19 @@ pub fn scope_agent_stores(
 #[must_use]
 pub fn tenant_harvest_file(database: &Path) -> PathBuf {
     super::sibling_harvest_file(database)
+}
+
+/// The boot warning of a fleet whose slots have owners while its tenant
+/// Harvest files have no replica. `None` when the setup needs no warning.
+pub const fn ownership_warning(owned: bool, replicated: bool) -> Option<&'static str> {
+    if owned && !replicated {
+        return Some(
+            "fleet ownership is on, but the tenant Harvest files have no replica: a host that \
+             takes over a slot from another host starts from its own copy of each file, or from \
+             none",
+        );
+    }
+    None
 }
 
 /// One tenant in the registry. The number is the start generation.
@@ -449,7 +463,13 @@ impl HarvestFleet {
         loop {
             match self.state(&key) {
                 TenantState::Running(handle) => return Ok(handle.with_lease(lease)),
-                // The fleet opened it before the lifecycle saw it.
+                // The fleet opened it before the lifecycle saw it. A stale
+                // open of a lost slot gets no driver: the fleet closes it.
+                TenantState::Absent if !FleetWriteFence::of(&self.shared.fleet, &db).holds() => {
+                    return Err(super::fence::fenced(format!(
+                        "this host no longer holds the slot of {key} at the epoch of its open"
+                    )));
+                }
                 TenantState::Absent => self.start_blocking(db.clone()).await?,
                 TenantState::Starting if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -490,7 +510,6 @@ impl HarvestFleet {
         tokio::task::spawn_blocking(move || shared.start(&db))
             .await
             .map_err(|error| HarvestSqliteError::Tenant(error.to_string()))?
-            .map_err(HarvestSqliteError::Tenant)
     }
 }
 
@@ -513,9 +532,10 @@ impl Shared {
     ///
     /// # Errors
     ///
-    /// Returns a message when the file cannot open, or when the fleet closed
-    /// the tenant while its Harvest started.
-    fn start(self: &Arc<Self>, db: &FleetDatabase) -> Result<(), String> {
+    /// Returns [`HarvestSqliteError::Tenant`] when the file cannot open, or
+    /// when the fleet closed the tenant while its Harvest started. A closed
+    /// write fence gives [`SqliteError::Fenced`].
+    fn start(self: &Arc<Self>, db: &FleetDatabase) -> Result<(), HarvestSqliteError> {
         let key = db.key().clone();
         let generation = {
             let mut tenants = self.lock();
@@ -538,7 +558,9 @@ impl Shared {
         let mut tenants = self.lock();
         if !matches!(tenants.get(&key), Some(Slot::Starting(slot)) if *slot == generation) {
             // A close removed the slot. The fleet has stopped the driver.
-            return Err(format!("{key} closed while its Harvest started"));
+            return Err(HarvestSqliteError::Tenant(format!(
+                "{key} closed while its Harvest started"
+            )));
         }
         tenants.insert(key.clone(), Slot::Running(generation, handle));
         drop(tenants);
@@ -550,50 +572,63 @@ impl Shared {
         self: &Arc<Self>,
         db: &FleetDatabase,
         generation: u64,
-    ) -> Result<HarvestSqlite, String> {
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
         let key = db.key().clone();
         let path = tenant_harvest_file(db.path());
-        let tokio = tokio::runtime::Handle::try_current()
-            .map_err(|error| format!("no Tokio runtime to run the Harvest of {key}: {error}"))?;
+        let tokio = tokio::runtime::Handle::try_current().map_err(|error| {
+            HarvestSqliteError::Tenant(format!(
+                "no Tokio runtime to run the Harvest of {key}: {error}"
+            ))
+        })?;
         let registry = self
             .registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or_else(|| {
-                format!("the per-tenant Harvest has stopped, so {key} gets no driver")
+                HarvestSqliteError::Tenant(format!(
+                    "the per-tenant Harvest has stopped, so {key} gets no driver"
+                ))
             })?;
         let epoch = db.epoch().map(autumn_web::lock::FencingToken::get);
         if let Some(replicas) = &self.replicas {
-            replicas.prepare(&key, &path, db.path(), epoch)?;
+            replicas
+                .prepare(&key, &path, db.path(), epoch)
+                .map_err(HarvestSqliteError::Tenant)?;
         }
-        let mut runtime = Driver::open_with(&path, &registry, self.replicas.is_some())?;
+        // The fenced open records the epoch, with or without a replica.
+        let fence = Arc::new(FleetWriteFence::of(&self.fleet, db));
+        let mut runtime = Driver::open_fenced(
+            &path,
+            &registry,
+            self.replicas.is_some(),
+            Arc::clone(&fence) as Arc<dyn autumn_harvest_sqlite::fence::WriteFence>,
+        )?;
         let export = tenant_export(&mut runtime, &registry, &key);
-        if self.replicas.is_some()
-            && let Some(epoch) = epoch
-        {
-            runtime
-                .raise_fleet_epoch(epoch)
-                .map_err(|error| format!("cannot record the epoch of {key}: {error}"))?;
-        }
         // Each tenant file has its own retention status (issue #2471). The
         // control file sweeps the shared payload store for each tenant.
         let retention = Arc::new(Retention::for_tenant(&registry.retention));
         let reader = super::open_reader(&path, &registry);
         drop(registry);
-        let reader = reader?;
+        let reader = reader.map_err(HarvestSqliteError::Tenant)?;
         if let Some(replicas) = &self.replicas {
-            super::replica::record_database(&path, db.path())?;
+            super::replica::record_database(&path, db.path())
+                .map_err(HarvestSqliteError::Tenant)?;
             replicas.attach(&key, &path, epoch);
         }
         let stop = CancellationToken::new();
         let weak = Arc::downgrade(self);
         let exit_key = key.clone();
+        let exit_fence = Arc::clone(&fence);
         // The driver clears its own slot when it ends, so a dead driver
-        // never stays in the registry.
+        // never stays in the registry. A fenced driver also closes its
+        // tenant, so the next open runs under a held epoch.
         let on_exit = Box::new(move || {
             if let Some(shared) = weak.upgrade() {
                 shared.remove_generation(&exit_key, generation);
+                if exit_fence.tripped() {
+                    shared.close_fenced(exit_key);
+                }
             }
         });
         let _entered = tokio.enter();
@@ -619,10 +654,13 @@ impl Shared {
             if let Some(replicas) = &self.replicas {
                 replicas.close(&key);
             }
-            return Err(format!("{key} closed while its Harvest started"));
+            return Err(HarvestSqliteError::Tenant(format!(
+                "{key} closed while its Harvest started"
+            )));
         }
         let handle = HarvestSqlite::new(sender, reader, path, Arc::clone(&self.catalog), retention)
-            .for_tenant(key);
+            .for_tenant(key)
+            .fenced_by(fence);
         // The pump claims and applies through the driver. Its own token
         // lets the fleet stop it before the database closes (issue #3074).
         if let Some(export) = export {
@@ -631,6 +669,22 @@ impl Shared {
             db.register_worker(pump_stop, pump);
         }
         Ok(handle)
+    }
+
+    /// Close the tenant `key` of a fenced driver.
+    ///
+    /// The close runs on its own task. The fleet waits for the driver task
+    /// before it closes, and this runs as that task ends. A stale database
+    /// then never serves a new driver.
+    fn close_fenced(&self, key: FleetDbKey) {
+        let Ok(tokio) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let fleet = self.fleet.clone();
+        tokio.spawn(async move {
+            tracing::warn!(tenant = %key, "the write fence tripped: the tenant closes");
+            fleet.close(&key).await;
+        });
     }
 
     /// Remove the slot of `key` when it still has `generation`.
@@ -730,7 +784,7 @@ impl FleetLifecycle for TenantLifecycle {
             // After the release, the app still opens its tenants. They only
             // get no Harvest driver.
             Some(shared) if shared.released() => Ok(()),
-            Some(shared) => shared.start(db),
+            Some(shared) => shared.start(db).map_err(|error| error.to_string()),
             None => Ok(()),
         }
     }
@@ -884,6 +938,16 @@ mod tests {
         let error = harvest.open_for("acme").await.unwrap_err();
         assert!(error.to_string().contains("stopped"), "{error}");
         fleet.close_all().await;
+    }
+
+    /// Ownership with no replica warns, and changes nothing else.
+    #[test]
+    fn ownership_without_replicas_warns_at_boot() {
+        let warning = ownership_warning(true, false).expect("a warning");
+        assert!(warning.contains("replica"), "{warning}");
+        assert_eq!(ownership_warning(true, true), None);
+        assert_eq!(ownership_warning(false, false), None);
+        assert_eq!(ownership_warning(false, true), None);
     }
 
     #[test]

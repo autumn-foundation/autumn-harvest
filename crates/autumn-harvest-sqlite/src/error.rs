@@ -8,7 +8,7 @@ use autumn_harvest::{ExecutionId, ExternalActivityToken};
 pub enum SqliteError {
     /// A `rusqlite` / `SQLite`-level error.
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
 
     /// Another runtime holds the single-writer lock on this database file
     /// (issue #1834).
@@ -23,6 +23,18 @@ pub enum SqliteError {
     DatabaseLocked {
         /// The lock file next to the database.
         path: std::path::PathBuf,
+    },
+
+    /// The write fence of this file refused a commit, or a fenced open.
+    ///
+    /// Another host may own the slot of the file now. The commit rolled
+    /// back, so it changed nothing. A fenced runtime refuses each later
+    /// commit too. Open the file again under a held epoch. See
+    /// [`fence`](crate::fence).
+    #[error("the write fence refused the write: {detail}")]
+    Fenced {
+        /// Why the fence refused.
+        detail: String,
     },
 
     /// A file-system error on a path this backend manages, such as the
@@ -778,6 +790,17 @@ pub enum SqliteError {
     /// [`Stuck`](Self::Stuck).
     #[error("fleet driver made no progress within the iteration safety bound (runaway)")]
     Runaway,
+}
+
+impl From<rusqlite::Error> for SqliteError {
+    /// A commit that the write fence refused becomes [`Self::Fenced`]. Every
+    /// other error stays [`Self::Sqlite`].
+    fn from(error: rusqlite::Error) -> Self {
+        if crate::fence::is_refusal(&error) {
+            return crate::fence::refused();
+        }
+        Self::Sqlite(error)
+    }
 }
 
 impl From<autumn_harvest::fork_plan::WorkflowForkError> for SqliteError {

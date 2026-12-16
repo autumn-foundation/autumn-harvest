@@ -811,6 +811,40 @@ impl Driver {
         } else {
             SqliteRuntime::open(path)
         };
+        Self::prepare(path, registry, opened)
+    }
+
+    /// As [`open_with`](Self::open_with), behind the write fence of a fleet
+    /// tenant. The open records the epoch of the fence in the file.
+    ///
+    /// # Errors
+    ///
+    /// A closed fence, or a file that records a newer epoch, refuses the
+    /// open with [`SqliteError::Fenced`]. Any other refusal is
+    /// [`HarvestSqliteError::Tenant`](super::HarvestSqliteError::Tenant).
+    pub(crate) fn open_fenced(
+        path: &Path,
+        registry: &Registry,
+        replicated: bool,
+        fence: Arc<dyn autumn_harvest_sqlite::fence::WriteFence>,
+    ) -> Result<SqliteRuntime, super::HarvestSqliteError> {
+        let opened = if replicated {
+            SqliteRuntime::open_replicated_fenced(path, fence)
+        } else {
+            SqliteRuntime::open_fenced(path, fence)
+        };
+        if let Err(error @ SqliteError::Fenced { .. }) = opened {
+            return Err(super::HarvestSqliteError::Sqlite(error));
+        }
+        Self::prepare(path, registry, opened).map_err(super::HarvestSqliteError::Tenant)
+    }
+
+    /// Register every definition of `registry` on an opened runtime.
+    fn prepare(
+        path: &Path,
+        registry: &Registry,
+        opened: SqliteResult<SqliteRuntime>,
+    ) -> Result<SqliteRuntime, String> {
         let mut runtime = opened.map_err(|error| {
             format!(
                 "cannot open the Harvest SQLite database {}: {error}",
@@ -1037,6 +1071,9 @@ async fn drive_loop(
                 Ok(command) => {
                     touch(wake.as_deref_mut());
                     handle(runtime, command).await;
+                    if runtime.is_fenced() {
+                        return fenced_stop();
+                    }
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
             }
@@ -1053,6 +1090,9 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
+        if runtime.is_fenced() {
+            return fenced_stop();
+        }
         let failed = error.is_some();
         match error {
             None => last_error = None,
@@ -1098,11 +1138,25 @@ async fn drive_loop(
                 Some(command) => {
                     touch(wake.as_deref_mut());
                     handle(runtime, command).await;
+                    if runtime.is_fenced() {
+                        return fenced_stop();
+                    }
                 }
             },
             () = tokio::time::sleep(wait) => {}
         }
     }
+}
+
+/// The exit of a driver whose write fence refused a commit.
+///
+/// The driver never retries at the stale epoch. It returns, so the runtime
+/// and its warm history drop. The queued commands drop with the receiver,
+/// and each caller reads the tripped fence as `Fenced`. Only a new open
+/// under a held epoch drives the file again.
+fn fenced_stop() -> Option<oneshot::Sender<()>> {
+    tracing::warn!("the write fence refused a commit: the Harvest driver stops");
+    None
 }
 
 /// Run one batch of the codec re-encryption sweep, as the Postgres timeout
