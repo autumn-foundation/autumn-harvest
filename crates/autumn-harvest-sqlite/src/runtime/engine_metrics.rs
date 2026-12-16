@@ -12,6 +12,7 @@ use std::time::Duration;
 use autumn_harvest::ExecutionId;
 use autumn_harvest::canary::is_canary_workflow;
 use autumn_harvest::telemetry::{WorkflowStatus, emit_workflow_terminal};
+use autumn_harvest::timeout_rules::TimeoutKind;
 
 use crate::error::SqliteResult;
 use crate::store;
@@ -70,6 +71,25 @@ impl SqliteRuntime {
             self.metrics.record_workflow_started(workflow_name, QUEUE);
         }
         Ok(())
+    }
+
+    /// Record the timeout counter of a run that a deadline of `kind` ended.
+    ///
+    /// The seal of the timeout calls it once, after its commit. A chain
+    /// timeout records `harvest.workflow.chain_timeout`, and a run timeout
+    /// records `harvest.workflow.timeout`, as the Postgres scan does. Both
+    /// end the run `TimedOut`. A canary probe records neither counter.
+    pub(super) fn record_timeout(&self, workflow_name: &str, kind: TimeoutKind) {
+        if is_canary_workflow(workflow_name) {
+            return;
+        }
+        match kind {
+            TimeoutKind::Chain => {
+                self.metrics
+                    .record_workflow_chain_timeout(workflow_name, QUEUE);
+            }
+            TimeoutKind::Run => self.metrics.record_workflow_timeout(workflow_name, QUEUE),
+        }
     }
 
     /// Record the end of a run, when the cycle of an open run ends it.

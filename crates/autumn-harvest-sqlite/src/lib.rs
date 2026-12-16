@@ -628,10 +628,14 @@
 //!   `harvest.workflow.sla_breached` once for it. The flag ends no run and
 //!   appends no event.
 //!
-//! One field is a gap, because Postgres honors it. This backend stores the
-//! chain deadline of `chain_execution_timeout` and carries it as Postgres
-//! does. It does not yet end a run past that deadline, so a continue-as-new
-//! chain runs with no enforced chain cap.
+//! - **`chain_execution_timeout`.** A start stores the chain cap and a chain
+//!   deadline from its start. A retry and a continue-as-new carry the
+//!   deadline verbatim, so a loop of continue-as-new cannot escape it. A
+//!   drive at or past the chain deadline ends the run `TIMED_OUT` with the
+//!   error `timeout: WorkflowChain for <name>`. When both deadlines have
+//!   passed, the chain wins, as in the Postgres scan. A chain timeout
+//!   records `harvest.workflow.chain_timeout`, and a run timeout records
+//!   `harvest.workflow.timeout`.
 //!
 //! `SqliteRuntime::set_run_ceilings` sets the two fleet ceilings of
 //! `HarvestBuilder`. The execution ceiling caps the run timeout of a start.

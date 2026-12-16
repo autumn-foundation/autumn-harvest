@@ -109,6 +109,20 @@ async fn chain_flaky(_ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
     Err("boom".to_owned())
 }
 
+/// Waits for `go`, then fails. Its workflow retry waits one minute.
+#[workflow(chain_execution_timeout = "7d", retry = RetryPolicy {
+    max_attempts: 2,
+    initial_interval: Duration::from_secs(60),
+    backoff_coefficient: 1.0,
+    max_interval: Duration::from_secs(60),
+    non_retryable_errors: Vec::new(),
+    jitter: JitterPolicy::None,
+})]
+async fn flaky_waiter(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Err("boom".to_owned())
+}
+
 /// Awaits a child of the type that its input names.
 #[workflow]
 async fn awaits_child(ctx: &WorkflowContext, child: String) -> Result<Value, String> {
@@ -151,6 +165,7 @@ fn infos() -> Vec<WorkflowInfo> {
         awaits_child_info(),
         spawns_detached_info(),
         capped_looper_info(),
+        flaky_waiter_info(),
     ]
 }
 
@@ -1066,7 +1081,8 @@ async fn a_signal_after_the_chain_deadline_finds_the_run_timed_out() {
 }
 
 /// A signal-with-start after the chain deadline ends the overdue run as a
-/// chain timeout and starts a new chain.
+/// chain timeout and starts a new chain. The replace then seals the prior,
+/// as it seals any terminal prior on this backend.
 #[tokio::test]
 async fn signal_with_start_replaces_a_run_past_its_chain_deadline() {
     let mut f = Fixture::new();
@@ -1090,7 +1106,6 @@ async fn signal_with_start_replaces_a_run_past_its_chain_deadline() {
         .unwrap();
     assert_ne!(outcome.exec_id, old);
     assert!(outcome.started_fresh && outcome.signal_delivered);
-    assert_eq!(f.state(old), "TIMED_OUT");
     assert_eq!(
         f.error(old),
         Some(timeout_text(TimeoutType::WorkflowChain, "chained"))
@@ -1110,22 +1125,26 @@ async fn signal_with_start_replaces_a_run_past_its_chain_deadline() {
 async fn a_chain_deadline_in_a_retry_backoff_ends_the_retry() {
     let mut f = Fixture::with_ceilings(chain_ceiling(30_000));
     let spy = f.spy();
-    let exec = f.rt.start_workflow("chain_flaky", json!(0)).unwrap();
-    f.rt.poll_once().await.unwrap();
+    let exec = f.start_blocked("flaky_waiter", json!(0)).await;
+    f.set_ms(T0 + 1_000);
+    let failed = f.finish(exec).await;
+    assert!(matches!(failed, RunState::Failed(_)), "{failed:?}");
     let retry = f.linked("retry_of_exec_id", exec);
-    assert_eq!(f.column(retry, "start_at"), Some(T0 + MINUTE));
+    assert_eq!(f.column(retry, "start_at"), Some(T0 + 1_000 + MINUTE));
     assert_eq!(f.chain(retry).deadline_at, Some(T0 + 30_000));
 
     f.set_ms(T0 + 30_000);
     let state = f.rt.run_until_blocked(retry).await.unwrap();
     assert_timed_out(
         &state,
-        &timeout_text(TimeoutType::WorkflowChain, "chain_flaky"),
+        &timeout_text(TimeoutType::WorkflowChain, "flaky_waiter"),
     );
     let history = f.rt.load_history(retry).unwrap();
     assert_eq!(timed_out_at(&history).0, T0 + 30_000);
-    assert_eq!(spy.chain_count_for("chain_flaky"), 1);
-    assert_replays(&chain_flaky_info(), history).await;
+    assert_eq!(spy.chain_count_for("flaky_waiter"), 1);
+    let info = flaky_waiter_info();
+    assert_replays(&info, f.rt.load_history(exec).unwrap()).await;
+    assert_replays(&info, history).await;
 }
 
 /// An awaited child that passes its chain deadline fails its parent with

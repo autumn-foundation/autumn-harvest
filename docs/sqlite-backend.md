@@ -196,8 +196,9 @@ rt.register_activity(&reserve_inventory_info());
 ```
 
 - **`register_workflow(&WorkflowInfo)`** honors each field that changes
-  execution or admission: `execution_timeout` and the workflow-level
-  `retry_policy` (issue #2029), `sla`, and the admission options. See
+  execution or admission: `execution_timeout`, `chain_execution_timeout`
+  and the workflow-level `retry_policy` (issue #2029), `sla`, and the
+  admission options. See
   [Workflow admission options](#workflow-admission-options).
 - **`register_activity(&ActivityInfo)`** is the default. It runs the
   `#[activity]` body with an `ActivityContext`. It honors the
@@ -754,7 +755,22 @@ applies both ceilings again. An awaited child keeps the run timeout of its
 type, and the chain ceiling caps its chain cap but is no default. A
 detached child gets no run timeout and no chain cap. A pause does not move
 the chain deadline. A deadline past the timestamp range is stored as no
-deadline. No run ends at its chain deadline yet.
+deadline.
+
+**The chain timeout.** A drive at or past the chain deadline ends the run
+`TIMED_OUT` with the error `timeout: WorkflowChain for <name>`. The event is
+`WorkflowExecutionTimedOut` with the chain deadline, as on Postgres. Each
+place that checks the run deadline checks the chain deadline too: the start
+of a cycle, the end of a body, and each signal, update, cancel and start
+that meets an overdue run. When both deadlines have passed, the chain wins,
+as in the Postgres scan. A chain deadline that passes in a retry backoff
+ends the retry at once. The wake read reports the chain deadline, so a
+closed fleet tenant opens at it. A run past its chain deadline leaves the
+active run count of its schedule. A chain timeout records
+`harvest.workflow.chain_timeout`, and a run timeout records
+`harvest.workflow.timeout`, with the `default` queue. The chain deadline
+does not bound an activity or `ctx.deadline()`, as on Postgres. A paused
+run does not time out, and a resume does not move the chain deadline.
 
 **The pause ceiling.** A pause longer than
 `max_workflow_pause_duration` resumes itself with the actor
@@ -2712,8 +2728,7 @@ implementation does not ship. The silent gaps follow the list.
   files have no replica.
 
 The silent gaps have issues too. An activity's `default_queue` routing
-(#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is
-stored and carried, but no run ends at its deadline yet. Two retry rules differ as well. Postgres retries
+(#2948) is accepted and ignored. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the
 base delay. `GET /admin/preflight` runs

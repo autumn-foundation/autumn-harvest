@@ -1235,10 +1235,10 @@ pub fn load_buffered(conn: &Connection, workflow_name: &str) -> SqliteResult<Opt
 /// successor keeps the schedule name, so it counts. A `PAUSED` run counts
 /// too, as on Postgres.
 ///
-/// A `RUNNING` run past its deadline or with a pending cancel does not
-/// count. Its next drive ends it, and Postgres has already ended it. A
-/// paused run never times out, and a pause refuses a pending cancel, so a
-/// paused run always counts.
+/// A `RUNNING` run past its deadline or its chain deadline, or with a
+/// pending cancel, does not count. Its next drive ends it, and Postgres has
+/// already ended it. A paused run never times out, and a pause refuses a
+/// pending cancel, so a paused run always counts.
 ///
 /// A start that the throttle holds counts too, as on Postgres. It is a run
 /// that has not started yet. Without it, each slot of a fast schedule adds
@@ -1258,7 +1258,8 @@ pub fn active_runs(conn: &Connection, workflow_name: &str, now: i64) -> SqliteRe
 const ACTIVE_RUNS_SQL: &str = "SELECT (SELECT COUNT(*) FROM harvest_executions \
       WHERE (workflow_name = ?1 OR schedule_name = ?1) \
         AND state IN ('RUNNING', 'PAUSED') AND cancel_reason IS NULL \
-        AND (state = 'PAUSED' OR deadline_at IS NULL OR deadline_at > ?2)) \
+        AND (state = 'PAUSED' OR ((deadline_at IS NULL OR deadline_at > ?2) \
+          AND (chain_deadline_at IS NULL OR chain_deadline_at > ?2)))) \
     + (SELECT COUNT(*) FROM harvest_start_throttle \
       WHERE workflow_name = ?1 AND (expires_at IS NULL OR expires_at > ?2))";
 

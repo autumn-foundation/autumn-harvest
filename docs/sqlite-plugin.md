@@ -602,8 +602,8 @@ flowchart LR
   and `max_workflow_chain_timeout` of its builder to each file, as the
   Postgres plugin passes them to its worker. `HarvestPlugin` has no setter
   for them on either backend, so both stay unset. The build refuses a
-  workflow duration past the Postgres range, as `try_build` does. Each run
-  stores its chain deadline, but no run ends at it yet.
+  workflow duration past the Postgres range, as `try_build` does. A run
+  ends `TIMED_OUT` at its chain deadline, as on Postgres.
 
 ## App state in activities
 
