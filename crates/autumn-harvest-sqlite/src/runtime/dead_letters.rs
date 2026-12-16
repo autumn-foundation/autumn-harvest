@@ -21,17 +21,18 @@ use std::collections::HashSet;
 
 use autumn_harvest::WorkflowEvent;
 use autumn_harvest::dlq_model::{
-    BulkDlqFailure, BulkDlqFilter, BulkDlqResult, DlqAggregateParams, DlqAggregatePartial,
-    DlqGroupDimension, RedriveFilter, RedriveOutcome, RedriveResult, group_dead_letter_rows,
-    redrive_schedule, redrive_spread_window,
+    BulkDlqFailure, BulkDlqResult, DlqAggregateParams, DlqAggregatePartial, DlqGroupDimension,
+    RedriveFilter, RedriveOutcome, RedriveResult, group_dead_letter_rows, redrive_schedule,
+    redrive_spread_window,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::ExecutionId;
-use crate::dead_letter::{self as stored, DeadLetter, ReopenWindows};
+use crate::dead_letter::{self as stored, DeadLetter, DeadLetterSelection, ReopenWindows};
 use crate::error::{SqliteError, SqliteResult};
 use crate::store;
+use crate::visibility::SqliteReader;
 
 use super::SqliteRuntime;
 
@@ -75,20 +76,7 @@ impl SqliteRuntime {
         &self,
         params: &DlqAggregateParams,
     ) -> SqliteResult<DlqAggregatePartial> {
-        let (total, rows) = stored::aggregate_rows(&self.conn, params)?;
-        let filtered_total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
-        let names = if params.group_by.contains(&DlqGroupDimension::WorkflowName) {
-            let execs: Vec<Uuid> = rows.iter().filter_map(|row| row.1).collect();
-            stored::workflow_names(&self.conn, &execs)?
-        } else {
-            std::collections::HashMap::new()
-        };
-        let groups = group_dead_letter_rows(rows, params, &names);
-        Ok(DlqAggregatePartial {
-            total,
-            filtered_total,
-            groups: groups.into_values().collect(),
-        })
+        aggregate(&self.conn, params)
     }
 
     /// Replay the dead letter `id`, as the Postgres `replay_dead_letter`
@@ -155,20 +143,21 @@ impl SqliteRuntime {
         Ok(result)
     }
 
-    /// The number of rows that match `filter`, before its limit.
+    /// The number of rows that `selection` matches, before its limit.
     ///
     /// # Errors
     ///
     /// Returns a persistence error.
-    pub fn count_bulk_filter_matches(&self, filter: &BulkDlqFilter) -> SqliteResult<i64> {
-        Ok(i64::try_from(self.bulk_matches(filter)?.0).unwrap_or(i64::MAX))
+    pub fn count_bulk_filter_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<i64> {
+        Ok(i64::try_from(self.bulk_matches(selection)?.0).unwrap_or(i64::MAX))
     }
 
-    /// The match count of `filter` and the ids of its rows, oldest first, up
-    /// to its limit. A cause dimension filters before the limit, as on
-    /// Postgres.
-    fn bulk_matches(&self, filter: &BulkDlqFilter) -> SqliteResult<(usize, Vec<Uuid>)> {
-        let rows: Vec<Uuid> = stored::bulk_candidates(&self.conn, filter)?
+    /// The match count of `selection` and the ids of its rows, oldest
+    /// first, up to its limit. A cause dimension filters before the limit,
+    /// as on Postgres.
+    fn bulk_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<(usize, Vec<Uuid>)> {
+        let filter = &selection.filter;
+        let rows: Vec<Uuid> = stored::bulk_candidates(&self.conn, selection)?
             .into_iter()
             .filter(|(_, error)| filter.cause_matches(error))
             .map(|(id, _)| id)
@@ -178,7 +167,7 @@ impl SqliteRuntime {
         Ok((matched, rows.into_iter().take(limit).collect()))
     }
 
-    /// Replay the dead letters that match `filter`, as the Postgres
+    /// Replay the dead letters that `selection` matches, as the Postgres
     /// `bulk_replay_dead_letters` does. A dry run writes nothing.
     ///
     /// # Errors
@@ -187,10 +176,10 @@ impl SqliteRuntime {
     /// goes into the result.
     pub fn bulk_replay_dead_letters(
         &mut self,
-        filter: &BulkDlqFilter,
+        selection: &DeadLetterSelection,
     ) -> SqliteResult<BulkDlqResult> {
-        let (matched, ids) = self.bulk_matches(filter)?;
-        if filter.dry_run {
+        let (matched, ids) = self.bulk_matches(selection)?;
+        if selection.filter.dry_run {
             return Ok(dry_run_result(matched, &ids));
         }
         let mut result = self.replay_dead_letter_batch(&ids)?;
@@ -208,7 +197,7 @@ impl SqliteRuntime {
         stored::delete_many(&self.conn, ids)
     }
 
-    /// Delete the dead letters that match `filter`, as the Postgres
+    /// Delete the dead letters that `selection` matches, as the Postgres
     /// `bulk_discard_dead_letters` does. A dry run deletes nothing.
     ///
     /// A failed delete is not an error. It goes into the failures, one for
@@ -219,10 +208,10 @@ impl SqliteRuntime {
     /// Returns a persistence error when the selection fails.
     pub fn bulk_discard_dead_letters(
         &mut self,
-        filter: &BulkDlqFilter,
+        selection: &DeadLetterSelection,
     ) -> SqliteResult<BulkDlqResult> {
-        let (matched, ids) = self.bulk_matches(filter)?;
-        if filter.dry_run {
+        let (matched, ids) = self.bulk_matches(selection)?;
+        if selection.filter.dry_run {
             return Ok(dry_run_result(matched, &ids));
         }
         Ok(match self.discard_dead_letters_batch(&ids) {
@@ -424,6 +413,66 @@ impl SqliteRuntime {
         result.failed = result.failures.len();
         Ok(result)
     }
+}
+
+impl SqliteReader {
+    /// The dead letters, newest first, as
+    /// [`SqliteRuntime::list_dead_letters`] reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn list_dead_letters(
+        &self,
+        limit: i64,
+        owner: Option<&str>,
+    ) -> SqliteResult<Vec<DeadLetter>> {
+        stored::list(&self.conn, limit, owner)
+    }
+
+    /// The number of dead letters in this file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn dead_letter_count(&self) -> SqliteResult<i64> {
+        stored::count(&self.conn)
+    }
+
+    /// The aggregate of the dead letters of this file, as
+    /// [`SqliteRuntime::aggregate_dead_letters`] computes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn aggregate_dead_letters(
+        &self,
+        params: &DlqAggregateParams,
+    ) -> SqliteResult<DlqAggregatePartial> {
+        aggregate(&self.conn, params)
+    }
+}
+
+/// The aggregate of the dead letters on `conn`, as the Postgres
+/// `aggregate_dead_letters` computes it for one shard.
+fn aggregate(
+    conn: &rusqlite::Connection,
+    params: &DlqAggregateParams,
+) -> SqliteResult<DlqAggregatePartial> {
+    let (total, rows) = stored::aggregate_rows(conn, params)?;
+    let filtered_total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+    let names = if params.group_by.contains(&DlqGroupDimension::WorkflowName) {
+        let execs: Vec<Uuid> = rows.iter().filter_map(|row| row.1).collect();
+        stored::workflow_names(conn, &execs)?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let groups = group_dead_letter_rows(rows, params, &names);
+    Ok(DlqAggregatePartial {
+        total,
+        filtered_total,
+        groups: groups.into_values().collect(),
+    })
 }
 
 /// The run of the dead letter `row`.

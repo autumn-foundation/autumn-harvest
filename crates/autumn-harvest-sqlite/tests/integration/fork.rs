@@ -410,23 +410,9 @@ async fn recorded_fork_refusal_completes_a_deferred_cancel() {
 
     assert_eq!(calls.lookups(), 0, "the refused local activity never runs");
     assert_eq!(error_of(&path, forked), "operator abort");
-    // The refused cycle stores none of its commands, as on Postgres. So a
-    // strict replay finds the dropped local activity at the cancel event.
-    // The replayer hides the tail of a failed run only, not of a cancelled
-    // run.
-    let report = WorkflowReplayer::new()
-        .register_fn("fork_pay_wf", fork_pay_wf_info().handler)
-        .replay_from_events(rt.load_history(forked).unwrap())
-        .await;
-    assert!(
-        matches!(
-            &report.status,
-            ReplayStatus::NonDeterminismDetected { expected, actual, .. }
-                if expected == "LocalActivityScheduled(fork_lookup)"
-                    && actual == "WorkflowCancelled"
-        ),
-        "{report}"
-    );
+    // The refused cycle stores none of its commands, as on Postgres. The
+    // cancel seals the run at the refused command, so the replay stops there.
+    assert_replays(rt.load_history(forked).unwrap()).await;
 }
 
 /// Mirrors `override_replaces_a_recorded_result`.
@@ -1008,4 +994,98 @@ async fn retention_moves_past_more_pinned_sources_than_one_call_reads() {
         assert!(calls < 3, "the pass ends past the pinned runs");
         cursor = report.next_cursor;
     }
+}
+
+/// Moves the close time of `exec` three hours back, so a purge with a
+/// one-hour window counted from now takes it.
+fn age(path: &std::path::Path, exec: ExecutionId) {
+    execute(
+        path,
+        "UPDATE harvest_executions SET closed_at = closed_at - 10800000000 \
+         WHERE exec_id = ?1",
+        exec,
+    );
+}
+
+/// Seals `exec` `FAILED` now and stores one dead letter of `task_type` for
+/// it, as a quarantine does.
+fn dead_letter_the_fork(path: &std::path::Path, exec: ExecutionId, task_type: &str) {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let now = Timestamp::now().as_microsecond();
+    raw.execute(
+        "UPDATE harvest_executions SET state = 'FAILED', closed_at = ?2 WHERE exec_id = ?1",
+        rusqlite::params![exec.to_string(), now],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+            quota_key) \
+         VALUES (?1, ?2, 'default', ?3, ?4, NULL, '{}', 'poison', 3, ?5, NULL, NULL, \
+                 'fork_pay_wf', NULL)",
+        rusqlite::params![
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            task_type,
+            exec.to_string(),
+            now,
+        ],
+    )
+    .unwrap();
+}
+
+/// Purges each run closed over one hour ago.
+fn purge_aged(rt: &mut SqliteRuntime) -> u64 {
+    rt.purge_terminal_as_of(Timestamp::now(), std::time::Duration::from_secs(3600))
+        .unwrap()
+}
+
+/// Mirrors `retention_keeps_the_source_of_a_dead_lettered_recorded_fork`.
+///
+/// A dead-lettered recorded fork is `FAILED`, but a redrive can reopen it.
+/// So it keeps its source until the dead letter goes.
+#[tokio::test]
+async fn retention_keeps_the_source_of_a_dead_lettered_recorded_fork() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "dlq", "amount": 1 })).await;
+    let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
+    age(&path, source);
+    dead_letter_the_fork(&path, forked, "workflow");
+
+    assert_eq!(purge_aged(&mut rt), 0, "a redrive can reopen the fork");
+    assert!(column(&path, source, "state").is_some());
+
+    execute(
+        &path,
+        "DELETE FROM harvest_dead_letters WHERE exec_id = ?1",
+        forked,
+    );
+    assert_eq!(purge_aged(&mut rt), 1, "nothing can reopen the fork");
+    assert!(matches!(
+        rt.describe(source),
+        Err(SqliteError::ExecutionNotFound(_))
+    ));
+    assert_eq!(column(&path, forked, "state").as_deref(), Some("FAILED"));
+}
+
+/// Mirrors `retention_ignores_a_callback_dead_letter_of_a_fork`.
+///
+/// A callback dead letter redrives only a delivery, so it never reopens the
+/// fork. The pin matches its type in any case, as a redrive does.
+#[tokio::test]
+async fn retention_ignores_a_callback_dead_letter_of_a_fork() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "dlq-cb", "amount": 1 })).await;
+    let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
+    age(&path, source);
+    dead_letter_the_fork(&path, forked, "callback");
+
+    assert_eq!(purge_aged(&mut rt), 1, "a delivery cannot reopen the fork");
+    assert!(matches!(
+        rt.describe(source),
+        Err(SqliteError::ExecutionNotFound(_))
+    ));
 }

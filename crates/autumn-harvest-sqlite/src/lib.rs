@@ -542,7 +542,8 @@
 //! [`SqliteRuntime::replay_dead_letter`], the discard methods and
 //! [`SqliteRuntime::redrive_dead_letter`] act on them, as the Postgres
 //! routes do. A redrive appends `WorkflowRedriven` and reopens the
-//! `FAILED` run.
+//! `FAILED` run. [`SqliteReader`] reads the list, the count and the
+//! aggregate, so the plugin routes read the file off the driver.
 //!
 //! ## Timers, mutex, local activities, timeout and retry (issue #2029)
 //!
@@ -1049,7 +1050,7 @@ pub use crate::auth::{
     StoredToken, insert_audit_row,
 };
 pub use crate::calendar::{CalendarDetail, CalendarRow};
-pub use crate::dead_letter::DeadLetter;
+pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{

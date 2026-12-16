@@ -454,6 +454,103 @@ async fn tenant_read_routes_and_vantage_read_only_the_tenant_file() {
     fx.fleet.close_all().await;
 }
 
+/// Store one dead letter of the run `exec` in the Harvest file `file`.
+/// Return its id.
+fn dead_letter(file: &Path, exec: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+                input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+                quota_key) \
+             VALUES (?1, ?2, 'default', 'workflow', ?3, NULL, '{}', 'boom', 1, 0, \
+                     NULL, NULL, 'tenant_flow', NULL)",
+            rusqlite::params![id, uuid::Uuid::new_v4().to_string(), exec],
+        )
+        .unwrap();
+    id
+}
+
+/// The ids of the dead letters that `path` lists.
+async fn dead_letter_ids(client: &TestClient, path: &str) -> Vec<String> {
+    let response = client.get(path).send().await;
+    response.assert_ok();
+    let body: Value = response.json();
+    body.as_array()
+        .expect("a plain array")
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The dead-letter routes of a tenant read and change only the file of the
+/// tenant. The control routes read the control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dead_letter_routes_serve_each_tenant_file() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let acme = start(&fx.client, "acme", true).await;
+    let bee = start(&fx.client, "bee", true).await;
+    let acme_row = dead_letter(&harvest_file(&fx.fleet, "acme"), &acme);
+    let bee_row = dead_letter(&harvest_file(&fx.fleet, "bee"), &bee);
+
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/acme/dead-letters").await,
+        std::slice::from_ref(&acme_row)
+    );
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/bee/dead-letters").await,
+        std::slice::from_ref(&bee_row)
+    );
+    assert!(
+        dead_letter_ids(&fx.client, "/harvest/dead-letters")
+            .await
+            .is_empty(),
+        "the control file holds no tenant row"
+    );
+    let aggregate: Value = fx
+        .client
+        .get("/harvest/tenants/acme/dead-letters/aggregate?group_by=workflow_name")
+        .send()
+        .await
+        .json();
+    assert_eq!(aggregate["total"], 1, "{aggregate}");
+
+    let other = fx
+        .client
+        .post("/harvest/tenants/bee/dead-letters/discard")
+        .json(&json!({ "dead_letter_id": acme_row }))
+        .send()
+        .await;
+    other.assert_ok();
+    assert_eq!(other.json::<Value>()["matched"], 0, "bee cannot see acme");
+    fx.client
+        .post(&format!(
+            "/harvest/tenants/bee/dead-letters/{acme_row}/replay"
+        ))
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .post(&format!(
+            "/harvest/tenants/acme/dead-letters/{acme_row}/replay"
+        ))
+        .send()
+        .await
+        .assert_status(202);
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/acme/dead-letters").await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/bee/dead-letters").await,
+        [bee_row]
+    );
+    fx.fleet.close_all().await;
+}
+
 /// The circuit and rate-limit routes serve each tenant from its own file. A
 /// baseline set on one tenant is absent from the list of another.
 #[tokio::test(flavor = "multi_thread")]

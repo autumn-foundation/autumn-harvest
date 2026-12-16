@@ -56,6 +56,14 @@ Before this, any failed-run fixture reported a divergence at its terminal event,
 which is why teams allowlisted or dropped them from the gate. They can be kept
 now: a failed run's history is exactly where a post-mortem needs replay to work.
 
+A run cancelled while its body waits gets a narrower rule. A cancel seals the
+run while the body waits on a signal, a timer or an activity, and records no
+event for the wait. So the history ends with `WorkflowCancelled` after the last
+command. The gate checks every event before the seal positionally. A park at
+the seal is `ReplaySucceeded`. A park before the seal and a divergence before
+it still fail the gate. No event follows the seal, so the gate has nothing to
+compare a command at the seal against, as at the tail of a failed run.
+
 The same failing cycle also records the awaited work it dispatched and then
 abandoned by failing before it could suspend — each dispatched child workflow and
 activity appears as its `ChildWorkflowStarted`/`ActivityScheduled` followed by a

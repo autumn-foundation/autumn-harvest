@@ -20,6 +20,6 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/retention.md"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_events", "harvest_executions"]
+tables = ["harvest_dead_letters", "harvest_events", "harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/retention.md"

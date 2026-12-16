@@ -40,6 +40,7 @@ mod batch;
 mod calendars;
 mod circuits;
 pub(crate) mod dags;
+mod dead_letters;
 mod decode;
 mod driver;
 mod fleet;

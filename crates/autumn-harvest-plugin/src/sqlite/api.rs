@@ -319,6 +319,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::dags::routes(flags))
         .merge(super::pause::routes(flags))
         .merge(super::triage::routes(flags))
+        .merge(super::dead_letters::routes(flags))
         .merge(super::activities::routes(flags))
         .merge(super::reset::routes())
         .merge(super::fork_rerun::routes(flags))

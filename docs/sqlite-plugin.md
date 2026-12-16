@@ -779,6 +779,10 @@ stores, so it can be a subset of the Postgres body.
 | `PATCH /dags/{dag_name}` | `paused`, the override fields, `clear_override`, `reason`. Each outcome adds one audit row |
 | `PATCH /workflows/{id}/triage` | admin only. `owner`, `severity`, `note`. It appends no event. Each call adds one audit row |
 | `POST /workflows/{id}/legal-hold`, `/legal-hold/release` | admin only. `reason`, `hold_until` on a set. Retention keeps a held run |
+| `GET /dead-letters`, `GET /dead-letters/aggregate` | admin only. See [Dead-letter routes](#dead-letter-routes) |
+| `POST /dead-letters/replay`, `/dead-letters/discard` | admin only. A JSON body or a Vantage form. `dry_run` previews |
+| `POST /dead-letters/{id}/replay` | admin only. Each call adds one audit row |
+| `POST /dlq/redrive` | admin only. `dry_run` previews. A real redrive adds one audit row |
 
 `GET /workflows/{id}/result` follows the Postgres polling contract. A run
 that is not terminal answers `204` with `Retry-After: 1`. A terminal run
@@ -828,10 +832,11 @@ steps. One file is one shard, so each body names shard `0`.
   run default or activity default override, so those lists are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
   `shard_availability`, `writer_lock`, `worker_coverage`,
-  `admin_auth_boundary` and `scanner_liveness`. The checks that read the
-  file share the Postgres budget. The Postgres checks of the catalog, the
-  schedules, the dead letters, the retention visibility and the history
-  ceiling do not run here yet.
+  `dlq_read_access`, `admin_auth_boundary` and `scanner_liveness`. The
+  checks that read the file share the Postgres budget. `dlq_read_access`
+  reads the dead-letter table and reports its row count, as on Postgres.
+  The Postgres checks of the catalog, the schedules, the retention
+  visibility and the history ceiling do not run here yet.
 - `GET /admin/usage` counts the starts, the terminal events and the agent
   cost ledger rows of each group, as on Postgres. The worker records an
   `ActivityStarted` for each attempt that it runs, so the activity metrics
@@ -1073,6 +1078,39 @@ each hold answer reads `status: "complete"` and names shard `0`.
 
 The rules of each hold are in
 [the backend guide](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
+
+### Dead-letter routes
+
+The dead-letter routes keep the Postgres paths, gates, bodies, status
+codes and audit rows. They parse each request with the Postgres parsers,
+and the shared `dlq_model` code filters, groups and caps the rows. The
+runtime methods are in
+[the backend guide](sqlite-backend.md#dead-letters).
+
+- `GET /dead-letters` lists the rows, newest first, as a plain array.
+  `limit` is 50 by default and at most 200. `owner` keeps the rows of one
+  triage owner. Each row has the `runbook_url` of its workflow type.
+- `GET /dead-letters/aggregate` takes the Postgres query keys, and
+  answers `status: "complete"` with no unavailable shard.
+- `POST /dead-letters/replay` and `/discard` take the Postgres filter,
+  `dead_letter_id`, `task_type` and `shard_id`. An empty selection is a
+  `400` with a failed audit row. A dry run writes no audit row. A form
+  post redirects with a flash, and its audit row has the `ui` source.
+- `POST /dead-letters/{id}/replay` answers `202`. A malformed id is a
+  `400`, an unknown id a `404`, and a run that is not running a `409`.
+- `POST /dlq/redrive` reopens each `FAILED` run of the matched rows.
+
+A route reads and changes the file of its request: the control file, or
+the file of the tenant on `/tenants/{tenant}`. One file is shard `0`, so
+a `shard_id` of another shard selects no row. Read the dead letters of
+each tenant through its own tenant route.
+
+A run here has no task row, and the drive pass drives each running run.
+So a replay deletes the row and enqueues nothing. The single replay
+answers the run id as `task_id`, and a bulk replay ignores
+`spread_secs`. A row whose run is gone is a `404` here. A list row reads
+its runbook from the registered workflow type, which is the value that
+Postgres copies at the start.
 
 ### Admission views
 
@@ -1343,7 +1381,10 @@ route serves it under `{path}/tenants/{key}/ui`:
 
 The pages link only to SQLite pages. The Postgres pages for DAGs, workers,
 schedules and dead letters read the Postgres shape of those tables, so they
-stay off until #2949. The pages hold no form that writes.
+stay off until #2949. The pages hold no form that writes. The dead-letter
+JSON routes serve here, so a script or a CLI can triage the dead letters.
+A form post to the bulk routes redirects to `ui/dead-letters`, as on
+Postgres, and that page is one of those that stay off.
 
 ### Where the contract differs
 

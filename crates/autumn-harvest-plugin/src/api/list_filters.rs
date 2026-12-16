@@ -507,7 +507,7 @@ pub struct WorkflowChildResponse {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct DeadLetterListQuery {
-    pub(super) limit: Option<i64>,
-    pub(super) owner: Option<String>,
+pub struct DeadLetterListQuery {
+    pub limit: Option<i64>,
+    pub owner: Option<String>,
 }

@@ -1273,6 +1273,7 @@ impl WorkflowReplayer {
         let total_events = events.len();
         // Issue #952: computed before `events` is moved into the runner.
         let failing_tail = history_ends_in_terminal_failure(&events);
+        let cancel_seal = crate::replay::HistoryMatcher::cancel_seal_start(&events).is_some();
         let input = extract_input(&events);
 
         let headers = snapshot
@@ -1351,7 +1352,14 @@ impl WorkflowReplayer {
             )
             .await
         };
-        outcome_to_report(exec_id, total_events, outcome, false, failing_tail)
+        outcome_to_report(
+            exec_id,
+            total_events,
+            outcome,
+            false,
+            failing_tail,
+            cancel_seal,
+        )
     }
 
     /// Replay a snapshot in canary mode (used for deploy-time verify).
@@ -1432,6 +1440,8 @@ impl WorkflowReplayer {
         let total_events = snapshot.events.len();
         // Issue #952: computed before `snapshot.events` is moved into the runner.
         let failing_tail = history_ends_in_terminal_failure(&snapshot.events);
+        let cancel_seal =
+            crate::replay::HistoryMatcher::cancel_seal_start(&snapshot.events).is_some();
         let input = extract_input(&snapshot.events);
 
         let headers = snapshot
@@ -1471,7 +1481,14 @@ impl WorkflowReplayer {
             declarative.as_params(),
         )
         .await;
-        outcome_to_report(exec_id, total_events, outcome, true, failing_tail)
+        outcome_to_report(
+            exec_id,
+            total_events,
+            outcome,
+            true,
+            failing_tail,
+            cancel_seal,
+        )
     }
 
     /// Replay a raw event list against the **single** registered handler.
@@ -1589,6 +1606,7 @@ impl WorkflowReplayer {
         let total_events = events.len();
         // Issue #952: computed before `events` is moved into the runner.
         let failing_tail = history_ends_in_terminal_failure(&events);
+        let cancel_seal = crate::replay::HistoryMatcher::cancel_seal_start(&events).is_some();
         let input = extract_input(&events);
 
         let outcome = if self.use_advancing_clock {
@@ -1667,7 +1685,14 @@ impl WorkflowReplayer {
             )
             .await
         };
-        outcome_to_report(exec_id, total_events, outcome, false, failing_tail)
+        outcome_to_report(
+            exec_id,
+            total_events,
+            outcome,
+            false,
+            failing_tail,
+            cancel_seal,
+        )
     }
 
     /// Replay as if the workflow history were reset at `reset_to_event_id`.
@@ -2542,6 +2567,8 @@ fn outcome_to_report(
     canary_mode: bool,
     // Issue #952: the replayed history ends in a terminal `WorkflowFailed`.
     failing_tail: bool,
+    // The replayed history ends in a `WorkflowCancelled` seal.
+    cancel_seal: bool,
 ) -> ReplayReport {
     match outcome {
         WorkflowOutcome::Completed { .. } | WorkflowOutcome::ContinuedAsNew { .. } => {
@@ -2567,7 +2594,11 @@ fn outcome_to_report(
             // `history_has_unconsumed_events` turns a suspension that skipped a
             // recorded event into an ND `Failed` outcome. The arm below
             // classifies it, so it never reaches here.
-            if canary_mode || failing_tail {
+            //
+            // A cancel seals a run while its body waits, and records nothing
+            // for the wait. So a park at the seal reproduces the recorded run
+            // too. The same unconsumed-event check guards it.
+            if canary_mode || failing_tail || cancel_seal {
                 ReplayReport {
                     execution_id: exec_id,
                     events_replayed: total_events,
@@ -8335,6 +8366,104 @@ mod tests {
         );
     }
 
+    fn signal_wait_workflow<'a>(
+        ctx: &'a crate::context::WorkflowContext,
+        _input: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move { ctx.wait_for_signal("go").await.map_err(|e| e.to_string()) })
+    }
+
+    fn cancelled(events: &mut Vec<WorkflowEvent>) {
+        events.push(WorkflowEvent::WorkflowCancelled {
+            reason: "stop".into(),
+        });
+    }
+
+    // A cancel seals a run while its body waits for a signal. The body
+    // records nothing for the wait, so the seal follows the start.
+    #[tokio::test]
+    async fn a_run_cancelled_while_it_waits_for_a_signal_replays() {
+        let (_exec_id, mut events) = activity_events();
+        events.truncate(1);
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // A cancel seals a run while its body waits on an activity.
+    #[tokio::test]
+    async fn a_run_cancelled_while_it_waits_on_an_activity_replays() {
+        let (_exec_id, mut events) = activity_events();
+        events.pop();
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("activity", activity_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // The snapshot path applies the same rule.
+    #[tokio::test]
+    async fn a_cancelled_snapshot_replays() {
+        let (exec_id, mut events) = activity_events();
+        events.truncate(1);
+        cancelled(&mut events);
+        let snapshot = HistorySnapshot {
+            workflow_name: "signal".into(),
+            execution_id: exec_id,
+            events,
+            context_headers: None,
+            execution_timeout: None,
+            deadline_at: None,
+            start_provenance: None,
+            parent_execution_id: None,
+            workflow_id: None,
+            queue_name: None,
+        };
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_snapshot(snapshot).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // A divergence before the cancel seal still reports.
+    #[tokio::test]
+    async fn a_cancelled_run_that_diverged_still_reports() {
+        let (_exec_id, mut events) = activity_events();
+        events.pop();
+        if let WorkflowEvent::ActivityScheduled { name, .. } = &mut events[1] {
+            *name = "renamed".into();
+        }
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("activity", activity_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::NonDeterminismDetected { .. }),
+            "{report}"
+        );
+    }
+
+    // A body that parks before a recorded event still reports.
+    #[tokio::test]
+    async fn a_cancelled_run_that_skips_a_recorded_event_still_reports() {
+        let (_exec_id, mut events) = activity_events();
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::NonDeterminismDetected { .. }),
+            "{report}"
+        );
+    }
+
     #[test]
     fn timed_out_seal_start_needs_a_run_before_the_seal() {
         let (_exec_id, mut events) = activity_events();
@@ -8504,6 +8633,7 @@ mod tests {
             failed_outcome("budget exceeded"),
             false,
             true,
+            false,
         );
         assert!(matches!(report.status, ReplayStatus::ReplaySucceeded));
         assert_eq!(
@@ -8519,6 +8649,7 @@ mod tests {
             ExecutionId::new(),
             4,
             failed_outcome("budget exceeded"),
+            false,
             false,
             false,
         );
@@ -8543,7 +8674,7 @@ mod tests {
             handler_panic: false,
             unhandled_signals: std::collections::BTreeMap::new(),
         };
-        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true);
+        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true, false);
         assert!(matches!(
             report.status,
             ReplayStatus::NonDeterminismDetected { .. }
@@ -8560,7 +8691,7 @@ mod tests {
             handler_panic: true,
             unhandled_signals: std::collections::BTreeMap::new(),
         };
-        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true);
+        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true, false);
         assert!(matches!(report.status, ReplayStatus::WorkflowFailed { .. }));
     }
 
@@ -8574,6 +8705,7 @@ mod tests {
             },
             false,
             true,
+            false,
         );
         assert!(matches!(report.status, ReplayStatus::ReplaySucceeded));
         assert_eq!(report.reproduced_failure, None);
@@ -8587,6 +8719,7 @@ mod tests {
             WorkflowOutcome::Suspended {
                 commands: Vec::new(),
             },
+            false,
             false,
             false,
         );

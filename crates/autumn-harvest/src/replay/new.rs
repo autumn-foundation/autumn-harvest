@@ -137,6 +137,7 @@ impl HistoryMatcher {
             patch_ids_recorded_this_cycle: HashSet::new(),
             timer_scan_stopped_at_command: false,
             terminal_failure_tail,
+            cancel_seal_hidden: false,
             frontier_probed_signals: HashSet::new(),
             predicate_rejected_signal_events: HashSet::new(),
             activity_scan_index: ActivityScanIndex::default(),

@@ -534,9 +534,15 @@ redrives them, as the Postgres routes do. A redrive appends
 `GET /admin/quotas` count the dead letters of each key, and a purge deletes
 the dead letters of a run. The pure dead letter model moves to
 `autumn_harvest::dlq_model`, so it builds without the `db` feature. The
-plugin dead letter routes still answer `501`. Tests: `dead_letters` and
-`admission::quota` in the SQLite suite, and `admission_parity` in the SQLite
-plugin suite.
+SQLite plugin now serves `GET /dead-letters`, `/dead-letters/aggregate`, the
+bulk replay and discard, the single replay and `POST /dlq/redrive`, with the
+Postgres bodies, status codes and audit rows. A tenant route reads and
+changes the file of its tenant only. `GET /admin/preflight` runs the
+Postgres `dlq_read_access` check. A retention purge now keeps the source of
+a `FAILED` recorded fork with a dead letter, as on Postgres. Tests:
+`dead_letters`, `admission::quota` and `fork::retention_` in the SQLite
+suite, and `admission_parity`, `dlq_parity` and
+`preflight_reports_the_dead_letter_check` in the SQLite plugin suite.
 
 **An activity deadline that passes during the result upload times out on
 SQLite.** The SQLite worker checked the start-to-close and schedule-to-close
@@ -566,3 +572,14 @@ webhook, a webhook with no secret and a short chain key fail the SQLite
 build too. The delivery and the chain fold move to backend-neutral core
 modules, so both backends share them. Tests: `audit_export` in the SQLite
 suite and `audit_export_parity` in the SQLite plugin suite.
+
+**A run cancelled while it waits replays on both backends.** A cancel seals
+a run while its body waits on a signal, a timer or an activity. Neither
+backend records an event for the wait, so the history ends with
+`WorkflowCancelled` after the last command. The core `WorkflowReplayer`
+reported such a history as drift on both backends. A strict or canary replay
+now hides that seal, as it hides the tail of a failed run. A park at the seal
+replays with `ReplaySucceeded`. A divergence or a park before the seal still
+reports. Tests: `cancelled_wait_replay_db_tests` on Postgres and its twins in
+the SQLite `cancel_terminate` suite. The tenant binding test of the SQLite
+plugin replays its cancelled run again.

@@ -462,7 +462,9 @@ impl WorkflowContext {
             return true;
         }
         let matcher = self.matcher.lock().expect("matcher lock poisoned");
-        matcher.is_replaying() || matcher.has_terminal_failure_tail()
+        matcher.is_replaying()
+            || matcher.has_terminal_failure_tail()
+            || matcher.has_hidden_cancel_seal()
     }
 
     /// Whether a scope body re-runs the cycle of a recorded cancel (issue
@@ -501,7 +503,9 @@ impl WorkflowContext {
             return true;
         }
         let matcher = self.matcher.lock().expect("matcher lock poisoned");
-        matcher.would_replay_after_prepare() || matcher.has_terminal_failure_tail()
+        matcher.would_replay_after_prepare()
+            || matcher.has_terminal_failure_tail()
+            || matcher.has_hidden_cancel_seal()
     }
 
     /// Cursor-only "is there recorded history left to consume?" — the

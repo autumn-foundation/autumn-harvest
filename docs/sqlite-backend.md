@@ -681,10 +681,12 @@ body does not run again, and `terminate` drops a pending cancel request.
   ends the run `CANCELLED`, not `FAILED`. An unsupported command or a used-up panic budget during cleanup
   ends the run `FAILED`, as without a cancel.
 
-A cancelled or terminated history replays on the core `WorkflowReplayer` only
-when the body checks `is_cancelled()` before its next new command. A body
-parked on a signal with no check reports non-determinism. A Postgres history
-of the same shape does the same.
+A cancelled or terminated history replays on the core `WorkflowReplayer`.
+The replay stops at the `WorkflowCancelled` seal. So a body that waits on a
+signal, a timer or an activity with no check replays too, as on Postgres. A
+body that checks `is_cancelled()` before steps that it recorded without the
+cancel still reports non-determinism. A Postgres history of the same shape
+does the same.
 
 ### Pause and resume a run (issue #2938)
 
@@ -951,7 +953,9 @@ cancelled instead. `live` and `live_quiet` run each activity that has no
 override.
 
 **Retention.** A run stays while an open recorded fork has it in its fork
-lineage. A live fork keeps nothing. Kept runs do not stall a bounded purge:
+lineage. A fork is open while it runs or is paused. A `FAILED` fork with a
+dead letter that is not a callback is open too, because a redrive can
+reopen it, as on Postgres. A live fork keeps nothing. Kept runs do not stall a bounded purge:
 the next call starts past them (see the retention section below).
 
 **Refusals.** Each refusal is `SqliteError::Fork` and writes nothing:
@@ -2225,10 +2229,9 @@ terminal. Such an error does not always name `exec`.
 
 **Replay.** Every history replays on the core `WorkflowReplayer`. This change
 also fixes a core replay gap: an await whose result lands after a sibling's
-child or activity events now resolves on replay, on both backends. Postgres
-has the same single exception: a run cancelled while it waits ends in a
-`WorkflowCancelled` that its code never saw. Strict replay reports that run
-as still parked. Replay the events before the cancel in canary mode instead.
+child or activity events now resolves on replay, on both backends. A run
+cancelled while it waits ends in a `WorkflowCancelled` that its code never
+saw. The replay stops at that seal, on both backends.
 
 **Event order.** This backend writes a batch in command order. Postgres
 writes the external signal, cancel and await events of a mixed batch first.
@@ -2627,8 +2630,8 @@ implementation does not ship. The silent gaps follow the list.
   runs, also with a Harvest per tenant.
 - Queues, several workers and several processes on one database,
   multi-server crash recovery and push wake-ups: #2948.
-- Sharding, the Vantage write pages and the dead-letter routes of the
-  plugin: #2949. The runtime stores, replays and redrives dead letters.
+- Sharding and the Vantage write pages: #2949. The runtime stores,
+  replays and redrives dead letters, and the plugin serves their routes.
 
 The silent gaps have issues too. An activity's `default_queue` routing
 (#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is

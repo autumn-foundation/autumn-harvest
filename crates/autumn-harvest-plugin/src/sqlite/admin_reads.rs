@@ -319,22 +319,29 @@ fn usage_shard_row(row: UsageRow) -> UsageShardRow {
 /// `GET /admin/preflight`, as on Postgres.
 ///
 /// The checks that read the file run under the Postgres budget. A check
-/// past it fails the report. The auth and scanner checks always run, so a
+/// past it fails the report. The dead-letter check is one of them, as on
+/// Postgres. The auth and scanner checks always run, so a
 /// wedged file cannot hide them.
 async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport>, AutumnError> {
     let handle = state.handle()?;
     let api_reachability = api_reachability(&handle);
     let admin_auth_boundary = crate::preflight::check_admin_auth_boundary(&state.flags);
     let file_checks = tokio::time::timeout(crate::preflight::DB_CHECK_BUDGET, async {
-        (migrations(&handle).await, driver_checks(&handle).await)
+        (
+            migrations(&handle).await,
+            driver_checks(&handle).await,
+            dlq_read_access(&handle).await,
+        )
     })
     .await;
     let mut checks = vec![api_reachability];
+    let mut dlq = None;
     match file_checks {
-        Ok((migrations, (shards, writer_lock))) => {
+        Ok((migrations, (shards, writer_lock), dead_letters)) => {
             checks.push(migrations);
             checks.push(shards);
             checks.push(writer_lock);
+            dlq = Some(dead_letters);
         }
         Err(_) => checks.push(check(
             "file_checks",
@@ -346,6 +353,7 @@ async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport
         )),
     }
     checks.push(worker_coverage(&handle));
+    checks.extend(dlq);
     checks.push(admin_auth_boundary);
     checks.push(crate::preflight::check_scanner_liveness());
     Ok(Json(crate::preflight::report_of(checks)))
@@ -472,6 +480,50 @@ async fn driver_checks(handle: &HarvestSqlite) -> (PreflightCheckResult, Preflig
         },
     );
     (shards, writer_lock)
+}
+
+/// The dead-letter table of the file reads, as on Postgres.
+///
+/// The probe reads one row of the table, then counts the rows. The detail
+/// of the one shard holds the count, or the error of the failed read.
+async fn dlq_read_access(handle: &HarvestSqlite) -> PreflightCheckResult {
+    let count = handle
+        .read(|reader| {
+            reader.list_dead_letters(1, None)?;
+            reader.dead_letter_count()
+        })
+        .await;
+    let (status, shard) = count.map_or_else(
+        |_| {
+            (
+                PreflightStatus::Fail,
+                json!({
+                    "shard_id": SHARD,
+                    "status": "fail",
+                    "error": "dead-letter table is not readable",
+                }),
+            )
+        },
+        |count| {
+            (
+                PreflightStatus::Pass,
+                json!({ "shard_id": SHARD, "status": "pass", "dead_letter_count": count }),
+            )
+        },
+    );
+    let passed = status == PreflightStatus::Pass;
+    check(
+        "dlq_read_access",
+        status,
+        if passed {
+            "dead-letter queue read access is available on every configured shard"
+        } else {
+            "dead-letter queue read access failed on one or more shards"
+        },
+        (!passed).then_some("Open the file with this plugin version, and check its permissions."),
+        if passed { Vec::new() } else { vec![SHARD] },
+        json!({ "shards": [shard] }),
+    )
 }
 
 /// The driver runs each registered queue.

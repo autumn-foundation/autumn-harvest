@@ -3,8 +3,9 @@
 //! `cancel` is cooperative. The body sees `cancellation_reason()` on the next
 //! drive and can run cleanup activities. `terminate` seals the run at once.
 //! Both paths record the core `WorkflowCancelled` event as the last event.
-//! A history replays on the core `WorkflowReplayer` when the body checks for
-//! the cancel before its next new command.
+//! A history replays on the core `WorkflowReplayer` up to that seal. So a
+//! body that waits at the seal replays, as on Postgres. A body that checks
+//! for the cancel before steps that it recorded without the cancel does not.
 
 // The `#[workflow]` macro reads its input through an underscore binding.
 #![allow(clippy::used_underscore_binding)]
@@ -41,6 +42,12 @@ async fn cleans_up(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
             .map_err(|e| e.to_string())?;
         return Ok(json!({ "cleaned": reason }));
     }
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// Waits for `go` and returns its payload. It never checks for a cancel.
+#[workflow]
+async fn waits_for_go(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
@@ -356,6 +363,7 @@ fn fixed_now() -> Timestamp {
 fn register(rt: &mut SqliteRuntime, calls: &Arc<Calls>) {
     rt.register_workflow(&cleans_up_info());
     rt.register_workflow(&parks_info());
+    rt.register_workflow(&waits_for_go_info());
     rt.register_workflow(&stops_info());
     rt.register_workflow(&bails_info());
     rt.register_workflow(&naps_info());
@@ -429,6 +437,10 @@ fn leftover_rows(path: &std::path::Path, exec: ExecutionId) -> (i64, i64, i64) {
 
 fn last_event(rt: &SqliteRuntime, exec: ExecutionId) -> WorkflowEvent {
     rt.load_history(exec).unwrap().pop().unwrap()
+}
+
+fn type_names(history: &[WorkflowEvent]) -> Vec<&'static str> {
+    history.iter().map(WorkflowEvent::type_name).collect()
 }
 
 fn cancelled_events(rt: &SqliteRuntime, exec: ExecutionId) -> usize {
@@ -1294,24 +1306,85 @@ async fn a_cancelled_history_replays_on_the_core_replayer() {
     );
 }
 
+/// The Postgres twin is in
+/// `crates/autumn-harvest/tests/integration/cancelled_wait_replay_db_tests.rs`.
 #[tokio::test]
-async fn a_cancel_sealed_while_parked_does_not_replay() {
+async fn a_cancel_sealed_while_parked_replays() {
     let (_dir, path) = temp_db();
     let (mut rt, _calls) = runtime(&path);
     let exec = start_parked(&mut rt, "parks").await;
     rt.cancel(exec, "stuck").unwrap();
     rt.run_until_blocked(exec).await.unwrap();
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        type_names(&history),
+        [
+            "WorkflowStarted",
+            "ActivityScheduled",
+            "ActivityStarted",
+            "ActivityCompleted",
+            "WorkflowCancelled",
+        ],
+        "the history of the Postgres twin"
+    );
 
-    let report = replay(
-        rt.load_history(exec).unwrap(),
-        "parks",
-        parks_info().handler,
-    )
-    .await;
+    let report = replay(history, "parks", parks_info().handler).await;
 
     assert!(
-        matches!(report.status, ReplayStatus::NonDeterminismDetected { .. }),
-        "the documented limit: a body parked without a check does not replay, as on Postgres:\n{report}"
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "a body parked without a check must replay up to the seal, as on Postgres:\n{report}"
+    );
+}
+
+/// The Postgres twin is in
+/// `crates/autumn-harvest/tests/integration/cancelled_wait_replay_db_tests.rs`.
+#[tokio::test]
+async fn a_run_cancelled_while_it_waits_for_a_signal_replays() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _calls) = runtime(&path);
+    let exec = start_parked(&mut rt, "waits_for_go").await;
+    rt.cancel(exec, "stop").unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        type_names(&history),
+        ["WorkflowStarted", "WorkflowCancelled"],
+        "the history of the Postgres twin"
+    );
+
+    let report = replay(history, "waits_for_go", waits_for_go_info().handler).await;
+
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+/// The Postgres twin is in
+/// `crates/autumn-harvest/tests/integration/cancelled_wait_replay_db_tests.rs`.
+#[tokio::test]
+async fn a_run_cancelled_while_it_waits_on_a_timer_replays() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _calls) = runtime(&path);
+    let exec = rt.start_workflow("naps", json!(7)).unwrap();
+    assert!(matches!(
+        rt.run_until_blocked(exec).await.unwrap(),
+        RunState::WaitingTimer
+    ));
+    rt.cancel(exec, "stop").unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        type_names(&history),
+        ["WorkflowStarted", "TimerStarted", "WorkflowCancelled"],
+        "the history of the Postgres twin"
+    );
+
+    let report = replay(history, "naps", naps_info().handler).await;
+
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
     );
 }
 
