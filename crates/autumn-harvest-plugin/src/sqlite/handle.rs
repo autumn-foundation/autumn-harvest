@@ -187,10 +187,9 @@ impl HarvestSqlite {
     /// a tripped fence, else `Stopped`.
     fn unanswered(&self) -> HarvestSqliteError {
         match &self.inner.fence {
-            Some(fence) if fence.tripped() => HarvestSqliteError::Sqlite(SqliteError::Fenced {
-                detail: "this host no longer holds the slot of the tenant; the driver stopped"
-                    .to_owned(),
-            }),
+            Some(fence) if fence.tripped() => super::fence::fenced(
+                "this host no longer holds the slot of the tenant; the driver stopped",
+            ),
             _ => HarvestSqliteError::Stopped,
         }
     }

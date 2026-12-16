@@ -466,13 +466,9 @@ impl HarvestFleet {
                 // The fleet opened it before the lifecycle saw it. A stale
                 // open of a lost slot gets no driver: the fleet closes it.
                 TenantState::Absent if !FleetWriteFence::of(&self.shared.fleet, &db).holds() => {
-                    return Err(HarvestSqliteError::Sqlite(
-                        autumn_harvest_sqlite::SqliteError::Fenced {
-                            detail: format!(
-                                "this host no longer holds the slot of {key} at the epoch of its open"
-                            ),
-                        },
-                    ));
+                    return Err(super::fence::fenced(format!(
+                        "this host no longer holds the slot of {key} at the epoch of its open"
+                    )));
                 }
                 TenantState::Absent => self.start_blocking(db.clone()).await?,
                 TenantState::Starting if Instant::now() < deadline => {

@@ -80,6 +80,13 @@ impl FleetWriteFence {
     }
 }
 
+/// The refusal of a call to a tenant whose fence refuses writes.
+pub fn fenced(detail: impl Into<String>) -> super::HarvestSqliteError {
+    super::HarvestSqliteError::Sqlite(autumn_harvest_sqlite::SqliteError::Fenced {
+        detail: detail.into(),
+    })
+}
+
 impl WriteFence for FleetWriteFence {
     fn admits(&self) -> bool {
         let holds = self.holds();
