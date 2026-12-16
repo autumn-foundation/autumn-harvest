@@ -181,8 +181,8 @@ pub(super) fn successor_config(
 /// The run timeout and the chain cap of a rerun of a run with `config`.
 ///
 /// The execution ceiling caps the timeout of the source. The chain ceiling
-/// resolves with the chain cap of the source under the start rule, so it is
-/// also the default of a source with no chain cap.
+/// resolves with the chain cap of the source under the start rule. So the
+/// ceiling is also the default of a source with no chain cap.
 fn rerun_timeouts(
     config: &store::RunConfig,
     ceilings: super::RunCeilings,

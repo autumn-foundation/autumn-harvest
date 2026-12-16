@@ -1,6 +1,6 @@
 //! Backend-neutral workflow timeout rules.
 //!
-//! Each backend resolves the chain cap of a run with these functions, so a
+//! Each backend resolves the chain cap of a run with these functions. So a
 //! start, a child and a scan follow one rule on Postgres and on `SQLite`.
 
 /// Which timeout deadline fired for a scanned, expired workflow execution.
