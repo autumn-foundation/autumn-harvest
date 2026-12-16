@@ -71,7 +71,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
         "POST /admin/queues/{queue_name}/fairness/{fairness_key}",
         2948,
     ),
-    ("POST /admin/workflows/replay-canary", 2946),
     ("POST /workers/{worker_id}/drain", 2948),
     (
         "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive",

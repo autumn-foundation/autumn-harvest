@@ -864,6 +864,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /admin/version-gates/retirement-check` | admin only. `change_id`, `min_safe_version`, `workflow_name`, `state_group`, `shard_id` |
 | `GET /admin/workflow-types/reachability` | admin only. `workflow_type` |
 | `POST /workflows/{id}/replay-diagnosis` | admin only. It writes nothing |
+| `POST /admin/workflows/replay-canary` | admin only. `sample_size`, `workflow_name`, `queue_name`. Each run reads as a run of the `default` queue |
 | `GET /admin/schedules`, `GET /admin/schedules/{id}` | [Schedules](#schedules-and-retention) (#2471) |
 | `POST /admin/schedules/workflow` | upserts, and answers `201` |
 | `PATCH`, `DELETE /admin/schedules/{id}` | a `PATCH` of a code schedule sets an override |
@@ -940,7 +941,7 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the canary routes (#2946);
+- the synthetic canary route (#2946);
 - the activity and run defaults, the completion triggers and deliveries,
   the history exports, the archived history, the diagnosis and the stream
   routes (#2941).
@@ -1000,6 +1001,14 @@ router serves the routes.
   file reads as the oldest run.
 - `POST /workflows/{id}/replay-diagnosis` replays the stored history with
   the history policy and the app state of the drive. It writes nothing.
+- `POST /admin/workflows/replay-canary` replays the newest running runs, as
+  on Postgres. The body, the cap of `sample_size`, the report and the audit
+  row are those of Postgres. Each history decodes with the codecs of the
+  runtime. The replay uses the history policy and the app state of the
+  drive. This backend has no task queue column, so each run reads as a run
+  of the `default` queue. A `queue_name` of `default` matches each run, and
+  another name matches none. Each DAG runs as a unified DAG with a shadow
+  workflow, so the canary replays a DAG run on that handler.
 
 ### Metrics
 

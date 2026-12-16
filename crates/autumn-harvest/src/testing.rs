@@ -58,12 +58,14 @@ use crate::executor::{
 use crate::info::{WorkflowHandlerFn, WorkflowInfo};
 use crate::types::{ActivityExecId, ExecutionId, ParentClosePolicy, WorkerId};
 
-#[cfg(feature = "db")]
 pub mod canary;
 pub mod sim;
 
-#[cfg(feature = "db")]
-pub use canary::{REPLAY_CANARY_MAX_SAMPLE, fold_canary_reports, select_canary_sample};
+pub use canary::{
+    CanaryFailureDetail, CanaryTypeSummary, CanaryVerdict, REPLAY_CANARY_MAX_SAMPLE,
+    ReplayCanaryOptions, ReplayCanaryReport, canary_loading_failure, canary_skipped_names,
+    fold_canary_reports, select_canary_sample,
+};
 
 use sim::MockCall;
 
@@ -572,6 +574,12 @@ pub struct WorkflowReplayer {
     /// with a non-default placement resolves its shard through it. `None`
     /// leaves the replay on the process-global router.
     shard_router: Option<crate::shard::ShardRouter>,
+    /// The codecs that decode a history and its headers in
+    /// [`run_canary`](Self::run_canary). `None` reads with the default codecs.
+    canary_codecs: Option<crate::payload_codec::PayloadCodecs>,
+    /// The workflow names that [`run_canary`](Self::run_canary) leaves out of
+    /// its sample when no handler here has the name.
+    canary_skipped: HashSet<String>,
 }
 
 /// Owned borrows of a replayer's declarative handlers.
@@ -658,6 +666,8 @@ impl WorkflowReplayer {
             declarative_updates: Vec::new(),
             workflow_input_caps: HashMap::new(),
             shard_router: None,
+            canary_codecs: None,
+            canary_skipped: HashSet::new(),
         }
     }
 
@@ -1119,16 +1129,19 @@ impl WorkflowReplayer {
     /// Decode the histories and the context headers of
     /// [`run_canary`](Self::run_canary) with `codecs`.
     #[must_use]
-    pub fn with_payload_codecs(self, codecs: crate::payload_codec::PayloadCodecs) -> Self {
-        drop(codecs);
+    pub fn with_payload_codecs(mut self, codecs: crate::payload_codec::PayloadCodecs) -> Self {
+        self.canary_codecs = Some(codecs);
         self
     }
 
     /// [`run_canary`](Self::run_canary) samples no run of a name in `names`
     /// that has no handler here.
+    ///
+    /// A classic DAG run has no workflow handler, so no replay can match it.
+    /// Its name goes here, so the run is not read as a divergence.
     #[must_use]
-    pub fn skip_canary_workflows(self, names: impl IntoIterator<Item = String>) -> Self {
-        let _ = names.into_iter().count();
+    pub fn skip_canary_workflows(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.canary_skipped.extend(names);
         self
     }
 
@@ -1941,19 +1954,34 @@ impl WorkflowReplayer {
         pool: &crate::shard::ShardedDbPool,
         options: ReplayCanaryOptions,
     ) -> crate::error::HarvestResult<ReplayCanaryReport> {
-        let mut options = options;
-        options.sample_size = options.sample_size.min(1000);
+        let sample_size = options.effective_sample_size();
+        let skipped = canary_skipped_names(self.canary_skipped.iter().cloned(), |name| {
+            self.handlers.contains_key(name)
+        });
+        let codecs = self
+            .canary_codecs
+            .as_ref()
+            .unwrap_or(&*crate::store::DEFAULT_PAYLOAD_CODECS);
 
         let mut query_futures = Vec::new();
         for (shard_id, shard_pool) in pool.iter_shards() {
             let shard_pool = shard_pool.clone();
-            let options_ref = options.clone();
+            let options_ref = &options;
+            let skipped_ref = &skipped;
             query_futures.push(async move {
                 let mut conn = shard_pool
                     .get()
                     .await
                     .map_err(|e| crate::error::HarvestError::Database(e.to_string()))?;
-                let executions = query_running_executions(&mut conn, &options_ref).await?;
+                // Each shard reads one row more than the sample. So the flag
+                // is set when one shard alone holds more running runs.
+                let executions = query_running_executions(
+                    &mut conn,
+                    options_ref,
+                    sample_size.saturating_add(1),
+                    skipped_ref,
+                )
+                .await?;
                 Ok::<_, crate::error::HarvestError>((shard_id, executions))
             });
         }
@@ -2000,17 +2028,10 @@ impl WorkflowReplayer {
             }
         }
 
-        all_executions.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.execution_id.as_uuid().cmp(&a.execution_id.as_uuid()))
-        });
-
-        let total_available = all_executions.len();
-        let truncated = total_available > options.sample_size;
-        if truncated {
-            all_executions.truncate(options.sample_size);
-        }
+        let (all_executions, truncated) =
+            select_canary_sample(all_executions, sample_size, |exec| {
+                (exec.created_at, exec.execution_id.as_uuid())
+            });
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(20));
         let mut replay_futures = Vec::new();
@@ -2027,16 +2048,19 @@ impl WorkflowReplayer {
                                     crate::error::HarvestError::Database(e.to_string())
                                 })?;
 
-                                let history =
-                                    crate::store::load_history(&mut conn, exec.execution_id)
-                                        .await?;
+                                let history = crate::store::load_history_with_codecs(
+                                    &mut conn,
+                                    exec.execution_id,
+                                    codecs,
+                                )
+                                .await?;
                                 // Decode with the registry that loaded the history. A cell
                                 // this registry cannot read fails the replay. It never runs
                                 // without its headers (issue #2043).
                                 let headers = exec
                                     .context_headers
                                     .as_ref()
-                                    .map(|v| crate::store::DEFAULT_PAYLOAD_CODECS.decode_headers(v))
+                                    .map(|v| codecs.decode_headers(v))
                                     .transpose()?;
                                 HistorySnapshot {
                                     workflow_name: exec.workflow_name.clone(),
@@ -2079,16 +2103,7 @@ impl WorkflowReplayer {
 
                         match load_and_replay.await {
                             Ok(r) => r,
-                            Err(e) => ReplayReport {
-                                execution_id: exec.execution_id,
-                                events_replayed: 0,
-                                status: ReplayStatus::WorkflowFailed {
-                                    error: format!("canary loading failure: {e}"),
-                                    event_index: 0,
-                                },
-                                mismatched_command_summary: None,
-                                reproduced_failure: None,
-                            },
+                            Err(e) => canary_loading_failure(exec.execution_id, e),
                         }
                     }
                     Err(e) => ReplayReport {
@@ -2108,83 +2123,7 @@ impl WorkflowReplayer {
         }
 
         let replay_results = futures::future::join_all(replay_futures).await;
-
-        let mut sampled = 0;
-        let mut replay_succeeded = 0;
-        let mut replay_failed = 0;
-        let mut details = Vec::new();
-        let mut summary_by_type = std::collections::HashMap::new();
-
-        for (wf_name, exec_id, report) in replay_results {
-            sampled += 1;
-            let type_summary =
-                summary_by_type
-                    .entry(wf_name.clone())
-                    .or_insert_with(|| CanaryTypeSummary {
-                        sampled: 0,
-                        replay_succeeded: 0,
-                        replay_failed: 0,
-                    });
-            type_summary.sampled += 1;
-
-            match report.status {
-                ReplayStatus::ReplaySucceeded => {
-                    replay_succeeded += 1;
-                    type_summary.replay_succeeded += 1;
-                }
-                ReplayStatus::NonDeterminismDetected {
-                    kind,
-                    expected,
-                    actual,
-                    event_index,
-                } => {
-                    replay_failed += 1;
-                    type_summary.replay_failed += 1;
-                    let error = report
-                        .mismatched_command_summary
-                        .clone()
-                        .unwrap_or_else(|| format!("Non-determinism detected: {kind:?}"));
-                    details.push(CanaryFailureDetail {
-                        execution_id: exec_id,
-                        workflow_name: wf_name,
-                        kind: Some(kind),
-                        expected: Some(expected),
-                        actual: Some(actual),
-                        event_index: Some(event_index),
-                        error,
-                    });
-                }
-                ReplayStatus::WorkflowFailed { error, event_index } => {
-                    replay_failed += 1;
-                    type_summary.replay_failed += 1;
-                    details.push(CanaryFailureDetail {
-                        execution_id: exec_id,
-                        workflow_name: wf_name,
-                        kind: None,
-                        expected: None,
-                        actual: None,
-                        event_index: Some(event_index),
-                        error,
-                    });
-                }
-            }
-        }
-
-        let verdict = if replay_failed > 0 {
-            CanaryVerdict::Fail
-        } else {
-            CanaryVerdict::Pass
-        };
-
-        Ok(ReplayCanaryReport {
-            verdict,
-            sampled,
-            replay_succeeded,
-            replay_failed,
-            details,
-            summary_by_type,
-            truncated,
-        })
+        Ok(fold_canary_reports(replay_results, truncated))
     }
 }
 
@@ -2192,6 +2131,8 @@ impl WorkflowReplayer {
 async fn query_running_executions(
     conn: &mut diesel_async::AsyncPgConnection,
     options: &ReplayCanaryOptions,
+    limit: usize,
+    skipped: &[String],
 ) -> crate::error::HarvestResult<
     Vec<(
         uuid::Uuid,
@@ -2225,6 +2166,9 @@ async fn query_running_executions(
     if let Some(ref q_name) = options.queue_name {
         query = query.filter(queue_name.eq(q_name.clone()));
     }
+    if !skipped.is_empty() {
+        query = query.filter(workflow_name.ne_all(skipped.to_vec()));
+    }
 
     let rows = query
         .select((
@@ -2247,7 +2191,7 @@ async fn query_running_executions(
             continued_from_exec_id,
         ))
         .order((created_at.desc(), id.desc()))
-        .limit(i64::try_from(options.sample_size).unwrap_or(i64::MAX))
+        .limit(i64::try_from(limit).unwrap_or(i64::MAX))
         .load::<(
             uuid::Uuid,
             String,
@@ -2296,106 +2240,6 @@ async fn query_running_executions(
             },
         )
         .collect())
-}
-
-// ---------------------------------------------------------------------------
-// ReplayCanary (db feature only)
-// ---------------------------------------------------------------------------
-
-/// Options for running the pre-deploy replay canary.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct ReplayCanaryOptions {
-    /// Maximum number of running workflow executions to sample.
-    pub sample_size: usize,
-    /// Optional filter to limit samples to a specific workflow type.
-    pub workflow_name: Option<String>,
-    /// Optional filter to limit samples to a specific task queue.
-    pub queue_name: Option<String>,
-}
-
-#[cfg(feature = "db")]
-impl ReplayCanaryOptions {
-    /// The sample size, clamped to [`REPLAY_CANARY_MAX_SAMPLE`].
-    #[must_use]
-    pub const fn effective_sample_size(&self) -> usize {
-        self.sample_size
-    }
-}
-
-#[cfg(feature = "db")]
-impl Default for ReplayCanaryOptions {
-    fn default() -> Self {
-        Self {
-            sample_size: 500,
-            workflow_name: None,
-            queue_name: None,
-        }
-    }
-}
-
-/// The overall pass/fail verdict of the replay canary.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CanaryVerdict {
-    /// All sampled executions successfully replayed without non-determinism.
-    Pass,
-    /// One or more executions failed to replay.
-    Fail,
-}
-
-/// Detailed information about a failed replay canary execution.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CanaryFailureDetail {
-    /// The ID of the failed execution.
-    pub execution_id: ExecutionId,
-    /// The workflow type name.
-    pub workflow_name: String,
-    /// The kind of non-determinism detected (or None if it was a general execution failure).
-    pub kind: Option<NonDeterminismKind>,
-    /// Expected command string.
-    pub expected: Option<String>,
-    /// Actual command string.
-    pub actual: Option<String>,
-    /// Index of the event where the failure occurred.
-    pub event_index: Option<usize>,
-    /// The error message.
-    pub error: String,
-}
-
-/// Aggregated counts by workflow type.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CanaryTypeSummary {
-    /// Number of runs sampled of this type.
-    pub sampled: usize,
-    /// Number of runs of this type that replayed successfully.
-    pub replay_succeeded: usize,
-    /// Number of runs of this type that failed to replay.
-    pub replay_failed: usize,
-}
-
-/// Complete report returned by the replay canary.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ReplayCanaryReport {
-    /// Overall verdict (pass if 100% of samples succeed).
-    pub verdict: CanaryVerdict,
-    /// Total number of executions sampled across shards.
-    pub sampled: usize,
-    /// Number of executions that replayed successfully.
-    pub replay_succeeded: usize,
-    /// Number of executions that failed to replay.
-    pub replay_failed: usize,
-    /// Failure details (empty on Pass).
-    pub details: Vec<CanaryFailureDetail>,
-    /// Aggregated summary by workflow type.
-    pub summary_by_type: std::collections::HashMap<String, CanaryTypeSummary>,
-    /// Whether more running executions were available than the sample size.
-    pub truncated: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -5099,6 +4943,9 @@ fn fixture_replayer(
         // The bundle verifier has no router to pass. A fixture replay keeps
         // the process-global one.
         shard_router: None,
+        // A fixture replays no sample of a database.
+        canary_codecs: None,
+        canary_skipped: HashSet::new(),
     }
 }
 

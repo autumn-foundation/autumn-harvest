@@ -11,6 +11,8 @@
 //!   workflow type, so an operator can remove a handler safely.
 //! - `POST /workflows/{id}/replay-diagnosis` replays one run on the
 //!   handler of this app. It writes nothing.
+//! - `POST /admin/workflows/replay-canary` replays a sample of the running
+//!   runs on the handlers of this app. It writes one audit row.
 //!
 //! The file is one shard. A `shard_id` filter that names another shard
 //! gives an unavailable shard, as a shard with no pool does on Postgres.
@@ -70,7 +72,11 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .route(
             "/workflows/{id}/replay-diagnosis",
-            post(replay_diagnosis).route_layer(admin),
+            post(replay_diagnosis).route_layer(admin.clone()),
+        )
+        .route(
+            "/admin/workflows/replay-canary",
+            post(replay_canary).route_layer(admin),
         )
 }
 
@@ -528,7 +534,119 @@ async fn replay_diagnosis(
     )))
 }
 
-/// The replay snapshot of the run `exec`.
+// ── Replay canary ───────────────────────────────────────────────────────────
+
+/// The route template of the canary, for its audit row.
+const CANARY_ROUTE: &str = "POST /admin/workflows/replay-canary";
+
+/// The most replays of a canary that run at one time, as on Postgres.
+const CANARY_CONCURRENCY: usize = 20;
+
+/// The one task queue of a run on this backend.
+const CANARY_QUEUE: &str = "default";
+
+/// `POST /admin/workflows/replay-canary`, as on Postgres.
+///
+/// The body, the clamp of `sample_size` and the report are those of
+/// Postgres. The sample is the newest running runs, and the report sets
+/// `truncated` when more runs wait. A classic DAG run has no handler, so
+/// the canary leaves it out of the sample.
+///
+/// This backend has no task queue column. Each run reads as a run of the
+/// `default` queue. So a `queue_name` of `default` matches each run, and
+/// another name matches none.
+///
+/// Each history decodes with the codecs of the runtime. The replay uses the
+/// history policy and the app state of the drive, and no build id, as the
+/// diagnosis does. The request writes one `workflow.replay_canary` audit
+/// row.
+async fn replay_canary(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(options): Json<autumn_harvest::testing::canary::ReplayCanaryOptions>,
+) -> Result<Json<autumn_harvest::testing::ReplayCanaryReport>, AutumnError> {
+    let handle = state.handle()?;
+    let result = run_replay_canary(&handle, options).await;
+    let error = result.as_ref().err().map(ToString::to_string);
+    let outcome = match (&result, &error) {
+        (Ok(report), _) => Ok(report),
+        (Err(_), error) => Err(error.as_deref().unwrap_or_default()),
+    };
+    let (status, summary) = crate::api::replay_canary_audit(outcome);
+    let row = super::ops::Audit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_REPLAY_CANARY,
+        target_type: autumn_harvest::audit::TARGET_WORKFLOW,
+        target_id: None,
+        route: CANARY_ROUTE,
+    };
+    super::ops::audit_row(&state, &headers, &row, status, Some(&summary), None).await;
+    result.map(Json).map_err(map_error)
+}
+
+/// The sample and the replays of one canary.
+async fn run_replay_canary(
+    handle: &HarvestSqlite,
+    options: autumn_harvest::testing::ReplayCanaryOptions,
+) -> Result<autumn_harvest::testing::ReplayCanaryReport, super::HarvestSqliteError> {
+    use futures::StreamExt as _;
+
+    let sample_size = options.effective_sample_size();
+    if options
+        .queue_name
+        .as_deref()
+        .is_some_and(|queue| queue != CANARY_QUEUE)
+    {
+        return Ok(autumn_harvest::testing::fold_canary_reports([], false));
+    }
+    let catalog = handle.catalog();
+    let dags = catalog.dags.iter().map(|dag| dag.name.to_owned());
+    let skipped = autumn_harvest::testing::canary_skipped_names(dags, |name| {
+        catalog.workflows.iter().any(|info| info.name == name)
+    });
+    let workflow_name = options.workflow_name;
+    let rows = handle
+        .read(move |reader| {
+            reader.canary_sample(
+                workflow_name.as_deref(),
+                &skipped,
+                sample_size.saturating_add(1),
+            )
+        })
+        .await?;
+    let (sample, truncated) =
+        autumn_harvest::testing::select_canary_sample(rows, sample_size, |row| {
+            (row.started_at, row.exec_id.as_uuid())
+        });
+
+    let history_policy = handle.run(|runtime| runtime.history_policy()).await?;
+    let mut replayer = autumn_harvest::testing::WorkflowReplayer::new()
+        .with_shared_state(catalog.state())
+        .with_history_policy(history_policy);
+    for info in &catalog.workflows {
+        replayer = replayer.register_fn(info.name.to_owned(), info.handler);
+    }
+    let replayer = &replayer;
+    let results = futures::stream::iter(sample)
+        .map(|row| async move {
+            let report = match row.replay {
+                Ok(replay) => {
+                    let workflow_id = replay.workflow_id().to_owned();
+                    let events = replay.history().to_vec();
+                    let snapshot = snapshot(row.exec_id, workflow_id, &replay, events);
+                    replayer.replay_canary_snapshot(snapshot).await
+                }
+                Err(error) => autumn_harvest::testing::canary_loading_failure(row.exec_id, error),
+            };
+            (row.workflow_name, row.exec_id, report)
+        })
+        .buffered(CANARY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    Ok(autumn_harvest::testing::fold_canary_reports(
+        results, truncated,
+    ))
+}
+
 /// The route template of the diagnosis, for its decode audit row.
 const DIAGNOSIS_ROUTE: &str = "POST /workflows/{id}/replay-diagnosis";
 

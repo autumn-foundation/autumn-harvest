@@ -163,3 +163,18 @@ write grants on `harvest_tls_policy`. A bad body and a blank actor answer
 `tls_policy_parity` in the SQLite plugin suite, and
 `a_failed_success_audit_leaves_no_stored_change` and
 `a_blank_actor_is_an_audited_400` in `tls_policy_integration`.
+
+**The replay canary runs on SQLite (issue #2946).** The SQLite plugin now
+serves `POST /admin/workflows/replay-canary` with the Postgres body,
+report and audit row. Before, the route answered `501`. The sample, the
+selection and the fold of the reports move to the backend-neutral module
+`testing::canary`, so both backends share them. On SQLite each run reads
+as a run of the `default` queue. Three Postgres defects are fixed. The
+canary now decodes each history and its headers with the codecs of the
+registry, not the default codecs. It replays under the history policy of
+the registry. A running classic DAG run no longer fails the verdict: the
+canary leaves it out of the sample. `truncated` is now also set when one
+shard alone holds more running runs than the sample. Tests:
+`replay_canary` in the SQLite suite, `replay_canary_parity` in the SQLite
+plugin suite, `replay_canary_tests` in the core suite and
+`replay_canary_integration`.

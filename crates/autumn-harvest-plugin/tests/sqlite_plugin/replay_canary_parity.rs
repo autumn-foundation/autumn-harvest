@@ -462,6 +462,10 @@ async fn a_run_that_reads_the_history_policy_passes() {
 }
 
 /// Mirrors `a_running_classic_dag_run_does_not_fail_the_verdict`.
+///
+/// This backend runs each DAG as a unified DAG, with a shadow workflow. So
+/// the canary replays the run on that handler, and the run passes. On
+/// Postgres a classic DAG run has no handler, so the canary skips it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_classic_dag_run_does_not_fail_the_verdict() {
     let dir = tempfile::tempdir().unwrap();
@@ -480,8 +484,12 @@ async fn a_running_classic_dag_run_does_not_fail_the_verdict() {
     HOLD_RELEASED.store(true, Ordering::SeqCst);
     assert_eq!(report.status, 200, "{report:?}");
     assert_eq!(report.body["verdict"], "pass", "{report:?}");
-    assert_eq!(report.body["sampled"], 0);
-    assert_eq!(report.body["replay_failed"], 0);
+    assert_eq!(report.body["sampled"], 1, "{report:?}");
+    assert_eq!(report.body["replay_failed"], 0, "{report:?}");
+    assert_eq!(
+        report.body["summary_by_type"]["canary_dag"]["replay_succeeded"], 1,
+        "{report:?}"
+    );
     wait_state(&client, &exec, "COMPLETED").await;
 }
 

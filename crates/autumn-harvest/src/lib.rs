@@ -963,7 +963,7 @@ pub use testing::{
     ReplayBlocked, ReplayDrift, ReplayDriftReport, ReplayVerifier, ReportFormat, TestRunOutcome,
     TestRunStatus, WorkflowTestEnv, WorkflowTestRun,
 };
-#[cfg(all(feature = "db", any(test, feature = "testing")))]
+#[cfg(any(test, feature = "testing"))]
 pub use testing::{
     CanaryFailureDetail, CanaryTypeSummary, CanaryVerdict, ReplayCanaryOptions, ReplayCanaryReport,
 };

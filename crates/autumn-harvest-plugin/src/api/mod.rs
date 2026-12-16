@@ -241,6 +241,8 @@ pub(crate) use reset_fork::fork_error_response;
 #[cfg(feature = "sqlite")]
 pub(crate) use reset_fork::reset_error_response;
 #[cfg(feature = "sqlite")]
+pub(crate) use retention_replay::replay_canary_audit;
+#[cfg(feature = "sqlite")]
 pub(crate) use router::agent_routes;
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
