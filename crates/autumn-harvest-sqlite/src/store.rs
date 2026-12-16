@@ -181,6 +181,22 @@ impl RunConfig {
         )
         .map(|(deadline, kind)| (deadline.as_millisecond(), kind))
     }
+
+    /// The first deadline of the run in epoch milliseconds, and its kind.
+    /// `None` when the run has neither a run deadline nor a chain deadline.
+    ///
+    /// A drive bounds its work by this deadline. A drive awaits its work
+    /// serially, so no later pass can end the run while that work runs.
+    /// The Postgres scan ends the run at either deadline, so this bound
+    /// takes the earlier one. The chain wins a tie, as in [`Self::fired_timeout`].
+    pub const fn earliest_deadline(&self) -> Option<(i64, TimeoutKind)> {
+        match (self.deadline_at, self.chain_deadline_at) {
+            (Some(run), Some(chain)) if run < chain => Some((run, TimeoutKind::Run)),
+            (_, Some(chain)) => Some((chain, TimeoutKind::Chain)),
+            (Some(run), None) => Some((run, TimeoutKind::Run)),
+            (None, None) => None,
+        }
+    }
 }
 
 /// The columns of one run that each decision cycle reads.
@@ -1667,5 +1683,41 @@ mod tests {
 
         let (empty_next, none) = super::stored_tail(&conn, exec, 9, i64::MAX).unwrap();
         assert_eq!((empty_next, none), (9, 0), "no row at or after the start");
+    }
+
+    /// The earliest deadline takes the earlier one, and its kind. The chain
+    /// wins a tie, as the timeout scan does.
+    #[test]
+    fn earliest_deadline_takes_the_first_deadline_and_its_kind() {
+        use autumn_harvest::timeout_rules::TimeoutKind;
+
+        use super::RunConfig;
+
+        let config = |run: Option<i64>, chain: Option<i64>| RunConfig {
+            deadline_at: run,
+            chain_deadline_at: chain,
+            ..RunConfig::default()
+        };
+        assert_eq!(config(None, None).earliest_deadline(), None);
+        assert_eq!(
+            config(Some(5), None).earliest_deadline(),
+            Some((5, TimeoutKind::Run))
+        );
+        assert_eq!(
+            config(None, Some(7)).earliest_deadline(),
+            Some((7, TimeoutKind::Chain))
+        );
+        assert_eq!(
+            config(Some(5), Some(7)).earliest_deadline(),
+            Some((5, TimeoutKind::Run))
+        );
+        assert_eq!(
+            config(Some(9), Some(7)).earliest_deadline(),
+            Some((7, TimeoutKind::Chain))
+        );
+        assert_eq!(
+            config(Some(7), Some(7)).earliest_deadline(),
+            Some((7, TimeoutKind::Chain))
+        );
     }
 }

@@ -311,3 +311,16 @@ as a known cycle, and issue #3156 tracks the fix. Tests:
 `the_worker_park_read_never_waits_on_an_external_task_row` and
 `the_worker_park_path_takes_no_external_task_row_lock` in
 `tx_conflict_retry_tests`.
+
+**The chain deadline now bounds the work of a SQLite drive.** A drive
+awaits an activity and a local attempt serially, so no later pass can end
+the run while that work runs. The bound was the run deadline only. A run
+with a chain cap and no run timeout waited on a hung activity with no end.
+A run whose chain deadline came first ran until its later run deadline.
+Each bound now takes the first deadline of the run, and the seal names the
+kind of that deadline. `RunConfig::earliest_deadline` holds the rule.
+Tests: `the_chain_deadline_bounds_a_regular_activity`,
+`an_earlier_chain_deadline_bounds_the_drain_before_the_run_deadline`,
+`the_chain_deadline_bounds_a_local_activity_attempt` and
+`an_earlier_chain_deadline_bounds_a_local_attempt` in `chain_timeout`, and
+`earliest_deadline_takes_the_first_deadline_and_its_kind` in `store`.

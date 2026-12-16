@@ -11,7 +11,6 @@ use autumn_harvest::payload_depth::{
 };
 use autumn_harvest::resident::{Residency, ResumeDeclined};
 use autumn_harvest::telemetry::ResidentOutcome;
-use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{
     ExecutionId, QueryHandlerInfo, UpdateHandlerInfo, WorkflowCommand, WorkflowEvent,
     WorkflowOutcome,
@@ -885,7 +884,7 @@ impl SqliteRuntime {
         }
         let settle_after_first_terminal = worker::activity_race_in_flight(history, commands);
         let config = store::run_config(&self.conn, exec)?;
-        let deadline = config.deadline_at;
+        let deadline = config.earliest_deadline();
         let drain = boxed(|| {
             worker::drain_ready(
                 &mut self.conn,
@@ -898,17 +897,20 @@ impl SqliteRuntime {
                 self.claim_sync,
             )
         });
-        // Issue #2029: the workflow deadline bounds the drain. A body past it
-        // is dropped, as a dropped drive drops it (issue #2024). The seal then
-        // removes its `RUNNING` task.
+        // Issue #2029: the first deadline of the run bounds the drain. That is
+        // the run deadline or the chain deadline. The drive awaits the drain
+        // serially, so no later pass can end the run while a body runs.
+        // A body past the bound is dropped, as a dropped drive drops it (issue
+        // #2024). The seal then removes its `RUNNING` task.
         let drained = match deadline {
-            Some(at) => {
-                let left = at.saturating_sub(failure_now()).unsigned_abs();
+            Some((at, kind)) => {
+                // A deadline that passed in the apply leaves no budget.
+                let left = at.saturating_sub(failure_now()).max(0).unsigned_abs();
                 let finished =
                     worker::within_budget(drain, std::time::Duration::from_millis(left)).await;
                 let Some(drained) = finished else {
                     let now = failure_now().max(at);
-                    let fired = config.fired_timeout(now).unwrap_or((at, TimeoutKind::Run));
+                    let fired = config.fired_timeout(now).unwrap_or((at, kind));
                     return self.seal_timed_out(exec, fired, now);
                 };
                 drained?

@@ -915,28 +915,33 @@ mod tests {
             self.shards.clone()
         }
 
-        async fn candidates(
+        // The fake reads memory and never awaits, so each method returns a
+        // ready future.
+        fn candidates(
             &self,
             shard_id: i32,
             _query: &HistoryBatchExportQuery,
-        ) -> Result<Vec<ExportCandidate>, String> {
-            self.rows
-                .get(&shard_id)
-                .cloned()
-                .ok_or_else(|| format!("shard {shard_id} is down"))
+        ) -> impl Future<Output = Result<Vec<ExportCandidate>, String>> + Send {
+            std::future::ready(
+                self.rows
+                    .get(&shard_id)
+                    .cloned()
+                    .ok_or_else(|| format!("shard {shard_id} is down")),
+            )
         }
 
-        async fn load(&self, candidate: &ExportCandidate) -> CandidateHistory {
+        fn load(
+            &self,
+            candidate: &ExportCandidate,
+        ) -> impl Future<Output = CandidateHistory> + Send {
             let id = candidate.run.execution_id.as_uuid().as_u128();
-            self.loads
-                .lock()
-                .unwrap()
-                .remove(&id)
-                .unwrap_or_else(|| CandidateHistory::Loaded {
+            std::future::ready(self.loads.lock().unwrap().remove(&id).unwrap_or_else(|| {
+                CandidateHistory::Loaded {
                     events: Vec::new(),
                     execution_timeout: None,
                     deadline_at: Some(at(99)),
-                })
+                }
+            }))
         }
 
         async fn sample_candidates(
@@ -1080,7 +1085,7 @@ mod tests {
         let mut outcome = LossyDecodeOutcome::default();
         let response = export_batch(&source, &wanted, None, &mut outcome).await;
         assert!(response.exports.is_empty());
-        assert!(response.shard_coverage.inspected.is_empty());
+        assert_eq!(response.shard_coverage.inspected, Vec::<i32>::new());
         assert_eq!(response.shard_coverage.unavailable[0].shard_id, 4);
         assert_eq!(
             response.shard_coverage.unavailable[0].reason,
