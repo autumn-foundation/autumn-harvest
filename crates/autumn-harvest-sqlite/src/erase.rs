@@ -165,6 +165,19 @@ pub fn scrub_activity_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult
     Ok(())
 }
 
+/// Tombstone the input of each dead letter of `exec`. Returns the row count.
+///
+/// A history cap copies the input of the run into its dead letter, so the
+/// row holds the same PII as the run row. Each row counts, as the Postgres
+/// scrub counts each dead letter of the run. The error text, the attempts
+/// and the triage tags stay. A redrive refuses a run with an erased input,
+/// so a scrubbed row never runs again.
+pub fn scrub_dead_letters(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_dead_letters SET input_json = ?2 WHERE exec_id = ?1")?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
 /// Delete the log lines of `exec`. Returns the row count.
 pub fn delete_logs(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
     Ok(conn

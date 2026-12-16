@@ -6,8 +6,9 @@
 //! erased history still replays structurally. It also tombstones the run
 //! row, the signals, the activity rows and the entity state snapshot. The
 //! activity rows include the task inputs and their heartbeat checkpoints.
-//! It tombstones the input of each external activity handoff too. It
-//! deletes the log lines and the cost ledger rows.
+//! It tombstones the input of each external activity handoff too, and the
+//! input of each dead letter. It deletes the log lines and the cost ledger
+//! rows.
 //!
 //! A purge with a summary policy keeps only a summary of a run. An erasure
 //! of that run tombstones the result and the search attributes of the
@@ -87,6 +88,7 @@ fn scrub_node(
     let signals_scrubbed = stored::scrub_signals(conn, exec)?;
     stored::scrub_activity_rows(conn, exec)?;
     stored::scrub_external_inputs(conn, exec)?;
+    let dead_letters_scrubbed = stored::scrub_dead_letters(conn, exec)?;
     let logs_deleted = stored::delete_logs(conn, exec)?;
     let ledger_rows_deleted = stored::delete_ledger(conn, exec)?;
     // Destroy the write ledger digest key of the run, and leave a marker. No
@@ -109,10 +111,9 @@ fn scrub_node(
         stream_chunks_deleted: 0,
         ledger_rows_deleted,
         entity_states_scrubbed,
-        // This backend keeps no completion delivery and no callback dead
-        // letter.
+        // This backend keeps no completion delivery.
         completion_deliveries_scrubbed: 0,
-        dead_letters_scrubbed: 0,
+        dead_letters_scrubbed,
         children,
         skipped_children,
         failures,
@@ -148,8 +149,8 @@ fn summary_only_node(
         execution_row_scrubbed: false,
         summary_scrubbed,
         signals_scrubbed: 0,
-        // The purge removed the log lines, the ledger rows and the entity
-        // state of the run.
+        // The purge removed the log lines, the ledger rows, the dead letters
+        // and the entity state of the run.
         logs_deleted: 0,
         stream_chunks_deleted: 0,
         ledger_rows_deleted: 0,
