@@ -1006,6 +1006,7 @@ mod error;
 mod external_task;
 pub mod fence;
 pub mod fleet_epoch;
+pub mod fleet_occupancy;
 mod fork;
 mod history_cache;
 mod history_cap;
@@ -1071,6 +1072,7 @@ pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
+pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;
 pub use crate::history_page::{

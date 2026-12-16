@@ -220,3 +220,21 @@ that timed out before now runs with no run deadline. The core adds
 `validate_workflow_durations`, and moves the timeout rules to the ungated
 module `timeout_rules`. Tests: `chain_timeout` in the SQLite suite and
 `an_out_of_range_chain_timeout_fails_the_build` in `sqlite_plugin`.
+
+**A slot fleet refuses a cross-type continuation into a key of another
+file.** In slot mode a run that continues as another type stays in its own
+file, but the key of the target type can route to another slot. Before,
+the driver checked its own file only, so two runs could share one key. Now
+a slot file reads the control file and each other slot file, as a Postgres
+worker fans out over its shards. A slot file whose target key routes to its
+own slot reads the control file. A run in the control file, such as a
+schedule fire, reads each slot file. A run of the key fails the
+continuation with the Postgres reason. A file that cannot be read, such as
+a slot of another host, fails it closed. `SqliteRuntime::set_fleet_occupancy`
+takes the probe, and `SlotFileOccupancy` reads the files. The fleet builds
+one probe and shares it. The Postgres verdict text moves to
+`shard_rules::render_cross_shard_continue_as_new_result`, so both backends
+share it. Tests: `continue_as_new::cross_slot` in the SQLite suite, and the
+`a_cross_type_continuation_*`, `a_control_file_continuation_*` and
+`a_continuation_into_a_key_of_the_own_slot_*` tests in
+`sqlite_plugin_slots`.

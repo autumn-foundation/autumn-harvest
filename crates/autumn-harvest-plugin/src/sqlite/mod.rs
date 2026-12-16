@@ -1094,7 +1094,9 @@ async fn start(
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
-    let (runtime, stores) = open_control(path.clone(), Arc::clone(&registry), audit).await?;
+    let occupancy = files.occupancy();
+    let (runtime, stores) =
+        open_control(path.clone(), Arc::clone(&registry), audit, occupancy).await?;
     let retention = Arc::new(Retention::new(&registry.retention));
     let driver = Driver::start(runtime, tick, Arc::clone(&retention));
     let reader = match open_reader(&path, &registry) {
@@ -1163,6 +1165,19 @@ impl Files {
             Self::Tenant(fleet) | Self::Slots(fleet, _) => Some(fleet),
         }
     }
+
+    /// The probe over the slot files in slot mode, else `None`.
+    ///
+    /// The control file holds schedule fires and the starts of app code.
+    /// A cross-type continue-as-new there reads every slot file with it.
+    fn occupancy(&self) -> Option<Arc<dyn autumn_harvest_sqlite::FleetOccupancy>> {
+        match self {
+            Self::Slots(_, fleet::Placement::Slot { occupancy, .. }) => {
+                Some(Arc::clone(occupancy) as _)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Check `choice` and the layout row, then build the fleet of the files.
@@ -1189,8 +1204,14 @@ async fn choose_files(
     // of a first boot. A setup that the build then refuses would leave a
     // layout row that blocks the fixed setup.
     let files = if let Some(setup) = &choice.slots {
+        let ownership = state
+            .config()
+            .database
+            .fleet
+            .as_ref()
+            .is_some_and(|config| config.ownership.is_some());
         let (fleet, placement) =
-            slots::build_fleet(setup).map_err(AutumnError::service_unavailable_msg)?;
+            slots::build_fleet(setup, ownership).map_err(AutumnError::service_unavailable_msg)?;
         Files::Slots(fleet, placement)
     } else {
         tenant_fleet(state, choice.per_tenant, choice.replica_set)
@@ -1401,9 +1422,12 @@ async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
     audit: AuditStore,
+    occupancy: Option<Arc<dyn autumn_harvest_sqlite::FleetOccupancy>>,
 ) -> autumn_web::AutumnResult<(autumn_harvest_sqlite::SqliteRuntime, ControlStores)> {
     tokio::task::spawn_blocking(move || {
         let mut runtime = Driver::open(&path, &registry)?;
+        // No router goes in: the control file mints its own ids.
+        runtime.set_fleet_occupancy(occupancy);
         Driver::upsert_code_schedules(&mut runtime, &registry)?;
         // The export gates go first: the retention purges on open.
         let auth_store = autumn_harvest_sqlite::SqliteAuthStore::open(&path)

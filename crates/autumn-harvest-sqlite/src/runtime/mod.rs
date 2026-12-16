@@ -253,6 +253,9 @@ pub struct SqliteRuntime {
     /// The router that plans the workflow id of a start with no business
     /// id. A drive never gives it to the workflow context.
     shard_router: Option<autumn_harvest::shard::ShardRouter>,
+    /// Reads the other files of a slot fleet for a cross-type
+    /// continue-as-new. See [`fleet_occupancy`](crate::fleet_occupancy).
+    fleet_occupancy: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
 }
 
 impl Drop for SqliteRuntime {

@@ -514,6 +514,32 @@ file of another host cannot be read. So with ownership on, such a request
 answers `409` and names the slots that it could not check. Leave out
 `workflow_id`, and the fork derives a key that no other run holds.
 
+A continue-as-new into another type keeps its `workflow_id`, so the key of
+the target type can route to another slot. The successor still lands in the
+file of its predecessor. So before the successor starts, the driver looks
+for a run of the target key in the other files, as a Postgres worker reads
+each shard:
+
+- A run in a slot file whose key routes to another slot reads its own file,
+  then the control file and each other slot file.
+- A run in a slot file whose key routes to its own slot reads its own file
+  and the control file.
+- A run in the control file, such as a schedule fire or a start of app
+  code, reads its own file and each slot file.
+
+A run in any state except `CONTINUED_AS_NEW` or `TERMINATED` holds the key.
+Such a run fails the continuing run with the Postgres reason. When the
+reason names the shard `unencoded`, that shard is the control file. A slot
+with no file holds no run.
+
+A slot file of another host cannot be read. So with ownership on, each
+cross-type continuation whose key routes to a slot of another host fails
+closed, every time. A retry on the same host fails again. Keep such an
+entity on one type, or put the slots of the deployment on one host. The
+probe opens each file read only. A slot file that no driver has open then
+keeps an empty `-wal` and `-shm` file after the read, until its next writer
+closes it.
+
 ### The layout row
 
 The first boot in slot mode or tenant mode writes the table

@@ -16,7 +16,7 @@ use crate::queue::TaskType;
 use crate::schema::harvest_workflow_executions;
 pub(super) use crate::shard_rules::{
     CrossShardContinueAsNewFastPath, SuccessorSlot, classify_cross_shard_continue_as_new,
-    classify_successor_slot,
+    classify_successor_slot, render_cross_shard_continue_as_new_result,
 };
 use crate::types::{ExecutionId, ShardId};
 use crate::{queue, store};
@@ -626,40 +626,6 @@ async fn cross_shard_continue_as_new_occupancy(
         Some((crate::types::ShardId::new(predecessor_shard), conn)),
     )
     .await
-}
-
-/// Pure decision behind [`reject_cross_shard_continue_as_new`]'s final verdict
-/// (issue #1308), split out so it is unit-testable without a database.
-pub(super) fn render_cross_shard_continue_as_new_result(
-    target: &str,
-    workflow_id: &str,
-    predecessor_shard: i32,
-    target_shard: crate::types::ShardId,
-    occupancy: &crate::external_target_location::CrossShardOccupancy,
-) -> Result<(), String> {
-    use crate::external_target_location::CrossShardOccupancy;
-    match occupancy {
-        CrossShardOccupancy::Free => Ok(()),
-        CrossShardOccupancy::Occupied { shard } => Err(format!(
-            "continue_as_new into '{target}' would place the successor on shard \
-             {predecessor_shard} (the predecessor's shard, since the seal and the successor \
-             insert are one transaction), but a live run already holds the key ('{target}', \
-             '{workflow_id}') on shard {shard}. Two live runs would share one business key. Keep \
-             this entity on one type and branch internally, or run a single-shard deployment"
-        )),
-        CrossShardOccupancy::Indeterminate { uninspected } => Err(format!(
-            "continue_as_new into '{target}' would place the successor on shard \
-             {predecessor_shard}. The key ('{target}', '{workflow_id}') routes to shard \
-             {} but the fan-out could not check every expected shard for a live run: {}. \
-             Refusing to risk two live runs sharing one business key. Retry the continuation",
-            target_shard.as_i32(),
-            uninspected
-                .iter()
-                .map(|u| format!("shard {} ({})", u.shard, u.reason))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
 }
 
 /// Reject a cross-type continuation whose target declares an
