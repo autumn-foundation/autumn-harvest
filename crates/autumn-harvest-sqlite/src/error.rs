@@ -663,6 +663,11 @@ pub enum SqliteError {
     #[error("{0}")]
     InvalidTlsPolicy(String),
 
+    /// A change of a run-default override breaks a rule of the change, such
+    /// as a zero duration. It holds the Postgres text.
+    #[error("{0}")]
+    InvalidRunDefault(String),
+
     /// A write ledger entry, or a stored ledger row, breaks a ledger rule
     /// (issue #3072). A refused batch writes no row.
     #[error(transparent)]

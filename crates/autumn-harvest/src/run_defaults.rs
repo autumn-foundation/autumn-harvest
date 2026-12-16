@@ -312,6 +312,12 @@ struct Snapshot {
     activity_writes: u64,
 }
 
+/// The count of workflow write-throughs before a load started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunDefaultsLoadTicket {
+    writes: u64,
+}
+
 /// The in-process copy of the overrides.
 ///
 /// A start path reads it with [`Self::apply`], which takes a read lock and
@@ -530,6 +536,21 @@ impl RunDefaultsCache {
             snapshot.loaded_at = Some(Instant::now());
             snapshot.overrides = Arc::new(map);
         }
+    }
+
+    /// The ticket of a workflow load that starts now.
+    #[must_use]
+    pub const fn load_ticket(&self) -> RunDefaultsLoadTicket {
+        RunDefaultsLoadTicket { writes: 0 }
+    }
+
+    /// Replace the workflow overrides with a load that took `ticket`.
+    pub fn replace_loaded(
+        &self,
+        _ticket: RunDefaultsLoadTicket,
+        overrides: impl IntoIterator<Item = RunDefaultOverride>,
+    ) {
+        self.replace(overrides);
     }
 
     /// Write one change through to the snapshot.
@@ -2005,6 +2026,39 @@ mod tests {
             None,
             "a newer load replaces the map"
         );
+    }
+
+    /// A workflow load that started before a write-through never brings back
+    /// the old value. A dropped load leaves the snapshot stale.
+    #[test]
+    fn a_workflow_load_older_than_a_write_through_keeps_the_write() {
+        let cache = RunDefaultsCache::new();
+        let ticket = cache.load_ticket();
+        cache.write_through("etl", limit_only(3));
+        cache.replace_loaded(ticket, []);
+        assert_eq!(
+            cache.get("etl"),
+            Some(limit_only(3)),
+            "the stale load is dropped"
+        );
+        assert!(
+            cache.is_stale(RUN_DEFAULTS_TTL),
+            "a dropped load is no load"
+        );
+        let ticket = cache.load_ticket();
+        cache.replace_loaded(ticket, []);
+        assert_eq!(cache.get("etl"), None, "a newer load replaces the map");
+        assert!(!cache.is_stale(RUN_DEFAULTS_TTL));
+    }
+
+    /// An activity write-through does not drop a workflow load.
+    #[test]
+    fn an_activity_write_never_drops_a_workflow_load() {
+        let cache = RunDefaultsCache::new();
+        let ticket = cache.load_ticket();
+        cache.write_through_activity("charge", LONGER);
+        cache.replace_loaded(ticket, [stored("etl", limit_only(3))]);
+        assert_eq!(cache.get("etl"), Some(limit_only(3)));
     }
 
     #[test]

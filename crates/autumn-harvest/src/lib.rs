@@ -694,6 +694,8 @@ pub mod ramp_guard;
 /// Keep a by-id task row statement on the primary key.
 #[doc(hidden)]
 pub mod row_guard;
+/// The rules of a run-default override. Shared by both backends.
+pub mod run_default_rules;
 /// Operator overrides for per-type `sla` and `execution_timeout` (issue #2387).
 pub mod run_defaults;
 #[cfg(feature = "sandbox-activities")]
