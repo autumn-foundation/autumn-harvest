@@ -103,6 +103,11 @@ const CANDIDATES: &str = "\
 /// index `idx_harvest_executions_fork_source`. The bound is one link past
 /// the lineage walk, as on Postgres.
 ///
+/// A fork is open while it runs or is paused. A `FAILED` fork with a dead
+/// letter is open too, as on Postgres. A redrive deletes the dead letter
+/// and reopens the run in one commit, so each snapshot sees one of the two
+/// open shapes. A `CALLBACK` dead letter redrives only a delivery.
+///
 /// The last `WorkflowForked` marker of a fork sets its mode. A fork with no
 /// marker, or a marker with no `effects` key, fails safe as recorded. A live
 /// fork and a quiet live fork read no source, so they keep nothing.
@@ -118,7 +123,11 @@ const PINNED_BY_RECORDED_FORK: &str = "\
     ) \
     SELECT EXISTS ( \
         SELECT 1 FROM descendant d JOIN harvest_executions f ON f.exec_id = d.id \
-         WHERE f.state IN ('RUNNING', 'PAUSED') \
+         WHERE (f.state IN ('RUNNING', 'PAUSED') \
+                OR (f.state = 'FAILED' AND EXISTS ( \
+                    SELECT 1 FROM harvest_dead_letters dl \
+                     WHERE dl.exec_id = f.exec_id \
+                       AND upper(dl.task_type) <> 'CALLBACK'))) \
            AND COALESCE((SELECT json_extract(m.event_json, '$.data.effects') \
                  FROM harvest_events m \
                  WHERE m.exec_id = f.exec_id \
