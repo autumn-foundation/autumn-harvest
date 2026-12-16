@@ -20,7 +20,7 @@ mod workers;
 
 pub use continue_as_new::{
     CrossShardContinueAsNewFastPath, SuccessorSlot, classify_cross_shard_continue_as_new,
-    classify_successor_slot,
+    classify_successor_slot, render_cross_shard_continue_as_new_result,
 };
 pub use delivery::{ByIdVerdict, classify_by_id_outcome, should_record_other_live_observed};
 pub use location::{

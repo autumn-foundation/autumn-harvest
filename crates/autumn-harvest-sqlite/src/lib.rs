@@ -169,9 +169,10 @@
 //!   The last two apply because this backend supports child workflows and external
 //!   signals (issue #2026). The executor threads the same global caps into the
 //!   context. So the only boundaries this backend enforces directly are the two
-//!   ingress rejections and the activity-result normalization. All caps use the
-//!   GLOBAL default constants (this backend has no per-workflow / per-activity cap
-//!   override); a `0` cap means uncapped, matching the core convention.
+//!   ingress rejections and the activity-result normalization. Each cap is the
+//!   GLOBAL default constant. A type that declares a larger `max_input_bytes` or
+//!   `max_result_bytes` raises its own cap. The payload caps of a builder do not
+//!   reach this backend. A `0` cap means uncapped, matching the core convention.
 //!
 //! # Crash-model bound (accepted non-goal)
 //!
@@ -1010,6 +1011,7 @@ mod error;
 mod external_task;
 pub mod fence;
 pub mod fleet_epoch;
+pub mod fleet_occupancy;
 mod fork;
 mod history_cache;
 mod history_cap;
@@ -1076,6 +1078,7 @@ pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
+pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
 pub use crate::history_cap::HistoryCapReason;
 pub use crate::history_page::{

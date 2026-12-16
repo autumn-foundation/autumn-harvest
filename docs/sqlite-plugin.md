@@ -514,6 +514,32 @@ file of another host cannot be read. So with ownership on, such a request
 answers `409` and names the slots that it could not check. Leave out
 `workflow_id`, and the fork derives a key that no other run holds.
 
+A continue-as-new into another type keeps its `workflow_id`, so the key of
+the target type can route to another slot. The successor still lands in the
+file of its predecessor. So before the successor starts, the driver looks
+for a run of the target key in the other files, as a Postgres worker reads
+each shard:
+
+- A run in a slot file whose key routes to another slot reads its own file,
+  then the control file and each other slot file.
+- A run in a slot file whose key routes to its own slot reads its own file
+  and the control file.
+- A run in the control file, such as a schedule fire or a start of app
+  code, reads its own file and each slot file.
+
+A run in any state except `CONTINUED_AS_NEW` or `TERMINATED` holds the key.
+Such a run fails the continuing run with the Postgres reason. When the
+reason names the shard `unencoded`, that shard is the control file. A slot
+with no file holds no run.
+
+A slot file of another host cannot be read. So with ownership on, each
+cross-type continuation whose key routes to a slot of another host fails
+closed, every time. A retry on the same host fails again. Keep such an
+entity on one type, or put the slots of the deployment on one host. The
+probe opens each file read only. A slot file that no driver has open then
+keeps an empty `-wal` and `-shm` file after the read, until its next writer
+closes it.
+
 ### The layout row
 
 The first boot in slot mode or tenant mode writes the table
@@ -977,8 +1003,12 @@ steps. One file is one shard, so each body names shard `0`.
   with. The payload caps and the usage limits come from the builder, as on
   Postgres. `tls` carries the policy of the process, its counters and the
   stored row, as on Postgres. `tls.stored` is `null` until an operator
-  stores a policy. This backend enforces no payload cap and offloads no
-  payload by size, so those fields report the configuration only.
+  stores a policy. The runtime does not apply the payload caps of the
+  builder. It enforces the engine defaults: 2 MiB for a workflow input, a
+  memo, an activity input and an activity result, and 256 KiB for a signal
+  payload. A workflow or activity type that declares a larger cap raises its
+  own cap. The runtime offloads no payload by size. So the cap and offload
+  fields report the configuration of the builder, not the limits that apply.
 - `GET /admin/overrides` lists the schedule overrides. This backend has no
   run default or activity default override, so those lists are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,

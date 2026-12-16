@@ -62,6 +62,22 @@ pub struct UninspectedShard {
     pub kind: UninspectedReasonKind,
 }
 
+impl UninspectedShard {
+    /// A shard that a fan-out could not read, with the reason for the log
+    /// line and its bounded kind.
+    ///
+    /// A backend outside this crate builds its fan-out answer with it. The
+    /// struct is `#[non_exhaustive]`, so it has no literal form there.
+    #[must_use]
+    pub fn new(shard: ShardId, reason: impl Into<String>, kind: UninspectedReasonKind) -> Self {
+        Self {
+            shard,
+            reason: reason.into(),
+            kind,
+        }
+    }
+}
+
 /// Where a `(workflow_name, workflow_id)`-addressed target actually lives.
 ///
 /// Named *location*, not *placement*. That distinction is the whole point of
