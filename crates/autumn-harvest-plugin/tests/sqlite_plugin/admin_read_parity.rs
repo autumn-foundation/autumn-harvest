@@ -348,6 +348,64 @@ async fn preflight_endpoint_returns_all_green_single_shard_report() {
     assert_eq!(shards["details"]["shards"][0]["shard_id"], json!(0));
 }
 
+/// Store one dead letter of a gone run in the Harvest file under `dir`.
+fn dead_letter(dir: &Path) {
+    rusqlite::Connection::open(dir.join("app.harvest.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+                input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+                quota_key) \
+             VALUES (?1, ?2, 'default', 'workflow', ?3, NULL, '{}', 'boom', 1, 0, \
+                     NULL, NULL, 'billed', NULL)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+}
+
+/// The `dlq_read_access` check of `report`.
+fn dlq_check(report: &Answer) -> Value {
+    report.body["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "dlq_read_access")
+        .cloned()
+        .unwrap_or_else(|| panic!("no dlq_read_access check: {report:?}"))
+}
+
+/// The preflight reads the dead letters of the file, as the Postgres check
+/// reads each shard. It reports the depth of the one shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_reports_the_dead_letter_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let empty = dlq_check(&get(&client, "/admin/preflight").await);
+    assert_eq!(empty["status"], "pass", "{empty}");
+    assert_eq!(
+        empty["summary"],
+        "dead-letter queue read access is available on every configured shard"
+    );
+    assert_eq!(empty["affected_shards"], json!([]));
+    assert_eq!(
+        empty["details"]["shards"],
+        json!([{ "shard_id": 0, "status": "pass", "dead_letter_count": 0 }])
+    );
+
+    dead_letter(dir.path());
+    dead_letter(dir.path());
+    let report = get(&client, "/admin/preflight").await;
+    assert_eq!(report.body["overall_status"], "pass", "{report:?}");
+    let check = dlq_check(&report);
+    assert_eq!(check["details"]["shards"][0]["dead_letter_count"], json!(2));
+}
+
 // ── Usage (usage_integration.rs) ────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]

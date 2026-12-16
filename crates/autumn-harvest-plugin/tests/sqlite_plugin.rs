@@ -133,6 +133,9 @@ mod audit_export_parity;
 #[path = "sqlite_plugin/agent_routes_parity.rs"]
 mod agent_routes_parity;
 
+#[path = "sqlite_plugin/dlq_parity.rs"]
+mod dlq_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
