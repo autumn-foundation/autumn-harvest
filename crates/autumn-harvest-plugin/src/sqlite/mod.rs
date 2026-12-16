@@ -35,6 +35,7 @@ mod admission;
 pub mod agent;
 mod answers;
 mod api;
+mod audit_export;
 mod batch;
 mod calendars;
 mod circuits;
@@ -204,6 +205,8 @@ struct Slot {
     wake_sweep: Option<Relay>,
     /// The write ledger pump of the control file (issue #3074).
     ledger_pump: Option<Relay>,
+    /// The audit exporter of the control file (issue #953).
+    audit_pump: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -269,6 +272,9 @@ struct StartParts {
     /// `HarvestPlugin::cost_deferrable_activities`. The start resolves it
     /// into the cost hold of the worker configuration.
     cost_deferral: crate::cost::CostDeferral,
+    /// The `audit_export_*` options, resolved as on Postgres. `None` runs
+    /// no exporter (issue #953).
+    audit_export: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
 }
 
 impl StartParts {
@@ -305,6 +311,21 @@ impl StartParts {
             metrics,
             write_ledger: builder.write_ledger_config(),
             cost_deferral,
+            audit_export: crate::audit_sink::runtime_config(builder.audit_export_config()),
+        }
+    }
+
+    /// The retention options of the token and audit store. The file is
+    /// shard `0` of the retention config.
+    fn audit_store(&self) -> AuditStore {
+        AuditStore {
+            retention_days: self.audit_retention_days,
+            guard: autumn_harvest_sqlite::audit_export::PurgeGuard {
+                protect_unexported: self
+                    .retention
+                    .protects_unexported_audit(autumn_harvest::types::ShardId::new(0)),
+                export_configured: self.audit_export.is_some(),
+            },
         }
     }
 
@@ -347,6 +368,10 @@ fn refuse_build(
         builder.activity_infos(),
     ) {
         panic!("{message}");
+    }
+    // `try_build` refuses these options on Postgres (issue #953).
+    if let Err(error) = builder.validate_audit_export() {
+        panic!("{error}");
     }
 }
 
@@ -540,7 +565,7 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let (driver, fleet, relay, wake_sweep, ledger_pump) = {
+    let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
             slot.driver.take(),
@@ -548,8 +573,16 @@ async fn stop(slot: &Mutex<Slot>) {
             slot.relay.take(),
             slot.wake_sweep.take(),
             slot.ledger_pump.take(),
+            slot.audit_pump.take(),
         )
     };
+    // The exporter releases its claim, so the next start sends it at once.
+    if let Some((stop, task)) = audit_pump {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite audit exporter did not stop cleanly");
+        }
+    }
     // The pump releases its claim through the driver, so it stops first.
     if let Some((stop, task)) = ledger_pump {
         stop.cancel();
@@ -912,6 +945,7 @@ async fn start(
     .map_err(AutumnError::service_unavailable_msg)?;
     let tick = Duration::from_millis(sqlite_config.tick_ms);
     let effective_config = Arc::new(parts.effective_config(tick));
+    let audit = parts.audit_store();
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,
@@ -938,12 +972,7 @@ async fn start(
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
-    let (runtime, stores) = open_control(
-        path.clone(),
-        Arc::clone(&registry),
-        parts.audit_retention_days,
-    )
-    .await?;
+    let (runtime, stores) = open_control(path.clone(), Arc::clone(&registry), audit).await?;
     let retention = Arc::new(Retention::new(&registry.retention));
     let driver = Driver::start(runtime, tick, Arc::clone(&retention));
     let reader = match open_reader(&path, &registry) {
@@ -966,6 +995,7 @@ async fn start(
     keep_control(state, slot, driver, &handle, runtime_config.outbox, tick).await?;
     state.insert_extension(handle.clone());
     api_state.install_sqlite_handle(handle.clone());
+    start_audit_export(slot, parts.audit_export, &auth_store, tick);
     #[cfg(feature = "connectors")]
     start_connectors(slot, api_state, &registry, auth_store);
     let _ = handles.control.set(handle);
@@ -1079,13 +1109,19 @@ struct ControlStores {
 async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
-    audit_retention_days: i64,
+    audit: AuditStore,
 ) -> autumn_web::AutumnResult<(autumn_harvest_sqlite::SqliteRuntime, ControlStores)> {
     tokio::task::spawn_blocking(move || {
         let mut runtime = Driver::open(&path, &registry)?;
         Driver::upsert_code_schedules(&mut runtime, &registry)?;
+        // The export gates go first: the retention purges on open.
         let auth_store = autumn_harvest_sqlite::SqliteAuthStore::open(&path)
-            .and_then(|store| store.with_audit_retention_days(audit_retention_days))
+            .map(|store| {
+                store
+                    .with_audit_export_configured(audit.guard.export_configured)
+                    .with_protect_unexported_audit(audit.guard.protect_unexported)
+            })
+            .and_then(|store| store.with_audit_retention_days(audit.retention_days))
             .map_err(|error| {
                 format!(
                     "cannot open the token and audit store on {}: {error}",
@@ -1110,6 +1146,38 @@ async fn open_control(
     .await
     .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
     .map_err(AutumnError::service_unavailable_msg)
+}
+
+/// The retention options of the token and audit store of the control file.
+#[derive(Clone, Copy)]
+struct AuditStore {
+    /// `audit_retention_days` of the retention config.
+    retention_days: i64,
+    /// The rows that the purge keeps for the audit export.
+    guard: autumn_harvest_sqlite::audit_export::PurgeGuard,
+}
+
+/// Publish the audit export config, and start its exporter (issue #953).
+///
+/// The config goes to the process-wide slot, as on Postgres. The delivery
+/// compares its config with that slot, so a sink replaced in flight sends
+/// the batch again. With no export, nothing is published: the slot of
+/// another runtime in this process stays as it is. The exporter polls at
+/// `tick`, the interval of the driver.
+fn start_audit_export(
+    slot: &Mutex<Slot>,
+    config: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
+    store: &Arc<autumn_harvest_sqlite::SqliteAuthStore>,
+    tick: Duration,
+) {
+    let Some(config) = config else {
+        return;
+    };
+    autumn_harvest::audit_export::set_global_audit_export_config(Some(Arc::clone(&config)));
+    let pump = audit_export::start(Arc::clone(store), config, tick);
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .audit_pump = Some(pump);
 }
 
 /// Start the broker connectors on the control Harvest (issue #2471).

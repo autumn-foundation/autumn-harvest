@@ -2,38 +2,11 @@
 //!
 //! The claim does no network I/O and holds no lock across it.
 
+use super::deliver::ClaimedBatch;
 use super::wire::AuditExportRecord;
 use super::wire::MAX_EXPORT_BATCH_SIZE;
 use jiff::Timestamp;
 use jiff_diesel::ToDiesel;
-
-/// What a successful claim hands back to the delivery step.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone)]
-pub struct ClaimedBatch {
-    /// The shard this batch belongs to.
-    pub shard: i32,
-    /// The epoch the post-delivery write must be guarded on.
-    pub claim_epoch: i64,
-    /// Failure count before this attempt, threaded into
-    /// [`classify_export_outcome`](super::classify_export_outcome).
-    pub consecutive_failures: i32,
-    /// Records to deliver, ascending by `seq`. Never empty — a claim with
-    /// nothing to send is released instead.
-    pub records: Vec<AuditExportRecord>,
-    /// When this claim's database lease expires — the same `lease_until`
-    /// written to the cursor row inside the claim transaction.
-    ///
-    /// Delivery is bounded by what **remains** of this, not by the full lease
-    /// (issue #953). The lease starts running when the claim commits.
-    /// Serializing the batch and reaching the sink consume some of it. A sink
-    /// call bounded by the whole lease can outlive the row lease. Another
-    /// exporter can then reclaim the shard and bump the epoch, so this
-    /// attempt's acknowledgement is refused. With sink latency near the lease,
-    /// that repeats indefinitely. The cursor never advances and the sink gets
-    /// the same batch over and over.
-    pub lease_until: Timestamp,
-}
 
 /// Create this shard's cursor row if it does not exist, and heartbeat it if it
 /// does. **Never reactivates a retired cursor** — see issue #1273.
@@ -263,8 +236,9 @@ pub async fn claim_shard_chained(
             // ── Stamp the hash chain over the rows just sequenced ─────────
             //
             // Rows sequenced on an earlier tick keep whatever they had. So a
-            // key set later starts the chain at the next sequence.
-            let stamped = match chain_key {
+            // key set later starts the chain at the next sequence. The keyed
+            // checkpoint moves with the head (issue #1838).
+            let checkpoint = match chain_key {
                 Some(key) if last_assigned_seq > cursor.last_assigned_seq => {
                     // Extend only a checkpoint the key accepts. Otherwise a
                     // writer could move the head and have it re-signed.
@@ -278,7 +252,7 @@ pub async fn claim_shard_chained(
                             &anchor,
                         )
                         .await?
-                        .map(|stamped| (key, stamped, anchor.start_seq)),
+                        .map(|checkpoint| (checkpoint, key)),
                         Err(crate::audit_chain::ChainRefusal::Checkpoint) => {
                             tracing::error!(
                                 shard_id,
@@ -300,16 +274,6 @@ pub async fn claim_shard_chained(
                 }
                 _ => None,
             };
-            // The keyed checkpoint moves with the head (issue #1838).
-            let checkpoint = stamped.map(|(key, stamped, start_seq)| {
-                let checkpoint = crate::audit_chain::ChainCheckpoint {
-                    start_seq: start_seq.unwrap_or(stamped.first_seq),
-                    head_seq: stamped.head_seq,
-                    head: stamped.head,
-                    newest_at: stamped.newest_at,
-                };
-                (checkpoint, key)
-            });
 
             // ── Load the batch to deliver ─────────────────────────────────
             //

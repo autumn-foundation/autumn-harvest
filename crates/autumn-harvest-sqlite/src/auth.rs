@@ -5,8 +5,9 @@
 //! - `harvest_api_tokens` holds one row per scoped API token (issue #942).
 //!   It stores the hash of the secret, never the secret.
 //! - `harvest_audit_log` holds one row per audited management call (issue
-//!   #158). A trigger refuses each `UPDATE`, so a row cannot change after
-//!   its write.
+//!   #158). A trigger refuses each `UPDATE` but one: the audit export stamps
+//!   a seq and its chain links once (issue #953). So the fields of a call
+//!   never change after their write.
 //! - `harvest_connector_dead_letters` holds one row per poison broker
 //!   message (issues #944 and #2471). Its idempotency key is unique, so a
 //!   redelivery adds no second row.
@@ -33,12 +34,19 @@ use std::sync::{Mutex, PoisonError};
 
 use jiff::Timestamp;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, params, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension as _, Row, TransactionBehavior, params,
+    params_from_iter,
+};
 use uuid::Uuid;
 
+use crate::audit_export::PurgeGuard;
 use crate::error::{SqliteError, SqliteResult};
 
-/// The tables, the indexes and the audit guard, applied on each open.
+/// The tables and the indexes, applied on each open.
+///
+/// The guard of `harvest_audit_log` comes with the export columns, in
+/// [`crate::audit_export`].
 const AUTH_SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS harvest_api_tokens (
     id              TEXT    PRIMARY KEY,
@@ -73,11 +81,6 @@ CREATE INDEX IF NOT EXISTS harvest_audit_occurred_idx
     ON harvest_audit_log (occurred_at_us DESC, id DESC);
 CREATE INDEX IF NOT EXISTS harvest_audit_actor_idx
     ON harvest_audit_log (actor, occurred_at_us DESC);
-CREATE TRIGGER IF NOT EXISTS harvest_audit_log_immutable_upd
-    BEFORE UPDATE ON harvest_audit_log
-BEGIN
-    SELECT RAISE(ABORT, 'harvest_audit_log rows do not change (issue #2469)');
-END;
 CREATE TABLE IF NOT EXISTS harvest_connector_dead_letters (
     id              TEXT    PRIMARY KEY,
     binding         TEXT    NOT NULL,
@@ -300,6 +303,8 @@ pub struct SqliteAuthStore {
     audit_retention_days: Option<i64>,
     /// The audit writes since the last purge.
     audit_writes: AtomicU64,
+    /// The retention gates of the export (issue #953).
+    purge_guard: PurgeGuard,
 }
 
 impl std::fmt::Debug for SqliteAuthStore {
@@ -342,11 +347,13 @@ impl SqliteAuthStore {
              PRAGMA synchronous = FULL;",
         )?;
         conn.execute_batch(AUTH_SCHEMA)?;
+        crate::audit_export::upgrade(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             reader: None,
             audit_retention_days: None,
             audit_writes: AtomicU64::new(0),
+            purge_guard: PurgeGuard::default(),
         })
     }
 
@@ -382,15 +389,17 @@ impl SqliteAuthStore {
     /// Delete the audit rows older than `cutoff`. Returns how many it
     /// deleted.
     ///
+    /// It keeps each row that a live export still owes, and each
+    /// decommission and reactivate row, as on Postgres. See
+    /// [`crate::audit_export::purge_audit_before`].
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`] when the delete fails.
     pub fn purge_audit_before(&self, cutoff: Timestamp) -> SqliteResult<usize> {
-        self.with_conn(|conn| {
-            Ok(conn.execute(
-                "DELETE FROM harvest_audit_log WHERE occurred_at_us < ?1",
-                params![cutoff.as_microsecond()],
-            )?)
+        let guard = self.purge_guard;
+        self.write_tx(|conn| {
+            crate::audit_export::purge_audit_before(conn, cutoff, guard, Timestamp::now())
         })
     }
 
@@ -496,6 +505,122 @@ impl SqliteAuthStore {
         })
     }
 
+    /// Mark whether this process exports the audit rows (issue #953).
+    ///
+    /// While it does, retention keeps each row that the sink has not
+    /// acknowledged, also before the first claim makes a cursor. It is the
+    /// `is_configured` gate of the Postgres purge. Set it before the first
+    /// purge.
+    #[must_use]
+    pub const fn with_audit_export_configured(mut self, configured: bool) -> Self {
+        self.purge_guard.export_configured = configured;
+        self
+    }
+
+    /// Keep each unexported audit row, as `protect_unexported_audit` does
+    /// on Postgres (issue #1266). Set it before the first purge.
+    #[must_use]
+    pub const fn with_protect_unexported_audit(mut self, protect: bool) -> Self {
+        self.purge_guard.protect_unexported = protect;
+        self
+    }
+
+    /// Run `f` in one `BEGIN IMMEDIATE` writer turn on the write
+    /// connection. It commits when `f` succeeds, and rolls back otherwise.
+    ///
+    /// A route that pairs a change with its audit row runs both in one
+    /// turn, so an applied change always has its row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `f`, or [`SqliteError::Sqlite`] when the turn
+    /// cannot begin or commit.
+    pub fn write_tx<T>(&self, f: impl FnOnce(&Connection) -> SqliteResult<T>) -> SqliteResult<T> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        drop(conn);
+        Ok(value)
+    }
+
+    /// Claim the next audit export batch of `shard` (issue #953).
+    ///
+    /// One writer turn creates or heartbeats the cursor, then claims. A
+    /// retired cursor stays retired.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`crate::audit_export::claim_shard`].
+    pub fn claim_audit_export(
+        &self,
+        shard: i32,
+        config: &autumn_harvest::audit_export::AuditExportRuntimeConfig,
+        now: Timestamp,
+    ) -> SqliteResult<Option<autumn_harvest::audit_export::ClaimedBatch>> {
+        self.write_tx(|conn| {
+            crate::audit_export::ensure_cursor_row(conn, shard, now)?;
+            crate::audit_export::claim_shard(conn, shard, config, now)
+        })
+    }
+
+    /// Apply the outcome of a delivery of `claim` (issue #953).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`crate::audit_export::apply_outcome`].
+    pub fn apply_audit_export(
+        &self,
+        claim: &autumn_harvest::audit_export::ClaimedBatch,
+        outcome: &autumn_harvest::audit_export::ExportOutcome,
+        now: Timestamp,
+    ) -> SqliteResult<bool> {
+        self.write_tx(|conn| {
+            crate::audit_export::apply_outcome(conn, claim.shard, claim.claim_epoch, outcome, now)
+        })
+    }
+
+    /// Give up `claim` before its delivery ends (issue #953).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`crate::audit_export::release_claim`].
+    pub fn release_audit_export(
+        &self,
+        claim: &autumn_harvest::audit_export::ClaimedBatch,
+        now: Timestamp,
+    ) -> SqliteResult<()> {
+        self.write_tx(|conn| {
+            crate::audit_export::release_claim(conn, claim.shard, claim.claim_epoch, now)
+        })
+    }
+
+    /// The audit export status of `shard`, or `None` with no cursor.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`crate::audit_export::export_status`].
+    pub fn audit_export_status(
+        &self,
+        shard: i32,
+        now: Timestamp,
+    ) -> SqliteResult<Option<autumn_harvest::audit_export::AuditExportShardStatus>> {
+        self.with_reader(|conn| crate::audit_export::export_status(conn, shard, now))
+    }
+
+    /// The pending count and the lag above `last_acked_seq`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`crate::audit_export::pending_and_lag`].
+    pub fn audit_pending_and_lag(
+        &self,
+        last_acked_seq: i64,
+        now: Timestamp,
+    ) -> SqliteResult<(i64, f64)> {
+        self.with_reader(|conn| crate::audit_export::pending_and_lag(conn, last_acked_seq, now))
+    }
+
     /// Store one audit row, and return its id.
     ///
     /// # Errors
@@ -503,31 +628,7 @@ impl SqliteAuthStore {
     /// Returns [`SqliteError::Sqlite`] when the insert fails, for example on
     /// an unknown status or source.
     pub fn insert_audit(&self, row: &NewAuditRow<'_>) -> SqliteResult<Uuid> {
-        let id = Uuid::now_v7();
-        self.with_conn(|conn| {
-            conn.execute(
-                &format!(
-                    "INSERT INTO harvest_audit_log ({AUDIT_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
-                ),
-                params![
-                    id.to_string(),
-                    row.occurred_at.as_microsecond(),
-                    row.actor,
-                    row.operation,
-                    row.target_type,
-                    row.target_id,
-                    row.route_or_command,
-                    row.request_id,
-                    row.idempotency_key,
-                    row.status,
-                    row.error_summary,
-                    row.shard_id,
-                    row.source,
-                ],
-            )?;
-            Ok(id)
-        })?;
+        let id = self.with_conn(|conn| insert_audit_row(conn, row))?;
         // A purge failure must not lose the row just written.
         if self.audit_writes.fetch_add(1, Ordering::Relaxed) % PURGE_EVERY == PURGE_EVERY - 1
             && let Err(error) = self.purge_expired_audit()
@@ -706,6 +807,40 @@ fn read_audit(row: &Row<'_>) -> rusqlite::Result<SqliteResult<AuditRow>> {
         shard_id: row.get(11)?,
         source: row.get(12)?,
     }))
+}
+
+/// Store one audit row on `conn`, and return its id.
+///
+/// A route that pairs a change with its audit row calls it inside
+/// [`SqliteAuthStore::write_tx`], so the two commit together.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] when the insert fails.
+pub fn insert_audit_row(conn: &Connection, row: &NewAuditRow<'_>) -> SqliteResult<Uuid> {
+    let id = Uuid::now_v7();
+    conn.execute(
+        &format!(
+            "INSERT INTO harvest_audit_log ({AUDIT_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+        ),
+        params![
+            id.to_string(),
+            row.occurred_at.as_microsecond(),
+            row.actor,
+            row.operation,
+            row.target_type,
+            row.target_id,
+            row.route_or_command,
+            row.request_id,
+            row.idempotency_key,
+            row.status,
+            row.error_summary,
+            row.shard_id,
+            row.source,
+        ],
+    )?;
+    Ok(id)
 }
 
 fn parse_id(raw: &str) -> SqliteResult<Uuid> {

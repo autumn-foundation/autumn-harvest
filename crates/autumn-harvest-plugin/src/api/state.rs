@@ -1350,6 +1350,16 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = Some(store);
     }
 
+    /// The token and audit store of a SQLite app, or `None` before startup
+    /// and on Postgres. The audit export routes run on it (issue #953).
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_auth_store(&self) -> Option<Arc<autumn_harvest_sqlite::SqliteAuthStore>> {
+        self.sqlite_auth_store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Mark this state as the state of a SQLite app.
     #[cfg(feature = "sqlite")]
     pub(crate) fn set_sqlite_backend(&self) {

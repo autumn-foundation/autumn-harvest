@@ -7,6 +7,10 @@ use super::claim::ensure_cursor_row;
 use super::decisions::ExportOutcome;
 use super::decisions::classify_export_outcome;
 #[cfg(feature = "db")]
+use super::deliver::deliver_within_lease;
+#[cfg(feature = "db")]
+use super::deliver::fence_against_sink_swap;
+#[cfg(feature = "db")]
 use super::index::spawn_unexported_index_build_if_due;
 #[cfg(feature = "db")]
 use super::index::until_cancelled;
@@ -19,11 +23,7 @@ use super::runtime_config::report_export_disabled;
 #[cfg(feature = "db")]
 use super::runtime_config::split_reserve;
 #[cfg(feature = "db")]
-use super::scanner::deliver_within_lease;
-#[cfg(feature = "db")]
 use super::scanner::emit_lag_and_observed;
-#[cfg(feature = "db")]
-use super::scanner::fence_against_sink_swap;
 use super::sink::AuditBatch;
 use super::sink::SinkAttempt;
 use super::wire::export_headers;

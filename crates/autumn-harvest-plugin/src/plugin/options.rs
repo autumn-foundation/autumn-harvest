@@ -147,6 +147,21 @@ impl HarvestPlugin {
         self
     }
 
+    /// Export the audit rows to a sink (issue #953).
+    ///
+    /// It calls `HarvestBuilder::audit_export`, so it works on both
+    /// backends. The fields are the `audit_export_*` options of the
+    /// builder. A bad webhook, a webhook with no secret or a short chain key
+    /// fails the start. See `docs/audit-export.md`.
+    #[must_use]
+    pub fn audit_export(
+        mut self,
+        config: autumn_harvest::audit_export::AuditExportBuilderConfig,
+    ) -> Self {
+        self.builder = self.builder.audit_export(config);
+        self
+    }
+
     /// Configure the background retention job (history/audit pruning).
     #[must_use]
     pub fn retention(mut self, config: autumn_harvest::retention::RetentionConfig) -> Self {

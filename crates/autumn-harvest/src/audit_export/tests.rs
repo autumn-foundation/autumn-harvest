@@ -3,6 +3,10 @@
 #[cfg(feature = "db")]
 use super::checker::audit_export_liveness_interval;
 #[cfg(feature = "db")]
+use super::deliver::deliver_within_lease;
+#[cfg(feature = "db")]
+use super::deliver::fence_against_sink_swap;
+#[cfg(feature = "db")]
 use super::index::BuildEnd;
 #[cfg(feature = "db")]
 use super::index::BuildKey;
@@ -45,10 +49,6 @@ use super::runtime_config::disabled_tick_shards;
 use super::runtime_config::report_if_disabled;
 #[cfg(feature = "db")]
 use super::runtime_config::split_reserve;
-#[cfg(feature = "db")]
-use super::scanner::deliver_within_lease;
-#[cfg(feature = "db")]
-use super::scanner::fence_against_sink_swap;
 use super::*;
 use jiff::Timestamp;
 use std::time::Duration;

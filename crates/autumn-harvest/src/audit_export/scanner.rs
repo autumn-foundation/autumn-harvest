@@ -7,6 +7,10 @@ use super::claim::ensure_cursor_row;
 use super::decisions::ExportOutcome;
 use super::decisions::classify_export_outcome;
 #[cfg(feature = "db")]
+use super::deliver::deliver_within_lease;
+#[cfg(feature = "db")]
+use super::deliver::fence_against_sink_swap;
+#[cfg(feature = "db")]
 use super::index::notice_missing_unexported_index;
 use super::runtime_config::AuditExportRuntimeConfig;
 use super::runtime_config::SHARD_ACQUIRE_BOUND;
@@ -24,79 +28,6 @@ use super::status::export_lag_seconds;
 use super::wire::export_headers;
 use super::wire::serialize_batch;
 use jiff::Timestamp;
-
-/// Deliver `batch`, bounded by what remains of this claim's database lease.
-///
-/// Never the full `config.lease` (issue #953). The lease starts running when
-/// the claim commits. Claiming, serializing and signing the batch have already
-/// consumed part of it. Bounding by the whole lease would let the call outlive
-/// the row lease. Another exporter can then reclaim the shard and bump the
-/// epoch. So this attempt's acknowledgement is refused and the batch is
-/// redelivered. At sink latencies near the lease, that never converges. The
-/// cursor stays put while the sink receives the same batch forever.
-///
-/// An already-elapsed remainder is not skipped. It is an immediate timeout,
-/// classified like any other transport failure. So the cursor is held and the
-/// batch retried under a fresh claim. Never a loss.
-#[cfg(feature = "db")]
-pub(super) async fn deliver_within_lease(
-    config: &AuditExportRuntimeConfig,
-    batch: &AuditBatch<'_>,
-    lease_until: Timestamp,
-) -> SinkAttempt {
-    let remaining = std::time::Duration::try_from(lease_until - Timestamp::now())
-        .unwrap_or(std::time::Duration::ZERO);
-    tokio::time::timeout(remaining, config.sink.deliver(batch))
-        .await
-        .unwrap_or_else(|_| {
-            SinkAttempt::transport_error(format!(
-                "audit sink did not respond within the {}s remaining on this claim's {}s \
-                 export lease",
-                remaining.as_secs(),
-                config.lease.as_secs()
-            ))
-        })
-}
-
-/// Discard a delivery whose sink was replaced while it was in flight.
-///
-/// `read_global_audit_export_config` clones the `Arc` at the top of a tick. A
-/// second runtime that publishes a different sink does not disturb that clone.
-/// So the batch reaches the OLD destination (issue #953). `apply_outcome` is
-/// guarded on `claim_epoch`, which a config swap does not change. So a 2xx
-/// from the old sink would advance the cursor. The records would be
-/// delivered, marked delivered, and absent from the SIEM the operator actually
-/// configured.
-///
-/// Comparing the `Arc` this attempt used against the one now installed closes
-/// that window. A mismatch becomes a transport failure, so the cursor is held
-/// and the batch is redelivered under the new sink. The old sink keeps its
-/// copy — that is the at-least-once contract, not a leak.
-///
-/// A `current` of `None` also counts as swapped. Export was turned off
-/// mid-flight. Advancing the cursor on the retired sink's answer would strand
-/// those records.
-///
-/// Takes `current` rather than reading the global itself. So the decision is
-/// a pure function of its inputs, the same shape as
-/// [`classify_export_outcome`]. A version that read the process-wide static
-/// could only be tested by mutating that static. Two tests failed on CI for
-/// exactly that reason while they passed locally.
-#[cfg(feature = "db")]
-pub(super) fn fence_against_sink_swap(
-    attempt: SinkAttempt,
-    delivered_with: &std::sync::Arc<AuditExportRuntimeConfig>,
-    current: Option<&std::sync::Arc<AuditExportRuntimeConfig>>,
-) -> SinkAttempt {
-    if current.is_some_and(|current| std::sync::Arc::ptr_eq(current, delivered_with)) {
-        return attempt;
-    }
-    SinkAttempt::transport_error(
-        "the audit sink was replaced while this batch was in flight; holding the cursor so \
-         the batch is redelivered to the newly configured sink"
-            .to_string(),
-    )
-}
 
 /// Export one batch for one shard on one connection.
 ///

@@ -631,9 +631,14 @@ so with a Harvest per tenant, only an activity of your own that calls
 section of the audit export guide has the fields, the OCSF shape, the
 keyed digests, the chain and the erasure rule.
 
-The write ledger is not the audit export. The `audit_export_webhook`,
-`audit_export_sink` and other `audit_export_*` options do nothing on SQLite
-yet: this backend streams no `harvest_audit_log` row until #2947.
+The write ledger is not the audit export. `HarvestPlugin::audit_export`
+sets the `audit_export_*` options, the same on both backends. On SQLite the
+plugin then runs an exporter at the driver tick. It streams the
+`harvest_audit_log` rows of the control file as shard `0`, with the
+Postgres batch, signature and chain. A bad webhook, a webhook with no
+secret and a short chain key fail the build. The four audit export routes
+serve the control Harvest, with the Postgres bodies and audit rows. See
+[the audit export guide](audit-export.md).
 
 ## The transactional outbox
 
@@ -1462,7 +1467,7 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
   its succeeded row answers an error, although the write took effect.
 - **A webhook or connector start writes no audit row.** On Postgres the
   trigger calls the start route, which writes one (#2947).
-- The token and audit routes serve the control Harvest. No
+- The token, audit and audit export routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 
 ## What the SQLite backend refuses

@@ -118,6 +118,7 @@ mod checker;
 mod claim;
 mod decisions;
 mod decommission;
+mod deliver;
 mod index;
 mod redrive;
 mod runtime_config;
@@ -141,8 +142,6 @@ pub use checker::spawn_audit_export_checker_for_shard;
 #[cfg(feature = "db")]
 pub use checker::spawn_audit_export_checker_for_shard_with_ledger;
 #[cfg(feature = "db")]
-pub use claim::ClaimedBatch;
-#[cfg(feature = "db")]
 pub use claim::claim_shard;
 #[cfg(feature = "db")]
 pub use claim::claim_shard_chained;
@@ -154,6 +153,8 @@ pub use decisions::RewindOutcome;
 pub use decisions::classify_export_outcome;
 pub use decisions::resolve_rewind;
 pub use decommission::DecommissionOutcome;
+pub use decommission::OP_AUDIT_EXPORT_DECOMMISSION;
+pub use decommission::OP_AUDIT_EXPORT_REACTIVATE;
 pub use decommission::ReactivateOutcome;
 #[cfg(feature = "db")]
 pub use decommission::decommission_cursor;
@@ -163,6 +164,8 @@ pub use decommission::decommission_cursor_locked;
 pub use decommission::reactivate_cursor;
 #[cfg(feature = "db")]
 pub use decommission::reactivate_cursor_locked;
+pub use deliver::ClaimedBatch;
+pub use deliver::deliver_claim;
 #[cfg(feature = "db")]
 pub use index::INDEX_BUILD_REFUSED_RETRY;
 pub use index::UNEXPORTED_INDEX_DDL;
@@ -176,6 +179,7 @@ pub use index::ensure_unexported_index;
 pub use index::index_build_needs_owner;
 pub use index::unexported_index_ddl_in;
 pub use index::unexported_index_drop_ddl_in;
+pub use redrive::OP_AUDIT_EXPORT_REDRIVE;
 pub use redrive::RewindRequest;
 #[cfg(feature = "db")]
 pub use redrive::count_redrive_recoverable;

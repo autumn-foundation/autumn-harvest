@@ -1,0 +1,130 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/audit_export.rs`. See `docs/ledger/README.md`.
+# The exporter claims and applies once per tick. The admin routes move the cursor per request.
+
+["apply_outcome"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["chain_anchor"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["claim_shard"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["decommission_cursor_locked"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["ensure_cursor_row"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["pending_and_lag"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["purge_audit_before"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log", "harvest_audit_purge_watermark"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["reactivate_cursor_locked"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["read_cursor"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["redrive_recovery_counts"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["redrive_window_truncated"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_audit_purge_watermark"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["release_claim"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["rewind_cursor_locked"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["stamp_unexported"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["upgrade"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log", "harvest_audit_purge_watermark"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"
+
+["write_checkpoint"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/audit_export.md"

@@ -1569,11 +1569,30 @@ section of the audit export guide has the switch, the fields, the OCSF
 shape, the keyed digests, the chain and the erasure rule. They are the
 same on both backends.
 
-**The audit export is not the write ledger.** This backend streams the
-write ledger only. It has no export of `harvest_audit_log` until #2947, so
-the `audit_export_*` options of the builder do nothing here. The two
-streams share no seq and no chain, so the write ledger closes no part of
-#2947.
+**The audit export is not the write ledger.** This backend streams both.
+The two streams share no seq and no chain. The audit export streams
+`harvest_audit_log`, as on Postgres
+([the audit export guide](audit-export.md)). `HarvestBuilder::audit_export`
+and the `audit_export_*` options set it, and `HarvestPlugin::audit_export`
+passes them through. A bad webhook, a webhook with no secret and a short
+chain key fail the build, as `try_build` does on Postgres.
+
+The token and audit store of the control file holds the cursor and the
+purge watermark. One file is one shard, so the exporter streams shard `0`.
+A claim stamps the next seq on each row with none, links each row into the
+keyed chain, and leases the batch. Each claim and each apply runs in one
+`BEGIN IMMEDIATE` turn, which takes the place of the Postgres row lock. The
+plugin runs the exporter at the driver tick. The delivery, the signature,
+the sink fence and the outcome rule are the core ones, so a batch has the
+same bytes and headers on both backends.
+
+A trigger lets the exporter stamp a row once. It refuses each other
+change. The retention purge keeps each row that a live export still owes,
+and each decommission and reactivate row, as on Postgres. The four routes
+`GET /admin/audit-export` and `POST /admin/audit-export/{redrive,
+decommission, reactivate}` keep the Postgres bodies, status codes and audit
+rows. A shard other than `0` is not configured, so a move on it answers
+`503`.
 
 ---
 
@@ -2599,8 +2618,7 @@ implementation does not ship. The silent gaps follow the list.
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.
 - The synthetic canary and its routes: #2946.
-- The audit export routes, and the audit row of a webhook or connector
-  start: #2947. The runtime keeps the run tenant, the management API binds
+- The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
   it, and retention honours the tenant ages. The cost hold runs, and each
   workflow write route writes its Postgres audit rows. Each agent option
   runs, also with a Harvest per tenant.
@@ -2610,8 +2628,7 @@ implementation does not ship. The silent gaps follow the list.
   plugin: #2949. The runtime stores, replays and redrives dead letters.
 
 The silent gaps have issues too. An activity's `default_queue` routing
-(#2948) is accepted and ignored. So are the `audit_export_*` options of the
-plugin builder, until #2947. A workflow's `chain_execution_timeout` is
+(#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is
 accepted and ignored too. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the

@@ -2100,7 +2100,7 @@ fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
 /// `table`/`column` are backend-internal string LITERALS, never caller input. So
 /// the `PRAGMA table_info(...)` probe can interpolate them safely. A `PRAGMA` takes
 /// its table name as a bare identifier, not a bindable parameter.
-fn add_column_if_absent(
+pub fn add_column_if_absent(
     conn: &Connection,
     table: &str,
     column: &str,

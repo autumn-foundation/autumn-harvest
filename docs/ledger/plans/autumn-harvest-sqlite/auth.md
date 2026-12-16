@@ -26,7 +26,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_connector_
 |---|---|---|
 | 1 | `SELECT idempotency_key FROM harvest_connector_dead_letters ORDER BY failed_at_us, id` | `harvest_connector_dead_letters`: no usable index |
 
-## `SqliteAuthStore::insert_audit`
+## `insert_audit_row`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
@@ -70,14 +70,6 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT id, name, token_hash, scope, created_at_us, expires_at_us, last_used_at_us, revoked_at_us,...` | `harvest_api_tokens`: full scan of index `harvest_api_tokens_created_idx` |
-
-## `SqliteAuthStore::purge_audit_before`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `DELETE FROM harvest_audit_log WHERE occurred_at_us < ?1` | `harvest_audit_log`: Search on `harvest_audit_occurred_idx` |
 
 ## `SqliteAuthStore::revoke_token`
 
