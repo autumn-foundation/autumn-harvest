@@ -129,7 +129,14 @@ A complete, runnable version is in
   moves a run to `PAUSED`, and `resume_workflow(exec, actor)` moves it back
   and shifts its open deadlines by the pause span. The rules follow Postgres.
   A paused run runs no cycle, so its activities and timers wait too. A pause
-  past `max_workflow_pause_duration` resumes itself.
+  past `max_workflow_pause_duration` resumes itself. A pause does not move
+  the chain deadline.
+- **Run ceilings.** `set_run_ceilings(RunCeilings)` takes the
+  `max_workflow_execution_timeout` and `max_workflow_chain_timeout` of
+  `HarvestBuilder`. The rules follow Postgres. The execution ceiling caps
+  the run timeout of a start. The chain ceiling caps the chain cap of a
+  start and is its default. A detached child gets no run timeout and no
+  chain cap. Each run stores its chain deadline, but no run ends at it yet.
 - **Activity and queue pause (issue #2938).** `pause_activity(name, reason,
   actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of
   one activity type or one queue. A resume credits the held time to the

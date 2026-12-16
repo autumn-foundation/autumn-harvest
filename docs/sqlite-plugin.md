@@ -598,6 +598,12 @@ flowchart LR
   Postgres. `HarvestSqlite::pause_workflow` and `resume_workflow` pause and
   resume a run from app code. See
   [the backend guide](sqlite-backend.md#pause-and-resume-a-run-issue-2938).
+- **Run ceilings.** The plugin passes the `max_workflow_execution_timeout`
+  and `max_workflow_chain_timeout` of its builder to each file, as the
+  Postgres plugin passes them to its worker. `HarvestPlugin` has no setter
+  for them on either backend, so both stay unset. The build refuses a
+  workflow duration past the Postgres range, as `try_build` does. Each run
+  stores its chain deadline, but no run ends at it yet.
 
 ## App state in activities
 

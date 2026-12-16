@@ -205,3 +205,18 @@ shard alone holds more running runs than the sample. Tests:
 `replay_canary` in the SQLite suite, `replay_canary_parity` in the SQLite
 plugin suite, `replay_canary_tests` in the core suite and
 `replay_canary_integration`.
+
+**SQLite stores the chain deadline and applies the run ceilings.** Each
+SQLite run now stores `chain_execution_timeout` and its chain deadline, and
+carries them by the Postgres rules. A retry and a continue-as-new keep the
+chain, across types too. A reset and a fork count it again from their own
+start. A rerun applies the ceilings again. `SqliteRuntime::set_run_ceilings`
+takes the `max_workflow_execution_timeout` and `max_workflow_chain_timeout`
+of the builder, and the plugin passes them to each file. No SQLite run ends
+at its chain deadline yet. **Behaviour change:** a detached SQLite child no
+longer takes the run timeout of its type, as on Postgres. A detached child
+that timed out before now runs with no run deadline. The core adds
+`child_chain_timeout`, the builder getters of both ceilings and
+`validate_workflow_durations`, and moves the timeout rules to the ungated
+module `timeout_rules`. Tests: `chain_timeout` in the SQLite suite and
+`an_out_of_range_chain_timeout_fails_the_build` in `sqlite_plugin`.

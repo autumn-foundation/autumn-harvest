@@ -743,6 +743,19 @@ paused changes nothing and returns `newly_resumed = false`.
 
 Replay skips both events, so a paused history replays on any backend.
 
+**The run ceilings.** `set_run_ceilings` takes the
+`max_workflow_execution_timeout` and `max_workflow_chain_timeout` of
+`HarvestBuilder`, as the plugin does. The execution ceiling caps the run
+timeout of a start. The chain ceiling caps the chain cap of a start, and it
+is the default when the type declares none. Each run stores its chain
+deadline. A retry and a continue-as-new carry it, across types too. A reset
+and a fork count it again from their own start, with no ceiling. A rerun
+applies both ceilings again. An awaited child keeps the run timeout of its
+type, and the chain ceiling caps its chain cap but is no default. A
+detached child gets no run timeout and no chain cap. A pause does not move
+the chain deadline. A deadline past the timestamp range is stored as no
+deadline. No run ends at its chain deadline yet.
+
 **The pause ceiling.** A pause longer than
 `max_workflow_pause_duration` resumes itself with the actor
 `auto-resume(timeout)`. The default is 24 hours, as on Postgres. Set it with
@@ -2700,7 +2713,7 @@ implementation does not ship. The silent gaps follow the list.
 
 The silent gaps have issues too. An activity's `default_queue` routing
 (#2948) is accepted and ignored. A workflow's `chain_execution_timeout` is
-accepted and ignored too. Two retry rules differ as well. Postgres retries
+stored and carried, but no run ends at its deadline yet. Two retry rules differ as well. Postgres retries
 a start-to-close timeout per the retry policy, and this backend seals it.
 Postgres applies the jitter of a retry policy, and this backend waits the
 base delay. `GET /admin/preflight` runs

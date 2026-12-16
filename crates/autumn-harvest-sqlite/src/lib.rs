@@ -628,9 +628,15 @@
 //!   `harvest.workflow.sla_breached` once for it. The flag ends no run and
 //!   appends no event.
 //!
-//! One field is a gap, because Postgres honors it. This backend drops
-//! `chain_execution_timeout`, so a continue-as-new chain runs with no chain
-//! cap.
+//! One field is a gap, because Postgres honors it. This backend stores the
+//! chain deadline of `chain_execution_timeout` and carries it as Postgres
+//! does. It does not yet end a run past that deadline, so a continue-as-new
+//! chain runs with no enforced chain cap.
+//!
+//! `SqliteRuntime::set_run_ceilings` sets the two fleet ceilings of
+//! `HarvestBuilder`. The execution ceiling caps the run timeout of a start.
+//! The chain ceiling caps a declared chain cap, and it is the default of a
+//! start. A detached child gets no run timeout and no chain cap.
 //!
 //! The parity guard of the runtime lists each refused or ignored field with
 //! its issue. It fails on a field that it does not list. See "The parity
