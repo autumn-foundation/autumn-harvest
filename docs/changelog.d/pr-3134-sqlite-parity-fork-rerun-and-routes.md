@@ -537,6 +537,17 @@ tenant. The boot warns when ownership is on and the tenant files have no
 replica. Tests: `write_fence` in the SQLite suite, the writer census in
 `fence.rs`, and the fence tests of `sqlite_plugin_fleet`.
 
+**Shared shard rules (issue #2949).** The new module
+`autumn_harvest::shard_rules` has no `db` gate, so each backend can place a
+run by the same rules. `plan_start_shard` holds the shard choice of the
+Postgres start handler: the pin, the route by key or by workflow id, and the
+id mint with its cap. The Postgres start, signal-with-start, batch start,
+manual schedule trigger and body-rejection probe call it. Postgres
+behaviour does not change. `fleet_slot_shards` gives the fleet slots of a
+shard count. `scheduled_fire_exec_id` takes the fire encoding of the
+backend. Tests: `shard_rules::tests`, with the start handler body as the
+oracle.
+
 **An activity deadline that passes during the result upload times out on
 SQLite.** The SQLite worker checked the start-to-close and schedule-to-close
 deadlines after the body. The upload of a result-writer output came after

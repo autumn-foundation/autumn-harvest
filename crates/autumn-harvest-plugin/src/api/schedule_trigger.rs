@@ -18,6 +18,8 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::error::database_error;
 use autumn_harvest::models::NewAuditRecord;
+use autumn_harvest::shard::ShardPlacement;
+use autumn_harvest::shard_rules::{StartPlacementInput, plan_start_shard};
 use autumn_harvest::types::ExecutionId;
 use autumn_harvest::{
     StartWorkflowParams, start_or_load_workflow_execution_with_metrics_and_codecs,
@@ -194,9 +196,17 @@ pub(super) async fn trigger_schedule_now(
         // different shard and make the manual run invisible to the DAG runs list.
         runtime.router.pick_for_dag(&workflow_name)
     } else {
-        runtime
-            .router
-            .pick_for_new_workflow(&workflow_name, &workflow_id)
+        plan_start_shard(
+            &runtime.router,
+            &StartPlacementInput {
+                workflow_name: &workflow_name,
+                workflow_id: Some(&workflow_id),
+                idempotency_key: None,
+                placement: &ShardPlacement::Auto,
+            },
+        )
+        .map_err(|e| AutumnError::bad_request_msg(e.client_message()))?
+        .shard
     };
 
     {

@@ -24,6 +24,8 @@ use autumn_harvest::audit::{
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::schema::harvest_workflow_executions;
+use autumn_harvest::shard::ShardPlacement;
+use autumn_harvest::shard_rules::{StartPlacementInput, plan_start_shard};
 use autumn_harvest::telemetry::{ATTR_EXECUTION_ID, ATTR_QUEUE, ATTR_SHARD_ID, ATTR_WORKFLOW_ID};
 use autumn_harvest::types::{ExecutionId, ShardId, WorkflowIdReusePolicy};
 use autumn_harvest::{
@@ -400,9 +402,21 @@ pub(super) async fn signal_with_start_checked(
     // target would then place the new run there. A subsequent plain `start_workflow` for the same
     // key routes straight to this shard. It finds nothing to stop it there, and admits a second
     // live run for the same key on two shards.
-    let canonical_shard = runtime
-        .router
-        .pick_for_new_workflow(&workflow_name, &workflow_id);
+    //
+    // The shared start rule chooses it. An unpinned, unkeyed start with an explicit id resolves by
+    // `(workflow_name, workflow_id)` and never fails.
+    let canonical_shard = match plan_start_shard(
+        &runtime.router,
+        &StartPlacementInput {
+            workflow_name: &workflow_name,
+            workflow_id: Some(&workflow_id),
+            idempotency_key: None,
+            placement: &ShardPlacement::Auto,
+        },
+    ) {
+        Ok(plan) => plan.shard,
+        Err(e) => return AutumnError::bad_request_msg(e.client_message()).into_response(),
+    };
     let mut found_shard: Option<(ShardId, PoolConn, ExecutionId, bool)> = None;
     let mut seal_only: Option<ShardId> = None;
     for (candidate_shard, shard_pool) in pool.iter_shards() {
