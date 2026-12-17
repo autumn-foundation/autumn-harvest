@@ -304,7 +304,7 @@ fn millis(value: Duration) -> i64 {
 /// most [`RECOMPUTE_BATCH`].
 ///
 /// The write lock of the file holds from the start of the turn. So a newer
-/// recompute of the same file runs after this batch, or sees the newer
+/// recompute of the same file runs after this batch. Or it sees the newer
 /// change and stops, as the type lock does on a Postgres shard.
 ///
 /// # Errors

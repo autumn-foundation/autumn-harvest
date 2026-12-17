@@ -875,8 +875,9 @@ async fn a_plain_row_from_an_older_file_decodes_as_code_source() {
 }
 
 /// The attempts ceiling of the builder clamps the stored policy of each
-/// start: a plain start, a schedule start, a rerun, a detached child and a
-/// cross-type continue-as-new. A schedule start keeps its source.
+/// start. The starts are a plain start, a schedule start, a rerun, a
+/// detached child and a cross-type continue-as-new. A schedule start keeps
+/// its source.
 #[tokio::test]
 async fn the_builder_attempts_ceiling_clamps_a_start() {
     let mut f = Fixture::with_ceilings(RunCeilings {
