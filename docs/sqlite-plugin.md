@@ -1019,8 +1019,9 @@ steps. One file is one shard, so each body names shard `0`.
   fields. The control driver reloads them when they are older than
   `RUN_DEFAULTS_TTL`. So a change in the control file reaches each tenant
   within one TTL. A failed read names shard `0` in `unavailable_shards`,
-  and `GET /admin/config` counts it. This backend has no activity default
-  override. So that list is empty.
+  and `GET /admin/config` counts it. The control file can hold activity
+  default overrides, and each schedule applies them. No route writes one
+  yet, and this list does not name them yet.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
   `shard_availability`, `writer_lock`, `worker_coverage`,
   `dlq_read_access`, `admin_auth_boundary` and `scanner_liveness`. The

@@ -98,12 +98,12 @@ fn control_file() -> ControlFile {
 fn change(
     path: &Path,
     name: &str,
-    patch: ActivityDefaultPatch,
+    edit: ActivityDefaultPatch,
     clear: bool,
 ) -> Result<Option<ActivityDefaultOverride>, SqliteError> {
     let change = ActivityDefaultChange {
         activity_name: name,
-        patch,
+        patch: edit,
         clear,
         actor: "ops",
         reason: Some("downstream is slow"),
@@ -461,7 +461,7 @@ const REMOTE_STEP: &str = "ado_remote_step";
 const REMOTE_WF: &str = "ado_remote_wf";
 
 /// A code policy with no jitter, so each delay is exact.
-fn code_policy() -> RetryPolicy {
+const fn code_policy() -> RetryPolicy {
     RetryPolicy {
         max_attempts: CODE_ATTEMPTS,
         initial_interval: CODE_INTERVAL,
@@ -793,8 +793,13 @@ async fn an_activity_scheduled_after_the_change_takes_the_override() {
     let rows = f.rows(exec);
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].values, code_values(), "the first row never changes");
+    // The row counts the attempts that failed. One failed, and its retry
+    // ran under the stored budget. An override of one attempt would have
+    // failed the run instead.
+    assert_eq!(rows[0].attempt, 1, "one attempt of the first row failed");
     assert_eq!(
-        rows[0].attempt, 2,
+        f.calls.load(Ordering::SeqCst),
+        2,
         "the retry of the first row runs under its stored budget, not the override of one attempt"
     );
     assert_eq!(
@@ -826,6 +831,10 @@ async fn an_activity_scheduled_after_the_change_takes_the_override() {
 
 /// An activity scheduled before its registration takes the override when
 /// the first claim freezes its values.
+///
+/// A typed call resolves its retry policy and its `start_to_close` in the
+/// context, at the schedule. So only the values that the command does not
+/// carry take the override at the claim.
 #[tokio::test]
 async fn a_late_registration_freezes_the_override() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -845,18 +854,19 @@ async fn a_late_registration_freezes_the_override() {
     rt.register_activity_with_body(&act_info(REMOTE_STEP), Ok);
     rt.run_until_idle().await.expect("drive");
     let conn = rusqlite::Connection::open(&path).expect("open");
-    let (attempts, heartbeat, to_start): (u32, i64, i64) = conn
+    let frozen: (u32, i64, i64, i64) = conn
         .query_row(
-            "SELECT max_attempts, heartbeat_timeout_ms, schedule_to_start_ms \
+            "SELECT max_attempts, heartbeat_timeout_ms, schedule_to_start_ms, \
+             schedule_to_close_at - scheduled_at \
              FROM harvest_tasks WHERE exec_id = ?1 ORDER BY seq LIMIT 1",
             [exec.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .expect("the first row");
     assert_eq!(
-        (attempts, heartbeat, to_start),
-        (1, 45_000, 120_000),
-        "the claim freezes the override"
+        frozen,
+        (CODE_ATTEMPTS, 45_000, 120_000, 1_200_000),
+        "the claim freezes the override of each value that the command does not carry"
     );
 }
 

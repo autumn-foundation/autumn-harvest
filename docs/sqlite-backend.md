@@ -1383,6 +1383,19 @@ SLA. A tenant file reads the override from the control file. The concurrency
 limit needs no raise of a waiting start. The file defers one workflow task
 at a time and reads the limit at each claim.
 
+**The activity default overrides.** The control file holds
+`harvest_activity_default_overrides`, with the Postgres columns and bounds.
+`run_defaults::write_activity` stores a change with the rules of
+`autumn_harvest::activity_defaults`, so both backends refuse the same value.
+Each reload of the run-default cache loads both tables. A failed load keeps
+its own map. Each schedule applies the override, as on Postgres: call site,
+then override, then code. A typed call resolves its retry policy and its
+`start_to_close` in the workflow context. The schedule resolves the other
+values on the task row. A late registration resolves them at its first
+claim. A scheduled activity keeps its stored values, and a local activity
+keeps the values that its event froze. The `max_concurrent` override does
+not apply here yet, and no route writes an override yet.
+
 ### Schedules, retention and the append-only guard (issue #2031)
 
 **Schedules.** `upsert_schedule` stores a core `WorkflowSchedule` in

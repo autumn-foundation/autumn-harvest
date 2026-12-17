@@ -154,6 +154,40 @@ impl ActivitySpec {
             dispatch: crate::dispatch::DispatchSpec::default(),
         }
     }
+
+    /// The values of a new schedule of `name`: the code values, with the
+    /// operator override of `cache` applied.
+    ///
+    /// The Postgres worker resolves them in the same way when it stores the
+    /// task row. An engine activity takes no override. A command override
+    /// still wins over the result, so each caller tries it first.
+    pub(crate) fn schedule_defaults(
+        &self,
+        name: &str,
+        cache: &RunDefaultsCache,
+    ) -> autumn_harvest::activity_defaults::ActivityDefaults {
+        let code = autumn_harvest::activity_defaults::ActivityDefaults {
+            retry_policy: self.default_retry_policy.clone(),
+            start_to_close: self.start_to_close,
+            heartbeat_timeout: self.dispatch.heartbeat_timeout,
+            schedule_to_start: self.dispatch.schedule_to_start,
+            schedule_to_close: self.schedule_to_close,
+            max_concurrent: self.dispatch.concurrency.as_ref().map(|(_, cap)| *cap),
+        };
+        if autumn_harvest::activity_defaults::is_reserved_activity(name) {
+            code
+        } else {
+            cache.apply_activity(name, code)
+        }
+    }
+
+    /// The attempt cap of a task whose resolved default policy is `policy`.
+    ///
+    /// A policy sets the cap, with at least one attempt, as the registration
+    /// derives it. With no policy, the cap of the spec applies.
+    pub(crate) fn attempts_under(&self, policy: Option<&RetryPolicy>) -> u32 {
+        policy.map_or(self.max_attempts, |policy| policy.max_attempts.max(1))
+    }
 }
 
 /// The run and admission declarations of a registered workflow (issue

@@ -339,7 +339,9 @@
 //! router of the plugin reads and writes them, and moves the SLA of the runs
 //! in flight with [`run_defaults::recompute_in_flight_sla`]. The admin reads
 //! of the plugin list them with
-//! [`SqliteAuthStore::run_default_overrides`].
+//! [`SqliteAuthStore::run_default_overrides`]. The control file also stores
+//! the activity default overrides. Each schedule applies them, as on
+//! Postgres. No route writes one yet.
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!

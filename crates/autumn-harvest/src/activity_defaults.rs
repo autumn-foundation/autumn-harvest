@@ -10,6 +10,14 @@
 //!
 //! A field that the override does not set inherits the code value.
 //!
+//! ## The rules of a change
+//!
+//! Postgres keeps the overrides on the default shard. `SQLite` keeps them in
+//! the control file. Both stores call [`check_patch`], [`plan_change`] and
+//! [`ActivityDefaultColumns`]. So the two backends refuse the same change,
+//! merge a patch the same way and decode a row the same way. A store only
+//! reads, locks and writes.
+//!
 //! ## Where an override applies
 //!
 //! The overrides live in `harvest_activity_default_overrides` on the default
@@ -63,8 +71,11 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 
+use crate::error::{HarvestError, HarvestResult};
 use crate::info::ActivityInfo;
 use crate::policy::RetryPolicy;
+use crate::run_default_rules::{check_retry_limits, check_retry_patch};
+use crate::run_defaults::MAX_RETRY_INTERVAL;
 use crate::workflow_retry::{RetryLimits, RetryLimitsPatch};
 
 /// The longest timeout that an override can set: 100 years.
@@ -301,14 +312,255 @@ pub struct ActivityDefaultChange<'a> {
     pub reason: Option<&'a str>,
 }
 
+/// Refuse a value that no schedule can use.
+///
+/// The columns hold whole milliseconds. So the write refuses a timeout
+/// under 1 ms and one with a part of a millisecond. A zero timeout ends
+/// each attempt at once. A timeout over [`MAX_ACTIVITY_TIMEOUT`] can pass
+/// the range of `jiff` when a schedule adds it to its time. The retry
+/// fields follow the rules of the workflow retry override.
+///
+/// Both backends call it before the store reads, so both refuse the same
+/// change with the same text.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] that names the refused field.
+pub fn check_patch(patch: &ActivityDefaultPatch) -> HarvestResult<()> {
+    for (field, value) in [
+        ("start_to_close_ms", patch.start_to_close),
+        ("heartbeat_timeout_ms", patch.heartbeat_timeout),
+        ("schedule_to_start_ms", patch.schedule_to_start),
+        ("schedule_to_close_ms", patch.schedule_to_close),
+    ] {
+        let Some(value) = value.flatten() else {
+            continue;
+        };
+        if value.as_millis() == 0 {
+            return Err(HarvestError::Config(format!("{field} must be at least 1")));
+        }
+        if value.subsec_nanos() % 1_000_000 != 0 {
+            return Err(HarvestError::Config(format!(
+                "{field} must be a whole number of milliseconds"
+            )));
+        }
+        if value > MAX_ACTIVITY_TIMEOUT {
+            return Err(HarvestError::Config(format!(
+                "{field} must be at most {} (100 years)",
+                MAX_ACTIVITY_TIMEOUT.as_millis()
+            )));
+        }
+    }
+    if let Some(cap) = patch.max_concurrent.flatten()
+        && !(1..=MAX_ACTIVITY_CAP).contains(&cap)
+    {
+        return Err(HarvestError::Config(format!(
+            "max_concurrent must be from 1 to {MAX_ACTIVITY_CAP}"
+        )));
+    }
+    check_retry_patch(&patch.retry)
+}
+
+/// Plan one change over the stored fields of its activity.
+///
+/// A clear drops `stored` before the patch merges. A merge that sets no
+/// field deletes the row. The retry check runs on the merged fields, because
+/// a patch can set one retry field and keep the stored value of the other.
+/// The store calls [`check_patch`] first, before it reads `stored`.
+///
+/// Returns the fields to store, or `None` to delete the row.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] when the merged retry cap is below the
+/// merged first delay.
+pub fn plan_change(
+    stored: Option<ActivityDefaultFields>,
+    change: &ActivityDefaultChange<'_>,
+) -> HarvestResult<Option<ActivityDefaultFields>> {
+    let base = if change.clear {
+        ActivityDefaultFields::default()
+    } else {
+        stored.unwrap_or_default()
+    };
+    let merged = change.patch.merge(base);
+    if merged.is_empty() {
+        return Ok(None);
+    }
+    check_retry_limits(merged.retry)?;
+    Ok(Some(merged))
+}
+
+/// The value columns of one stored override.
+///
+/// Each column is a signed 64-bit integer, the widest column type of both
+/// backends. `None` is a SQL `NULL`: the field inherits the code value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActivityDefaultColumns {
+    /// `retry_max_attempts`.
+    pub retry_max_attempts: Option<i64>,
+    /// `retry_initial_interval_ms`.
+    pub retry_initial_interval_ms: Option<i64>,
+    /// `retry_max_interval_ms`.
+    pub retry_max_interval_ms: Option<i64>,
+    /// `start_to_close_ms`.
+    pub start_to_close_ms: Option<i64>,
+    /// `heartbeat_timeout_ms`.
+    pub heartbeat_timeout_ms: Option<i64>,
+    /// `schedule_to_start_ms`.
+    pub schedule_to_start_ms: Option<i64>,
+    /// `schedule_to_close_ms`.
+    pub schedule_to_close_ms: Option<i64>,
+    /// `max_concurrent`.
+    pub max_concurrent: Option<i64>,
+}
+
+impl ActivityDefaultColumns {
+    /// The columns that store `fields`.
+    ///
+    /// A count past its `INTEGER` column saturates, as the Postgres write
+    /// did. The write calls [`check_patch`] first, so no stored value
+    /// saturates.
+    #[must_use]
+    pub fn encode(fields: ActivityDefaultFields) -> Self {
+        let millis = |value: Option<Duration>| {
+            value.map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        };
+        let count = |value: Option<u32>| value.map(|n| i64::from(n.min(MAX_ACTIVITY_CAP)));
+        Self {
+            retry_max_attempts: count(fields.retry.max_attempts),
+            retry_initial_interval_ms: millis(fields.retry.initial_interval),
+            retry_max_interval_ms: millis(fields.retry.max_interval),
+            start_to_close_ms: millis(fields.start_to_close),
+            heartbeat_timeout_ms: millis(fields.heartbeat_timeout),
+            schedule_to_start_ms: millis(fields.schedule_to_start),
+            schedule_to_close_ms: millis(fields.schedule_to_close),
+            max_concurrent: count(fields.max_concurrent),
+        }
+    }
+
+    /// The fields that the columns of `activity_name` hold.
+    ///
+    /// A value out of its bounds is an error, not an inherit. A count must
+    /// be at least one and fit the Postgres `INTEGER` column. A timeout must
+    /// be at least 1 ms and at most [`MAX_ACTIVITY_TIMEOUT`]. A retry delay
+    /// must be at least 1 ms and at most [`MAX_RETRY_INTERVAL`]. These are
+    /// the bounds of the table checks of both backends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestError::Config`] that names the first unreadable
+    /// column.
+    pub fn decode(self, activity_name: &str) -> HarvestResult<ActivityDefaultFields> {
+        let unreadable = |field: &str, n: i64| {
+            HarvestError::Config(format!(
+                "activity default override for '{activity_name}' holds an unreadable {field} ({n})"
+            ))
+        };
+        let millis = |field: &str, value: Option<i64>, max: Duration| {
+            value
+                .map(|n| {
+                    u64::try_from(n)
+                        .ok()
+                        .map(Duration::from_millis)
+                        .filter(|d| !d.is_zero() && *d <= max)
+                        .ok_or_else(|| unreadable(field, n))
+                })
+                .transpose()
+        };
+        let count = |field: &str, value: Option<i64>| {
+            value
+                .map(|n| {
+                    u32::try_from(n)
+                        .ok()
+                        .filter(|n| (1..=MAX_ACTIVITY_CAP).contains(n))
+                        .ok_or_else(|| unreadable(field, n))
+                })
+                .transpose()
+        };
+        Ok(ActivityDefaultFields {
+            retry: RetryLimits {
+                max_attempts: count("retry_max_attempts", self.retry_max_attempts)?,
+                initial_interval: millis(
+                    "retry_initial_interval_ms",
+                    self.retry_initial_interval_ms,
+                    MAX_RETRY_INTERVAL,
+                )?,
+                max_interval: millis(
+                    "retry_max_interval_ms",
+                    self.retry_max_interval_ms,
+                    MAX_RETRY_INTERVAL,
+                )?,
+            },
+            start_to_close: millis(
+                "start_to_close_ms",
+                self.start_to_close_ms,
+                MAX_ACTIVITY_TIMEOUT,
+            )?,
+            heartbeat_timeout: millis(
+                "heartbeat_timeout_ms",
+                self.heartbeat_timeout_ms,
+                MAX_ACTIVITY_TIMEOUT,
+            )?,
+            schedule_to_start: millis(
+                "schedule_to_start_ms",
+                self.schedule_to_start_ms,
+                MAX_ACTIVITY_TIMEOUT,
+            )?,
+            schedule_to_close: millis(
+                "schedule_to_close_ms",
+                self.schedule_to_close_ms,
+                MAX_ACTIVITY_TIMEOUT,
+            )?,
+            max_concurrent: count("max_concurrent", self.max_concurrent)?,
+        })
+    }
+}
+
+/// One stored row, apart from its backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityDefaultRow {
+    /// The activity name.
+    pub activity_name: String,
+    /// The value columns.
+    pub columns: ActivityDefaultColumns,
+    /// The operator's stated reason, if any.
+    pub reason: Option<String>,
+    /// The actor of the last change.
+    pub updated_by: String,
+    /// When the override was first stored.
+    pub created_at: Timestamp,
+    /// When the override last changed.
+    pub updated_at: Timestamp,
+}
+
+impl ActivityDefaultRow {
+    /// Decode the row.
+    ///
+    /// # Errors
+    ///
+    /// As [`ActivityDefaultColumns::decode`].
+    pub fn decode(self) -> HarvestResult<ActivityDefaultOverride> {
+        let fields = self.columns.decode(&self.activity_name)?;
+        Ok(ActivityDefaultOverride {
+            activity_name: self.activity_name,
+            fields,
+            reason: self.reason,
+            updated_by: self.updated_by,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
 #[cfg(feature = "db")]
 pub use db::*;
 
 #[cfg(feature = "db")]
 mod db {
     use super::{
-        ActivityDefaultChange, ActivityDefaultFields, ActivityDefaultOverride,
-        ActivityDefaultPatch, MAX_ACTIVITY_CAP, MAX_ACTIVITY_TIMEOUT,
+        ActivityDefaultChange, ActivityDefaultColumns, ActivityDefaultOverride, ActivityDefaultRow,
+        check_patch, plan_change,
     };
     use std::time::Duration;
 
@@ -317,9 +569,7 @@ mod db {
     use jiff::Timestamp;
     use jiff_diesel::ToDiesel;
 
-    use crate::error::{HarvestError, HarvestResult};
-    use crate::run_defaults::{MAX_RETRY_INTERVAL, check_retry_limits, check_retry_patch};
-    use crate::workflow_retry::RetryLimits;
+    use crate::error::HarvestResult;
 
     #[derive(Debug, Clone, Queryable, Selectable)]
     #[diesel(table_name = crate::schema::harvest_activity_default_overrides)]
@@ -343,91 +593,35 @@ mod db {
     }
 
     impl OverrideRow {
-        /// Decode a stored row. A value out of its bounds is an error, not an
-        /// inherit.
+        /// Decode a stored row with the shared rules. A value out of its
+        /// bounds is an error, not an inherit.
         fn decode(self) -> HarvestResult<ActivityDefaultOverride> {
-            let unreadable = |field: &str, n: i64| {
-                HarvestError::Config(format!(
-                    "activity default override for '{}' holds an unreadable {field} ({n})",
-                    self.activity_name
-                ))
-            };
-            let millis = |field: &str, value: Option<i64>, max: Duration| {
-                value
-                    .map(|n| {
-                        u64::try_from(n)
-                            .ok()
-                            .map(Duration::from_millis)
-                            .filter(|d| !d.is_zero() && *d <= max)
-                            .ok_or_else(|| unreadable(field, n))
-                    })
-                    .transpose()
-            };
-            let fields = ActivityDefaultFields {
-                retry: RetryLimits {
-                    max_attempts: self
-                        .retry_max_attempts
-                        .map(|n| {
-                            u32::try_from(n)
-                                .ok()
-                                .filter(|n| *n > 0)
-                                .ok_or_else(|| unreadable("retry_max_attempts", i64::from(n)))
-                        })
-                        .transpose()?,
-                    initial_interval: millis(
-                        "retry_initial_interval_ms",
-                        self.retry_initial_interval_ms,
-                        MAX_RETRY_INTERVAL,
-                    )?,
-                    max_interval: millis(
-                        "retry_max_interval_ms",
-                        self.retry_max_interval_ms,
-                        MAX_RETRY_INTERVAL,
-                    )?,
-                },
-                start_to_close: millis(
-                    "start_to_close_ms",
-                    self.start_to_close_ms,
-                    MAX_ACTIVITY_TIMEOUT,
-                )?,
-                heartbeat_timeout: millis(
-                    "heartbeat_timeout_ms",
-                    self.heartbeat_timeout_ms,
-                    MAX_ACTIVITY_TIMEOUT,
-                )?,
-                schedule_to_start: millis(
-                    "schedule_to_start_ms",
-                    self.schedule_to_start_ms,
-                    MAX_ACTIVITY_TIMEOUT,
-                )?,
-                schedule_to_close: millis(
-                    "schedule_to_close_ms",
-                    self.schedule_to_close_ms,
-                    MAX_ACTIVITY_TIMEOUT,
-                )?,
-                max_concurrent: self
-                    .max_concurrent
-                    .map(|n| {
-                        u32::try_from(n)
-                            .ok()
-                            .filter(|n| *n > 0)
-                            .ok_or_else(|| unreadable("max_concurrent", i64::from(n)))
-                    })
-                    .transpose()?,
-            };
-            Ok(ActivityDefaultOverride {
+            ActivityDefaultRow {
                 activity_name: self.activity_name,
-                fields,
+                columns: ActivityDefaultColumns {
+                    retry_max_attempts: self.retry_max_attempts.map(i64::from),
+                    retry_initial_interval_ms: self.retry_initial_interval_ms,
+                    retry_max_interval_ms: self.retry_max_interval_ms,
+                    start_to_close_ms: self.start_to_close_ms,
+                    heartbeat_timeout_ms: self.heartbeat_timeout_ms,
+                    schedule_to_start_ms: self.schedule_to_start_ms,
+                    schedule_to_close_ms: self.schedule_to_close_ms,
+                    max_concurrent: self.max_concurrent.map(i64::from),
+                },
                 reason: self.reason,
                 updated_by: self.updated_by,
                 created_at: self.created_at,
                 updated_at: self.updated_at,
-            })
+            }
+            .decode()
         }
     }
 
-    fn to_millis(value: Duration) -> i64 {
-        i64::try_from(value.as_millis()).unwrap_or(i64::MAX)
+    /// A count column of the shared codec, as the `INTEGER` column holds it.
+    ///
+    /// The codec never encodes a count past [`i32::MAX`].
+    fn to_integer(value: i64) -> i32 {
+        i32::try_from(value).unwrap_or(i32::MAX)
     }
 
     /// Load every activity override. Call it on the default shard.
@@ -520,34 +714,23 @@ mod db {
         Box::pin(conn.transaction(async |conn| {
             lock_activity(conn, change.activity_name).await?;
             let stored = select_override(conn, change.activity_name, true).await?;
-            let base = if change.clear {
-                ActivityDefaultFields::default()
-            } else {
-                stored.map(|value| value.fields).unwrap_or_default()
-            };
-            let merged = change.patch.merge(base);
-            if merged.is_empty() {
+            let Some(merged) = plan_change(stored.map(|value| value.fields), &change)? else {
                 diesel::delete(dsl::harvest_activity_default_overrides.find(change.activity_name))
                     .execute(conn)
                     .await
                     .map_err(crate::error::database_error)?;
                 return Ok(None);
-            }
-            check_retry_limits(merged.retry)?;
+            };
             let now = Timestamp::now();
-            let retry_max_attempts = merged
-                .retry
-                .max_attempts
-                .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-            let retry_initial_interval_ms = merged.retry.initial_interval.map(to_millis);
-            let retry_max_interval_ms = merged.retry.max_interval.map(to_millis);
-            let start_to_close_ms = merged.start_to_close.map(to_millis);
-            let heartbeat_timeout_ms = merged.heartbeat_timeout.map(to_millis);
-            let schedule_to_start_ms = merged.schedule_to_start.map(to_millis);
-            let schedule_to_close_ms = merged.schedule_to_close.map(to_millis);
-            let max_concurrent = merged
-                .max_concurrent
-                .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+            let columns = ActivityDefaultColumns::encode(merged);
+            let retry_max_attempts = columns.retry_max_attempts.map(to_integer);
+            let retry_initial_interval_ms = columns.retry_initial_interval_ms;
+            let retry_max_interval_ms = columns.retry_max_interval_ms;
+            let start_to_close_ms = columns.start_to_close_ms;
+            let heartbeat_timeout_ms = columns.heartbeat_timeout_ms;
+            let schedule_to_start_ms = columns.schedule_to_start_ms;
+            let schedule_to_close_ms = columns.schedule_to_close_ms;
+            let max_concurrent = columns.max_concurrent.map(to_integer);
             diesel::insert_into(dsl::harvest_activity_default_overrides)
                 .values((
                     dsl::activity_name.eq(change.activity_name),
@@ -585,52 +768,6 @@ mod db {
             select_override(conn, change.activity_name, false).await
         }))
         .await
-    }
-
-    /// Refuse a value that no schedule can use.
-    ///
-    /// The columns hold whole milliseconds. So the write refuses a timeout
-    /// under 1 ms and one with a part of a millisecond. A zero timeout ends
-    /// each attempt at once. A timeout over [`MAX_ACTIVITY_TIMEOUT`] can pass
-    /// the range of `jiff` when a schedule adds it to its time. The retry
-    /// fields follow the rules of the workflow retry override.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HarvestError::Config`] that names the refused field.
-    pub fn check_patch(patch: &ActivityDefaultPatch) -> HarvestResult<()> {
-        for (field, value) in [
-            ("start_to_close_ms", patch.start_to_close),
-            ("heartbeat_timeout_ms", patch.heartbeat_timeout),
-            ("schedule_to_start_ms", patch.schedule_to_start),
-            ("schedule_to_close_ms", patch.schedule_to_close),
-        ] {
-            let Some(value) = value.flatten() else {
-                continue;
-            };
-            if value.as_millis() == 0 {
-                return Err(HarvestError::Config(format!("{field} must be at least 1")));
-            }
-            if value.subsec_nanos() % 1_000_000 != 0 {
-                return Err(HarvestError::Config(format!(
-                    "{field} must be a whole number of milliseconds"
-                )));
-            }
-            if value > MAX_ACTIVITY_TIMEOUT {
-                return Err(HarvestError::Config(format!(
-                    "{field} must be at most {} (100 years)",
-                    MAX_ACTIVITY_TIMEOUT.as_millis()
-                )));
-            }
-        }
-        if let Some(cap) = patch.max_concurrent.flatten()
-            && !(1..=MAX_ACTIVITY_CAP).contains(&cap)
-        {
-            return Err(HarvestError::Config(format!(
-                "max_concurrent must be from 1 to {MAX_ACTIVITY_CAP}"
-            )));
-        }
-        check_retry_patch(&patch.retry)
     }
 
     /// The result of [`set_live_activity_caps`].

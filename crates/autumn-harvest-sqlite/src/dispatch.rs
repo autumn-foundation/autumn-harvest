@@ -230,6 +230,28 @@ pub struct TaskDispatch {
 }
 
 impl TaskDispatch {
+    /// These fields with the heartbeat timeout and the start budget of
+    /// `defaults`.
+    ///
+    /// `defaults` holds the declared values with the operator override
+    /// applied. So the two budgets of the row follow the override, as on the
+    /// Postgres task row.
+    #[must_use]
+    pub fn with_budgets_of(
+        self,
+        defaults: &autumn_harvest::activity_defaults::ActivityDefaults,
+    ) -> Self {
+        Self {
+            heartbeat_timeout_ms: defaults
+                .heartbeat_timeout
+                .map(duration_to_millis_saturating),
+            schedule_to_start_ms: defaults
+                .schedule_to_start
+                .map(duration_to_millis_saturating),
+            ..self
+        }
+    }
+
     /// The fields of a task of `spec`.
     ///
     /// `input` reads the workflow input. Only a dynamic bucket key calls it.

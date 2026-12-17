@@ -451,3 +451,20 @@ the same steps of `overrides_api` and `api::quotas`. Shared shape checks in
 and `admin_read_parity` in the SQLite plugin suite, and
 `run_defaults_integration`, `quota_override_integration` and
 `concurrency_override_integration`.
+
+**The SQLite runtime stores and applies the activity default overrides.**
+The control file holds `harvest_activity_default_overrides`, with the
+Postgres columns and table checks. `run_defaults::write_activity` stores a
+change, and each reload of the run-default cache loads the activity map
+beside the workflow map. A failed load keeps its own map. Each schedule
+applies the override, as on Postgres: call site, then override, then code.
+A typed call resolves its retry policy and its `start_to_close` in the
+workflow context. The task row takes the other values, and a late
+registration takes them at its first claim. A scheduled activity keeps its
+stored values, and a local activity keeps the values that its event froze.
+Both backends check a change, merge a patch and decode a row with the same
+steps of `autumn_harvest::activity_defaults`. The `max_concurrent` override
+and the routes follow in later changes. Tests: `activity_defaults` in the
+SQLite integration suite, and
+`a_kept_cycle_applies_the_activity_override_to_a_typed_call` in the core
+executor.

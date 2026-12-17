@@ -1355,6 +1355,58 @@ CREATE TABLE IF NOT EXISTS harvest_run_default_overrides (
         OR retry_max_interval_ms IS NOT NULL
     )
 );
+
+-- The activity default overrides that an operator stored, as on Postgres.
+-- The control file holds them. A row overrides the code defaults of one
+-- activity, and a NULL column inherits the code value. Each CHECK keeps the
+-- Postgres bound, so the table refuses a value that the engine cannot read.
+-- A timeout stops at 100 years and a retry delay at 365 days. A count fits
+-- the Postgres `INTEGER` column. A value must also be an integer, as the
+-- Postgres column types require. The `_us` columns hold epoch
+-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it
+-- to an older file. An older file holds no row, so the code decides.
+CREATE TABLE IF NOT EXISTS harvest_activity_default_overrides (
+    activity_name             TEXT    PRIMARY KEY,
+    retry_max_attempts        INTEGER CHECK (retry_max_attempts IS NULL
+        OR (typeof(retry_max_attempts) = 'integer'
+            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
+    retry_initial_interval_ms INTEGER CHECK (retry_initial_interval_ms IS NULL
+        OR (typeof(retry_initial_interval_ms) = 'integer'
+            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
+    retry_max_interval_ms     INTEGER CHECK (retry_max_interval_ms IS NULL
+        OR (typeof(retry_max_interval_ms) = 'integer'
+            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
+    start_to_close_ms         INTEGER CHECK (start_to_close_ms IS NULL
+        OR (typeof(start_to_close_ms) = 'integer'
+            AND start_to_close_ms BETWEEN 1 AND 3153600000000)),
+    heartbeat_timeout_ms      INTEGER CHECK (heartbeat_timeout_ms IS NULL
+        OR (typeof(heartbeat_timeout_ms) = 'integer'
+            AND heartbeat_timeout_ms BETWEEN 1 AND 3153600000000)),
+    schedule_to_start_ms      INTEGER CHECK (schedule_to_start_ms IS NULL
+        OR (typeof(schedule_to_start_ms) = 'integer'
+            AND schedule_to_start_ms BETWEEN 1 AND 3153600000000)),
+    schedule_to_close_ms      INTEGER CHECK (schedule_to_close_ms IS NULL
+        OR (typeof(schedule_to_close_ms) = 'integer'
+            AND schedule_to_close_ms BETWEEN 1 AND 3153600000000)),
+    max_concurrent            INTEGER CHECK (max_concurrent IS NULL
+        OR (typeof(max_concurrent) = 'integer'
+            AND max_concurrent BETWEEN 1 AND 2147483647)),
+    reason                    TEXT,
+    updated_by                TEXT    NOT NULL,
+    created_at_us             INTEGER NOT NULL,
+    updated_at_us             INTEGER NOT NULL,
+    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
+    CHECK (
+        retry_max_attempts IS NOT NULL
+        OR retry_initial_interval_ms IS NOT NULL
+        OR retry_max_interval_ms IS NOT NULL
+        OR start_to_close_ms IS NOT NULL
+        OR heartbeat_timeout_ms IS NOT NULL
+        OR schedule_to_start_ms IS NOT NULL
+        OR schedule_to_close_ms IS NOT NULL
+        OR max_concurrent IS NOT NULL
+    )
+);
 "
 );
 

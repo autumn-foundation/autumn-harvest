@@ -11,13 +11,22 @@
 //! change and its audit row in one
 //! [`SqliteAuthStore::write_tx`](crate::SqliteAuthStore::write_tx).
 //!
+//! The control file also holds `harvest_activity_default_overrides`. A row
+//! overrides the code defaults of one activity. The rules of a change are in
+//! `autumn_harvest::activity_defaults`, as Postgres uses them.
+//!
 //! [`refresh_if_stale`] reloads a [`RunDefaultsCache`] when it is older than
-//! [`RUN_DEFAULTS_TTL`]. Each start of a runtime applies the snapshot of its
-//! cache, as the Postgres registry does.
+//! [`RUN_DEFAULTS_TTL`]. It loads both tables. Each start of a runtime applies
+//! the snapshot of its cache, as the Postgres registry does. Each schedule of
+//! an activity applies the activity map.
 //!
 //! [`recompute_in_flight_sla`] moves the SLA of the in-flight runs of a type
 //! on one file, as its Postgres twin does on one shard.
 
+use autumn_harvest::activity_defaults::{
+    self as activity_rules, ActivityDefaultChange, ActivityDefaultColumns, ActivityDefaultOverride,
+    ActivityDefaultRow,
+};
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::run_default_rules::{
     RunDefaultChange, RunDefaultColumns, RunDefaultRow, check_patch, plan_change,
@@ -226,24 +235,29 @@ fn write_in(
     get_row(conn, change.workflow_name)
 }
 
-/// Reload the workflow overrides of `cache` from `conn`.
+/// Reload the workflow and the activity overrides of `cache` from `conn`.
 ///
-/// The load takes a ticket first. A write-through after that ticket is
+/// Each load takes a ticket first. A write-through after that ticket is
 /// newer than the load, so the cache keeps it, as the Postgres refresh does.
-/// A failed load keeps the last snapshot. The activity overrides stay as
-/// they are.
+/// Each failed load keeps its own map, so one bad table never blocks the
+/// other.
 ///
 /// # Errors
 ///
-/// As [`load_rows`].
+/// As [`load_rows`] and [`load_activity_rows`]. A failure of the workflow
+/// load wins.
 pub fn refresh(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<()> {
     let ticket = cache.load_ticket();
-    let overrides = load_rows(conn)?;
-    cache.replace_loaded(ticket, overrides);
-    Ok(())
+    let activity_ticket = cache.activity_load_ticket();
+    let workflows = load_rows(conn);
+    let activities = load_activity_rows(conn);
+    let workflows = workflows.map(|overrides| cache.replace_loaded(ticket, overrides));
+    let activities =
+        activities.map(|overrides| cache.replace_activities_loaded(activity_ticket, overrides));
+    workflows.and(activities)
 }
 
-/// Reload the workflow overrides of `cache` from `conn` when they are older
+/// Reload the overrides of `cache` from `conn` when they are older
 /// than [`RUN_DEFAULTS_TTL`], or never loaded.
 ///
 /// Returns whether it sent a query. A fresh snapshot sends none, as on
@@ -251,7 +265,7 @@ pub fn refresh(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<()> 
 ///
 /// # Errors
 ///
-/// As [`load_rows`].
+/// As [`refresh`].
 pub fn refresh_if_stale(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<bool> {
     if !cache.is_stale(RUN_DEFAULTS_TTL) {
         return Ok(false);
@@ -381,37 +395,187 @@ pub fn recompute_in_flight_sla(
     }
 }
 
+/// One activity row as the table stores it.
+struct StoredActivityRow {
+    activity_name: String,
+    columns: ActivityDefaultColumns,
+    reason: Option<String>,
+    updated_by: String,
+    created_at_us: i64,
+    updated_at_us: i64,
+}
+
+impl StoredActivityRow {
+    /// The columns that [`Self::read`] reads, in order.
+    const SELECT: &str = "SELECT activity_name, retry_max_attempts, \
+         retry_initial_interval_ms, retry_max_interval_ms, start_to_close_ms, \
+         heartbeat_timeout_ms, schedule_to_start_ms, schedule_to_close_ms, max_concurrent, \
+         reason, updated_by, created_at_us, updated_at_us \
+         FROM harvest_activity_default_overrides";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            activity_name: row.get(0)?,
+            columns: ActivityDefaultColumns {
+                retry_max_attempts: row.get(1)?,
+                retry_initial_interval_ms: row.get(2)?,
+                retry_max_interval_ms: row.get(3)?,
+                start_to_close_ms: row.get(4)?,
+                heartbeat_timeout_ms: row.get(5)?,
+                schedule_to_start_ms: row.get(6)?,
+                schedule_to_close_ms: row.get(7)?,
+                max_concurrent: row.get(8)?,
+            },
+            reason: row.get(9)?,
+            updated_by: row.get(10)?,
+            created_at_us: row.get(11)?,
+            updated_at_us: row.get(12)?,
+        })
+    }
+
+    /// Decode the row with the shared rules.
+    fn decode(self) -> SqliteResult<ActivityDefaultOverride> {
+        let time = |column: &str, micros: i64| {
+            Timestamp::from_microsecond(micros).map_err(|error| {
+                SqliteError::Corrupt(format!(
+                    "activity default override for '{}' holds an unreadable {column}: {error}",
+                    self.activity_name
+                ))
+            })
+        };
+        let created_at = time("created_at_us", self.created_at_us)?;
+        let updated_at = time("updated_at_us", self.updated_at_us)?;
+        ActivityDefaultRow {
+            activity_name: self.activity_name,
+            columns: self.columns,
+            reason: self.reason,
+            updated_by: self.updated_by,
+            created_at,
+            updated_at,
+        }
+        .decode()
+        .map_err(|error| SqliteError::Corrupt(rule_text(error)))
+    }
+}
+
 /// Load every stored activity override.
 ///
 /// # Errors
 ///
-/// Not built yet.
-pub fn load_activity_rows(
-    _conn: &Connection,
-) -> SqliteResult<Vec<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
-    Err(SqliteError::Corrupt("not built".to_string()))
+/// [`SqliteError::Sqlite`] when the read fails, for example on a file with
+/// no table. [`SqliteError::Corrupt`] for a row that does not decode.
+pub fn load_activity_rows(conn: &Connection) -> SqliteResult<Vec<ActivityDefaultOverride>> {
+    let rows = conn
+        .prepare_cached(&format!(
+            "{} ORDER BY activity_name",
+            StoredActivityRow::SELECT
+        ))?
+        .query_map([], StoredActivityRow::read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(StoredActivityRow::decode).collect()
 }
 
 /// Load the override of one activity, if any.
 ///
 /// # Errors
 ///
-/// Not built yet.
+/// As [`load_activity_rows`].
 pub fn get_activity_row(
-    _conn: &Connection,
-    _activity_name: &str,
-) -> SqliteResult<Option<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
-    Err(SqliteError::Corrupt("not built".to_string()))
+    conn: &Connection,
+    activity_name: &str,
+) -> SqliteResult<Option<ActivityDefaultOverride>> {
+    conn.prepare_cached(&format!(
+        "{} WHERE activity_name = ?1",
+        StoredActivityRow::SELECT
+    ))?
+    .query_row([activity_name], StoredActivityRow::read)
+    .optional()?
+    .map(StoredActivityRow::decode)
+    .transpose()
 }
 
 /// Apply one change to the override of its activity.
 ///
+/// A merge that sets no field deletes the row. Returns the stored override
+/// after the change. The rules refuse a change before any read, as on
+/// Postgres.
+///
+/// The write joins an open write transaction, or opens a `BEGIN IMMEDIATE`
+/// turn of its own, as [`write`] does. Either turn holds the write lock of
+/// the file from its start. So two changes of one activity never merge over
+/// the same read, as the activity lock does on Postgres.
+///
 /// # Errors
 ///
-/// Not built yet.
+/// - [`SqliteError::InvalidActivityDefault`] for a value that no schedule
+///   can use, with the Postgres text.
+/// - [`SqliteError::Corrupt`] for a stored row that does not decode.
+/// - [`SqliteError::Sqlite`] when a read or write fails.
 pub fn write_activity(
-    _conn: &Connection,
-    _change: &autumn_harvest::activity_defaults::ActivityDefaultChange<'_>,
-) -> SqliteResult<Option<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
-    Err(SqliteError::Corrupt("not built".to_string()))
+    conn: &Connection,
+    change: &ActivityDefaultChange<'_>,
+) -> SqliteResult<Option<ActivityDefaultOverride>> {
+    activity_rules::check_patch(&change.patch)
+        .map_err(|e| SqliteError::InvalidActivityDefault(rule_text(e)))?;
+    if !conn.is_autocommit() {
+        return write_activity_in(conn, change);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let stored = write_activity_in(&tx, change)?;
+    tx.commit()?;
+    Ok(stored)
+}
+
+/// The body of [`write_activity`], inside its write transaction.
+fn write_activity_in(
+    conn: &Connection,
+    change: &ActivityDefaultChange<'_>,
+) -> SqliteResult<Option<ActivityDefaultOverride>> {
+    let stored = get_activity_row(conn, change.activity_name)?.map(|value| value.fields);
+    let planned = activity_rules::plan_change(stored, change)
+        .map_err(|e| SqliteError::InvalidActivityDefault(rule_text(e)))?;
+    let Some(fields) = planned else {
+        conn.prepare_cached(
+            "DELETE FROM harvest_activity_default_overrides WHERE activity_name = ?1",
+        )?
+        .execute([change.activity_name])?;
+        return Ok(None);
+    };
+    let columns = ActivityDefaultColumns::encode(fields);
+    conn.prepare_cached(
+        "INSERT INTO harvest_activity_default_overrides (activity_name, retry_max_attempts, \
+         retry_initial_interval_ms, retry_max_interval_ms, start_to_close_ms, \
+         heartbeat_timeout_ms, schedule_to_start_ms, schedule_to_close_ms, max_concurrent, \
+         reason, updated_by, created_at_us, updated_at_us) \
+         VALUES (:activity_name, :retry_max_attempts, :retry_initial_interval_ms, \
+         :retry_max_interval_ms, :start_to_close_ms, :heartbeat_timeout_ms, \
+         :schedule_to_start_ms, :schedule_to_close_ms, :max_concurrent, :reason, \
+         :updated_by, :now, :now) \
+         ON CONFLICT (activity_name) DO UPDATE SET \
+         retry_max_attempts = excluded.retry_max_attempts, \
+         retry_initial_interval_ms = excluded.retry_initial_interval_ms, \
+         retry_max_interval_ms = excluded.retry_max_interval_ms, \
+         start_to_close_ms = excluded.start_to_close_ms, \
+         heartbeat_timeout_ms = excluded.heartbeat_timeout_ms, \
+         schedule_to_start_ms = excluded.schedule_to_start_ms, \
+         schedule_to_close_ms = excluded.schedule_to_close_ms, \
+         max_concurrent = excluded.max_concurrent, \
+         reason = excluded.reason, updated_by = excluded.updated_by, \
+         updated_at_us = excluded.updated_at_us",
+    )?
+    .execute(named_params! {
+        ":activity_name": change.activity_name,
+        ":retry_max_attempts": columns.retry_max_attempts,
+        ":retry_initial_interval_ms": columns.retry_initial_interval_ms,
+        ":retry_max_interval_ms": columns.retry_max_interval_ms,
+        ":start_to_close_ms": columns.start_to_close_ms,
+        ":heartbeat_timeout_ms": columns.heartbeat_timeout_ms,
+        ":schedule_to_start_ms": columns.schedule_to_start_ms,
+        ":schedule_to_close_ms": columns.schedule_to_close_ms,
+        ":max_concurrent": columns.max_concurrent,
+        ":reason": change.reason,
+        ":updated_by": change.actor,
+        ":now": Timestamp::now().as_microsecond(),
+    })?;
+    get_activity_row(conn, change.activity_name)
 }

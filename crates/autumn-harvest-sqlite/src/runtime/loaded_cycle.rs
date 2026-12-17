@@ -427,7 +427,9 @@ impl SqliteRuntime {
                     // reads the Postgres process router. A `ParentShard`
                     // child takes the slot of the file from `span_meta`.
                     None,
-                    None,
+                    // A typed call resolves the operator override here, as on
+                    // a Postgres worker.
+                    Some(std::sync::Arc::clone(self.run_defaults())),
                 )
             })
             .await;
@@ -757,6 +759,8 @@ impl SqliteRuntime {
                 let metrics = std::sync::Arc::clone(&self.metrics);
                 // A clone of the `Arc`, so the drive can borrow `self` mutably.
                 let write_ledger = self.write_ledger.clone();
+                // A clone of the `Arc`, so the drive can borrow `self` mutably.
+                let activity_defaults = std::sync::Arc::clone(self.run_defaults());
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -778,6 +782,7 @@ impl SqliteRuntime {
                         codecs: &codecs,
                     }),
                     metrics: metrics.as_ref(),
+                    activity_defaults: &activity_defaults,
                     shard_label: self
                         .shard_identity
                         .as_ref()

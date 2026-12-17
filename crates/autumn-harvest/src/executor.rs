@@ -2178,6 +2178,7 @@ pub async fn run_workflow_lending_history(
         default_activity_start_to_close,
         false,
         CycleRouter::Global,
+        None,
     )
     .await
 }
@@ -2194,6 +2195,10 @@ pub async fn run_workflow_lending_history(
 /// spawn gets the `Config` refusal of a context with no router. The context
 /// never reads the process-global router, which a Postgres runtime installs
 /// in the same process.
+///
+/// `activity_overrides` holds the operator overrides of the activity
+/// defaults. A typed call resolves them, as the Postgres worker installs
+/// them. `None` applies none.
 ///
 /// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
 #[doc(hidden)]
@@ -2228,7 +2233,6 @@ pub async fn run_workflow_lending_history_keep(
     shard_router: Option<crate::shard::ShardRouter>,
     activity_overrides: Option<std::sync::Arc<crate::run_defaults::RunDefaultsCache>>,
 ) -> LentCycle {
-    let _ = activity_overrides;
     lend_cycle(
         exec_id,
         history,
@@ -2253,6 +2257,7 @@ pub async fn run_workflow_lending_history_keep(
         default_activity_start_to_close,
         keep,
         CycleRouter::Placement(shard_router),
+        activity_overrides,
     )
     .await
 }
@@ -2297,6 +2302,7 @@ async fn lend_cycle(
     default_activity_start_to_close: Option<std::time::Duration>,
     keep: bool,
     router: CycleRouter,
+    activity_overrides: Option<std::sync::Arc<crate::run_defaults::RunDefaultsCache>>,
 ) -> LentCycle {
     // The key holds the inputs that the parked context depends on. A resume
     // under another key declines.
@@ -2328,6 +2334,11 @@ async fn lend_cycle(
     }
     if let CycleRouter::Placement(router) = router {
         ctx = ctx.with_placement_router(router);
+    }
+    // A typed call then resolves the operator override, as on a Postgres
+    // worker.
+    if let Some(cache) = activity_overrides {
+        ctx = ctx.with_activity_overrides(cache);
     }
     ctx.lend_history();
     // The keep future holds the context by value. On the heap, it adds only a

@@ -51,3 +51,28 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT workflow_name, sla_secs, execution_timeout_secs, chain_execution_timeout_secs, concurrency_...` | `harvest_run_default_overrides`: Search on the primary key |
 | 2 | `UPDATE harvest_executions SET sla_ms = CASE WHEN :sla IS NULL THEN NULL ELSE MIN(:sla, COALESCE(ex...` | `harvest_executions`: Search on the primary key<br>`harvest_executions`: Search on `idx_harvest_executions_type_state`; a temp B-tree sorts the rows |
+
+## `get_activity_row`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT activity_name, retry_max_attempts, retry_initial_interval_ms, retry_max_interval_ms, start_to...` | `harvest_activity_default_overrides`: Search on the primary key |
+
+## `load_activity_rows`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT activity_name, retry_max_attempts, retry_initial_interval_ms, retry_max_interval_ms, start_to...` | `harvest_activity_default_overrides`: Full scan of primary key index |
+
+## `write_activity_in`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `DELETE FROM harvest_activity_default_overrides WHERE activity_name = ?1` | `harvest_activity_default_overrides`: Search on the primary key |
+| 2 | `INSERT INTO harvest_activity_default_overrides (activity_name, retry_max_attempts, retry_initial_int...` | no table |
