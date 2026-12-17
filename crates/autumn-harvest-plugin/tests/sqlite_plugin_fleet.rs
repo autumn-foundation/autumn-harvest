@@ -2115,3 +2115,97 @@ async fn a_tenant_route_serves_only_the_archives_of_its_tenant() {
         .await;
     control.assert_ok();
 }
+
+/// Waits for `go`, under a three-hour SLA.
+#[workflow(sla = "3h")]
+async fn sla_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The stored SLA budget of one run of a Harvest file.
+fn sla_ms(file: &Path, exec: &str) -> Option<i64> {
+    rusqlite::Connection::open(file)
+        .expect("open the Harvest file")
+        .query_row(
+            "SELECT sla_ms FROM harvest_executions WHERE exec_id = ?1",
+            rusqlite::params![exec],
+            |row| row.get(0),
+        )
+        .expect("the run row")
+}
+
+/// Start one `sla_flow` run on `prefix`, such as a tenant route.
+async fn start_sla(client: &TestClient, prefix: &str) -> String {
+    let response = client
+        .post(&format!("{prefix}/workflows/sla_flow/start"))
+        .json(&json!({ "input": {} }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    body["execution_id"].as_str().unwrap().to_owned()
+}
+
+/// The plugin installs one run-default cache on the control runtime and on
+/// each tenant runtime. The control driver reloads it from the control file.
+/// So an override in the control file reaches a tenant start within one TTL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_file_override_reaches_each_tenant_within_one_ttl() {
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![tenant_flow, sla_flow])
+        .activities(activities![whoami])
+        .sqlite_per_tenant()
+        .api("/harvest");
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    provision(&fx.fleet, &["acme"]).await;
+    let tenant_file = harvest_file(&fx.fleet, "acme");
+    let control_file = fx.dir.path().join("control.harvest.db");
+    let three_hours = Some(3 * 3_600_000);
+
+    let before = start_sla(&fx.client, "/harvest/tenants/acme").await;
+    assert_eq!(sla_ms(&tenant_file, &before), three_hours);
+
+    let conn = rusqlite::Connection::open(&control_file).expect("open the control file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    autumn_harvest_sqlite::run_defaults::write(
+        &conn,
+        &autumn_harvest::run_default_rules::RunDefaultChange {
+            workflow_name: "sla_flow",
+            patch: autumn_harvest::run_defaults::RunDefaultPatch {
+                sla: Some(Some(Duration::from_secs(300))),
+                ..autumn_harvest::run_defaults::RunDefaultPatch::default()
+            },
+            clear: false,
+            actor: "ops",
+            reason: None,
+        },
+    )
+    .expect("store the override in the control file");
+    let written = Instant::now();
+    let bound = autumn_harvest::run_defaults::RUN_DEFAULTS_TTL + Duration::from_secs(5);
+    loop {
+        let exec = start_sla(&fx.client, "/harvest/tenants/acme").await;
+        if sla_ms(&tenant_file, &exec) == Some(300_000) {
+            break;
+        }
+        assert!(
+            written.elapsed() < bound,
+            "the override must reach the tenant within one TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let control = start_sla(&fx.client, "/harvest").await;
+    assert_eq!(
+        sla_ms(&control_file, &control),
+        Some(300_000),
+        "the control runtime shares the cache"
+    );
+    assert_eq!(
+        sla_ms(&tenant_file, &before),
+        three_hours,
+        "a run in flight keeps its deadline"
+    );
+}

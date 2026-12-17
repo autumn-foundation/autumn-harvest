@@ -230,3 +230,12 @@ pub fn refresh(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<()> 
     cache.replace_loaded(ticket, overrides);
     Ok(())
 }
+
+/// Reload the workflow overrides of `cache` when they are stale.
+///
+/// # Errors
+///
+/// As [`load_rows`].
+pub const fn refresh_if_stale(_cache: &RunDefaultsCache, _conn: &Connection) -> SqliteResult<bool> {
+    Ok(false)
+}

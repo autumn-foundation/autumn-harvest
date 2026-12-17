@@ -39,6 +39,7 @@ mod read;
 mod register;
 mod rerun;
 mod reset;
+mod run_default_cache;
 mod run_rows;
 mod schedule_activity;
 mod schedule_backfill;
@@ -256,6 +257,8 @@ pub struct SqliteRuntime {
     /// Reads the other files of a slot fleet for a cross-type
     /// continue-as-new. See [`fleet_occupancy`](crate::fleet_occupancy).
     fleet_occupancy: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
+    /// The run-default overrides of an operator.
+    run_defaults: std::sync::Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
 }
 
 impl Drop for SqliteRuntime {
