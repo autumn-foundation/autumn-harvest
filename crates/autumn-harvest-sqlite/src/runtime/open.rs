@@ -367,7 +367,7 @@ impl SqliteRuntime {
         Ok(Self {
             conn,
             workflows: HashMap::new(),
-            workflow_policies: HashMap::new(),
+            workflow_policies: super::WorkflowPolicies::default(),
             activities: HashMap::new(),
             update_handlers: HashMap::new(),
             query_handlers: HashMap::new(),
@@ -410,7 +410,6 @@ impl SqliteRuntime {
             shard_identity,
             shard_router: None,
             fleet_occupancy: None,
-            run_defaults: std::sync::Arc::default(),
         })
     }
 

@@ -757,7 +757,7 @@ impl SqliteRuntime {
                     quota: self
                         .workflow_policies
                         .get(&workflow_name)
-                        .and_then(|p| p.admission.quota),
+                        .and_then(|p| p.admission().quota),
                     labels: &labels,
                     breakers: &breakers,
                     cost_hold: cost_hold.as_ref(),

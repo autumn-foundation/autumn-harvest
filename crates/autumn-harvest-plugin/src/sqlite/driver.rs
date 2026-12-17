@@ -192,6 +192,10 @@ pub struct Registry {
     /// `max_workflow_chain_timeout`. Each runtime applies them to its
     /// starts, as the Postgres registry does.
     pub run_ceilings: autumn_harvest_sqlite::RunCeilings,
+    /// The run-default overrides of an operator. Each runtime applies them
+    /// at each start. The control driver reloads them from the control file,
+    /// so one change reaches each tenant within one TTL.
+    pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -245,6 +249,7 @@ impl Registry {
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
+            run_defaults: Arc::default(),
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
             effective_config: None,
@@ -1067,6 +1072,7 @@ impl Driver {
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
         runtime.set_run_ceilings(registry.run_ceilings);
+        runtime.set_run_defaults(Arc::clone(&registry.run_defaults));
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
@@ -1107,12 +1113,19 @@ impl Driver {
     ///
     /// An activity then runs where the rest of the app runs. A task that it
     /// spawns, such as a fleet open, lives on the app's runtime too.
+    ///
+    /// This loop reloads the shared run-default cache from its file. A
+    /// tenant loop never does, so each tenant reads the overrides of the
+    /// control file.
     pub(crate) fn start(runtime: SqliteRuntime, tick: Duration, retention: Arc<Retention>) -> Self {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
         let stop = CancellationToken::new();
         let task = tokio::spawn(async move {
             let reply = DRIVER_TASK
-                .scope((), drive(runtime, receiver, tick, &stop, &retention, None))
+                .scope(
+                    (),
+                    drive(runtime, receiver, tick, &stop, &retention, Role::Control),
+                )
                 .await;
             // `drive` owned the runtime, so the lock is released by now.
             if let Some(reply) = reply {
@@ -1149,7 +1162,17 @@ impl Driver {
             // return and on an abort alike.
             let _exit = OnExit(Some(on_exit));
             let reply = DRIVER_TASK
-                .scope((), drive(runtime, receiver, tick, &stop, &retention, wake))
+                .scope(
+                    (),
+                    drive(
+                        runtime,
+                        receiver,
+                        tick,
+                        &stop,
+                        &retention,
+                        Role::Tenant(wake),
+                    ),
+                )
                 .await;
             if let Some(reply) = reply {
                 let _ = reply.send(());
@@ -1212,6 +1235,45 @@ fn register(runtime: &mut SqliteRuntime, registry: &Registry) {
     runtime.set_shared_state(Arc::clone(&registry.state));
 }
 
+/// What a drive loop serves.
+enum Role {
+    /// The control file. Its loop reloads the shared run-default cache.
+    Control,
+    /// A fleet tenant, with the report of its next wake time.
+    Tenant(Option<WakeReport>),
+}
+
+/// The last error text of a repeated step, so a loop logs each error once
+/// per change.
+#[derive(Default)]
+struct ChangeLog(Option<String>);
+
+impl ChangeLog {
+    /// Record the outcome of one try. `warn` logs an error text that differs
+    /// from the last one. A success clears the last text.
+    fn record(&mut self, error: Option<String>, warn: impl FnOnce(&str)) {
+        let Some(text) = error else {
+            self.0 = None;
+            return;
+        };
+        if self.0.as_deref() != Some(text.as_str()) {
+            warn(&text);
+            self.0 = Some(text);
+        }
+    }
+}
+
+/// Reload the shared run-default cache when it is stale.
+///
+/// A failed reload keeps the last snapshot, as on Postgres. The loop logs
+/// it once per change, so a broken file does not flood the log.
+fn refresh_run_defaults(runtime: &SqliteRuntime, errors: &mut ChangeLog) {
+    let error = runtime.refresh_run_defaults().err();
+    errors.record(error.map(|error| error.to_string()), |text| {
+        tracing::warn!(error = %text, "cannot reload the run-default overrides; the last snapshot stays");
+    });
+}
+
 /// The drive loop. It returns on [`Command::Shutdown`], with its reply, when
 /// every sender is gone, or when `stop` fires. It drops the runtime as it
 /// returns.
@@ -1225,9 +1287,23 @@ async fn drive(
     tick: Duration,
     stop: &CancellationToken,
     retention: &Retention,
-    mut wake: Option<WakeReport>,
+    role: Role,
 ) -> Option<oneshot::Sender<()>> {
-    let reply = drive_loop(&mut runtime, receiver, tick, stop, retention, wake.as_mut()).await;
+    let control = matches!(role, Role::Control);
+    let mut wake = match role {
+        Role::Control => None,
+        Role::Tenant(wake) => wake,
+    };
+    let reply = drive_loop(
+        &mut runtime,
+        receiver,
+        tick,
+        stop,
+        retention,
+        wake.as_mut(),
+        control,
+    )
+    .await;
     if let Some(wake) = &wake {
         wake.exit(&runtime);
     }
@@ -1235,7 +1311,7 @@ async fn drive(
     reply
 }
 
-/// The body of [`drive`].
+/// The body of [`drive`]. `control` reloads the run-default cache.
 async fn drive_loop(
     runtime: &mut SqliteRuntime,
     mut receiver: mpsc::Receiver<Command>,
@@ -1243,15 +1319,20 @@ async fn drive_loop(
     stop: &CancellationToken,
     retention: &Retention,
     mut wake: Option<&mut WakeReport>,
+    control: bool,
 ) -> Option<oneshot::Sender<()>> {
     let mut settles: Vec<oneshot::Sender<()>> = Vec::new();
-    let mut last_error: Option<String> = None;
+    let mut pass_errors = ChangeLog::default();
+    let mut defaults_errors = ChangeLog::default();
     let mut next_purge = retention.periodic().then(Instant::now);
     let mut purging = false;
     // An archive is in flight. Its end wakes the loop for the next step.
     let mut archiving = false;
     let mut next_rotation = Instant::now();
     loop {
+        if control {
+            refresh_run_defaults(runtime, &mut defaults_errors);
+        }
         if purging
             || (archiving && retention.archive_ended())
             || next_purge.is_some_and(|at| Instant::now() >= at)
@@ -1305,19 +1386,11 @@ async fn drive_loop(
             return fenced_stop();
         }
         let failed = error.is_some();
-        match error {
-            None => last_error = None,
-            Some(error) => {
-                // A broken run fails every pass. Log it once per change. A
-                // failed pass waits one tick, so a broken run cannot spin the
-                // task.
-                let text = error.to_string();
-                if last_error.as_deref() != Some(text.as_str()) {
-                    tracing::warn!(error = %text, "harvest-sqlite drive pass failed");
-                    last_error = Some(text);
-                }
-            }
-        }
+        // A broken run fails every pass. Log it once per change. A failed
+        // pass waits one tick, so a broken run cannot spin the task.
+        pass_errors.record(error.map(|error| error.to_string()), |text| {
+            tracing::warn!(error = %text, "harvest-sqlite drive pass failed");
+        });
         if progressed {
             touch(wake.as_deref_mut());
         }

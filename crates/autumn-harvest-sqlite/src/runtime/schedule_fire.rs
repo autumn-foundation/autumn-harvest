@@ -297,7 +297,8 @@ impl SqliteRuntime {
         }
         self.check_registered(name)?;
         let config = self.slot_config(&due, now)?;
-        let admission = self.workflow_policies.get(name).map(|p| &p.admission);
+        let policy = self.workflow_policies.get(name);
+        let admission = policy.as_ref().map(super::WorkflowPolicy::admission);
         let launcher = Launcher {
             config: &config,
             admission,
@@ -446,7 +447,8 @@ impl SqliteRuntime {
         }
         self.check_registered(name)?;
         let config = self.slot_config(&due, now)?;
-        let admission = self.workflow_policies.get(name).map(|p| &p.admission);
+        let policy = self.workflow_policies.get(name);
+        let admission = policy.as_ref().map(super::WorkflowPolicy::admission);
         let tx = self.conn.transaction()?;
         let Some(due) = schedule::load_buffered(&tx, name)? else {
             return Ok(Outcome::default());

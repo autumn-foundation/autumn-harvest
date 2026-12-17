@@ -161,6 +161,7 @@ impl SqliteRuntime {
         exec: ExecutionId,
         request: SqliteRerunRequest,
     ) -> SqliteResult<RerunOutcome> {
+        self.refresh_own_run_defaults();
         let SqliteRerunRequest {
             input_override,
             workflow_id_override,
@@ -183,10 +184,10 @@ impl SqliteRuntime {
         if !self.workflows.contains_key(&source.workflow_name) {
             return Err(SqliteError::UnknownWorkflow(source.workflow_name));
         }
-        let admission = self
-            .workflow_policies
-            .get(&source.workflow_name)
-            .map(|policy| &policy.admission);
+        let policy = self.workflow_policies.get(&source.workflow_name);
+        let admission = policy
+            .as_ref()
+            .map(crate::runtime::WorkflowPolicy::admission);
         let input = input_override
             .clone()
             .unwrap_or_else(|| source.input.clone());

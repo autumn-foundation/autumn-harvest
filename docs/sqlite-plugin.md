@@ -1012,7 +1012,10 @@ steps. One file is one shard, so each body names shard `0`.
   fields report the configuration of the builder, not the limits that apply.
 - `GET /admin/overrides` lists the schedule overrides. The control file
   stores run-default overrides, but this route does not read them yet
-  (#2941). This backend has no activity default override. So those lists
+  (#2941). Each start applies them, on the control file and on each
+  tenant. The control driver reloads them when they are older than
+  `RUN_DEFAULTS_TTL`. So a change in the control file reaches each tenant
+  within one TTL. This backend has no activity default override. So those lists
   are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
   `shard_availability`, `writer_lock`, `worker_coverage`,

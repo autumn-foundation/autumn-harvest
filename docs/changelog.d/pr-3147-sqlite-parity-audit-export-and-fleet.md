@@ -378,10 +378,25 @@ and the new `autumn_harvest_sqlite::run_defaults` store both call it, so the
 two backends refuse the same change with the same text. The control file
 gains `harvest_run_default_overrides` with the Postgres bounds, and an
 older file gains it on its next open. A write joins the writer turn of its
-caller, so a route can add its audit row to the same turn. No route and no
-start reads the SQLite table yet. The run-default cache had a refresh race
+caller, so a route can add its audit row to the same turn. No route reads
+the SQLite table yet. The run-default cache had a refresh race
 on Postgres: a load that started before a write-through could bring back
 the old value for up to `RUN_DEFAULTS_TTL`. The workflow map now keeps a
 newer write-through, as the activity map did. Tests: `run_defaults` in the
 `autumn-harvest-sqlite` suite, the `run_default_rules` unit tests and
 `a_workflow_load_older_than_a_write_through_keeps_the_write`.
+
+**Each SQLite start applies the run-default overrides.** A start, a batch
+start, a signal-with-start, an update-with-start, a schedule fire, a
+backfill, a continue-as-new and a child now take the execution timeout,
+the SLA, the chain cap, the concurrency limit and the quota caps of an
+override, as on Postgres. The fleet ceilings still cap them. A fork, a
+rerun and a reset keep the timeouts of their source, and take the
+concurrency and quota overrides. A run in flight keeps its stored values. A standalone runtime
+reloads the overrides from its file when they are older than
+`RUN_DEFAULTS_TTL`. The plugin installs one cache on each runtime, and the
+control driver reloads it from the control file. So a change reaches each
+tenant within one TTL. `SqliteRuntime::set_run_defaults`,
+`run_defaults` and `refresh_run_defaults` expose the cache. Tests:
+`run_defaults_apply` and `policy_guard` in the `autumn-harvest-sqlite`
+suite, and `a_control_file_override_reaches_each_tenant_within_one_ttl`.

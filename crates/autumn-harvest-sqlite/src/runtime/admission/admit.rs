@@ -1,6 +1,6 @@
 //! The admission entry point, the list of held starts and the fire pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::builder::DEFAULT_DEBOUNCE_MAX_WAIT;
@@ -20,7 +20,7 @@ use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
 use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
-use super::super::spec::{RunCeilings, WorkflowPolicy, fresh_run_config};
+use super::super::spec::{RunCeilings, fresh_run_config};
 use super::super::start::check_options;
 use super::super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
@@ -80,7 +80,7 @@ fn held_workflow_id(
 #[allow(clippy::too_many_arguments)]
 fn start_held(
     tx: &Connection,
-    policies: &HashMap<String, WorkflowPolicy>,
+    policies: &crate::runtime::WorkflowPolicies,
     ceilings: RunCeilings,
     workflow_name: &str,
     workflow_id: &str,
@@ -90,7 +90,7 @@ fn start_held(
     mint: IdMint<'_>,
 ) -> SqliteResult<StartOutcome> {
     let policy = policies.get(workflow_name);
-    let mut config = fresh_run_config(policy, ceilings, now)?;
+    let mut config = fresh_run_config(policy.as_ref(), ceilings, now)?;
     // The retry policy of a schedule wins over the type policy.
     if let Some(retry) = &options.retry_policy {
         config.retry_policy_json = Some(serde_json::to_string(retry)?);
@@ -112,7 +112,9 @@ fn start_held(
             started_at: now,
             fields,
             input_check: None,
-            admission: policy.map(|p| &p.admission),
+            admission: policy
+                .as_ref()
+                .map(crate::runtime::WorkflowPolicy::admission),
             gated: false,
             mint,
         },
@@ -226,6 +228,7 @@ impl SqliteRuntime {
         options: StartOptions,
         batch: bool,
     ) -> SqliteResult<Admission> {
+        self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
         check_options(&options)?;
@@ -233,7 +236,7 @@ impl SqliteRuntime {
         let policy = self
             .workflow_policies
             .get(workflow_name)
-            .map(|p| p.admission.clone())
+            .map(|p| p.admission().clone())
             .unwrap_or_default();
         let debounce_key = policy.debounce_key(&input);
         let batch_key = policy.batch_key(&input);
@@ -304,6 +307,7 @@ impl SqliteRuntime {
         input: Value,
         options: StartOptions,
     ) -> SqliteResult<StartOutcome> {
+        self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
         check_options(&options)?;
@@ -563,7 +567,7 @@ impl SqliteRuntime {
     pub(in crate::runtime) fn input_cap(&self, workflow_name: &str) -> u64 {
         self.workflow_policies.get(workflow_name).map_or_else(
             || AdmissionPolicy::default().input_cap(),
-            |p| p.admission.input_cap(),
+            |p| p.admission().input_cap(),
         )
     }
 
@@ -577,7 +581,7 @@ impl SqliteRuntime {
         let debounced = self
             .workflow_policies
             .get(workflow_name)
-            .is_some_and(|p| p.admission.resolves_debounce(input));
+            .is_some_and(|p| p.admission().resolves_debounce(input));
         if debounced {
             return Err(SqliteError::DeferrableStart {
                 workflow: workflow_name.to_string(),
@@ -596,7 +600,7 @@ impl SqliteRuntime {
         let feature = self
             .workflow_policies
             .get(workflow_name)
-            .and_then(|p| p.admission.deferring_feature(input));
+            .and_then(|p| p.admission().deferring_feature(input));
         feature.map_or(Ok(()), |feature| {
             Err(SqliteError::DeferrableStart {
                 workflow: workflow_name.to_string(),
@@ -699,7 +703,7 @@ impl SqliteRuntime {
         let owner = self
             .workflow_policies
             .get(&row.workflow_name)
-            .and_then(|p| p.admission.owner);
+            .and_then(|p| p.admission().owner);
         if super::gate::blocking_gate(&tx, &row.workflow_name, owner)?.is_some() {
             let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
             throttle::hold_until(&tx, row.id, at)?;

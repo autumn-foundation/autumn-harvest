@@ -129,7 +129,7 @@ impl SqliteRuntime {
             return Ok(Err(error.to_string()));
         }
         let keys = match self.workflow_policies.get(target) {
-            Some(policy) => match policy.admission.run_keys(input) {
+            Some(policy) => match policy.admission().run_keys(input) {
                 Ok(keys) => keys,
                 Err(error) => return Ok(Err(error.to_string())),
             },

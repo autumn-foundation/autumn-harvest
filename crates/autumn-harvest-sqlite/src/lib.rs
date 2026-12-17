@@ -335,8 +335,8 @@
 //! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See
 //! [`audit_export`]. The stored TLS key exchange policy runs here. See
 //! [`tls_policy`]. The control file stores the run-default overrides. See
-//! [`run_defaults`]. No start applies them yet, and no route writes them
-//! (#2941).
+//! [`run_defaults`]. Each start applies them, as on Postgres. No route
+//! writes them yet (#2941).
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!

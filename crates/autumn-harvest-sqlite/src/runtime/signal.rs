@@ -290,7 +290,8 @@ impl SqliteRuntime {
                 admission: self
                     .workflow_policies
                     .get(workflow_name)
-                    .map(|p| &p.admission),
+                    .as_ref()
+                    .map(crate::runtime::WorkflowPolicy::admission),
                 gated: false,
                 mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             },

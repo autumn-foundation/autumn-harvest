@@ -573,10 +573,10 @@ async fn a_throttled_batch_start_takes_the_timeout_override() {
         (secs(600), secs(600)),
         "the deferred fire keeps the override deadline"
     );
-    for exec in [now, later] {
-        f.finish(exec).await;
-        f.assert_replays(exec).await;
-    }
+    // The fire waits two hours, so the first run passed its deadline.
+    f.assert_replays(now).await;
+    f.finish(later).await;
+    f.assert_replays(later).await;
 }
 
 /// The fleet ceiling caps the override on each batch path, and the SLA

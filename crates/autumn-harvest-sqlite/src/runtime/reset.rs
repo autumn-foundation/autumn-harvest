@@ -187,6 +187,7 @@ impl SqliteRuntime {
         exec: ExecutionId,
         request: WorkflowResetRequest,
     ) -> SqliteResult<ResetResult> {
+        self.refresh_own_run_defaults();
         self.seal_if_overdue(exec)?;
         let now = (self.now_fn)();
         // The new run keeps the slot of the file, as a Postgres reset keeps

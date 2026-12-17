@@ -136,7 +136,7 @@ fn start_item_in_tx(
     item: Prepared,
     mint: IdMint<'_>,
 ) -> SqliteResult<StartOutcome> {
-    let debounced = policy.is_some_and(|p| p.admission.resolves_debounce(&item.input));
+    let debounced = policy.is_some_and(|p| p.admission().resolves_debounce(&item.input));
     let attrs = &item.options.search_attributes;
     let outcome = start_in_tx(
         tx,
@@ -154,7 +154,7 @@ fn start_item_in_tx(
                 tenant: None,
             },
             input_check: None,
-            admission: policy.map(|p| &p.admission),
+            admission: policy.map(crate::runtime::WorkflowPolicy::admission),
             gated: true,
             mint,
         },
@@ -252,6 +252,7 @@ impl SqliteRuntime {
         request: &BatchStartRequest,
         at: &[usize],
     ) -> SqliteResult<BatchStartReport> {
+        self.refresh_own_run_defaults();
         assert_eq!(at.len(), request.items.len(), "one index for each item");
         let count = request.items.len();
         check_batch_size(count)?;
@@ -331,7 +332,8 @@ impl SqliteRuntime {
         }
         let name = &item.workflow_name;
         let input = item.input.as_ref().unwrap_or(&Value::Null);
-        let admission = self.workflow_policies.get(name).map(|p| &p.admission);
+        let policy = self.workflow_policies.get(name);
+        let admission = policy.as_ref().map(super::WorkflowPolicy::admission);
         if !self.workflows.contains_key(name) {
             return Some(format!("workflow '{name}' is not registered"));
         }
@@ -383,7 +385,8 @@ impl SqliteRuntime {
     ) -> SqliteResult<ItemOutcome> {
         let name = item.workflow_name.as_str();
         let input = item.input.as_ref().unwrap_or(&Value::Null);
-        let admission = self.workflow_policies.get(name).map(|p| &p.admission);
+        let policy = self.workflow_policies.get(name);
+        let admission = policy.as_ref().map(super::WorkflowPolicy::admission);
         if admission.is_some_and(|p| p.resolves_throttle(input)) {
             if admission.is_some_and(|p| p.resolves_debounce(input)) {
                 return Err(SqliteError::InvalidBatch(
@@ -412,7 +415,7 @@ impl SqliteRuntime {
         let tx = self.conn.transaction()?;
         let outcome = start_item_in_tx(
             &tx,
-            self.workflow_policies.get(name),
+            self.workflow_policies.get(name).as_ref(),
             name,
             workflow_id,
             prepared,
@@ -482,7 +485,7 @@ impl SqliteRuntime {
             let index = at[local];
             let started = start_item_in_tx(
                 &tx,
-                self.workflow_policies.get(name),
+                self.workflow_policies.get(name).as_ref(),
                 name,
                 &workflow_id,
                 item,

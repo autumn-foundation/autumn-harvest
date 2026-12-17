@@ -166,6 +166,7 @@ impl SqliteRuntime {
         request: WorkflowForkRequest,
         other_files: Option<WorkflowForkError>,
     ) -> SqliteResult<ForkResult> {
+        self.refresh_own_run_defaults();
         let request = autumn_harvest::fork_plan::refuse_deep_payloads(request.normalized())?;
         let now = (self.now_fn)();
         // The new run keeps the slot of the file, as a Postgres fork keeps
@@ -188,7 +189,7 @@ impl SqliteRuntime {
         let admission = self
             .workflow_policies
             .get(&source.workflow_name)
-            .map(|policy| policy.admission.clone())
+            .map(|policy| policy.admission().clone())
             .unwrap_or_default();
         if let Some(input) = &request.input {
             Self::check_input_override(

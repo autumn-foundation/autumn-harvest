@@ -84,6 +84,7 @@ impl SqliteRuntime {
         let started_at = (self.now_fn)();
         let now = started_at.as_millisecond();
         let mut config = self.start_config(workflow_name, now)?;
+        let policy = self.workflow_policies.get(workflow_name);
         let cap = self.input_cap(workflow_name);
         let mut tx = self.conn.transaction()?;
         let row = schedule::list(&tx)?
@@ -103,10 +104,9 @@ impl SqliteRuntime {
             },
             dag,
             config: &config,
-            admission: self
-                .workflow_policies
-                .get(workflow_name)
-                .map(|p| &p.admission),
+            admission: policy
+                .as_ref()
+                .map(crate::runtime::WorkflowPolicy::admission),
             cap,
             now,
             mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),

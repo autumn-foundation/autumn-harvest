@@ -295,7 +295,8 @@ impl SqliteRuntime {
                 admission: self
                     .workflow_policies
                     .get(workflow_name)
-                    .map(|p| &p.admission),
+                    .as_ref()
+                    .map(crate::runtime::WorkflowPolicy::admission),
                 gated,
                 mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             },
@@ -327,8 +328,9 @@ impl SqliteRuntime {
         workflow_name: &str,
         now: i64,
     ) -> SqliteResult<store::RunConfig> {
+        self.refresh_own_run_defaults();
         fresh_run_config(
-            self.workflow_policies.get(workflow_name),
+            self.workflow_policies.get(workflow_name).as_ref(),
             self.run_ceilings,
             now,
         )

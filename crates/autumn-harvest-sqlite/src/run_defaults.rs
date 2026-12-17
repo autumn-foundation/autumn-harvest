@@ -10,12 +10,16 @@
 //! reads and writes. Each function takes a [`Connection`]. So a route runs a
 //! change and its audit row in one
 //! [`SqliteAuthStore::write_tx`](crate::SqliteAuthStore::write_tx).
+//!
+//! [`refresh_if_stale`] reloads a [`RunDefaultsCache`] when it is older than
+//! [`RUN_DEFAULTS_TTL`]. Each start of a runtime applies the snapshot of its
+//! cache, as the Postgres registry does.
 
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::run_default_rules::{
     RunDefaultChange, RunDefaultColumns, RunDefaultRow, check_patch, plan_change,
 };
-use autumn_harvest::run_defaults::{RunDefaultOverride, RunDefaultsCache};
+use autumn_harvest::run_defaults::{RUN_DEFAULTS_TTL, RunDefaultOverride, RunDefaultsCache};
 use jiff::Timestamp;
 use rusqlite::{
     Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, named_params,
@@ -231,11 +235,19 @@ pub fn refresh(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<()> 
     Ok(())
 }
 
-/// Reload the workflow overrides of `cache` when they are stale.
+/// Reload the workflow overrides of `cache` from `conn` when they are older
+/// than [`RUN_DEFAULTS_TTL`], or never loaded.
+///
+/// Returns whether it sent a query. A fresh snapshot sends none, as on
+/// Postgres.
 ///
 /// # Errors
 ///
 /// As [`load_rows`].
-pub const fn refresh_if_stale(_cache: &RunDefaultsCache, _conn: &Connection) -> SqliteResult<bool> {
-    Ok(false)
+pub fn refresh_if_stale(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<bool> {
+    if !cache.is_stale(RUN_DEFAULTS_TTL) {
+        return Ok(false);
+    }
+    refresh(cache, conn)?;
+    Ok(true)
 }

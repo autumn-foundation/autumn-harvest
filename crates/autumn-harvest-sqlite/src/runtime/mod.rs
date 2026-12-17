@@ -91,7 +91,7 @@ pub use rerun::SqliteRerunRequest;
 pub use spec::child_run_config;
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
-    RunCeilings, WorkflowPolicy,
+    RunCeilings, WorkflowPolicies, WorkflowPolicy,
 };
 pub use support::duration_to_millis_saturating;
 
@@ -128,8 +128,9 @@ pub struct SqliteRuntime {
     conn: Connection,
     workflows: HashMap<String, WorkflowHandlerFn>,
     /// The `execution_timeout` and retry policy of each workflow (issue
-    /// #2029). A start freezes them on the run row.
-    workflow_policies: HashMap<String, WorkflowPolicy>,
+    /// #2029). A start freezes them on the run row. The run-default
+    /// overrides of an operator apply to each read.
+    workflow_policies: WorkflowPolicies,
     activities: HashMap<String, ActivitySpec>,
     /// Declarative `#[update]` handlers, keyed by workflow name (issue #2025).
     update_handlers: HashMap<String, Vec<UpdateHandlerInfo>>,
@@ -257,8 +258,6 @@ pub struct SqliteRuntime {
     /// Reads the other files of a slot fleet for a cross-type
     /// continue-as-new. See [`fleet_occupancy`](crate::fleet_occupancy).
     fleet_occupancy: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
-    /// The run-default overrides of an operator.
-    run_defaults: std::sync::Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
 }
 
 impl Drop for SqliteRuntime {

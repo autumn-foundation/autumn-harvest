@@ -1124,6 +1124,7 @@ async fn start(
         cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
         run_ceilings: parts.run_ceilings,
+        run_defaults: Arc::default(),
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
         codecs: parts.codecs,

@@ -315,10 +315,10 @@ impl SqliteRuntime {
         // trigger keeps the slot, as on Postgres. Otherwise repeated holds
         // pass the budget.
         schedule::reserve_manual_run(&tx, workflow_name)?;
-        let admission = self
-            .workflow_policies
-            .get(workflow_name)
-            .map(|p| &p.admission);
+        let policy = self.workflow_policies.get(workflow_name);
+        let admission = policy
+            .as_ref()
+            .map(crate::runtime::WorkflowPolicy::admission);
         // The start throttle paces a trigger as it paces a slot. Without it,
         // a repeated trigger bypasses the declared rate. A failed start rolls
         // back the transaction, and with it the token.

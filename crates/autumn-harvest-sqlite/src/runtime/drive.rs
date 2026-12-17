@@ -125,6 +125,7 @@ impl SqliteRuntime {
         cycle_now: &(dyn Fn() -> i64 + Send + Sync),
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
+        self.refresh_own_run_defaults();
         self.drive_blocked.clear();
         let result = self.drive_stack(root, cycle_now, failure_now).await;
         self.drive_blocked.clear();
@@ -269,6 +270,7 @@ impl SqliteRuntime {
         skip: &mut HashSet<ExecutionId>,
         fire: bool,
     ) -> SqliteResult<(bool, Option<SqliteError>)> {
+        self.refresh_own_run_defaults();
         // Re-read the wall clock per driven cycle (issue #1069). See the
         // rationale on `run_until_blocked`. The `_as_of` variant keeps a fixed
         // caller `now` for deterministic simulation.
@@ -339,6 +341,7 @@ impl SqliteRuntime {
     /// this pass from driving the rest of the fleet (issue #1530).
     #[doc(hidden)]
     pub async fn poll_once_as_of(&mut self, now: Timestamp) -> SqliteResult<bool> {
+        self.refresh_own_run_defaults();
         let now_us = now.as_microsecond();
         // Millisecond precision — see `run_until_blocked_as_of` (issue #1069).
         let now = now.as_millisecond();

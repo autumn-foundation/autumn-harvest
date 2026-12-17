@@ -350,7 +350,8 @@ impl SqliteRuntime {
                 admission: scope
                     .workflow_policies
                     .get(workflow_name)
-                    .map(|p| &p.admission),
+                    .as_ref()
+                    .map(crate::runtime::WorkflowPolicy::admission),
                 gated: false,
                 mint: scope.id_mint(),
             },
