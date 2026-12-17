@@ -1861,3 +1861,42 @@ async fn a_tenant_run_is_served_from_the_slot_of_its_id() {
         .assert_status(404);
     host.close_all().await;
 }
+
+/// In slot mode the run-defaults recompute moves the runs of the control
+/// file only. No route fans out over the slots yet. So the report names each
+/// slot as an unavailable shard, and a slot run keeps its SLA.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_recompute_names_each_slot_as_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let response = host
+        .client
+        .patch("/harvest/admin/workflow-types/slot_flow/run-defaults")
+        .json(&json!({ "sla_secs": 60, "recompute_in_flight": true }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let report = &body["recompute"];
+    assert_eq!(report["moved_runs"], 0, "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    let named: Vec<i64> = report["unavailable_shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|shard| {
+            assert!(
+                shard["reason"].as_str().unwrap().contains("slot"),
+                "{report}"
+            );
+            shard["shard_id"].as_i64().unwrap()
+        })
+        .collect();
+    let slots: Vec<i64> = fleet_slot_shards(4)
+        .unwrap()
+        .iter()
+        .map(|slot| i64::from(slot.as_i32()))
+        .collect();
+    assert_eq!(named, slots);
+    host.close_all().await;
+}

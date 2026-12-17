@@ -434,5 +434,5 @@ failed audit insert then answered `500` while the change stayed stored.
 On both backends the change and its audit row now commit in one
 transaction. Tests: `run_defaults_parity` in the SQLite plugin suite,
 `a_failed_success_audit_leaves_no_stored_change` in
-`run_defaults_integration`, and the recompute tests in
-`run_defaults_apply`.
+`run_defaults_integration`, the recompute tests in `run_defaults_apply`,
+and the `run_defaults_recompute` tests of the fleet and slot suites.

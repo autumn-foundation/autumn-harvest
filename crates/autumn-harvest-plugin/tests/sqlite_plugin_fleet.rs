@@ -2209,3 +2209,69 @@ async fn a_control_file_override_reaches_each_tenant_within_one_ttl() {
         "a run in flight keeps its deadline"
     );
 }
+
+fn sla_plugin() -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![sla_flow])
+        .sqlite_per_tenant()
+        .api("/harvest")
+}
+
+/// PATCH the SLA of `sla_flow` with a recompute. Returns the recompute
+/// report.
+async fn recompute_sla(fx: &Fixture, sla_secs: u64) -> Value {
+    let response = fx
+        .client
+        .patch("/harvest/admin/workflow-types/sla_flow/run-defaults")
+        .json(&json!({ "sla_secs": sla_secs, "recompute_in_flight": true }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    body["recompute"].clone()
+}
+
+/// The recompute of the run-defaults route moves the in-flight runs of the
+/// control file and of each tenant file. Each tenant file reads the
+/// override from the control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_recompute_moves_the_runs_of_each_tenant() {
+    let fx = boot_plugin("dev", "tenant", &[], sla_plugin());
+    provision(&fx.fleet, &["acme", "globex"]).await;
+    let control_file = fx.dir.path().join("control.harvest.db");
+    let control = start_sla(&fx.client, "/harvest").await;
+    let acme = start_sla(&fx.client, "/harvest/tenants/acme").await;
+    let globex = start_sla(&fx.client, "/harvest/tenants/globex").await;
+
+    let report = recompute_sla(&fx, 60).await;
+    assert_eq!(report["moved_runs"], 3, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    assert_eq!(sla_ms(&control_file, &control), Some(60_000));
+    for (tenant, exec) in [("acme", &acme), ("globex", &globex)] {
+        assert_eq!(
+            sla_ms(&harvest_file(&fx.fleet, tenant), exec),
+            Some(60_000),
+            "{tenant}"
+        );
+    }
+    assert_eq!(recompute_sla(&fx, 60).await["moved_runs"], 0);
+    fx.fleet.close_all().await;
+}
+
+/// A per-tenant fleet with slot keys keeps one file per slot. The recompute
+/// moves the runs of each slot file, and names the slot as its shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_recompute_moves_the_runs_of_each_slot_file() {
+    let fx = boot_plugin("dev", "slot", &["acme"], sla_plugin());
+    let exec = start_sla(&fx.client, "/harvest/tenants/acme").await;
+
+    let report = recompute_sla(&fx, 60).await;
+    assert_eq!(report["moved_runs"], 1, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    assert_eq!(
+        sla_ms(&harvest_file(&fx.fleet, "acme"), &exec),
+        Some(60_000)
+    );
+    fx.fleet.close_all().await;
+}
