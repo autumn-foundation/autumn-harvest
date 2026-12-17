@@ -1472,3 +1472,226 @@ pub fn run_defaults_patch_shape(body: &Value, workflow_name: &str) {
         unavailable_shards_shape(&raise["unavailable_shards"]);
     }
 }
+
+// ── The run-default overrides in the admin reads ─────────────────────────────
+
+/// One stored run-default override: the ten fields, the reason, the actor
+/// and the time of the last change.
+fn stored_run_default_shape(stored: &Value, extra: &[&str]) {
+    let mut fields: Vec<&str> = RUN_DEFAULT_FIELDS.to_vec();
+    fields.extend(["reason", "updated_by", "updated_at"]);
+    fields.extend(extra);
+    has_exactly(stored, &fields);
+    for field in RUN_DEFAULT_FIELDS {
+        let value = &stored[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {stored}");
+    }
+    assert!(
+        stored["reason"].is_null() || stored["reason"].is_string(),
+        "{stored}"
+    );
+    assert!(stored["updated_by"].is_string(), "{stored}");
+    assert!(stored["updated_at"].is_string(), "{stored}");
+}
+
+/// `GET /admin/overrides`: the schedule, run-default and activity default
+/// overrides, and the shards that the route could not read.
+pub fn overrides_view_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "schedule_overrides",
+            "run_default_overrides",
+            "activity_default_overrides",
+            "unavailable_shards",
+        ],
+    );
+    for entry in body["schedule_overrides"]
+        .as_array()
+        .expect("schedule_overrides is an array")
+    {
+        has_exactly(
+            entry,
+            &[
+                "shard_ids",
+                "kind",
+                "name",
+                "fields",
+                "reason",
+                "updated_by",
+                "created_at",
+                "updated_at",
+            ],
+        );
+        assert!(entry["shard_ids"].is_array(), "{entry}");
+        assert!(entry["fields"].is_object(), "{entry}");
+    }
+    let names: Vec<&str> = body["run_default_overrides"]
+        .as_array()
+        .expect("run_default_overrides is an array")
+        .iter()
+        .map(|entry| {
+            stored_run_default_shape(entry, &["workflow_name"]);
+            entry["workflow_name"].as_str().expect("a workflow name")
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "the list is by workflow name: {body}");
+    assert!(body["activity_default_overrides"].is_array(), "{body}");
+    unavailable_shards_shape(&body["unavailable_shards"]);
+}
+
+/// The `overrides` counts of `GET /admin/config`.
+pub fn override_counts_shape(counts: &Value) {
+    let fields = [
+        "schedule_overrides",
+        "run_default_overrides",
+        "activity_default_overrides",
+        "unavailable_shards",
+    ];
+    has_exactly(counts, &fields);
+    for field in fields {
+        assert!(counts[field].is_u64(), "{field}: {counts}");
+    }
+}
+
+/// The three quota caps. Each one is a number or `null`.
+fn quota_caps_shape(caps: &Value, extra: &[&str]) {
+    let fields = [
+        "max_active_executions",
+        "max_history_bytes",
+        "max_dead_letters",
+    ];
+    let mut keys = fields.to_vec();
+    keys.extend(extra);
+    has_exactly(caps, &keys);
+    for field in fields {
+        assert!(
+            caps[field].is_null() || caps[field].is_u64(),
+            "{field}: {caps}"
+        );
+    }
+}
+
+/// The `limits`, `code_limits` and `override` of one quota entry.
+fn quota_limit_fields_shape(entry: &Value) {
+    quota_caps_shape(&entry["limits"], &[]);
+    quota_caps_shape(&entry["code_limits"], &[]);
+    let named = &entry["override"];
+    if !named.is_null() {
+        quota_caps_shape(named, &["applies", "reason", "updated_by", "updated_at"]);
+        assert!(named["applies"].is_boolean(), "{named}");
+        for field in ["reason", "updated_by", "updated_at"] {
+            assert!(
+                named[field].is_null() || named[field].is_string(),
+                "{field}: {named}"
+            );
+        }
+    }
+}
+
+/// `GET /admin/quotas`: the usage of each key, each type with a cap, and
+/// where the overrides came from.
+pub fn quotas_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "quotas",
+            "workflow_types",
+            "override_source",
+            "status",
+            "unavailable_shards",
+        ],
+    );
+    assert!(
+        ["table", "cache"].contains(&body["override_source"].as_str().unwrap_or("")),
+        "{body}"
+    );
+    assert!(body["status"].is_string(), "{body}");
+    unavailable_shards_shape(&body["unavailable_shards"]);
+    for entry in body["quotas"].as_array().expect("quotas is an array") {
+        has_exactly(
+            entry,
+            &[
+                "workflow_name",
+                "quota_key",
+                "usage",
+                "limits",
+                "code_limits",
+                "override",
+                "shards",
+            ],
+        );
+        has_exactly(
+            &entry["usage"],
+            &["active_executions", "history_bytes", "dead_letters"],
+        );
+        for shard in entry["shards"].as_array().expect("shards is an array") {
+            has_exactly(
+                shard,
+                &[
+                    "shard_id",
+                    "active_executions",
+                    "history_bytes",
+                    "dead_letters",
+                ],
+            );
+        }
+        quota_limit_fields_shape(entry);
+    }
+    for entry in body["workflow_types"]
+        .as_array()
+        .expect("workflow_types is an array")
+    {
+        has_exactly(
+            entry,
+            &["workflow_name", "limits", "code_limits", "override"],
+        );
+        quota_limit_fields_shape(entry);
+    }
+}
+
+/// `GET /admin/concurrency`: one group per key and task type. A type with
+/// a policy on a `workflow` group reports its code, override and effective
+/// limits.
+pub fn concurrency_shape(body: &Value) {
+    for group in body.as_array().expect("an array of groups") {
+        has_exactly(
+            group,
+            &[
+                "key",
+                "task_type",
+                "max_concurrent",
+                "in_flight",
+                "pending",
+                "workflows",
+            ],
+        );
+        for field in ["max_concurrent", "in_flight", "pending"] {
+            assert!(group[field].is_i64(), "{field}: {group}");
+        }
+        for entry in group["workflows"].as_array().expect("workflows") {
+            if entry.get("code_limit").is_some() {
+                has_exactly(
+                    entry,
+                    &[
+                        "workflow_name",
+                        "on_conflict",
+                        "code_limit",
+                        "override_limit",
+                        "effective_limit",
+                    ],
+                );
+                assert!(entry["code_limit"].is_u64(), "{entry}");
+                assert!(entry["effective_limit"].is_u64(), "{entry}");
+                assert!(
+                    entry["override_limit"].is_null() || entry["override_limit"].is_u64(),
+                    "{entry}"
+                );
+            } else {
+                has_exactly(entry, &["workflow_name", "on_conflict"]);
+            }
+        }
+    }
+}

@@ -37,6 +37,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 /// A type with `quota(key = "input.tenant", max_active_executions = 2)`.
 const QUOTA_WF: &str = "tenant_import";
 /// A type with a quota key and no admission cap.
@@ -320,6 +323,7 @@ async fn audit_statuses(url: &str) -> Vec<String> {
 async fn quotas(app: &axum::Router) -> Value {
     let (status, body) = request_json(app, "GET", "/admin/quotas", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::quotas_shape(&body);
     body
 }
 

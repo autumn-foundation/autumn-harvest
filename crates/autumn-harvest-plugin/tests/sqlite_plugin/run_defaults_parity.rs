@@ -7,8 +7,11 @@
 //! checks of `support/wire_contract.rs`. The override and its audit row
 //! live in the control file, as they live on the default shard of Postgres.
 //!
-//! The listing of an override on `GET /admin/overrides` is not under test
-//! here. Another change of the SQLite admin reads reports it.
+//! The admin reads report each stored override as on Postgres:
+//! `GET /admin/overrides` lists it, `GET /admin/config` counts it, and
+//! `GET /admin/quotas` and `GET /admin/concurrency` name it beside the code
+//! value. One workflow task runs at a time on SQLite, so a concurrency
+//! change raises no task row, and the tests read the limits instead.
 
 // The `#[workflow]` macro reads the unused `_ctx` through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -192,6 +195,65 @@ async fn signal_go(client: &TestClient, exec: &str) {
         .send()
         .await;
     response.assert_status(202);
+}
+
+/// Start `name` with `input`. The status and the JSON body.
+async fn try_start(client: &TestClient, name: &str, input: Value) -> (u16, Value) {
+    let response = client
+        .post(&format!("/harvest/workflows/{name}/start"))
+        .json(&json!({ "input": input }))
+        .send()
+        .await;
+    let body = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    (response.status.as_u16(), body)
+}
+
+/// `GET /admin/quotas`, after the shared shape check.
+async fn quotas(client: &TestClient) -> Value {
+    let (status, body) = get(client, "/harvest/admin/quotas").await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::quotas_shape(&body);
+    body
+}
+
+fn usage_entry<'a>(body: &'a Value, workflow_name: &str, key: &str) -> &'a Value {
+    body["quotas"]
+        .as_array()
+        .expect("quotas array")
+        .iter()
+        .find(|entry| entry["workflow_name"] == workflow_name && entry["quota_key"] == key)
+        .unwrap_or_else(|| panic!("no entry for {workflow_name}/{key}: {body}"))
+}
+
+fn type_entry<'a>(body: &'a Value, workflow_name: &str) -> &'a Value {
+    body["workflow_types"]
+        .as_array()
+        .expect("workflow_types array")
+        .iter()
+        .find(|entry| entry["workflow_name"] == workflow_name)
+        .unwrap_or_else(|| panic!("no workflow_types entry for {workflow_name}: {body}"))
+}
+
+/// The entry of `workflow_name` in the `workflow` group of `key` on
+/// `GET /admin/concurrency`, after the shared shape check.
+async fn concurrency_entry(client: &TestClient, key: &str, workflow_name: &str) -> Value {
+    let (status, body) = get(client, "/harvest/admin/concurrency").await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::concurrency_shape(&body);
+    let group = body
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|g| g["key"] == json!(key) && g["task_type"] == json!("workflow"))
+        .unwrap_or_else(|| panic!("no workflow group for {key}: {body}"))
+        .clone();
+    group["workflows"]
+        .as_array()
+        .expect("workflows")
+        .iter()
+        .find(|w| w["workflow_name"] == json!(workflow_name))
+        .unwrap_or_else(|| panic!("no entry for {workflow_name}: {group}"))
+        .clone()
 }
 
 /// Poll the run until `done` accepts its state, or fail after 10 s.
@@ -589,6 +651,134 @@ async fn a_dag_refuses_a_chain_cap() {
     assert_eq!(statuses, ["failed", "succeeded", "succeeded"]);
 }
 
+/// Mirrors `the_override_list_names_actor_reason_and_time`. Postgres seeds a
+/// DAG schedule override. Here the seed is a workflow schedule override,
+/// because the test app has no DAG schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_override_list_names_actor_reason_and_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+
+    let (status, body) = get(&client, "/harvest/admin/overrides").await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::overrides_view_shape(&body);
+    assert_eq!(body["schedule_overrides"], json!([]));
+    assert_eq!(body["run_default_overrides"], json!([]));
+    let (status, body) = get(&client, "/harvest/admin/config").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["overrides"]["schedule_overrides"], json!(0));
+    assert_eq!(body["overrides"]["run_default_overrides"], json!(0));
+
+    let (status, body) = patch(&client, WF, json!({ "sla_secs": 300, "reason": "tighter" })).await;
+    assert_eq!(status, 200, "{body}");
+    // A schedule override, as the PATCH /admin/schedules route stores it.
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    raw(dir.path())
+        .execute(
+            "INSERT INTO harvest_schedule_overrides \
+                 (workflow_name, fields_json, reason, updated_by, created_at, updated_at) \
+             VALUES (?1, '{\"max_active_runs\":4}', 'backfill week', 'oncall@example.com', ?2, ?2)",
+            rusqlite::params![PLAIN_WF, now_ms],
+        )
+        .expect("insert a schedule override");
+
+    let (status, body) = get(&client, "/harvest/admin/overrides").await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::overrides_view_shape(&body);
+    let schedule = &body["schedule_overrides"][0];
+    assert_eq!(schedule["kind"], json!("workflow"));
+    assert_eq!(schedule["name"], json!(PLAIN_WF));
+    assert_eq!(schedule["fields"], json!({ "max_active_runs": 4 }));
+    assert_eq!(schedule["reason"], json!("backfill week"));
+    assert_eq!(schedule["updated_by"], json!("oncall@example.com"));
+    assert!(schedule["updated_at"].is_string(), "{schedule}");
+    assert_eq!(schedule["shard_ids"], json!([0]));
+    let run_default = &body["run_default_overrides"][0];
+    assert_eq!(run_default["workflow_name"], json!(WF));
+    assert_eq!(run_default["sla_secs"], json!(300));
+    assert_eq!(run_default["reason"], json!("tighter"));
+    assert!(run_default["updated_by"].is_string(), "{run_default}");
+    assert!(run_default["updated_at"].is_string(), "{run_default}");
+    assert_eq!(body["unavailable_shards"], json!([]));
+
+    let (status, body) = get(&client, "/harvest/admin/config").await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::override_counts_shape(&body["overrides"]);
+    assert_eq!(
+        body["overrides"],
+        json!({
+            "schedule_overrides": 1,
+            "run_default_overrides": 1,
+            "activity_default_overrides": 0,
+            "unavailable_shards": 0
+        })
+    );
+}
+
+/// Mirrors `the_override_list_requires_admin_auth`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_override_list_requires_admin_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "test");
+    let (status, _) = get(&client, "/harvest/admin/overrides").await;
+    assert_eq!(status, 401);
+}
+
+/// A failed read of the stored overrides, on SQLite only.
+///
+/// `GET /admin/quotas` then shows the cache of the app, with source
+/// `cache` and no reason, actor or time. `GET /admin/overrides` names
+/// shard `0` as unavailable. `GET /admin/concurrency` fails, as on
+/// Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_override_read_reports_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    let (status, body) = patch(
+        &client,
+        QUOTA_WF,
+        json!({ "quota_max_active_executions": 1, "reason": "INC-7" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    raw(dir.path())
+        .execute_batch("DROP TABLE harvest_run_default_overrides")
+        .expect("drop the override table");
+
+    let body = quotas(&client).await;
+    assert_eq!(body["override_source"], "cache", "{body}");
+    let entry = type_entry(&body, QUOTA_WF);
+    assert_eq!(entry["limits"]["max_active_executions"], 1, "{entry}");
+    assert_eq!(
+        entry["override"],
+        json!({
+            "max_active_executions": 1,
+            "max_history_bytes": null,
+            "max_dead_letters": null,
+            "applies": true,
+            "reason": null,
+            "updated_by": null,
+            "updated_at": null,
+        })
+    );
+
+    let (status, body) = get(&client, "/harvest/admin/overrides").await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::overrides_view_shape(&body);
+    assert_eq!(body["run_default_overrides"], json!([]));
+    assert_eq!(
+        body["unavailable_shards"][0]["shard_id"],
+        json!(0),
+        "{body}"
+    );
+    let (status, body) = get(&client, "/harvest/admin/config").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["overrides"]["unavailable_shards"], json!(1), "{body}");
+
+    let (status, body) = get(&client, "/harvest/admin/concurrency").await;
+    assert_eq!(status, 500, "{body}");
+}
+
 // ── concurrency_override_integration.rs ──────────────────────────────────────
 
 /// Mirrors `a_latest_wins_type_refuses_an_override`.
@@ -657,7 +847,372 @@ async fn the_route_refuses_a_limit_that_cannot_apply() {
     assert_eq!(body["effective"]["concurrency_limit"], json!(5));
 }
 
+/// Mirrors `the_reads_report_code_override_and_effective_limits`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reads_report_code_override_and_effective_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    let run = start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    wait_state(&client, &run, |state| state == "RUNNING").await;
+
+    let before = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(before["code_limit"], json!(2), "{before}");
+    assert_eq!(before["override_limit"], Value::Null, "{before}");
+    assert_eq!(before["effective_limit"], json!(2), "{before}");
+
+    let (status, body) = patch(&client, DEFER_WF, json!({ "concurrency_limit": 6 })).await;
+    assert_eq!(status, 200, "{body}");
+
+    let after = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(after["code_limit"], json!(2), "{after}");
+    assert_eq!(after["override_limit"], json!(6), "{after}");
+    assert_eq!(after["effective_limit"], json!(6), "{after}");
+    assert_eq!(after["on_conflict"], json!("defer"));
+
+    let (status, view) = get(&client, &route(DEFER_WF)).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["code"]["concurrency_limit"], json!(2));
+    assert_eq!(view["override"]["concurrency_limit"], json!(6));
+    assert_eq!(view["effective"]["concurrency_limit"], json!(6));
+
+    let (_, plain) = get(&client, &route(PLAIN_WF)).await;
+    assert_eq!(plain["code"]["concurrency_limit"], Value::Null, "{plain}");
+    assert_eq!(plain["effective"]["concurrency_limit"], Value::Null);
+
+    signal_go(&client, &run).await;
+    wait_state(&client, &run, |state| state == "COMPLETED").await;
+    assert_replays(&client, &run, rd_tenant_sync_info()).await;
+}
+
+/// Mirrors `clearing_restores_the_code_limit_and_each_change_is_audited`.
+/// The limit of a new start shows on `GET /admin/concurrency`, as SQLite
+/// stores no task cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_restores_the_code_limit_and_each_change_is_audited() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+
+    let (status, _) = patch(
+        &client,
+        DEFER_WF,
+        json!({ "concurrency_limit": 5, "sla_secs": 60 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, body) = patch(&client, DEFER_WF, json!({ "concurrency_limit": null })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["override"]["concurrency_limit"], Value::Null);
+    assert_eq!(body["override"]["sla_secs"], json!(60), "other fields stay");
+    assert_eq!(body["effective"]["concurrency_limit"], json!(2));
+    start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(entry["effective_limit"], json!(2), "a new start takes code");
+    assert_eq!(entry["override_limit"], Value::Null, "{entry}");
+
+    let (status, _) = patch(&client, DEFER_WF, json!({ "concurrency_limit": 7 })).await;
+    assert_eq!(status, 200);
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(entry["effective_limit"], json!(7), "{entry}");
+    let (status, body) = patch(&client, DEFER_WF, json!({ "clear_override": true })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["override"], Value::Null);
+    assert_eq!(body["effective"]["concurrency_limit"], json!(2));
+    start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(entry["effective_limit"], json!(2), "{entry}");
+    assert_eq!(entry["override_limit"], Value::Null, "{entry}");
+
+    let (status, _) = patch(&client, DEFER_WF, json!({ "concurrency_limit": 0 })).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        audit_statuses(&client).await,
+        ["succeeded", "succeeded", "succeeded", "succeeded", "failed"],
+        "each PATCH writes one audit row, a refused one included"
+    );
+}
+
+/// Mirrors `a_lower_limit_applies_to_the_next_start_only`. The run in
+/// flight keeps running. The next start reads the lower limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lower_limit_applies_to_the_next_start_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    let in_flight = start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    wait_state(&client, &in_flight, |state| state == "RUNNING").await;
+
+    let (status, body) = patch(
+        &client,
+        DEFER_WF,
+        json!({ "concurrency_limit": 1, "reason": "INC-7" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::run_defaults_patch_shape(&body, DEFER_WF);
+    assert_eq!(body["code"]["concurrency_limit"], json!(2));
+    assert_eq!(body["override"]["concurrency_limit"], json!(1));
+    assert_eq!(body["effective"]["concurrency_limit"], json!(1));
+    assert_eq!(
+        body["concurrency_raise"],
+        json!({ "raised_tasks": 0, "unavailable_shards": [], "superseded": false })
+    );
+
+    start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(
+        entry["effective_limit"],
+        json!(1),
+        "the next start reads it"
+    );
+    assert_eq!(entry["override_limit"], json!(1), "{entry}");
+    assert_eq!(
+        wait_state(&client, &in_flight, |state| state == "RUNNING").await,
+        "RUNNING",
+        "the run in flight keeps running"
+    );
+}
+
+/// Mirrors `a_higher_limit_admits_waiting_starts`. No start waits on
+/// SQLite, so the raise reports no task row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_higher_limit_admits_waiting_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        runs.push(start(&client, DEFER_WF, json!({ "tenant": "acme" })).await);
+    }
+
+    let (status, body) = patch(&client, DEFER_WF, json!({ "concurrency_limit": 4 })).await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::run_defaults_patch_shape(&body, DEFER_WF);
+    assert_eq!(
+        body["concurrency_raise"]["raised_tasks"],
+        json!(0),
+        "{body}"
+    );
+    assert_eq!(body["concurrency_raise"]["superseded"], json!(false));
+    assert_eq!(
+        body["concurrency_raise"]["unavailable_shards"],
+        json!([]),
+        "{body}"
+    );
+
+    runs.push(start(&client, DEFER_WF, json!({ "tenant": "acme" })).await);
+    for run in &runs {
+        wait_state(&client, run, |state| state == "RUNNING").await;
+    }
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(entry["effective_limit"], json!(4), "{entry}");
+}
+
+/// Mirrors `clearing_a_lower_limit_admits_waiting_starts`.
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_a_lower_limit_admits_waiting_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    let (status, _) = patch(&client, DEFER_WF, json!({ "concurrency_limit": 1 })).await;
+    assert_eq!(status, 200);
+    start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    let waiting = start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(entry["effective_limit"], json!(1), "{entry}");
+
+    let (status, body) = patch(&client, DEFER_WF, json!({ "clear_override": true })).await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::run_defaults_patch_shape(&body, DEFER_WF);
+    assert_eq!(body["effective"]["concurrency_limit"], json!(2));
+    assert_eq!(
+        body["concurrency_raise"]["raised_tasks"],
+        json!(0),
+        "{body}"
+    );
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(entry["effective_limit"], json!(2), "{entry}");
+    assert_eq!(entry["override_limit"], Value::Null, "{entry}");
+
+    signal_go(&client, &waiting).await;
+    wait_state(&client, &waiting, |state| state == "COMPLETED").await;
+    assert_replays(&client, &waiting, rd_tenant_sync_info()).await;
+}
+
+/// Mirrors `the_settle_passes_raise_a_late_start`. SQLite stores no task
+/// cap, so no settle pass runs. A late start reads the new limit, and the
+/// change reports no raised task.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settle_passes_raise_a_late_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    let (status, body) = patch(&client, DEFER_WF, json!({ "concurrency_limit": 5 })).await;
+    assert_eq!(status, 200, "{body}");
+    wire_contract::run_defaults_patch_shape(&body, DEFER_WF);
+    assert_eq!(
+        body["concurrency_raise"],
+        json!({ "raised_tasks": 0, "unavailable_shards": [], "superseded": false })
+    );
+
+    let late = start(&client, DEFER_WF, json!({ "tenant": "acme" })).await;
+    wait_state(&client, &late, |state| state == "RUNNING").await;
+    let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
+    assert_eq!(entry["effective_limit"], json!(5), "{entry}");
+}
+
 // ── quota_override_integration.rs ────────────────────────────────────────────
+
+/// Mirrors `a_lower_limit_refuses_new_work_and_keeps_the_runs_in_flight`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lower_limit_refuses_new_work_and_keeps_the_runs_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    let first = start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+    let second = start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+
+    let (status, body) = patch(
+        &client,
+        QUOTA_WF,
+        json!({ "quota_max_active_executions": 1, "reason": "INC-7: acme floods" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["code"]["quota_max_active_executions"], 2);
+    assert_eq!(body["override"]["quota_max_active_executions"], 1);
+    assert_eq!(body["effective"]["quota_max_active_executions"], 1);
+
+    let (status, body) = try_start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["resource"], "active_executions");
+    assert_eq!(body["limit"], 1, "the lower limit refuses");
+    assert_eq!(body["current"], 2);
+
+    for exec in [&first, &second] {
+        wait_state(&client, exec, |state| state == "RUNNING").await;
+    }
+    // A tenant under the lower limit still starts.
+    start(&client, QUOTA_WF, json!({ "tenant": "globex" })).await;
+    signal_go(&client, &first).await;
+    wait_state(&client, &first, |state| state == "COMPLETED").await;
+    assert_replays(&client, &first, rd_tenant_import_info()).await;
+}
+
+/// Mirrors `a_higher_limit_admits_new_work`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_higher_limit_admits_new_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+    start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+    let (status, _) = try_start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+    assert_eq!(status, 429);
+
+    let (status, body) = patch(
+        &client,
+        QUOTA_WF,
+        json!({ "quota_max_active_executions": 3 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+}
+
+/// Mirrors `admin_quotas_reports_the_effective_limit_and_names_the_override`.
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_quotas_reports_the_effective_limit_and_names_the_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+
+    // Before any usage, the type entry shows the code values.
+    let body = quotas(&client).await;
+    let entry = type_entry(&body, QUOTA_WF);
+    assert_eq!(entry["limits"]["max_active_executions"], 2);
+    assert_eq!(entry["code_limits"]["max_active_executions"], 2);
+    assert_eq!(entry["override"], Value::Null);
+    let listed: Vec<&str> = body["workflow_types"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|entry| entry["workflow_name"].as_str())
+        .collect();
+    assert_eq!(listed, [QUOTA_WF], "only a type with an admission cap");
+
+    start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+    let (status, body) = patch(
+        &client,
+        QUOTA_WF,
+        json!({
+            "quota_max_active_executions": 1,
+            "quota_max_dead_letters": 4,
+            "reason": "INC-7",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let body = quotas(&client).await;
+    for entry in [
+        usage_entry(&body, QUOTA_WF, "acme"),
+        type_entry(&body, QUOTA_WF),
+    ] {
+        assert_eq!(entry["limits"]["max_active_executions"], 1, "{entry}");
+        assert_eq!(entry["limits"]["max_dead_letters"], 4);
+        assert_eq!(entry["limits"]["max_history_bytes"], Value::Null);
+        assert_eq!(entry["code_limits"]["max_active_executions"], 2);
+        assert_eq!(entry["code_limits"]["max_dead_letters"], Value::Null);
+        let named = &entry["override"];
+        assert_eq!(named["max_active_executions"], 1);
+        assert_eq!(named["max_dead_letters"], 4);
+        assert_eq!(named["max_history_bytes"], Value::Null);
+        assert_eq!(named["reason"], "INC-7");
+        assert_eq!(named["applies"], true);
+        assert!(named["updated_by"].is_string());
+        assert!(named["updated_at"].is_string());
+    }
+    let usage = usage_entry(&body, QUOTA_WF, "acme");
+    assert_eq!(usage["usage"]["active_executions"], 1);
+    assert_eq!(body["override_source"], "table", "read from the stored row");
+}
+
+/// Mirrors `clearing_restores_the_code_value_and_each_change_is_audited` of
+/// `quota_override_integration.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_the_quota_restores_the_code_value_and_each_change_is_audited() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = admin_app(dir.path());
+    start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+
+    let (status, _) = patch(
+        &client,
+        QUOTA_WF,
+        json!({ "quota_max_active_executions": 1 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = try_start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+    assert_eq!(status, 429);
+
+    let (status, _) = patch(
+        &client,
+        PLAIN_WF,
+        json!({ "quota_max_active_executions": 1 }),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let (status, body) = patch(&client, QUOTA_WF, json!({ "clear_override": true })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["override"], Value::Null);
+    assert_eq!(body["effective"]["quota_max_active_executions"], 2);
+    start(&client, QUOTA_WF, json!({ "tenant": "acme" })).await;
+
+    let body = quotas(&client).await;
+    let entry = usage_entry(&body, QUOTA_WF, "acme");
+    assert_eq!(entry["limits"]["max_active_executions"], 2);
+    assert_eq!(entry["override"], Value::Null);
+
+    assert_eq!(
+        audit_statuses(&client).await,
+        ["succeeded", "failed", "succeeded"],
+        "each PATCH writes one audit row, a refused one included"
+    );
+}
 
 /// Mirrors `a_null_returns_one_cap_to_code`.
 #[tokio::test(flavor = "multi_thread")]

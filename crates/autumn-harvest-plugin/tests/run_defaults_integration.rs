@@ -648,6 +648,7 @@ async fn the_override_list_names_actor_reason_and_time() {
 
     let (status, body) = request_json(&app, "GET", "/admin/overrides", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::overrides_view_shape(&body);
     let dag = &body["schedule_overrides"][0];
     assert_eq!(dag["kind"], json!("dag"));
     assert_eq!(dag["name"], json!("nightly_dag"));
@@ -666,6 +667,7 @@ async fn the_override_list_names_actor_reason_and_time() {
 
     let (status, body) = request_json(&app, "GET", "/admin/config", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::override_counts_shape(&body["overrides"]);
     assert_eq!(
         body["overrides"],
         json!({
