@@ -162,27 +162,17 @@ impl DispatchSpec {
         })
     }
 
-    /// Whether another activity of `specs` stores task rows under the
-    /// concurrency key of `self`, the options of `name`.
+    /// The concurrency key that the task rows of this activity store.
     ///
-    /// Code declares one cap for each key. So an operator override of the
-    /// cap of one sharer would give the key two caps, as on Postgres.
-    pub fn shares_key<'a>(
-        &self,
-        name: &str,
-        specs: impl IntoIterator<Item = (&'a str, &'a Self)>,
-    ) -> bool {
-        let Some((key, _)) = self.concurrency.as_ref().filter(|_| !self.local) else {
-            return false;
-        };
-        specs.into_iter().any(|(other_name, other)| {
-            other_name != name
-                && !other.local
-                && other
-                    .concurrency
-                    .as_ref()
-                    .is_some_and(|(other_key, _)| other_key == key)
-        })
+    /// A local activity stores no task row, so it has no such key, as
+    /// [`concurrency_key`](autumn_harvest::activity_defaults::concurrency_key)
+    /// gives it on Postgres.
+    #[must_use]
+    pub fn task_key(&self) -> Option<&str> {
+        self.concurrency
+            .as_ref()
+            .filter(|_| !self.local)
+            .map(|(key, _)| key.as_str())
     }
 
     /// Check `self`, the options of `name`, against the options of each other

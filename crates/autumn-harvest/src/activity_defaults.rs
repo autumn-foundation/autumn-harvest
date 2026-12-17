@@ -122,15 +122,31 @@ pub fn key_sharer<'a>(
     activities: impl IntoIterator<Item = &'a ActivityInfo>,
     activity_name: &str,
 ) -> Option<&'a str> {
-    let activities: Vec<&'a ActivityInfo> = activities.into_iter().collect();
-    let key = activities
+    key_sharer_by_key(
+        activities
+            .into_iter()
+            .map(|info| (info.name, concurrency_key(info))),
+        activity_name,
+    )
+}
+
+/// [`key_sharer`] over `(name, key)` pairs.
+///
+/// The key of each pair is the one that its task rows store, as
+/// [`concurrency_key`] gives it. A backend that keeps no [`ActivityInfo`]
+/// calls this form, so both backends find the same sharer.
+pub fn key_sharer_by_key<'a>(
+    keys: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    activity_name: &str,
+) -> Option<&'a str> {
+    let keys: Vec<(&'a str, Option<&'a str>)> = keys.into_iter().collect();
+    let key = keys
         .iter()
-        .find(|info| info.name == activity_name)
-        .and_then(|info| concurrency_key(info))?;
-    activities
-        .iter()
-        .filter(|info| info.name != activity_name && concurrency_key(info) == Some(key))
-        .map(|info| info.name)
+        .find(|(name, _)| *name == activity_name)
+        .and_then(|(_, key)| *key)?;
+    keys.iter()
+        .filter(|(name, other)| *name != activity_name && *other == Some(key))
+        .map(|(name, _)| *name)
         .min()
 }
 
@@ -591,7 +607,7 @@ pub use db::*;
 mod db {
     use super::{
         ActivityDefaultChange, ActivityDefaultColumns, ActivityDefaultOverride, ActivityDefaultRow,
-        CAP_REWRITE_BATCH, CapRewrite, check_patch, plan_change,
+        CAP_REWRITE_BATCH, CapRewrite, check_patch, live_cap, plan_change,
     };
     use std::time::Duration;
 
@@ -883,11 +899,8 @@ mod db {
         use diesel_async::AsyncConnection;
 
         let stored_cap = i32::try_from(cap).unwrap_or(i32::MAX);
-        let effective = |stored: Option<ActivityDefaultOverride>| {
-            stored
-                .and_then(|stored| stored.fields.max_concurrent)
-                .unwrap_or(code_cap)
-        };
+        let effective =
+            |stored: Option<ActivityDefaultOverride>| live_cap(stored.as_ref(), code_cap);
         let update = async |conn: &mut AsyncPgConnection| {
             diesel::sql_query(CAP_REWRITE_SQL)
                 .bind::<Text, _>(activity_name)

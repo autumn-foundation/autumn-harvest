@@ -187,12 +187,13 @@ impl ActivitySpec {
             cache.apply_activity(name, code)
         };
         defaults.max_concurrent = cache.effective_activity_cap(name, declared_cap, || {
-            self.dispatch.shares_key(
-                name,
+            autumn_harvest::activity_defaults::key_sharer_by_key(
                 activities
                     .iter()
-                    .map(|(other, spec)| (other.as_str(), &spec.dispatch)),
+                    .map(|(other, spec)| (other.as_str(), spec.dispatch.task_key())),
+                name,
             )
+            .is_some()
         });
         defaults
     }

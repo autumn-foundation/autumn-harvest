@@ -998,14 +998,31 @@ async fn the_resolver_applies_the_override_only_where_it_can() {
         named("aco_r_plain", None, None),
         named("aco_r_shared_a", Some(2), Some("aco_r_shared")),
         named("aco_r_shared_b", Some(2), Some("aco_r_shared")),
+        named("aco_r_remote", Some(2), Some("aco_r_mixed")),
+        ActivityInfo {
+            is_local: true,
+            ..named("aco_r_local", Some(2), Some("aco_r_mixed"))
+        },
     ] {
         f.rt.register_activity_with_body(&info, Ok);
     }
-    for name in ["aco_r_own", "aco_r_keyed", "aco_r_plain", "aco_r_shared_a"] {
+    for name in [
+        "aco_r_own",
+        "aco_r_keyed",
+        "aco_r_plain",
+        "aco_r_shared_a",
+        "aco_r_remote",
+    ] {
         f.set_cap(name, Some(1));
     }
     let exec = f.start(calls(
-        &["aco_r_own", "aco_r_keyed", "aco_r_plain", "aco_r_shared_a"],
+        &[
+            "aco_r_own",
+            "aco_r_keyed",
+            "aco_r_plain",
+            "aco_r_shared_a",
+            "aco_r_remote",
+        ],
         &json!({}),
     ));
     assert_done(&f.drive(exec).await, "each call runs");
@@ -1017,8 +1034,10 @@ async fn the_resolver_applies_the_override_only_where_it_can() {
             own("aco_r_partner", "1"),
             (None, None),
             own("aco_r_shared", "2"),
+            own("aco_r_mixed", "1"),
         ],
-        "no code cap stores no key, and a shared key keeps its one code cap"
+        "no code cap stores no key, and a shared key keeps its one code cap. \
+         A local activity stores no row, so it shares no key"
     );
     f.assert_replays(exec, CALL_WF, call_wf).await;
 }
