@@ -493,3 +493,14 @@ unavailable shard. Tests: `activity_defaults_parity` in the SQLite plugin
 suite, the activity cap tests of the fleet and slot suites, and the shared
 shape checks in `activity_defaults_integration` and
 `activity_cap_override_integration`.
+
+**The stream routes share one core.** `autumn_harvest::progress` holds the
+progress chunk types and the durable stream append rules: keep the first
+chunk at an offset, never fill a hole, and latch one truncation marker at
+the cap. The Postgres append now calls `plan_stream_append`. The plugin
+module `stream_core` holds the SSE frames and the producer loops of
+`/stream`, `/durable-stream`, `/events` and the change stream. Each loop
+reads from a source trait, so the SQLite routes can reuse it. The wire
+bytes do not change. Tests: the `progress` unit tests in the core, the
+`stream_core` unit tests, and the SSE frame checks of `wire_contract` in
+the Postgres stream suites.
