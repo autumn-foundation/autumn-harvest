@@ -48,7 +48,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /workers/{worker_id}", 2948),
     ("GET /workers/{worker_id}/pinned", 2948),
     ("GET /workflows/changes/stream", 2941),
-    ("GET /workflows/{id}/archived-history", 2941),
     ("GET /workflows/{id}/completion-deliveries", 2941),
     ("GET /workflows/{id}/diagnose", 2941),
     ("GET /workflows/{id}/stream", 2941),

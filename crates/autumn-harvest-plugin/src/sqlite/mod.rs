@@ -35,6 +35,7 @@ mod admission;
 pub mod agent;
 mod answers;
 mod api;
+mod archived_history;
 mod audit_export;
 mod batch;
 mod calendars;
@@ -289,6 +290,9 @@ struct StartParts {
     codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The payload store of the builder, behind its offloader.
     payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The history archiver of the builder. Retention ships each run to it
+    /// before the run goes.
+    history_archiver: Option<Arc<dyn autumn_harvest::HistoryArchiver>>,
     /// The engine metrics recorder: the scrape recorder, or a no-op one.
     metrics: Arc<dyn MetricsRecorder>,
     /// `HarvestPlugin::cost_deferrable_activities`. The start resolves it
@@ -334,6 +338,7 @@ impl StartParts {
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
             payload_offloader: builder.payload_offloader(),
+            history_archiver: builder.configured_history_archiver(),
             metrics,
             write_ledger: builder.write_ledger_config(),
             cost_deferral,
@@ -773,6 +778,10 @@ impl OptionCheck {
 /// The driver also honours `payload_orphan_grace_secs`. It sweeps the store
 /// of the builder after each pass, as the Postgres retention loop does.
 ///
+/// The driver honours `HarvestBuilder::history_archiver` and
+/// `archival_timeout_secs`. Each pass ships each run to the archiver before
+/// it removes the run, as the Postgres tick does.
+///
 /// The other retention fields tune Postgres machinery, such as partitions
 /// and the task-queue janitor. They change nothing here.
 ///
@@ -1119,6 +1128,7 @@ async fn start(
         effective_config: Some(effective_config),
         codecs: parts.codecs,
         payload_offloader: parts.payload_offloader,
+        history_archiver: parts.history_archiver,
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
@@ -1127,7 +1137,7 @@ async fn start(
     let occupancy = files.occupancy();
     let (runtime, stores) =
         open_control(path.clone(), Arc::clone(&registry), audit, occupancy).await?;
-    let retention = Arc::new(Retention::new(&registry.retention));
+    let retention = Arc::new(Retention::new(&registry.retention).with_archiver(&registry));
     let driver = Driver::start(runtime, tick, Arc::clone(&retention));
     let reader = match open_reader(&path, &registry) {
         Ok(reader) => reader,
@@ -1885,6 +1895,35 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An archiver that accepts each document.
+    struct NullArchiver;
+
+    impl autumn_harvest::HistoryArchiver for NullArchiver {
+        fn archive(
+            &self,
+            _doc: &autumn_harvest::history_export::HistoryExportDocument,
+        ) -> autumn_harvest::ArchiverFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The history archiver of the builder reaches the start parts, so the
+    /// retention of each file ships to it.
+    #[test]
+    fn the_history_archiver_reaches_the_start_parts() {
+        let take = |mut builder: HarvestBuilder| {
+            StartParts::take(
+                &mut builder,
+                Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                crate::cost::CostDeferral::default(),
+                false,
+            )
+        };
+        assert!(take(HarvestBuilder::default()).history_archiver.is_none());
+        let parts = take(HarvestBuilder::default().history_archiver(NullArchiver));
+        assert!(parts.history_archiver.is_some());
+    }
 
     /// The builder write ledger switch reaches the start parts, so each
     /// SQLite runtime gets it (issue #3073). With no switch, it stays off.

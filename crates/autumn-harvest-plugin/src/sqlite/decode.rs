@@ -15,7 +15,7 @@ use autumn_web::session::Session;
 use axum::http::HeaderMap;
 
 use super::api::ApiState;
-use super::ops::{Audit, audit_row};
+use super::ops::{Audit, AuditOutcome, audit_outcome, audit_row};
 
 /// The shard of every SQLite audit row.
 const SHARD: i32 = 0;
@@ -40,6 +40,19 @@ pub(super) async fn audit_decoded(
     route: &'static str,
     outcome: LossyDecodeOutcome,
 ) {
+    audit_decoded_from(state, headers, exec, route, outcome, None).await;
+}
+
+/// [`audit_decoded`] with the source of the row in place of the header
+/// source. A Vantage page records `ui`, as on Postgres.
+pub(super) async fn audit_decoded_from(
+    state: &ApiState,
+    headers: &HeaderMap,
+    exec: ExecutionId,
+    route: &'static str,
+    outcome: LossyDecodeOutcome,
+    source: Option<&'static str>,
+) {
     if !outcome.touched() {
         return;
     }
@@ -50,7 +63,13 @@ pub(super) async fn audit_decoded(
         target_id: Some(&target),
         route,
     };
-    audit_row(state, headers, &row, STATUS_SUCCEEDED, None, Some(SHARD)).await;
+    let outcome = AuditOutcome {
+        status: STATUS_SUCCEEDED,
+        shard_id: Some(SHARD),
+        source,
+        ..AuditOutcome::default()
+    };
+    audit_outcome(state, headers, &row, &outcome).await;
 }
 
 /// Write one `payload.decode_read` audit row for a request that names no

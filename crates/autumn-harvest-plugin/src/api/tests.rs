@@ -4852,6 +4852,7 @@ fn sample_export_document(workflow_name: &str, seq: u128) -> HistoryExportDocume
         deadline_at: None,
         start_provenance: None,
         parent_execution_id: None,
+        tenant: None,
     }
 }
 

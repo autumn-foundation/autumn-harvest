@@ -338,56 +338,32 @@ pub(super) async fn get_workflow_history(
 /// Read the archived history of `exec_id` from the runtime's archiver.
 ///
 /// The API route and the Vantage page share this. Payload fields decode only when `decoder` is
-/// `Some`, under the same gate as live history. A decoded read is audited. `source` overrides the
-/// audit source, for example `SOURCE_UI` for the Vantage page.
+/// `Some`, under the same gate as live history. A decoded read is audited. `tenant` is the
+/// verified tenant of the caller, which scopes the read. `source` overrides the audit source, for
+/// example `SOURCE_UI` for the Vantage page.
 ///
 /// # Errors
 ///
-/// - 503 when no archiver is set, the archiver cannot read back, the store
-///   fails, or the read times out.
-/// - 404 when the archive has no document for the run.
+/// As [`crate::archived_history::fetch_archived`].
 pub async fn fetch_archived_history(
     api_state: &HarvestApiState,
     headers: &axum::http::HeaderMap,
     exec_id: ExecutionId,
     decoder: Option<PayloadCodecs>,
+    tenant: Option<&str>,
     route: &'static str,
     source: Option<&'static str>,
 ) -> Result<autumn_harvest::history_export::HistoryExportDocument, AutumnError> {
     let runtime = api_state.runtime().map_err(map_error)?;
-    let Some(archiver) = runtime.history_archiver().cloned() else {
-        return Err(AutumnError::service_unavailable_msg(
-            "no history archiver is configured",
-        ));
-    };
-    let timeout = runtime.retention.config.archival_timeout();
-    let fetched = tokio::time::timeout(timeout, archiver.fetch(&exec_id))
-        .await
-        .map_err(|_| {
-            AutumnError::service_unavailable_msg(format!(
-                "archived history read timed out after {}s",
-                timeout.as_secs()
-            ))
-        })?;
-    let mut doc = match fetched {
-        Ok(Some(doc)) => doc,
-        Ok(None) => {
-            return Err(AutumnError::not_found_msg(format!(
-                "archived history for workflow execution {exec_id}"
-            )));
-        }
-        Err(err) => return Err(AutumnError::service_unavailable_msg(err.to_string())),
-    };
-    if let Some(codecs) = decoder.as_ref() {
-        let mut outcome = LossyDecodeOutcome::default();
-        for event in &mut doc.events {
-            outcome = outcome.merged(codecs.decode_value_lossy(event));
-        }
-        // The decode changes the byte count. State the size of what the
-        // caller gets, as `export_history_decoded` does.
-        if let Err(err) = doc.remeasure() {
-            tracing::warn!(execution_id = %exec_id, error = %err, "archived history size not recomputed");
-        }
+    let (doc, outcome) = crate::archived_history::fetch_archived(
+        runtime.history_archiver().cloned(),
+        runtime.retention.config.archival_timeout(),
+        exec_id,
+        tenant,
+        decoder.as_ref(),
+    )
+    .await?;
+    if decoder.is_some() {
         let target = exec_id.to_string();
         audit_decoded_read(
             api_state,
@@ -410,19 +386,23 @@ pub async fn fetch_archived_history(
 ///
 /// Returns the `HistoryExportDocument` that retention archived for a run.
 /// The route reads the archiver only. It does not need the run in Postgres.
+/// A tenant-bound caller reads only the archives of its own tenant.
 pub(super) async fn get_archived_workflow_history(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     maybe_session: Option<Extension<Session>>,
+    verified: Option<Extension<crate::tenant::VerifiedTenant>>,
 ) -> Result<Json<autumn_harvest::history_export::HistoryExportDocument>, AutumnError> {
     let exec_id = parse_execution_id(&id)?;
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
+    let tenant = verified.map(|Extension(tenant)| tenant.as_str().to_owned());
     let doc = fetch_archived_history(
         &api_state,
         &headers,
         exec_id,
         decoder,
+        tenant.as_deref(),
         "GET /workflows/{id}/archived-history",
         None,
     )

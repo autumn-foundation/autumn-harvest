@@ -2017,3 +2017,101 @@ async fn a_fenced_driver_leaves_the_registry_and_the_next_open_needs_a_held_epoc
     assert_eq!(owned.stamp(), new, "the new open records its epoch");
     assert_replays(client, "acme", &exec).await;
 }
+
+/// An archiver that records each document and serves it back.
+#[derive(Clone, Default)]
+struct ServingArchiver(
+    Arc<std::sync::Mutex<Vec<autumn_harvest::history_export::HistoryExportDocument>>>,
+);
+
+impl autumn_harvest::HistoryArchiver for ServingArchiver {
+    fn archive(
+        &self,
+        doc: &autumn_harvest::history_export::HistoryExportDocument,
+    ) -> autumn_harvest::ArchiverFuture<'_> {
+        self.0.lock().unwrap().push(doc.clone());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch(
+        &self,
+        execution_id: &autumn_harvest::ExecutionId,
+    ) -> autumn_harvest::ArchiveFetchFuture<'_> {
+        let found = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|doc| doc.execution_id == *execution_id)
+            .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+}
+
+/// Retention of a tenant file stamps the tenant on each archive. A tenant
+/// route then serves only the archives of its own tenant, as a live run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_route_serves_only_the_archives_of_its_tenant() {
+    let archiver = ServingArchiver::default();
+    let plugin = plugin()
+        .retention(autumn_harvest::RetentionConfig {
+            max_age_secs: Some(1),
+            tick_interval_secs: 3600,
+            ..autumn_harvest::RetentionConfig::default()
+        })
+        .history_archiver(archiver.clone());
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let exec = start(&fx.client, "acme", false).await;
+    completed(&fx.client, "acme", &exec).await;
+    // The age counts on the real clock, from the close of the run.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    fx.client
+        .post("/harvest/tenants/acme/admin/retention/run-now")
+        .send()
+        .await
+        .assert_ok();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while archiver.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "retention archived no run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let docs = archiver.0.lock().unwrap().clone();
+    assert_eq!(docs[0].tenant.as_deref(), Some("acme"), "{docs:?}");
+
+    let own = fx
+        .client
+        .get(&format!(
+            "/harvest/tenants/acme/workflows/{exec}/archived-history"
+        ))
+        .send()
+        .await;
+    own.assert_ok();
+    let body: Value = own.json();
+    assert_eq!(body["execution_id"], exec.as_str());
+    assert_eq!(body["tenant"], "acme");
+    let other = fx
+        .client
+        .get(&format!(
+            "/harvest/tenants/bee/workflows/{exec}/archived-history"
+        ))
+        .send()
+        .await;
+    other.assert_status(404);
+    let page = fx
+        .client
+        .get(&format!(
+            "/harvest/tenants/bee/ui/workflows/{exec}/archived-history"
+        ))
+        .send()
+        .await;
+    page.assert_status(404);
+    // A caller with no tenant binding reads every archive on the control
+    // route, as on Postgres.
+    let control = fx
+        .client
+        .get(&format!("/harvest/workflows/{exec}/archived-history"))
+        .send()
+        .await;
+    control.assert_ok();
+}

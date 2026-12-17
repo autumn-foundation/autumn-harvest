@@ -171,6 +171,18 @@ impl HarvestPlugin {
         self
     }
 
+    /// Ship the history of each run to `archiver` before retention removes
+    /// the run.
+    ///
+    /// It calls `HarvestBuilder::history_archiver`, so it works on both
+    /// backends. A failed or a timed-out archive keeps the run until the next
+    /// pass. `RetentionConfig::archival_timeout_secs` bounds each archive.
+    #[must_use]
+    pub fn history_archiver(mut self, archiver: impl autumn_harvest::HistoryArchiver) -> Self {
+        self.builder = self.builder.history_archiver(archiver);
+        self
+    }
+
     /// Turn on automatic load shedding for the queues in `config` (issue #1794).
     ///
     /// A queue with an old backlog then refuses new starts with `429` and

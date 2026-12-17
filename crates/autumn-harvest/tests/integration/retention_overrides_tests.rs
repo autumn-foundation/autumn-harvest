@@ -658,6 +658,82 @@ async fn retention_archive_carries_parent_execution_id() {
     );
 }
 
+/// Inserts a terminal run of `tenant` with a history that loads, so the
+/// archive of retention can read it.
+async fn insert_archivable_for_tenant(
+    conn: &mut AsyncPgConnection,
+    workflow_id: &str,
+    tenant: Option<&str>,
+    completed_at: Timestamp,
+) -> uuid::Uuid {
+    let id: uuid::Uuid = diesel::sql_query(
+        "INSERT INTO harvest_workflow_executions
+            (workflow_name, workflow_id, shard_id, state, input, started_at, completed_at, tenant)
+         VALUES ('plain_wf', $1, 0, 'COMPLETED', '{}'::jsonb, $2, $2, $3)
+         RETURNING id",
+    )
+    .bind::<Text, _>(workflow_id)
+    .bind::<Timestamptz, _>(completed_at.to_diesel())
+    .bind::<Nullable<Text>, _>(tenant)
+    .get_result::<IdRow>(conn)
+    .await
+    .expect("insert execution")
+    .id;
+    autumn_harvest::store::append_events(
+        conn,
+        ExecutionId::from_uuid(id),
+        &[WorkflowEvent::WorkflowStarted {
+            input: serde_json::json!({}),
+            timestamp: completed_at,
+            last_completion_result: None,
+            last_error: None,
+            scheduled_time: None,
+        }],
+        0,
+    )
+    .await
+    .expect("append history");
+    id
+}
+
+// The archive keeps the tenant of the run. The archived-history route then
+// serves a tenant-bound caller only the archives of its own tenant. A run
+// with no tenant gets an archive with no tenant.
+#[tokio::test]
+async fn retention_archive_carries_the_run_tenant() {
+    let (url, _container) = setup_db().await;
+    let pool = build_pool(&url);
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    scrub(&mut conn).await;
+
+    let two_days_ago = Timestamp::now() - autumn_harvest::time::days(2);
+    let acme =
+        insert_archivable_for_tenant(&mut conn, "acme-old", Some("acme"), two_days_ago).await;
+    let plain = insert_archivable_for_tenant(&mut conn, "none-old", None, two_days_ago).await;
+    let archiver = Arc::new(CapturingArchiver::default());
+    let result = run_one_tick_with_archiver(
+        pool,
+        history_only(Some(Duration::from_hours(24))),
+        Arc::new(CapturingMetrics::default()),
+        Arc::clone(&archiver) as Arc<dyn HistoryArchiver>,
+    )
+    .await;
+    assert_eq!(
+        result.deleted_count, 2,
+        "both runs are archived and deleted"
+    );
+
+    let docs = archiver.docs();
+    let tenant_of = |id: uuid::Uuid| {
+        docs.iter()
+            .find(|doc| doc.execution_id == ExecutionId::from_uuid(id))
+            .map(|doc| doc.tenant.clone())
+            .expect("archived")
+    };
+    assert_eq!(tenant_of(acme).as_deref(), Some("acme"));
+    assert_eq!(tenant_of(plain), None);
+}
+
 /// Archiver that records each `HistoryExportDocument` the retention janitor
 /// hands it. A test asserts what the last cold-storage copy carried (#772).
 #[derive(Default)]

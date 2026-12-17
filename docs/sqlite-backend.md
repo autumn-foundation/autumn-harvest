@@ -1493,6 +1493,17 @@ table's `exec_id` keep each batch a set of seeks. A damaged row is skipped.
   `RetentionConfig::tenant_overrides` does on Postgres. A tenant age wins
   over `override_age` and `max_age`. Each tenant age runs its own pass
   first. A run with no tenant takes the type and global ages.
+- `purge_with_archiver` ships each run to a core `HistoryArchiver` before
+  it removes the run, as the Postgres tick does. The document keeps the
+  stored form of each payload, so a codec keeps it ciphertext. An offloaded
+  payload is inflated first. A failed or a timed-out archive keeps the run
+  and stops the call with `PurgeReport::archive_failed`. A dry run archives
+  nothing. The runtime stays synchronous, so the call splits into three
+  steps that a host can run apart: `select_archive_batch` reads a batch with
+  its histories, `ArchiveBatch::archive` ships it and holds no connection,
+  and `commit_archive_batch` removes each archived run that is still a
+  candidate. A hold, an open recorded fork or a redrive that lands between
+  the steps keeps the run.
 
 **The summary tier.** `PurgePolicy::summary` takes the core
 `SummaryPolicy`. A purge with it demotes each removed run into a row of

@@ -325,6 +325,39 @@ Tests: `the_chain_deadline_bounds_a_regular_activity`,
 `an_earlier_chain_deadline_bounds_a_local_attempt` in `chain_timeout`, and
 `earliest_deadline_takes_the_first_deadline_and_its_kind` in `store`.
 
+**SQLite retention now ships each run to the history archiver.** SQLite
+accepted `HarvestBuilder::history_archiver` and ignored it, so retention
+removed a run with no archive. Each pass now archives each run before it
+removes it, as on Postgres. The archive keeps codec ciphertext, inflates
+offloaded payloads, and waits at most `archival_timeout_secs`. A failed or
+a timed-out archive keeps the run and ends the pass. A dry run archives
+nothing. The archive runs off the driver task, so a slow archiver delays no
+run. The commit checks each run again, so a hold or a recorded fork that
+lands meanwhile keeps it. The embedded API is `purge_with_archiver`, over
+`select_archive_batch`, `ArchiveBatch::archive` and `commit_archive_batch`.
+Both backends build the document with `HistoryExportRun::archive_request`.
+`HarvestPlugin::history_archiver` forwards to the builder. Tests: the
+`retention_archive` module and the fork race twins in `fork` of
+`autumn-harvest-sqlite`, and `a_builder_archiver_receives_each_purged_run`
+and `the_driver_keeps_driving_while_the_archiver_hangs` in `summary_parity`.
+
+**SQLite serves `GET /workflows/{id}/archived-history` and its Vantage
+page.** The route answered `501` on SQLite. It now reads the archive of a
+removed run, with the Postgres admin gate, statuses, body and read-path
+decode. `ui/workflows/{id}/archived-history` renders it, and the `404` page
+of a missing run links an admin to it. Both backends share one fetch and
+one render. Each archive document now has a `tenant` field, the tenant of
+its run. A tenant-bound caller reads only the archives of its tenant on
+both backends, and a SQLite tenant route reads only the archives of its
+file. An archive of another tenant answers `404`. Before, a tenant-bound
+caller got `403` on Postgres. Postgres also served an archive whose
+`execution_id` named another run. Both backends now refuse it with `503`
+and write no audit row. Tests: `archived_history_parity` in the SQLite
+plugin suite, its Postgres twins in `archived_history_api_tests`,
+`a_tenant_route_serves_only_the_archives_of_its_tenant` in
+`sqlite_plugin_fleet`, and `retention_archive_carries_the_run_tenant` on
+both backends.
+
 **A late TLS policy change no longer undoes a newer one.** A handler
 applies its change after the commit, so two changes can apply out of
 commit order. On SQLite, the refresh skips an unchanged row. A late older

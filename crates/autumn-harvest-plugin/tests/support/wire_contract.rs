@@ -1317,3 +1317,57 @@ fn sample_manifest_coverage(body: &Value) {
     };
     assert_eq!(manifest["status"], status, "{body}");
 }
+
+// ── GET /workflows/{id}/archived-history ─────────────────────────────────────
+
+/// `GET /workflows/{id}/archived-history`: the export document that
+/// retention archived for `exec`, with `events` events.
+///
+/// The keys are the required keys of an export document. An optional key
+/// appears only with a value, and the check allows each one.
+pub fn archived_history_shape(body: &Value, exec: &str, events: usize) {
+    const REQUIRED: &[&str] = &[
+        "schema",
+        "version",
+        "workflow_name",
+        "execution_id",
+        "shard_id",
+        "exported_at",
+        "event_count",
+        "status",
+        "payload_policy",
+        "size_limit",
+        "events",
+    ];
+    const OPTIONAL: &[&str] = &[
+        "workflow_id",
+        "queue_name",
+        "context_headers",
+        "execution_timeout",
+        "deadline_at",
+        "parent_execution_id",
+        "start_provenance",
+        "tenant",
+    ];
+    for key in keys(body) {
+        assert!(
+            REQUIRED.contains(&key) || OPTIONAL.contains(&key),
+            "unexpected key {key}: {body}"
+        );
+    }
+    history_export_shape(body, events);
+    assert_eq!(body["schema"], "autumn-harvest.history-export", "{body}");
+    assert_eq!(body["execution_id"], exec, "{body}");
+    assert_eq!(body["payload_policy"], "full", "{body}");
+    assert!(body["status"]["state"].is_string(), "{body}");
+    assert!(body["status"]["terminal"].is_boolean(), "{body}");
+    has_fields(
+        &body["size_limit"],
+        &[
+            "max_bytes",
+            "actual_bytes",
+            "truncated",
+            "truncation_behavior",
+        ],
+    );
+}

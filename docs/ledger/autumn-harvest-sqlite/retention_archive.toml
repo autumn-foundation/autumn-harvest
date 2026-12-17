@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/retention_archive.rs`. See `docs/ledger/README.md`.
+
+["still_candidates"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/retention_archive.md"

@@ -1,8 +1,6 @@
 //! The workflow detail handler, archived history and the blocked-on data.
 
-use super::common::format_timestamp;
 use super::common::layout;
-use super::common::pretty_json;
 use super::forms::BlockedOnData;
 use super::forms::WorkflowActionEcho;
 use super::forms::WorkflowDetailParams;
@@ -15,6 +13,7 @@ use super::workflow_detail_render::WORKFLOW_LOG_PANEL_LIMIT;
 use super::workflow_detail_render::WorkflowLogsPanelData;
 use super::workflow_detail_render::render_workflow_detail_live;
 use super::workflow_list::resolve_workflow_detail_event_page;
+use super::{archived_history_hint_card, render_archived_history_body};
 use crate::api::HarvestApiState;
 use crate::api::audit_decoded_read;
 use crate::api::db_conn_for_execution;
@@ -25,6 +24,7 @@ use crate::api::load_execution;
 use crate::api::map_error;
 use crate::api::parse_execution_id;
 use crate::api::read_path_decoder;
+use crate::tenant::VerifiedTenant;
 use autumn_harvest::audit::SOURCE_UI;
 use autumn_harvest::audit::TARGET_WORKFLOW;
 use autumn_harvest::error::database_error;
@@ -57,8 +57,6 @@ use diesel::SelectableHelper;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use maud::Markup;
-use maud::html;
-use serde_json::Value;
 use tracing::warn;
 
 #[allow(clippy::too_many_lines)]
@@ -137,18 +135,7 @@ pub(super) fn archived_history_hint(
         }
         _ => return err.into_response(),
     };
-    let body = html! {
-        div.card {
-            h3 { "Execution not found" }
-            p {
-                "Postgres has no row for execution " code { (exec_id) } ". "
-                "Retention deletes a finished run after its retention age."
-            }
-            // The page is at `ui/workflows/{id}`, so this resolves to
-            // `ui/workflows/{id}/archived-history`.
-            a href={ (exec_id) "/archived-history" } { "View archived history" }
-        }
-    };
+    let body = archived_history_hint_card(&exec_id.to_string(), "Postgres");
     let page = layout("Execution not found · Vantage", &body, "../", None);
     (axum::http::StatusCode::NOT_FOUND, page).into_response()
 }
@@ -159,14 +146,17 @@ pub(super) async fn archived_history_ui(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     maybe_session: Option<Extension<Session>>,
+    verified: Option<Extension<VerifiedTenant>>,
 ) -> Result<Markup, AutumnError> {
     let exec_id = parse_execution_id(&id)?;
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
+    let tenant = verified.map(|Extension(tenant)| tenant.as_str().to_owned());
     let doc = fetch_archived_history(
         &api_state,
         &headers,
         exec_id,
         decoder,
+        tenant.as_deref(),
         "GET /ui/workflows/{id}/archived-history",
         Some(SOURCE_UI),
     )
@@ -174,83 +164,10 @@ pub(super) async fn archived_history_ui(
     let title = format!("Archived history · {} · Vantage", doc.workflow_name);
     Ok(layout(
         &title,
-        &render_archived_history_body(&doc),
+        &render_archived_history_body(&doc, "Postgres"),
         "../../",
         None,
     ))
-}
-
-/// The archived-history page shows at most this many events.
-///
-/// An archive holds a whole history and has no pagination. The API route
-/// returns every event.
-const ARCHIVED_HISTORY_UI_EVENT_LIMIT: usize = 1000;
-
-/// Body of the archived-history page: run metadata, then the event table.
-fn render_archived_history_body(
-    doc: &autumn_harvest::history_export::HistoryExportDocument,
-) -> Markup {
-    let optional = |value: Option<&str>| value.unwrap_or("—").to_string();
-    html! {
-        div.card {
-            h2 { "Archived history" }
-            p {
-                "Read from the history archiver. "
-                "Retention archives a run before it deletes the run from Postgres."
-            }
-            table {
-                tbody {
-                    tr { th { "Workflow" } td { (doc.workflow_name) } }
-                    tr { th { "Workflow ID" } td { (optional(doc.workflow_id.as_deref())) } }
-                    tr { th { "Execution ID" } td { code { (doc.execution_id) } } }
-                    tr { th { "State" } td { (doc.status.state) } }
-                    tr { th { "Queue" } td { (optional(doc.queue_name.as_deref())) } }
-                    tr { th { "Shard" } td { (doc.shard_id) } }
-                    @if let Some(parent) = doc.parent_execution_id {
-                        tr { th { "Parent" } td { code { (parent) } } }
-                    }
-                    tr { th { "Archived at" } td { (format_timestamp(Some(doc.exported_at))) } }
-                }
-            }
-        }
-        div.card {
-            h3 { "Event history (" (doc.events.len()) " events)" }
-            @if doc.events.is_empty() {
-                div.empty { "The archive holds no events." }
-            } @else {
-                @if doc.events.len() > ARCHIVED_HISTORY_UI_EVENT_LIMIT {
-                    p.flash {
-                        "This page shows the first " (ARCHIVED_HISTORY_UI_EVENT_LIMIT)
-                        " events. Use GET /workflows/" (doc.execution_id)
-                        "/archived-history for the full document."
-                    }
-                }
-                table {
-                    thead {
-                        tr {
-                            th { "#" }
-                            th { "Type" }
-                            th { "Data" }
-                        }
-                    }
-                    tbody {
-                        @for (index, event) in doc.events.iter().take(ARCHIVED_HISTORY_UI_EVENT_LIMIT).enumerate() {
-                            tr {
-                                td { (index + 1) }
-                                td { code { (event.get("type").and_then(Value::as_str).unwrap_or("?")) } }
-                                td {
-                                    details {
-                                        summary { "view payload" }
-                                        pre { (pretty_json(event.get("data").unwrap_or(&Value::Null))) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Loads and renders the workflow detail page.

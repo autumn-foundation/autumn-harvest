@@ -455,7 +455,9 @@ pub(super) async fn run_shard_tick(
                 .await;
                 match load_result {
                     Ok(history) => {
-                        let req = crate::history_export::HistoryExportRequest {
+                        // The archive request is shared with the SQLite
+                        // retention, so both backends write one document.
+                        let run = crate::history_export::HistoryExportRun {
                             workflow_name: candidate.workflow_name.clone(),
                             // Issue #698: carry the business `workflow_id` of the
                             // retention candidate. The archived history of a
@@ -469,19 +471,11 @@ pub(super) async fn run_shard_tick(
                             execution_id: exec_id,
                             shard_id: shard.as_i32(),
                             state: candidate.state.clone(),
-                            events: history.events,
-                            exported_at: jiff::Timestamp::now(),
-                            payload_policy: crate::history_export::HistoryPayloadPolicy::Full,
-                            max_bytes: Some(usize::MAX),
                             // The archive never decodes (issue #1983), so an
                             // encoded cell leaves the headers out of the
                             // document. Plaintext never reaches cold storage
-                            // (issue #2043).
-                            context_headers: crate::history_export::export_headers(
-                                candidate.context_headers.as_ref(),
-                                None,
-                                &mut crate::payload_codec::LossyDecodeOutcome::default(),
-                            ),
+                            // (issue #2043). `archive_request` passes no decoder.
+                            context_headers: candidate.context_headers.clone(),
                             // Issue #772: the archive is the LAST surviving copy
                             // before the row is deleted. A terminal
                             // (completed/continued) run can carry a recorded
@@ -505,7 +499,9 @@ pub(super) async fn run_shard_tick(
                                 candidate.continued_from_exec_id,
                             )),
                         };
-                        match crate::history_export::export_history(req) {
+                        // The archive keeps the tenant of the run, so the
+                        // archived-history route can scope a read.
+                        match run.archive_document(history.events, candidate.tenant.clone()) {
                             Ok(document) => {
                                 doc = Some((exec_id, document));
                             }
