@@ -499,7 +499,8 @@ progress chunk types and the durable stream append rules: keep the first
 chunk at an offset, never fill a hole, and latch one truncation marker at
 the cap. The Postgres append now calls `plan_stream_append`. The plugin
 module `stream_core` holds the SSE frames and the producer loops of
-`/stream`, `/durable-stream`, `/events` and the change stream. Each loop
+`/workflows/{id}/stream`, its `/durable` twin, the execution event stream
+and the change stream. Each loop
 reads from a source trait, so the SQLite routes can reuse it. The wire
 bytes do not change. Tests: the `progress` unit tests in the core, the
 `stream_core` unit tests, and the SSE frame checks of `wire_contract` in
