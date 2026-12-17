@@ -5,6 +5,7 @@
 // One `[[test]]` target with the per-area files as `mod`s cuts CI compile time
 // and disk. It mirrors the core crate's `tests/integration/mod.rs` convention.
 
+mod activity_cap_override;
 mod activity_context;
 mod activity_defaults;
 mod activity_info_features;

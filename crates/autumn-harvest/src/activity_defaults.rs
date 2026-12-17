@@ -553,6 +553,24 @@ impl ActivityDefaultRow {
     }
 }
 
+/// The result of one rewrite of the live caps of an activity on one shard
+/// or file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapRewrite {
+    /// The number of task rows whose cap changed.
+    pub rewritten: u64,
+    /// The number of live rows that still hold another cap, because
+    /// another transaction held them through each retry. A settle pass
+    /// sets them.
+    pub unresolved: u64,
+    /// Whether a newer change replaced the cap, so the pass stopped.
+    pub superseded: bool,
+}
+
+/// The rows that one batch of a live cap rewrite updates. Both backends
+/// use it.
+pub const CAP_REWRITE_BATCH: i64 = 500;
+
 #[cfg(feature = "db")]
 pub use db::*;
 
@@ -560,7 +578,7 @@ pub use db::*;
 mod db {
     use super::{
         ActivityDefaultChange, ActivityDefaultColumns, ActivityDefaultOverride, ActivityDefaultRow,
-        check_patch, plan_change,
+        CAP_REWRITE_BATCH, CapRewrite, check_patch, plan_change,
     };
     use std::time::Duration;
 
@@ -769,22 +787,6 @@ mod db {
         }))
         .await
     }
-
-    /// The result of [`set_live_activity_caps`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct CapRewrite {
-        /// The number of task rows whose cap changed.
-        pub rewritten: u64,
-        /// The number of live rows that still hold another cap, because
-        /// another transaction held them through each retry. A settle pass
-        /// sets them.
-        pub unresolved: u64,
-        /// Whether a newer change replaced the cap, so the pass stopped.
-        pub superseded: bool,
-    }
-
-    /// The rows that one batch of [`set_live_activity_caps`] updates.
-    const CAP_REWRITE_BATCH: i64 = 500;
 
     /// The retries of [`set_live_activity_caps`] for rows that another
     /// transaction held, and the wait before each one.

@@ -585,3 +585,18 @@ fn write_activity_in(
     })?;
     get_activity_row(conn, change.activity_name)
 }
+
+/// Set the stored cap of the live task rows of one activity to `cap`.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when a read or the update fails.
+pub fn set_live_activity_caps(
+    _conn: &Connection,
+    _store: Option<&Connection>,
+    _activity_name: &str,
+    _code_cap: u32,
+    _cap: u32,
+) -> SqliteResult<activity_rules::CapRewrite> {
+    Err(SqliteError::Corrupt("the live cap rewrite".to_string()))
+}

@@ -473,6 +473,17 @@ impl RunDefaultsCache {
         }
     }
 
+    /// The effective concurrency cap of one activity.
+    #[must_use]
+    pub fn effective_activity_cap(
+        &self,
+        _activity_name: &str,
+        declared: Option<u32>,
+        _shares_key: impl FnOnce() -> bool,
+    ) -> Option<u32> {
+        declared
+    }
+
     /// The override of one activity in the current snapshot, if any.
     #[must_use]
     pub fn activity(&self, activity_name: &str) -> Option<ActivityDefaultFields> {
@@ -1279,6 +1290,63 @@ mod tests {
         cache.replace([]);
         assert!(!cache.is_stale(RUN_DEFAULTS_TTL));
         assert!(cache.is_stale(Duration::ZERO));
+    }
+
+    /// The resolver of the effective cap that both backends call at each
+    /// enqueue.
+    #[test]
+    fn effective_activity_cap_applies_the_override_only_where_it_can() {
+        let cache = RunDefaultsCache::new();
+        let cap = |n| ActivityDefaultFields {
+            max_concurrent: Some(n),
+            ..ActivityDefaultFields::default()
+        };
+        let canary = crate::canary::CANARY_ACTIVITY_NAME;
+        for name in ["own", "plain", "shared", canary] {
+            cache.write_through_activity(name, cap(1));
+        }
+        cache.write_through_activity(
+            "no_cap",
+            ActivityDefaultFields {
+                start_to_close: Some(mins(1)),
+                ..ActivityDefaultFields::default()
+            },
+        );
+        let lone = || false;
+        assert_eq!(cache.effective_activity_cap("own", Some(3), lone), Some(1));
+        assert_eq!(
+            cache.effective_activity_cap("plain", None, lone),
+            None,
+            "an override never adds a cap"
+        );
+        assert_eq!(
+            cache.effective_activity_cap("shared", Some(2), || true),
+            Some(2),
+            "a shared key keeps its one code cap"
+        );
+        assert_eq!(
+            cache.effective_activity_cap(canary, Some(4), lone),
+            Some(4),
+            "an engine activity takes no override"
+        );
+        assert_eq!(
+            cache.effective_activity_cap("no_cap", Some(3), lone),
+            Some(3),
+            "an override with no cap keeps the code cap"
+        );
+        assert_eq!(
+            cache.effective_activity_cap("unknown", Some(3), lone),
+            Some(3)
+        );
+        let mut scanned = false;
+        assert_eq!(
+            cache.effective_activity_cap("unknown", Some(3), || {
+                scanned = true;
+                false
+            }),
+            Some(3)
+        );
+        assert!(!scanned, "the sharer scan runs only over an override cap");
     }
 
     #[test]
