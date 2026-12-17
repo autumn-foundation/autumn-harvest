@@ -380,3 +380,38 @@ pub fn recompute_in_flight_sla(
         }
     }
 }
+
+/// Load every stored activity override.
+///
+/// # Errors
+///
+/// Not built yet.
+pub fn load_activity_rows(
+    _conn: &Connection,
+) -> SqliteResult<Vec<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
+    Err(SqliteError::Corrupt("not built".to_string()))
+}
+
+/// Load the override of one activity, if any.
+///
+/// # Errors
+///
+/// Not built yet.
+pub fn get_activity_row(
+    _conn: &Connection,
+    _activity_name: &str,
+) -> SqliteResult<Option<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
+    Err(SqliteError::Corrupt("not built".to_string()))
+}
+
+/// Apply one change to the override of its activity.
+///
+/// # Errors
+///
+/// Not built yet.
+pub fn write_activity(
+    _conn: &Connection,
+    _change: &autumn_harvest::activity_defaults::ActivityDefaultChange<'_>,
+) -> SqliteResult<Option<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
+    Err(SqliteError::Corrupt("not built".to_string()))
+}

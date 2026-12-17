@@ -315,6 +315,16 @@ struct Snapshot {
     workflow_writes: u64,
 }
 
+/// The count of activity write-throughs before a load started.
+///
+/// [`RunDefaultsCache::replace_activities_loaded`] compares it to the count
+/// when the load ends. A write-through between the two is newer than the
+/// load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityDefaultsLoadTicket {
+    writes: u64,
+}
+
 /// The count of workflow write-throughs before a load started.
 ///
 /// [`RunDefaultsCache::replace_loaded`] compares it to the count when the
@@ -501,22 +511,27 @@ impl RunDefaultsCache {
         }
     }
 
-    /// The count of activity write-throughs so far.
-    #[cfg_attr(not(feature = "db"), allow(dead_code))]
-    fn activity_writes(&self) -> u64 {
-        self.snapshot
-            .read()
-            .map_or(0, |snapshot| snapshot.activity_writes)
+    /// The ticket of an activity load that starts now.
+    ///
+    /// Take it before the load sends its query.
+    #[must_use]
+    pub fn activity_load_ticket(&self) -> ActivityDefaultsLoadTicket {
+        ActivityDefaultsLoadTicket {
+            writes: self
+                .snapshot
+                .read()
+                .map_or(0, |snapshot| snapshot.activity_writes),
+        }
     }
 
-    /// Replace the activity overrides with a load that started at `writes`.
+    /// Replace the activity overrides with a load that took `ticket`.
     ///
-    /// A write-through after that start is newer than the load. The method
+    /// A write-through after the ticket is newer than the load. The method
     /// then keeps the map, so the process that served a change keeps it.
-    #[cfg_attr(not(feature = "db"), allow(dead_code))]
-    fn replace_activities_loaded_at(
+    /// The workflow overrides and the load time stay as they are.
+    pub fn replace_activities_loaded(
         &self,
-        writes: u64,
+        ticket: ActivityDefaultsLoadTicket,
         overrides: impl IntoIterator<Item = ActivityDefaultOverride>,
     ) {
         let map = overrides
@@ -524,7 +539,7 @@ impl RunDefaultsCache {
             .map(|value| (value.activity_name, value.fields))
             .collect();
         if let Ok(mut snapshot) = self.snapshot.write()
-            && snapshot.activity_writes == writes
+            && snapshot.activity_writes == ticket.writes
         {
             snapshot.activities = Arc::new(map);
         }
@@ -919,12 +934,12 @@ mod db {
         /// A failure of the workflow load wins.
         pub async fn refresh(&self, conn: &mut AsyncPgConnection) -> HarvestResult<()> {
             let ticket = self.load_ticket();
-            let writes = self.activity_writes();
+            let activity_ticket = self.activity_load_ticket();
             let workflows = load_run_default_overrides(conn).await;
             let activities = crate::activity_defaults::load_activity_default_overrides(conn).await;
             let workflows = workflows.map(|overrides| self.replace_loaded(ticket, overrides));
-            let activities =
-                activities.map(|overrides| self.replace_activities_loaded_at(writes, overrides));
+            let activities = activities
+                .map(|overrides| self.replace_activities_loaded(activity_ticket, overrides));
             workflows.and(activities)
         }
 
@@ -1808,16 +1823,16 @@ mod tests {
     #[test]
     fn a_load_older_than_a_write_through_keeps_the_write() {
         let cache = RunDefaultsCache::new();
-        let writes = cache.activity_writes();
+        let ticket = cache.activity_load_ticket();
         cache.write_through_activity("charge", LONGER);
-        cache.replace_activities_loaded_at(writes, []);
+        cache.replace_activities_loaded(ticket, []);
         assert_eq!(
             cache.activity("charge"),
             Some(LONGER),
             "the stale load is dropped"
         );
-        let writes = cache.activity_writes();
-        cache.replace_activities_loaded_at(writes, []);
+        let ticket = cache.activity_load_ticket();
+        cache.replace_activities_loaded(ticket, []);
         assert_eq!(
             cache.activity("charge"),
             None,

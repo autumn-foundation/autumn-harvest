@@ -6,6 +6,7 @@
 // and disk. It mirrors the core crate's `tests/integration/mod.rs` convention.
 
 mod activity_context;
+mod activity_defaults;
 mod activity_info_features;
 mod activity_ops;
 mod activity_pause;

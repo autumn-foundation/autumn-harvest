@@ -427,6 +427,7 @@ impl SqliteRuntime {
                     // reads the Postgres process router. A `ParentShard`
                     // child takes the slot of the file from `span_meta`.
                     None,
+                    None,
                 )
             })
             .await;

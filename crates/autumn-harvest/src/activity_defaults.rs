@@ -286,14 +286,29 @@ pub struct ActivityDefaultOverride {
     pub updated_at: Timestamp,
 }
 
+/// One change to the override of an activity.
+#[derive(Debug, Clone, Copy)]
+pub struct ActivityDefaultChange<'a> {
+    /// The activity name.
+    pub activity_name: &'a str,
+    /// The fields to change.
+    pub patch: ActivityDefaultPatch,
+    /// Delete the stored override before `patch` merges.
+    pub clear: bool,
+    /// The actor that makes the change.
+    pub actor: &'a str,
+    /// The operator's stated reason, if any.
+    pub reason: Option<&'a str>,
+}
+
 #[cfg(feature = "db")]
 pub use db::*;
 
 #[cfg(feature = "db")]
 mod db {
     use super::{
-        ActivityDefaultFields, ActivityDefaultOverride, ActivityDefaultPatch, MAX_ACTIVITY_CAP,
-        MAX_ACTIVITY_TIMEOUT,
+        ActivityDefaultChange, ActivityDefaultFields, ActivityDefaultOverride,
+        ActivityDefaultPatch, MAX_ACTIVITY_CAP, MAX_ACTIVITY_TIMEOUT,
     };
     use std::time::Duration;
 
@@ -480,21 +495,6 @@ mod db {
             .await
             .map_err(crate::error::database_error)?;
         Ok(())
-    }
-
-    /// One change to the override of an activity.
-    #[derive(Debug, Clone, Copy)]
-    pub struct ActivityDefaultChange<'a> {
-        /// The activity name.
-        pub activity_name: &'a str,
-        /// The fields to change.
-        pub patch: ActivityDefaultPatch,
-        /// Delete the stored override before `patch` merges.
-        pub clear: bool,
-        /// The actor that makes the change.
-        pub actor: &'a str,
-        /// The operator's stated reason, if any.
-        pub reason: Option<&'a str>,
     }
 
     /// Apply a change to the override of one activity. Call it on the

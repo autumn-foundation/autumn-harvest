@@ -668,6 +668,11 @@ pub enum SqliteError {
     #[error("{0}")]
     InvalidRunDefault(String),
 
+    /// A change of an activity default override breaks a rule of the change,
+    /// such as a zero timeout. It holds the Postgres text.
+    #[error("{0}")]
+    InvalidActivityDefault(String),
+
     /// A write ledger entry, or a stored ledger row, breaks a ledger rule
     /// (issue #3072). A refused batch writes no row.
     #[error(transparent)]
