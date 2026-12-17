@@ -1,8 +1,8 @@
 //! The run-default overrides that each `SQLite` start applies.
 //!
-//! An operator override of the SLA, the execution timeout, the chain cap,
-//! the concurrency limit or the quota caps wins over the declared value at
-//! each new start. The fleet ceilings still cap the result, and the SLA
+//! An operator can override five values of a type: the SLA, the execution
+//! timeout, the chain cap, the concurrency limit and the quota caps. An
+//! override wins over the declared value at each new start. The fleet ceilings still cap the result, and the SLA
 //! clamps to the capped timeout. A run in flight keeps its stored values.
 //!
 //! These tests mirror the start tests of `run_defaults_integration.rs` in

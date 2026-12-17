@@ -1,8 +1,9 @@
 //! The run-default overrides that each start of this runtime applies.
 //!
-//! An operator override of the execution timeout, the SLA, the chain cap,
-//! the concurrency limit or the quota caps wins over the declared value at
-//! each new start. [`WorkflowPolicies::get`](super::WorkflowPolicies::get)
+//! An operator can override five values of a type: the execution timeout,
+//! the SLA, the chain cap, the concurrency limit and the quota caps. An
+//! override wins over the declared value at each new start.
+//! [`WorkflowPolicies::get`](super::WorkflowPolicies::get)
 //! applies it. A run in flight keeps its stored values.
 //!
 //! A standalone runtime reloads its cache from its own file when the cache

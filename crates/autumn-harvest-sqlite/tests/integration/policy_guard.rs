@@ -12,9 +12,9 @@
 //!
 //! - The policy types in `spec.rs` keep each field private. The compiler
 //!   then refuses a direct read from another file.
-//! - No other file of the runtime or of `composition.rs` reads one of the
-//!   five fields of a `WorkflowInfo`, except at the lines that build or
-//!   check a declaration.
+//! - No other file of the runtime reads one of the five fields of a
+//!   `WorkflowInfo`. `composition.rs` reads none either. The lines that
+//!   build or check a declaration are the exceptions.
 //!
 //! The scan is textual, as in the core guards. It drops the rest of a line
 //! after its first `//`.
