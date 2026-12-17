@@ -1807,3 +1807,191 @@ pub fn activity_defaults_patch_shape(body: &Value, activity_name: &str) {
         unavailable_shards_shape(&rewrite["unavailable_shards"]);
     }
 }
+
+// ── SSE frames of the stream routes ──────────────────────────────────────────
+
+/// One SSE frame, as a harness reads it from a stream body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseFrame {
+    /// The `id:` field, if any.
+    pub id: Option<String>,
+    /// The `event:` field, if any.
+    pub event: Option<String>,
+    /// The `data:` lines, joined with a newline.
+    pub data: String,
+}
+
+/// Read one SSE block. A keepalive comment alone is no frame.
+pub fn parse_sse_frame(block: &str) -> Option<SseFrame> {
+    let mut frame = SseFrame {
+        id: None,
+        event: None,
+        data: String::new(),
+    };
+    let mut data_lines = Vec::new();
+    let mut has_field = false;
+    for line in block.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if let Some(v) = line.strip_prefix("id:") {
+            frame.id = Some(v.trim().to_owned());
+            has_field = true;
+        } else if let Some(v) = line.strip_prefix("event:") {
+            frame.event = Some(v.trim().to_owned());
+            has_field = true;
+        } else if let Some(v) = line.strip_prefix("data:") {
+            data_lines.push(v.strip_prefix(' ').unwrap_or(v).to_owned());
+            has_field = true;
+        }
+    }
+    frame.data = data_lines.join("\n");
+    has_field.then_some(frame)
+}
+
+/// Read every frame of an SSE body.
+pub fn sse_frames(body: &str) -> Vec<SseFrame> {
+    body.split("\n\n").filter_map(parse_sse_frame).collect()
+}
+
+/// The data of a frame, which is one line of JSON.
+fn frame_json(frame: &SseFrame) -> Value {
+    assert!(!frame.data.contains('\n'), "one data line: {frame:?}");
+    serde_json::from_str(&frame.data).unwrap_or_else(|e| panic!("JSON data ({e}): {frame:?}"))
+}
+
+/// A `stream-end` or `end` reason: a lower-case state with hyphens.
+fn is_end_reason(reason: &str) -> bool {
+    !reason.is_empty() && reason.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+}
+
+/// A `progress` frame of `GET /workflows/{id}/stream`. Its `id:` is the
+/// `seq`, and its data is the chunk as published, with no envelope.
+pub fn progress_frame_shape(frame: &SseFrame) -> (u64, Value) {
+    assert_eq!(frame.event.as_deref(), Some("progress"), "{frame:?}");
+    let seq = frame
+        .id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("the id is the u64 seq: {frame:?}"));
+    (seq, frame_json(frame))
+}
+
+/// An `activity` frame of `GET /workflows/{id}/stream`. It has no `id:`, so
+/// it never moves the `seq` of the workflow chunks. Its data holds the
+/// activity envelope and the chunk under `data`.
+pub fn activity_frame_shape(frame: &SseFrame) -> Value {
+    assert_eq!(frame.event.as_deref(), Some("activity"), "{frame:?}");
+    assert_eq!(frame.id, None, "an activity frame has no id: {frame:?}");
+    let data = frame_json(frame);
+    has_exactly(&data, &["_harvest_activity", "data"]);
+    has_exactly(
+        &data["_harvest_activity"],
+        &["activity_id", "activity_type", "attempt", "index"],
+    );
+    let envelope = &data["_harvest_activity"];
+    assert!(envelope["activity_id"].is_string(), "{data}");
+    assert!(envelope["activity_type"].is_string(), "{data}");
+    assert!(envelope["attempt"].is_u64(), "{data}");
+    assert!(envelope["index"].is_u64(), "{data}");
+    data
+}
+
+/// A `progress` frame of `GET /workflows/{id}/stream/durable`. Its `id:` is
+/// the stored offset, and its data is the stored chunk.
+pub fn durable_progress_frame_shape(frame: &SseFrame) -> (i64, Value) {
+    assert_eq!(frame.event.as_deref(), Some("progress"), "{frame:?}");
+    let offset = frame
+        .id
+        .as_deref()
+        .and_then(|id| id.parse::<i64>().ok())
+        .unwrap_or_else(|| panic!("the id is the i64 offset: {frame:?}"));
+    assert!(offset >= 0, "an offset is not negative: {frame:?}");
+    (offset, frame_json(frame))
+}
+
+/// The `end` frame of a progress stream: no `id:`, and data with the reason
+/// only. The reason is the terminal state, or `deleted` for a purged run.
+pub fn progress_end_frame_shape(frame: &SseFrame, reason: &str) {
+    assert_eq!(frame.event.as_deref(), Some("end"), "{frame:?}");
+    assert_eq!(frame.id, None, "an end frame has no id: {frame:?}");
+    let data = frame_json(frame);
+    has_exactly(&data, &["reason"]);
+    assert_eq!(data["reason"], reason, "{frame:?}");
+    assert!(is_end_reason(reason), "{reason}");
+}
+
+/// One event frame of `GET /executions/{exec_id}/events/stream`. Its `id:`
+/// is the `event_id`, its `event:` is the event type, and its data is the
+/// inner payload, never the stored envelope.
+pub fn event_frame_shape(frame: &SseFrame) -> (i32, String) {
+    let event = frame
+        .event
+        .clone()
+        .unwrap_or_else(|| panic!("an event frame names its type: {frame:?}"));
+    assert!(
+        event.starts_with(|c: char| c.is_ascii_uppercase())
+            && event.chars().all(|c| c.is_ascii_alphanumeric()),
+        "the event is a type name: {frame:?}"
+    );
+    let event_id = frame
+        .id
+        .as_deref()
+        .and_then(|id| id.parse::<i32>().ok())
+        .unwrap_or_else(|| panic!("the id is the i32 event_id: {frame:?}"));
+    let data = frame_json(frame);
+    assert!(
+        !(data.get("type") == Some(&Value::String(event.clone())) && data.get("data").is_some()),
+        "the data is the inner payload, not the envelope: {frame:?}"
+    );
+    (event_id, event)
+}
+
+/// The `stream-end` frame of the execution event stream. Its `id:` is the
+/// last `event_id` the stream knows, or empty. Its data holds the reason,
+/// the run and the raw state.
+pub fn stream_end_frame_shape(frame: &SseFrame, exec: &str) -> String {
+    assert_eq!(frame.event.as_deref(), Some("stream-end"), "{frame:?}");
+    let id = frame
+        .id
+        .as_deref()
+        .unwrap_or_else(|| panic!("a stream-end frame has an id line: {frame:?}"));
+    assert!(
+        id.is_empty() || id.parse::<i32>().is_ok(),
+        "the id is an event_id or empty: {frame:?}"
+    );
+    let data = frame_json(frame);
+    has_exactly(&data, &["reason", "execution_id", "state"]);
+    assert_eq!(data["execution_id"], exec, "{frame:?}");
+    let reason = data["reason"].as_str().unwrap_or_default().to_owned();
+    assert!(is_end_reason(&reason), "{frame:?}");
+    assert_eq!(
+        data["state"],
+        reason.to_uppercase().replace('-', "_"),
+        "the state is the raw form of the reason: {frame:?}"
+    );
+    reason
+}
+
+/// A `changed` frame of `GET /workflows/changes/stream`. It has no `id:`,
+/// names no run and holds only the count of notifications.
+pub fn changed_frame_shape(frame: &SseFrame) -> u64 {
+    assert_eq!(frame.event.as_deref(), Some("changed"), "{frame:?}");
+    assert_eq!(frame.id, None, "a changed frame has no id: {frame:?}");
+    let data = frame_json(frame);
+    has_exactly(&data, &["notifications"]);
+    let count = data["notifications"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a count: {frame:?}"));
+    assert!(count >= 1, "a frame counts at least one change: {frame:?}");
+    count
+}
+
+/// The last frame of a change stream whose listener closed. The client
+/// connects again.
+pub fn change_stream_error_shape(frame: &SseFrame) {
+    assert_eq!(frame.event.as_deref(), Some("stream-error"), "{frame:?}");
+    assert_eq!(
+        frame_json(frame),
+        serde_json::json!({"error": "listener_closed", "retry": true}),
+        "{frame:?}"
+    );
+}

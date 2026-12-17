@@ -48,6 +48,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 /// Keeps the backing database alive for the test's duration. In testcontainers
 /// mode this owns the container. In local-Postgres mode it is a marker, and
 /// the created database stays in the ephemeral sandbox.
@@ -322,6 +325,15 @@ struct SseFrame {
     data: String,
 }
 
+/// The frame as the shared wire contract reads it.
+fn contract(frame: &SseFrame) -> wire_contract::SseFrame {
+    wire_contract::SseFrame {
+        id: frame.id.clone(),
+        event: frame.event.clone(),
+        data: frame.data.clone(),
+    }
+}
+
 fn parse_frame(raw: &str) -> Option<SseFrame> {
     let mut id = None;
     let mut event = None;
@@ -489,6 +501,10 @@ async fn progress_stream_delivers_ordered_chunks_and_ends_on_terminal() {
         "progress seqs must be strictly increasing, got {seqs:?}"
     );
 
+    for frame in &progress {
+        wire_contract::progress_frame_shape(&contract(frame));
+    }
+
     // (b) Each frame carries the exact chunk JSON, in publish order.
     let expected = [
         json!({"step": 1, "msg": "starting"}),
@@ -506,6 +522,7 @@ async fn progress_stream_delivers_ordered_chunks_and_ends_on_terminal() {
         Some("end"),
         "stream must close with an event:end frame on terminal state"
     );
+    wire_contract::progress_end_frame_shape(&contract(frames.last().unwrap()), "completed");
 
     // (d) Time-to-first-chunk is well under a second (smoke bound).
     let first_at = first_at.expect("a first progress frame arrived");
@@ -554,6 +571,7 @@ async fn progress_stream_on_already_terminal_execution_closes_immediately() {
         Some("end"),
         "already-terminal execution closes immediately with event:end"
     );
+    wire_contract::progress_end_frame_shape(&contract(frames.last().unwrap()), "completed");
 }
 
 /// AC6 (cross-cycle crux): a REAL workflow publishes across TWO decision
@@ -667,6 +685,56 @@ async fn progress_stream_unknown_execution_returns_404() {
 // ── Durable mode (issue #1974) ────────────────────────────────────────────────
 
 /// Open the durable stream, with an optional `Last-Event-ID` header.
+/// An activity chunk on the progress channel reaches the stream as an
+/// `activity` frame with no `id:`, so it never moves the workflow `seq`.
+#[tokio::test]
+async fn progress_stream_sends_an_activity_chunk_as_an_activity_frame() {
+    let (url, _guard) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool, &url);
+    let mut conn = pool.get().await.unwrap();
+
+    let exec_id = ExecutionId::new_for_shard(ShardId::new(0));
+    start_or_load_workflow_execution(&mut conn, start_params(exec_id, "progress-activity"), None)
+        .await
+        .unwrap();
+    let resp = sse_response(&app, &format!("/workflows/{exec_id}/stream")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let chunk = autumn_harvest::activity_progress::ActivityProgress {
+        execution_id: exec_id,
+        activity_id: autumn_harvest::types::ActivityExecId::new(),
+        activity_type: "speak".to_string(),
+        attempt: 1,
+        index: 0,
+        chunk: json!({"text": "hel"}),
+    };
+    autumn_harvest::notify::notify_activity_progress_batch(&mut conn, &[chunk])
+        .await
+        .expect("notify the activity chunk");
+    autumn_harvest::notify::notify_workflow_progress(&mut conn, exec_id.as_uuid(), 9, &json!(1))
+        .await
+        .expect("notify the workflow chunk");
+
+    let (frames, _) = read_sse_limit(resp, Duration::from_secs(10), 1).await;
+    let activity: Vec<&SseFrame> = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("activity"))
+        .collect();
+    assert_eq!(activity.len(), 1, "frames: {frames:#?}");
+    let data = wire_contract::activity_frame_shape(&contract(activity[0]));
+    assert_eq!(data["data"], json!({"text": "hel"}));
+    assert_eq!(data["_harvest_activity"]["activity_type"], "speak");
+    let progress = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("progress"))
+        .expect("the workflow chunk");
+    assert_eq!(
+        wire_contract::progress_frame_shape(&contract(progress)),
+        (9, json!(1))
+    );
+}
+
 async fn durable_response(
     app: &axum::Router,
     exec_id: ExecutionId,
@@ -709,6 +777,7 @@ fn durable_progress(frames: &[SseFrame]) -> Vec<(u64, Value)> {
         .iter()
         .filter(|f| f.event.as_deref() == Some("progress"))
         .map(|f| {
+            wire_contract::durable_progress_frame_shape(&contract(f));
             let offset =
                 f.id.as_deref()
                     .expect("a durable frame carries its offset")
@@ -932,6 +1001,7 @@ async fn durable_stream_backfills_a_terminal_run_from_any_offset() {
     let (all, _) = read_sse(resp, Duration::from_secs(10)).await;
     assert_eq!(durable_progress(&all), expected_tokens(0..10));
     assert_eq!(all.last().and_then(|f| f.event.as_deref()), Some("end"));
+    wire_contract::progress_end_frame_shape(&contract(all.last().unwrap()), "completed");
 
     let resp = durable_response(&app, exec_id, "?after=6", Some("1")).await;
     let (tail, _) = read_sse(resp, Duration::from_secs(10)).await;
