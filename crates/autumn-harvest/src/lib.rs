@@ -686,6 +686,8 @@ pub mod notify;
 /// A background loop that its caller spawns or runs.
 #[cfg(feature = "db")]
 pub mod prepared_loop;
+/// Progress chunks and durable stream rules that both backends share.
+pub mod progress;
 #[cfg(feature = "db")]
 #[doc(hidden)]
 pub mod queue;
