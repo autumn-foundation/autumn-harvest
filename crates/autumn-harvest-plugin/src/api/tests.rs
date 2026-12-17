@@ -39,7 +39,6 @@ use super::diagnose::{
     resolve_required_capabilities, task_has_eligible_worker,
 };
 use super::dlq::validate_bulk_min_attempts;
-use super::durable_stream::durable_stream_cursor;
 use super::eligibility::sort_reason_codes;
 use super::external_handoffs::parse_external_handoff_filters;
 use super::fairness::merge_paused_queue_rows;
@@ -145,47 +144,6 @@ use jiff_diesel::ToDiesel;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-// ── Durable stream resume cursor ──────────────────────────
-
-fn last_event_id(value: &str) -> axum::http::HeaderMap {
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        "last-event-id",
-        axum::http::HeaderValue::from_str(value).expect("header value"),
-    );
-    headers
-}
-
-#[test]
-fn durable_stream_cursor_reads_the_query_then_the_header() {
-    let none = axum::http::HeaderMap::new();
-    assert_eq!(durable_stream_cursor(None, &none).ok(), Some(None));
-    assert_eq!(
-        durable_stream_cursor(None, &last_event_id(" 41 ")).ok(),
-        Some(Some(41))
-    );
-    assert_eq!(
-        durable_stream_cursor(Some(7), &last_event_id("41")).ok(),
-        Some(Some(7)),
-        "the query parameter wins over the header"
-    );
-    assert_eq!(
-        durable_stream_cursor(Some(u64::MAX), &none).ok(),
-        Some(Some(i64::MAX)),
-        "an offset above i64::MAX clamps, so the reader gets nothing more"
-    );
-}
-
-#[test]
-fn durable_stream_cursor_rejects_a_malformed_header() {
-    for bad in ["abc", "-1", "1.5", ""] {
-        assert!(
-            durable_stream_cursor(None, &last_event_id(bad)).is_err(),
-            "{bad:?} must be a 400"
-        );
-    }
-}
 
 // ── One ramp id per keyed build-routing fan-out ────────────
 

@@ -100,6 +100,8 @@ pub mod shard_health;
 pub mod sqlite;
 pub mod state;
 pub mod status_summary;
+/// Stream frames and producer loops that both backends share.
+mod stream_core;
 /// Strict percent-decoding for raw HTTP query strings.
 ///
 /// Shared by every management API route that filters on a raw `(key, value)`

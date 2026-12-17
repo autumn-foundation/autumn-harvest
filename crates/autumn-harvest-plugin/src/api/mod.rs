@@ -173,7 +173,6 @@ pub(crate) use dlq::{
     DlqBulkSelector, ParsedBulkDlqRequest, RedriveApiBody, dlq_bulk_empty_filter_response,
     dlq_bulk_flash, dlq_form_redirect, parse_bulk_dlq_request, parse_bulk_replay_request,
 };
-pub(crate) use durable_stream::{DURABLE_STREAM_PAGE, DURABLE_STREAM_SEND_TIMEOUT, SseSender};
 pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
@@ -218,7 +217,6 @@ pub(crate) use parsing::parse_uuid;
 pub(crate) use parsing::{
     parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
 };
-pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
 #[cfg(feature = "sqlite")]
 pub(crate) use queue_pause::{
     PauseQueueRequest, ResumeQueueRequest, held_holds_audit_reason, queue_pause_audit_context,

@@ -8,7 +8,6 @@ use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::types::{ExecutionId, ShardId};
 use autumn_harvest::worker::DbPool;
 use autumn_web::error::AutumnError;
-use autumn_web::reexports::axum;
 use diesel::{OptionalExtension, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
@@ -169,14 +168,6 @@ pub(super) async fn stream_live_shard(
         ::autumn_harvest::shard_rebalance::resolve_execution_shard(pool.sharded_pool(), exec_id)
             .await,
     )
-}
-
-/// The final frame of a stream whose run left the request's shard fence. `retry` tells the client
-/// to reconnect. The reconnect is authorized against the live shard.
-pub(super) fn shard_fence_error_event() -> axum::response::sse::Event {
-    axum::response::sse::Event::default()
-        .event("error")
-        .data(serde_json::json!({ "error": "outside_shard_fence", "retry": true }).to_string())
 }
 
 /// Resolve a connection to the shard that *owns* `exec_id`, with **no default
