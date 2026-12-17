@@ -7,10 +7,10 @@
 //! checks of `support/wire_contract.rs`. The override and its audit row
 //! live in the control file, as they live on the default shard of Postgres.
 //!
-//! The admin reads report each stored override as on Postgres:
-//! `GET /admin/overrides` lists it, `GET /admin/config` counts it, and
+//! The admin reads report each stored override as on Postgres.
+//! `GET /admin/overrides` lists it, and `GET /admin/config` counts it.
 //! `GET /admin/quotas` and `GET /admin/concurrency` name it beside the code
-//! value. One workflow task runs at a time on SQLite, so a concurrency
+//! value. One workflow task runs at a time on SQLite. So a concurrency
 //! change raises no task row, and the tests read the limits instead.
 
 // The `#[workflow]` macro reads the unused `_ctx` through its expansion.
