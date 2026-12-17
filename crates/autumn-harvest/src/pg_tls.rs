@@ -295,7 +295,7 @@ mod tls {
         CONFIG
             .get_or_init(|| {
                 let provider = provider();
-                rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
                     .with_safe_default_protocol_versions()
                     .expect("the pq_tls provider supports the default protocol versions")
                     .dangerous()
@@ -303,7 +303,9 @@ mod tls {
                         roots: None,
                         provider,
                     }))
-                    .with_no_client_auth()
+                    .with_no_client_auth();
+                crate::pq_tls::configure_client_config(&mut config);
+                config
             })
             .clone()
     }
@@ -334,16 +336,18 @@ mod tls {
                 .with_safe_default_protocol_versions()
                 .map_err(|error| PgTlsError::Unsupported(format!("rustls: {error}")))
         };
-        let full = builder()?
+        let mut full = builder()?
             .with_root_certificates(Arc::clone(&roots))
             .with_no_client_auth();
-        let chain = builder()?
+        crate::pq_tls::configure_client_config(&mut full);
+        let mut chain = builder()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Relaxed {
                 roots: Some(roots),
                 provider: Arc::clone(&provider),
             }))
             .with_no_client_auth();
+        crate::pq_tls::configure_client_config(&mut chain);
         Ok(CONFIGS.get_or_init(|| (chain, full)).clone())
     }
 

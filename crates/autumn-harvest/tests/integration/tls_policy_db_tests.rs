@@ -16,6 +16,7 @@ use autumn_harvest::pq_tls::store::{self, KxPolicyChange};
 use autumn_harvest::pq_tls::testing::IsolatedPolicy;
 use autumn_harvest::pq_tls::{KxPolicy, KxStats};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use rustls::client::KeyShareSelector;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConnection, NamedGroup, RootCertStore, ServerConnection};
@@ -39,6 +40,7 @@ async fn connect(url: &str) -> Fallible<AsyncPgConnection> {
 /// `groups`. Returns the negotiated group.
 fn handshake(
     client: Arc<CryptoProvider>,
+    selector: &'static dyn KeyShareSelector,
     groups: &[&'static dyn SupportedKxGroup],
 ) -> Fallible<NamedGroup> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
@@ -54,10 +56,11 @@ fn handshake(
         .with_single_cert(vec![der.clone()], key)?;
     let mut roots = RootCertStore::empty();
     roots.add(der)?;
-    let client = rustls::ClientConfig::builder_with_provider(client)
+    let mut client = rustls::ClientConfig::builder_with_provider(client)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    client.kx_selector = selector;
     let mut server = ServerConnection::new(Arc::new(server))?;
     let mut client = ClientConnection::new(Arc::new(client), ServerName::try_from("localhost")?)?;
     let mut buf = Vec::new();
@@ -106,7 +109,7 @@ async fn a_stored_require_pq_reaches_a_second_process_within_one_refresh() -> Fa
 
     assert_eq!(peer.refresh(&mut peer_conn).await?, KxPolicy::PreferHybrid);
     assert_eq!(
-        handshake(peer.provider(), &classical)?,
+        handshake(peer.provider(), peer.kx_selector(), &classical)?,
         NamedGroup::secp384r1
     );
 
@@ -123,9 +126,13 @@ async fn a_stored_require_pq_reaches_a_second_process_within_one_refresh() -> Fa
     assert_eq!(peer.policy(), KxPolicy::PreferHybrid);
 
     assert_eq!(peer.refresh(&mut peer_conn).await?, KxPolicy::RequirePq);
-    assert!(handshake(peer.provider(), &classical).is_err());
+    assert!(handshake(peer.provider(), peer.kx_selector(), &classical).is_err());
     assert_eq!(
-        handshake(peer.provider(), &[aws_lc_rs::kx_group::X25519MLKEM768])?,
+        handshake(
+            peer.provider(),
+            peer.kx_selector(),
+            &[aws_lc_rs::kx_group::X25519MLKEM768]
+        )?,
         NamedGroup::X25519MLKEM768
     );
     assert_eq!(
