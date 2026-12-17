@@ -161,10 +161,16 @@ impl ActivitySpec {
     /// The Postgres worker resolves them in the same way when it stores the
     /// task row. An engine activity takes no override. A command override
     /// still wins over the result, so each caller tries it first.
+    ///
+    /// The cap comes from the shared resolver
+    /// [`RunDefaultsCache::effective_activity_cap`]. `activities` holds each
+    /// registered spec. An activity that shares its key with another one
+    /// keeps its code cap.
     pub(crate) fn schedule_defaults(
         &self,
         name: &str,
         cache: &RunDefaultsCache,
+        activities: &HashMap<String, Self>,
     ) -> autumn_harvest::activity_defaults::ActivityDefaults {
         let code = autumn_harvest::activity_defaults::ActivityDefaults {
             retry_policy: self.default_retry_policy.clone(),
@@ -174,11 +180,21 @@ impl ActivitySpec {
             schedule_to_close: self.schedule_to_close,
             max_concurrent: self.dispatch.concurrency.as_ref().map(|(_, cap)| *cap),
         };
-        if autumn_harvest::activity_defaults::is_reserved_activity(name) {
+        let declared_cap = code.max_concurrent;
+        let mut defaults = if autumn_harvest::activity_defaults::is_reserved_activity(name) {
             code
         } else {
             cache.apply_activity(name, code)
-        }
+        };
+        defaults.max_concurrent = cache.effective_activity_cap(name, declared_cap, || {
+            self.dispatch.shares_key(
+                name,
+                activities
+                    .iter()
+                    .map(|(other, spec)| (other.as_str(), &spec.dispatch)),
+            )
+        });
+        defaults
     }
 
     /// The attempt cap of a task whose resolved default policy is `policy`.

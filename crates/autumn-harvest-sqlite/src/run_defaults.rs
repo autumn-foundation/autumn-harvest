@@ -586,17 +586,124 @@ fn write_activity_in(
     get_activity_row(conn, change.activity_name)
 }
 
-/// Set the stored cap of the live task rows of one activity to `cap`.
+/// The update of one batch of [`cap_rewrite_batch`]. `:cap` is the new cap.
+///
+/// A row with no key takes no cap at claim, so the filter skips it. A row
+/// that holds `:cap` already is not counted, so a loop of batches ends.
+///
+/// The partial index `idx_harvest_tasks_live_queue` holds only the live
+/// rows. The task table keeps its finished rows until retention. So the
+/// select names that index, and it never reads a finished row. The batch
+/// takes no row lock, so it needs no order.
+const CAP_REWRITE_SQL: &str = "\
+    UPDATE harvest_tasks SET concurrency_cap = :cap \
+    WHERE task_id IN ( \
+        SELECT task_id FROM harvest_tasks INDEXED BY idx_harvest_tasks_live_queue \
+        WHERE state IN ('PENDING', 'RUNNING') \
+          AND name = :activity_name \
+          AND concurrency_key IS NOT NULL \
+          AND concurrency_cap IS NOT :cap \
+        LIMIT :batch)";
+
+/// Set the cap of one batch of the live task rows of one activity to `cap`.
+///
+/// The batch is one `BEGIN IMMEDIATE` turn on `conn`, or joins the open
+/// transaction of `conn`. Inside it, the batch reads the stored override
+/// from `store`, the control file. `None` means that `conn` is the control
+/// file. When the shared rule [`live_cap`](activity_rules::live_cap) with
+/// `code_cap` no longer gives `cap`, a newer change replaced it. The batch
+/// then changes nothing and returns `None`. Otherwise it returns the count
+/// of rows that changed, at most
+/// [`CAP_REWRITE_BATCH`](activity_rules::CAP_REWRITE_BATCH).
+///
+/// The turn holds the write lock of `conn` from its start, so no claim or
+/// retry runs between the check and the update. On a tenant file, a change
+/// that commits on the control file after the read does not stop the batch.
+/// The pass of that change then waits for the write lock of the tenant
+/// file, so it runs after this batch and its cap wins.
 ///
 /// # Errors
 ///
-/// [`SqliteError::Sqlite`] when a read or the update fails.
+/// [`SqliteError::Sqlite`] when a read or the update fails, and
+/// [`SqliteError::Corrupt`] for a stored override that does not decode.
+pub fn cap_rewrite_batch(
+    conn: &Connection,
+    store: Option<&Connection>,
+    activity_name: &str,
+    code_cap: u32,
+    cap: u32,
+) -> SqliteResult<Option<u64>> {
+    if !conn.is_autocommit() {
+        return cap_rewrite_batch_in(conn, store, activity_name, code_cap, cap);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let rewritten = cap_rewrite_batch_in(&tx, store, activity_name, code_cap, cap)?;
+    tx.commit()?;
+    Ok(rewritten)
+}
+
+/// The body of [`cap_rewrite_batch`], inside its write transaction.
+fn cap_rewrite_batch_in(
+    conn: &Connection,
+    store: Option<&Connection>,
+    activity_name: &str,
+    code_cap: u32,
+    cap: u32,
+) -> SqliteResult<Option<u64>> {
+    let stored = get_activity_row(store.unwrap_or(conn), activity_name)?;
+    if activity_rules::live_cap(stored.as_ref(), code_cap) != cap {
+        return Ok(None);
+    }
+    let rewritten = conn
+        .prepare_cached(CAP_REWRITE_SQL)?
+        .execute(named_params! {
+            ":cap": cap,
+            ":activity_name": activity_name,
+            ":batch": activity_rules::CAP_REWRITE_BATCH,
+        })?;
+    Ok(Some(u64::try_from(rewritten).unwrap_or(u64::MAX)))
+}
+
+/// Set the stored cap of the live task rows of one activity to `cap`, in
+/// batches, as its Postgres twin does on one shard.
+///
+/// The claim compares the running count of a key to the cap that each row
+/// stores. So the pass sets the cap of each `PENDING` and `RUNNING` row of
+/// the activity. A pending task then waits under `cap`. A retry sets its row
+/// back to `PENDING` with its stored cap, so the pass covers a running row
+/// too. A running task keeps its state and its attempt.
+///
+/// Each batch is one [`cap_rewrite_batch`]. The loop ends at a short batch,
+/// or when a newer change replaced `cap`. One writer holds each row of the
+/// file during a batch, so no row is ever skipped: `unresolved` is always
+/// 0. Call it on the control file and on each tenant file.
+///
+/// # Errors
+///
+/// As [`cap_rewrite_batch`].
 pub fn set_live_activity_caps(
-    _conn: &Connection,
-    _store: Option<&Connection>,
-    _activity_name: &str,
-    _code_cap: u32,
-    _cap: u32,
+    conn: &Connection,
+    store: Option<&Connection>,
+    activity_name: &str,
+    code_cap: u32,
+    cap: u32,
 ) -> SqliteResult<activity_rules::CapRewrite> {
-    Err(SqliteError::Corrupt("the live cap rewrite".to_string()))
+    let mut rewritten = 0_u64;
+    loop {
+        let Some(batch) = cap_rewrite_batch(conn, store, activity_name, code_cap, cap)? else {
+            return Ok(activity_rules::CapRewrite {
+                rewritten,
+                unresolved: 0,
+                superseded: true,
+            });
+        };
+        rewritten += batch;
+        if i64::try_from(batch).unwrap_or(i64::MAX) < activity_rules::CAP_REWRITE_BATCH {
+            return Ok(activity_rules::CapRewrite {
+                rewritten,
+                unresolved: 0,
+                superseded: false,
+            });
+        }
+    }
 }

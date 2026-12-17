@@ -555,7 +555,14 @@ fn claim_in_tx<'a>(
         }
         // Freeze or read the resolved defaults (issue #1068) in this same
         // transaction. See [`freeze_defaults_at_claim`].
-        freeze_defaults_at_claim(&tx, scan.exec_id, &mut task, spec, scan.overrides)?;
+        freeze_defaults_at_claim(
+            &tx,
+            scan.exec_id,
+            &mut task,
+            spec,
+            scan.overrides,
+            scan.activities,
+        )?;
         if frozen_only && task.dispatch.rate_limit_key.is_some() {
             drop(tx);
             return Ok(Claimed::NeedsSync);
@@ -1328,6 +1335,7 @@ fn freeze_defaults_at_claim(
     task: &mut ClaimedTask,
     spec: &ActivitySpec,
     overrides: &autumn_harvest::run_defaults::RunDefaultsCache,
+    activities: &HashMap<String, ActivitySpec>,
 ) -> SqliteResult<()> {
     if task.defaults_frozen {
         return Ok(());
@@ -1335,7 +1343,7 @@ fn freeze_defaults_at_claim(
     // The declared values with the operator override applied. The first
     // claim of a late registration is its schedule, so the override applies
     // here, as at a schedule.
-    let defaults = spec.schedule_defaults(&task.name, overrides);
+    let defaults = spec.schedule_defaults(&task.name, overrides, activities);
     // The command override's cap (stored as `task.max_attempts`) wins over
     // the cap of the resolved default policy.
     task.max_attempts = Some(
@@ -1378,7 +1386,7 @@ fn freeze_defaults_at_claim(
     let dispatch = crate::dispatch::TaskDispatch::resolve(&spec.dispatch, || {
         store::execution_input(conn, exec_id)
     })?
-    .with_budgets_of(&defaults);
+    .with_defaults_of(&defaults);
     if task.schedule_to_start_at.is_none() {
         task.dispatch.schedule_to_start_ms = dispatch.schedule_to_start_ms;
         task.schedule_to_start_at = dispatch.schedule_to_start_ms.map(|ms| {
@@ -4552,7 +4560,15 @@ mod tests {
             .unwrap()
             .expect("a ready task");
         assert!(!task.defaults_frozen, "the seeded task is unfrozen");
-        super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec, &TEST_RUN_DEFAULTS).unwrap();
+        super::freeze_defaults_at_claim(
+            &tx,
+            exec,
+            &mut task,
+            &spec,
+            &TEST_RUN_DEFAULTS,
+            &HashMap::new(),
+        )
+        .unwrap();
         tx.commit().unwrap();
 
         let (state, frozen) = state_and_frozen(&conn, exec);
@@ -4607,7 +4623,15 @@ mod tests {
         let (tx, mut task) = queue::claim_next_ready_task_tx(&mut conn, exec, 0)
             .unwrap()
             .expect("re-claimable after the rolled-back gap");
-        super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec, &TEST_RUN_DEFAULTS).unwrap();
+        super::freeze_defaults_at_claim(
+            &tx,
+            exec,
+            &mut task,
+            &spec,
+            &TEST_RUN_DEFAULTS,
+            &HashMap::new(),
+        )
+        .unwrap();
         tx.commit().unwrap();
         let (state, frozen) = state_and_frozen(&conn, exec);
         assert_eq!(
@@ -4714,9 +4738,15 @@ mod tests {
             let (tx, mut task) = queue::claim_next_ready_task_tx(&mut conn, exec, 0)
                 .unwrap()
                 .expect("a ready task");
-            let err =
-                super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec, &TEST_RUN_DEFAULTS)
-                    .unwrap_err();
+            let err = super::freeze_defaults_at_claim(
+                &tx,
+                exec,
+                &mut task,
+                &spec,
+                &TEST_RUN_DEFAULTS,
+                &HashMap::new(),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, crate::error::SqliteError::Sqlite(_)),
                 "the injected freeze failure surfaces as a Sqlite error, got {err:?}",
@@ -4745,7 +4775,15 @@ mod tests {
         let (tx, mut task) = queue::claim_next_ready_task_tx(&mut conn, exec, 0)
             .unwrap()
             .expect("re-claimable after the rolled-back error path");
-        super::freeze_defaults_at_claim(&tx, exec, &mut task, &spec, &TEST_RUN_DEFAULTS).unwrap();
+        super::freeze_defaults_at_claim(
+            &tx,
+            exec,
+            &mut task,
+            &spec,
+            &TEST_RUN_DEFAULTS,
+            &HashMap::new(),
+        )
+        .unwrap();
         tx.commit().unwrap();
         let (state, frozen) = state_and_frozen(&conn, exec);
         assert_eq!(

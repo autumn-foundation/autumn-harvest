@@ -474,14 +474,31 @@ impl RunDefaultsCache {
     }
 
     /// The effective concurrency cap of one activity.
+    ///
+    /// `declared` is the code cap. An override of the cap wins over it, and
+    /// it applies only over a code cap. An engine activity takes no override.
+    /// An activity whose concurrency key another registered activity shares
+    /// takes no override either, so one key never holds two caps.
+    /// `shares_key` reports that, and it runs only when an override sets a
+    /// cap. Each path that stores a task row on either backend resolves its
+    /// cap here. A poisoned lock returns `declared`.
     #[must_use]
     pub fn effective_activity_cap(
         &self,
-        _activity_name: &str,
+        activity_name: &str,
         declared: Option<u32>,
-        _shares_key: impl FnOnce() -> bool,
+        shares_key: impl FnOnce() -> bool,
     ) -> Option<u32> {
-        declared
+        let declared = declared?;
+        if crate::activity_defaults::is_reserved_activity(activity_name) {
+            return Some(declared);
+        }
+        Some(
+            self.activity(activity_name)
+                .and_then(|fields| fields.max_concurrent)
+                .filter(|_| !shares_key())
+                .unwrap_or(declared),
+        )
     }
 
     /// The override of one activity in the current snapshot, if any.

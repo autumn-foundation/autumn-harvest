@@ -123,7 +123,7 @@ pub(super) fn apply_schedule_activity(
         } else if let Some(spec) = activities.get(name.as_str()) {
             // The resolved defaults: the declared values of the spec, with the
             // operator override applied, as the Postgres worker resolves them.
-            let defaults = spec.schedule_defaults(name, overrides);
+            let defaults = spec.schedule_defaults(name, overrides, activities);
             // The command override (typed path) wins; otherwise the resolved
             // `default_retry_policy` (raw path). Serialize the WHOLE
             // policy so the worker honors backoff timing + `non_retryable_errors`,
@@ -202,7 +202,7 @@ pub(super) fn apply_schedule_activity(
     let declared = activities
         .get(name.as_str())
         .filter(|_| !autumn_harvest::is_reserved_session_activity_name(name))
-        .map(|spec| (spec, spec.schedule_defaults(name, overrides)));
+        .map(|spec| (spec, spec.schedule_defaults(name, overrides, activities)));
     stamp_dispatch(
         conn,
         declared.as_ref(),
@@ -231,7 +231,7 @@ fn stamp_dispatch(
     let mut dispatch = match declared {
         Some((spec, defaults)) => {
             TaskDispatch::resolve(&spec.dispatch, || store::execution_input(conn, exec))?
-                .with_budgets_of(defaults)
+                .with_defaults_of(defaults)
         }
         None => TaskDispatch::default(),
     };

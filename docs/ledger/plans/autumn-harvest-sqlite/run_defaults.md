@@ -76,3 +76,12 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `DELETE FROM harvest_activity_default_overrides WHERE activity_name = ?1` | `harvest_activity_default_overrides`: Search on the primary key |
 | 2 | `INSERT INTO harvest_activity_default_overrides (activity_name, retry_max_attempts, retry_initial_int...` | no table |
+
+## `cap_rewrite_batch_in`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT activity_name, retry_max_attempts, retry_initial_interval_ms, retry_max_interval_ms, start_to...` | `harvest_activity_default_overrides`: Search on the primary key |
+| 2 | `UPDATE harvest_tasks SET concurrency_cap = :cap WHERE task_id IN ( SELECT task_id FROM harvest_tas...` | `harvest_tasks`: Search on the primary key<br>`harvest_tasks`: Full scan of partial index `idx_harvest_tasks_live_queue` |

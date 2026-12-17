@@ -463,8 +463,20 @@ workflow context. The task row takes the other values, and a late
 registration takes them at its first claim. A scheduled activity keeps its
 stored values, and a local activity keeps the values that its event froze.
 Both backends check a change, merge a patch and decode a row with the same
-steps of `autumn_harvest::activity_defaults`. The `max_concurrent` override
-and the routes follow in later changes. Tests: `activity_defaults` in the
+steps of `autumn_harvest::activity_defaults`. Tests: `activity_defaults` in the
 SQLite integration suite, and
 `a_kept_cycle_applies_the_activity_override_to_a_typed_call` in the core
 executor.
+
+**The SQLite runtime applies the `max_concurrent` override.** Each schedule
+stores the effective cap on its task row, and a late registration stores it
+at its first claim. Both backends resolve the cap with
+`RunDefaultsCache::effective_activity_cap`, so an engine activity and an
+activity that shares its key keep the code cap on each. A run that a
+dead-letter replay or redrive puts back schedules its next task under the
+current cap. `run_defaults::set_live_activity_caps` sets the cap of the live
+rows of the activity in batches, and stops when a newer change replaced the
+cap. One writer holds the file, so the pass reports no unresolved row. The
+routes follow in a later change. Tests: `activity_cap_override` in the
+SQLite integration suite, and
+`effective_activity_cap_applies_the_override_only_where_it_can` in the core.

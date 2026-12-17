@@ -1393,8 +1393,21 @@ then override, then code. A typed call resolves its retry policy and its
 `start_to_close` in the workflow context. The schedule resolves the other
 values on the task row. A late registration resolves them at its first
 claim. A scheduled activity keeps its stored values, and a local activity
-keeps the values that its event froze. The `max_concurrent` override does
-not apply here yet, and no route writes an override yet.
+keeps the values that its event froze. No route writes an override yet.
+
+**The `max_concurrent` override.** Each schedule stores the effective cap on
+its task row, from the shared resolver
+`RunDefaultsCache::effective_activity_cap` that the Postgres registry calls
+too. An override applies only over a code cap. An engine activity and an
+activity that shares its concurrency key with another one keep the code cap.
+A run that a dead-letter replay or redrive puts back schedules its next task
+under the current cap. `run_defaults::set_live_activity_caps` sets the cap of
+each `PENDING` and `RUNNING` row of the activity, in batches. A pending task
+then waits under the new cap. A running task runs on, and its retry waits
+under the new cap. Each batch reads the stored override first and stops when
+a newer change replaced the cap. One writer holds the file during a batch, so
+the pass leaves no row unresolved. A tenant file reads the override from the
+control file.
 
 ### Schedules, retention and the append-only guard (issue #2031)
 

@@ -55,3 +55,11 @@ kind = ["write", "read"]
 tables = ["harvest_activity_default_overrides"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"
+
+["cap_rewrite_batch_in"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write", "read"]
+tables = ["harvest_activity_default_overrides", "harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"

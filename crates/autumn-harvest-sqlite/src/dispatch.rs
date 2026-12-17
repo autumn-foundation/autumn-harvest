@@ -59,6 +59,9 @@ pub struct DispatchSpec {
     pub requires: Option<String>,
     /// `#[activity(max_result_bytes = ..)]`.
     pub max_result_bytes: Option<u64>,
+    /// Whether the activity runs locally. A local activity stores no task
+    /// row, so it shares no concurrency key with another activity.
+    pub local: bool,
 }
 
 /// The rate limit of one activity.
@@ -155,6 +158,30 @@ impl DispatchSpec {
             rate_limit,
             requires: info.requires.map(str::to_owned),
             max_result_bytes: info.max_result_bytes,
+            local: info.is_local,
+        })
+    }
+
+    /// Whether another activity of `specs` stores task rows under the
+    /// concurrency key of `self`, the options of `name`.
+    ///
+    /// Code declares one cap for each key. So an operator override of the
+    /// cap of one sharer would give the key two caps, as on Postgres.
+    pub fn shares_key<'a>(
+        &self,
+        name: &str,
+        specs: impl IntoIterator<Item = (&'a str, &'a Self)>,
+    ) -> bool {
+        let Some((key, _)) = self.concurrency.as_ref().filter(|_| !self.local) else {
+            return false;
+        };
+        specs.into_iter().any(|(other_name, other)| {
+            other_name != name
+                && !other.local
+                && other
+                    .concurrency
+                    .as_ref()
+                    .is_some_and(|(other_key, _)| other_key == key)
         })
     }
 
@@ -230,14 +257,15 @@ pub struct TaskDispatch {
 }
 
 impl TaskDispatch {
-    /// These fields with the heartbeat timeout and the start budget of
-    /// `defaults`.
+    /// These fields with the heartbeat timeout, the start budget and the
+    /// concurrency cap of `defaults`.
     ///
     /// `defaults` holds the declared values with the operator override
-    /// applied. So the two budgets of the row follow the override, as on the
-    /// Postgres task row.
+    /// applied. So the two budgets and the cap of the row follow the
+    /// override, as on the Postgres task row. A row with no key takes no
+    /// cap.
     #[must_use]
-    pub fn with_budgets_of(
+    pub fn with_defaults_of(
         self,
         defaults: &autumn_harvest::activity_defaults::ActivityDefaults,
     ) -> Self {
@@ -248,6 +276,9 @@ impl TaskDispatch {
             schedule_to_start_ms: defaults
                 .schedule_to_start
                 .map(duration_to_millis_saturating),
+            concurrency_cap: defaults
+                .max_concurrent
+                .filter(|_| self.concurrency_key.is_some()),
             ..self
         }
     }

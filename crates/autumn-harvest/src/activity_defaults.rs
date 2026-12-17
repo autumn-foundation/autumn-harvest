@@ -571,6 +571,19 @@ pub struct CapRewrite {
 /// use it.
 pub const CAP_REWRITE_BATCH: i64 = 500;
 
+/// The cap that a live cap rewrite sets on the rows of an activity.
+///
+/// It is the cap of the stored override, else `code_cap`. Each batch of a
+/// rewrite reads the stored override and compares this value with its own
+/// target. A different value means that a newer change replaced the
+/// target, so the batch stops. Both backends use this rule.
+#[must_use]
+pub fn live_cap(stored: Option<&ActivityDefaultOverride>, code_cap: u32) -> u32 {
+    stored
+        .and_then(|stored| stored.fields.max_concurrent)
+        .unwrap_or(code_cap)
+}
+
 #[cfg(feature = "db")]
 pub use db::*;
 
