@@ -104,6 +104,7 @@ One page for each source file. See [the Ledger profiles](../README.md).
 - [`autumn-harvest-sqlite/reset`](autumn-harvest-sqlite/reset.md)
 - [`autumn-harvest-sqlite/retention`](autumn-harvest-sqlite/retention.md)
 - [`autumn-harvest-sqlite/retention_archive`](autumn-harvest-sqlite/retention_archive.md)
+- [`autumn-harvest-sqlite/run_defaults`](autumn-harvest-sqlite/run_defaults.md)
 - [`autumn-harvest-sqlite/runtime/activity_ops`](autumn-harvest-sqlite/runtime/activity_ops.md)
 - [`autumn-harvest-sqlite/schedule`](autumn-harvest-sqlite/schedule.md)
 - [`autumn-harvest-sqlite/schedule_backfill`](autumn-harvest-sqlite/schedule_backfill.md)
