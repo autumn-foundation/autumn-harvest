@@ -31,7 +31,7 @@ use super::cancel_seal::{
 use super::commands::{Applied, is_dispatch};
 use super::fork::recorded_fork_refusal;
 use super::outcome::RunState;
-use super::run_rows::retry_plan;
+use super::run_rows::{FailedRun, retry_plan};
 use super::start_tx::SEALED_STATE;
 use super::support::drive_span_meta;
 use super::terminal::{
@@ -650,7 +650,18 @@ impl SqliteRuntime {
                 // `None`, so its stored form is unchanged.
                 let decoded = autumn_harvest::failure::decode_workflow_failure(&error);
                 // The delay counts from the failure, after the body ran.
-                let retry = retry_plan(&config, &decoded, exec, failure_now())?;
+                let failed = FailedRun {
+                    config: &config,
+                    workflow_name: &workflow_name,
+                    exec,
+                };
+                let retry = retry_plan(
+                    &failed,
+                    &decoded,
+                    self.run_defaults(),
+                    self.run_ceilings.max_workflow_attempts,
+                    failure_now(),
+                )?;
                 let failure = CycleFailure {
                     ingest: &ingest,
                     history,

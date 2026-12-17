@@ -640,10 +640,12 @@
 //!   records `harvest.workflow.chain_timeout`, and a run timeout records
 //!   `harvest.workflow.timeout`.
 //!
-//! `SqliteRuntime::set_run_ceilings` sets the two fleet ceilings of
+//! `SqliteRuntime::set_run_ceilings` sets the three fleet ceilings of
 //! `HarvestBuilder`. The execution ceiling caps the run timeout of a start.
 //! The chain ceiling caps a declared chain cap, and it is the default of a
-//! start. A detached child gets no run timeout and no chain cap.
+//! start. A detached child gets no run timeout and no chain cap. The
+//! attempts ceiling caps the retry policy that a start stores, and the
+//! attempts of an override at a failure.
 //!
 //! The parity guard of the runtime lists each refused or ignored field with
 //! its issue. It fails on a field that it does not list. See "The parity

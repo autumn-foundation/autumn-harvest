@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use autumn_harvest::policy::OverlapPolicy;
 use autumn_harvest::schedule_plan::next_fire_after;
 use autumn_harvest::schedule_plan::overlap::ALLOW_ALL_MAX_STARTS_PER_TICK;
+use autumn_harvest::workflow_retry::RetryPolicySource;
 use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::json;
@@ -27,7 +28,7 @@ use super::cancel_seal::{
     CANCELLED_STATE, TERMINATED_STATE, fail_dropped_tasks, seal_with_cancel_event,
 };
 use super::run_rows::RunFields;
-use super::spec::ActivitySpec;
+use super::spec::{ActivitySpec, stored_retry_json};
 use super::start_tx::{FreshRun, SlotStart, start_slot};
 
 /// The reason that a `CancelOther` cleanup gives, as on Postgres.
@@ -273,7 +274,11 @@ impl SqliteRuntime {
     fn slot_config(&self, due: &Due, now: i64) -> SqliteResult<store::RunConfig> {
         let mut config = self.start_config(&due.workflow_name, now)?;
         if let Some(retry) = &due.cfg.retry_policy {
-            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+            config.retry_policy_json = Some(stored_retry_json(
+                retry,
+                RetryPolicySource::Schedule,
+                self.run_ceilings,
+            )?);
         }
         Ok(config)
     }

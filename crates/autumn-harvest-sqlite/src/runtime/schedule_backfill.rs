@@ -2,6 +2,7 @@
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::OverlapPolicy;
+use autumn_harvest::workflow_retry::RetryPolicySource;
 use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -18,6 +19,7 @@ use super::SqliteRuntime;
 use super::admission::{self, AdmissionPolicy, SlotGate};
 use super::checks::check_input_cap;
 use super::run_rows::RunFields;
+use super::spec::stored_retry_json;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 /// The Postgres skip reason of a slot that already has a run.
@@ -92,7 +94,11 @@ impl SqliteRuntime {
             .find(|row| row.workflow_name == workflow_name)
             .ok_or_else(|| SqliteError::ScheduleNotFound(workflow_name.to_string()))?;
         if let Some(retry) = &row.retry_policy {
-            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+            config.retry_policy_json = Some(stored_retry_json(
+                retry,
+                RetryPolicySource::Schedule,
+                self.run_ceilings,
+            )?);
         }
         let dag = row.dag_name.is_some();
         let dispatch = Dispatch {

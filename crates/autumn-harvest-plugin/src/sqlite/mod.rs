@@ -333,7 +333,7 @@ impl StartParts {
             run_ceilings: autumn_harvest_sqlite::RunCeilings {
                 max_workflow_execution_timeout: builder.max_workflow_execution_timeout_config(),
                 max_workflow_chain_timeout: builder.max_workflow_chain_timeout_config(),
-                max_workflow_attempts: None,
+                max_workflow_attempts: builder.max_workflow_attempts_config(),
             },
             worker_config: builder.worker_config().clone(),
             payload_caps: builder.payload_caps_view(),

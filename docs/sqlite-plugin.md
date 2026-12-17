@@ -624,10 +624,11 @@ flowchart LR
   Postgres. `HarvestSqlite::pause_workflow` and `resume_workflow` pause and
   resume a run from app code. See
   [the backend guide](sqlite-backend.md#pause-and-resume-a-run-issue-2938).
-- **Run ceilings.** The plugin passes the `max_workflow_execution_timeout`
-  and `max_workflow_chain_timeout` of its builder to each file, as the
-  Postgres plugin passes them to its worker. `HarvestPlugin` has no setter
-  for them on either backend, so both stay unset. The build refuses a
+- **Run ceilings.** The plugin passes the `max_workflow_execution_timeout`,
+  `max_workflow_chain_timeout` and `max_workflow_attempts` of its builder
+  to each file, as the Postgres plugin passes them to its worker.
+  `HarvestPlugin` has no setter for them on either backend, so all three
+  stay unset. The build refuses a
   workflow duration past the Postgres range, as `try_build` does. A run
   ends `TIMED_OUT` at its chain deadline, as on Postgres.
 
@@ -1013,7 +1014,7 @@ steps. One file is one shard, so each body names shard `0`.
 - `GET /admin/overrides` lists the schedule overrides. The control file
   stores run-default overrides, but this route does not read them yet
   (#2941). Each start applies them, on the control file and on each
-  tenant. The control driver reloads them when they are older than
+  tenant. Each failure applies their retry fields. The control driver reloads them when they are older than
   `RUN_DEFAULTS_TTL`. So a change in the control file reaches each tenant
   within one TTL. This backend has no activity default override. So those lists
   are empty.

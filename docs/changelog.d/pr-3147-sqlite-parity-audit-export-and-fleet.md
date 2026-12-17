@@ -400,3 +400,21 @@ tenant within one TTL. `SqliteRuntime::set_run_defaults`,
 `run_defaults` and `refresh_run_defaults` expose the cache. Tests:
 `run_defaults_apply` and `policy_guard` in the `autumn-harvest-sqlite`
 suite, and `a_control_file_override_reaches_each_tenant_within_one_ttl`.
+
+**Each SQLite failure applies the retry override, and the attempts ceiling
+holds.** A failed run now takes the `max_attempts`, `initial_interval` and
+`max_interval` of the run-default override over its stored policy, as on
+Postgres. So a change reaches the next failure of a run in flight. A retry
+stores the policy of its source, so a clear restores the code value. A
+schedule run marks its own policy with `_harvest_retry_source`, and the
+override does not apply to it. A slot, a manual trigger, a backfill and a
+held schedule start mark it, and a rerun keeps the mark. A row from an
+older file has no mark and reads as a type policy. Before this change,
+SQLite accepted `HarvestBuilder::max_workflow_attempts` and ignored it.
+`RunCeilings::max_workflow_attempts` now caps the policy that each start
+stores and the attempts of an override at a failure. The plugin passes the
+value of its builder. A rerun refuses a stored policy that does not
+decode, with the Postgres text. `rerun_plan::unparseable_retry_policy_refusal`
+holds that text for both backends, and `workflow_retry::clamp_attempts`
+holds the clamp. Tests: `retry_override` in the `autumn-harvest-sqlite`
+suite and `the_run_ceilings_of_the_builder_reach_the_start_parts`.

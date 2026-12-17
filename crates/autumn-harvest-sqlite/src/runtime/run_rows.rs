@@ -1,6 +1,7 @@
 //! Execution rows, successors and workflow retries.
 
 use autumn_harvest::payload_depth::PAYLOAD_TOO_DEEP_ERROR_TYPE;
+use autumn_harvest::run_defaults::RunDefaultsCache;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -214,25 +215,52 @@ pub(super) struct RetryPlan {
     start_at: i64,
 }
 
-/// The retry of a run that failed with `failure`, if its frozen policy allows
-/// one (issue #2029).
+/// The failed run that a retry plan reads: its stored values, its type and
+/// its id.
+pub(super) struct FailedRun<'a> {
+    /// The stored values of the run, with its frozen retry policy.
+    pub(super) config: &'a store::RunConfig,
+    /// The workflow type of the run. Its run-default override applies.
+    pub(super) workflow_name: &'a str,
+    /// The failed run. Its id seeds the jitter.
+    pub(super) exec: ExecutionId,
+}
+
+/// The retry of a run that failed with `failure`, if its policy allows one
+/// (issue #2029).
 ///
-/// The rules are the Postgres ones. A run retries while its attempt is below
-/// `max_attempts`. A `HandlerPanic` never retries. A typed failure retries
-/// unless the policy lists its type. A legacy failure retries unless the
-/// policy lists its message. The backoff uses the policy and a seed from the
-/// failed exec id. This arm sees only an author failure, so non-determinism,
-/// a cap, an unsupported feature and a timeout never retry.
+/// The rules are the Postgres ones. The retry fields of the operator
+/// override apply over the stored policy, unless a schedule chose it. The
+/// fleet `ceiling` clamps the attempts of the override. A stored policy
+/// that does not decode starts no retry. A run retries while its attempt is
+/// below `max_attempts`. A `HandlerPanic` never retries. A typed failure
+/// retries unless the policy lists its type. A legacy failure retries
+/// unless the policy lists its message. The backoff uses the policy and a
+/// seed from the failed exec id. This arm sees only an author failure, so
+/// non-determinism, a cap, an unsupported feature and a timeout never
+/// retry.
 pub(super) fn retry_plan(
-    config: &store::RunConfig,
+    run: &FailedRun<'_>,
     failure: &autumn_harvest::failure::DecodedWorkflowFailure,
-    exec: ExecutionId,
+    overrides: &RunDefaultsCache,
+    ceiling: Option<u32>,
     now: i64,
 ) -> SqliteResult<Option<RetryPlan>> {
+    let FailedRun {
+        config,
+        workflow_name,
+        exec,
+    } = *run;
     let Some(json) = &config.retry_policy_json else {
         return Ok(None);
     };
-    let policy: autumn_harvest::policy::RetryPolicy = serde_json::from_str(json)?;
+    let stored: Value = serde_json::from_str(json)?;
+    let Some((policy, source)) = autumn_harvest::workflow_retry::decode_stored(&stored) else {
+        return Ok(None);
+    };
+    // A retry successor copies the stored policy, never this one. So a clear
+    // of the override restores the code value at the next failure.
+    let policy = overrides.apply_retry(workflow_name, policy, source, ceiling);
     let error_type = failure.error_type.as_deref();
     if config.attempt >= policy.max_attempts
         || error_type == Some(autumn_harvest::failure::ERROR_TYPE_HANDLER_PANIC)

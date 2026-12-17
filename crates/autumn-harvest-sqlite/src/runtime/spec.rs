@@ -8,7 +8,9 @@ use std::sync::Arc;
 use autumn_harvest::ActivityHandlerFn;
 use autumn_harvest::context::ActivityContext;
 use autumn_harvest::llm_ledger::LlmCall;
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::run_defaults::{RunDefaultFields, RunDefaultsCache};
+use autumn_harvest::workflow_retry::{self, RetryPolicySource};
 use jiff::Timestamp;
 use serde_json::Value;
 
@@ -294,12 +296,15 @@ impl WorkflowPolicies {
     }
 }
 
-/// The fleet ceilings of the run timeouts, as `HarvestBuilder` sets them.
+/// The fleet ceilings of the run timeouts and of the retry attempts, as
+/// `HarvestBuilder` sets them.
 ///
 /// `max_workflow_execution_timeout` caps a declared `execution_timeout`. It
 /// is never a default. `max_workflow_chain_timeout` caps a declared
 /// `chain_execution_timeout` of a start, and it is also the chain cap of a
-/// start whose type declares none. The default sets no ceiling.
+/// start whose type declares none. `max_workflow_attempts` caps the
+/// `max_attempts` of the retry policy that a start stores. It also caps the
+/// attempts of an override at each failure. The default sets no ceiling.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunCeilings {
     /// `HarvestBuilder::max_workflow_execution_timeout`.
@@ -308,6 +313,23 @@ pub struct RunCeilings {
     pub max_workflow_chain_timeout: Option<std::time::Duration>,
     /// `HarvestBuilder::max_workflow_attempts`.
     pub max_workflow_attempts: Option<u32>,
+}
+
+/// The stored JSON of the retry policy of a new run, as Postgres stores it.
+///
+/// The fleet ceiling clamps `max_attempts`. A schedule policy carries its
+/// source, so an override does not apply to it at a failure. A type policy
+/// stores the plain JSON, which a file from an older build holds too.
+pub(super) fn stored_retry_json(
+    policy: &RetryPolicy,
+    source: RetryPolicySource,
+    ceilings: RunCeilings,
+) -> SqliteResult<String> {
+    let policy = workflow_retry::clamp_attempts(policy.clone(), ceilings.max_workflow_attempts);
+    Ok(match source {
+        RetryPolicySource::Type => serde_json::to_string(&policy)?,
+        RetryPolicySource::Schedule => workflow_retry::encode_stored(&policy, source).to_string(),
+    })
 }
 
 /// The [`store::RunConfig`] of a fresh run that starts at `now`, from its
@@ -335,7 +357,7 @@ pub fn fresh_run_config(
         .map(duration_to_millis_ceil);
     let retry_policy_json = policy
         .and_then(WorkflowPolicy::retry_policy)
-        .map(serde_json::to_string)
+        .map(|retry| stored_retry_json(retry, RetryPolicySource::Type, ceilings))
         .transpose()?;
     let sla_ms = sla_budget_ms(policy.and_then(WorkflowPolicy::sla), timeout_ms);
     let chain_ms = signed_millis_ceil(autumn_harvest::timeout_rules::effective_chain_timeout(
@@ -368,14 +390,21 @@ pub fn fresh_run_config(
 /// the declared run timeout of its type, with no execution ceiling. The
 /// chain ceiling caps its declared chain cap, but it is no default. A
 /// detached child gets no run timeout and no chain cap, so its SLA has no
-/// timeout to clamp it.
+/// timeout to clamp it. The attempts ceiling clamps the retry policy of a
+/// detached child, as the Postgres detached spawn does.
 pub fn child_run_config(
     policy: Option<&WorkflowPolicy>,
     ceilings: RunCeilings,
     detached: bool,
     now: i64,
 ) -> SqliteResult<store::RunConfig> {
-    let config = fresh_run_config(policy, RunCeilings::default(), now)?;
+    // Only the attempts ceiling applies to the fresh values. The child
+    // rules below decide the timeouts.
+    let attempts_only = RunCeilings {
+        max_workflow_attempts: ceilings.max_workflow_attempts,
+        ..RunCeilings::default()
+    };
+    let config = fresh_run_config(policy, attempts_only, now)?;
     if detached {
         let sla_ms = sla_budget_ms(policy.and_then(WorkflowPolicy::sla), None);
         return Ok(store::RunConfig {

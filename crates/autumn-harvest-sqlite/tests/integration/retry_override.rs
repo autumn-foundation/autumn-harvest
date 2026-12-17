@@ -934,6 +934,8 @@ async fn the_builder_attempts_ceiling_clamps_a_start() {
         f.policy_of(successor),
         Some(encode_stored(&policy(2, 0), RetryPolicySource::Type))
     );
+    f.rt.send_signal(parent, "go", json!(null)).unwrap();
+    f.rt.run_until_blocked(parent).await.unwrap();
     f.assert_replays(parent).await;
     f.assert_replays(from).await;
 }

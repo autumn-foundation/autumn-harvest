@@ -19,6 +19,7 @@
 use autumn_harvest::rerun_plan::{
     DIVERGENCE_SEARCH_ATTRS, RerunOutcome, erased_input_refusal, key_holder_refusal,
     retry_successor_refusal, schedule_seal_refusal, state_refusal,
+    unparseable_retry_policy_refusal,
 };
 use autumn_harvest::types::StartSource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
@@ -33,6 +34,7 @@ use super::SqliteRuntime;
 use super::admission::AdmissionPolicy;
 use super::checks::{capped, check_input_cap};
 use super::run_rows::{ChainMode, RunFields, successor_config};
+use super::spec::{RunCeilings, stored_retry_json};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 /// The caller options of [`SqliteRuntime::rerun`].
@@ -51,6 +53,48 @@ pub struct SqliteRerunRequest {
     /// where Postgres runs its fan-out over the other shards. `None` when the
     /// key is free in the other files, or when no other file exists.
     pub other_files_refusal: Option<String>,
+}
+
+/// The stored retry policy of a rerun of `exec`, from the source `config`.
+///
+/// The rerun keeps the source of the policy. The attempts ceiling of
+/// `ceilings` clamps it, as on a fresh start. A stored policy that does not
+/// decode refuses the rerun, as on Postgres.
+fn rerun_retry_json(
+    config: &store::RunConfig,
+    exec: ExecutionId,
+    ceilings: RunCeilings,
+) -> SqliteResult<Option<String>> {
+    let Some(json) = config.retry_policy_json.as_deref() else {
+        return Ok(None);
+    };
+    let decoded = serde_json::from_str::<Value>(json)
+        .ok()
+        .and_then(|value| autumn_harvest::workflow_retry::decode_stored(&value));
+    let Some((policy, source)) = decoded else {
+        return Err(SqliteError::Rerun(unparseable_retry_policy_refusal(exec)));
+    };
+    stored_retry_json(&policy, source, ceilings).map(Some)
+}
+
+/// The run config of a rerun of `exec` that starts at `now`.
+///
+/// A rerun is a fresh chain origin. It keeps the timeout and the retry
+/// policy of its source, and its deadline counts from now. The fleet
+/// ceilings apply again, as on a Postgres rerun.
+fn rerun_config(
+    conn: &rusqlite::Connection,
+    exec: ExecutionId,
+    now: i64,
+    ceilings: RunCeilings,
+) -> SqliteResult<store::RunConfig> {
+    let config = store::run_config(conn, exec)?;
+    let retry_policy_json = rerun_retry_json(&config, exec, ceilings)?;
+    let rerun = ChainMode::Rerun(ceilings);
+    Ok(store::RunConfig {
+        retry_policy_json,
+        ..successor_config(config, now, None, 1, None, rerun)
+    })
 }
 
 /// The refusal of a source that cannot rerun, in the Postgres order: the
@@ -210,6 +254,7 @@ impl SqliteRuntime {
         if will_seal && let Some(refusal) = schedule_refusal(exec, &source) {
             return Err(SqliteError::Rerun(refusal));
         }
+        let config = rerun_config(&tx, exec, now, self.run_ceilings)?;
         check_input_cap(
             &input,
             admission.map_or_else(
@@ -223,11 +268,6 @@ impl SqliteRuntime {
             .clone()
             .filter(|memo| !autumn_harvest::erase::is_erasure_tombstone(memo));
         let search_attrs = cloned_search_attrs(&source);
-        // A rerun is a fresh chain origin. It keeps the timeout and the retry
-        // policy of its source, and its deadline counts from now. The fleet
-        // ceilings apply again, as on a Postgres rerun.
-        let rerun = ChainMode::Rerun(self.run_ceilings);
-        let config = successor_config(store::run_config(&tx, exec)?, now, None, 1, None, rerun);
         let started = start_in_tx(
             &tx,
             &source.workflow_name,

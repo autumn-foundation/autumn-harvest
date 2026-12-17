@@ -103,6 +103,16 @@ pub fn erased_input_refusal(source_exec_id: ExecutionId) -> String {
     )
 }
 
+/// The refusal of a source whose stored retry policy does not decode, so a
+/// rerun cannot clone it.
+#[must_use]
+pub fn unparseable_retry_policy_refusal(source_exec_id: ExecutionId) -> String {
+    format!(
+        "source execution {source_exec_id} has an unparseable stored \
+         `workflow_retry_policy` value; re-run cannot faithfully clone it"
+    )
+}
+
 /// The refusal of a rerun under the source key while another run `other`
 /// in `other_state` holds that key.
 #[must_use]

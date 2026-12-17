@@ -132,11 +132,13 @@ A complete, runnable version is in
   past `max_workflow_pause_duration` resumes itself. A pause does not move
   the chain deadline.
 - **Run ceilings.** `set_run_ceilings(RunCeilings)` takes the
-  `max_workflow_execution_timeout` and `max_workflow_chain_timeout` of
-  `HarvestBuilder`. The rules follow Postgres. The execution ceiling caps
-  the run timeout of a start. The chain ceiling caps the chain cap of a
-  start and is its default. A detached child gets no run timeout and no
-  chain cap. A drive at or past the chain deadline ends the run
+  `max_workflow_execution_timeout`, `max_workflow_chain_timeout` and
+  `max_workflow_attempts` of `HarvestBuilder`. The rules follow Postgres.
+  The execution ceiling caps the run timeout of a start. The chain ceiling
+  caps the chain cap of a start and is its default. A detached child gets
+  no run timeout and no chain cap. The attempts ceiling caps the retry
+  policy that a start stores, and the attempts of an override at a
+  failure. A drive at or past the chain deadline ends the run
   `TIMED_OUT`, as the Postgres scan does.
 - **Activity and queue pause (issue #2938).** `pause_activity(name, reason,
   actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of

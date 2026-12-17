@@ -8,6 +8,7 @@ use autumn_harvest::debounce::{DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy};
 use autumn_harvest::event_batch::BatchPolicy;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::throttle::{THROTTLE_KEY_MAX_BYTES, ThrottlePolicy};
+use autumn_harvest::workflow_retry::RetryPolicySource;
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -20,7 +21,7 @@ use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
 use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
-use super::super::spec::{RunCeilings, fresh_run_config};
+use super::super::spec::{RunCeilings, fresh_run_config, stored_retry_json};
 use super::super::start::check_options;
 use super::super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
@@ -93,7 +94,11 @@ fn start_held(
     let mut config = fresh_run_config(policy.as_ref(), ceilings, now)?;
     // The retry policy of a schedule wins over the type policy.
     if let Some(retry) = &options.retry_policy {
-        config.retry_policy_json = Some(serde_json::to_string(retry)?);
+        config.retry_policy_json = Some(stored_retry_json(
+            retry,
+            RetryPolicySource::Schedule,
+            ceilings,
+        )?);
     }
     let fields = RunFields {
         memo: options.memo.as_ref(),

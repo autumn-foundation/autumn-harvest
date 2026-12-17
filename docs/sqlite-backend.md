@@ -751,8 +751,8 @@ paused changes nothing and returns `newly_resumed = false`.
 Replay skips both events, so a paused history replays on any backend.
 
 **The run ceilings.** `set_run_ceilings` takes the
-`max_workflow_execution_timeout` and `max_workflow_chain_timeout` of
-`HarvestBuilder`, as the plugin does. The execution ceiling caps the run
+`max_workflow_execution_timeout`, `max_workflow_chain_timeout` and
+`max_workflow_attempts` of `HarvestBuilder`, as the plugin does. The execution ceiling caps the run
 timeout of a start. The chain ceiling caps the chain cap of a start, and it
 is the default when the type declares none. Each run stores its chain
 deadline. A retry and a continue-as-new carry it, across types too. A reset
@@ -761,7 +761,10 @@ applies both ceilings again. An awaited child keeps the run timeout of its
 type, and the chain ceiling caps its chain cap but is no default. A
 detached child gets no run timeout and no chain cap. A pause does not move
 the chain deadline. A deadline past the timestamp range is stored as no
-deadline.
+deadline. The attempts ceiling caps the `max_attempts` of the retry policy
+that each start stores: a start, a schedule run, a rerun, a detached child
+and a cross-type continue-as-new. It also caps the attempts of an override
+at a failure.
 
 **The chain timeout.** A drive at or past the chain deadline ends the run
 `TIMED_OUT` with the error `timeout: WorkflowChain for <name>`. The event is
@@ -1358,6 +1361,18 @@ as on Postgres. It gets every signal of the failed run again. It waits for
 its backoff: before then a drive returns `RunState::WaitingTimer`.
 `successor(failed)` returns it. A panic, a replay divergence, a cap, a
 timeout, a cancel and a non-retryable error never retry.
+
+**The retry override.** A failure applies the retry fields of the
+run-default override over the stored policy, as on Postgres:
+`max_attempts`, `initial_interval` and `max_interval`. So a change reaches
+the next failure of each run of the type, in flight or new. A retry stores
+the policy of its source, never the effective one. So a clear restores the
+code value at the next failure. A schedule policy wins over the override.
+Its stored JSON holds the key `_harvest_retry_source` with the value
+`schedule`, as on Postgres. A slot, a manual trigger, a backfill and a held
+schedule start mark it, and a rerun keeps it. A row with no key is a type
+policy, so an older file needs no change. A rerun refuses a stored policy
+that does not decode, with the Postgres text.
 
 ### Schedules, retention and the append-only guard (issue #2031)
 
@@ -2737,9 +2752,9 @@ implementation does not ship. The silent gaps follow the list.
 
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
-- The management routes that answer `501`: #2941. Each start applies the
-  run-default overrides of the control file, but no route writes one yet:
-  #2941.
+- The management routes that answer `501`: #2941. Each start and each
+  failure applies the run-default overrides of the control file, but no
+  route writes one yet: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.

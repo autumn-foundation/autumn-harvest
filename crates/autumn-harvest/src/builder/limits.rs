@@ -191,6 +191,15 @@ impl HarvestBuilder {
         self
     }
 
+    /// The configured ceiling on workflow retry attempts, or `None` if unset.
+    ///
+    /// Read-only pre-build accessor. A backend that never builds the
+    /// Postgres registry reads it here.
+    #[must_use]
+    pub const fn max_workflow_attempts_config(&self) -> Option<u32> {
+        self.max_workflow_attempts
+    }
+
     /// Set the retention window for request-scoped start idempotency keys
     /// (issue #808).
     ///

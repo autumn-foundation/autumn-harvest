@@ -578,11 +578,9 @@ pub async fn rerun_workflow_execution_with_codecs(
                 Some(v) => {
                     let (policy, source_of_policy) = crate::workflow_retry::decode_stored(v)
                         .ok_or_else(|| {
-                            HarvestError::Config(format!(
-                                "source execution {source_exec_id} has an unparseable stored \
-                                 `workflow_retry_policy` value; re-run cannot faithfully \
-                                 clone it"
-                            ))
+                            HarvestError::Config(
+                                crate::rerun_plan::unparseable_retry_policy_refusal(source_exec_id),
+                            )
                         })?;
                     (Some(policy), source_of_policy)
                 }

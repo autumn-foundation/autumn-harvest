@@ -2,6 +2,7 @@
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
+use autumn_harvest::workflow_retry::RetryPolicySource;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::{ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger};
@@ -12,6 +13,7 @@ use super::SqliteRuntime;
 use super::admission::{self, SlotGate};
 use super::checks::{check_depth, check_input_cap};
 use super::run_rows::RunFields;
+use super::spec::stored_retry_json;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 impl SqliteRuntime {
@@ -309,7 +311,11 @@ impl SqliteRuntime {
         // The retry policy of the schedule wins over the type policy, as on
         // a slot.
         if let Some(retry) = &manual.retry_policy {
-            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+            config.retry_policy_json = Some(stored_retry_json(
+                retry,
+                RetryPolicySource::Schedule,
+                self.run_ceilings,
+            )?);
         }
         // A trigger spends a slot of the run budget before its start. A held
         // trigger keeps the slot, as on Postgres. Otherwise repeated holds
