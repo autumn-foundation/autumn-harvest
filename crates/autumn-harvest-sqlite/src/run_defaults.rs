@@ -56,7 +56,7 @@ struct StoredRow {
 
 impl StoredRow {
     /// The columns that [`Self::read`] reads, in order.
-    const SELECT: &str = "SELECT workflow_name, sla_secs, execution_timeout_secs, \
+    const WORKFLOW_QUERY: &str = "SELECT workflow_name, sla_secs, execution_timeout_secs, \
          chain_execution_timeout_secs, concurrency_limit, quota_max_active_executions, \
          quota_max_history_bytes, quota_max_dead_letters, retry_max_attempts, \
          retry_initial_interval_ms, retry_max_interval_ms, reason, updated_by, \
@@ -125,7 +125,10 @@ fn rule_text(error: HarvestError) -> String {
 /// no table. [`SqliteError::Corrupt`] for a row that does not decode.
 pub fn load_rows(conn: &Connection) -> SqliteResult<Vec<RunDefaultOverride>> {
     let rows = conn
-        .prepare_cached(&format!("{} ORDER BY workflow_name", StoredRow::SELECT))?
+        .prepare_cached(&format!(
+            "{} ORDER BY workflow_name",
+            StoredRow::WORKFLOW_QUERY
+        ))?
         .query_map([], StoredRow::read)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(StoredRow::decode).collect()
@@ -137,11 +140,14 @@ pub fn load_rows(conn: &Connection) -> SqliteResult<Vec<RunDefaultOverride>> {
 ///
 /// As [`load_rows`].
 pub fn get_row(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<RunDefaultOverride>> {
-    conn.prepare_cached(&format!("{} WHERE workflow_name = ?1", StoredRow::SELECT))?
-        .query_row([workflow_name], StoredRow::read)
-        .optional()?
-        .map(StoredRow::decode)
-        .transpose()
+    conn.prepare_cached(&format!(
+        "{} WHERE workflow_name = ?1",
+        StoredRow::WORKFLOW_QUERY
+    ))?
+    .query_row([workflow_name], StoredRow::read)
+    .optional()?
+    .map(StoredRow::decode)
+    .transpose()
 }
 
 /// Apply one change to the override of its type.
@@ -407,7 +413,7 @@ struct StoredActivityRow {
 
 impl StoredActivityRow {
     /// The columns that [`Self::read`] reads, in order.
-    const SELECT: &str = "SELECT activity_name, retry_max_attempts, \
+    const ACTIVITY_QUERY: &str = "SELECT activity_name, retry_max_attempts, \
          retry_initial_interval_ms, retry_max_interval_ms, start_to_close_ms, \
          heartbeat_timeout_ms, schedule_to_start_ms, schedule_to_close_ms, max_concurrent, \
          reason, updated_by, created_at_us, updated_at_us \
@@ -468,7 +474,7 @@ pub fn load_activity_rows(conn: &Connection) -> SqliteResult<Vec<ActivityDefault
     let rows = conn
         .prepare_cached(&format!(
             "{} ORDER BY activity_name",
-            StoredActivityRow::SELECT
+            StoredActivityRow::ACTIVITY_QUERY
         ))?
         .query_map([], StoredActivityRow::read)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -486,7 +492,7 @@ pub fn get_activity_row(
 ) -> SqliteResult<Option<ActivityDefaultOverride>> {
     conn.prepare_cached(&format!(
         "{} WHERE activity_name = ?1",
-        StoredActivityRow::SELECT
+        StoredActivityRow::ACTIVITY_QUERY
     ))?
     .query_row([activity_name], StoredActivityRow::read)
     .optional()?
