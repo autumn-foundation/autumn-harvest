@@ -728,8 +728,8 @@ async fn the_override_list_requires_admin_auth() {
 ///
 /// `GET /admin/quotas` then shows the cache of the app, with source
 /// `cache` and no reason, actor or time. `GET /admin/overrides` names
-/// shard `0` as unavailable. `GET /admin/concurrency` fails, as on
-/// Postgres.
+/// shard `0` as unavailable. `GET /admin/concurrency` answers `503`, as
+/// on Postgres.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_override_read_reports_the_cache() {
     let dir = tempfile::tempdir().unwrap();
@@ -776,7 +776,7 @@ async fn a_failed_override_read_reports_the_cache() {
     assert_eq!(body["overrides"]["unavailable_shards"], json!(1), "{body}");
 
     let (status, body) = get(&client, "/harvest/admin/concurrency").await;
-    assert_eq!(status, 500, "{body}");
+    assert_eq!(status, 503, "{body}");
 }
 
 // ── concurrency_override_integration.rs ──────────────────────────────────────

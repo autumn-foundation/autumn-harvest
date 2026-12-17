@@ -1012,13 +1012,15 @@ steps. One file is one shard, so each body names shard `0`.
   payload. A workflow or activity type that declares a larger cap raises its
   own cap. The runtime offloads no payload by size. So the cap and offload
   fields report the configuration of the builder, not the limits that apply.
-- `GET /admin/overrides` lists the schedule overrides. The control file
-  stores run-default overrides, but this route does not read them yet
-  (#2941). Each start applies them, on the control file and on each
-  tenant. Each failure applies their retry fields. The control driver reloads them when they are older than
+- `GET /admin/overrides` lists the schedule overrides and the run-default
+  overrides, each with its actor, reason and time, as on Postgres. The
+  run-default overrides live in the control file. Each start applies them,
+  on the control file and on each tenant. Each failure applies their retry
+  fields. The control driver reloads them when they are older than
   `RUN_DEFAULTS_TTL`. So a change in the control file reaches each tenant
-  within one TTL. This backend has no activity default override. So those lists
-  are empty.
+  within one TTL. A failed read names shard `0` in `unavailable_shards`,
+  and `GET /admin/config` counts it. This backend has no activity default
+  override. So that list is empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
   `shard_availability`, `writer_lock`, `worker_coverage`,
   `dlq_read_access`, `admin_auth_boundary` and `scanner_liveness`. The
@@ -1436,10 +1438,16 @@ body. Each row carries `shard_id: 0`, and a held start names the queue
 
 - `GET /admin/concurrency` counts the open runs of each key, as a
   supersede counts them. A `defer` holds no task here, so `pending` is 0.
+  Each type reports its code limit, the stored override and the effective
+  limit, as on Postgres. The route reads the stored overrides of the
+  control file. A failed read answers `503`, as on Postgres.
 - `GET /admin/quotas` counts the runs, the history bytes and the dead
   letters that a quota check counts. A key with dead letters and no open
-  run has a row, as on Postgres. This backend stores no quota override. So
-  `override` is `null` and `override_source` is `none`.
+  run has a row, as on Postgres. `limits` holds the effective caps, and
+  `override` names the stored override with its reason, actor and time.
+  `override_source` is `table`. A failed read of the control file shows
+  the cache of the app instead, with `override_source: cache` and no
+  reason, actor or time, as on Postgres.
 - `GET /admin/debounce`, `GET /batches/pending` and `GET
   /admin/start-throttle` list the held starts. The `id` of a debounce or a
   batch is a UUID v5 of its type and key.

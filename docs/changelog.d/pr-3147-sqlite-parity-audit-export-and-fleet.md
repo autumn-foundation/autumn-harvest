@@ -436,3 +436,18 @@ transaction. Tests: `run_defaults_parity` in the SQLite plugin suite,
 `a_failed_success_audit_leaves_no_stored_change` in
 `run_defaults_integration`, the recompute tests in `run_defaults_apply`,
 and the `run_defaults_recompute` tests of the fleet and slot suites.
+
+**The SQLite admin reads report the run-default overrides.** `GET
+/admin/overrides` lists each run-default override of the control file with
+its actor, reason and time, and `GET /admin/config` counts it.
+`GET /admin/quotas` reports the effective caps, names the stored override
+and sets `override_source` to `table`. A failed read shows the cache of
+the app with `override_source: cache`. Before this change, SQLite reported
+`none`, which Postgres never answers. `GET /admin/concurrency` reports the
+code limit, the override and the effective limit of each type. A failed
+read answers `503`, as on Postgres. Both backends build these bodies with
+the same steps of `overrides_api` and `api::quotas`. Shared shape checks in
+`tests/support/wire_contract.rs` pin each body. Tests: `run_defaults_parity`
+and `admin_read_parity` in the SQLite plugin suite, and
+`run_defaults_integration`, `quota_override_integration` and
+`concurrency_override_integration`.

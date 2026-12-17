@@ -21,14 +21,13 @@ pub(super) async fn concurrency_status(
 
     // The stored limit overrides. The read takes the table, not the cache, so this view never shows
     // a stale override.
-    let overrides: std::collections::HashMap<String, u32> = {
+    let overrides = {
         let mut conn = acquire_conn(pool.default_pool()).await?;
-        autumn_harvest::run_defaults::load_run_default_overrides(&mut conn)
-            .await
-            .map_err(map_error)?
-            .into_iter()
-            .filter_map(|o| Some((o.workflow_name, o.fields.concurrency_limit?)))
-            .collect()
+        concurrency_overrides(
+            autumn_harvest::run_defaults::load_run_default_overrides(&mut conn)
+                .await
+                .map_err(map_error)?,
+        )
     };
 
     for (_shard, shard_pool) in pool.iter_shards() {
@@ -105,6 +104,18 @@ pub(super) async fn concurrency_status(
     }
     result.sort_by(|a, b| a.key.cmp(&b.key).then(a.task_type.cmp(&b.task_type)));
     Ok(Json(result))
+}
+
+/// The stored concurrency limit overrides, by workflow name.
+///
+/// Both backends read the overrides of `GET /admin/concurrency` with this
+/// step. A row with no limit override is absent.
+pub fn concurrency_overrides(
+    rows: Vec<autumn_harvest::run_defaults::RunDefaultOverride>,
+) -> std::collections::HashMap<String, u32> {
+    rows.into_iter()
+        .filter_map(|o| Some((o.workflow_name, o.fields.concurrency_limit?)))
+        .collect()
 }
 
 /// The limits to report for one workflow type of an `/admin/concurrency` row.

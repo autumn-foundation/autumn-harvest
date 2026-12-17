@@ -58,9 +58,13 @@ pub(super) async fn list_quotas_handler(
     let (overrides, source) =
         load_quota_overrides(&api_state, &runtime.registry, default_down).await;
 
+    let registry = &runtime.registry;
+    let policy_of = |name: &str| -> Option<::autumn_harvest::quota::QuotaPolicy> {
+        registry.workflows.get(name).and_then(|info| info.quota)
+    };
     Ok(Json(serde_json::json!({
-        "quotas": merge_quota_rows(collected.rows, &runtime.registry, &overrides),
-        "workflow_types": quota_workflow_types(&runtime.registry, &overrides),
+        "quotas": merge_quota_rows(collected.rows, &policy_of, &overrides),
+        "workflow_types": quota_workflow_types(registry.workflows.keys(), &policy_of, &overrides),
         "override_source": source,
         "status": collected.status,
         "unavailable_shards": collected.unavailable_shards,
@@ -88,10 +92,7 @@ async fn load_quota_overrides(
     api_state: &HarvestApiState,
     registry: &HandlerRegistry,
     default_down: bool,
-) -> (
-    std::collections::HashMap<String, QuotaOverrideView>,
-    &'static str,
-) {
+) -> (QuotaOverrides, &'static str) {
     let stored = async {
         if default_down {
             return Err("the default shard is unavailable".to_string());
@@ -105,6 +106,23 @@ async fn load_quota_overrides(
             .map_err(|e| e.to_string())
     }
     .await;
+    quota_overrides_or_cache(stored, || {
+        cached_quota_overrides(registry.workflows.keys(), registry.run_defaults())
+    })
+}
+
+/// The quota overrides of `GET /admin/quotas`, by type.
+pub type QuotaOverrides = std::collections::HashMap<String, QuotaOverrideView>;
+
+/// The quota overrides of the stored rows, or of the cache when the read
+/// failed, with their source.
+///
+/// Both backends choose the source with this step. A read that worked
+/// gives `table`. A failed read logs its reason and gives `cache`.
+pub fn quota_overrides_or_cache(
+    stored: Result<Vec<::autumn_harvest::run_defaults::RunDefaultOverride>, String>,
+    cached: impl FnOnce() -> QuotaOverrides,
+) -> (QuotaOverrides, &'static str) {
     match stored {
         Ok(rows) => {
             let overrides = rows
@@ -127,21 +145,21 @@ async fn load_quota_overrides(
                 reason,
                 "GET /admin/quotas could not read the stored overrides; it shows the cache"
             );
-            (cached_quota_overrides(registry), "cache")
+            (cached(), "cache")
         }
     }
 }
 
-/// The quota overrides in the cache of this process, by registered type. The cache holds no reason,
-/// actor or time.
-fn cached_quota_overrides(
-    registry: &HandlerRegistry,
-) -> std::collections::HashMap<String, QuotaOverrideView> {
-    registry
-        .workflows
-        .keys()
+/// The quota overrides in `cache`, for each type of `names`. The cache
+/// holds no reason, actor or time.
+pub fn cached_quota_overrides<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+    cache: &::autumn_harvest::run_defaults::RunDefaultsCache,
+) -> QuotaOverrides {
+    names
+        .into_iter()
         .filter_map(|name| {
-            let fields = registry.run_defaults().get(name)?;
+            let fields = cache.get(name)?;
             (!fields.quota.is_empty()).then(|| {
                 let view = QuotaOverrideView {
                     limits: fields.quota,
@@ -188,22 +206,23 @@ pub fn quota_limit_fields(
     fields
 }
 
-/// Each registered type with a quota admission cap, by name.
-fn quota_workflow_types(
-    registry: &HandlerRegistry,
-    overrides: &std::collections::HashMap<String, QuotaOverrideView>,
+/// Each type of `names` with a quota admission cap, by name.
+///
+/// `policy_of` gives the registered quota policy of a type.
+pub fn quota_workflow_types<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+    policy_of: &dyn Fn(&str) -> Option<::autumn_harvest::quota::QuotaPolicy>,
+    overrides: &QuotaOverrides,
 ) -> Vec<Value> {
-    let mut names: Vec<&String> = registry
-        .workflows
-        .iter()
-        .filter(|(_, info)| info.quota.is_some_and(|p| p.has_any_cap()))
-        .map(|(name, _)| name)
+    let mut names: Vec<&String> = names
+        .into_iter()
+        .filter(|name| policy_of(name).is_some_and(|p| p.has_any_cap()))
         .collect();
     names.sort();
     names
         .into_iter()
         .map(|name| {
-            let policy = registry.workflows.get(name).and_then(|info| info.quota);
+            let policy = policy_of(name);
             let mut entry = quota_limit_fields(policy, overrides.get(name));
             entry.insert("workflow_name".to_string(), serde_json::json!(name));
             Value::Object(entry)
@@ -217,11 +236,12 @@ fn quota_workflow_types(
 /// The declared `limits` resolve from the CURRENT registered `WorkflowInfo.quota` for
 /// `workflow_name`. They are never persisted with the usage rows. So a policy edited after a key
 /// accrued usage is reported against the live policy, not a stale snapshot. The operator override
-/// then applies, as at admission.
-fn merge_quota_rows(
+/// then applies, as at admission. `policy_of` gives the registered quota
+/// policy of a type.
+pub fn merge_quota_rows(
     rows: Vec<(i32, ::autumn_harvest::quota::QuotaKeyUsage)>,
-    registry: &HandlerRegistry,
-    overrides: &std::collections::HashMap<String, QuotaOverrideView>,
+    policy_of: &dyn Fn(&str) -> Option<::autumn_harvest::quota::QuotaPolicy>,
+    overrides: &QuotaOverrides,
 ) -> Vec<Value> {
     let mut by_key: std::collections::BTreeMap<
         (String, String),
@@ -247,10 +267,7 @@ fn merge_quota_rows(
             let total_history_bytes: i64 = shard_rows.iter().map(|(_, r)| r.history_bytes).sum();
             let total_dead_letters: i64 = shard_rows.iter().map(|(_, r)| r.dead_letters).sum();
 
-            let policy = registry
-                .workflows
-                .get(&workflow_name)
-                .and_then(|info| info.quota);
+            let policy = policy_of(&workflow_name);
 
             let mut entry = serde_json::Map::new();
             entry.insert(

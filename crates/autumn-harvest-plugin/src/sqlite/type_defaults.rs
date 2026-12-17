@@ -110,6 +110,28 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| HarvestError::Database(format!("a store task: {error}")))?
 }
 
+/// Every stored run-default override of the control file, by workflow
+/// name.
+///
+/// The admin reads use it. The overrides live in the control file, as they
+/// live on the default shard of Postgres.
+///
+/// # Errors
+///
+/// A `Database` error when the read fails, and a `Config` error for a row
+/// that does not decode, as on Postgres.
+pub(super) async fn stored_overrides(
+    state: &ApiState,
+) -> Result<Vec<autumn_harvest::run_defaults::RunDefaultOverride>, HarvestError> {
+    let store = state.flags.sqlite_auth_store().ok_or_else(|| {
+        HarvestError::Database("harvest storage pool is not configured".to_owned())
+    })?;
+    blocking(&store, |store| {
+        store.run_default_overrides().map_err(harvest_error)
+    })
+    .await
+}
+
 /// The registered definitions of `workflow_name` in the catalog of
 /// `handle`: the code values, the code policies and whether a DAG has the
 /// name. `None` when the app does not register the name.

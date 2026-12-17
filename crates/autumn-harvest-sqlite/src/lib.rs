@@ -337,7 +337,9 @@
 //! [`tls_policy`]. The control file stores the run-default overrides. See
 //! [`run_defaults`]. Each start applies them, as on Postgres. The control
 //! router of the plugin reads and writes them, and moves the SLA of the runs
-//! in flight with [`run_defaults::recompute_in_flight_sla`].
+//! in flight with [`run_defaults::recompute_in_flight_sla`]. The admin reads
+//! of the plugin list them with
+//! [`SqliteAuthStore::run_default_overrides`].
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!

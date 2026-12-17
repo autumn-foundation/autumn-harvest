@@ -77,6 +77,22 @@ pub struct OverrideCounts {
 }
 
 impl OverridesView {
+    /// Name `shard_id` as unavailable for `reason`, once.
+    ///
+    /// A shard that a read already named keeps its first reason. The list
+    /// stays sorted by shard id.
+    pub fn name_unavailable(&mut self, shard_id: i32, reason: String) {
+        if !self
+            .unavailable_shards
+            .iter()
+            .any(|shard| shard.shard_id == shard_id)
+        {
+            self.unavailable_shards
+                .push(UnavailableShard { shard_id, reason });
+        }
+        self.unavailable_shards.sort_by_key(|shard| shard.shard_id);
+    }
+
     /// The counts of this list.
     #[must_use]
     pub const fn counts(&self) -> OverrideCounts {
@@ -87,6 +103,25 @@ impl OverridesView {
             unavailable_shards: self.unavailable_shards.len(),
         }
     }
+}
+
+/// The run-default list of `GET /admin/overrides`, by workflow name.
+///
+/// Both backends build the list with this step, so the entries cannot
+/// drift.
+#[must_use]
+pub fn run_default_entries(
+    rows: Vec<autumn_harvest::run_defaults::RunDefaultOverride>,
+) -> Vec<RunDefaultOverrideEntry> {
+    let mut entries: Vec<RunDefaultOverrideEntry> = rows
+        .into_iter()
+        .map(|stored| RunDefaultOverrideEntry {
+            workflow_name: stored.workflow_name.clone(),
+            stored: stored.into(),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.workflow_name.cmp(&b.workflow_name));
+    entries
 }
 
 /// Read every override.
@@ -152,17 +187,7 @@ pub async fn collect_overrides(api_state: &HarvestApiState) -> Result<OverridesV
     };
     let mut default_failure = None;
     match loaded.0 {
-        Ok(rows) => {
-            view.run_default_overrides = rows
-                .into_iter()
-                .map(|stored| RunDefaultOverrideEntry {
-                    workflow_name: stored.workflow_name.clone(),
-                    stored: stored.into(),
-                })
-                .collect();
-            view.run_default_overrides
-                .sort_by(|a, b| a.workflow_name.cmp(&b.workflow_name));
-        }
+        Ok(rows) => view.run_default_overrides = run_default_entries(rows),
         Err(reason) => default_failure = Some(reason),
     }
     match loaded.1 {
@@ -181,16 +206,8 @@ pub async fn collect_overrides(api_state: &HarvestApiState) -> Result<OverridesV
             default_failure.get_or_insert(reason);
         }
     }
-    if let Some(reason) = default_failure
-        && !view
-            .unavailable_shards
-            .iter()
-            .any(|shard| shard.shard_id == default_shard)
-    {
-        view.unavailable_shards.push(UnavailableShard {
-            shard_id: default_shard,
-            reason,
-        });
+    if let Some(reason) = default_failure {
+        view.name_unavailable(default_shard, reason);
     }
     view.unavailable_shards.sort_by_key(|shard| shard.shard_id);
     Ok(view)

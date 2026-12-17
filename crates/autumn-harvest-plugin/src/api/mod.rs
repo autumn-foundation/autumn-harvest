@@ -149,7 +149,9 @@ pub(crate) use children::{
 };
 pub use completion_triggers::CreateCompletionTriggerRequest;
 #[cfg(feature = "sqlite")]
-pub(crate) use concurrency::{admin_concurrency_limits, effective_admin_on_conflict};
+pub(crate) use concurrency::{
+    admin_concurrency_limits, concurrency_overrides, effective_admin_on_conflict,
+};
 pub use contract::{
     management_api_request_fields, management_api_response_fields, management_api_routes,
 };
@@ -223,7 +225,9 @@ pub(crate) use queue_pause::{
     resume_released_audit_reason, summarise_pause_provenance, summarise_resume_provenance,
 };
 #[cfg(feature = "sqlite")]
-pub(crate) use quotas::quota_limit_fields;
+pub(crate) use quotas::{
+    cached_quota_overrides, merge_quota_rows, quota_overrides_or_cache, quota_workflow_types,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use rate_limits::{
     PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,

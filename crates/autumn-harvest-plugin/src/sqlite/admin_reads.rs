@@ -6,7 +6,9 @@
 //!   no admin, as on Postgres.
 //! - `GET /admin/config` reports the configuration that the plugin started
 //!   with, and the counts of the stored overrides.
-//! - `GET /admin/overrides` lists each stored schedule override.
+//! - `GET /admin/overrides` lists each stored schedule and run-default
+//!   override. The run-default overrides live in the control file, as they
+//!   live on the default shard of Postgres.
 //! - `GET /admin/preflight` checks the file, the driver and the auth posture.
 //! - `GET /admin/usage` reports the usage of each group in a window.
 //! - `GET /admin/codec/rotation` reports the progress of a codec key
@@ -38,9 +40,9 @@ use serde_json::{Value, json};
 use super::HarvestSqlite;
 use super::api::ApiState;
 use crate::api::{EffectiveConfigResponse, HarvestApiState};
-use crate::overrides_api::{OverridesView, ScheduleOverrideEntry};
+use crate::overrides_api::{OverridesView, ScheduleOverrideEntry, run_default_entries};
 use crate::preflight::{PreflightCheckResult, PreflightReport, PreflightStatus, check};
-use crate::shard_fanout::{ShardObservation, UnavailableShard};
+use crate::shard_fanout::ShardObservation;
 use crate::usage::{UsageParams, UsageResponse, build_usage_response};
 
 /// The one shard of a Harvest file.
@@ -132,8 +134,8 @@ pub(super) fn capture_config(
 /// `GET /admin/config`, as on Postgres.
 ///
 /// The `tls.stored` policy is the row of the control file. A failed read
-/// gives `null`, and a failed override read gives `overrides: null`, as on
-/// Postgres.
+/// gives `null`, as on Postgres. A failed override read counts shard `0`
+/// in `unavailable_shards`.
 async fn config(
     State(state): State<ApiState>,
 ) -> Result<Json<EffectiveConfigResponse>, AutumnError> {
@@ -141,10 +143,7 @@ async fn config(
     let view = handle.catalog().effective_config.clone().ok_or_else(|| {
         AutumnError::service_unavailable_msg("effective configuration not available")
     })?;
-    let overrides = collect_overrides(&handle)
-        .await
-        .ok()
-        .map(|view| view.counts());
+    let overrides = Some(collect_overrides(&state, &handle).await.counts());
     let stored = super::tls_policy::read_stored(&state.flags)
         .await
         .unwrap_or_else(|error| {
@@ -164,47 +163,46 @@ async fn config(
 /// as an empty list.
 async fn overrides(State(state): State<ApiState>) -> Result<Json<OverridesView>, AutumnError> {
     let handle = state.handle()?;
-    let view = match collect_overrides(&handle).await {
-        Ok(view) => view,
-        Err(reason) => OverridesView {
-            schedule_overrides: Vec::new(),
-            run_default_overrides: Vec::new(),
-            activity_default_overrides: Vec::new(),
-            unavailable_shards: vec![UnavailableShard {
-                shard_id: SHARD,
-                reason,
-            }],
-        },
-    };
-    Ok(Json(view))
+    Ok(Json(collect_overrides(&state, &handle).await))
 }
 
-/// Every stored override of the file.
+/// Every stored override of the file of `handle` and of the control file.
 ///
-/// This backend stores schedule overrides only. So the run default and the
-/// activity default lists are always empty.
-async fn collect_overrides(handle: &HarvestSqlite) -> Result<OverridesView, String> {
-    let rows = handle
-        .read(autumn_harvest_sqlite::SqliteReader::schedule_overrides)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut schedule_overrides: Vec<ScheduleOverrideEntry> = rows
-        .into_iter()
-        .map(|row| ScheduleOverrideEntry {
-            shard_ids: vec![SHARD],
-            summary: override_summary(row),
-        })
-        .collect();
-    // Postgres lists by kind, then name.
-    schedule_overrides.sort_by(|a, b| {
-        (&a.summary.kind, &a.summary.name).cmp(&(&b.summary.kind, &b.summary.name))
-    });
-    Ok(OverridesView {
-        schedule_overrides,
+/// The schedule overrides live in the file of the request. The run-default
+/// overrides live in the control file. A failed read of either names shard
+/// `0` as unavailable, and the list keeps the rest, as on Postgres. This
+/// backend stores no activity default override, so that list is empty.
+async fn collect_overrides(state: &ApiState, handle: &HarvestSqlite) -> OverridesView {
+    let mut view = OverridesView {
+        schedule_overrides: Vec::new(),
         run_default_overrides: Vec::new(),
         activity_default_overrides: Vec::new(),
         unavailable_shards: Vec::new(),
-    })
+    };
+    match handle
+        .read(autumn_harvest_sqlite::SqliteReader::schedule_overrides)
+        .await
+    {
+        Ok(rows) => {
+            view.schedule_overrides = rows
+                .into_iter()
+                .map(|row| ScheduleOverrideEntry {
+                    shard_ids: vec![SHARD],
+                    summary: override_summary(row),
+                })
+                .collect();
+            // Postgres lists by kind, then name.
+            view.schedule_overrides.sort_by(|a, b| {
+                (&a.summary.kind, &a.summary.name).cmp(&(&b.summary.kind, &b.summary.name))
+            });
+        }
+        Err(error) => view.name_unavailable(SHARD, error.to_string()),
+    }
+    match super::type_defaults::stored_overrides(state).await {
+        Ok(rows) => view.run_default_overrides = run_default_entries(rows),
+        Err(error) => view.name_unavailable(SHARD, error.to_string()),
+    }
+    view
 }
 
 /// The Postgres summary of one stored override.
