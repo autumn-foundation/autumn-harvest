@@ -911,6 +911,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /admin/version-gates/usage` | admin only. `workflow_name`, `change_id`, `recorded_version`, `state_group`, `shard_id` |
 | `GET /admin/version-gates/retirement-check` | admin only. `change_id`, `min_safe_version`, `workflow_name`, `state_group`, `shard_id` |
 | `GET /admin/workflow-types/reachability` | admin only. `workflow_type` |
+| `GET`, `PATCH /admin/workflow-types/{workflow_name}/run-defaults` | admin only. See [Run defaults](#run-defaults) |
 | `POST /workflows/{id}/replay-diagnosis` | admin only. It writes nothing |
 | `POST /admin/workflows/replay-canary` | admin only. `sample_size`, `workflow_name`, `queue_name`. Each run reads as a run of the `default` queue |
 | `GET /admin/schedules`, `GET /admin/schedules/{id}` | [Schedules](#schedules-and-retention) (#2471) |
@@ -989,7 +990,7 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the activity and run defaults, the completion triggers and deliveries,
+- the activity defaults, the completion triggers and deliveries,
   the diagnosis and the stream routes (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
@@ -1049,6 +1050,32 @@ A SQLite file has one writer and no shard, so three things differ:
 
 The run list hides the canary runs unless `workflow_name` names a probe, and
 `GET /workflows/count` never counts them, as on Postgres.
+
+### Run defaults
+
+`GET` and `PATCH /admin/workflow-types/{workflow_name}/run-defaults` keep
+the Postgres paths, bodies, status codes, refusals and audit rows. Each
+needs harvest admin. Both backends use the same request, view and refusal
+code. The override lives in `harvest_run_default_overrides` of the control
+file, so only the control router serves the routes.
+
+- A change and its success audit row commit in one write transaction. A
+  failed audit insert rolls the change back and answers `500`. The app
+  applies the change to its next start only after the commit.
+- Each refusal adds one failed audit row, as on Postgres: an empty or bad
+  body, an unregistered type, a cap that cannot apply and an invalid value.
+- `recompute_in_flight` moves the SLA deadline of the open runs that have
+  not breached. It keeps the start anchor and clamps to the run timeout,
+  as on Postgres. It runs on the control file, as shard `0`, and on each
+  tenant file, as the routing slot of its tenant. A file that does not
+  open, or that another host owns, is in `unavailable_shards`. A newer
+  change of the SLA stops the recompute and sets `superseded`.
+- In slot mode the recompute moves the runs of the control file only. Each
+  slot is in `unavailable_shards`, because no route fans out over the slots
+  yet.
+- `concurrency_raise` keeps the Postgres shape and condition. A SQLite file
+  stores no cap on a task row. It defers one workflow task at a time and
+  reads the limit at each claim. So the report has no raised task.
 
 ### TLS key exchange policy
 

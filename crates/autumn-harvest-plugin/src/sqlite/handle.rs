@@ -1146,6 +1146,11 @@ pub struct Catalog {
     /// The workflow names of the code schedules (issue #2471). A `PATCH`
     /// of one sets an override. A `PATCH` of another schedule edits it.
     pub code_schedules: std::collections::BTreeSet<String>,
+    /// The run-default cache of every start of this app. The run-defaults
+    /// route writes a committed change through to it.
+    pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
+    /// The fleet ceiling on the workflow `max_attempts` of a new run.
+    pub max_workflow_attempts: Option<u32>,
     /// The configuration that `GET /admin/config` reports.
     pub effective_config:
         Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
@@ -1207,6 +1212,8 @@ impl Catalog {
                 .iter()
                 .map(|schedule| schedule.workflow_name.clone())
                 .collect(),
+            run_defaults: Arc::clone(&registry.run_defaults),
+            max_workflow_attempts: registry.run_ceilings.max_workflow_attempts,
             effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }

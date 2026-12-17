@@ -418,3 +418,21 @@ decode, with the Postgres text. `rerun_plan::unparseable_retry_policy_refusal`
 holds that text for both backends, and `workflow_retry::clamp_attempts`
 holds the clamp. Tests: `retry_override` in the `autumn-harvest-sqlite`
 suite and `the_run_ceilings_of_the_builder_reach_the_start_parts`.
+
+**SQLite serves the run-defaults routes, and a failed audit no longer
+stores a change.** `GET` and `PATCH
+/admin/workflow-types/{workflow_name}/run-defaults` now answer on the
+control router of the SQLite plugin, with the Postgres bodies, refusals
+and audit rows. Both backends use one request, view and refusal module.
+`recompute_in_flight` moves the SLA of the open runs on the control file
+and on each tenant file. A file that does not open is an unavailable
+shard. In slot mode only the control file moves, and each slot is an
+unavailable shard. A SQLite file reads the concurrency limit at each
+claim, so its raise report never has a raised task. Before this change,
+the Postgres route committed the change before its success audit row. A
+failed audit insert then answered `500` while the change stayed stored.
+On both backends the change and its audit row now commit in one
+transaction. Tests: `run_defaults_parity` in the SQLite plugin suite,
+`a_failed_success_audit_leaves_no_stored_change` in
+`run_defaults_integration`, and the recompute tests in
+`run_defaults_apply`.

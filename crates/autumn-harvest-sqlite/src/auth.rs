@@ -728,6 +728,19 @@ impl SqliteAuthStore {
         self.with_reader(crate::tls_policy::read)
     }
 
+    /// The run-default override of `workflow_name`, on the read
+    /// connection. `None` when no operator stored one.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::run_defaults::get_row`].
+    pub fn run_default_override(
+        &self,
+        workflow_name: &str,
+    ) -> SqliteResult<Option<autumn_harvest::run_defaults::RunDefaultOverride>> {
+        self.with_reader(|conn| crate::run_defaults::get_row(conn, workflow_name))
+    }
+
     /// The audit rows that match `filter`, newest first.
     ///
     /// The order is `(occurred_at, id)`, descending. `before` with

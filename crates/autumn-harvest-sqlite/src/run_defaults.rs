@@ -14,13 +14,19 @@
 //! [`refresh_if_stale`] reloads a [`RunDefaultsCache`] when it is older than
 //! [`RUN_DEFAULTS_TTL`]. Each start of a runtime applies the snapshot of its
 //! cache, as the Postgres registry does.
+//!
+//! [`recompute_in_flight_sla`] moves the SLA of the in-flight runs of a type
+//! on one file, as its Postgres twin does on one shard.
 
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::run_default_rules::{
     RunDefaultChange, RunDefaultColumns, RunDefaultRow, check_patch, plan_change,
 };
+use std::time::Duration;
+
 use autumn_harvest::run_defaults::{
-    RUN_DEFAULTS_TTL, Recompute, RunDefaultOverride, RunDefaultsCache,
+    RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, Recompute, RunDefaultOverride, RunDefaultsCache,
+    recompute_sla,
 };
 use jiff::Timestamp;
 use rusqlite::{
@@ -254,19 +260,123 @@ pub fn refresh_if_stale(cache: &RunDefaultsCache, conn: &Connection) -> SqliteRe
     Ok(true)
 }
 
-/// Move the SLA of the in-flight runs of one type to `sla`.
+/// The batch of [`recompute_batch`]. `:sla` is the new SLA in
+/// milliseconds, or `NULL` to remove it.
+///
+/// The target of a run is `:sla`, clamped to the execution timeout of the
+/// run, as at start. Only an open run that has not breached moves. The
+/// `IS NOT` filter skips a run that already holds its target, so a loop of
+/// batches ends. The run keeps its anchor: the new deadline is the old
+/// deadline minus the old SLA, plus the target. A run with no SLA so far
+/// anchors at its start. The hard `deadline_at` never changes. `SQLite`
+/// reads the old row in each `SET` term, so both terms see the old SLA.
+const RECOMPUTE_SQL: &str = "\
+    UPDATE harvest_executions \
+    SET sla_ms = CASE WHEN :sla IS NULL THEN NULL \
+            ELSE MIN(:sla, COALESCE(execution_timeout_ms, :sla)) END, \
+        sla_deadline_at = CASE WHEN :sla IS NULL THEN NULL \
+            ELSE COALESCE(sla_deadline_at - sla_ms, started_at / 1000) \
+                 + MIN(:sla, COALESCE(execution_timeout_ms, :sla)) END \
+    WHERE exec_id IN ( \
+        SELECT exec_id FROM harvest_executions \
+        WHERE workflow_name = :workflow_name \
+          AND state IN ('RUNNING', 'PAUSED') \
+          AND sla_breached = 0 \
+          AND sla_ms IS NOT (CASE WHEN :sla IS NULL THEN NULL \
+              ELSE MIN(:sla, COALESCE(execution_timeout_ms, :sla)) END) \
+        ORDER BY exec_id \
+        LIMIT :batch)";
+
+/// A duration in whole milliseconds, as the run columns store it.
+fn millis(value: Duration) -> i64 {
+    i64::try_from(value.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Move one batch of the in-flight runs of one type to `sla`.
+///
+/// The batch is one `BEGIN IMMEDIATE` turn on `conn`, or joins the open
+/// transaction of `conn`. Inside it, the batch reads the stored override
+/// from `store`, the control file. `None` means that `conn` is the control
+/// file. When the shared rule
+/// [`recompute_sla`](autumn_harvest::run_defaults::recompute_sla) no longer
+/// gives `sla`, a newer change replaced it. The batch then moves nothing
+/// and returns `None`. Otherwise it returns the count of runs that moved, at
+/// most [`RECOMPUTE_BATCH`].
+///
+/// The write lock of the file holds from the start of the turn. So a newer
+/// recompute of the same file runs after this batch, or sees the newer
+/// change and stops, as the type lock does on a Postgres shard.
 ///
 /// # Errors
 ///
-/// [`SqliteError::Unsupported`] until the recompute is built.
+/// [`SqliteError::Sqlite`] when a read or the update fails, and
+/// [`SqliteError::Corrupt`] for a stored override that does not decode.
+pub fn recompute_batch(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code_sla: Option<Duration>,
+    sla: Option<Duration>,
+) -> SqliteResult<Option<u64>> {
+    if !conn.is_autocommit() {
+        return recompute_batch_in(conn, store, workflow_name, code_sla, sla);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let moved = recompute_batch_in(&tx, store, workflow_name, code_sla, sla)?;
+    tx.commit()?;
+    Ok(moved)
+}
+
+/// The body of [`recompute_batch`], inside its write transaction.
+fn recompute_batch_in(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code_sla: Option<Duration>,
+    sla: Option<Duration>,
+) -> SqliteResult<Option<u64>> {
+    let stored = get_row(store.unwrap_or(conn), workflow_name)?;
+    if recompute_sla(stored.as_ref(), code_sla) != sla {
+        return Ok(None);
+    }
+    let moved = conn.prepare_cached(RECOMPUTE_SQL)?.execute(named_params! {
+        ":sla": sla.map(millis),
+        ":workflow_name": workflow_name,
+        ":batch": RECOMPUTE_BATCH,
+    })?;
+    Ok(Some(u64::try_from(moved).unwrap_or(u64::MAX)))
+}
+
+/// Move the SLA of the in-flight runs of one type to `sla`, in batches.
+///
+/// Each batch is one [`recompute_batch`]. The loop ends at a short batch,
+/// or when a newer change replaced `sla`. Call it on the control file and
+/// on each tenant file, as Postgres calls its twin on every shard.
+///
+/// # Errors
+///
+/// As [`recompute_batch`].
 pub fn recompute_in_flight_sla(
-    _conn: &Connection,
-    _store: Option<&Connection>,
-    _workflow_name: &str,
-    _code_sla: Option<std::time::Duration>,
-    _sla: Option<std::time::Duration>,
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code_sla: Option<Duration>,
+    sla: Option<Duration>,
 ) -> SqliteResult<Recompute> {
-    Err(SqliteError::Unsupported(
-        "the in-flight SLA recompute".to_owned(),
-    ))
+    let mut moved = 0_u64;
+    loop {
+        let Some(batch) = recompute_batch(conn, store, workflow_name, code_sla, sla)? else {
+            return Ok(Recompute {
+                moved,
+                superseded: true,
+            });
+        };
+        moved += batch;
+        if i64::try_from(batch).unwrap_or(i64::MAX) < RECOMPUTE_BATCH {
+            return Ok(Recompute {
+                moved,
+                superseded: false,
+            });
+        }
+    }
 }

@@ -1374,6 +1374,15 @@ schedule start mark it, and a rerun keeps it. A row with no key is a type
 policy, so an older file needs no change. A rerun refuses a stored policy
 that does not decode, with the Postgres text.
 
+**The SLA recompute.** `run_defaults::recompute_in_flight_sla` moves the SLA
+of the open runs of a type, as its Postgres twin does on one shard. It moves
+each `RUNNING` or `PAUSED` run that has not breached. It keeps the start
+anchor and clamps the SLA to the run timeout. It works in batches. Each batch
+reads the stored override first and stops when a newer change replaced the
+SLA. A tenant file reads the override from the control file. The concurrency
+limit needs no raise of a waiting start. The file defers one workflow task
+at a time and reads the limit at each claim.
+
 ### Schedules, retention and the append-only guard (issue #2031)
 
 **Schedules.** `upsert_schedule` stores a core `WorkflowSchedule` in
@@ -2752,9 +2761,7 @@ implementation does not ship. The silent gaps follow the list.
 
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
-- The management routes that answer `501`: #2941. Each start and each
-  failure applies the run-default overrides of the control file, but no
-  route writes one yet: #2941.
+- The management routes that answer `501`: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.

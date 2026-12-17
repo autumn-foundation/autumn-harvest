@@ -42,3 +42,12 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `DELETE FROM harvest_run_default_overrides WHERE workflow_name = ?1` | `harvest_run_default_overrides`: Search on the primary key |
 | 2 | `INSERT INTO harvest_run_default_overrides (workflow_name, sla_secs, execution_timeout_secs, chain_...` | no table |
+
+## `recompute_batch_in`
+
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT workflow_name, sla_secs, execution_timeout_secs, chain_execution_timeout_secs, concurrency_...` | `harvest_run_default_overrides`: Search on the primary key |
+| 2 | `UPDATE harvest_executions SET sla_ms = CASE WHEN :sla IS NULL THEN NULL ELSE MIN(:sla, COALESCE(ex...` | `harvest_executions`: Search on the primary key<br>`harvest_executions`: Search on `idx_harvest_executions_type_state`; a temp B-tree sorts the rows |

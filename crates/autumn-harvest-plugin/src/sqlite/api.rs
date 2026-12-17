@@ -121,13 +121,15 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     // The token, audit, audit export and TLS policy routes use the Harvest
     // file of the control Harvest, so no tenant route serves them (issue
     // #2469). The canary probes run on the control file only, so its route
-    // is on the control router too. The
+    // is on the control router too. The run-default overrides live in the
+    // control file, so their routes are on the control router as well. The
     // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.
     let admin = crate::api::auth_admin_routes(state.flags.clone())
         .merge(super::audit_export::routes(&state.flags))
         .merge(super::tls_policy::routes(&state.flags))
         .merge(super::canary::routes(&state))
+        .merge(super::type_defaults::routes(&state))
         .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.

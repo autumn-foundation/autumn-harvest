@@ -53,6 +53,47 @@ impl SqliteRuntime {
         crate::run_defaults::refresh_if_stale(self.run_defaults(), &self.conn)
     }
 
+    /// Move one batch of the in-flight runs of `workflow_name` on this file
+    /// to `sla`.
+    ///
+    /// `control` is the path of the control file, which holds the override.
+    /// `None` means that this file is the control file. Returns the count
+    /// of moved runs, or `None` when a newer change replaced `sla`. See
+    /// [`crate::run_defaults::recompute_batch`].
+    ///
+    /// # Errors
+    ///
+    /// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the control
+    /// file does not open, else as [`crate::run_defaults::recompute_batch`].
+    pub fn recompute_sla_batch(
+        &self,
+        control: Option<&std::path::Path>,
+        workflow_name: &str,
+        code_sla: Option<std::time::Duration>,
+        sla: Option<std::time::Duration>,
+    ) -> SqliteResult<Option<u64>> {
+        let store = match control {
+            Some(path) => {
+                let conn = rusqlite::Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                // The read waits for the writer of the control file to commit.
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                Some(conn)
+            }
+            None => None,
+        };
+        crate::run_defaults::recompute_batch(
+            &self.conn,
+            store.as_ref(),
+            workflow_name,
+            code_sla,
+            sla,
+        )
+    }
+
     /// Reload a cache that this runtime owns, when it is stale.
     ///
     /// A failed reload keeps the last snapshot and logs a warning, as the

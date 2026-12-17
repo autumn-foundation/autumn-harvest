@@ -75,6 +75,7 @@ mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
+mod type_defaults;
 mod ui;
 mod version_reads;
 mod wake;
