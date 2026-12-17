@@ -3057,11 +3057,8 @@ pub async fn delete_workflow_logs(
 
 // ── Durable workflow output streams (issue #1974) ───────────────────────────
 
-/// Offset of the terminal marker that a capped durable stream stores.
-///
-/// The marker sorts after every real chunk, so a reader sees it last. A
-/// reader that resumes after it gets nothing more, which is correct.
-pub const DURABLE_STREAM_TRUNCATION_OFFSET: i64 = i64::MAX;
+/// The durable stream chunk and its marker offset. Both backends share them.
+pub use crate::progress::{DURABLE_STREAM_TRUNCATION_OFFSET, DurableStreamChunk};
 
 /// Rows in one `INSERT` of [`append_stream_chunks`].
 ///
@@ -3069,39 +3066,19 @@ pub const DURABLE_STREAM_TRUNCATION_OFFSET: i64 = i64::MAX;
 /// three, so 1,000 rows stay well below the limit.
 const STREAM_CHUNK_INSERT_BATCH: usize = 1_000;
 
-/// One durable stream chunk to store, from the drained command list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DurableStreamChunk {
-    /// The call ordinal. It orders the chunks and is the dedup key.
-    pub offset: i64,
-    /// The chunk, already size-capped by the context.
-    pub chunk: serde_json::Value,
-}
-
 /// Store a cycle's durable stream chunks (issue #1974).
 ///
 /// The caller runs this in the persist transaction, so the chunks commit
 /// with the cycle or not at all.
 ///
-/// **Keep-first dedup.** A re-driven cycle offers the same offsets again.
-/// The store keeps the stored row, so a reader never sees a chunk change or
-/// repeat. `ON CONFLICT DO NOTHING` on `(workflow_exec_id, stream_offset)`
-/// backs this up.
-///
-/// **Monotonic.** The store admits only offsets above the highest stored
-/// real offset (issue #2083). A reader can hold a cursor above a hole that a
-/// failed call left. A later chunk in that hole is below the cursor, so no
-/// reader would get it. The store drops it.
+/// [`crate::progress::plan_stream_append`] holds the backend-neutral rules:
+/// keep-first dedup, the monotonic offset rule and the cap with its latched
+/// marker. `ON CONFLICT DO NOTHING` on
+/// `(workflow_exec_id, stream_offset)` backs up the keep-first rule.
 ///
 /// **Serialized.** An advisory lock on the run orders overlapping writers,
 /// such as a stale worker after a lease reclaim. The second writer reads the
 /// first writer's rows, so the rule and the cap hold across both.
-///
-/// **Cap.** Once the execution holds `max_chunks` real chunks, the store
-/// drops newer chunks and stores one marker at
-/// [`DURABLE_STREAM_TRUNCATION_OFFSET`]. The marker latches: a later batch
-/// adds nothing, also when a later worker has a larger cap. No stored chunk
-/// then follows a dropped one.
 ///
 /// **Atomic.** All statements run in one transaction, or in a savepoint
 /// inside the caller's transaction. A failed batch leaves no earlier batch
@@ -3191,12 +3168,8 @@ async fn append_stream_chunks_in_tx(
         return Ok(0);
     }
 
-    // Admit by the real row count, so the cap holds for any stored offsets.
-    // A failed serialization leaves an offset unused, so stored offsets can
-    // have holes. A reader can hold a cursor above a hole, so a hole never
-    // fills: only offsets above the highest stored real offset are new. This
-    // also drops a re-driven offset, which is already stored. Only new
-    // offsets use the budget. The marker is not a real offset.
+    // The planner holds the append rules. The marker is not a real offset,
+    // so the bounds read leaves it out.
     let (lowest, highest): (Option<i64>, Option<i64>) = dsl::harvest_stream_chunks
         .filter(dsl::workflow_exec_id.eq(exec_id.as_uuid()))
         .filter(dsl::stream_offset.lt(DURABLE_STREAM_TRUNCATION_OFFSET))
@@ -3207,23 +3180,21 @@ async fn append_stream_chunks_in_tx(
         .get_result(conn)
         .await
         .map_err(crate::error::database_error)?;
-    let mut new_chunks: Vec<&DurableStreamChunk> = chunks
-        .iter()
-        .filter(|c| highest.is_none_or(|h| c.offset > h))
-        .collect();
-    new_chunks.sort_by_key(|c| c.offset);
-    new_chunks.dedup_by_key(|c| c.offset);
-    let admit = admitted_count(
-        conn,
-        exec_id,
-        max_chunks,
-        (lowest, highest),
-        new_chunks.len(),
-    )
-    .await?;
+    let stored = crate::progress::StoredStreamChunks {
+        lowest,
+        highest,
+        truncated,
+    };
+    let plan = match crate::progress::plan_stream_append(&stored, chunks, max_chunks) {
+        crate::progress::StreamAppend::Ready(plan) => plan,
+        crate::progress::StreamAppend::NeedsCount => {
+            let count = stream_chunk_count(conn, exec_id).await?;
+            crate::progress::plan_stream_append_counted(&stored, count, chunks, max_chunks)
+        }
+    };
 
     let mut inserted = 0usize;
-    for batch in new_chunks[..admit].chunks(STREAM_CHUNK_INSERT_BATCH) {
+    for batch in plan.insert.chunks(STREAM_CHUNK_INSERT_BATCH) {
         let rows: Vec<crate::models::NewHarvestStreamChunk<'_>> = batch
             .iter()
             .map(|c| crate::models::NewHarvestStreamChunk {
@@ -3241,13 +3212,7 @@ async fn append_stream_chunks_in_tx(
             .map_err(crate::error::database_error)?;
     }
 
-    // Gate the marker on new chunks that did not fit. A re-drive offers only
-    // stored offsets, so it drops nothing and writes no marker.
-    if admit < new_chunks.len() {
-        let marker = serde_json::json!({
-            "_harvest_stream_truncated": true,
-            "max_chunks": max_chunks,
-        });
+    if let Some(marker) = plan.marker {
         diesel::insert_into(dsl::harvest_stream_chunks)
             .values(crate::models::NewHarvestStreamChunk {
                 workflow_exec_id: exec_id.as_uuid(),
@@ -3264,40 +3229,24 @@ async fn append_stream_chunks_in_tx(
     Ok(inserted)
 }
 
-/// How many of `new` new chunks the cap admits for a run (issue #2083).
+/// The count of stored chunks of a run, for the cap (issue #2083).
 ///
-/// `bounds` holds the lowest and highest stored real offsets. The stored
-/// offsets are distinct and lie in that span. The marker is absent, since its
-/// presence returned earlier. So the stored row count cannot exceed the span.
-/// Suppose the span plus the new chunks fits the cap. Then the room is at least
-/// the new chunks, whatever the count is. So the count read would change
-/// nothing. That read touches every stored chunk of the run. A long stream
-/// therefore skips it until the span nears the cap.
-async fn admitted_count(
+/// The caller holds the run's advisory lock and found no marker, so every
+/// counted row is a real chunk. The read touches every stored chunk of the
+/// run, so the planner asks for it only near the cap.
+async fn stream_chunk_count(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
-    max_chunks: u32,
-    bounds: (Option<i64>, Option<i64>),
-    new: usize,
-) -> HarvestResult<usize> {
+) -> HarvestResult<u64> {
     use crate::schema::harvest_stream_chunks::dsl;
 
-    let span = match bounds {
-        (Some(low), Some(high)) => i128::from(high) - i128::from(low) + 1,
-        _ => 0,
-    };
-    let new_wide = i128::try_from(new).unwrap_or(i128::MAX);
-    if span.saturating_add(new_wide) <= i128::from(max_chunks) {
-        return Ok(new);
-    }
     let stored: i64 = dsl::harvest_stream_chunks
         .filter(dsl::workflow_exec_id.eq(exec_id.as_uuid()))
         .count()
         .get_result(conn)
         .await
         .map_err(crate::error::database_error)?;
-    let remaining = i64::from(max_chunks).saturating_sub(stored).max(0);
-    Ok(usize::try_from(remaining).unwrap_or(usize::MAX).min(new))
+    Ok(u64::try_from(stored).unwrap_or(0))
 }
 
 /// Load up to `limit` durable stream chunks above `after`, in offset order.

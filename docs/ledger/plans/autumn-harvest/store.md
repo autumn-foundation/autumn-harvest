@@ -27,14 +27,6 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
 | 2 | `SELECT max("harvest_events"."event_id") FROM "harvest_events" WHERE ("harvest_events"."workflow_e...` | `harvest_events`: Index Only Scan on `idx_harvest_events_exec` |
 
-## `admitted_count`
-
-Statements: 1. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT COUNT(*) FROM "harvest_stream_chunks" WHERE ("harvest_stream_chunks"."workflow_exec_id" = $1)` | `harvest_stream_chunks`: Bitmap Heap Scan on `harvest_stream_chunks_exec_offset` |
-
 ## `append_new_execution_started_events_batch`
 
 Statements: 10. Tables with no usable index: none.
@@ -411,6 +403,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_events"."id" FROM "harvest_events" WHERE (("harvest_events"."workflow_exec_id" = ...` | `harvest_events`: Index Scan on `idx_harvest_events_exec` |
+
+## `stream_chunk_count`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT COUNT(*) FROM "harvest_stream_chunks" WHERE ("harvest_stream_chunks"."workflow_exec_id" = $1)` | `harvest_stream_chunks`: Bitmap Heap Scan on `harvest_stream_chunks_exec_offset` |
 
 ## `sum_history_bytes_between`
 

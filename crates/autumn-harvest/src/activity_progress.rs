@@ -22,6 +22,9 @@
 //! tokens costs one transaction. It takes a pool connection when a chunk
 //! comes and gives it back when its queue is empty. When it cannot get a
 //! connection, the chunks that wait drop. The next chunk tries again.
+//!
+//! A workflow chunk has its own sink, [`WorkflowProgressSink`], for a backend
+//! with no `NOTIFY`.
 
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +76,19 @@ impl ActivityProgress {
 pub trait ActivityProgressSink: Send + Sync {
     /// Send one chunk, or drop it.
     fn publish(&self, progress: ActivityProgress);
+}
+
+/// Where the live chunks of a workflow go, on a backend with no `NOTIFY`.
+///
+/// Postgres sends each workflow chunk with `pg_notify` in the persist
+/// transaction, so it needs no sink. A backend with no `NOTIFY` hands each
+/// chunk of a committed cycle to this sink. The cycle cap of
+/// [`crate::progress::collect_progress_chunks`] applies first.
+///
+/// A sink must not block. It drops a chunk that it cannot send.
+pub trait WorkflowProgressSink: Send + Sync {
+    /// Send one workflow chunk of a committed cycle, or drop it.
+    fn publish_workflow(&self, execution_id: ExecutionId, seq: u64, chunk: serde_json::Value);
 }
 
 /// A sink that keeps every chunk, for tests.

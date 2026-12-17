@@ -6,6 +6,69 @@
 
 use serde_json::Value;
 
+use crate::context::WorkflowCommand;
+
+/// Payload of one live progress chunk on the progress channel of a run
+/// (issue #791).
+///
+/// On Postgres this is the wire envelope of the `NOTIFY` payload. The whole
+/// envelope must fit within the 8000-byte `NOTIFY` limit. The context caps
+/// the `chunk` (see
+/// [`PROGRESS_CHUNK_MAX_BYTES`](crate::context::PROGRESS_CHUNK_MAX_BYTES)) to
+/// leave headroom for the envelope.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProgressNotifyPayload {
+    /// Monotonic, epoch-prefixed sequence number (strictly increasing over the
+    /// execution's lifetime, so a reconnecting subscriber can detect gaps).
+    pub seq: u64,
+    /// The published chunk (JSON; possibly a truncation marker if the original
+    /// exceeded the size cap).
+    pub chunk: Value,
+    /// True for a chunk from an activity (issue #2268). Its `seq` is the index
+    /// of the chunk in its attempt, not the workflow `seq` above. The stream
+    /// route sends it as an `activity` frame with no `id:`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub activity: bool,
+}
+
+/// Per-decision-cycle ceiling on the `ctx.publish_progress` chunks that the
+/// worker forwards (issue #791).
+///
+/// On Postgres each chunk is one serial `SELECT pg_notify(...)` in the persist
+/// transaction. This bounds the round-trips of a pathological publish loop,
+/// and its burst into the shared Postgres async NOTIFY queue. Excess chunks
+/// in a single cycle are dropped best-effort (progress is disposable).
+pub const PROGRESS_MAX_CHUNKS_PER_CYCLE: usize = 10_000;
+
+/// The live progress chunks of one decision cycle, within the cycle cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleProgressChunks<'a> {
+    /// The `(seq, chunk)` pairs to send, in emission order.
+    pub send: Vec<(u64, &'a Value)>,
+    /// The chunks over [`PROGRESS_MAX_CHUNKS_PER_CYCLE`] that drop.
+    pub dropped: usize,
+}
+
+/// Collect the live progress chunks of one cycle, in emission order.
+///
+/// The first [`PROGRESS_MAX_CHUNKS_PER_CYCLE`] chunks are sent. The caller
+/// logs the dropped count once, not once per chunk.
+#[must_use]
+pub fn collect_progress_chunks(commands: &[WorkflowCommand]) -> CycleProgressChunks<'_> {
+    let mut send = Vec::new();
+    let mut dropped = 0usize;
+    for cmd in commands {
+        if let WorkflowCommand::PublishProgress { seq, chunk } = cmd {
+            if send.len() >= PROGRESS_MAX_CHUNKS_PER_CYCLE {
+                dropped += 1;
+            } else {
+                send.push((*seq, chunk));
+            }
+        }
+    }
+    CycleProgressChunks { send, dropped }
+}
+
 /// Offset of the terminal marker that a capped durable stream stores.
 ///
 /// The marker sorts after every real chunk, so a reader sees it last. A
@@ -19,6 +82,37 @@ pub struct DurableStreamChunk {
     pub offset: i64,
     /// The chunk, already size-capped by the context.
     pub chunk: Value,
+}
+
+/// Collect this cycle's durable stream chunks, in emission order (issue #1974).
+///
+/// Pure. The offset is a `u64` call ordinal and the column is an `i64`. The
+/// cast clamps below [`DURABLE_STREAM_TRUNCATION_OFFSET`], so a real chunk can
+/// never take the marker slot.
+#[must_use]
+pub fn collect_durable_stream_chunks(commands: &[WorkflowCommand]) -> Vec<DurableStreamChunk> {
+    commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            WorkflowCommand::PublishDurableProgress { offset, chunk } => Some(DurableStreamChunk {
+                offset: i64::try_from(*offset)
+                    .unwrap_or(i64::MAX)
+                    .min(DURABLE_STREAM_TRUNCATION_OFFSET - 1),
+                chunk: chunk.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The chunk that a capped durable stream stores at
+/// [`DURABLE_STREAM_TRUNCATION_OFFSET`].
+#[must_use]
+pub fn durable_stream_truncation_marker(max_chunks: u32) -> Value {
+    serde_json::json!({
+        "_harvest_stream_truncated": true,
+        "max_chunks": max_chunks,
+    })
 }
 
 /// What a store holds for the durable stream of one run.
@@ -51,33 +145,112 @@ pub enum StreamAppend<'a> {
     NeedsCount,
 }
 
-/// Plan an append from the stored bounds alone.
+/// Plan an append of durable stream chunks from the stored bounds alone
+/// (issues #1974 and #2083).
+///
+/// **Keep-first dedup.** A re-driven cycle offers the same offsets again.
+/// The plan never offers a stored offset, so a reader never sees a chunk
+/// change or repeat. The store backs this up with a conflict-free insert.
+///
+/// **Monotonic.** The plan admits only offsets above the highest stored real
+/// offset. A reader can hold a cursor above a hole that a failed call left.
+/// A later chunk in that hole is below the cursor, so no reader would get it.
+/// The plan drops it.
+///
+/// **Cap.** Once the run holds `max_chunks` real chunks, the plan drops newer
+/// chunks and adds one marker. The marker latches: a later batch adds
+/// nothing, also when a later worker has a larger cap. No stored chunk then
+/// follows a dropped one.
+///
+/// The count read touches every stored chunk of a run. So the plan asks for
+/// it only when the span of the stored offsets cannot decide the cap. See
+/// [`plan_stream_append_counted`].
 #[must_use]
-#[allow(clippy::missing_const_for_fn, reason = "a stub")]
 pub fn plan_stream_append<'a>(
-    _stored: &StoredStreamChunks,
-    _chunks: &'a [DurableStreamChunk],
-    _max_chunks: u32,
+    stored: &StoredStreamChunks,
+    chunks: &'a [DurableStreamChunk],
+    max_chunks: u32,
 ) -> StreamAppend<'a> {
-    StreamAppend::Ready(StreamAppendPlan {
+    plan(stored, None, chunks, max_chunks).map_or(StreamAppend::NeedsCount, StreamAppend::Ready)
+}
+
+/// Plan an append with `count`, the number of stored real rows.
+///
+/// [`plan_stream_append`] gives the same plan whenever it needs no count.
+#[must_use]
+pub fn plan_stream_append_counted<'a>(
+    stored: &StoredStreamChunks,
+    count: u64,
+    chunks: &'a [DurableStreamChunk],
+    max_chunks: u32,
+) -> StreamAppendPlan<'a> {
+    plan(stored, Some(count), chunks, max_chunks).unwrap_or_else(|| StreamAppendPlan {
         insert: Vec::new(),
         marker: None,
     })
 }
 
-/// Plan an append with the count of stored real rows.
-#[must_use]
-#[allow(clippy::missing_const_for_fn, reason = "a stub")]
-pub fn plan_stream_append_counted<'a>(
-    _stored: &StoredStreamChunks,
-    _count: u64,
-    _chunks: &'a [DurableStreamChunk],
-    _max_chunks: u32,
-) -> StreamAppendPlan<'a> {
-    StreamAppendPlan {
-        insert: Vec::new(),
-        marker: None,
+/// The append plan. `None` when the count is absent and the span cannot
+/// decide the cap.
+fn plan<'a>(
+    stored: &StoredStreamChunks,
+    count: Option<u64>,
+    chunks: &'a [DurableStreamChunk],
+    max_chunks: u32,
+) -> Option<StreamAppendPlan<'a>> {
+    if stored.truncated {
+        return Some(StreamAppendPlan {
+            insert: Vec::new(),
+            marker: None,
+        });
     }
+    // Admit by the real row count, so the cap holds for any stored offsets.
+    // Only offsets above the highest stored real offset are new. This also
+    // drops a re-driven offset, which is already stored. Only new offsets use
+    // the budget.
+    let mut new_chunks: Vec<&DurableStreamChunk> = chunks
+        .iter()
+        .filter(|c| stored.highest.is_none_or(|h| c.offset > h))
+        .collect();
+    new_chunks.sort_by_key(|c| c.offset);
+    new_chunks.dedup_by_key(|c| c.offset);
+    let admit = admitted_count(stored, count, max_chunks, new_chunks.len())?;
+    // Gate the marker on new chunks that did not fit. A re-drive offers only
+    // stored offsets, so it drops nothing and writes no marker.
+    let marker = (admit < new_chunks.len()).then(|| durable_stream_truncation_marker(max_chunks));
+    new_chunks.truncate(admit);
+    Some(StreamAppendPlan {
+        insert: new_chunks,
+        marker,
+    })
+}
+
+/// How many of `new` new chunks the cap admits for a run (issue #2083).
+///
+/// The stored offsets are distinct and lie in the span of the lowest and
+/// highest stored real offsets. The marker is absent, since its presence
+/// returned earlier. So the stored row count cannot exceed the span. Suppose
+/// the span plus the new chunks fits the cap. Then the room is at least the
+/// new chunks, whatever the count is. So the count would change nothing. A
+/// long stream therefore needs no count until the span nears the cap.
+///
+/// Returns `None` when the span cannot decide and `count` is absent.
+fn admitted_count(
+    stored: &StoredStreamChunks,
+    count: Option<u64>,
+    max_chunks: u32,
+    new: usize,
+) -> Option<usize> {
+    let span = match (stored.lowest, stored.highest) {
+        (Some(low), Some(high)) => i128::from(high) - i128::from(low) + 1,
+        _ => 0,
+    };
+    let new_wide = i128::try_from(new).unwrap_or(i128::MAX);
+    if span.saturating_add(new_wide) <= i128::from(max_chunks) {
+        return Some(new);
+    }
+    let remaining = u64::from(max_chunks).saturating_sub(count?);
+    Some(usize::try_from(remaining).unwrap_or(usize::MAX).min(new))
 }
 
 #[cfg(test)]
@@ -332,6 +505,70 @@ mod tests {
             plan.marker,
             Some(json!({"_harvest_stream_truncated": true, "max_chunks": 10}))
         );
+    }
+
+    #[test]
+    fn the_durable_chunks_of_a_cycle_keep_their_order_and_clamp_below_the_marker() {
+        let commands = [
+            WorkflowCommand::PublishDurableProgress {
+                offset: 1,
+                chunk: json!("b"),
+            },
+            WorkflowCommand::PublishProgress {
+                seq: 9,
+                chunk: json!("live"),
+            },
+            WorkflowCommand::PublishDurableProgress {
+                offset: u64::MAX,
+                chunk: json!("far"),
+            },
+        ];
+        assert_eq!(
+            collect_durable_stream_chunks(&commands),
+            vec![
+                chunk(1, json!("b")),
+                chunk(DURABLE_STREAM_TRUNCATION_OFFSET - 1, json!("far")),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_live_chunks_of_a_cycle_stop_at_the_cycle_cap() {
+        let over = PROGRESS_MAX_CHUNKS_PER_CYCLE + 3;
+        let commands: Vec<WorkflowCommand> = (0..over)
+            .map(|i| WorkflowCommand::PublishProgress {
+                seq: u64::try_from(i).expect("seq"),
+                chunk: json!(i),
+            })
+            .chain(std::iter::once(WorkflowCommand::PublishDurableProgress {
+                offset: 0,
+                chunk: json!("stored"),
+            }))
+            .collect();
+        let collected = collect_progress_chunks(&commands);
+        assert_eq!(collected.send.len(), PROGRESS_MAX_CHUNKS_PER_CYCLE);
+        assert_eq!(collected.dropped, 3);
+        assert_eq!(collected.send[0], (0, &json!(0)));
+        assert_eq!(
+            collected.send.last().map(|(seq, _)| *seq),
+            Some(u64::try_from(PROGRESS_MAX_CHUNKS_PER_CYCLE - 1).expect("seq"))
+        );
+    }
+
+    #[test]
+    fn an_activity_flag_is_left_off_the_wire_when_false() {
+        let workflow = ProgressNotifyPayload {
+            seq: 7,
+            chunk: json!({"step": 1}),
+            activity: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&workflow).expect("json"),
+            json!({"seq": 7, "chunk": {"step": 1}})
+        );
+        let back: ProgressNotifyPayload =
+            serde_json::from_value(json!({"seq": 7, "chunk": {"step": 1}})).expect("parse");
+        assert_eq!(back, workflow);
     }
 
     #[test]
