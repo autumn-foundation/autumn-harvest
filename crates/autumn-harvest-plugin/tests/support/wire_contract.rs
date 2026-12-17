@@ -1538,7 +1538,18 @@ pub fn overrides_view_shape(body: &Value) {
     let mut sorted = names.clone();
     sorted.sort_unstable();
     assert_eq!(names, sorted, "the list is by workflow name: {body}");
-    assert!(body["activity_default_overrides"].is_array(), "{body}");
+    let names: Vec<&str> = body["activity_default_overrides"]
+        .as_array()
+        .expect("activity_default_overrides is an array")
+        .iter()
+        .map(|entry| {
+            stored_activity_default_shape(entry, &["activity_name"]);
+            entry["activity_name"].as_str().expect("an activity name")
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "the list is by activity name: {body}");
     unavailable_shards_shape(&body["unavailable_shards"]);
 }
 
@@ -1693,5 +1704,106 @@ pub fn concurrency_shape(body: &Value) {
                 has_exactly(entry, &["workflow_name", "on_conflict"]);
             }
         }
+    }
+}
+
+// ── GET and PATCH /admin/activity-types/{activity_name}/defaults ─────────────
+
+/// The eight activity default fields. Each one is a number or `null`.
+const ACTIVITY_DEFAULT_FIELDS: &[&str] = &[
+    "retry_max_attempts",
+    "retry_initial_interval_ms",
+    "retry_max_interval_ms",
+    "start_to_close_ms",
+    "heartbeat_timeout_ms",
+    "schedule_to_start_ms",
+    "schedule_to_close_ms",
+    "max_concurrent",
+];
+
+/// One set of activity default fields, as `code` and `effective` hold them.
+fn activity_default_fields_shape(fields: &Value) {
+    has_exactly(fields, ACTIVITY_DEFAULT_FIELDS);
+    for field in ACTIVITY_DEFAULT_FIELDS {
+        let value = &fields[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {fields}");
+    }
+}
+
+/// One stored activity default override: the eight fields, the reason, the
+/// actor and the time of the last change.
+fn stored_activity_default_shape(stored: &Value, extra: &[&str]) {
+    let mut fields: Vec<&str> = ACTIVITY_DEFAULT_FIELDS.to_vec();
+    fields.extend(["reason", "updated_by", "updated_at"]);
+    fields.extend(extra);
+    has_exactly(stored, &fields);
+    for field in ACTIVITY_DEFAULT_FIELDS {
+        let value = &stored[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {stored}");
+    }
+    assert!(
+        stored["reason"].is_null() || stored["reason"].is_string(),
+        "{stored}"
+    );
+    assert!(stored["updated_by"].is_string(), "{stored}");
+    assert!(stored["updated_at"].is_string(), "{stored}");
+}
+
+/// The fields that a `GET` and a `PATCH` of the activity defaults share.
+fn activity_defaults_body_shape(body: &Value, activity_name: &str) {
+    assert_eq!(body["activity_name"], activity_name, "{body}");
+    assert!(body["local"].is_boolean(), "{body}");
+    activity_default_fields_shape(&body["code"]);
+    activity_default_fields_shape(&body["effective"]);
+    let stored = &body["override"];
+    if !stored.is_null() {
+        stored_activity_default_shape(stored, &[]);
+    }
+}
+
+/// `GET /admin/activity-types/{activity_name}/defaults`: the code values,
+/// the stored override or `null`, and the effective values. A `GET` carries
+/// no cap rewrite.
+pub fn activity_defaults_view_shape(body: &Value, activity_name: &str) {
+    has_exactly(
+        body,
+        &["activity_name", "local", "code", "override", "effective"],
+    );
+    activity_defaults_body_shape(body, activity_name);
+}
+
+/// `PATCH /admin/activity-types/{activity_name}/defaults`: the view, with
+/// `cap_rewrite` when the request can change the cap of a remote activity
+/// with a code cap.
+pub fn activity_defaults_patch_shape(body: &Value, activity_name: &str) {
+    for key in keys(body) {
+        assert!(
+            [
+                "activity_name",
+                "local",
+                "code",
+                "override",
+                "effective",
+                "cap_rewrite",
+            ]
+            .contains(&key),
+            "unexpected key {key}: {body}"
+        );
+    }
+    activity_defaults_body_shape(body, activity_name);
+    if let Some(rewrite) = body.get("cap_rewrite") {
+        has_exactly(
+            rewrite,
+            &[
+                "rewritten_tasks",
+                "unresolved_tasks",
+                "unavailable_shards",
+                "superseded",
+            ],
+        );
+        assert!(rewrite["rewritten_tasks"].is_u64(), "{rewrite}");
+        assert!(rewrite["unresolved_tasks"].is_u64(), "{rewrite}");
+        assert!(rewrite["superseded"].is_boolean(), "{rewrite}");
+        unavailable_shards_shape(&rewrite["unavailable_shards"]);
     }
 }

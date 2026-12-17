@@ -38,6 +38,12 @@ use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
 
 /// Names the slot whose driver runs it.
+/// Capped at 2 under its own key. No test runs it.
+#[activity(max_concurrent = 2)]
+async fn slot_capped(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
 #[activity]
 async fn whereami(_ctx: &ActivityContext, _input: Value) -> Result<String, String> {
     Ok(HarvestTenant::current().map_or_else(|| "control".to_owned(), |key| key.name()))
@@ -142,7 +148,7 @@ fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
             slot_debounced,
             into_slot_flow
         ])
-        .activities(activities![whereami, hold, slot_step])
+        .activities(activities![whereami, hold, slot_step, slot_capped])
         .updates(updates![poke])
         .dags(dags![slot_dag])
         .sqlite_slots(shard_count)
@@ -1879,6 +1885,45 @@ async fn the_run_defaults_recompute_names_each_slot_as_unavailable() {
     let body: Value = response.json();
     let report = &body["recompute"];
     assert_eq!(report["moved_runs"], 0, "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    let named: Vec<i64> = report["unavailable_shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|shard| {
+            assert!(
+                shard["reason"].as_str().unwrap().contains("slot"),
+                "{report}"
+            );
+            shard["shard_id"].as_i64().unwrap()
+        })
+        .collect();
+    let slots: Vec<i64> = fleet_slot_shards(4)
+        .unwrap()
+        .iter()
+        .map(|slot| i64::from(slot.as_i32()))
+        .collect();
+    assert_eq!(named, slots);
+    host.close_all().await;
+}
+
+/// In slot mode the activity cap rewrite sets the live rows of the control
+/// file only. No route fans out over the slots yet. So the report names each
+/// slot as an unavailable shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_activity_cap_rewrite_names_each_slot_as_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let response = host
+        .client
+        .patch("/harvest/admin/activity-types/slot_capped/defaults")
+        .json(&json!({ "max_concurrent": 1 }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let report = &body["cap_rewrite"];
+    assert_eq!(report["rewritten_tasks"], 0, "{report}");
     assert_eq!(report["superseded"], false, "{report}");
     let named: Vec<i64> = report["unavailable_shards"]
         .as_array()

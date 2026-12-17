@@ -2275,3 +2275,88 @@ async fn the_run_defaults_recompute_moves_the_runs_of_each_slot_file() {
     );
     fx.fleet.close_all().await;
 }
+
+/// Capped at 3 under its own key.
+#[activity(max_concurrent = 3)]
+async fn capped_call(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+fn cap_plugin() -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![sla_flow])
+        .activities(activities![capped_call])
+        .sqlite_per_tenant()
+        .api("/harvest")
+}
+
+/// Insert a pending task row of `capped_call` under the code cap, on a
+/// queue that no worker polls. Returns its id.
+fn parked_capped_task(file: &Path) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let conn = rusqlite::Connection::open(file).expect("open the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn.execute(
+        "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+         state, attempt, run_at, seq, scheduled_at, concurrency_key, concurrency_cap) \
+         VALUES (?1, ?2, ?3, 'capped_call', 'null', 'parked', 'PENDING', 0, 0, \
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM harvest_tasks), 0, 'capped_call', 3)",
+        rusqlite::params![
+            id,
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string()
+        ],
+    )
+    .expect("insert a task row");
+    id
+}
+
+/// The stored cap of the task row `id` of a Harvest file.
+fn task_cap(file: &Path, id: &str) -> Option<i64> {
+    rusqlite::Connection::open(file)
+        .expect("open the Harvest file")
+        .query_row(
+            "SELECT concurrency_cap FROM harvest_tasks WHERE task_id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .expect("the task row")
+}
+
+/// A change of the activity cap rewrites the live rows of the control file
+/// and of each tenant file. Each tenant file reads the override from the
+/// control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_activity_cap_rewrite_reaches_each_tenant_file() {
+    let fx = boot_plugin("dev", "tenant", &[], cap_plugin());
+    provision(&fx.fleet, &["acme", "globex"]).await;
+    let control_file = fx.dir.path().join("control.harvest.db");
+    // A run opens the file of each tenant.
+    start_sla(&fx.client, "/harvest").await;
+    start_sla(&fx.client, "/harvest/tenants/acme").await;
+    start_sla(&fx.client, "/harvest/tenants/globex").await;
+    let control = parked_capped_task(&control_file);
+    let acme = parked_capped_task(&harvest_file(&fx.fleet, "acme"));
+    let globex = parked_capped_task(&harvest_file(&fx.fleet, "globex"));
+
+    let response = fx
+        .client
+        .patch("/harvest/admin/activity-types/capped_call/defaults")
+        .json(&json!({ "max_concurrent": 1 }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let report = &body["cap_rewrite"];
+    assert_eq!(report["rewritten_tasks"], 3, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    assert_eq!(task_cap(&control_file, &control), Some(1));
+    assert_eq!(task_cap(&harvest_file(&fx.fleet, "acme"), &acme), Some(1));
+    assert_eq!(
+        task_cap(&harvest_file(&fx.fleet, "globex"), &globex),
+        Some(1)
+    );
+    fx.fleet.close_all().await;
+}

@@ -262,10 +262,10 @@ async fn effective_config_served_from_installed_runtime_without_a_set_call() {
 // ── Override list (run_defaults_integration.rs) ─────────────────────────────
 
 /// Mirrors `the_override_list_names_actor_reason_and_time` for an override
-/// that the schedule route stores. The list names each schedule and
-/// run-default override with its fields, actor, reason and time, and
-/// `GET /admin/config` counts each one. `run_defaults_parity.rs` holds the
-/// full twin.
+/// that the schedule route stores. The list names each schedule,
+/// run-default and activity default override with its fields, actor, reason
+/// and time, and `GET /admin/config` counts each one.
+/// `run_defaults_parity.rs` holds the full twin.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_override_list_names_each_schedule_override() {
     let dir = tempfile::tempdir().unwrap();
@@ -299,6 +299,14 @@ async fn the_override_list_names_each_schedule_override() {
             .await,
     );
     assert_eq!(patched.status, 200, "{patched:?}");
+    let patched = answer(
+        &client
+            .patch("/harvest/admin/activity-types/pause_briefly/defaults")
+            .json(&json!({ "retry_max_attempts": 1, "reason": "flaky partner" }))
+            .send()
+            .await,
+    );
+    assert_eq!(patched.status, 200, "{patched:?}");
 
     let listed = get(&client, "/admin/overrides").await;
     assert_eq!(listed.status, 200, "{listed:?}");
@@ -317,6 +325,11 @@ async fn the_override_list_names_each_schedule_override() {
     assert!(entry["created_at"].is_string(), "{entry}");
     assert!(entry["updated_at"].is_string(), "{entry}");
     assert_eq!(entry["shard_ids"], json!([0]));
+    let activity = &listed.body["activity_default_overrides"][0];
+    assert_eq!(activity["activity_name"], json!("pause_briefly"));
+    assert_eq!(activity["retry_max_attempts"], json!(1));
+    assert_eq!(activity["reason"], json!("flaky partner"));
+    assert!(activity["updated_by"].is_string(), "{activity}");
     assert_eq!(listed.body["unavailable_shards"], json!([]));
 
     let config = get(&client, "/admin/config").await;
@@ -326,7 +339,7 @@ async fn the_override_list_names_each_schedule_override() {
         json!({
             "schedule_overrides": 1,
             "run_default_overrides": 1,
-            "activity_default_overrides": 0,
+            "activity_default_overrides": 1,
             "unavailable_shards": 0
         })
     );
