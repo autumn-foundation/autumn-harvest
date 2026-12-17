@@ -36408,30 +36408,6 @@
     }
    }
   },
-  "db::scrub_callback_pii": {
-   "UPDATE \"harvest_completion_deliveries\" SET \"payload\" = $1 WHERE (\"harvest_completion_deliveries\".\"workflow_exec_id\" = $2)": {
-    "literals": [
-     {}
-    ],
-    "types": {
-     "1": "jsonb",
-     "2": "uuid"
-    }
-   },
-   "UPDATE \"harvest_dead_letters\" SET \"input\" = $1 WHERE ((\"harvest_dead_letters\".\"workflow_exec_id\" = $2) AND (\"harvest_dead_letters\".\"task_type\" = $3))": {
-    "literals": [
-     {
-      "3": "'CALLBACK'"
-     },
-     {}
-    ],
-    "types": {
-     "1": "jsonb",
-     "2": "uuid",
-     "3": "text"
-    }
-   }
-  },
   "db::scrub_cross_shard_child_spec": {
    "SELECT \"harvest_cross_shard_children\".\"child_spec\" FROM \"harvest_cross_shard_children\" WHERE (\"harvest_cross_shard_children\".\"child_exec_id\" = $1) LIMIT $2": {
     "literals": [
@@ -36492,6 +36468,26 @@
      "3": "jsonb",
      "4": "jsonb",
      "6": "uuid"
+    }
+   }
+  },
+  "db::scrub_payload_copies": {
+   "UPDATE \"harvest_completion_deliveries\" SET \"payload\" = $1 WHERE (\"harvest_completion_deliveries\".\"workflow_exec_id\" = $2)": {
+    "literals": [
+     {}
+    ],
+    "types": {
+     "1": "jsonb",
+     "2": "uuid"
+    }
+   },
+   "UPDATE \"harvest_dead_letters\" SET \"input\" = $1 WHERE (\"harvest_dead_letters\".\"workflow_exec_id\" = $2)": {
+    "literals": [
+     {}
+    ],
+    "types": {
+     "1": "jsonb",
+     "2": "uuid"
     }
    }
   }

@@ -40,6 +40,13 @@ tables = ["harvest_activity_attempts", "harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
 
+["scrub_dead_letters"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+
 ["scrub_entity_state"]
 driver = "per_request"
 backend = ["sqlite"]

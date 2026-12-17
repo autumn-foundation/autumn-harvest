@@ -48,6 +48,17 @@ async fn pii_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     Ok(json!({ "copied": copied, "pin": pin }))
 }
 
+/// Copies its input in an activity forever, so a history cap fails it.
+#[workflow]
+async fn looping_pii_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    loop {
+        let _: Value = ctx
+            .execute_activity(&copy_pii_info(), input.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+}
+
 /// Completes at once with its input.
 #[workflow]
 async fn child_wf(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
@@ -114,6 +125,7 @@ async fn beat_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, Strin
 fn runtime(path: &std::path::Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     rt.register_workflow(&pii_wf_info());
+    rt.register_workflow(&looping_pii_wf_info());
     rt.register_workflow(&child_wf_info());
     rt.register_workflow(&waiting_child_info());
     rt.register_workflow(&parent_wf_info());
@@ -489,6 +501,98 @@ async fn an_erasure_tombstones_the_task_rows_of_an_erased_child_once() {
         .query_row("SELECT count(*) FROM task_writes", [], |r| r.get(0))
         .unwrap();
     assert_eq!(writes, 0, "a second erasure writes no task row");
+}
+
+/// Start `looping_pii_wf` and drive it into the event cap of 10. The cap
+/// writes one dead letter with a copy of the run input.
+async fn failed_at_history_cap(rt: &mut SqliteRuntime) -> ExecutionId {
+    rt.set_history_event_hard_cap(Some(10));
+    let exec = rt.start_workflow("looping_pii_wf", input()).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    rt.set_history_event_hard_cap(None);
+    exec
+}
+
+/// Insert an activity dead letter of `exec` with a PII input. The history
+/// cap writes only workflow rows, so this is how an activity row exists.
+fn insert_activity_dead_letter(path: &std::path::Path, exec: ExecutionId) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+                input_json, error, attempts, failed_at) \
+             VALUES (?1, ?2, 'default', 'activity', ?3, 'copy_pii', ?4, 'boom', 3, ?5)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                exec.to_string(),
+                input().to_string(),
+                Timestamp::now().as_microsecond(),
+            ],
+        )
+        .unwrap();
+}
+
+/// Mirrors `erase_tombstones_every_dead_letter_of_the_run`. A history cap
+/// copies the run input into a dead letter. An erasure tombstones that
+/// input, and keeps the error, the attempts and the type of the row. The
+/// dead letter of another run keeps its input.
+#[tokio::test]
+async fn an_erasure_tombstones_the_input_of_a_history_cap_dead_letter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dead_letter.db");
+    let mut rt = runtime(&path);
+    let erased = failed_at_history_cap(&mut rt).await;
+    let kept = failed_at_history_cap(&mut rt).await;
+    insert_activity_dead_letter(&path, erased);
+    assert!(
+        pii_in(&path, "harvest_dead_letters", erased),
+        "the cap copy"
+    );
+    let before = rt.list_dead_letters(10, None).unwrap();
+
+    let outcome = rt.erase_workflow_payloads(erased, "gdpr-dlq").unwrap();
+
+    assert_eq!(outcome.dead_letters_scrubbed, 2, "{outcome:?}");
+    assert!(!pii_in(&path, "harvest_dead_letters", erased));
+    assert!(pii_in(&path, "harvest_dead_letters", kept), "another run");
+    let tombstone = json!({ "_harvest_erased": true });
+    for row in rt.list_dead_letters(10, None).unwrap() {
+        let old = before.iter().find(|old| old.id == row.id).unwrap();
+        assert_eq!(row.error, old.error, "the error stays");
+        assert_eq!(row.attempts, old.attempts, "the attempts stay");
+        assert_eq!(row.task_type, old.task_type, "the type stays");
+        if row.workflow_exec_id == Some(erased.as_uuid()) {
+            assert_eq!(row.input, tombstone);
+        } else {
+            assert_eq!(row.input, old.input, "the other input stays");
+        }
+    }
+
+    // A repeat counts each row of the run again, as on Postgres.
+    let again = rt.erase_workflow_payloads(erased, "gdpr-dlq").unwrap();
+    assert_eq!(again.dead_letters_scrubbed, 2, "{again:?}");
+}
+
+/// Mirrors `erase_tombstones_the_dead_letters_of_an_erased_child`. The
+/// cascade tombstones the dead letters of each erased child.
+#[tokio::test]
+async fn an_erasure_tombstones_the_dead_letters_of_an_erased_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child_dead_letter.db");
+    let mut rt = runtime(&path);
+    let parent = completed(&mut rt, "parent_wf").await;
+    let child = only_child(&rt, parent);
+    insert_activity_dead_letter(&path, child);
+
+    let outcome = rt.erase_workflow_payloads(parent, "gdpr-child").unwrap();
+
+    assert_eq!(outcome.dead_letters_scrubbed, 0, "{outcome:?}");
+    assert_eq!(outcome.children.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.children[0].dead_letters_scrubbed, 1);
+    assert!(!pii_in(&path, "harvest_dead_letters", child));
 }
 
 /// Mirrors `erase_workflow_payloads_deletes_logs_and_reports_the_count`.

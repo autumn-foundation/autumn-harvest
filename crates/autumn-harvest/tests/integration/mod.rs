@@ -202,6 +202,7 @@ mod e2e_bench_support;
 #[cfg(feature = "db")]
 mod entity_state_db_tests;
 mod entity_tests;
+mod erasure_dead_letter_db_tests;
 mod erasure_hook_db_tests;
 mod erasure_task_queue_db_tests;
 #[cfg(feature = "db")]
