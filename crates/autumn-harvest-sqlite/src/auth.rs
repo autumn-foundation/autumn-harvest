@@ -753,6 +753,31 @@ impl SqliteAuthStore {
         self.with_reader(crate::run_defaults::load_rows)
     }
 
+    /// The activity default override of `activity_name`, on the read
+    /// connection. `None` when no operator stored one.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::run_defaults::get_activity_row`].
+    pub fn activity_default_override(
+        &self,
+        activity_name: &str,
+    ) -> SqliteResult<Option<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
+        self.with_reader(|conn| crate::run_defaults::get_activity_row(conn, activity_name))
+    }
+
+    /// Every stored activity default override, by activity name, on the
+    /// read connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::run_defaults::load_activity_rows`].
+    pub fn activity_default_overrides(
+        &self,
+    ) -> SqliteResult<Vec<autumn_harvest::activity_defaults::ActivityDefaultOverride>> {
+        self.with_reader(crate::run_defaults::load_activity_rows)
+    }
+
     /// The audit rows that match `filter`, newest first.
     ///
     /// The order is `(occurred_at, id)`, descending. `before` with

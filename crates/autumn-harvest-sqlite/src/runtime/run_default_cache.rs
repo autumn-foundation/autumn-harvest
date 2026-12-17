@@ -72,25 +72,42 @@ impl SqliteRuntime {
         code_sla: Option<std::time::Duration>,
         sla: Option<std::time::Duration>,
     ) -> SqliteResult<Option<u64>> {
-        let store = match control {
-            Some(path) => {
-                let conn = rusqlite::Connection::open_with_flags(
-                    path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                // The read waits for the writer of the control file to commit.
-                conn.busy_timeout(std::time::Duration::from_secs(5))?;
-                Some(conn)
-            }
-            None => None,
-        };
+        let store = open_control(control)?;
         crate::run_defaults::recompute_batch(
             &self.conn,
             store.as_ref(),
             workflow_name,
             code_sla,
             sla,
+        )
+    }
+
+    /// Set the stored cap of one batch of the live task rows of
+    /// `activity_name` on this file to `cap`.
+    ///
+    /// `control` is the path of the control file, which holds the override.
+    /// `None` means that this file is the control file. Returns the count
+    /// of changed rows, or `None` when a newer change replaced `cap`. See
+    /// [`crate::run_defaults::cap_rewrite_batch`].
+    ///
+    /// # Errors
+    ///
+    /// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the control
+    /// file does not open, else as [`crate::run_defaults::cap_rewrite_batch`].
+    pub fn activity_cap_batch(
+        &self,
+        control: Option<&std::path::Path>,
+        activity_name: &str,
+        code_cap: u32,
+        cap: u32,
+    ) -> SqliteResult<Option<u64>> {
+        let store = open_control(control)?;
+        crate::run_defaults::cap_rewrite_batch(
+            &self.conn,
+            store.as_ref(),
+            activity_name,
+            code_cap,
+            cap,
         )
     }
 
@@ -106,4 +123,19 @@ impl SqliteRuntime {
             tracing::warn!(%error, "cannot reload the run-default overrides; the last snapshot stays");
         }
     }
+}
+
+/// A read connection on the control file at `control`, or `None` when the
+/// file of the runtime is the control file.
+fn open_control(control: Option<&std::path::Path>) -> SqliteResult<Option<rusqlite::Connection>> {
+    let Some(path) = control else {
+        return Ok(None);
+    };
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // The read waits for the writer of the control file to commit.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(Some(conn))
 }

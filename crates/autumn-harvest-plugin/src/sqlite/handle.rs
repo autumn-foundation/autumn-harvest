@@ -1134,6 +1134,9 @@ pub struct Catalog {
     /// Each `#[activity]` by name: its default queue and whether it is
     /// local. The activity pause route refuses a local activity.
     pub activities: std::collections::BTreeMap<String, crate::api::ActivityCatalogEntry>,
+    /// The code defaults of each `#[activity]`, by name. The activity
+    /// defaults routes read them.
+    pub activity_defaults: std::collections::BTreeMap<String, ActivityCode>,
     /// The declared rate limit of each `#[activity]` that has one, by name.
     /// The pacing override routes read it.
     pub rate_limits: std::collections::BTreeMap<String, DeclaredRateLimit>,
@@ -1162,7 +1165,41 @@ pub struct Catalog {
     state: std::sync::Weak<autumn_harvest::context::SharedStateMap>,
 }
 
+/// The code defaults of one `#[activity]`.
+#[derive(Debug, Clone)]
+pub struct ActivityCode {
+    /// The values that the definition declares.
+    pub defaults: autumn_harvest::activity_defaults::ActivityDefaults,
+    /// Whether the activity runs local, inline on the workflow task.
+    pub local: bool,
+    /// The concurrency key that its task rows store, if it has a code cap.
+    pub key: Option<String>,
+}
+
+impl ActivityCode {
+    fn of(info: &autumn_harvest::info::ActivityInfo) -> Self {
+        let (defaults, local) = crate::activity_defaults_api::code_values_of(info);
+        Self {
+            defaults,
+            local,
+            key: autumn_harvest::activity_defaults::concurrency_key(info).map(str::to_owned),
+        }
+    }
+}
+
 impl Catalog {
+    /// Another activity that shares the concurrency key of `activity_name`,
+    /// as [`key_sharer`](autumn_harvest::activity_defaults::key_sharer)
+    /// finds it on Postgres.
+    pub fn key_sharer(&self, activity_name: &str) -> Option<&str> {
+        autumn_harvest::activity_defaults::key_sharer_by_key(
+            self.activity_defaults
+                .iter()
+                .map(|(name, code)| (name.as_str(), code.key.as_deref())),
+            activity_name,
+        )
+    }
+
     /// The catalog of the definitions in `registry`.
     pub fn of(registry: &super::driver::Registry) -> Self {
         Self {
@@ -1189,6 +1226,11 @@ impl Catalog {
                     };
                     (info.name.to_owned(), entry)
                 })
+                .collect(),
+            activity_defaults: registry
+                .activities
+                .iter()
+                .map(|info| (info.name.to_owned(), ActivityCode::of(info)))
                 .collect(),
             rate_limits: registry
                 .activities

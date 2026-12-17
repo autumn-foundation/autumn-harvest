@@ -301,7 +301,7 @@ async fn the_override_list_names_each_schedule_override() {
     assert_eq!(patched.status, 200, "{patched:?}");
     let patched = answer(
         &client
-            .patch("/harvest/admin/activity-types/pause_briefly/defaults")
+            .patch("/harvest/admin/activity-types/always_refuse/defaults")
             .json(&json!({ "retry_max_attempts": 1, "reason": "flaky partner" }))
             .send()
             .await,
@@ -326,7 +326,7 @@ async fn the_override_list_names_each_schedule_override() {
     assert!(entry["updated_at"].is_string(), "{entry}");
     assert_eq!(entry["shard_ids"], json!([0]));
     let activity = &listed.body["activity_default_overrides"][0];
-    assert_eq!(activity["activity_name"], json!("pause_briefly"));
+    assert_eq!(activity["activity_name"], json!("always_refuse"));
     assert_eq!(activity["retry_max_attempts"], json!(1));
     assert_eq!(activity["reason"], json!("flaky partner"));
     assert!(activity["updated_by"].is_string(), "{activity}");

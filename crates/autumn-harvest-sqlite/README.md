@@ -224,8 +224,9 @@ ships, a gap is rejected by name:
 - Distributed / multi-writer workers; multi-server crash recovery (#2948).
 - `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - The full management API (`HarvestPlugin` serves the core routes, issue
-  #2467, the dead-letter routes, the TLS key exchange policy routes and the
-  run-defaults routes; the rest is #2941) and sharding (#2949).
+  #2467, the dead-letter routes, the TLS key exchange policy routes, the
+  run-defaults routes and the activity defaults routes; the rest is #2941)
+  and sharding (#2949).
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

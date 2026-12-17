@@ -6,9 +6,10 @@
 //!   no admin, as on Postgres.
 //! - `GET /admin/config` reports the configuration that the plugin started
 //!   with, and the counts of the stored overrides.
-//! - `GET /admin/overrides` lists each stored schedule and run-default
-//!   override. The run-default overrides live in the control file, as they
-//!   live on the default shard of Postgres.
+//! - `GET /admin/overrides` lists each stored schedule, run-default and
+//!   activity default override. The run-default and activity default
+//!   overrides live in the control file, as they live on the default shard
+//!   of Postgres.
 //! - `GET /admin/preflight` checks the file, the driver and the auth posture.
 //! - `GET /admin/usage` reports the usage of each group in a window.
 //! - `GET /admin/codec/rotation` reports the progress of a codec key
@@ -40,7 +41,9 @@ use serde_json::{Value, json};
 use super::HarvestSqlite;
 use super::api::ApiState;
 use crate::api::{EffectiveConfigResponse, HarvestApiState};
-use crate::overrides_api::{OverridesView, ScheduleOverrideEntry, run_default_entries};
+use crate::overrides_api::{
+    OverridesView, ScheduleOverrideEntry, activity_default_entries, run_default_entries,
+};
 use crate::preflight::{PreflightCheckResult, PreflightReport, PreflightStatus, check};
 use crate::shard_fanout::ShardObservation;
 use crate::usage::{UsageParams, UsageResponse, build_usage_response};
@@ -169,9 +172,9 @@ async fn overrides(State(state): State<ApiState>) -> Result<Json<OverridesView>,
 /// Every stored override of the file of `handle` and of the control file.
 ///
 /// The schedule overrides live in the file of the request. The run-default
-/// overrides live in the control file. A failed read of either names shard
-/// `0` as unavailable, and the list keeps the rest, as on Postgres. This
-/// backend stores no activity default override, so that list is empty.
+/// and activity default overrides live in the control file. A failed read
+/// of any of them names shard `0` as unavailable, and the list keeps the
+/// rest, as on Postgres.
 async fn collect_overrides(state: &ApiState, handle: &HarvestSqlite) -> OverridesView {
     let mut view = OverridesView {
         schedule_overrides: Vec::new(),
@@ -200,6 +203,10 @@ async fn collect_overrides(state: &ApiState, handle: &HarvestSqlite) -> Override
     }
     match super::type_defaults::stored_overrides(state).await {
         Ok(rows) => view.run_default_overrides = run_default_entries(rows),
+        Err(error) => view.name_unavailable(SHARD, error.to_string()),
+    }
+    match super::type_defaults::stored_activity_overrides(state).await {
+        Ok(rows) => view.activity_default_overrides = activity_default_entries(rows),
         Err(error) => view.name_unavailable(SHARD, error.to_string()),
     }
     view

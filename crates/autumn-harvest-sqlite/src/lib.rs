@@ -343,7 +343,8 @@
 //! the activity default overrides. Each schedule applies them, as on
 //! Postgres, the `max_concurrent` cap included.
 //! [`run_defaults::set_live_activity_caps`] sets the cap of the live task
-//! rows after a change. No route writes one yet.
+//! rows after a change. The control router of the plugin reads and writes
+//! them, and lists them with [`SqliteAuthStore::activity_default_overrides`].
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!

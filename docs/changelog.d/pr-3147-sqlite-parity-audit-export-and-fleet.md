@@ -480,3 +480,16 @@ cap. One writer holds the file, so the pass reports no unresolved row. The
 routes follow in a later change. Tests: `activity_cap_override` in the
 SQLite integration suite, and
 `effective_activity_cap_applies_the_override_only_where_it_can` in the core.
+
+**The SQLite plugin serves the activity defaults routes.** `GET` and `PATCH
+/admin/activity-types/{activity_name}/defaults` keep the Postgres paths,
+bodies, refusals and audit rows, and both backends share the request, view
+and refusal code. A change and its success audit row commit in one write
+transaction. A change that names the cap sets the cap of the live task rows
+on the control file and on each tenant file, then again at each settle
+wait. `GET /admin/overrides` lists the activity overrides, and `GET
+/admin/config` counts them. In slot mode the pass names each slot as an
+unavailable shard. Tests: `activity_defaults_parity` in the SQLite plugin
+suite, the activity cap tests of the fleet and slot suites, and the shared
+shape checks in `activity_defaults_integration` and
+`activity_cap_override_integration`.

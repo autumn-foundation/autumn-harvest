@@ -912,6 +912,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /admin/version-gates/retirement-check` | admin only. `change_id`, `min_safe_version`, `workflow_name`, `state_group`, `shard_id` |
 | `GET /admin/workflow-types/reachability` | admin only. `workflow_type` |
 | `GET`, `PATCH /admin/workflow-types/{workflow_name}/run-defaults` | admin only. See [Run defaults](#run-defaults) |
+| `GET`, `PATCH /admin/activity-types/{activity_name}/defaults` | admin only. See [Activity defaults](#activity-defaults) |
 | `POST /workflows/{id}/replay-diagnosis` | admin only. It writes nothing |
 | `POST /admin/workflows/replay-canary` | admin only. `sample_size`, `workflow_name`, `queue_name`. Each run reads as a run of the `default` queue |
 | `GET /admin/schedules`, `GET /admin/schedules/{id}` | [Schedules](#schedules-and-retention) (#2471) |
@@ -990,8 +991,8 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the activity defaults, the completion triggers and deliveries,
-  the diagnosis and the stream routes (#2941).
+- the completion triggers and deliveries, the diagnosis and the stream
+  routes (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1012,16 +1013,16 @@ steps. One file is one shard, so each body names shard `0`.
   payload. A workflow or activity type that declares a larger cap raises its
   own cap. The runtime offloads no payload by size. So the cap and offload
   fields report the configuration of the builder, not the limits that apply.
-- `GET /admin/overrides` lists the schedule overrides and the run-default
-  overrides, each with its actor, reason and time, as on Postgres. The
-  run-default overrides live in the control file. Each start applies them,
+- `GET /admin/overrides` lists the schedule, run-default and activity
+  default overrides, each with its actor, reason and time, as on Postgres.
+  The run-default overrides live in the control file. Each start applies them,
   on the control file and on each tenant. Each failure applies their retry
   fields. The control driver reloads them when they are older than
   `RUN_DEFAULTS_TTL`. So a change in the control file reaches each tenant
   within one TTL. A failed read names shard `0` in `unavailable_shards`,
-  and `GET /admin/config` counts it. The control file can hold activity
-  default overrides, and each schedule applies them. No route writes one
-  yet, and this list does not name them yet.
+  and `GET /admin/config` counts it. The activity default overrides live
+  in the control file too, and each schedule applies them. See
+  [Activity defaults](#activity-defaults).
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
   `shard_availability`, `writer_lock`, `worker_coverage`,
   `dlq_read_access`, `admin_auth_boundary` and `scanner_liveness`. The
@@ -1079,6 +1080,36 @@ file, so only the control router serves the routes.
 - `concurrency_raise` keeps the Postgres shape and condition. A SQLite file
   stores no cap on a task row. It defers one workflow task at a time and
   reads the limit at each claim. So the report has no raised task.
+
+### Activity defaults
+
+`GET` and `PATCH /admin/activity-types/{activity_name}/defaults` keep the
+Postgres paths, bodies, status codes, refusals and audit rows. Each needs
+harvest admin. Both backends use the same request, view and refusal code.
+The override lives in `harvest_activity_default_overrides` of the control
+file, so only the control router serves the routes.
+
+- A change and its success audit row commit in one write transaction. A
+  failed audit insert rolls the change back and answers `500`, as on
+  Postgres. The app applies the change to its next schedule only after
+  the commit.
+- Each refusal adds one failed audit row, as on Postgres: an empty or bad
+  body, a reserved engine activity, an unregistered activity, a field that
+  cannot apply and an invalid value.
+- A change that names `max_concurrent` or `clear_override` sets the stored
+  cap of each live task row of a remote activity with a code cap. The
+  `cap_rewrite` report keeps the Postgres shape. The pass runs on the
+  control file, as shard `0`, and on each tenant file, as the routing slot
+  of its tenant. One writer holds the file during a batch, so
+  `unresolved_tasks` is always `0`.
+- The pass runs again at each settle wait, as on Postgres: 10 seconds,
+  1 minute and 5 minutes. A settle pass sets a row that an app with a
+  stale cache stored under the old cap.
+- In slot mode the pass sets the rows of the control file only. Each slot
+  is in `unavailable_shards`, because no route fans out over the slots
+  yet.
+- `GET /admin/overrides` lists each stored override, and `GET
+  /admin/config` counts them.
 
 ### TLS key exchange policy
 

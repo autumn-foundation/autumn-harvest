@@ -660,7 +660,7 @@ pub const CONCURRENCY_RAISE_SETTLE_DELAY: Duration =
 ///
 /// A later raise lifts a row that an earlier one missed. For example, a
 /// caller transaction can hold an uncommitted start through the first one.
-const SETTLE_MULTIPLES: [u32; 3] = [1, 6, 30];
+pub const SETTLE_MULTIPLES: [u32; 3] = [1, 6, 30];
 
 /// Raise the stored cap of the live rows of a type on every shard, now and
 /// again at each settle wait (issue #2407).

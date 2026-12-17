@@ -124,6 +124,25 @@ pub fn run_default_entries(
     entries
 }
 
+/// The activity default list of `GET /admin/overrides`, by activity name.
+///
+/// Both backends build the list with this step, so the entries cannot
+/// drift.
+#[must_use]
+pub fn activity_default_entries(
+    rows: Vec<autumn_harvest::activity_defaults::ActivityDefaultOverride>,
+) -> Vec<ActivityDefaultOverrideEntry> {
+    let mut entries: Vec<ActivityDefaultOverrideEntry> = rows
+        .into_iter()
+        .map(|stored| ActivityDefaultOverrideEntry {
+            activity_name: stored.activity_name.clone(),
+            stored: stored.into(),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.activity_name.cmp(&b.activity_name));
+    entries
+}
+
 /// Read every override.
 ///
 /// Each pool is read once. A failed pool names each of its shards in
@@ -191,17 +210,7 @@ pub async fn collect_overrides(api_state: &HarvestApiState) -> Result<OverridesV
         Err(reason) => default_failure = Some(reason),
     }
     match loaded.1 {
-        Ok(rows) => {
-            view.activity_default_overrides = rows
-                .into_iter()
-                .map(|stored| ActivityDefaultOverrideEntry {
-                    activity_name: stored.activity_name.clone(),
-                    stored: stored.into(),
-                })
-                .collect();
-            view.activity_default_overrides
-                .sort_by(|a, b| a.activity_name.cmp(&b.activity_name));
-        }
+        Ok(rows) => view.activity_default_overrides = activity_default_entries(rows),
         Err(reason) => {
             default_failure.get_or_insert(reason);
         }
