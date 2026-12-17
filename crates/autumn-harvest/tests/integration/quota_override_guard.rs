@@ -32,11 +32,14 @@ const FIELDS: [&str; 3] = [
 ];
 
 /// The files that may read a cap field. None of them compares usage to it.
-const ALLOWED_FILES: [&str; 4] = [
+const ALLOWED_FILES: [&str; 5] = [
     // The policy, `QuotaLimits`, `check_quota` and their tests.
     "crates/autumn-harvest/src/quota.rs",
     // The override fields, the store and their tests.
     "crates/autumn-harvest/src/run_defaults.rs",
+    // The override rules that both stores share: the patch check and the
+    // column codec. They validate and store a cap. They compare no usage.
+    "crates/autumn-harvest/src/run_default_rules.rs",
     // The copy of the caps into a cross-shard child spec. The target applies
     // its own override by type name in `enforce_quota_admission`.
     "crates/autumn-harvest/src/cross_shard_child.rs",
