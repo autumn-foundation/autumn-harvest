@@ -554,8 +554,8 @@ async fn a_failed_audit_insert_stores_no_override() {
 }
 
 /// A failed read of the stored activity overrides names shard `0` in
-/// `GET /admin/overrides` and counts it in `GET /admin/config`, as a failed
-/// default shard does on Postgres.
+/// `GET /admin/overrides`. `GET /admin/config` counts it. A failed default
+/// shard does the same on Postgres.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_override_read_names_the_control_shard() {
     let dir = tempfile::tempdir().unwrap();
