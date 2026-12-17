@@ -813,3 +813,29 @@ async fn the_shared_delivery_sends_a_signed_batch() {
     let sent = keep.0.lock().expect("lock").clone();
     assert_eq!(sent, vec![batch.records]);
 }
+
+/// Many processes open the store of one new file at once. Each open
+/// succeeds, so the column upgrade of one open never fails another.
+#[test]
+fn concurrent_opens_of_a_new_file_all_succeed() {
+    const OPENS: usize = 12;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("control.harvest.db");
+    let barrier = Arc::new(std::sync::Barrier::new(OPENS));
+    let handles: Vec<_> = (0..OPENS)
+        .map(|_| {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                SqliteAuthStore::open(&path).map(drop)
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle
+            .join()
+            .expect("join")
+            .expect("each concurrent open succeeds");
+    }
+}
