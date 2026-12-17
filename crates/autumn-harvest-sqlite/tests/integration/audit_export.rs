@@ -816,11 +816,18 @@ async fn the_shared_delivery_sends_a_signed_batch() {
 
 /// Many processes open the store of one new file at once. Each open
 /// succeeds, so the column upgrade of one open never fails another.
+///
+/// The runtime opens a file before its store does, and sets the WAL mode.
+/// The test does the same first.
 #[test]
 fn concurrent_opens_of_a_new_file_all_succeed() {
     const OPENS: usize = 12;
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("control.harvest.db");
+    Connection::open(&path)
+        .expect("open")
+        .execute_batch("PRAGMA journal_mode = WAL;")
+        .expect("set the WAL mode");
     let barrier = Arc::new(std::sync::Barrier::new(OPENS));
     let handles: Vec<_> = (0..OPENS)
         .map(|_| {

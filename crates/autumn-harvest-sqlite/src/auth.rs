@@ -349,8 +349,21 @@ impl SqliteAuthStore {
              PRAGMA journal_mode = WAL;\n\
              PRAGMA synchronous = FULL;",
         )?;
-        conn.execute_batch(AUTH_SCHEMA)?;
-        crate::audit_export::upgrade(&conn)?;
+        // The column upgrade checks for a column, then adds it. One writer
+        // turn holds the write lock over both steps. So two opens of one new
+        // file never add the same column twice.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let upgraded = conn
+            .execute_batch(AUTH_SCHEMA)
+            .map_err(SqliteError::from)
+            .and_then(|()| crate::audit_export::upgrade(&conn));
+        match upgraded {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             reader: None,
