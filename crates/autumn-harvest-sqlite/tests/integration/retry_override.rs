@@ -875,7 +875,7 @@ async fn a_plain_row_from_an_older_file_decodes_as_code_source() {
 }
 
 /// The attempts ceiling of the builder clamps the stored policy of each
-/// start. The starts are a plain start, a schedule start, a rerun, a
+/// start. The test covers a plain start, a schedule start, a rerun, a
 /// detached child and a cross-type continue-as-new. A schedule start keeps
 /// its source.
 #[tokio::test]
