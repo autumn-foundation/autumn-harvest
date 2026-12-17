@@ -21,6 +21,7 @@ use std::time::Duration;
 use autumn_harvest::RetentionConfig;
 use autumn_harvest::builder::WorkerConfig;
 use autumn_harvest::effective_config::{EffectiveConfigView, PayloadCapsView, PoolConfigView};
+use autumn_harvest::pq_tls::store::{self, RevisionFence};
 use autumn_harvest::pq_tls::testing::IsolatedPolicy;
 use autumn_harvest::pq_tls::{self, KxPolicy};
 use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
@@ -554,4 +555,45 @@ async fn a_failed_success_audit_leaves_no_stored_change() {
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!(log[0].operation, OP_SET, "{log:?}");
     assert_eq!(log[0].status, "failed", "{log:?}");
+}
+
+/// Two changes commit, and the refresh reads the second row first. The
+/// handler of the first change then applies late, through the same fence.
+/// The process keeps `require-pq` of the second row, and each later refresh
+/// keeps it too. `a_late_change_never_undoes_a_newer_refresh` in
+/// `sqlite/tls_policy.rs` is the SQLite twin.
+#[tokio::test]
+async fn a_late_change_never_undoes_a_newer_refresh() {
+    let _serial = SERIAL.lock().await;
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let mut conn = pool.get().await.expect("connection");
+    let process = IsolatedPolicy::new(KxPolicy::PreferHybrid);
+    let fence = RevisionFence::default();
+
+    let first = store::store(&mut conn, Some(KxPolicy::PreferHybrid), ACTOR)
+        .await
+        .expect("first");
+    let second = store::store(&mut conn, Some(KxPolicy::RequirePq), ACTOR)
+        .await
+        .expect("second");
+    assert_eq!((first.revision, second.revision), (1, 2));
+    let refreshed = process.refresh_fenced(&mut conn, &fence).await;
+    assert_eq!(refreshed.expect("refresh"), KxPolicy::RequirePq);
+
+    assert!(
+        !process.apply_change(&fence, &first),
+        "the fence refuses the older revision"
+    );
+    assert_eq!(process.policy(), KxPolicy::RequirePq);
+    for _ in 0..3 {
+        let refreshed = process.refresh_fenced(&mut conn, &fence).await;
+        assert_eq!(refreshed.expect("refresh"), KxPolicy::RequirePq);
+    }
+
+    assert!(
+        process.apply_change(&fence, &second),
+        "the handler of the newest change still applies"
+    );
+    assert_eq!(process.policy(), KxPolicy::RequirePq);
 }

@@ -364,6 +364,10 @@ pub struct HarvestApiState {
     /// server starts. This only matters if ambient configuration changed in
     /// the narrow window after that.
     require_embedded_harvest_mode: Arc<Mutex<bool>>,
+    /// The revision fence of the stored TLS key exchange policy. The admin
+    /// routes and the refresh of this app apply through it. Each install
+    /// of a store makes a new fence, because the revisions count per store.
+    tls_policy_fence: Arc<Mutex<Arc<autumn_harvest::pq_tls::stored::RevisionFence>>>,
     /// The token and audit store of a SQLite app.
     #[cfg(feature = "sqlite")]
     sqlite_auth_store: Arc<Mutex<Option<Arc<autumn_harvest_sqlite::SqliteAuthStore>>>>,
@@ -457,6 +461,7 @@ impl Default for HarvestApiState {
             canary_config: Arc::new(Mutex::new(None)),
             agent_overlay_store: Arc::new(Mutex::new(None)),
             require_embedded_harvest_mode: Arc::new(Mutex::new(false)),
+            tls_policy_fence: Arc::default(),
             #[cfg(feature = "sqlite")]
             sqlite_auth_store: Arc::new(Mutex::new(None)),
             #[cfg(feature = "sqlite")]
@@ -1276,6 +1281,27 @@ impl HarvestApiState {
             .storage_pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(pool);
+        self.renew_tls_policy_fence();
+    }
+
+    /// The revision fence of the stored TLS key exchange policy of this
+    /// app.
+    pub(crate) fn tls_policy_fence(&self) -> Arc<autumn_harvest::pq_tls::stored::RevisionFence> {
+        Arc::clone(
+            &self
+                .tls_policy_fence
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Make a new fence for a new store. A new store counts its revisions
+    /// from one again.
+    fn renew_tls_policy_fence(&self) {
+        *self
+            .tls_policy_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::default();
     }
 
     /// Clear the currently running Harvest runtime snapshot.
@@ -1351,6 +1377,7 @@ impl HarvestApiState {
             .sqlite_auth_store
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(store);
+        self.renew_tls_policy_fence();
     }
 
     /// The token and audit store of a SQLite app, or `None` before startup

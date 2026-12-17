@@ -324,3 +324,16 @@ Tests: `the_chain_deadline_bounds_a_regular_activity`,
 `the_chain_deadline_bounds_a_local_activity_attempt` and
 `an_earlier_chain_deadline_bounds_a_local_attempt` in `chain_timeout`, and
 `earliest_deadline_takes_the_first_deadline_and_its_kind` in `store`.
+
+**A late TLS policy change no longer undoes a newer one.** A handler
+applies its change after the commit, so two changes can apply out of
+commit order. On SQLite, the refresh skips an unchanged row. A late older
+change then held the process on the wrong policy until the next change
+or a restart. On Postgres, it held for up to one refresh. Each change
+and each refresh now apply through one `RevisionFence` per app, on both
+backends. The fence refuses a revision older than the newest one that it
+applied. Tests:
+`a_late_change_never_undoes_a_newer_revision` and
+`the_same_revision_applies_again` in `pq_tls::stored`, and
+`a_late_change_never_undoes_a_newer_refresh` in `sqlite::tls_policy` and
+`tls_policy_integration`.

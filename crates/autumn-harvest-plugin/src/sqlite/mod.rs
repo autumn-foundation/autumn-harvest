@@ -1150,7 +1150,8 @@ async fn start(
     keep_control(state, slot, driver, &handle, handles, outbox, tick).await?;
     state.insert_extension(handle.clone());
     api_state.install_sqlite_handle(handle.clone());
-    start_control_loops(slot, parts.audit_export, &auth_store, tick);
+    let fence = api_state.tls_policy_fence();
+    start_control_loops(slot, parts.audit_export, &auth_store, fence, tick);
     #[cfg(feature = "connectors")]
     start_connectors(slot, api_state, &registry, auth_store);
     let _ = handles.control.set(handle);
@@ -1503,17 +1504,19 @@ struct AuditStore {
 }
 
 /// Start the loops of the control file: the audit exporter and the refresh
-/// of the stored TLS key exchange policy.
+/// of the stored TLS key exchange policy. The refresh applies through
+/// `fence`, the fence of the admin routes of the app.
 fn start_control_loops(
     slot: &Mutex<Slot>,
     config: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
     store: &Arc<autumn_harvest_sqlite::SqliteAuthStore>,
+    fence: Arc<autumn_harvest::pq_tls::stored::RevisionFence>,
     tick: Duration,
 ) {
     start_audit_export(slot, config, store, tick);
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(store)));
+        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(store), fence));
 }
 
 /// Publish the audit export config, and start its exporter (issue #953).
