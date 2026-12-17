@@ -164,18 +164,37 @@ async fn owned_live_run(handle: &HarvestSqlite, workflow: &str, id: &str) -> Res
         .map_err(|error| map_error(error).into_response())
 }
 
+/// The file of the run that the tool argument `id` names. In slot mode
+/// that is the slot of the id, as on the HTTP routes.
+///
+/// # Errors
+///
+/// Returns the `503` of a backend that is not running, or the `404` of a
+/// run that no file holds.
+pub async fn exec_handle(
+    files: Result<super::StartFiles, AutumnError>,
+    id: &str,
+) -> Result<HarvestSqlite, AutumnError> {
+    files?.exec(id).await
+}
+
 /// `start_{wf}`: the SQLite start route, with only the input set.
 ///
 /// A start key in the `Idempotency-Key` header is a `400`, as on the start
 /// route. SQLite has no start-idempotency table, so a retried start would
-/// run twice.
+/// run twice. In slot mode the start goes to the file that the HTTP start
+/// route picks.
 pub async fn start_tool(
-    handle: HarvestSqlite,
+    files: super::StartFiles,
     flags: &HarvestApiState,
     workflow: &str,
     headers: HeaderMap,
     input: Value,
 ) -> Response {
+    let handle = match files.start(workflow, None, Some(&input)).await {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
     let body = Bytes::from(json!({ "input": input }).to_string());
     let name = NameParams {
         workflow_name: workflow.to_owned(),

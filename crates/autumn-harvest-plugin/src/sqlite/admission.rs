@@ -5,8 +5,12 @@
 //! Every route needs harvest admin, as on Postgres.
 //!
 //! - `GET /admin/concurrency` counts the open runs of each key. A defer
-//!   holds no task on this backend, so `pending` is 0.
-//! - `GET /admin/quotas` has no override: this backend stores none.
+//!   holds no task on this backend, so `pending` is 0. Each type reports
+//!   its code limit, the stored override and the effective limit.
+//! - `GET /admin/quotas` reports the effective caps and names the stored
+//!   override of each type. The overrides live in the control file. A
+//!   failed read shows the cache of the app, with source `cache`, as on
+//!   Postgres.
 //! - The throttle override routes set, clear and read the override of the
 //!   static bucket of a type. Each write adds one audit row.
 
@@ -23,6 +27,7 @@ use autumn_harvest::concurrency::ConcurrencyOnConflict;
 use autumn_harvest::debounce::PendingDebounceRecord;
 use autumn_harvest::event_batch::PendingEventBatchRecord;
 use autumn_harvest::queue::{ConcurrencyKeyStats, ConcurrencyWorkflowStrategy};
+use autumn_harvest::quota::QuotaKeyUsage;
 use autumn_harvest::throttle::{ThrottleBacklogEntry, ThrottlePolicy, bucket_key};
 use autumn_harvest_sqlite::{SqliteReader, ThrottleBucket, ThrottleOverride};
 use autumn_web::error::AutumnError;
@@ -176,16 +181,26 @@ async fn throttle_backlog(State(state): State<ApiState>) -> Result<Json<Value>, 
 ///
 /// `in_flight` counts the open runs of the key, as a supersede does. A
 /// group reports the largest effective limit of its types, as Postgres
-/// reports the largest cap.
+/// reports the largest cap. The route reads the stored overrides, not the
+/// cache, as on Postgres. A failed read of them fails the route.
 async fn concurrency(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
+    let overrides = crate::api::concurrency_overrides(
+        super::type_defaults::stored_overrides(&state)
+            .await
+            .map_err(crate::api::map_error)?,
+    );
     let rows = read(&state, SqliteReader::concurrency_usage).await?;
     let mut groups: BTreeMap<String, ConcurrencyKeyStats> = BTreeMap::new();
     for row in rows {
         let code = handle
             .workflow_info(&row.workflow_name)
             .and_then(|info| info.concurrency);
-        let limits = crate::api::admin_concurrency_limits("workflow", code, None);
+        let limits = crate::api::admin_concurrency_limits(
+            "workflow",
+            code,
+            overrides.get(&row.workflow_name).copied(),
+        );
         let declared = code.map_or_else(ConcurrencyOnConflict::default, |p| p.on_conflict);
         let entry = groups
             .entry(row.concurrency_key.clone())
@@ -214,61 +229,37 @@ async fn concurrency(State(state): State<ApiState>) -> Result<Json<Value>, Autum
 
 /// `GET /admin/quotas`, in the Postgres body.
 ///
-/// This backend stores no quota override, so `override` is `null` and
-/// `override_source` is `none`. Each `dead_letters` counts the stored dead
-/// letters of the key.
+/// The shared steps of the Postgres route build each entry. The file is
+/// one shard, so each key lists shard `0`. Each `dead_letters` counts the
+/// stored dead letters of the key.
 async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
     let rows = read(&state, SqliteReader::quota_usage).await?;
+    let stored = super::type_defaults::stored_overrides(&state)
+        .await
+        .map_err(|error| error.to_string());
+    let names = handle.workflow_names();
+    let (overrides, source) = crate::api::quota_overrides_or_cache(stored, || {
+        crate::api::cached_quota_overrides(names, &handle.catalog().run_defaults)
+    });
     let policy_of = |name: &str| handle.workflow_info(name).and_then(|info| info.quota);
-    let quotas: Vec<Value> = rows
+    let rows: Vec<(i32, QuotaKeyUsage)> = rows
         .into_iter()
         .map(|row| {
-            let mut entry = serde_json::Map::new();
-            entry.insert("workflow_name".into(), json!(row.workflow_name));
-            entry.insert("quota_key".into(), json!(row.quota_key));
-            entry.insert(
-                "usage".into(),
-                json!({
-                    "active_executions": row.active_executions,
-                    "history_bytes": row.history_bytes,
-                    "dead_letters": row.dead_letters,
-                }),
-            );
-            entry.extend(crate::api::quota_limit_fields(
-                policy_of(&row.workflow_name),
-                None,
-            ));
-            entry.insert(
-                "shards".into(),
-                json!([{
-                    "shard_id": SHARD,
-                    "active_executions": row.active_executions,
-                    "history_bytes": row.history_bytes,
-                    "dead_letters": row.dead_letters,
-                }]),
-            );
-            Value::Object(entry)
-        })
-        .collect();
-    let mut names: Vec<&String> = handle
-        .workflow_names()
-        .iter()
-        .filter(|name| policy_of(name).is_some_and(|p| p.has_any_cap()))
-        .collect();
-    names.sort();
-    let workflow_types: Vec<Value> = names
-        .into_iter()
-        .map(|name| {
-            let mut entry = crate::api::quota_limit_fields(policy_of(name), None);
-            entry.insert("workflow_name".into(), json!(name));
-            Value::Object(entry)
+            let usage = QuotaKeyUsage {
+                workflow_name: row.workflow_name,
+                quota_key: row.quota_key,
+                active_executions: row.active_executions,
+                history_bytes: row.history_bytes,
+                dead_letters: row.dead_letters,
+            };
+            (SHARD, usage)
         })
         .collect();
     Ok(Json(json!({
-        "quotas": quotas,
-        "workflow_types": workflow_types,
-        "override_source": "none",
+        "quotas": crate::api::merge_quota_rows(rows, &policy_of, &overrides),
+        "workflow_types": crate::api::quota_workflow_types(names, &policy_of, &overrides),
+        "override_source": source,
         "status": crate::shard_fanout::FanoutStatus::Complete,
         "unavailable_shards": [],
     })))

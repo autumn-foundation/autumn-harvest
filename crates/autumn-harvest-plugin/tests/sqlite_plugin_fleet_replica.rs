@@ -391,17 +391,27 @@ async fn the_old_owner_ships_nothing_after_the_takeover() {
     let after_takeover = harvest_objects(dir.path(), &key);
     assert!(!after_takeover.is_empty(), "a and b both shipped");
 
-    // A learns that it lost the range, but its tenant is still open.
+    // A learns that it lost the range, but its tenant is still open. The
+    // write fence refuses a late write inside its commit.
     let lost = a.ownership.as_ref().unwrap().refresh().await.lost;
     assert_eq!(lost, vec![SlotRange::ALL]);
-    tenant
+    let refused = tenant
         .start(
             "tenant_flow",
             json!(false),
             autumn_harvest_plugin::sqlite::StartOptions::new(),
         )
         .await
-        .expect("a late write on a");
+        .expect_err("the fence refuses a late write on a");
+    assert!(
+        matches!(
+            refused,
+            autumn_harvest_plugin::sqlite::HarvestSqliteError::Sqlite(
+                autumn_harvest_plugin::sqlite::SqliteError::Fenced { .. }
+            )
+        ),
+        "{refused}"
+    );
     a.ship().await;
     assert_eq!(
         harvest_objects(dir.path(), &key),

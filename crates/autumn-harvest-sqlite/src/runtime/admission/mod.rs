@@ -294,7 +294,7 @@ pub fn admit_child(
     workflow_name: &str,
     input: &Value,
 ) -> SqliteResult<()> {
-    let Some(policy) = policy.map(|p| &p.admission) else {
+    let Some(policy) = policy.map(crate::runtime::WorkflowPolicy::admission) else {
         return Ok(());
     };
     let keys = policy.run_keys(input)?;

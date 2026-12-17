@@ -1097,10 +1097,10 @@ pub(crate) async fn start_tool(
 ) -> axum::response::Response {
     // A SQLite app starts through its handle (issue #2471).
     #[cfg(feature = "sqlite")]
-    if let Some(sqlite) = api_state.sqlite_handle() {
+    if let Some(sqlite) = api_state.sqlite_files() {
         return match sqlite {
-            Ok(handle) => {
-                crate::sqlite::mcp::start_tool(handle, &api_state, workflow, headers, body).await
+            Ok(files) => {
+                crate::sqlite::mcp::start_tool(files, &api_state, workflow, headers, body).await
             }
             Err(error) => axum::response::IntoResponse::into_response(error),
         };
@@ -1144,10 +1144,10 @@ async fn start_dag_tool(
 
     // A SQLite app triggers through its handle (issue #2934).
     #[cfg(feature = "sqlite")]
-    if let Some(sqlite) = api_state.sqlite_handle() {
+    if let Some(sqlite) = api_state.sqlite_files() {
         return match sqlite {
-            Ok(handle) => {
-                crate::sqlite::dags::start_tool(handle, &api_state, dag_name, headers, body).await
+            Ok(files) => {
+                crate::sqlite::dags::start_tool(files, &api_state, dag_name, headers, body).await
             }
             Err(error) => error.into_response(),
         };
@@ -1212,8 +1212,8 @@ async fn status_tool(
     use axum::response::IntoResponse as _;
 
     #[cfg(feature = "sqlite")]
-    if let Some(sqlite) = api_state.sqlite_handle() {
-        return match sqlite {
+    if let Some(files) = api_state.sqlite_files() {
+        return match crate::sqlite::mcp::exec_handle(files, handle).await {
             Ok(handle_) => crate::sqlite::mcp::status_tool(handle_, workflow, handle).await,
             Err(error) => axum::response::IntoResponse::into_response(error),
         };
@@ -1302,8 +1302,8 @@ async fn signal_tool(
         return response;
     }
     #[cfg(feature = "sqlite")]
-    if let Some(sqlite) = api_state.sqlite_handle() {
-        return match sqlite {
+    if let Some(files) = api_state.sqlite_files() {
+        return match crate::sqlite::mcp::exec_handle(files, &handle).await {
             Ok(handle_) => {
                 crate::sqlite::mcp::signal_tool(
                     handle_,
@@ -1352,8 +1352,8 @@ async fn update_tool(
     body: serde_json::Value,
 ) -> axum::response::Response {
     #[cfg(feature = "sqlite")]
-    if let Some(sqlite) = api_state.sqlite_handle() {
-        return match sqlite {
+    if let Some(files) = api_state.sqlite_files() {
+        return match crate::sqlite::mcp::exec_handle(files, &handle).await {
             Ok(handle_) => {
                 crate::sqlite::mcp::update_tool(
                     handle_, &api_state, workflow, update, &handle, body,
@@ -1415,8 +1415,8 @@ async fn watch_tool(
 
     // SQLite has no `LISTEN`, so its watch polls the file (issue #2471).
     #[cfg(feature = "sqlite")]
-    if let Some(sqlite) = api_state.sqlite_handle() {
-        return match sqlite {
+    if let Some(files) = api_state.sqlite_files() {
+        return match crate::sqlite::mcp::exec_handle(files, handle).await {
             Ok(handle_) => {
                 crate::sqlite::mcp::watch_tool(
                     handle_,

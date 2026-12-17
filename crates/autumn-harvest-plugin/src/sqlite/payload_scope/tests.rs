@@ -275,6 +275,7 @@ async fn a_sweep_keeps_the_blobs_of_an_open_tenant() {
         Duration::from_millis(50),
         None,
         None,
+        crate::sqlite::fleet::Placement::Tenant,
     );
     harvest.install().await;
     let bee = harvest.open_for("bee").await.expect("open bee");

@@ -18,6 +18,14 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `candidates`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT closed_at, exec_id, workflow_name FROM harvest_executions INDEXED BY idx_harvest_execution...` | `harvest_executions`: Search on `idx_harvest_executions_closed` |
+
 ## `delete_runs`
 
 Statements: 9. Backend: SQLite. Tables with no usable index: none.
@@ -34,18 +42,10 @@ Statements: 9. Backend: SQLite. Tables with no usable index: none.
 | 8 | `DELETE FROM harvest_timers WHERE exec_id IN (SELECT value FROM json_each(?1))` | `harvest_timers`: Search on `sqlite_autoindex_harvest_timers_1` |
 | 9 | `DELETE FROM harvest_workflow_logs WHERE exec_id IN (SELECT value FROM json_each(?1))` | `harvest_workflow_logs`: Search on `sqlite_autoindex_harvest_workflow_logs_1` |
 
-## `purge_scope`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT closed_at, exec_id, workflow_name FROM harvest_executions INDEXED BY idx_harvest_execution...` | `harvest_executions`: Search on `idx_harvest_executions_closed` |
-
 ## `unpinned`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `WITH RECURSIVE descendant(id, depth) AS ( SELECT f.exec_id, 1 FROM harvest_executions f WHERE f.s...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1`<br>`harvest_executions`: Search on `idx_harvest_executions_fork_source`<br>`harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 1 | `WITH RECURSIVE descendant(id, depth) AS ( SELECT f.exec_id, 1 FROM harvest_executions f WHERE f.s...` | `harvest_dead_letters`: Search on `idx_harvest_dead_letters_exec`<br>`harvest_events`: Search on `sqlite_autoindex_harvest_events_1`<br>`harvest_executions`: Search on `idx_harvest_executions_fork_source`<br>`harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |

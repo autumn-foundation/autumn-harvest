@@ -13,6 +13,7 @@
 //! [`runtime`](crate::runtime) module does exactly this — see the atomicity
 //! discussion there).
 
+use autumn_harvest::timeout_rules::{TimeoutKind, classify_workflow_timeout};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -62,6 +63,11 @@ pub struct RunConfig {
     /// The verified tenant of the run (issue #1977). `None` = no tenant.
     /// A successor, a child, a reset, a fork and a rerun copy it.
     pub tenant: Option<String>,
+    /// The chain lifetime cap in milliseconds. `None` = no chain cap.
+    pub chain_execution_timeout_ms: Option<i64>,
+    /// The epoch-millisecond chain deadline. It is anchored at the start of
+    /// the first run of the chain. `None` = no chain deadline.
+    pub chain_deadline_at: Option<i64>,
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -93,8 +99,9 @@ pub fn insert_execution_with_config(
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
-           retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)",
+           retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending, \
+           chain_execution_timeout_ms, chain_deadline_at) \
+         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -110,6 +117,8 @@ pub fn insert_execution_with_config(
         config.sla_ms,
         config.sla_deadline_at,
         config.tenant,
+        config.chain_execution_timeout_ms,
+        config.chain_deadline_at,
     ])?;
     Ok(())
 }
@@ -151,6 +160,43 @@ impl RunConfig {
                 .map(autumn_harvest::time::from_millisecond_clamped),
         )
     }
+
+    /// The deadline that has fired at the epoch-millisecond `now`, and its
+    /// kind. `None` when neither deadline has fired.
+    ///
+    /// The shared rule decides, so the chain deadline wins when both have
+    /// fired, as in the Postgres timeout scan. A run with a chain cap and no
+    /// run timeout has only the chain deadline.
+    ///
+    /// A deadline fires at its own millisecond, as the run deadline always
+    /// did on this backend. The wake read reports a deadline as the time of
+    /// its drive, so that drive must end the run. The shared rule fires
+    /// strictly after a deadline, so the rule reads the next millisecond.
+    pub fn fired_timeout(&self, now: i64) -> Option<(i64, TimeoutKind)> {
+        let at = autumn_harvest::time::from_millisecond_clamped;
+        classify_workflow_timeout(
+            self.deadline_at.map(at),
+            self.chain_deadline_at.map(at),
+            at(now.saturating_add(1)),
+        )
+        .map(|(deadline, kind)| (deadline.as_millisecond(), kind))
+    }
+
+    /// The first deadline of the run in epoch milliseconds, and its kind.
+    /// `None` when the run has neither a run deadline nor a chain deadline.
+    ///
+    /// A drive bounds its work by this deadline. A drive awaits its work
+    /// serially, so no later pass can end the run while that work runs.
+    /// The Postgres scan ends the run at either deadline, so this bound
+    /// takes the earlier one. The chain wins a tie, as in [`Self::fired_timeout`].
+    pub const fn earliest_deadline(&self) -> Option<(i64, TimeoutKind)> {
+        match (self.deadline_at, self.chain_deadline_at) {
+            (Some(run), Some(chain)) if run < chain => Some((run, TimeoutKind::Run)),
+            (_, Some(chain)) => Some((chain, TimeoutKind::Chain)),
+            (Some(run), None) => Some((run, TimeoutKind::Run)),
+            (None, None) => None,
+        }
+    }
 }
 
 /// The columns of one run that each decision cycle reads.
@@ -176,6 +222,9 @@ pub struct CycleRow {
     pub parent: Option<ExecutionId>,
     /// Whether the start metric of the run is not recorded yet.
     pub start_pending: bool,
+    /// The `WorkflowStarted` time in epoch microseconds. A canary probe
+    /// measures its round trip from it. An old row has none.
+    pub started_at: Option<i64>,
 }
 
 /// Read the [`CycleRow`] of `exec_id`.
@@ -187,7 +236,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
              cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
-             sla_ms, sla_deadline_at, start_pending, tenant \
+             sla_ms, sla_deadline_at, start_pending, tenant, chain_execution_timeout_ms, \
+             chain_deadline_at, started_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -204,6 +254,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<i64>>(14)?,
                     r.get::<_, Option<i64>>(15)?,
                     r.get::<_, Option<String>>(17)?,
+                    r.get::<_, Option<i64>>(18)?,
+                    r.get::<_, Option<i64>>(19)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -212,6 +264,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                 r.get::<_, String>(12)?,
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, bool>(16)?,
+                r.get::<_, Option<i64>>(20)?,
             ))
         })
         .optional()?
@@ -226,6 +279,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         workflow_id,
         parent,
         start_pending,
+        started_at,
     ) = row;
     let parent = parent
         .map(|id| {
@@ -242,6 +296,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         workflow_id,
         parent,
         start_pending,
+        started_at,
     })
 }
 
@@ -282,6 +337,8 @@ type RunConfigColumns = (
     Option<i64>,
     Option<i64>,
     Option<String>,
+    Option<i64>,
+    Option<i64>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -297,6 +354,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         sla_ms,
         sla_deadline_at,
         tenant,
+        chain_execution_timeout_ms,
+        chain_deadline_at,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -315,6 +374,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         sla_ms,
         sla_deadline_at,
         tenant,
+        chain_execution_timeout_ms,
+        chain_deadline_at,
     })
 }
 
@@ -324,7 +385,7 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
-             tenant \
+             tenant, chain_execution_timeout_ms, chain_deadline_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -339,6 +400,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, Option<i64>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
             ))
         })
         .optional()?
@@ -1528,6 +1591,8 @@ mod tests {
             sla_ms: Some(3_000),
             sla_deadline_at: Some(7_000),
             tenant: Some("acme".to_string()),
+            chain_execution_timeout_ms: Some(60_000),
+            chain_deadline_at: Some(61_000),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)
@@ -1562,6 +1627,8 @@ mod tests {
         assert_eq!(child_row.cancel, Some(("stop".to_string(), 1)));
         assert_eq!(child_row.parent, Some(parent));
         assert_eq!(child_row.config.local_retry_at, Some(7_000));
+        assert_eq!(child_row.config.chain_execution_timeout_ms, Some(60_000));
+        assert_eq!(child_row.config.chain_deadline_at, Some(61_000));
 
         let unknown = ExecutionId::new();
         assert!(matches!(
@@ -1616,5 +1683,41 @@ mod tests {
 
         let (empty_next, none) = super::stored_tail(&conn, exec, 9, i64::MAX).unwrap();
         assert_eq!((empty_next, none), (9, 0), "no row at or after the start");
+    }
+
+    /// The earliest deadline takes the earlier one, and its kind. The chain
+    /// wins a tie, as the timeout scan does.
+    #[test]
+    fn earliest_deadline_takes_the_first_deadline_and_its_kind() {
+        use autumn_harvest::timeout_rules::TimeoutKind;
+
+        use super::RunConfig;
+
+        let config = |run: Option<i64>, chain: Option<i64>| RunConfig {
+            deadline_at: run,
+            chain_deadline_at: chain,
+            ..RunConfig::default()
+        };
+        assert_eq!(config(None, None).earliest_deadline(), None);
+        assert_eq!(
+            config(Some(5), None).earliest_deadline(),
+            Some((5, TimeoutKind::Run))
+        );
+        assert_eq!(
+            config(None, Some(7)).earliest_deadline(),
+            Some((7, TimeoutKind::Chain))
+        );
+        assert_eq!(
+            config(Some(5), Some(7)).earliest_deadline(),
+            Some((5, TimeoutKind::Run))
+        );
+        assert_eq!(
+            config(Some(9), Some(7)).earliest_deadline(),
+            Some((7, TimeoutKind::Chain))
+        );
+        assert_eq!(
+            config(Some(7), Some(7)).earliest_deadline(),
+            Some((7, TimeoutKind::Chain))
+        );
     }
 }

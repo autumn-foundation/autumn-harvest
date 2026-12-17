@@ -1,15 +1,18 @@
 //! Execution rows, successors and workflow retries.
 
 use autumn_harvest::payload_depth::PAYLOAD_TOO_DEEP_ERROR_TYPE;
+use autumn_harvest::run_defaults::RunDefaultsCache;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::SqliteResult;
+use crate::shard_identity::IdMint;
 use crate::{queue, store};
 
 use super::admission;
 use super::outcome::StartOutcome;
+use super::spec::chain_deadline_at;
 use super::start_tx::FreshRun;
 use super::support::duration_to_millis_ceil;
 
@@ -29,6 +32,8 @@ pub(super) fn delete_open_rows(conn: &Connection, exec: ExecutionId) -> SqliteRe
 /// [`StartOutcome`]. `Some(id)` in `business_id` records the caller's verbatim
 /// business `workflow_id`. `None` defaults it to the new exec-id string form, so
 /// `ctx.info().workflow_id` is never empty and is distinct per run (issue #698).
+/// A claimed file takes a planned id instead (see [`IdMint::workflow_id`]).
+/// The exec id encodes the slot of a claimed file.
 /// The `input` is moved into the `WorkflowStarted` event (borrowed once for the
 /// row insert first), so it is serialized exactly once.
 ///
@@ -42,8 +47,11 @@ pub(super) fn insert_fresh_execution(
     input: Value,
     fresh: FreshRun<'_>,
 ) -> SqliteResult<StartOutcome> {
-    let exec = ExecutionId::new();
-    let workflow_id = business_id.map_or_else(|| exec.to_string(), str::to_string);
+    let exec = fresh.mint.exec_id();
+    let workflow_id = match business_id {
+        Some(id) => id.to_string(),
+        None => fresh.mint.workflow_id(workflow_name, exec)?,
+    };
     // The keys come from the input before the insert takes it.
     let keys = fresh.admission.map(|p| p.run_keys(&input)).transpose()?;
     insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;
@@ -107,6 +115,21 @@ pub(super) fn insert_run(
     )
 }
 
+/// How a successor run takes the chain lifetime cap of its source.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ChainMode {
+    /// A retry or a same-type continue-as-new. The successor belongs to the
+    /// chain of its source, so both chain values carry over verbatim.
+    Continue,
+    /// A reset or a fork. A new chain origin keeps the chain cap of its
+    /// source, and its chain deadline counts from its own start. No ceiling
+    /// applies, as on Postgres.
+    NewOrigin,
+    /// A rerun. A new chain origin that applies the fleet ceilings again, as
+    /// a fresh start does.
+    Rerun(super::RunCeilings),
+}
+
 /// The [`store::RunConfig`] of a successor of a run with `config` (issue
 /// #2029).
 ///
@@ -114,29 +137,74 @@ pub(super) fn insert_run(
 /// deadline and its SLA deadline count from `anchor`, its own start. Its SLA
 /// has not breached. A continue-as-new starts at attempt 1. A
 /// retry passes the next attempt and the failed run. The successor keeps the
-/// tenant (issue #1977).
+/// tenant (issue #1977). `chain` says how it takes the chain lifetime cap.
 pub(super) fn successor_config(
     config: store::RunConfig,
     anchor: i64,
     start_at: Option<i64>,
     attempt: u32,
     retry_of: Option<ExecutionId>,
+    chain: ChainMode,
 ) -> store::RunConfig {
-    let deadline_at = config
-        .execution_timeout_ms
-        .map(|ms| anchor.saturating_add(ms));
+    let (timeout_ms, chain_ms) = match chain {
+        ChainMode::Continue | ChainMode::NewOrigin => (
+            config.execution_timeout_ms,
+            config.chain_execution_timeout_ms,
+        ),
+        ChainMode::Rerun(ceilings) => rerun_timeouts(&config, ceilings),
+    };
+    let chain_deadline_at = match chain {
+        ChainMode::Continue => config.chain_deadline_at,
+        ChainMode::NewOrigin | ChainMode::Rerun(_) => {
+            chain_ms.and_then(|ms| chain_deadline_at(anchor, ms))
+        }
+    };
+    // A capped timeout clamps the SLA again, as the Postgres start does.
+    let sla_ms = config
+        .sla_ms
+        .map(|sla| timeout_ms.map_or(sla, |hard| sla.min(hard)));
     store::RunConfig {
-        execution_timeout_ms: config.execution_timeout_ms,
-        deadline_at,
+        execution_timeout_ms: timeout_ms,
+        deadline_at: timeout_ms.map(|ms| anchor.saturating_add(ms)),
         start_at,
         attempt,
         retry_policy_json: config.retry_policy_json,
         retry_of,
         local_retry_at: None,
-        sla_ms: config.sla_ms,
-        sla_deadline_at: config.sla_ms.map(|ms| anchor.saturating_add(ms)),
+        sla_ms,
+        sla_deadline_at: sla_ms.map(|ms| anchor.saturating_add(ms)),
         tenant: config.tenant,
+        chain_execution_timeout_ms: chain_ms,
+        chain_deadline_at,
     }
+}
+
+/// The run timeout and the chain cap of a rerun of a run with `config`.
+///
+/// The execution ceiling caps the timeout of the source. The chain ceiling
+/// resolves with the chain cap of the source under the start rule. So the
+/// ceiling is also the default of a source with no chain cap.
+fn rerun_timeouts(
+    config: &store::RunConfig,
+    ceilings: super::RunCeilings,
+) -> (Option<i64>, Option<i64>) {
+    let timeout_ms = config.execution_timeout_ms.map(|ms| {
+        ceilings
+            .max_workflow_execution_timeout
+            .map_or(ms, |ceiling| ms.min(duration_to_millis_ceil(ceiling)))
+    });
+    let chain = autumn_harvest::timeout_rules::effective_chain_timeout(
+        config
+            .chain_execution_timeout_ms
+            .map(jiff::SignedDuration::from_millis),
+        ceilings
+            .max_workflow_chain_timeout
+            .and_then(autumn_harvest::time::from_std_bounded),
+    );
+    let chain_ms = chain
+        .and_then(|d| std::time::Duration::try_from(d).ok())
+        .map(duration_to_millis_ceil);
+    (timeout_ms, chain_ms)
 }
 
 /// A workflow retry that a failed run starts (issue #2029).
@@ -147,25 +215,52 @@ pub(super) struct RetryPlan {
     start_at: i64,
 }
 
-/// The retry of a run that failed with `failure`, if its frozen policy allows
-/// one (issue #2029).
+/// The failed run that a retry plan reads: its stored values, its type and
+/// its id.
+pub(super) struct FailedRun<'a> {
+    /// The stored values of the run, with its frozen retry policy.
+    pub(super) config: &'a store::RunConfig,
+    /// The workflow type of the run. Its run-default override applies.
+    pub(super) workflow_name: &'a str,
+    /// The failed run. Its id seeds the jitter.
+    pub(super) exec: ExecutionId,
+}
+
+/// The retry of a run that failed with `failure`, if its policy allows one
+/// (issue #2029).
 ///
-/// The rules are the Postgres ones. A run retries while its attempt is below
-/// `max_attempts`. A `HandlerPanic` never retries. A typed failure retries
-/// unless the policy lists its type. A legacy failure retries unless the
-/// policy lists its message. The backoff uses the policy and a seed from the
-/// failed exec id. This arm sees only an author failure, so non-determinism,
-/// a cap, an unsupported feature and a timeout never retry.
+/// The rules are the Postgres ones. The retry fields of the operator
+/// override apply over the stored policy, unless a schedule chose it. The
+/// fleet `ceiling` clamps the attempts of the override. A stored policy
+/// that does not decode starts no retry. A run retries while its attempt is
+/// below `max_attempts`. A `HandlerPanic` never retries. A typed failure
+/// retries unless the policy lists its type. A legacy failure retries
+/// unless the policy lists its message. The backoff uses the policy and a
+/// seed from the failed exec id. This arm sees only an author failure, so
+/// non-determinism, a cap, an unsupported feature and a timeout never
+/// retry.
 pub(super) fn retry_plan(
-    config: &store::RunConfig,
+    run: &FailedRun<'_>,
     failure: &autumn_harvest::failure::DecodedWorkflowFailure,
-    exec: ExecutionId,
+    overrides: &RunDefaultsCache,
+    ceiling: Option<u32>,
     now: i64,
 ) -> SqliteResult<Option<RetryPlan>> {
+    let FailedRun {
+        config,
+        workflow_name,
+        exec,
+    } = *run;
     let Some(json) = &config.retry_policy_json else {
         return Ok(None);
     };
-    let policy: autumn_harvest::policy::RetryPolicy = serde_json::from_str(json)?;
+    let stored: Value = serde_json::from_str(json)?;
+    let Some((policy, source)) = autumn_harvest::workflow_retry::decode_stored(&stored) else {
+        return Ok(None);
+    };
+    // A retry successor copies the stored policy, never this one. So a clear
+    // of the override restores the code value at the next failure.
+    let policy = overrides.apply_retry(workflow_name, policy, source, ceiling);
     let error_type = failure.error_type.as_deref();
     if config.attempt >= policy.max_attempts
         || error_type == Some(autumn_harvest::failure::ERROR_TYPE_HANDLER_PANIC)
@@ -195,8 +290,9 @@ pub(super) fn retry_plan(
 /// (issue #2029).
 ///
 /// The successor gets the same input, timeout and policy, and the next
-/// attempt. Its `workflow_id` is its own exec id, as on Postgres. Every signal
-/// row of `exec` moves to it, undelivered. The failed run then gets
+/// attempt. Its `workflow_id` is its own exec id, as on Postgres. Its exec id
+/// encodes the slot of the file, as Postgres encodes the current shard. Every
+/// signal row of `exec` moves to it, undelivered. The failed run then gets
 /// `WorkflowRetryScheduled` after its `WorkflowFailed`.
 pub(super) fn start_retry(
     conn: &Connection,
@@ -204,8 +300,9 @@ pub(super) fn start_retry(
     workflow_name: &str,
     config: store::RunConfig,
     plan: &RetryPlan,
+    mint: IdMint<'_>,
 ) -> SqliteResult<()> {
-    let successor = ExecutionId::new();
+    let successor = mint.exec_id();
     let input = store::execution_input(conn, exec)?;
     let config = successor_config(
         config,
@@ -213,6 +310,7 @@ pub(super) fn start_retry(
         Some(plan.start_at),
         plan.attempt,
         Some(exec),
+        ChainMode::Continue,
     );
     insert_run(
         conn,
@@ -227,6 +325,7 @@ pub(super) fn start_retry(
             input_check: None,
             admission: None,
             gated: false,
+            mint,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search

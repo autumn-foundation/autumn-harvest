@@ -204,6 +204,14 @@ pub struct HistoryMatcher {
     /// (#510) *reopens* is not a tail. That case keeps its own redrive-anchored
     /// transparency rule.
     terminal_failure_tail: Option<usize>,
+    /// Whether a replay probe hid the `WorkflowCancelled` seal of this
+    /// history (see [`Self::hide_cancel_seal`]).
+    ///
+    /// A cancel seals a run while its body waits. The body records no event
+    /// for the wait, so the seal follows its last command. Once the cursor
+    /// consumes every event before the seal, the body sits where the run
+    /// stopped. A park there is not a divergence.
+    cancel_seal_hidden: bool,
     /// Signal names that a non-blocking claim probed while no unconsumed
     /// command event bounded its scan (issue #1798).
     ///

@@ -143,6 +143,18 @@ impl RetryLimitsPatch {
     }
 }
 
+/// `policy` with its `max_attempts` clamped to the fleet `ceiling`.
+///
+/// Each start applies it before the run stores its policy. `None` sets no
+/// ceiling.
+#[must_use]
+pub fn clamp_attempts(mut policy: RetryPolicy, ceiling: Option<u32>) -> RetryPolicy {
+    if let Some(ceiling) = ceiling {
+        policy.max_attempts = policy.max_attempts.min(ceiling);
+    }
+    policy
+}
+
 /// The JSON that a run stores for `policy` from `source`.
 ///
 /// A schedule policy carries [`SOURCE_KEY`]. A type policy has no extra key,
@@ -368,6 +380,13 @@ mod tests {
         assert!(!patch.is_empty());
         assert!(!patch.sets_any());
         assert!(RetryLimitsPatch::default().is_empty());
+    }
+
+    #[test]
+    fn the_ceiling_clamps_only_a_higher_attempt_count() {
+        assert_eq!(clamp_attempts(code(), Some(2)).max_attempts, 2);
+        assert_eq!(clamp_attempts(code(), Some(9)).max_attempts, 5);
+        assert_eq!(clamp_attempts(code(), None).max_attempts, 5);
     }
 
     #[test]

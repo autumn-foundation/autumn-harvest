@@ -5,6 +5,22 @@ use jiff::Timestamp;
 #[cfg(feature = "db")]
 use jiff_diesel::ToDiesel;
 
+/// Audit operation: Retired a shard's audit-export cursor, permitting
+/// retention to purge its aged records (issue #953, issue #1273).
+///
+/// This discards the compliance guarantee over any record the shard had not
+/// yet shipped. An auditor must be able to name who authorised that, so the
+/// route is admin-gated and audited like every other privileged action here.
+pub const OP_AUDIT_EXPORT_DECOMMISSION: &str = "audit_export.decommission";
+/// Audit operation: Reactivated a shard's retired audit-export cursor
+/// (issue #1273).
+///
+/// The inverse of [`OP_AUDIT_EXPORT_DECOMMISSION`]. Resuming export used to
+/// be an implicit side effect of the exporter's next scanner tick. It is now
+/// its own explicit, audited operator action, for the same reason
+/// retirement is: an auditor must name who decided to resume it.
+pub const OP_AUDIT_EXPORT_REACTIVATE: &str = "audit_export.reactivate";
+
 /// Result of resolving a decommission or reactivate request against the live
 /// cursor. The two share a shape because they are inverse transitions of the
 /// same state machine — see issue #1273.

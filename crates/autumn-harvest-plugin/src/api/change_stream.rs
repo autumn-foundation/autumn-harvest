@@ -2,6 +2,9 @@
 
 use super::auth::has_harvest_admin_access;
 use super::state::HarvestApiState;
+use crate::stream_core::{
+    WORKFLOW_CHANGES_CHANNEL_CAPACITY, WorkflowChangeSignal, run_change_stream,
+};
 use autumn_harvest::types::ShardId;
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -12,17 +15,6 @@ use std::collections::BTreeMap;
 
 /// The longest wait for the `LISTEN` connection of one shard.
 const WORKFLOW_CHANGES_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The shortest gap between two `changed` frames on the change stream.
-const WORKFLOW_CHANGES_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// The shared state of the shard listeners of one change stream.
-#[derive(Default)]
-struct WorkflowChangeSignal {
-    notify: tokio::sync::Notify,
-    count: std::sync::atomic::AtomicU64,
-    closed: std::sync::atomic::AtomicBool,
-}
 
 /// Stops each listener task when the stream ends.
 struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
@@ -83,8 +75,6 @@ pub(super) async fn stream_workflow_changes(
 ) -> axum::response::Response {
     use autumn_harvest::notify::WorkflowEventWaitOutcome;
     use axum::response::sse::{Event, KeepAlive, Sse};
-    use futures::SinkExt as _;
-    use std::sync::atomic::Ordering;
 
     if !has_harvest_admin_access(&api_state, session.map(|s| s.0)).await {
         return AutumnError::unauthorized_msg("authentication required").into_response();
@@ -115,55 +105,23 @@ pub(super) async fn stream_workflow_changes(
                 loop {
                     let outcome = listener.wait_for_notification().await;
                     if matches!(outcome, Ok(WorkflowEventWaitOutcome::ChannelClosed)) {
-                        signal.closed.store(true, Ordering::Release);
-                        signal.notify.notify_one();
+                        signal.close();
                         return;
                     }
                     // A payload that does not parse is still a change.
-                    signal.count.fetch_add(1, Ordering::Relaxed);
-                    signal.notify.notify_one();
+                    signal.note();
                 }
             })
         })
         .collect::<Vec<_>>();
 
     let keepalive = api_state.sse_keepalive_interval();
-    let (mut tx, rx) =
-        futures::channel::mpsc::channel::<Result<Event, std::convert::Infallible>>(4);
+    let (tx, rx) = futures::channel::mpsc::channel::<Result<Event, std::convert::Infallible>>(
+        WORKFLOW_CHANGES_CHANNEL_CAPACITY,
+    );
     tokio::spawn(async move {
         let _listeners = AbortOnDrop(tasks);
-        loop {
-            // `Notify` keeps one permit, so changes during the gap below
-            // join into the next frame.
-            tokio::select! {
-                () = signal.notify.notified() => {}
-                () = tokio::time::sleep(keepalive) => {
-                    if tx.is_closed() {
-                        return;
-                    }
-                    continue;
-                }
-            }
-            if std::sync::atomic::AtomicBool::load(&signal.closed, Ordering::Acquire) {
-                let frame = Event::default()
-                    .event("stream-error")
-                    .data(r#"{"error":"listener_closed","retry":true}"#);
-                let _ = tx.send(Ok(frame)).await;
-                return;
-            }
-            let count = signal.count.swap(0, Ordering::Relaxed);
-            // A late permit from a change that the last frame counted.
-            if count == 0 {
-                continue;
-            }
-            let frame = Event::default()
-                .event("changed")
-                .data(serde_json::json!({ "notifications": count }).to_string());
-            if tx.send(Ok(frame)).await.is_err() {
-                return;
-            }
-            tokio::time::sleep(WORKFLOW_CHANGES_MIN_GAP).await;
-        }
+        run_change_stream(signal, keepalive, tx).await;
     });
 
     Sse::new(rx)

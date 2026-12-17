@@ -153,7 +153,7 @@ impl SqliteRuntime {
     pub(in crate::runtime) fn gate_owner(&self, workflow_name: &str) -> Option<&'static str> {
         self.workflow_policies
             .get(workflow_name)
-            .and_then(|policy| policy.admission.owner)
+            .and_then(|policy| policy.admission().owner)
     }
 
     /// Create an admission gate, as the Postgres `create_gate` does.

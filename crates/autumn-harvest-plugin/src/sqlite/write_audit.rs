@@ -105,6 +105,7 @@ impl WriteAudit<'_> {
             shard_id: row.shard,
             idempotency_key: if row.keyed { self.key } else { None },
             actor: None,
+            source: None,
         };
         audit_outcome(state, headers, &audit, &outcome).await;
     }

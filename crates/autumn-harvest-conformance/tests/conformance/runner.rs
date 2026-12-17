@@ -76,29 +76,12 @@ async fn verdict(scenario: &Scenario, execution: &Execution) -> String {
     }
 }
 
-/// Whether a history ends with an external cancel or terminate.
-///
-/// The core replayer does not model either. It reports a mismatch at the
-/// `WorkflowCancelled` event on both backends.
-const fn ends_by_operator(events: &[WorkflowEvent]) -> bool {
-    matches!(events.last(), Some(WorkflowEvent::WorkflowCancelled { .. }))
-}
-
-/// Rule R1: each history replays with `ReplaySucceeded`. Rule R2: a history
-/// that an operator ended must get the same verdict on both backends.
+/// Rule R1: each history replays with `ReplaySucceeded`. A history that an
+/// operator cancelled or terminated replays up to its seal, so R1 covers it.
 async fn replay_problems(scenario: &Scenario, pg: &Run, sqlite: &Run) -> Vec<String> {
     let mut out = Vec::new();
     for (p, s) in pg.executions.iter().zip(&sqlite.executions) {
         let (pv, sv) = (verdict(scenario, p).await, verdict(scenario, s).await);
-        if ends_by_operator(&p.events) && ends_by_operator(&s.events) {
-            if pv != sv {
-                out.push(format!(
-                    "{} replay verdicts differ: postgres {pv}, sqlite {sv}",
-                    p.role
-                ));
-            }
-            continue;
-        }
         for (backend, v) in [("postgres", &pv), ("sqlite", &sv)] {
             if v != "ReplaySucceeded" {
                 out.push(format!("{backend} {} history does not replay: {v}", p.role));

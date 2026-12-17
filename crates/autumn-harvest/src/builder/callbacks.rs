@@ -236,4 +236,15 @@ impl HarvestBuilder {
         self.audit_export_config.lease = lease;
         self
     }
+
+    /// Replace every `audit_export_*` option with `config` (issue #953).
+    ///
+    /// `HarvestPlugin::audit_export` calls it, so a plugin app sets the
+    /// export on either backend. [`try_build`](Self::try_build) checks the
+    /// result as it checks each single option.
+    #[must_use]
+    pub fn audit_export(mut self, config: crate::audit_export::AuditExportBuilderConfig) -> Self {
+        self.audit_export_config = config;
+        self
+    }
 }

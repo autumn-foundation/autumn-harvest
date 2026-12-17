@@ -178,14 +178,41 @@ pub(super) fn normalize_running_build_id(configured: Option<String>) -> Option<S
     configured.filter(|build_id| !build_id.is_empty())
 }
 
+/// The audit status and summary of one replay canary request.
+///
+/// Both backends write this row, so an operator reads one audit shape. A
+/// `fail` verdict or an error writes `failed`.
+pub fn replay_canary_audit(
+    outcome: Result<&autumn_harvest::testing::ReplayCanaryReport, &str>,
+) -> (&'static str, String) {
+    use autumn_harvest::audit::{STATUS_FAILED, STATUS_SUCCEEDED};
+    match outcome {
+        Ok(report) => {
+            let summary = format!(
+                "verdict={:?}, sampled={}, succeeded={}, failed={}, truncated={}",
+                report.verdict,
+                report.sampled,
+                report.replay_succeeded,
+                report.replay_failed,
+                report.truncated
+            );
+            let status = if report.verdict == autumn_harvest::testing::CanaryVerdict::Fail {
+                STATUS_FAILED
+            } else {
+                STATUS_SUCCEEDED
+            };
+            (status, summary)
+        }
+        Err(error) => (STATUS_FAILED, error.to_owned()),
+    }
+}
+
 pub(super) async fn run_replay_canary_handler(
     Extension(api_state): Extension<HarvestApiState>,
     headers: axum::http::HeaderMap,
-    Json(options): Json<autumn_harvest::testing::ReplayCanaryOptions>,
+    Json(options): Json<autumn_harvest::testing::canary::ReplayCanaryOptions>,
 ) -> Result<Json<autumn_harvest::testing::ReplayCanaryReport>, AutumnError> {
-    use autumn_harvest::audit::{
-        OP_WORKFLOW_REPLAY_CANARY, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_WORKFLOW, insert_audit,
-    };
+    use autumn_harvest::audit::{OP_WORKFLOW_REPLAY_CANARY, TARGET_WORKFLOW, insert_audit};
     use autumn_harvest::testing::WorkflowReplayer;
 
     let (actor, source, request_id) = audit_context(&headers, &api_state);
@@ -211,6 +238,12 @@ pub(super) async fn run_replay_canary_handler(
     for (name, info) in &runtime.registry().workflows {
         replayer = replayer.register_fn(name.clone(), info.handler);
     }
+    // A run replays under the history policy and the codecs of the live
+    // worker. A classic DAG run has no handler, so no replay can match it.
+    replayer = replayer
+        .with_history_policy(runtime.registry().history_policy())
+        .with_payload_codecs(runtime.registry().payload_codecs().clone())
+        .skip_canary_workflows(runtime.registered_dag_names().iter().cloned());
 
     let result = replayer
         .run_canary(pool.sharded_pool(), options.clone())
@@ -220,19 +253,7 @@ pub(super) async fn run_replay_canary_handler(
 
     match result {
         Ok(report) => {
-            let summary = format!(
-                "verdict={:?}, sampled={}, succeeded={}, failed={}, truncated={}",
-                report.verdict,
-                report.sampled,
-                report.replay_succeeded,
-                report.replay_failed,
-                report.truncated
-            );
-            let status = if report.verdict == autumn_harvest::testing::CanaryVerdict::Fail {
-                STATUS_FAILED
-            } else {
-                STATUS_SUCCEEDED
-            };
+            let (status, summary) = replay_canary_audit(Ok(&report));
             let ar = NewAuditRecord {
                 actor: &actor,
                 operation: OP_WORKFLOW_REPLAY_CANARY,
@@ -251,6 +272,7 @@ pub(super) async fn run_replay_canary_handler(
         }
         Err(e) => {
             let error_str = e.to_string();
+            let (status, summary) = replay_canary_audit(Err(&error_str));
             let ar = NewAuditRecord {
                 actor: &actor,
                 operation: OP_WORKFLOW_REPLAY_CANARY,
@@ -259,8 +281,8 @@ pub(super) async fn run_replay_canary_handler(
                 route_or_command: route,
                 request_id: request_id.as_deref(),
                 idempotency_key: None,
-                status: STATUS_FAILED,
-                error_summary: Some(&error_str),
+                status,
+                error_summary: Some(&summary),
                 shard_id: None,
                 source: &source,
             };

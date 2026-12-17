@@ -7,6 +7,9 @@
 //!   `GET /workflows`, and a cursor for the next page.
 //! - `ui/workflows/{id}`: one run with its payloads, its children and a page
 //!   of its history.
+//! - `ui/workflows/{id}/archived-history`: the archived history of a run that
+//!   retention deleted. It is admin only, as on Postgres. When an archiver is
+//!   set, the 404 page of a missing run links an admin to it.
 //!
 //! The pages use the Vantage style and helpers. They link only to SQLite
 //! pages and JSON routes. The Postgres pages for DAGs, workers, schedules
@@ -30,7 +33,13 @@ use serde_json::Value;
 
 use super::api::{ApiState, map_error, parse_exec};
 use super::{HarvestSqlite, HarvestSqliteError};
+use crate::api::HarvestApiState;
+use crate::tenant::VerifiedTenant;
 use crate::ui::{STYLE, format_timestamp, json_card, kv, short_id, state_badge, url_encode};
+use autumn_harvest::audit::SOURCE_UI;
+use autumn_web::session::Session;
+use axum::http::HeaderMap;
+use axum::{Extension, middleware};
 
 /// The rows of one list page.
 const LIST_PAGE: u32 = 50;
@@ -38,13 +47,23 @@ const LIST_PAGE: u32 = 50;
 /// The events of one history page on the run page.
 const EVENT_PAGE: u32 = 100;
 
+/// The route template of the archive page, as on Postgres.
+const ARCHIVE_PAGE_ROUTE: &str = "GET /ui/workflows/{id}/archived-history";
+
 /// The Vantage routes, relative to the API mount.
-pub(super) fn routes() -> Router<ApiState> {
+///
+/// The archive page takes the admin gate of the archive route.
+pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
         .route("/ui", get(index))
         .route("/ui/", get(index))
         .route("/ui/workflows", get(list))
         .route("/ui/workflows/{id}", get(detail))
+        .route(
+            "/ui/workflows/{id}/archived-history",
+            get(archived_history).route_layer(admin),
+        )
 }
 
 /// `GET ui` goes to the run list, with the Postgres `Location`.
@@ -428,6 +447,9 @@ async fn detail(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    session: Option<Extension<Session>>,
+    token: Option<Extension<crate::api_token::TokenPrincipal>>,
+    role: Option<Extension<crate::roles::RolePrincipal>>,
 ) -> Response {
     let up = "../";
     let exec = match parse_exec(&id) {
@@ -447,6 +469,85 @@ async fn detail(
                 &detail_body(exec, &detail),
             ),
         ),
-        Err(error) => error_response(error, up),
+        Err(error) => {
+            let error = map_error(error);
+            if error.status() != StatusCode::NOT_FOUND {
+                return error_page(error.status(), up, &error.to_string());
+            }
+            let admin = token.is_some()
+                || role.is_some()
+                || crate::api::has_harvest_admin_access(
+                    &state.flags,
+                    session.map(|Extension(session)| session),
+                )
+                .await;
+            missing_run_page(&handle, exec, admin, &error.to_string())
+        }
+    }
+}
+
+/// The 404 page of a missing run.
+///
+/// Retention deletes a pruned run from the file. When an archiver is set,
+/// the page links an admin to the archive, as on Postgres. Other callers
+/// get the plain error page, because the archive page is admin only.
+fn missing_run_page(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    admin: bool,
+    message: &str,
+) -> Response {
+    let up = "../";
+    if !admin || handle.retention().archiver().0.is_none() {
+        return error_page(StatusCode::NOT_FOUND, up, message);
+    }
+    let body = crate::ui::archived_history_hint_card(&exec.to_string(), "the Harvest file");
+    page(
+        StatusCode::NOT_FOUND,
+        layout("Execution not found · Vantage", up, &body),
+    )
+}
+
+/// `GET ui/workflows/{id}/archived-history`.
+///
+/// The page reads the archive through the API route code. So it keeps the
+/// statuses, the tenant scope and the decode gate of the route.
+async fn archived_history(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<Extension<Session>>,
+    verified: Option<Extension<VerifiedTenant>>,
+) -> Response {
+    let up = "../../";
+    let exec = match parse_exec(&id) {
+        Ok(exec) => exec,
+        Err(error) => return error_page(error.status(), up, &error.to_string()),
+    };
+    let decoder = super::decode::decoder(&state, session).await;
+    let scope = super::archived_history::read_scope(&state, verified);
+    let doc = super::archived_history::fetch(
+        &state,
+        &headers,
+        exec,
+        scope.as_deref(),
+        decoder,
+        ARCHIVE_PAGE_ROUTE,
+        Some(SOURCE_UI),
+    )
+    .await;
+    match doc {
+        Ok(doc) => {
+            let name = doc.workflow_name.clone();
+            page(
+                StatusCode::OK,
+                layout(
+                    &format!("Archived history · {name} · Vantage"),
+                    up,
+                    &crate::ui::render_archived_history_body(&doc, "the Harvest file"),
+                ),
+            )
+        }
+        Err(error) => error_page(error.status(), up, &error.to_string()),
     }
 }

@@ -170,6 +170,9 @@ pub struct ExecutionFilter {
     pub legal_hold_at: Option<Timestamp>,
     /// Only runs that breached their SLA. `false` matches every run.
     pub sla_breached: bool,
+    /// Leave out the runs of the synthetic liveness canary, as the Postgres
+    /// run list does. `false` keeps them.
+    pub exclude_canaries: bool,
     /// Only rows before this cursor. `None` reads from the newest row.
     pub before: Option<ListCursor>,
     /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
@@ -266,6 +269,13 @@ impl ExecutionFilter {
     #[must_use]
     pub const fn sla_breached(mut self) -> Self {
         self.sla_breached = true;
+        self
+    }
+
+    /// Leave out the runs of the synthetic liveness canary.
+    #[must_use]
+    pub const fn exclude_canaries(mut self) -> Self {
+        self.exclude_canaries = true;
         self
     }
 
@@ -521,6 +531,23 @@ impl SqliteReader {
         filter: &crate::HistoryFilter,
     ) -> SqliteResult<crate::HistoryPage> {
         crate::history_page::history_page(&self.conn, exec, filter)
+    }
+
+    /// The run that holds the key `(workflow_name, workflow_id)` in this
+    /// file, and its state.
+    ///
+    /// A run holds its key in each state except `CONTINUED_AS_NEW` and
+    /// `TERMINATED`, as the reuse check of a start reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn key_holder(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> SqliteResult<Option<(ExecutionId, String)>> {
+        crate::store::find_active_execution_by_key(&self.conn, workflow_name, workflow_id)
     }
 
     /// The run that `exec` continued as, or the retry that it started, if
@@ -860,6 +887,70 @@ impl SqliteReader {
         crate::version_reads::open_runs_by_workflow(&self.conn, workflow_name, sample)
     }
 
+    /// The runs of the batch history export, newest history first.
+    ///
+    /// The order and the updated window use the time of the newest event of
+    /// each run, as on Postgres. Ties go to the larger run id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn history_export_rows(
+        &self,
+        filter: &crate::HistoryExportFilter,
+    ) -> SqliteResult<Vec<crate::HistoryExportRow>> {
+        crate::history_export::history_export_rows(&self.conn, filter)
+    }
+
+    /// The runs of the stratified history sample, by workflow type.
+    ///
+    /// Each type gives its first runs in the start order of `filter`, and
+    /// each row counts the runs of its type. The global budget lowers the
+    /// share of each type, but never below one run. A canary run never
+    /// comes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn history_sample_rows(
+        &self,
+        filter: &crate::HistorySampleFilter,
+    ) -> SqliteResult<Vec<crate::HistorySampleRow>> {
+        crate::history_export::history_sample_rows(&self.conn, filter)
+    }
+
+    /// The running runs of the replay canary, newest first, with the replay
+    /// input of each run. The input decodes with the codecs of this reader.
+    ///
+    /// `workflow_name` narrows the rows to one type. A run of a name in
+    /// `skipped` is left out. At most `limit` runs come back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails. A history that
+    /// the codecs of this reader cannot read fails the `replay` of its own
+    /// sample only.
+    pub fn canary_sample(
+        &self,
+        workflow_name: Option<&str>,
+        skipped: &[String],
+        limit: usize,
+    ) -> SqliteResult<Vec<crate::CanarySample>> {
+        crate::version_reads::canary_sample(&self.conn, workflow_name, skipped, limit)
+    }
+
+    /// The newest runs of the synthetic liveness canary, at most `limit`.
+    ///
+    /// The newest close comes first, and an open run comes last. The read
+    /// takes no payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn canary_rows(&self, limit: u32) -> SqliteResult<Vec<crate::CanaryRun>> {
+        crate::admin_reads::canary_rows(&self.conn, limit)
+    }
+
     /// The usage of each group in the window of `query`, by group name.
     /// It has the metrics of the Postgres usage report.
     ///
@@ -1189,6 +1280,9 @@ fn build_query(
         let p = bind(&mut params, Param::Text(name.clone()));
         terms.push(format!("cast(workflow_name as blob) = cast({p} as blob)"));
     }
+    if filter.exclude_canaries {
+        terms.push(NOT_A_CANARY.to_string());
+    }
     if let Some(exec_id) = &filter.exec_id {
         // A plain compare, so the primary key answers it.
         let p = bind(&mut params, Param::Text(exec_id.clone()));
@@ -1253,6 +1347,10 @@ fn build_query(
     );
     Ok((sql, params))
 }
+
+/// The term that keeps the canary runs out of a list. The prefix is the
+/// literal of `CANARY_WORKFLOW_NAME_PREFIX`, as the Postgres list names it.
+pub const NOT_A_CANARY: &str = "substr(workflow_name, 1, 22) <> '__harvest_canary_probe'";
 
 /// Add the terms of the triage tags and the legal hold of `filter`.
 ///

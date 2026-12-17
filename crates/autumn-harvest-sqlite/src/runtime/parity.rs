@@ -23,7 +23,6 @@ use crate::schedule::{OVERRIDE_REFUSALS, SCHEDULE_REFUSALS};
 /// Each refused or ignored option of the runtime, with the issue that ports
 /// it. Remove an entry when its gap closes. Never add one.
 const RUNTIME_GAPS: &[(&str, u32)] = &[
-    ("WorkflowInfo.chain_execution_timeout", 2019),
     ("ActivityInfo.default_queue", 2948),
     ("WorkflowSchedule.all_writable_shards", 2949),
     ("WorkflowSchedule.queue_name", 2948),
@@ -71,7 +70,7 @@ fn workflow_census() -> Vec<(&'static str, Field)> {
         module => Inert,
         handler => Honored,
         execution_timeout => Honored,
-        chain_execution_timeout => Ignored,
+        chain_execution_timeout => Honored,
         sla => Honored,
         concurrency => Honored,
         debounce => Honored,

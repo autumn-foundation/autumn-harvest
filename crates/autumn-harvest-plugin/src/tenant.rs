@@ -16,7 +16,9 @@
 //!    passes. List routes, admin routes, token mint, Vantage and the other
 //!    start paths are not tenant-scoped.
 //! 4. On a route with an execution id, the live run must have tenant `T`.
-//!    Otherwise the answer is `404`, the same as for an unknown id.
+//!    Otherwise the answer is `404`, the same as for an unknown id. The
+//!    archived-history route reads no live run. Its handler checks the
+//!    tenant that the archive keeps, with the same `404`.
 //! 5. A start that meets a run of another tenant gets `409`. The engine
 //!    refuses it before it attaches, cancels or replaces anything (see
 //!    [`autumn_harvest::HarvestError::TenantConflict`]). Every `409` answer
@@ -123,16 +125,22 @@ pub const TENANT_SCOPED_ROUTES: &[&str] = &[
     "POST /workflows/{id}/update/{update_name}",
     "GET /workflows/{id}/update/{update_id}/result",
     "GET /workflows/{id}/stream/durable",
+    ARCHIVE_ROUTE,
 ];
 
 /// The one start route a tenant-bound caller may use.
 const START_ROUTE: &str = "POST /workflows/{workflow_name}/start";
+
+/// The archive of a run that retention removed. No live row holds its
+/// tenant, so the handler checks the tenant of the archive.
+const ARCHIVE_ROUTE: &str = "GET /workflows/{id}/archived-history";
 
 /// What the binding layer knows about one route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
     Start,
     Run,
+    Archive,
 }
 
 fn route_scope(method: &Method, path: &str) -> Option<Scope> {
@@ -141,10 +149,10 @@ fn route_scope(method: &Method, path: &str) -> Option<Scope> {
         build_route_matchers(
             "TENANT_SCOPED_ROUTES",
             TENANT_SCOPED_ROUTES.iter().map(|route| {
-                let scope = if *route == START_ROUTE {
-                    Scope::Start
-                } else {
-                    Scope::Run
+                let scope = match *route {
+                    START_ROUTE => Scope::Start,
+                    ARCHIVE_ROUTE => Scope::Archive,
+                    _ => Scope::Run,
                 };
                 (*route, scope)
             }),
@@ -441,7 +449,9 @@ pub(crate) async fn enforce_tenant_binding(
         }
     }
 
-    if scope == Scope::Run {
+    // The archive handler reads `VerifiedTenant` and serves only an archive
+    // of that tenant. Any other archive is the same `404` as a missing one.
+    if matches!(scope, Scope::Run | Scope::Archive) {
         return next.run(request).await;
     }
 

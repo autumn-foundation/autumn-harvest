@@ -247,6 +247,7 @@ async fn effective_config_served_from_installed_runtime_without_a_set_call() {
         json!(90_u64 * 24 * 3600 * 1000)
     );
     assert_eq!(config.body["tls"]["stored"], Value::Null);
+    super::wire_contract::override_counts_shape(&config.body["overrides"]);
     assert_eq!(
         config.body["overrides"],
         json!({
@@ -260,9 +261,11 @@ async fn effective_config_served_from_installed_runtime_without_a_set_call() {
 
 // ── Override list (run_defaults_integration.rs) ─────────────────────────────
 
-/// Mirrors `the_override_list_names_actor_reason_and_time`: the list names
-/// each schedule override with its fields, actor, reason and time, and
-/// `GET /admin/config` counts it.
+/// Mirrors `the_override_list_names_actor_reason_and_time` for an override
+/// that the schedule route stores. The list names each schedule,
+/// run-default and activity default override with its fields, actor, reason
+/// and time, and `GET /admin/config` counts each one.
+/// `run_defaults_parity.rs` holds the full twin.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_override_list_names_each_schedule_override() {
     let dir = tempfile::tempdir().unwrap();
@@ -288,9 +291,31 @@ async fn the_override_list_names_each_schedule_override() {
             .await,
     );
     assert_eq!(patched.status, 200, "{patched:?}");
+    let patched = answer(
+        &client
+            .patch("/harvest/admin/workflow-types/billed/run-defaults")
+            .json(&json!({ "sla_secs": 60, "reason": "tighter" }))
+            .send()
+            .await,
+    );
+    assert_eq!(patched.status, 200, "{patched:?}");
+    let patched = answer(
+        &client
+            .patch("/harvest/admin/activity-types/always_refuse/defaults")
+            .json(&json!({ "retry_max_attempts": 1, "reason": "flaky partner" }))
+            .send()
+            .await,
+    );
+    assert_eq!(patched.status, 200, "{patched:?}");
 
     let listed = get(&client, "/admin/overrides").await;
     assert_eq!(listed.status, 200, "{listed:?}");
+    super::wire_contract::overrides_view_shape(&listed.body);
+    let run_default = &listed.body["run_default_overrides"][0];
+    assert_eq!(run_default["workflow_name"], json!("billed"));
+    assert_eq!(run_default["sla_secs"], json!(60));
+    assert_eq!(run_default["reason"], json!("tighter"));
+    assert!(run_default["updated_by"].is_string(), "{run_default}");
     let entry = &listed.body["schedule_overrides"][0];
     assert_eq!(entry["kind"], json!("workflow"));
     assert_eq!(entry["name"], json!("nightly"));
@@ -300,11 +325,24 @@ async fn the_override_list_names_each_schedule_override() {
     assert!(entry["created_at"].is_string(), "{entry}");
     assert!(entry["updated_at"].is_string(), "{entry}");
     assert_eq!(entry["shard_ids"], json!([0]));
+    let activity = &listed.body["activity_default_overrides"][0];
+    assert_eq!(activity["activity_name"], json!("always_refuse"));
+    assert_eq!(activity["retry_max_attempts"], json!(1));
+    assert_eq!(activity["reason"], json!("flaky partner"));
+    assert!(activity["updated_by"].is_string(), "{activity}");
     assert_eq!(listed.body["unavailable_shards"], json!([]));
 
     let config = get(&client, "/admin/config").await;
     assert_eq!(config.status, 200, "{config:?}");
-    assert_eq!(config.body["overrides"]["schedule_overrides"], json!(1));
+    assert_eq!(
+        config.body["overrides"],
+        json!({
+            "schedule_overrides": 1,
+            "run_default_overrides": 1,
+            "activity_default_overrides": 1,
+            "unavailable_shards": 0
+        })
+    );
 }
 
 // ── Preflight (preflight_integration.rs) ────────────────────────────────────
@@ -346,6 +384,64 @@ async fn preflight_endpoint_returns_all_green_single_shard_report() {
         .find(|check| check["name"] == "shard_availability")
         .expect("shard_availability");
     assert_eq!(shards["details"]["shards"][0]["shard_id"], json!(0));
+}
+
+/// Store one dead letter of a gone run in the Harvest file under `dir`.
+fn dead_letter(dir: &Path) {
+    rusqlite::Connection::open(dir.join("app.harvest.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+                input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+                quota_key) \
+             VALUES (?1, ?2, 'default', 'workflow', ?3, NULL, '{}', 'boom', 1, 0, \
+                     NULL, NULL, 'billed', NULL)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+}
+
+/// The `dlq_read_access` check of `report`.
+fn dlq_check(report: &Answer) -> Value {
+    report.body["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "dlq_read_access")
+        .cloned()
+        .unwrap_or_else(|| panic!("no dlq_read_access check: {report:?}"))
+}
+
+/// The preflight reads the dead letters of the file, as the Postgres check
+/// reads each shard. It reports the depth of the one shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_reports_the_dead_letter_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let empty = dlq_check(&get(&client, "/admin/preflight").await);
+    assert_eq!(empty["status"], "pass", "{empty}");
+    assert_eq!(
+        empty["summary"],
+        "dead-letter queue read access is available on every configured shard"
+    );
+    assert_eq!(empty["affected_shards"], json!([]));
+    assert_eq!(
+        empty["details"]["shards"],
+        json!([{ "shard_id": 0, "status": "pass", "dead_letter_count": 0 }])
+    );
+
+    dead_letter(dir.path());
+    dead_letter(dir.path());
+    let report = get(&client, "/admin/preflight").await;
+    assert_eq!(report.body["overall_status"], "pass", "{report:?}");
+    let check = dlq_check(&report);
+    assert_eq!(check["details"]["shards"][0]["dead_letter_count"], json!(2));
 }
 
 // ── Usage (usage_integration.rs) ────────────────────────────────────────────

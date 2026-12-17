@@ -62,9 +62,9 @@ pub async fn dispatch(
 
     // A SQLite app starts and signals through its handle (issue #2471).
     #[cfg(feature = "sqlite")]
-    if let Some(handle) = api_state.sqlite_handle() {
-        let response = match handle {
-            Ok(handle) => sqlite_dispatch(&handle, request, workflow_id.clone()).await,
+    if let Some(files) = api_state.sqlite_files() {
+        let response = match files {
+            Ok(files) => sqlite_dispatch(&files, request, workflow_id.clone()).await,
             // `503` is transient, so the message waits for the boot.
             Err(error) => axum::response::IntoResponse::into_response(error),
         };
@@ -136,19 +136,19 @@ pub async fn dispatch(
 /// in the dead-letter record only.
 #[cfg(feature = "sqlite")]
 async fn sqlite_dispatch(
-    handle: &crate::sqlite::HarvestSqlite,
+    files: &crate::sqlite::StartFiles,
     request: DispatchRequest<'_>,
     workflow_id: String,
 ) -> axum::response::Response {
     let workflow = request.target.workflow();
     match request.target {
         ConnectorTarget::Starts { .. } => {
-            crate::sqlite::triggers::start(handle, workflow, Some(workflow_id), request.payload)
+            crate::sqlite::triggers::start(files, workflow, Some(workflow_id), request.payload)
                 .await
         }
         ConnectorTarget::SignalsWithStart { signal_name, .. } => {
             crate::sqlite::triggers::signal_with_start(
-                handle,
+                files,
                 workflow,
                 workflow_id,
                 signal_name.to_string(),

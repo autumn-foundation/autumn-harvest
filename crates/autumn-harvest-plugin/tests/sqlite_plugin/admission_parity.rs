@@ -342,7 +342,7 @@ async fn the_concurrency_and_quota_views_count_the_open_runs() {
     let (status, quotas) = get(&client, "/admin/quotas").await;
     assert_eq!(status, 200, "{quotas}");
     assert_eq!(quotas["status"], "complete");
-    assert_eq!(quotas["override_source"], "none");
+    assert_eq!(quotas["override_source"], "table");
     let row = &quotas["quotas"][0];
     assert_eq!(
         (row["workflow_name"].clone(), row["quota_key"].clone()),

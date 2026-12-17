@@ -308,7 +308,7 @@ impl crate::SqliteRuntime {
                 workflow_name.to_string(),
             ));
         };
-        let Some(throttle) = policy.admission.throttle else {
+        let Some(throttle) = policy.admission().throttle else {
             return Err(crate::SqliteError::InvalidAdmission(format!(
                 "workflow '{workflow_name}' has no declared start throttle"
             )));

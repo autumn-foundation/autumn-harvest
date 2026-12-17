@@ -2154,7 +2154,7 @@ pub async fn run_workflow_lending_history(
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
 ) -> LentCycle {
-    run_workflow_lending_history_keep(
+    lend_cycle(
         exec_id,
         history,
         handler,
@@ -2177,6 +2177,8 @@ pub async fn run_workflow_lending_history(
         default_activity_retry_policy,
         default_activity_start_to_close,
         false,
+        CycleRouter::Global,
+        None,
     )
     .await
 }
@@ -2188,6 +2190,15 @@ pub async fn run_workflow_lending_history(
 /// parked workflow in [`LentCycle::residency`]. The cycle is otherwise the
 /// same. Resume the workflow with
 /// [`ResidentWorkflow::resume_lending_cycle`](crate::resident::ResidentWorkflow::resume_lending_cycle).
+///
+/// `shard_router` places a non-default child. `None` places none, so such a
+/// spawn gets the `Config` refusal of a context with no router. The context
+/// never reads the process-global router, which a Postgres runtime installs
+/// in the same process.
+///
+/// `activity_overrides` holds the operator overrides of the activity
+/// defaults. A typed call resolves them, as the Postgres worker installs
+/// them. `None` applies none.
 ///
 /// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
 #[doc(hidden)]
@@ -2219,6 +2230,79 @@ pub async fn run_workflow_lending_history_keep(
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
     keep: bool,
+    shard_router: Option<crate::shard::ShardRouter>,
+    activity_overrides: Option<std::sync::Arc<crate::run_defaults::RunDefaultsCache>>,
+) -> LentCycle {
+    lend_cycle(
+        exec_id,
+        history,
+        handler,
+        input,
+        state,
+        history_policy,
+        span_meta,
+        declarative_query_handlers,
+        declarative_update_handlers,
+        workflow_name,
+        max_activity_input_bytes,
+        activity_input_caps,
+        max_signal_payload_bytes,
+        max_workflow_input_bytes,
+        max_current_details_bytes,
+        workflow_log_policy,
+        context_headers,
+        payload_offload_threshold,
+        metrics,
+        default_activity_retry_policy,
+        default_activity_start_to_close,
+        keep,
+        CycleRouter::Placement(shard_router),
+        activity_overrides,
+    )
+    .await
+}
+
+/// Where the context of a lent cycle finds the router of a non-default child
+/// placement.
+enum CycleRouter {
+    /// The process-global router, as a context with no threaded router reads.
+    Global,
+    /// This router, or none. The context never reads the process-global
+    /// router.
+    Placement(Option<crate::shard::ShardRouter>),
+}
+
+/// The body of the lent-cycle entry points.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::implicit_hasher,
+    clippy::fn_params_excessive_bools
+)]
+async fn lend_cycle(
+    exec_id: ExecutionId,
+    history: Vec<WorkflowEvent>,
+    handler: WorkflowHandlerFn,
+    input: Value,
+    state: SharedState,
+    history_policy: WorkflowHistoryPolicy,
+    span_meta: Option<&WorkflowExecuteSpanMeta>,
+    declarative_query_handlers: &[&QueryHandlerInfo],
+    declarative_update_handlers: &[&UpdateHandlerInfo],
+    workflow_name: &str,
+    max_activity_input_bytes: u64,
+    activity_input_caps: &std::collections::HashMap<String, u64>,
+    max_signal_payload_bytes: u64,
+    max_workflow_input_bytes: u64,
+    max_current_details_bytes: usize,
+    workflow_log_policy: Option<crate::context::WorkflowLogPolicy>,
+    context_headers: std::collections::HashMap<String, String>,
+    payload_offload_threshold: Option<u64>,
+    metrics: std::sync::Arc<dyn MetricsRecorder>,
+    default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
+    default_activity_start_to_close: Option<std::time::Duration>,
+    keep: bool,
+    router: CycleRouter,
+    activity_overrides: Option<std::sync::Arc<crate::run_defaults::RunDefaultsCache>>,
 ) -> LentCycle {
     // The key holds the inputs that the parked context depends on. A resume
     // under another key declines.
@@ -2247,6 +2331,14 @@ pub async fn run_workflow_lending_history_keep(
     // lowers it.
     for (name, bytes) in activity_input_caps {
         ctx = ctx.with_activity_input_override(name, *bytes);
+    }
+    if let CycleRouter::Placement(router) = router {
+        ctx = ctx.with_placement_router(router);
+    }
+    // A typed call then resolves the operator override, as on a Postgres
+    // worker.
+    if let Some(cache) = activity_overrides {
+        ctx = ctx.with_activity_overrides(cache);
     }
     ctx.lend_history();
     // The keep future holds the context by value. On the heap, it adds only a
@@ -2970,6 +3062,113 @@ mod tests {
             None,
         )
         .await
+    }
+
+    /// A workflow with one typed call of `charge`.
+    fn typed_charge_workflow<'a>(
+        ctx: &'a WorkflowContext,
+        input: Value,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let info = crate::info::ActivityInfo {
+                name: "charge",
+                module: "executor_tests",
+                default_retry_policy: Some(crate::policy::RetryPolicy::fixed(
+                    4,
+                    std::time::Duration::from_secs(1),
+                )),
+                default_start_to_close: Some(std::time::Duration::from_secs(30)),
+                default_heartbeat_timeout: None,
+                default_schedule_to_start: None,
+                default_schedule_to_close: None,
+                default_queue: None,
+                max_concurrent: None,
+                concurrency_key: None,
+                is_local: false,
+                max_input_bytes: None,
+                max_result_bytes: None,
+                rate_limit_rps: None,
+                rate_limit_burst: None,
+                rate_limit_key: None,
+                rate_limit_key_expr: None,
+                circuit_breaker: None,
+                requires: None,
+                handler: |_ctx, input| Box::pin(async move { Ok(input) }),
+                input_schema: None,
+                output_schema: None,
+            };
+            ctx.execute_activity::<_, Value>(&info, input)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// The kept cycle installs the operator overrides on its context. So a
+    /// typed call schedules with the override, as on a Postgres worker.
+    #[tokio::test]
+    async fn a_kept_cycle_applies_the_activity_override_to_a_typed_call() {
+        let input = serde_json::json!(1);
+        let cache = std::sync::Arc::new(crate::run_defaults::RunDefaultsCache::new());
+        cache.write_through_activity(
+            "charge",
+            crate::activity_defaults::ActivityDefaultFields {
+                retry: crate::workflow_retry::RetryLimits {
+                    max_attempts: Some(1),
+                    ..crate::workflow_retry::RetryLimits::default()
+                },
+                start_to_close: Some(std::time::Duration::from_secs(90)),
+                ..crate::activity_defaults::ActivityDefaultFields::default()
+            },
+        );
+        let history = vec![WorkflowEvent::WorkflowStarted {
+            input: input.clone(),
+            timestamp: Timestamp::now(),
+            last_completion_result: None,
+            last_error: None,
+            scheduled_time: None,
+        }];
+        let lent = run_workflow_lending_history_keep(
+            ExecutionId::new(),
+            history,
+            typed_charge_workflow,
+            input,
+            empty_shared_state(),
+            WorkflowHistoryPolicy::default(),
+            None,
+            &[],
+            &[],
+            "",
+            crate::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+            &std::collections::HashMap::new(),
+            crate::builder::DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
+            crate::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
+            crate::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES,
+            None,
+            std::collections::HashMap::new(),
+            None,
+            std::sync::Arc::new(NoOpMetrics),
+            None,
+            None,
+            false,
+            None,
+            Some(cache),
+        )
+        .await;
+        let WorkflowOutcome::Suspended { commands } = lent.outcome else {
+            panic!("the cycle suspends on the activity");
+        };
+        assert!(
+            matches!(
+                &commands[0],
+                WorkflowCommand::ScheduleActivity {
+                    retry_policy_override: Some(policy),
+                    start_to_close_override: Some(stc),
+                    ..
+                } if policy.max_attempts == 1 && *stc == std::time::Duration::from_secs(90)
+            ),
+            "the typed call takes the override: {:?}",
+            commands[0]
+        );
     }
 
     /// The stored form of each event. `WorkflowEvent` has no `PartialEq`.

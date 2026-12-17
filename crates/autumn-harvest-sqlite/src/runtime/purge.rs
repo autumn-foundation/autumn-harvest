@@ -44,6 +44,56 @@ impl SqliteRuntime {
         retention::purge_with(&mut self.conn, now.as_microsecond(), policy)
     }
 
+    /// Read the next batch of archive candidates under `policy`.
+    ///
+    /// The batch holds the stored history of each run. Pass it to
+    /// [`ArchiveBatch::archive`](crate::ArchiveBatch::archive), then to
+    /// [`commit_archive_batch`](Self::commit_archive_batch). Returns `None`
+    /// when no candidate is left from [`PurgePolicy::resume_from`] on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read fails.
+    pub fn select_archive_batch(
+        &mut self,
+        policy: &PurgePolicy,
+    ) -> SqliteResult<Option<crate::ArchiveBatch>> {
+        self.select_archive_batch_as_of(Timestamp::now(), policy)
+    }
+
+    /// Like [`select_archive_batch`](Self::select_archive_batch), with each
+    /// window counted back from `now`.
+    ///
+    /// # Errors
+    ///
+    /// See [`select_archive_batch`](Self::select_archive_batch).
+    #[doc(hidden)]
+    pub fn select_archive_batch_as_of(
+        &mut self,
+        now: Timestamp,
+        policy: &PurgePolicy,
+    ) -> SqliteResult<Option<crate::ArchiveBatch>> {
+        crate::retention_archive::select(&self.conn, now.as_microsecond(), policy)
+    }
+
+    /// Remove the archived runs of `batch` that are still candidates.
+    ///
+    /// The commit checks each run again in one write transaction. A run
+    /// that gained a hold, an open recorded fork or a redrive since the read
+    /// stays. The report names the blobs to pass to
+    /// [`release_blobs`](Self::release_blobs), and the cursor of the next
+    /// batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
+    pub fn commit_archive_batch(
+        &mut self,
+        batch: crate::ArchiveBatch,
+    ) -> SqliteResult<PurgeReport> {
+        crate::retention_archive::commit(&mut self.conn, batch)
+    }
+
     /// Remove each terminal run closed more than `older_than` ago (issue
     /// #2031). Returns the number of runs removed.
     ///

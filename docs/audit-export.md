@@ -91,6 +91,12 @@ Other knobs:
 | `audit_export_secret(k)` | *(required for a webhook)* | HMAC key for `X-Harvest-Signature`. |
 | `audit_export_sink(s)` | *(none)* | Your own `AuditSink`; takes precedence over the webhook. |
 
+`HarvestBuilder::audit_export(config)` sets every option at once from one
+`AuditExportBuilderConfig`. `HarvestPlugin::audit_export(config)` passes it
+through, on both backends. On SQLite the plugin streams the audit rows of
+the control file as shard `0` (issue #953). See
+[the SQLite backend guide](sqlite-backend.md).
+
 ### Bringing your own sink
 
 `AuditSink` lives in core and has no HTTP dependency, so a Kinesis writer, a
@@ -1040,8 +1046,8 @@ same record, the same digests and the same chain. It streams through the
 machinery of the audit trail, as a second stream with its own cursor, its
 own dense seq and its own keyed chain. The audit stream does not change:
 its rows, its cursor, its seq and its chain bytes stay as they were. The
-audit stream itself runs on Postgres only until #2947. The SQLite plugin
-ignores the `audit_export_*` options.
+audit stream also runs on both backends. On SQLite the plugin exporter
+streams the audit rows of the control file as shard `0`.
 
 ### Turning it on
 

@@ -5,16 +5,17 @@
 //! answers the Postgres response of the route it stands in for. So the
 //! caller reads the answer with its own code, on both backends.
 //!
-//! Each caller gets the handle from `HarvestApiState::sqlite_handle`. That
-//! is `None` on Postgres, and a `503` before startup on SQLite.
+//! Each caller gets the files from `HarvestApiState::sqlite_files`. That is
+//! `None` on Postgres, and a `503` before startup on SQLite. In slot mode
+//! each start goes to the file that the HTTP route of the same call picks.
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest_sqlite::StartOptions;
-use autumn_web::reexports::axum::response::Response;
+use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
 use super::api::{signal_with_start_reply, start_reply};
-use super::{HarvestSqlite, SignalWithStartParams};
+use super::{SignalWithStartParams, StartFiles};
 use crate::api::{AnswerRouteForm, ReservedSignal, ReservedWorkflowType};
 
 /// Start `workflow_name` with an optional business id, under the Postgres
@@ -25,7 +26,7 @@ use crate::api::{AnswerRouteForm, ReservedSignal, ReservedWorkflowType};
 /// A reserved workflow type gets the `403` of the start route (issue
 /// #2972). On Postgres the trigger calls that route, which refuses it.
 pub async fn start(
-    handle: &HarvestSqlite,
+    files: &StartFiles,
     workflow_name: &str,
     workflow_id: Option<String>,
     input: Value,
@@ -33,9 +34,16 @@ pub async fn start(
     if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
         return refusal.response();
     }
+    let handle = match files
+        .start(workflow_name, workflow_id.as_deref(), Some(&input))
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
     let mut options = StartOptions::new().reuse_policy(WorkflowIdReusePolicy::AllowDuplicate);
     options.workflow_id = workflow_id;
-    start_reply(handle, workflow_name, input, options).await
+    start_reply(&handle, workflow_name, input, options).await
 }
 
 /// Signal the run of `(workflow_name, workflow_id)`, or start it first. It
@@ -49,7 +57,7 @@ pub async fn start(
 /// signal-with-start route (issue #2972). On Postgres the trigger calls
 /// that route, which refuses both.
 pub async fn signal_with_start(
-    handle: &HarvestSqlite,
+    files: &StartFiles,
     workflow_name: &str,
     workflow_id: String,
     signal_name: String,
@@ -62,6 +70,10 @@ pub async fn signal_with_start(
     if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
         return refusal.response();
     }
+    let handle = match files.with_start(workflow_name, &workflow_id).await {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
     let request = SignalWithStartParams {
         workflow_name: workflow_name.to_owned(),
         workflow_id,
@@ -71,5 +83,5 @@ pub async fn signal_with_start(
         signal_payload: payload,
         idempotency_key,
     };
-    signal_with_start_reply(handle, request).await
+    signal_with_start_reply(&handle, request).await
 }

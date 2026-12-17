@@ -895,8 +895,13 @@ deletes the run from Postgres. Admin only.
 | 200 | The archive holds the run. The body is the document. |
 | 400 | The id is not a valid execution UUID. |
 | 401 | The caller is not a Harvest admin. |
-| 404 | The archive holds no document for the run. |
-| 503 | No archiver is set, the archiver cannot read back, the store fails, or the read times out. |
+| 404 | The archive holds no document for the run, or the document belongs to another tenant than the bound tenant of the caller. |
+| 503 | No archiver is set, the archiver cannot read back, the store fails, the read times out, or the archiver answers with the document of another run. |
+
+The document has a `tenant` field when its run had a tenant. A
+tenant-bound caller may use this route, and reads only the archives of its
+tenant. The SQLite backend serves the same route and page. There a tenant
+route also reads only the archives of its own file.
 
 Payload fields decode under the same gate as `GET /workflows/{id}/history`.
 Otherwise they stay in their stored form, for example codec envelopes. The

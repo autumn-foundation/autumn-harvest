@@ -1,5 +1,13 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/version_reads.rs`. See `docs/ledger/README.md`.
 
+["canary_sample"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/version_reads.md"
+
 ["open_runs_by_workflow"]
 driver = "per_request"
 backend = ["sqlite"]

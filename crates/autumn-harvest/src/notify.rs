@@ -181,27 +181,8 @@ pub struct WorkflowEventNotifyPayload {
 }
 
 /// Payload sent on [`workflow_progress_channel`] for each published progress
-/// chunk (issue #791).
-///
-/// This is the wire envelope carried in the Postgres `NOTIFY` payload. The
-/// whole envelope must fit within Postgres' 8000-byte `NOTIFY` limit; the
-/// `chunk` is size-capped by the context (see
-/// [`PROGRESS_CHUNK_MAX_BYTES`](crate::context::PROGRESS_CHUNK_MAX_BYTES)) to
-/// leave headroom for the envelope.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ProgressNotifyPayload {
-    /// Monotonic, epoch-prefixed sequence number (strictly increasing over the
-    /// execution's lifetime, so a reconnecting subscriber can detect gaps).
-    pub seq: u64,
-    /// The published chunk (JSON; possibly a truncation marker if the original
-    /// exceeded the size cap).
-    pub chunk: serde_json::Value,
-    /// True for a chunk from an activity (issue #2268). Its `seq` is the index
-    /// of the chunk in its attempt, not the workflow `seq` above. The stream
-    /// route sends it as an `activity` frame with no `id:`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub activity: bool,
-}
+/// chunk (issue #791). Both backends share it.
+pub use crate::progress::ProgressNotifyPayload;
 
 /// Outcome of waiting on a queue listener.
 #[derive(Debug, Clone, PartialEq, Eq)]

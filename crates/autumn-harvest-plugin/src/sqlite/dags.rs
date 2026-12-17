@@ -146,23 +146,52 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError>
 }
 
 /// `GET /dags/{dag_name}/runs`: every run of the DAG, newest first.
+///
+/// In slot mode a trigger writes the home slot of the DAG, and a schedule
+/// fire still writes the control file. So the list reads both files and
+/// merges them, newest first. A read never creates the home slot file.
 async fn runs(
     State(state): State<ApiState>,
     Path(DagParams { dag_name }): Path<DagParams>,
 ) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
     registered(&handle, &dag_name)?;
-    let mut rows = Vec::new();
-    let mut filter = ExecutionFilter::new().workflow_name(dag_name);
+    let mut summaries = all_runs(&handle, &dag_name).await?;
+    let home = match state.fleet.get() {
+        Some(fleet) => super::slots::dag_home(fleet, &dag_name)
+            .await
+            .map_err(map_error)?,
+        None => None,
+    };
+    if let Some(home) = home {
+        summaries.extend(all_runs(&home, &dag_name).await?);
+        summaries.sort_by(|a, b| {
+            let started = |summary: &autumn_harvest_sqlite::ExecutionSummary| {
+                summary.started_at.value().copied()
+            };
+            started(b).cmp(&started(a))
+        });
+    }
+    Ok(Json(Value::Array(
+        summaries.iter().map(summary_json).collect(),
+    )))
+}
+
+/// Every run of the DAG `dag_name` in the file of `handle`, newest first.
+async fn all_runs(
+    handle: &HarvestSqlite,
+    dag_name: &str,
+) -> Result<Vec<autumn_harvest_sqlite::ExecutionSummary>, AutumnError> {
+    let mut summaries = Vec::new();
+    let mut filter = ExecutionFilter::new().workflow_name(dag_name.to_owned());
     loop {
         let page = handle.list(filter.clone()).await.map_err(map_error)?;
-        rows.extend(page.executions.iter().map(summary_json));
+        summaries.extend(page.executions);
         let Some(next) = page.next else {
-            break;
+            return Ok(summaries);
         };
         filter.before = Some(next);
     }
-    Ok(Json(Value::Array(rows)))
 }
 
 /// `GET /dags/{dag_name}/runs/{run_exec_id}`: the run graph.
@@ -493,12 +522,17 @@ fn trigger_error(error: SqliteError) -> AutumnError {
 ///
 /// The body is the DAG `conf`. A `null` body sets none, as on Postgres.
 pub async fn start_tool(
-    handle: HarvestSqlite,
+    files: super::StartFiles,
     flags: &crate::api::HarvestApiState,
     dag_name: &str,
     headers: HeaderMap,
     body: Value,
 ) -> Response {
+    // In slot mode the run goes to the home slot of the DAG.
+    let handle = match files.dag(dag_name).await {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
     let state = super::mcp::api_state(handle, flags);
     let conf = if body.is_null() { None } else { Some(body) };
     trigger_reply(

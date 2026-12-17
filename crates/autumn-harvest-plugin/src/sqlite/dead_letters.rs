@@ -1,0 +1,573 @@
+//! The dead-letter routes on SQLite, as on Postgres.
+//!
+//! Each route keeps its Postgres path, gate, body, status codes and audit
+//! row. The request parsers and the answer types are those of the Postgres
+//! routes, so the two backends cannot drift on a field.
+//!
+//! - `GET /dead-letters` lists the rows, newest first, with the runbook of
+//!   the workflow type of each row.
+//! - `GET /dead-letters/aggregate` groups the rows by the shared grouping.
+//! - `POST /dead-letters/replay` and `/discard` act on the rows of a bulk
+//!   filter. A form post answers a redirect to the Vantage page.
+//! - `POST /dead-letters/{id}/replay` replays one row.
+//! - `POST /dlq/redrive` reopens the `FAILED` runs of the matched rows.
+//!
+//! One Harvest file is one shard, shard `0`. A route reads and changes the
+//! file of its request: the control file, or the file of the tenant on a
+//! tenant route. A `shard_id` other than `0` selects no row.
+//!
+//! A run here has no task row. So a replay schedules nothing: the drive
+//! pass drives each running run already. The single replay answers the run
+//! id as its `task_id`.
+
+// An audit route label such as `POST /dead-letters/{id}/replay` names an
+// axum path parameter, not a format argument.
+#![allow(clippy::literal_string_with_formatting_args)]
+
+use autumn_harvest::audit::{
+    OP_DLQ_DISCARD_BULK, OP_DLQ_REDRIVE, OP_DLQ_REPLAY, OP_DLQ_REPLAY_BULK, OP_PAYLOAD_DECODE_READ,
+    SOURCE_API, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_DEAD_LETTER,
+};
+use autumn_harvest::dlq_model::{BulkDlqResult, DlqAggregateParams, merge_dlq_aggregates};
+use autumn_harvest::payload_codec::LossyDecodeOutcome;
+use autumn_harvest_sqlite::{DeadLetter, DeadLetterSelection, SqliteError, SqliteReader};
+use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use autumn_web::session::Session;
+use axum::extract::{Path, Query, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router, middleware};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::HarvestSqliteError;
+use super::api::{ApiState, map_error};
+use super::ops::{Audit, AuditOutcome, audit_outcome};
+use crate::api::{
+    DeadLetterListQuery, DlqBulkSelector, HarvestApiState, ParsedBulkDlqRequest, RedriveApiBody,
+    ReplayDeadLetterResponse, dlq_bulk_empty_filter_response, dlq_bulk_flash, dlq_form_redirect,
+    parse_bulk_dlq_request, parse_bulk_replay_request,
+};
+use crate::shard_fanout::FanoutStatus;
+
+/// The shard of the one Harvest file.
+const SHARD: i32 = 0;
+
+const LIST_ROUTE: &str = "GET /dead-letters";
+const REPLAY_ROUTE: &str = "POST /dead-letters/{id}/replay";
+const REDRIVE_ROUTE: &str = "POST /dlq/redrive";
+
+/// The audit summary of a bulk call with no criterion, as on Postgres.
+const EMPTY_FILTER: &str = "empty bulk filter";
+
+/// The dead-letter routes. Each needs harvest admin, as on Postgres. The
+/// two bulk routes take Vantage form posts, so they also need a same-origin
+/// request.
+pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
+    let same_origin = middleware::from_fn(crate::same_origin::require_same_origin);
+    Router::new()
+        .route("/dead-letters", get(list).route_layer(admin.clone()))
+        .route(
+            "/dead-letters/aggregate",
+            get(aggregate).route_layer(admin.clone()),
+        )
+        .route(
+            "/dead-letters/replay",
+            post(bulk_replay)
+                .route_layer(admin.clone())
+                .route_layer(same_origin.clone()),
+        )
+        .route(
+            "/dead-letters/discard",
+            post(bulk_discard)
+                .route_layer(admin.clone())
+                .route_layer(same_origin),
+        )
+        .route(
+            "/dead-letters/{id}/replay",
+            post(replay).route_layer(admin.clone()),
+        )
+        .route("/dlq/redrive", post(redrive).route_layer(admin))
+}
+
+/// `{id}`, by name, so a tenant route can add `{tenant}`.
+#[derive(Deserialize)]
+struct IdParams {
+    id: String,
+}
+
+/// One row of the list, in the Postgres shape: the stored row and the
+/// runbook of its workflow type.
+#[derive(Serialize)]
+struct ListedDeadLetter {
+    #[serde(flatten)]
+    dead_letter: DeadLetter,
+    runbook_url: Option<String>,
+}
+
+/// Write one audit row on the dead letters, best effort.
+async fn audit(
+    state: &ApiState,
+    headers: &HeaderMap,
+    (operation, route, target): (&str, &str, Option<&str>),
+    outcome: &AuditOutcome<'_>,
+) {
+    let row = Audit {
+        operation,
+        target_type: TARGET_DEAD_LETTER,
+        target_id: target,
+        route,
+    };
+    audit_outcome(state, headers, &row, outcome).await;
+}
+
+/// The outcome of a failed call with `summary`.
+const fn failed(summary: Option<&str>) -> AuditOutcome<'_> {
+    AuditOutcome {
+        status: STATUS_FAILED,
+        summary,
+        shard_id: None,
+        idempotency_key: None,
+        actor: None,
+        source: None,
+    }
+}
+
+/// `GET /dead-letters`.
+///
+/// `limit` is 50 by default and at most 200. `owner` keeps the rows of one
+/// triage owner. A run here stores no runbook, so the runbook comes from
+/// the registered workflow type of the row. Postgres copies the same value
+/// from that type at the start of the run.
+async fn list(
+    State(state): State<ApiState>,
+    Query(query): Query<DeadLetterListQuery>,
+    headers: HeaderMap,
+    session: Option<Extension<Session>>,
+) -> Result<Json<Value>, AutumnError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let owner = query.owner;
+    let handle = state.handle()?;
+    let mut rows = handle
+        .read(move |reader| reader.list_dead_letters(limit, owner.as_deref()))
+        .await
+        .map_err(map_error)?;
+    if let Some(codecs) = super::decode::decoder(&state, session).await {
+        let mut outcome = LossyDecodeOutcome::default();
+        for row in &mut rows {
+            outcome = outcome.merged(codecs.decode_column_lossy(&mut row.input));
+            outcome = outcome.merged(crate::api::decode_error_field(&codecs, &mut row.error));
+        }
+        if outcome.touched() {
+            let decoded = AuditOutcome {
+                status: STATUS_SUCCEEDED,
+                shard_id: Some(SHARD),
+                ..AuditOutcome::default()
+            };
+            audit(
+                &state,
+                &headers,
+                (OP_PAYLOAD_DECODE_READ, LIST_ROUTE, None),
+                &decoded,
+            )
+            .await;
+        }
+    }
+    let listed: Vec<ListedDeadLetter> = rows
+        .into_iter()
+        .map(|dead_letter| {
+            let runbook_url = dead_letter
+                .workflow_name
+                .as_deref()
+                .and_then(|name| handle.workflow_info(name))
+                .and_then(|info| info.runbook_url)
+                .map(ToOwned::to_owned);
+            ListedDeadLetter {
+                dead_letter,
+                runbook_url,
+            }
+        })
+        .collect();
+    Ok(Json(
+        serde_json::to_value(listed).map_err(|error| json_error(&error))?,
+    ))
+}
+
+/// `GET /dead-letters/aggregate`. The one file gives the one partial, and
+/// the shared merge shapes it, as on Postgres.
+async fn aggregate(
+    State(state): State<ApiState>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, AutumnError> {
+    let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;
+    let params = DlqAggregateParams::from_query_pairs(&pairs, jiff::Timestamp::now())
+        .map_err(AutumnError::bad_request_msg)?;
+    let read = params.clone();
+    let partial = state
+        .handle()?
+        .read(move |reader: &SqliteReader| reader.aggregate_dead_letters(&read))
+        .await
+        .map_err(map_error)?;
+    let merged = merge_dlq_aggregates(&params, vec![partial]);
+    let mut value = serde_json::to_value(merged).map_err(|error| json_error(&error))?;
+    if let Value::Object(map) = &mut value {
+        map.insert(
+            "status".to_owned(),
+            serde_json::to_value(FanoutStatus::Complete).map_err(|error| json_error(&error))?,
+        );
+        map.insert("unavailable_shards".to_owned(), Value::Array(Vec::new()));
+    }
+    Ok(Json(value))
+}
+
+/// The `500` of a body that does not serialize.
+fn json_error(error: &serde_json::Error) -> AutumnError {
+    AutumnError::internal_server_error_msg(error.to_string())
+}
+
+/// `POST /dead-letters/{id}/replay`.
+///
+/// A malformed id is a `400`, an unknown id a `404`, and a run that is not
+/// running a `409`, as on Postgres. Each outcome writes one audit row.
+async fn replay(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<ReplayDeadLetterResponse>), AutumnError> {
+    let dead_letter_id = match crate::api::parse_uuid(&id, "dead-letter id") {
+        Ok(dead_letter_id) => dead_letter_id,
+        Err(error) => {
+            let labels = (OP_DLQ_REPLAY, REPLAY_ROUTE, Some(id.as_str()));
+            audit(
+                &state,
+                &headers,
+                labels,
+                &failed(Some("malformed dead-letter id")),
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    let target = dead_letter_id.to_string();
+    let labels = (OP_DLQ_REPLAY, REPLAY_ROUTE, Some(target.as_str()));
+    let outcome = state
+        .handle()?
+        .run(move |runtime| runtime.replay_dead_letter(dead_letter_id))
+        .await
+        .map_err(map_error)
+        .and_then(|replayed| replayed.map_err(|error| replay_refusal(dead_letter_id, error)));
+    match outcome {
+        Ok(exec) => {
+            let succeeded = AuditOutcome {
+                status: STATUS_SUCCEEDED,
+                ..AuditOutcome::default()
+            };
+            audit(&state, &headers, labels, &succeeded).await;
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(ReplayDeadLetterResponse {
+                    ok: true,
+                    dead_letter_id: target,
+                    task_id: exec.to_string(),
+                }),
+            ))
+        }
+        Err(error) => {
+            let summary = error.to_string();
+            audit(&state, &headers, labels, &failed(Some(&summary))).await;
+            Err(error)
+        }
+    }
+}
+
+/// The HTTP form of a refused replay, with the Postgres text and status.
+fn replay_refusal(id: uuid::Uuid, error: SqliteError) -> AutumnError {
+    match error {
+        SqliteError::DeadLetterNotFound(_) => {
+            AutumnError::not_found_msg(format!("dead-letter {id}"))
+        }
+        SqliteError::WorkflowNotRunning { execution_id, .. } => {
+            AutumnError::bad_request_msg(format!("workflow not running: {execution_id}"))
+                .with_status(StatusCode::CONFLICT)
+        }
+        other => map_error(HarvestSqliteError::from(other)),
+    }
+}
+
+/// The two bulk calls.
+#[derive(Clone, Copy)]
+enum Bulk {
+    Replay,
+    Discard,
+}
+
+impl Bulk {
+    const fn operation(self) -> &'static str {
+        match self {
+            Self::Replay => OP_DLQ_REPLAY_BULK,
+            Self::Discard => OP_DLQ_DISCARD_BULK,
+        }
+    }
+
+    const fn route(self) -> &'static str {
+        match self {
+            Self::Replay => "POST /dead-letters/replay",
+            Self::Discard => "POST /dead-letters/discard",
+        }
+    }
+
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Replay => "replayed",
+            Self::Discard => "discarded",
+        }
+    }
+}
+
+/// `POST /dead-letters/replay`. The body also takes `spread_secs`, as on
+/// Postgres. A replay here schedules nothing, so it has no effect.
+async fn bulk_replay(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    match parse_bulk_replay_request(&headers, &body) {
+        Ok(request) => bulk(&state, &headers, &request, Bulk::Replay).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /dead-letters/discard`.
+async fn bulk_discard(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    match parse_bulk_dlq_request(&headers, &body) {
+        Ok(request) => bulk(&state, &headers, &request, Bulk::Discard).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// One bulk call, as the Postgres handlers run it.
+///
+/// An empty filter is a `400` with a failed audit row. A dry run writes no
+/// audit row. A call that acts on no row and fails on some answers `500`.
+/// A form post answers a redirect with a flash, and its audit row names the
+/// `ui` source.
+async fn bulk(
+    state: &ApiState,
+    headers: &HeaderMap,
+    request: &ParsedBulkDlqRequest,
+    call: Bulk,
+) -> Response {
+    let (_, source, _) = crate::api::audit_context(headers, &state.flags);
+    let source = (request.wants_redirect && source == SOURCE_API).then_some("ui");
+    let selector = &request.selector;
+    if selector.is_empty() {
+        let outcome = AuditOutcome {
+            source,
+            ..failed(Some(EMPTY_FILTER))
+        };
+        audit(
+            state,
+            headers,
+            (call.operation(), call.route(), None),
+            &outcome,
+        )
+        .await;
+        return dlq_bulk_empty_filter_response(request);
+    }
+    let result = run_bulk(state, selector, call).await;
+    if selector.dry_run() {
+        return match result {
+            Ok(result) => bulk_answer(request, &result, "previewed", StatusCode::OK),
+            Err(error) => error.into_response(),
+        };
+    }
+    let target = selector.dead_letter_id.map(|id| id.to_string());
+    let labels = (call.operation(), call.route(), target.as_deref());
+    match result {
+        Ok(result) => {
+            let status = if result.acted_on == 0 && !result.failures.is_empty() {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::OK
+            };
+            let summary = failures_summary(result.failures.len());
+            let outcome = AuditOutcome {
+                status: if summary.is_some() {
+                    STATUS_FAILED
+                } else {
+                    STATUS_SUCCEEDED
+                },
+                summary: summary.as_deref(),
+                shard_id: selector.shard_id,
+                source,
+                ..AuditOutcome::default()
+            };
+            audit(state, headers, labels, &outcome).await;
+            bulk_answer(request, &result, call.verb(), status)
+        }
+        Err(error) => {
+            let summary = error.to_string();
+            let outcome = AuditOutcome {
+                shard_id: selector.shard_id,
+                source,
+                ..failed(Some(&summary))
+            };
+            audit(state, headers, labels, &outcome).await;
+            error.into_response()
+        }
+    }
+}
+
+/// The audit summary of a call with `failures` failed rows, if any.
+fn failures_summary(failures: usize) -> Option<String> {
+    (failures > 0).then(|| format!("{failures} failures"))
+}
+
+/// The answer of a bulk call: a redirect for a form post, else the JSON.
+fn bulk_answer(
+    request: &ParsedBulkDlqRequest,
+    result: &BulkDlqResult,
+    verb: &str,
+    status: StatusCode,
+) -> Response {
+    if request.wants_redirect {
+        dlq_form_redirect(request.return_to.as_deref(), &dlq_bulk_flash(result, verb))
+    } else {
+        (status, Json(result)).into_response()
+    }
+}
+
+/// Run one bulk call on the file of the request.
+///
+/// A `shard_id` of another shard selects no row, as a Postgres pool with no
+/// such shard does.
+async fn run_bulk(
+    state: &ApiState,
+    selector: &DlqBulkSelector,
+    call: Bulk,
+) -> Result<BulkDlqResult, AutumnError> {
+    if selector.shard_id.is_some_and(|shard| shard != SHARD) {
+        return Ok(BulkDlqResult {
+            matched: 0,
+            acted_on: 0,
+            skipped: 0,
+            ids: Vec::new(),
+            dry_run: selector.dry_run(),
+            failures: Vec::new(),
+        });
+    }
+    let selection = DeadLetterSelection {
+        filter: selector.filter.clone(),
+        dead_letter_id: selector.dead_letter_id,
+        task_type: selector.task_type.clone(),
+    };
+    state
+        .handle()?
+        .run(move |runtime| match call {
+            Bulk::Replay => runtime.bulk_replay_dead_letters(&selection),
+            Bulk::Discard => runtime.bulk_discard_dead_letters(&selection),
+        })
+        .await
+        .map_err(map_error)?
+        .map_err(|error| map_error(HarvestSqliteError::from(error)))
+}
+
+/// `POST /dlq/redrive`, as on Postgres.
+///
+/// An empty filter is a `400` with a failed audit row. A dry run writes no
+/// audit row. A call that reopens no run and fails on some answers `500`.
+async fn redrive(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let request = match serde_json::from_slice::<RedriveApiBody>(&body) {
+        Ok(body) => body.into_request(),
+        Err(error) => {
+            return AutumnError::bad_request_msg(format!("invalid JSON body: {error}"))
+                .into_response();
+        }
+    };
+    if request.filter.is_empty() {
+        audit(
+            &state,
+            &headers,
+            (OP_DLQ_REDRIVE, REDRIVE_ROUTE, None),
+            &failed(Some(EMPTY_FILTER)),
+        )
+        .await;
+        return AutumnError::bad_request_msg(
+            "redrive filter must set at least one of queue / workflow_name / \
+             dead_lettered_after / dead_lettered_before / error_contains / dead_letter_ids",
+        )
+        .into_response();
+    }
+    let dry_run = request.filter.dry_run;
+    let result = if request.shard_id.is_some_and(|shard| shard != SHARD) {
+        Ok(autumn_harvest::dlq_model::RedriveResult {
+            matched: 0,
+            redriven: 0,
+            skipped: 0,
+            failed: 0,
+            ids: Vec::new(),
+            dry_run,
+            failures: Vec::new(),
+        })
+    } else {
+        let filter = request.filter.clone();
+        let reason = request.reason.clone();
+        match state.handle() {
+            Ok(handle) => handle
+                .run(move |runtime| runtime.redrive_dead_letters(&filter, reason.as_deref()))
+                .await
+                .map_err(map_error)
+                .and_then(|result| result.map_err(|e| map_error(HarvestSqliteError::from(e)))),
+            Err(error) => Err(error),
+        }
+    };
+    if dry_run {
+        return match result {
+            Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
+    let labels = (OP_DLQ_REDRIVE, REDRIVE_ROUTE, None);
+    match result {
+        Ok(result) => {
+            let status = if result.redriven == 0 && !result.failures.is_empty() {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::OK
+            };
+            let summary = failures_summary(result.failures.len());
+            let outcome = AuditOutcome {
+                status: if summary.is_some() {
+                    STATUS_FAILED
+                } else {
+                    STATUS_SUCCEEDED
+                },
+                summary: summary.as_deref(),
+                shard_id: request.shard_id,
+                ..AuditOutcome::default()
+            };
+            audit(&state, &headers, labels, &outcome).await;
+            (status, Json(result)).into_response()
+        }
+        Err(error) => {
+            let summary = error.to_string();
+            let outcome = AuditOutcome {
+                shard_id: request.shard_id,
+                ..failed(Some(&summary))
+            };
+            audit(&state, &headers, labels, &outcome).await;
+            error.into_response()
+        }
+    }
+}

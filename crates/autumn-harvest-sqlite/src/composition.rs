@@ -26,7 +26,7 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHandle
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::runtime::WorkflowPolicy;
+use crate::runtime::WorkflowPolicies;
 use crate::{queue, store, worker};
 use rusqlite::Connection;
 
@@ -48,7 +48,10 @@ pub struct Registry<'a> {
     /// The registered workflow handlers. A child's type must be one of them.
     pub workflows: &'a HashMap<String, WorkflowHandlerFn>,
     /// The timeout and the retry policy of each type (issue #2029).
-    pub policies: &'a HashMap<String, WorkflowPolicy>,
+    pub policies: &'a WorkflowPolicies,
+    /// The fleet ceilings of the run timeouts. The chain ceiling caps the
+    /// declared chain cap of an awaited child.
+    pub ceilings: crate::RunCeilings,
 }
 
 /// Apply one composition command of a suspending cycle (issue #2026).
@@ -197,8 +200,15 @@ pub fn start_child(
     store::append_event(conn, parent, &parent_event)?;
     // A child keeps the timeout and the retry policy of its type (issue
     // #2029). An awaited child never retries, as on Postgres, so only a
-    // detached child stores the retry policy.
-    let mut config = crate::runtime::fresh_run_config(registry.policies.get(workflow_name), now)?;
+    // detached child stores the retry policy. A detached child gets no run
+    // timeout and no chain cap, as the Postgres child path decides.
+    let type_policy = registry.policies.get(workflow_name);
+    let mut config = crate::runtime::child_run_config(
+        type_policy.as_ref(),
+        registry.ceilings,
+        policy.is_some(),
+        now,
+    )?;
     if policy.is_none() {
         config.retry_policy_json = None;
     }
@@ -223,13 +233,7 @@ pub fn start_child(
     )?;
     // A child over its quota fails the cycle. The drive of the parent then
     // waits and tries the cycle again.
-    crate::runtime::admit_child(
-        conn,
-        registry.policies.get(workflow_name),
-        child_id,
-        workflow_name,
-        input,
-    )?;
+    crate::runtime::admit_child(conn, type_policy.as_ref(), child_id, workflow_name, input)?;
     Ok(true)
 }
 

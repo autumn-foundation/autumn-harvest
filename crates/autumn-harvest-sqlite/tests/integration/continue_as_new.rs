@@ -741,3 +741,519 @@ async fn a_backlog_past_the_caps_moves_on_at_the_hand_off_exactly_once() {
     );
     assert_eq!(payloads, (0..10).map(|i| json!(i)).collect::<Vec<_>>());
 }
+
+// ── Slot mode: a target key that routes to another slot file ──────────────
+
+mod cross_slot {
+    use std::sync::{Arc, Mutex};
+
+    use autumn_harvest::shard::ShardRouter;
+    use autumn_harvest::shard_rules::{
+        CrossShardOccupancy, UninspectedReasonKind, UninspectedShard,
+        render_cross_shard_continue_as_new_result,
+    };
+    use autumn_harvest::types::ShardId;
+    use autumn_harvest_sqlite::{
+        FleetOccupancy, ProbeScope, RunState, SlotFileOccupancy, SqliteRuntime,
+    };
+    use serde_json::json;
+
+    use super::{register, successor_of};
+
+    const OWN: ShardId = ShardId::new(0);
+    const OTHER: ShardId = ShardId::new(8192);
+    const CONTROL: ShardId = ShardId::UNENCODED;
+
+    /// A probe with a fixed answer that records each question.
+    struct Probe {
+        router: ShardRouter,
+        answer: CrossShardOccupancy,
+        asked: Mutex<Vec<(ProbeScope, String, String)>>,
+    }
+
+    impl Probe {
+        fn answering(answer: CrossShardOccupancy) -> Arc<Self> {
+            Arc::new(Self {
+                router: router(),
+                answer,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<(ProbeScope, String, String)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl FleetOccupancy for Probe {
+        fn router(&self) -> &ShardRouter {
+            &self.router
+        }
+
+        fn occupancy(
+            &self,
+            scope: ProbeScope,
+            workflow_name: &str,
+            workflow_id: &str,
+        ) -> CrossShardOccupancy {
+            self.asked.lock().unwrap().push((
+                scope,
+                workflow_name.to_owned(),
+                workflow_id.to_owned(),
+            ));
+            self.answer.clone()
+        }
+    }
+
+    fn router() -> ShardRouter {
+        let slots = vec![OWN, OTHER];
+        ShardRouter::new(slots.clone(), slots, OWN)
+    }
+
+    /// A workflow id that the router places on `slot` for `workflow_name`.
+    fn id_on(workflow_name: &str, slot: ShardId) -> String {
+        let router = router();
+        (0..10_000)
+            .map(|n| format!("entity-{n}"))
+            .find(|id| router.pick_for_new_workflow(workflow_name, id) == slot)
+            .expect("an id on the slot")
+    }
+
+    /// How a test runtime sits in its fleet.
+    #[derive(Clone, Copy)]
+    enum File {
+        /// The slot `OWN`, with the router of the fleet.
+        Slot,
+        /// The slot `OWN`, with no router.
+        Unrouted,
+        /// The control file: no slot and no router.
+        Control,
+    }
+
+    /// A runtime on a file of a two-slot fleet.
+    fn runtime(
+        dir: &tempfile::TempDir,
+        file: File,
+        probe: Option<Arc<Probe>>,
+    ) -> (SqliteRuntime, std::path::PathBuf) {
+        let path = dir.path().join("own.db");
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        register(&mut rt);
+        if !matches!(file, File::Control) {
+            rt.claim_shard(OWN, "slot-0").unwrap();
+        }
+        if matches!(file, File::Slot) {
+            rt.set_shard_router(Some(router()));
+        }
+        rt.set_fleet_occupancy(probe.map(|probe| probe as Arc<dyn FleetOccupancy>));
+        (rt, path)
+    }
+
+    fn runs_of(path: &std::path::Path, workflow_name: &str) -> i64 {
+        let raw = rusqlite::Connection::open(path).unwrap();
+        raw.query_row(
+            "SELECT COUNT(*) FROM harvest_executions WHERE workflow_name = ?1",
+            rusqlite::params![workflow_name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// The Postgres failure text of a refused continuation into `id`.
+    fn refusal(id: &str, own: ShardId, routed: ShardId, occupancy: &CrossShardOccupancy) -> String {
+        render_cross_shard_continue_as_new_result(
+            "timed_phase",
+            id,
+            own.as_i32(),
+            routed,
+            occupancy,
+        )
+        .expect_err("the occupancy refuses")
+    }
+
+    /// Run `into_timed_phase` under `id` and assert that it fails with
+    /// `expected`, and that no successor starts. Returns the failure text.
+    async fn assert_fails(
+        rt: &mut SqliteRuntime,
+        path: &std::path::Path,
+        id: &str,
+        expected: &str,
+    ) -> String {
+        let before = runs_of(path, "timed_phase");
+        let exec = rt
+            .start_workflow_with_id("into_timed_phase", id, json!(0))
+            .unwrap();
+
+        let state = rt.run_until_blocked(exec).await.unwrap();
+
+        let RunState::Failed(message) = state else {
+            panic!("the run fails with {expected:?}: {state:?}");
+        };
+        assert!(
+            message.contains(expected),
+            "the run fails with the Postgres text {expected:?}: {message:?}"
+        );
+        assert_eq!(rt.successor(exec).unwrap(), None, "no successor starts");
+        assert_eq!(runs_of(path, "timed_phase"), before, "no successor row");
+        message
+    }
+
+    /// A slot runtime refuses a continuation into a key that routes to
+    /// `OTHER` with the text of `occupancy`.
+    async fn assert_refused(probe: Option<Arc<Probe>>, occupancy: &CrossShardOccupancy) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, path) = runtime(&dir, File::Slot, probe);
+        let id = id_on("timed_phase", OTHER);
+        let expected = refusal(&id, OWN, OTHER, occupancy);
+        assert_fails(&mut rt, &path, &id, &expected).await;
+    }
+
+    /// A run of the target key in another slot file refuses the
+    /// continuation. Twin of the Postgres
+    /// `can1308_an_occupied_divergent_target_is_rejected`.
+    #[tokio::test]
+    async fn a_target_key_held_in_another_slot_fails_the_run() {
+        let occupied = CrossShardOccupancy::Occupied { shard: OTHER };
+        let probe = Probe::answering(occupied.clone());
+        assert_refused(Some(Arc::clone(&probe)), &occupied).await;
+        let asked = probe.asked();
+        assert_eq!(asked.len(), 1, "one question: {asked:?}");
+        assert_eq!(
+            asked[0].0,
+            ProbeScope::AllBut(OWN),
+            "the probe skips the own file"
+        );
+        assert_eq!(asked[0].1, "timed_phase", "the probe reads the target type");
+    }
+
+    /// A run of the target key in the own file, under a key that routes to
+    /// another slot, gets the cross-shard text. Postgres reads its own
+    /// shard in the same fan-out, so the text is the same there.
+    #[tokio::test]
+    async fn a_target_key_held_in_the_own_file_gets_the_cross_shard_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::answering(CrossShardOccupancy::Free);
+        let (mut rt, path) = runtime(&dir, File::Unrouted, None);
+        let id = id_on("timed_phase", OTHER);
+        // The holder starts before the router goes in, so it lands here.
+        let holder = rt
+            .start_workflow_with_id("timed_phase", &id, json!(1))
+            .unwrap();
+        rt.run_until_blocked(holder).await.unwrap();
+        rt.set_shard_router(Some(router()));
+        rt.set_fleet_occupancy(Some(Arc::clone(&probe) as Arc<dyn FleetOccupancy>));
+
+        let expected = refusal(
+            &id,
+            OWN,
+            OTHER,
+            &CrossShardOccupancy::Occupied { shard: OWN },
+        );
+        assert_fails(&mut rt, &path, &id, &expected).await;
+
+        assert!(
+            probe.asked().is_empty(),
+            "the own file answers first: {:?}",
+            probe.asked()
+        );
+    }
+
+    /// A slot file that cannot be read fails closed. Twin of the Postgres
+    /// `can1308_an_indeterminate_shard_fails_closed`.
+    #[tokio::test]
+    async fn an_unread_slot_fails_the_run_closed() {
+        let unread = CrossShardOccupancy::Indeterminate {
+            uninspected: vec![UninspectedShard::new(
+                OTHER,
+                "the file is locked",
+                UninspectedReasonKind::QueryError,
+            )],
+        };
+        assert_refused(Some(Probe::answering(unread.clone())), &unread).await;
+    }
+
+    /// A router with no probe cannot check the other files, so it fails
+    /// closed, as a Postgres worker with no sharded pool does.
+    #[tokio::test]
+    async fn a_router_with_no_probe_fails_the_run_closed() {
+        let none = CrossShardOccupancy::Indeterminate {
+            uninspected: Vec::new(),
+        };
+        assert_refused(None, &none).await;
+    }
+
+    /// A free key in every other file lets the continuation through. Twin of
+    /// the Postgres `can1308_an_unoccupied_divergent_target_is_allowed`.
+    #[tokio::test]
+    async fn a_target_key_free_in_every_slot_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::answering(CrossShardOccupancy::Free);
+        let (mut rt, path) = runtime(&dir, File::Slot, Some(Arc::clone(&probe)));
+        let id = id_on("timed_phase", OTHER);
+        let exec = rt
+            .start_workflow_with_id("into_timed_phase", &id, json!(0))
+            .unwrap();
+
+        let second = successor_of(&rt.run_until_blocked(exec).await.unwrap());
+
+        assert_eq!(runs_of(&path, "timed_phase"), 1);
+        assert_eq!(rt.successor(exec).unwrap(), Some(second));
+        assert_eq!(
+            probe.asked(),
+            vec![(
+                ProbeScope::AllBut(OWN),
+                "timed_phase".to_owned(),
+                id.clone()
+            )]
+        );
+    }
+
+    /// A target key that routes to the own slot needs no other slot file.
+    /// The own file check covers the slot. The control file is no slot, so
+    /// the probe reads it alone.
+    #[tokio::test]
+    async fn a_target_key_on_the_own_slot_asks_about_the_control_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::answering(CrossShardOccupancy::Free);
+        let (mut rt, _path) = runtime(&dir, File::Slot, Some(Arc::clone(&probe)));
+        let id = id_on("timed_phase", OWN);
+        let exec = rt
+            .start_workflow_with_id("into_timed_phase", &id, json!(0))
+            .unwrap();
+
+        successor_of(&rt.run_until_blocked(exec).await.unwrap());
+
+        assert_eq!(
+            probe.asked(),
+            vec![(ProbeScope::ControlOnly, "timed_phase".to_owned(), id)]
+        );
+    }
+
+    /// A run of a key of the own slot in the control file refuses the
+    /// continuation. The text names the control file.
+    #[tokio::test]
+    async fn a_target_key_on_the_own_slot_held_in_the_control_file_fails_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let occupied = CrossShardOccupancy::Occupied { shard: CONTROL };
+        let probe = Probe::answering(occupied.clone());
+        let (mut rt, path) = runtime(&dir, File::Slot, Some(probe));
+        let id = id_on("timed_phase", OWN);
+
+        let expected = refusal(&id, OWN, OWN, &occupied);
+        let message = assert_fails(&mut rt, &path, &id, &expected).await;
+
+        assert!(
+            message.contains("is the control Harvest file of the slot fleet"),
+            "{message}"
+        );
+    }
+
+    /// A run in the control file asks about every slot file. The control
+    /// file has no slot, so each target key routes elsewhere.
+    #[tokio::test]
+    async fn a_control_file_run_asks_about_every_slot_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let occupied = CrossShardOccupancy::Occupied { shard: OTHER };
+        let probe = Probe::answering(occupied.clone());
+        let (mut rt, path) = runtime(&dir, File::Control, Some(Arc::clone(&probe)));
+        for slot in [OWN, OTHER] {
+            let id = id_on("timed_phase", slot);
+            let expected = refusal(&id, CONTROL, slot, &occupied);
+
+            let message = assert_fails(&mut rt, &path, &id, &expected).await;
+
+            assert!(
+                message.contains("is the control Harvest file of the slot fleet"),
+                "{message}"
+            );
+        }
+        let scopes: Vec<_> = probe.asked().into_iter().map(|asked| asked.0).collect();
+        assert_eq!(scopes, vec![ProbeScope::AllBut(CONTROL); 2]);
+    }
+
+    /// A control file run continues into a key that no file holds. Its
+    /// successor lands in the control file, and the id mint stays its own.
+    #[tokio::test]
+    async fn a_control_file_run_continues_into_a_free_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::answering(CrossShardOccupancy::Free);
+        let (mut rt, path) = runtime(&dir, File::Control, Some(Arc::clone(&probe)));
+        let id = id_on("timed_phase", OTHER);
+        let exec = rt
+            .start_workflow_with_id("into_timed_phase", &id, json!(0))
+            .unwrap();
+
+        let second = successor_of(&rt.run_until_blocked(exec).await.unwrap());
+
+        assert_eq!(
+            exec.shard(),
+            CONTROL,
+            "the probe adds no router to the mint"
+        );
+        assert_eq!(second.shard(), CONTROL);
+        assert_eq!(runs_of(&path, "timed_phase"), 1);
+        assert_eq!(probe.asked().len(), 1);
+    }
+
+    /// A same-type continuation keeps its key, so it never asks the probe.
+    #[tokio::test]
+    async fn a_same_type_continuation_never_asks_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::answering(CrossShardOccupancy::Occupied { shard: OTHER });
+        let (mut rt, _path) = runtime(&dir, File::Slot, Some(Arc::clone(&probe)));
+        let loop_id = id_on("counting_loop", OWN);
+        let looped = rt
+            .start_workflow_with_id("counting_loop", &loop_id, json!(0))
+            .unwrap();
+        successor_of(&rt.run_until_blocked(looped).await.unwrap());
+        let own_id = id_on("into_own_type", OTHER);
+        let named = rt
+            .start_workflow_with_id("into_own_type", &own_id, json!(0))
+            .unwrap();
+        let second = successor_of(&rt.run_until_blocked(named).await.unwrap());
+
+        let done = rt.run_until_blocked(second).await.unwrap();
+
+        assert!(matches!(done, RunState::Completed(_)), "{done:?}");
+        assert!(probe.asked().is_empty(), "{:?}", probe.asked());
+    }
+
+    /// A file with no router and no probe is a tenant file or a single file.
+    /// Its target shard is unknown, so it never refuses, as on Postgres.
+    #[tokio::test]
+    async fn a_file_with_no_router_and_no_probe_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, path) = runtime(&dir, File::Unrouted, None);
+        let id = id_on("timed_phase", OTHER);
+        let exec = rt
+            .start_workflow_with_id("into_timed_phase", &id, json!(0))
+            .unwrap();
+
+        successor_of(&rt.run_until_blocked(exec).await.unwrap());
+
+        assert_eq!(runs_of(&path, "timed_phase"), 1);
+    }
+
+    /// The file probe reads each other file read only. A missing file holds
+    /// no run, and the own file is skipped. The control scope reads the
+    /// control file alone.
+    #[tokio::test]
+    async fn the_file_probe_finds_a_holder_in_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let own_path = dir.path().join("own.db");
+        let other_path = dir.path().join("other.db");
+        let control_path = dir.path().join("control.db");
+        let missing = dir.path().join("missing.db");
+        let mut own = SqliteRuntime::open(&own_path).unwrap();
+        register(&mut own);
+        let mut other = SqliteRuntime::open(&other_path).unwrap();
+        register(&mut other);
+        let mut control = SqliteRuntime::open(&control_path).unwrap();
+        register(&mut control);
+        // A live run and a completed run hold their keys.
+        let live = other
+            .start_workflow_with_id("timed_phase", "held", json!(1))
+            .unwrap();
+        other.run_until_blocked(live).await.unwrap();
+        let done = other
+            .start_workflow_with_id("into_own_type", "done", json!(1))
+            .unwrap();
+        other.run_until_blocked(done).await.unwrap();
+        let legacy = control
+            .start_workflow_with_id("timed_phase", "legacy", json!(1))
+            .unwrap();
+        control.run_until_blocked(legacy).await.unwrap();
+        let probe = SlotFileOccupancy::new(
+            router(),
+            vec![
+                (OWN, own_path),
+                (OTHER, other_path),
+                (ShardId::new(4096), missing),
+                (CONTROL, control_path),
+            ],
+            |_| true,
+        );
+        let all = ProbeScope::AllBut(OWN);
+
+        let held = CrossShardOccupancy::Occupied { shard: OTHER };
+        assert_eq!(probe.occupancy(all, "timed_phase", "held"), held);
+        assert_eq!(probe.occupancy(all, "into_own_type", "done"), held);
+        assert_eq!(
+            probe.occupancy(all, "timed_phase", "legacy"),
+            CrossShardOccupancy::Occupied { shard: CONTROL }
+        );
+        assert_eq!(
+            probe.occupancy(all, "timed_phase", "free"),
+            CrossShardOccupancy::Free
+        );
+        assert_eq!(
+            probe.occupancy(ProbeScope::AllBut(OTHER), "timed_phase", "held"),
+            CrossShardOccupancy::Free,
+            "the probe skips the own file"
+        );
+        assert_eq!(
+            probe.occupancy(ProbeScope::ControlOnly, "timed_phase", "held"),
+            CrossShardOccupancy::Free,
+            "the control scope skips each slot file"
+        );
+        assert_eq!(
+            probe.occupancy(ProbeScope::ControlOnly, "timed_phase", "legacy"),
+            CrossShardOccupancy::Occupied { shard: CONTROL }
+        );
+    }
+
+    /// A terminated run releases its key, as in the reuse check of a start.
+    #[tokio::test]
+    async fn the_file_probe_skips_a_terminated_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_path = dir.path().join("other.db");
+        let mut other = SqliteRuntime::open(&other_path).unwrap();
+        register(&mut other);
+        let exec = other
+            .start_workflow_with_id("timed_phase", "gone", json!(1))
+            .unwrap();
+        other.run_until_blocked(exec).await.unwrap();
+        other.terminate(exec, "test").unwrap();
+        let probe = SlotFileOccupancy::new(router(), vec![(OTHER, other_path)], |_| true);
+
+        assert_eq!(
+            probe.occupancy(ProbeScope::AllBut(OWN), "timed_phase", "gone"),
+            CrossShardOccupancy::Free
+        );
+    }
+
+    /// A slot that this host may not read, or a file that fails to answer,
+    /// leaves the answer open. The control file is read in each case.
+    #[test]
+    fn the_file_probe_fails_closed_on_an_unread_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("foreign.db");
+        SqliteRuntime::open(&foreign).unwrap();
+        let broken = dir.path().join("broken.db");
+        std::fs::write(&broken, b"not a database").unwrap();
+        let probe = SlotFileOccupancy::new(
+            router(),
+            vec![(OTHER, foreign), (ShardId::new(4096), broken)],
+            |shard| shard != OTHER,
+        );
+
+        let answer = probe.occupancy(ProbeScope::AllBut(OWN), "timed_phase", "k");
+
+        let CrossShardOccupancy::Indeterminate { uninspected } = answer else {
+            panic!("an unread file leaves the answer open: {answer:?}");
+        };
+        let shards: Vec<_> = uninspected.iter().map(|u| (u.shard, u.kind)).collect();
+        assert_eq!(
+            shards,
+            vec![
+                (OTHER, UninspectedReasonKind::NoPool),
+                (ShardId::new(4096), UninspectedReasonKind::QueryError),
+            ]
+        );
+        assert_eq!(
+            probe.occupancy(ProbeScope::ControlOnly, "timed_phase", "k"),
+            CrossShardOccupancy::Free,
+            "the control scope reads no slot"
+        );
+    }
+}

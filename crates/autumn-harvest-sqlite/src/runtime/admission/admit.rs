@@ -1,17 +1,19 @@
 //! The admission entry point, the list of held starts and the fire pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
+use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::builder::DEFAULT_DEBOUNCE_MAX_WAIT;
 use autumn_harvest::debounce::{DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy};
 use autumn_harvest::event_batch::BatchPolicy;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::throttle::{THROTTLE_KEY_MAX_BYTES, ThrottlePolicy};
-use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
+use autumn_harvest::workflow_retry::RetryPolicySource;
 use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::super::SqliteRuntime;
@@ -19,7 +21,7 @@ use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
 use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
-use super::super::spec::{WorkflowPolicy, fresh_run_config};
+use super::super::spec::{RunCeilings, fresh_run_config, stored_retry_json};
 use super::super::start::check_options;
 use super::super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
@@ -59,31 +61,44 @@ impl From<StartOptions> for StoredOptions {
     }
 }
 
-/// The workflow id of a held start: the id of the caller, or a new one.
-fn held_workflow_id(options: &StartOptions) -> String {
+/// The workflow id of a held start of `workflow_name`: the id of the
+/// caller, or a new one. A claimed file plans the new id, as a start with no
+/// business id does.
+fn held_workflow_id(
+    options: &StartOptions,
+    workflow_name: &str,
+    mint: IdMint<'_>,
+) -> SqliteResult<String> {
     options
         .workflow_id
         .clone()
         .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| ExecutionId::new().to_string())
+        .map_or_else(|| mint.workflow_id(workflow_name, mint.exec_id()), Ok)
 }
 
 /// Start a held run of `workflow_name` inside `tx`, with the options that
 /// the row kept.
+#[allow(clippy::too_many_arguments)]
 fn start_held(
     tx: &Connection,
-    policies: &HashMap<String, WorkflowPolicy>,
+    policies: &crate::runtime::WorkflowPolicies,
+    ceilings: RunCeilings,
     workflow_name: &str,
     workflow_id: &str,
     input: Value,
     options: &StoredOptions,
     now: i64,
+    mint: IdMint<'_>,
 ) -> SqliteResult<StartOutcome> {
     let policy = policies.get(workflow_name);
-    let mut config = fresh_run_config(policy, now)?;
+    let mut config = fresh_run_config(policy.as_ref(), ceilings, now)?;
     // The retry policy of a schedule wins over the type policy.
     if let Some(retry) = &options.retry_policy {
-        config.retry_policy_json = Some(serde_json::to_string(retry)?);
+        config.retry_policy_json = Some(stored_retry_json(
+            retry,
+            RetryPolicySource::Schedule,
+            ceilings,
+        )?);
     }
     let fields = RunFields {
         memo: options.memo.as_ref(),
@@ -102,8 +117,11 @@ fn start_held(
             started_at: now,
             fields,
             input_check: None,
-            admission: policy.map(|p| &p.admission),
+            admission: policy
+                .as_ref()
+                .map(crate::runtime::WorkflowPolicy::admission),
             gated: false,
+            mint,
         },
     )?;
     if outcome.created
@@ -215,6 +233,7 @@ impl SqliteRuntime {
         options: StartOptions,
         batch: bool,
     ) -> SqliteResult<Admission> {
+        self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
         check_options(&options)?;
@@ -222,7 +241,7 @@ impl SqliteRuntime {
         let policy = self
             .workflow_policies
             .get(workflow_name)
-            .map(|p| p.admission.clone())
+            .map(|p| p.admission().clone())
             .unwrap_or_default();
         let debounce_key = policy.debounce_key(&input);
         let batch_key = policy.batch_key(&input);
@@ -293,6 +312,7 @@ impl SqliteRuntime {
         input: Value,
         options: StartOptions,
     ) -> SqliteResult<StartOutcome> {
+        self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
         check_options(&options)?;
@@ -344,7 +364,11 @@ impl SqliteRuntime {
         if key.len() > DEBOUNCE_KEY_MAX_BYTES {
             return Err(key_too_long("debounce", key, DEBOUNCE_KEY_MAX_BYTES));
         }
-        let workflow_id = held_workflow_id(&options);
+        let workflow_id = held_workflow_id(
+            &options,
+            workflow_name,
+            IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+        )?;
         let window = duration_to_millis_ceil(policy.window);
         let max_wait =
             duration_to_millis_ceil(policy.max_wait.unwrap_or(DEFAULT_DEBOUNCE_MAX_WAIT));
@@ -393,7 +417,11 @@ impl SqliteRuntime {
         let mut batch = match deferred::open_batch(&tx, workflow_name, &key)? {
             Some(batch) => batch,
             None => OpenBatch {
-                workflow_id: held_workflow_id(&options),
+                workflow_id: held_workflow_id(
+                    &options,
+                    workflow_name,
+                    IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                )?,
                 payloads: Vec::new(),
                 options: serde_json::to_string(&StoredOptions::from(options))?,
                 fire_at: now.saturating_add(duration_to_millis_ceil(policy.max_wait)),
@@ -416,11 +444,13 @@ impl SqliteRuntime {
             let outcome = start_held(
                 &tx,
                 &self.workflow_policies,
+                self.run_ceilings,
                 workflow_name,
                 &batch.workflow_id,
                 payloads,
                 &options,
                 now,
+                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )?;
             Some(outcome.exec_id)
         } else {
@@ -468,7 +498,11 @@ impl SqliteRuntime {
                 .start_now(workflow_name, input, options, true)
                 .map(Admission::Started);
         }
-        let workflow_id = held_workflow_id(&options);
+        let workflow_id = held_workflow_id(
+            &options,
+            workflow_name,
+            IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+        )?;
         if let Some(held) = throttle::held_row(&self.conn, workflow_name, &workflow_id, now)? {
             return Ok(Admission::Throttled(held));
         }
@@ -538,7 +572,7 @@ impl SqliteRuntime {
     pub(in crate::runtime) fn input_cap(&self, workflow_name: &str) -> u64 {
         self.workflow_policies.get(workflow_name).map_or_else(
             || AdmissionPolicy::default().input_cap(),
-            |p| p.admission.input_cap(),
+            |p| p.admission().input_cap(),
         )
     }
 
@@ -552,7 +586,7 @@ impl SqliteRuntime {
         let debounced = self
             .workflow_policies
             .get(workflow_name)
-            .is_some_and(|p| p.admission.resolves_debounce(input));
+            .is_some_and(|p| p.admission().resolves_debounce(input));
         if debounced {
             return Err(SqliteError::DeferrableStart {
                 workflow: workflow_name.to_string(),
@@ -571,7 +605,7 @@ impl SqliteRuntime {
         let feature = self
             .workflow_policies
             .get(workflow_name)
-            .and_then(|p| p.admission.deferring_feature(input));
+            .and_then(|p| p.admission().deferring_feature(input));
         feature.map_or(Ok(()), |feature| {
             Err(SqliteError::DeferrableStart {
                 workflow: workflow_name.to_string(),
@@ -628,11 +662,13 @@ impl SqliteRuntime {
             start_held(
                 &tx,
                 &self.workflow_policies,
+                self.run_ceilings,
                 &due.workflow_name,
                 &due.workflow_id,
                 input,
                 &options,
                 now,
+                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )
         });
         let settled = settle(result, &due.workflow_name)?;
@@ -672,7 +708,7 @@ impl SqliteRuntime {
         let owner = self
             .workflow_policies
             .get(&row.workflow_name)
-            .and_then(|p| p.admission.owner);
+            .and_then(|p| p.admission().owner);
         if super::gate::blocking_gate(&tx, &row.workflow_name, owner)?.is_some() {
             let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
             throttle::hold_until(&tx, row.id, at)?;
@@ -686,11 +722,13 @@ impl SqliteRuntime {
             start_held(
                 &tx,
                 &self.workflow_policies,
+                self.run_ceilings,
                 &row.workflow_name,
                 &row.workflow_id,
                 input,
                 &options,
                 now,
+                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )
         });
         let settled = settle(result, &row.workflow_name)?;

@@ -5,6 +5,7 @@ use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -294,8 +295,10 @@ impl SqliteRuntime {
                 admission: self
                     .workflow_policies
                     .get(workflow_name)
-                    .map(|p| &p.admission),
+                    .as_ref()
+                    .map(crate::runtime::WorkflowPolicy::admission),
                 gated,
+                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             },
         )?;
         tx.commit()?;
@@ -305,6 +308,19 @@ impl SqliteRuntime {
         Ok(outcome)
     }
 
+    /// Set the fleet ceilings of the run timeouts, as `HarvestBuilder` sets
+    /// them on Postgres.
+    pub const fn set_run_ceilings(&mut self, ceilings: super::RunCeilings) {
+        self.run_ceilings = ceilings;
+    }
+
+    /// The fleet ceilings of the run timeouts. See
+    /// [`set_run_ceilings`](Self::set_run_ceilings).
+    #[must_use]
+    pub const fn run_ceilings(&self) -> super::RunCeilings {
+        self.run_ceilings
+    }
+
     /// The [`store::RunConfig`] of a fresh run of `workflow_name` that starts
     /// at `now` (issue #2029).
     pub(super) fn start_config(
@@ -312,7 +328,12 @@ impl SqliteRuntime {
         workflow_name: &str,
         now: i64,
     ) -> SqliteResult<store::RunConfig> {
-        fresh_run_config(self.workflow_policies.get(workflow_name), now)
+        self.refresh_own_run_defaults();
+        fresh_run_config(
+            self.workflow_policies.get(workflow_name).as_ref(),
+            self.run_ceilings,
+            now,
+        )
     }
 
     /// The checks of a plain start, before any write: a registered workflow

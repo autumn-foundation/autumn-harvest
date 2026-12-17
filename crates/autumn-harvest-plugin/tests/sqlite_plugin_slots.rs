@@ -1,0 +1,1947 @@
+//! Slot mode: the runs of one app spread over the slot files of a named
+//! SQLite fleet.
+//!
+//! `HarvestPlugin::sqlite_slots(n)` gives the app `n` Harvest files, one for
+//! each slot of the fleet `harvest`. A start lands on the slot that the shard
+//! router picks, as a Postgres start lands on its shard. Each id encodes its
+//! slot, so a route reaches the file of a run with no scan. A by-id route
+//! fans out over the slots. Each test boots a real app on a temp directory.
+//! No Postgres and no Docker run.
+//!
+//! ```bash
+//! cargo test -p autumn-harvest-plugin --features sqlite --test sqlite_plugin_slots
+//! ```
+
+#![cfg(feature = "sqlite")]
+// The `#[workflow]` and `#[activity]` macros need an `async fn`. The
+// activity macro reads an unused, underscore-named input.
+#![allow(clippy::unused_async, clippy::used_underscore_binding)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use autumn_harvest::prelude::*;
+use autumn_harvest::shard::ShardRouter;
+use autumn_harvest::shard_rules::fleet_slot_shards;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest::types::ShardId;
+use autumn_harvest_plugin::HarvestPlugin;
+use autumn_harvest_plugin::sqlite::{
+    ExecutionFilter, HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions, tenant_harvest_file,
+};
+use autumn_harvest_plugin::tenant::VerifiedTenant;
+use autumn_harvest_sqlite::SqliteReader;
+use autumn_web::config::{AutumnConfig, DatabaseConfig};
+use autumn_web::fleet_layout::FleetDbKey;
+use autumn_web::test::{TestApp, TestClient};
+use serde_json::{Value, json};
+
+/// Names the slot whose driver runs it.
+/// Capped at 2 under its own key. No test runs it.
+#[activity(max_concurrent = 2)]
+async fn slot_capped(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+#[activity]
+async fn whereami(_ctx: &ActivityContext, _input: Value) -> Result<String, String> {
+    Ok(HarvestTenant::current().map_or_else(|| "control".to_owned(), |key| key.name()))
+}
+
+/// Set by a test to release each `held` run.
+static RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`RELEASED`] when it drops.
+struct Release;
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        RELEASED.store(true, Ordering::Release);
+    }
+}
+
+/// Waits until a test sets [`RELEASED`].
+#[activity]
+async fn hold(_ctx: &ActivityContext, _input: Value) -> Result<(), String> {
+    while !RELEASED.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[workflow]
+async fn slot_flow(ctx: &WorkflowContext, wait: bool) -> Result<Value, String> {
+    let at: String = ctx
+        .execute_activity(&whereami_info(), json!(null))
+        .await
+        .map_err(|error| error.to_string())?;
+    if wait {
+        ctx.wait_for_signal("go")
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(json!({ "at": at }))
+}
+
+/// Holds its slot driver inside one activity until the test releases it.
+#[workflow]
+async fn held(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.execute_activity(&hold_info(), json!(null))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Sleeps on a durable timer of `secs` seconds.
+#[workflow]
+async fn napper(ctx: &WorkflowContext, secs: u64) -> Result<(), String> {
+    ctx.timer("nap", secs).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Continues as `slot_flow` under its own workflow id. The successor waits
+/// for its signal.
+#[workflow]
+async fn into_slot_flow(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.continue_as_new_as_type("slot_flow", json!(true))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Adds one to its argument. An update-with-start runs it.
+#[update(workflow = "slot_flow")]
+async fn poke(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    Ok(n + 1)
+}
+
+/// A debounced type. A held start of it fires on the slot of its key.
+#[workflow(debounce(key = "input.k", window = "1s"))]
+async fn slot_debounced(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// The one step of [`slot_dag`].
+#[activity]
+async fn slot_step(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!(1))
+}
+
+/// A DAG of one step. Each run lands on its home slot.
+#[dag]
+fn slot_dag(dag: &mut DagBuilder) {
+    let _step = dag.activity(slot_step);
+}
+
+/// The shadow workflow of [`slot_dag`], for the core replayer.
+fn slot_dag_workflow_info() -> WorkflowInfo {
+    __autumn_dag_info_slot_dag()
+        .as_workflow_info()
+        .expect("the DAG builds")
+}
+
+fn plugin(shard_count: u32, harvest_file: &Path) -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![
+            slot_flow,
+            held,
+            napper,
+            slot_debounced,
+            into_slot_flow
+        ])
+        .activities(activities![whereami, hold, slot_step, slot_capped])
+        .updates(updates![poke])
+        .dags(dags![slot_dag])
+        .sqlite_slots(shard_count)
+        .sqlite_path(harvest_file)
+        .api("/harvest")
+}
+
+fn control_pool(
+    path: &Path,
+) -> diesel_async::pooled_connection::deadpool::Pool<autumn_web::db::RuntimeConnection> {
+    autumn_web::db::create_pool(&DatabaseConfig {
+        url: Some(format!("sqlite://{}", path.display())),
+        ..DatabaseConfig::default()
+    })
+    .expect("control pool")
+    .expect("a url gives a pool")
+}
+
+/// One app of a slot-mode deployment.
+struct Host {
+    client: TestClient,
+    /// The control Harvest file of this host.
+    control: PathBuf,
+}
+
+impl Host {
+    fn harvest(&self) -> HarvestFleet {
+        (*self
+            .client
+            .state()
+            .extension::<HarvestFleet>()
+            .expect("slot mode installs HarvestFleet"))
+        .clone()
+    }
+
+    fn control_harvest(&self) -> HarvestSqlite {
+        (*self
+            .client
+            .state()
+            .extension::<HarvestSqlite>()
+            .expect("the control Harvest"))
+        .clone()
+    }
+
+    /// The Harvest file of `slot`.
+    fn slot_file(&self, slot: ShardId) -> PathBuf {
+        let key = FleetDbKey::slot(u16::try_from(slot.as_i32()).unwrap()).unwrap();
+        tenant_harvest_file(&self.harvest().database_fleet().path_of(&key))
+    }
+
+    /// Close every open slot file. The fleet stays up, so a later request
+    /// opens a slot again.
+    async fn close_open(&self) {
+        let fleet = self.harvest().database_fleet().clone();
+        for key in fleet.open_keys() {
+            fleet.close(&key).await;
+        }
+    }
+
+    /// Close every slot file and stop the fleet, at the end of a test.
+    async fn close_all(&self) {
+        self.harvest().database_fleet().close_all().await;
+    }
+}
+
+/// Boot a host with `shard_count` slots on the control database `control`.
+/// `ownership` names the owner and its slot range, when the deployment has
+/// slot owners.
+fn boot(dir: &Path, name: &str, shard_count: u32, ownership: Option<(&str, &str)>) -> Host {
+    let control = dir.join(format!("{name}.harvest.db"));
+    boot_with(
+        dir,
+        name,
+        plugin(shard_count, &control),
+        ownership,
+        |_config| {},
+    )
+}
+
+/// Boot a host of `plugin` on the control database of `dir`. `adjust`
+/// changes the app config first.
+fn boot_with(
+    dir: &Path,
+    name: &str,
+    plugin: HarvestPlugin,
+    ownership: Option<(&str, &str)>,
+    adjust: impl FnOnce(&mut AutumnConfig),
+) -> Host {
+    let control_db = dir.join("control.db");
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    if let Some((owner, slots)) = ownership {
+        config.database.fleet = Some(
+            serde_json::from_value(json!({
+                "mode": "slot",
+                "root": dir.join(format!("{name}-app-fleet")).display().to_string(),
+                "ownership": { "owner": owner, "slots": [slots], "lease_secs": 30 },
+            }))
+            .expect("fleet config"),
+        );
+    }
+    adjust(&mut config);
+    let control = dir.join(format!("{name}.harvest.db"));
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(control_pool(&control_db))
+        .plugin(plugin)
+        .build();
+    Host { client, control }
+}
+
+/// Boot a host with `shard_count` slots behind a host auth layer that
+/// verifies `tenant` on each request.
+fn boot_for_tenant(dir: &Path, shard_count: u32, tenant: &'static str) -> Host {
+    let control_db = dir.join("control.db");
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    let control = dir.join("tenant.harvest.db");
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![slot_flow, held, napper])
+        .activities(activities![whereami, hold])
+        .sqlite_slots(shard_count)
+        .sqlite_path(&control)
+        .api_with_auth(
+            "/harvest",
+            autumn_web::reexports::axum::middleware::from_fn(
+                |request: autumn_web::reexports::axum::extract::Request,
+                 next: autumn_web::reexports::axum::middleware::Next| async move {
+                    next.run(request).await
+                },
+            ),
+        );
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(control_pool(&control_db))
+        .plugin(plugin)
+        .layer(autumn_web::reexports::axum::middleware::from_fn(
+            move |mut request: autumn_web::reexports::axum::extract::Request,
+                  next: autumn_web::reexports::axum::middleware::Next| async move {
+                request
+                    .extensions_mut()
+                    .insert(VerifiedTenant::new(tenant).expect("valid tenant"));
+                next.run(request).await
+            },
+        ))
+        .build();
+    Host { client, control }
+}
+
+/// The router of a deployment with `shard_count` slots, as the plugin
+/// builds it.
+fn router(shard_count: u32) -> ShardRouter {
+    let slots = fleet_slot_shards(shard_count).expect("a slot count");
+    ShardRouter::new(slots.clone(), slots.clone(), slots[0])
+}
+
+/// A workflow id of `workflow_name` that the router of `shard_count` slots
+/// places on `slot`.
+fn id_on(shard_count: u32, workflow_name: &str, slot: ShardId, prefix: &str) -> String {
+    let router = router(shard_count);
+    (0..10_000)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| router.pick_for_new_workflow(workflow_name, id) == slot)
+        .expect("an id on the slot")
+}
+
+const fn slot(raw: i32) -> ShardId {
+    ShardId::new(raw)
+}
+
+async fn start(client: &TestClient, workflow: &str, workflow_id: &str, input: Value) -> String {
+    let response = client
+        .post(&format!("/harvest/workflows/{workflow}/start"))
+        .json(&json!({ "workflow_id": workflow_id, "input": input }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    body["execution_id"].as_str().unwrap().to_owned()
+}
+
+async fn wait_for(client: &TestClient, path: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let response = client.get(path).send().await;
+        if response.status.is_success() {
+            let body: Value = response.json();
+            if done(&body) {
+                return body;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting on {path}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn state_of(client: &TestClient, exec: &str) -> String {
+    let response = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    body["execution"]["state"].as_str().unwrap().to_owned()
+}
+
+/// The runs of `workflow_name` in the file at `path`, read only.
+fn runs_in(path: &Path, workflow_name: &str) -> Vec<String> {
+    let reader = SqliteReader::open(path).expect("reader");
+    reader
+        .list_executions(&ExecutionFilter::new().workflow_name(workflow_name))
+        .expect("list")
+        .executions
+        .iter()
+        .filter_map(|run| run.execution_id().map(|exec| exec.to_string()))
+        .collect()
+}
+
+/// The history of `exec` in `harvest` replays on the core replayer.
+async fn assert_replays(harvest: &HarvestSqlite, exec: &str, workflow: WorkflowInfo) {
+    let events = harvest
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    let report = WorkflowReplayer::new()
+        .register(vec![workflow])
+        .replay_from_events(events)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+/// Close every open slot once each run of `execs` waits for its signal.
+///
+/// A slot closed with due work reopens for its wake, as it must. So the
+/// helper waits for the activity of each run, then closes the slots until
+/// none reopens.
+async fn close_until_idle(host: &Host, execs: &[&str]) {
+    for exec in execs {
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}/history"),
+            |body| {
+                body["events"]
+                    .as_array()
+                    .is_some_and(|events| events.iter().any(|e| e["type"] == "ActivityCompleted"))
+            },
+        )
+        .await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        host.close_open().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if host.harvest().database_fleet().open_keys().is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "a slot kept its due work");
+    }
+}
+
+/// The Harvest of `slot`, opened for a test read.
+async fn slot_harvest(host: &Host, slot: ShardId) -> HarvestSqlite {
+    let key = FleetDbKey::slot(u16::try_from(slot.as_i32()).unwrap()).unwrap();
+    host.harvest().open(&key).await.expect("open the slot")
+}
+
+/// A start lands on the slot that the router picks for its workflow id. Its
+/// id encodes that slot, and the by-id route finds it. The history replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_lands_on_the_router_slot_file_and_a_by_id_read_finds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let target = slot(8192);
+    let workflow_id = id_on(4, "slot_flow", target, "order");
+    let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
+    let parsed: ExecutionId = exec.parse().unwrap();
+    assert_eq!(parsed.shard(), target, "the id encodes the router slot");
+
+    let body = wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_eq!(body["execution"]["output"]["at"], "slot:08192");
+    assert_eq!(
+        runs_in(&host.slot_file(target), "slot_flow"),
+        vec![exec.clone()]
+    );
+    assert!(
+        runs_in(&host.control, "slot_flow").is_empty(),
+        "the control file holds no slot run"
+    );
+
+    let response = host
+        .client
+        .get(&format!("/harvest/workflows/by-id/slot_flow/{workflow_id}"))
+        .send()
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        response.header("x-harvest-execution-id"),
+        Some(exec.as_str())
+    );
+    assert_replays(&slot_harvest(&host, target).await, &exec, slot_flow_info()).await;
+    host.close_all().await;
+}
+
+/// A route that names an exec id opens the slot of the id, and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exec_id_routes_to_its_slot_file_without_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let target = slot(12288);
+    let workflow_id = id_on(4, "slot_flow", target, "scan");
+    let exec = start(&host.client, "slot_flow", &workflow_id, json!(true)).await;
+    // A second slot holds a run too, so a scan would open it.
+    let other = id_on(4, "slot_flow", slot(4096), "other");
+    let other = start(&host.client, "slot_flow", &other, json!(true)).await;
+    close_until_idle(&host, &[&exec, &other]).await;
+
+    assert_eq!(state_of(&host.client, &exec).await, "RUNNING");
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{exec}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    assert_eq!(
+        host.harvest().database_fleet().open_keys(),
+        vec![FleetDbKey::slot(12288).unwrap()],
+        "only the slot of the id opened"
+    );
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_replays(&slot_harvest(&host, target).await, &exec, slot_flow_info()).await;
+    host.close_all().await;
+}
+
+/// The by-id route fans out, so it finds a run that app code placed on
+/// another slot than its hash slot. Twin of the Postgres
+/// `fanout_finds_a_target_pinned_off_its_hash_shard`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_by_id_lookup_finds_a_run_pinned_off_its_hash_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let hash_slot = slot(0);
+    let workflow_id = id_on(4, "slot_flow", hash_slot, "pinned");
+    let pinned = slot_harvest(&host, slot(8192)).await;
+    let outcome = pinned
+        .start(
+            "slot_flow",
+            json!(true),
+            StartOptions::new().workflow_id(workflow_id.clone()),
+        )
+        .await
+        .expect("start on the pinned slot");
+    let exec = outcome.exec_id.to_string();
+    drop(pinned);
+
+    let response = host
+        .client
+        .get(&format!("/harvest/workflows/by-id/slot_flow/{workflow_id}"))
+        .send()
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        response.header("x-harvest-execution-id"),
+        Some(exec.as_str())
+    );
+    let signal = host
+        .client
+        .post(&format!(
+            "/harvest/workflows/by-id/slot_flow/{workflow_id}/signal/go"
+        ))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_replays(
+        &slot_harvest(&host, slot(8192)).await,
+        &exec,
+        slot_flow_info(),
+    )
+    .await;
+    host.close_all().await;
+}
+
+/// Two hosts share one control database and split the slot space. A slot
+/// that the other host owns cannot be read here, so a by-id lookup that
+/// finds no run answers `503`, never a false `404`. Twin of the Postgres
+/// `fanout_is_indeterminate_when_an_expected_shard_has_no_pool`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_by_id_lookup_with_an_uninspected_slot_answers_503_not_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let on_b = id_on(2, "slot_flow", slot(8192), "far");
+    start(&b.client, "slot_flow", &on_b, json!(true)).await;
+
+    for workflow_id in [on_b.as_str(), "nowhere"] {
+        let response = a
+            .client
+            .get(&format!("/harvest/workflows/by-id/slot_flow/{workflow_id}"))
+            .send()
+            .await;
+        response.assert_status(503);
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A route to a run on a slot that another host owns answers `421`, the
+/// status of the fleet fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_that_another_host_owns_answers_421() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let on_b = id_on(2, "slot_flow", slot(8192), "far");
+    let exec = start(&b.client, "slot_flow", &on_b, json!(true)).await;
+    assert_eq!(state_of(&b.client, &exec).await, "RUNNING");
+
+    a.client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .assert_status(421);
+    // A start of an id that hashes to the slot of host b is refused here.
+    a.client
+        .post("/harvest/workflows/slot_flow/start")
+        .json(&json!({ "workflow_id": id_on(2, "slot_flow", slot(8192), "again"), "input": false }))
+        .send()
+        .await
+        .assert_status(421);
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A run that holds its slot driver never holds back the run of another
+/// slot. Twin of the Postgres
+/// `deep_backlog_on_one_shard_does_not_starve_the_others`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_slot_does_not_starve_another_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    RELEASED.store(false, Ordering::Release);
+    // A failed assertion still releases the held run, so the app can stop.
+    let _release = Release;
+    let blocked = start(
+        &host.client,
+        "held",
+        &id_on(4, "held", slot(0), "held"),
+        json!(null),
+    )
+    .await;
+    let free = start(
+        &host.client,
+        "slot_flow",
+        &id_on(4, "slot_flow", slot(4096), "free"),
+        json!(false),
+    )
+    .await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{free}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_eq!(state_of(&host.client, &blocked).await, "RUNNING");
+    RELEASED.store(true, Ordering::Release);
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{blocked}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_replays(&slot_harvest(&host, slot(0)).await, &blocked, held_info()).await;
+    host.close_all().await;
+}
+
+/// The evenly spaced slots give each ownership range its share.
+#[tokio::test(flavor = "multi_thread")]
+async fn harvest_slots_spread_over_two_ownership_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 4, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 4, Some(("host-b", "8192-16383")));
+    for (host, own, other) in [
+        (&a, [0, 4096], [8192, 12288]),
+        (&b, [8192, 12288], [0, 4096]),
+    ] {
+        for raw in own {
+            let workflow_id = id_on(4, "slot_flow", slot(raw), "spread");
+            let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
+            assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), slot(raw));
+        }
+        for raw in other {
+            host.client
+                .post("/harvest/workflows/slot_flow/start")
+                .json(&json!({ "workflow_id": id_on(4, "slot_flow", slot(raw), "spread"), "input": false }))
+                .send()
+                .await
+                .assert_status(421);
+        }
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A run with an `UNENCODED` id lives in the control file. Slot mode keeps
+/// it there, so its routes still reach it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_unencoded_run_resolves_to_the_control_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let outcome = host
+        .control_harvest()
+        .start(
+            "slot_flow",
+            json!(false),
+            StartOptions::new().workflow_id("legacy-1"),
+        )
+        .await
+        .expect("a control start");
+    assert_eq!(outcome.exec_id.shard(), ShardId::UNENCODED);
+    let exec = outcome.exec_id.to_string();
+    let body = wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_eq!(body["execution"]["output"]["at"], "control");
+    let response = host
+        .client
+        .get("/harvest/workflows/by-id/slot_flow/legacy-1")
+        .send()
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        response.header("x-harvest-execution-id"),
+        Some(exec.as_str())
+    );
+    assert_replays(&host.control_harvest(), &exec, slot_flow_info()).await;
+    host.close_all().await;
+}
+
+/// Boot `plugin` on the control database of `dir` on its own thread, and
+/// return the panic message of a refused boot.
+fn boot_refusal(dir: &Path, plugin: HarvestPlugin, fleet: bool) -> Option<String> {
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async {
+                let control_db = dir.join("control.db");
+                let mut config = AutumnConfig::default();
+                config.database.url = Some(format!("sqlite://{}", control_db.display()));
+                let mut app = TestApp::new()
+                    .config(config)
+                    .profile("dev")
+                    .with_db(control_pool(&control_db));
+                if fleet {
+                    let fleet_config: autumn_web::config::DatabaseFleetConfig =
+                        serde_json::from_value(json!({
+                            "mode": "tenant",
+                            "root": dir.join("tenants").display().to_string(),
+                            "create_on_demand": true,
+                            "idle_close_secs": 0,
+                        }))
+                        .expect("fleet config");
+                    app = app.with_fleet(
+                        autumn_web::db::fleet::DatabaseFleet::builder(fleet_config)
+                            .build()
+                            .expect("fleet"),
+                    );
+                }
+                let client = app.plugin(plugin).build();
+                if let Some(harvest) = client.state().extension::<HarvestFleet>() {
+                    harvest.database_fleet().close_all().await;
+                }
+            });
+        }));
+        outcome.err().map(|panic| {
+            panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
+        })
+    })
+    .join()
+    .expect("boot thread")
+}
+
+/// The control database records the layout of the deployment. A boot that
+/// narrows the shard count would strand the files of the dropped slots, and
+/// a boot in another mode would strand every file. Both are refused.
+#[test]
+fn a_boot_that_narrows_shard_count_or_changes_mode_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let slots = |count: u32, file: &str| {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow])
+            .activities(activities![whereami])
+            .sqlite_slots(count)
+            .sqlite_path(dir.path().join(file))
+    };
+    assert_eq!(
+        boot_refusal(dir.path(), slots(4, "one.harvest.db"), false),
+        None
+    );
+    // A doubling keeps every slot, so it boots.
+    assert_eq!(
+        boot_refusal(dir.path(), slots(8, "two.harvest.db"), false),
+        None
+    );
+    let narrowed = boot_refusal(dir.path(), slots(4, "three.harvest.db"), false)
+        .expect("a narrowing is refused");
+    assert!(narrowed.contains("shard_count"), "{narrowed}");
+    let tenant = HarvestPlugin::new()
+        .workflows(workflows![slot_flow])
+        .activities(activities![whereami])
+        .sqlite_per_tenant()
+        .sqlite_path(dir.path().join("four.harvest.db"));
+    let changed = boot_refusal(dir.path(), tenant, true).expect("a mode change is refused");
+    assert!(changed.contains("mode"), "{changed}");
+}
+
+/// A fork or a rerun lands on the file of its source. A caller-chosen key
+/// that a run in another slot file holds is refused, as the Postgres fan-out
+/// over the shards refuses it. A free key still forks. Twin of the Postgres
+/// cross-shard occupancy checks of the fork and the rerun.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_key_held_in_another_slot_refuses_a_fork_and_a_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let held = id_on(4, "slot_flow", slot(4096), "held");
+    let holder = start(&host.client, "slot_flow", &held, json!(true)).await;
+    let source_id = id_on(4, "slot_flow", slot(8192), "source");
+    let source = start(&host.client, "slot_flow", &source_id, json!(false)).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{source}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+
+    let body = json!({ "workflow_id": held });
+    let fork = post(
+        &host.client,
+        &format!("/harvest/workflows/{source}/fork"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        fork.0, 409,
+        "a fork may not take a key of another slot: {:?}",
+        fork.1
+    );
+    let rerun = post(
+        &host.client,
+        &format!("/harvest/workflows/{source}/rerun"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        rerun.0, 409,
+        "a rerun may not take a key of another slot: {:?}",
+        rerun.1
+    );
+    assert_eq!(
+        host.every_run(4, "slot_flow").len(),
+        2,
+        "the refused calls created no run"
+    );
+
+    let free = json!({ "workflow_id": "a-free-key" });
+    let fork = post(
+        &host.client,
+        &format!("/harvest/workflows/{source}/fork"),
+        &free,
+    )
+    .await;
+    assert_eq!(fork.0, 201, "a free key forks: {:?}", fork.1);
+    let forked: ExecutionId = fork.1["new_exec_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        forked.shard(),
+        slot(8192),
+        "the fork lands on the source slot"
+    );
+
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    for exec in [holder, forked.to_string()] {
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+    }
+    host.close_all().await;
+}
+
+/// A workflow id whose `slot_flow` key and `into_slot_flow` key route to
+/// two different slots.
+fn split_key(shard_count: u32, prefix: &str) -> String {
+    let router = router(shard_count);
+    (0..10_000)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| {
+            router.pick_for_new_workflow("slot_flow", id)
+                != router.pick_for_new_workflow("into_slot_flow", id)
+        })
+        .expect("a key that splits over two slots")
+}
+
+/// Wait until the run `exec` leaves its live states, and return its state.
+async fn settled_state(client: &TestClient, exec: &str) -> String {
+    let body = wait_for(client, &format!("/harvest/workflows/{exec}"), |body| {
+        !matches!(
+            body["execution"]["state"].as_str(),
+            Some("PENDING" | "RUNNING") | None
+        )
+    })
+    .await;
+    body["execution"]["state"].as_str().unwrap().to_owned()
+}
+
+/// A cross-type continuation into a key that another slot file holds fails
+/// the run. The successor would land in the file of the predecessor, so two
+/// live runs would share the key. Twin of the Postgres
+/// `can1308_an_occupied_divergent_target_is_rejected`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_type_continuation_into_a_key_held_in_another_slot_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = split_key(4, "entity");
+    let holder = start(&host.client, "slot_flow", &key, json!(true)).await;
+    assert_eq!(state_of(&host.client, &holder).await, "RUNNING");
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    assert_eq!(settled_state(&host.client, &exec).await, "FAILED");
+    let history = wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}/history"),
+        |_| true,
+    )
+    .await;
+    assert!(
+        history.to_string().contains("already holds the key"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert_eq!(runs.len(), 1, "one run holds the key: {runs:?}");
+    assert_eq!(runs[0].1, holder);
+    assert_eq!(state_of(&host.client, &holder).await, "RUNNING");
+
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    host.close_all().await;
+}
+
+/// A cross-type continuation into a key that no other slot file holds
+/// continues. The successor lands in the file of the predecessor. Twin of
+/// the Postgres `can1308_an_unoccupied_divergent_target_is_allowed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_type_continuation_into_a_free_key_of_another_slot_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = split_key(4, "free");
+    // A run of another key creates the file of the target slot, so the
+    // probe reads a real file there.
+    let target = router(4).pick_for_new_workflow("slot_flow", &key);
+    let other_id = id_on(4, "slot_flow", target, "elsewhere");
+    let elsewhere = start(&host.client, "slot_flow", &other_id, json!(false)).await;
+    settled_state(&host.client, &elsewhere).await;
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    assert_eq!(settled_state(&host.client, &exec).await, "CONTINUED_AS_NEW");
+    let own: ExecutionId = exec.parse().unwrap();
+    let runs = host.every_run(4, "slot_flow");
+    let successors = runs
+        .iter()
+        .filter(|(slot, run)| *slot == own.shard() && run != &elsewhere)
+        .count();
+    assert_eq!(successors, 1, "the successor is in the own file: {runs:?}");
+    host.close_all().await;
+}
+
+/// A workflow id of `prefix` whose `slot_flow` key and `into_slot_flow` key
+/// meet `wanted` on the router of `shard_count` slots.
+fn key_where(shard_count: u32, prefix: &str, wanted: impl Fn(ShardId, ShardId) -> bool) -> String {
+    let router = router(shard_count);
+    (0..10_000)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| {
+            wanted(
+                router.pick_for_new_workflow("slot_flow", id),
+                router.pick_for_new_workflow("into_slot_flow", id),
+            )
+        })
+        .expect("a key with the wanted slots")
+}
+
+/// The failure text in the history of the run `exec`.
+async fn failure_of(client: &TestClient, exec: &str) -> String {
+    assert_eq!(settled_state(client, exec).await, "FAILED");
+    wait_for(
+        client,
+        &format!("/harvest/workflows/{exec}/history"),
+        |_| true,
+    )
+    .await
+    .to_string()
+}
+
+/// A run in the control file reads every slot file before a cross-type
+/// continuation. Schedule fires and the starts of app code run there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_file_continuation_into_a_key_held_in_a_slot_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = "control-entity";
+    let holder = start(&host.client, "slot_flow", key, json!(true)).await;
+    assert_eq!(state_of(&host.client, &holder).await, "RUNNING");
+
+    let outcome = host
+        .control_harvest()
+        .start(
+            "into_slot_flow",
+            json!(null),
+            StartOptions::new().workflow_id(key),
+        )
+        .await
+        .expect("a control start");
+    assert_eq!(outcome.exec_id.shard(), ShardId::UNENCODED);
+
+    let history = failure_of(&host.client, &outcome.exec_id.to_string()).await;
+    assert!(
+        history.contains("already holds the key"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    assert!(
+        history.contains("is the control Harvest file of the slot fleet"),
+        "the failure names the control file: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert_eq!(runs.len(), 1, "one run holds the key: {runs:?}");
+    assert_eq!(runs[0].1, holder);
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    host.close_all().await;
+}
+
+/// A slot run whose target key routes to its own slot still reads the
+/// control file. The control file is no slot, so the own file check misses
+/// a run there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuation_into_a_key_of_the_own_slot_held_in_the_control_file_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let key = key_where(4, "same", |target, own| target == own);
+    let holder = host
+        .control_harvest()
+        .start(
+            "slot_flow",
+            json!(true),
+            StartOptions::new().workflow_id(&key),
+        )
+        .await
+        .expect("a control start")
+        .exec_id
+        .to_string();
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    assert_ne!(
+        exec.parse::<ExecutionId>().unwrap().shard(),
+        ShardId::UNENCODED
+    );
+    let history = failure_of(&host.client, &exec).await;
+    assert!(
+        history.contains("already holds the key"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    assert!(
+        history.contains("is the control Harvest file of the slot fleet"),
+        "the failure names the control file: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert_eq!(runs, vec![(ShardId::UNENCODED, holder.clone())]);
+    let signal = host
+        .client
+        .post(&format!("/harvest/workflows/{holder}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    host.close_all().await;
+}
+
+/// With slot owners, a slot of another host cannot be read. So a
+/// cross-type continuation into a key of that slot fails closed, and no
+/// successor starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_type_continuation_into_a_slot_of_another_host_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, Some(("host-a", "0-8191")));
+    let ours = |slot: ShardId| slot.as_i32() < 8192;
+    let key = key_where(4, "foreign", |target, own| ours(own) && !ours(target));
+
+    let exec = start(&host.client, "into_slot_flow", &key, json!(null)).await;
+
+    let history = failure_of(&host.client, &exec).await;
+    assert!(
+        history.contains("could not check every expected shard"),
+        "the failure gives the Postgres reason: {history}"
+    );
+    assert!(
+        history.contains("this host does not own the slot"),
+        "the failure names the unread slot: {history}"
+    );
+    let runs = host.every_run(4, "slot_flow");
+    assert!(runs.is_empty(), "no successor starts: {runs:?}");
+    host.close_all().await;
+}
+
+/// A boot that refuses its own setup records no layout. So a fixed setup
+/// boots next, with no repair of the control database.
+#[test]
+fn a_refused_setup_records_no_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = |file: &str| {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow])
+            .activities(activities![whereami])
+            .sqlite_path(dir.path().join(file))
+    };
+    // Three is not a power of two, so slot mode refuses it.
+    let bad = boot_refusal(dir.path(), plugin("one.harvest.db").sqlite_slots(3), false)
+        .expect("a bad slot count is refused");
+    assert!(bad.contains("slots"), "{bad}");
+    assert_eq!(
+        boot_refusal(dir.path(), plugin("two.harvest.db").sqlite_slots(2), false),
+        None,
+        "a fixed slot count boots"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = |file: &str| {
+        HarvestPlugin::new()
+            .workflows(workflows![slot_flow])
+            .activities(activities![whereami])
+            .sqlite_path(dir.path().join(file))
+    };
+    // Tenant mode needs an app fleet.
+    let bad = boot_refusal(
+        dir.path(),
+        plugin("one.harvest.db").sqlite_per_tenant(),
+        false,
+    )
+    .expect("tenant mode with no app fleet is refused");
+    assert!(!bad.contains("mode"), "{bad}");
+    assert_eq!(
+        boot_refusal(dir.path(), plugin("two.harvest.db"), false),
+        None,
+        "a single file boots after the refused tenant mode"
+    );
+}
+
+/// A read of a run on a slot with no file answers `404` and creates no
+/// file. Only a start creates a slot file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_never_creates_a_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let missing = ExecutionId::new_for_shard(slot(4096));
+    host.client
+        .get(&format!("/harvest/workflows/{missing}"))
+        .send()
+        .await
+        .assert_status(404);
+    host.client
+        .get("/harvest/workflows/by-id/slot_flow/nobody")
+        .send()
+        .await
+        .assert_status(404);
+    // An id of a slot outside the set names no file.
+    let unknown = ExecutionId::new_for_shard(slot(7));
+    host.client
+        .get(&format!("/harvest/workflows/{unknown}"))
+        .send()
+        .await
+        .assert_status(404);
+    for raw in [0, 4096, 8192, 12288] {
+        assert!(!host.slot_file(slot(raw)).exists(), "slot {raw}");
+    }
+    host.close_all().await;
+}
+
+/// A closed slot wakes when its timer is due. Twin of
+/// `a_closed_tenant_wakes_for_its_timer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_slot_wakes_for_its_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let target = slot(4096);
+    let exec = start(
+        &host.client,
+        "napper",
+        &id_on(4, "napper", target, "nap"),
+        json!(2),
+    )
+    .await;
+    let history = format!("/harvest/workflows/{exec}/history");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = host.client.get(&history).send().await;
+        if response.status.is_success() && response.text().contains("TimerStarted") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the timer never armed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    host.close_open().await;
+    assert_eq!(host.harvest().open_tenants(), Vec::<FleetDbKey>::new());
+
+    // The test reads the file read only, so no read opens the slot.
+    let file = host.slot_file(target);
+    let read = || {
+        SqliteReader::open(&file)
+            .expect("reader")
+            .list_executions(&ExecutionFilter::new().workflow_name("napper"))
+            .expect("list")
+            .executions
+            .first()
+            .and_then(|run| run.state.clone().into_value())
+            .unwrap_or_default()
+    };
+    assert_eq!(read(), "RUNNING", "nothing ran while closed");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while read() != "COMPLETED" {
+        assert!(Instant::now() < deadline, "the closed slot never woke");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_replays(&slot_harvest(&host, target).await, &exec, napper_info()).await;
+    host.close_all().await;
+}
+
+/// The harvest fleet keeps the router slot set: `n` evenly spaced slots.
+#[test]
+fn the_slot_set_is_evenly_spaced() {
+    let slots = fleet_slot_shards(4).unwrap();
+    assert_eq!(slots, vec![slot(0), slot(4096), slot(8192), slot(12288)]);
+}
+
+// ── Every start surface ──────────────────────────────────────────────────────
+
+/// The run `exec` of `workflow`, started by `surface`, that must hold
+/// `slot`.
+struct Placed {
+    surface: &'static str,
+    exec: String,
+    workflow: &'static str,
+    slot: ShardId,
+}
+
+impl Host {
+    /// The runs of `workflow_name` in every slot file and the control file.
+    fn every_run(&self, shard_count: u32, workflow_name: &str) -> Vec<(ShardId, String)> {
+        let mut runs: Vec<(ShardId, String)> = fleet_slot_shards(shard_count)
+            .unwrap()
+            .into_iter()
+            .filter(|slot| self.slot_file(*slot).exists())
+            .flat_map(|slot| {
+                runs_in(&self.slot_file(slot), workflow_name)
+                    .into_iter()
+                    .map(move |exec| (slot, exec))
+            })
+            .collect();
+        runs.extend(
+            runs_in(&self.control, workflow_name)
+                .into_iter()
+                .map(|exec| (ShardId::UNENCODED, exec)),
+        );
+        runs
+    }
+
+    /// Check that each run holds its slot: the id encodes it, its file holds
+    /// the row and the control file does not.
+    fn assert_placed(&self, shard_count: u32, placed: &[Placed]) {
+        for run in placed {
+            let surface = run.surface;
+            let exec: ExecutionId = run.exec.parse().unwrap();
+            assert_eq!(exec.shard(), run.slot, "{surface}: the id encodes its slot");
+            assert!(
+                runs_in(&self.slot_file(run.slot), run.workflow).contains(&run.exec),
+                "{surface}: the slot file holds the run"
+            );
+            assert!(
+                !runs_in(&self.control, run.workflow).contains(&run.exec),
+                "{surface}: the control file holds no slot run"
+            );
+            assert_eq!(
+                self.every_run(shard_count, run.workflow)
+                    .iter()
+                    .filter(|(_, other)| *other == run.exec)
+                    .count(),
+                1,
+                "{surface}: one file holds the run"
+            );
+        }
+    }
+
+    /// Wait for each run to end, then replay its history.
+    async fn assert_replayed(&self, placed: &[Placed], infos: &[WorkflowInfo]) {
+        for run in placed {
+            wait_for(
+                &self.client,
+                &format!("/harvest/workflows/{}", run.exec),
+                |body| body["execution"]["state"] == "COMPLETED",
+            )
+            .await;
+            let info = infos
+                .iter()
+                .find(|info| info.name == run.workflow)
+                .cloned()
+                .expect("a registered workflow");
+            assert_replays(&slot_harvest(self, run.slot).await, &run.exec, info).await;
+        }
+    }
+}
+
+/// The workflow id of the run `exec`, read through the API.
+async fn workflow_id_of(client: &TestClient, exec: &str) -> String {
+    let body = wait_for(client, &format!("/harvest/workflows/{exec}"), |_| true).await;
+    body["execution"]["workflow_id"]
+        .as_str()
+        .expect("a workflow id")
+        .to_owned()
+}
+
+/// Post `body` to `path` and return the answer with its status.
+async fn post(client: &TestClient, path: &str, body: &Value) -> (u16, Value) {
+    let response = client.post(path).json(body).send().await;
+    let status = response.status.as_u16();
+    let body = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// Each start surface of the HTTP API and the outbox places its run on the
+/// slot of the router. Each Postgres start surface places its run on the
+/// shard of the router the same way. Twin of the start, signal-with-start,
+/// batch start, DAG trigger, debounce and outbox placements of the Postgres
+/// `sharded_runtime_tests.rs` and `shard_placement_by_id_tests.rs`.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn a_start_from_each_surface_lands_on_the_router_slot() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let client = &host.client;
+    let mut placed = Vec::new();
+
+    let id = id_on(N, "slot_flow", slot(8192), "api");
+    placed.push(Placed {
+        surface: "start",
+        exec: start(client, "slot_flow", &id, json!(false)).await,
+        workflow: "slot_flow",
+        slot: slot(8192),
+    });
+
+    // The signal arrives before the first drive, so the run completes.
+    let id = id_on(N, "slot_flow", slot(12288), "sws");
+    let (status, body) = post(
+        client,
+        "/harvest/workflows/slot_flow/signal-with-start",
+        &json!({ "workflow_id": id, "start_input": true, "signal_name": "go" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    placed.push(Placed {
+        surface: "signal-with-start",
+        exec: body["execution_id"].as_str().unwrap().to_owned(),
+        workflow: "slot_flow",
+        slot: slot(12288),
+    });
+
+    let id = id_on(N, "slot_flow", slot(4096), "uws");
+    let (status, body) = post(
+        client,
+        "/harvest/workflows/slot_flow/update-with-start",
+        &json!({
+            "workflow_id": id,
+            "start_input": true,
+            "update_name": "poke",
+            "update_args": 1,
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let uws = body["execution_id"].as_str().unwrap().to_owned();
+    placed.push(Placed {
+        surface: "update-with-start",
+        exec: uws.clone(),
+        workflow: "slot_flow",
+        slot: slot(4096),
+    });
+
+    for atomic in [false, true] {
+        let tag = if atomic { "atomic" } else { "best-effort" };
+        let slots = [slot(0), slot(8192), slot(12288)];
+        let items: Vec<Value> = slots
+            .iter()
+            .map(|slot| {
+                json!({
+                    "workflow_name": "slot_flow",
+                    "workflow_id": id_on(N, "slot_flow", *slot, &format!("batch-{tag}")),
+                    "input": false,
+                })
+            })
+            .collect();
+        let (status, body) = post(
+            client,
+            "/harvest/workflows/batch_start",
+            &json!({ "items": items, "atomic": atomic }),
+        )
+        .await;
+        assert_eq!(status, 200, "{tag}: {body}");
+        for (index, slot) in slots.into_iter().enumerate() {
+            let result = &body["results"][index];
+            assert_eq!(result["status"], "started", "{tag}: {body}");
+            placed.push(Placed {
+                surface: if atomic {
+                    "atomic batch start"
+                } else {
+                    "batch start"
+                },
+                exec: result["execution_id"].as_str().unwrap().to_owned(),
+                workflow: "slot_flow",
+                slot,
+            });
+        }
+    }
+
+    let (status, body) = post(client, "/harvest/dags/slot_dag/trigger", &json!({})).await;
+    assert_eq!(status, 201, "{body}");
+    placed.push(Placed {
+        surface: "DAG trigger",
+        exec: body["execution_id"].as_str().unwrap().to_owned(),
+        workflow: "slot_dag",
+        slot: router(N).pick_for_dag("slot_dag"),
+    });
+
+    // A held start fires on the slot of its debounce key, as on Postgres.
+    let (status, body) = post(
+        client,
+        "/harvest/workflows/slot_debounced/start",
+        &json!({ "input": { "k": "key-1" } }),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let released = loop {
+        if let Some((_, exec)) = host.every_run(N, "slot_debounced").into_iter().next() {
+            break exec;
+        }
+        assert!(Instant::now() < deadline, "the held start never fired");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    placed.push(Placed {
+        surface: "admission release",
+        exec: released,
+        workflow: "slot_debounced",
+        slot: router(N).pick_for_new_workflow("slot_debounced", "key-1"),
+    });
+
+    let id = id_on(N, "slot_flow", slot(4096), "outbox");
+    {
+        let state = client.state();
+        let pool = state.pool().expect("the control database");
+        let mut conn = pool.get().await.unwrap();
+        autumn_harvest_plugin::sqlite::enqueue_workflow_start_outbox(
+            &mut conn,
+            &autumn_harvest_plugin::WorkflowStartRequest {
+                workflow_name: "slot_flow".to_owned(),
+                workflow_id: id.clone(),
+                queue_name: "default".to_owned(),
+                input: json!(false),
+                memo: None,
+                search_attrs: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    autumn_harvest_plugin::flush_workflow_start_outbox(client.state())
+        .await
+        .unwrap();
+    let outbox = host
+        .every_run(N, "slot_flow")
+        .into_iter()
+        .map(|(_, exec)| exec)
+        .find(|exec| !placed.iter().any(|run| run.exec == *exec))
+        .expect("the outbox run");
+    assert_eq!(workflow_id_of(client, &outbox).await, id);
+    placed.push(Placed {
+        surface: "outbox",
+        exec: outbox,
+        workflow: "slot_flow",
+        slot: slot(4096),
+    });
+
+    host.assert_placed(N, &placed);
+    let signal = client
+        .post(&format!("/harvest/workflows/{uws}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert!(signal.status.is_success(), "{}", signal.status);
+    host.assert_replayed(
+        &placed,
+        &[
+            slot_flow_info(),
+            slot_debounced_info(),
+            slot_dag_workflow_info(),
+        ],
+    )
+    .await;
+    host.close_all().await;
+}
+
+/// A signal-with-start finds a live run on any slot, as the Postgres
+/// handler scans each shard for a live run before it starts one. A run that
+/// app code placed off its hash slot gets the signal, and no second run
+/// starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_with_start_attaches_to_a_live_run_off_its_hash_slot() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let workflow_id = id_on(N, "slot_flow", slot(0), "attach");
+    let pinned = slot_harvest(&host, slot(8192)).await;
+    let outcome = pinned
+        .start(
+            "slot_flow",
+            json!(true),
+            StartOptions::new().workflow_id(workflow_id.clone()),
+        )
+        .await
+        .expect("start on the pinned slot");
+    drop(pinned);
+    let exec = outcome.exec_id.to_string();
+
+    let (status, body) = post(
+        &host.client,
+        "/harvest/workflows/slot_flow/signal-with-start",
+        &json!({ "workflow_id": workflow_id, "start_input": true, "signal_name": "go" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["execution_id"], exec.as_str());
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    assert_eq!(host.every_run(N, "slot_flow").len(), 1, "no second run");
+    assert!(
+        !host.slot_file(slot(0)).exists(),
+        "the hash slot stays empty"
+    );
+    assert_replays(
+        &slot_harvest(&host, slot(8192)).await,
+        &exec,
+        slot_flow_info(),
+    )
+    .await;
+    host.close_all().await;
+}
+
+/// A DAG run lands on the home slot of the DAG, the slot of `pick_for_dag`.
+/// Its run list and its graph read that slot. Twin of the Postgres DAG
+/// routing on `pick_for_dag`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dag_run_lands_on_its_dag_home_slot() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let home = router(N).pick_for_dag("slot_dag");
+    let mut execs = Vec::new();
+    for _ in 0..2 {
+        let (status, body) = post(
+            &host.client,
+            "/harvest/dags/slot_dag/trigger",
+            &json!({ "conf": { "day": 1 } }),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        let exec = body["execution_id"].as_str().unwrap().to_owned();
+        assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), home);
+        // The DAG keeps the default `max_active_runs` of 1. Each backend
+        // refuses a trigger with 409 while a run is active. So the next
+        // trigger waits for this run to complete.
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+        execs.push(exec);
+    }
+    let mut stored = runs_in(&host.slot_file(home), "slot_dag");
+    stored.sort();
+    let mut expected = execs.clone();
+    expected.sort();
+    assert_eq!(stored, expected, "the home slot holds every run");
+    let runs: Value = host
+        .client
+        .get("/harvest/dags/slot_dag/runs")
+        .send()
+        .await
+        .json();
+    let mut listed: Vec<String> = runs
+        .as_array()
+        .expect("a run list")
+        .iter()
+        .map(|run| run["id"].as_str().unwrap().to_owned())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, expected, "{runs}");
+    let graph = host
+        .client
+        .get(&format!("/harvest/dags/slot_dag/runs/{}", execs[0]))
+        .send()
+        .await;
+    graph.assert_ok();
+    for exec in &execs {
+        assert_replays(
+            &slot_harvest(&host, home).await,
+            exec,
+            slot_dag_workflow_info(),
+        )
+        .await;
+    }
+    host.close_all().await;
+}
+
+/// The MCP tools, the webhooks and the connectors start runs outside the
+/// HTTP start routes. Each places its run on the router slot too.
+#[cfg(all(feature = "mcp", feature = "webhooks", feature = "connectors"))]
+mod triggers {
+    // The `#[webhook]` macro fixes the mapper signature: an owned event and
+    // a `Result`.
+    #![allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+
+    use std::sync::Arc;
+
+    use autumn_harvest_plugin::connector::{
+        IdempotencyMode, MappedMessage, MappingError, MessageCtx, MockSource, SourceBinding,
+    };
+    use autumn_web::security::hmac_sha256_hex;
+    use autumn_web::webhook::{WebhookConfig, WebhookEndpointConfig};
+
+    use super::*;
+
+    const SECRET: &str = "test-webhook-secret-at-least-16-bytes";
+    const N: u32 = 4;
+
+    /// Completes with its input.
+    #[workflow(mcp)]
+    async fn slot_order(_ctx: &WorkflowContext, order: Value) -> Result<Value, String> {
+        Ok(order)
+    }
+
+    /// Waits for `go`, then completes with it.
+    #[workflow(mcp)]
+    async fn slot_waiter(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+        ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OrderEvent {
+        order_id: String,
+    }
+
+    #[webhook(path = "/hooks/orders", starts = "slot_order")]
+    fn map_order(_ctx: &WebhookCtx, evt: OrderEvent) -> Result<WorkflowId, String> {
+        Ok(WorkflowId::new(evt.order_id))
+    }
+
+    #[webhook(path = "/hooks/approvals", signals = "slot_waiter", signal_name = "go")]
+    fn map_approval(_ctx: &WebhookCtx, evt: OrderEvent) -> Result<WorkflowId, String> {
+        Ok(WorkflowId::new(evt.order_id))
+    }
+
+    fn order_mapper(ctx: &MessageCtx) -> Result<MappedMessage, MappingError> {
+        let payload: Value = serde_json::from_slice(&ctx.raw_body)
+            .map_err(|e| MappingError::Deserialize(e.to_string()))?;
+        let order_id = payload["order_id"]
+            .as_str()
+            .ok_or_else(|| MappingError::Rejected("missing order_id".to_string()))?
+            .to_owned();
+        Ok(MappedMessage {
+            workflow_id: WorkflowId::new(order_id),
+            payload,
+        })
+    }
+
+    fn sign(body: &[u8]) -> String {
+        format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), body))
+    }
+
+    async fn post_hook(client: &TestClient, path: &str, delivery: &str, body: &Value) -> Value {
+        let bytes = serde_json::to_vec(body).unwrap();
+        let response = client
+            .post(path)
+            .header("X-Webhook-Signature", &sign(&bytes))
+            .header("X-Webhook-Delivery", delivery)
+            .body(bytes)
+            .send()
+            .await;
+        response.assert_status(202);
+        response.json()
+    }
+
+    /// The MCP start tool, a webhook start, a webhook signal-with-start and
+    /// a connector start each place the run on the router slot. The MCP
+    /// status tool then reads the run from its slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trigger_start_lands_on_the_router_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(MockSource::new("orders"));
+        let binding = SourceBinding::starts("orders", "orders", "slot_order")
+            .map_raw(order_mapper)
+            .idempotency_mode(IdempotencyMode::WorkflowId);
+        let control = dir.path().join("a.harvest.db");
+        let plugin = HarvestPlugin::new()
+            .workflows(workflows![slot_order, slot_waiter])
+            .webhooks(webhooks![map_order, map_approval])
+            .connector(binding, Arc::clone(&source) as _)
+            .mcp_tools()
+            .sqlite_slots(N)
+            .sqlite_path(&control)
+            .api("/harvest");
+        let host = boot_with(dir.path(), "a", plugin, None, |config| {
+            config.security.webhooks = WebhookConfig {
+                endpoints: vec![
+                    WebhookEndpointConfig::generic("orders", "/hooks/orders", SECRET)
+                        .without_replay_protection(),
+                    WebhookEndpointConfig::generic("approvals", "/hooks/approvals", SECRET)
+                        .without_replay_protection(),
+                ],
+                ..Default::default()
+            };
+        });
+        let client = &host.client;
+        let mut placed = Vec::new();
+
+        let started = client
+            .post("/harvest/mcp/workflows/slot_order/start")
+            .json(&json!({ "order_id": "mcp" }))
+            .send()
+            .await;
+        started.assert_status(201);
+        let exec = started.json::<Value>()["execution_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let id = workflow_id_of(client, &exec).await;
+        let status = client
+            .get(&format!("/harvest/mcp/workflows/slot_order/{exec}/status"))
+            .send()
+            .await;
+        status.assert_ok();
+        placed.push(Placed {
+            surface: "MCP start tool",
+            exec,
+            workflow: "slot_order",
+            slot: router(N).pick_for_new_workflow("slot_order", &id),
+        });
+
+        let id = id_on(N, "slot_order", slot(12288), "hook");
+        let body = post_hook(client, "/hooks/orders", "d-1", &json!({ "order_id": id })).await;
+        placed.push(Placed {
+            surface: "webhook start",
+            exec: body["workflow_exec_id"].as_str().unwrap().to_owned(),
+            workflow: "slot_order",
+            slot: slot(12288),
+        });
+
+        let id = id_on(N, "slot_waiter", slot(8192), "hook-sws");
+        let body = post_hook(
+            client,
+            "/hooks/approvals",
+            "d-2",
+            &json!({ "order_id": id }),
+        )
+        .await;
+        placed.push(Placed {
+            surface: "webhook signal-with-start",
+            exec: body["workflow_exec_id"].as_str().unwrap().to_owned(),
+            workflow: "slot_waiter",
+            slot: slot(8192),
+        });
+
+        let id = id_on(N, "slot_order", slot(4096), "conn");
+        source.push_kafka(0, 1, json!({ "order_id": id }).to_string().as_bytes());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while source.acked().is_empty() {
+            assert!(Instant::now() < deadline, "the message is never acked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let exec = host
+            .every_run(N, "slot_order")
+            .into_iter()
+            .map(|(_, exec)| exec)
+            .find(|exec| !placed.iter().any(|run| run.exec == *exec))
+            .expect("the connector run");
+        placed.push(Placed {
+            surface: "connector start",
+            exec,
+            workflow: "slot_order",
+            slot: slot(4096),
+        });
+
+        host.assert_placed(N, &placed);
+        host.assert_replayed(&placed, &[slot_order_info(), slot_waiter_info()])
+            .await;
+        host.close_all().await;
+    }
+}
+
+/// The tenant binding reads the owner of a run in the slot of its id. The
+/// slot of a run follows its workflow id, not its tenant. So each slot
+/// serves the runs of the tenant, and the run of another tenant stays
+/// hidden.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_run_is_served_from_the_slot_of_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot_for_tenant(dir.path(), 4, "acme");
+    for target in fleet_slot_shards(4).unwrap() {
+        let workflow_id = id_on(4, "slot_flow", target, "owned");
+        let exec = start(&host.client, "slot_flow", &workflow_id, json!(true)).await;
+        let parsed: ExecutionId = exec.parse().unwrap();
+        assert_eq!(parsed.shard(), target, "the id encodes the router slot");
+        assert_eq!(state_of(&host.client, &exec).await, "RUNNING");
+        let signal = host
+            .client
+            .post(&format!("/harvest/workflows/{exec}/signal/go"))
+            .json(&json!({}))
+            .send()
+            .await;
+        assert!(signal.status.is_success(), "{}", signal.status);
+        wait_for(
+            &host.client,
+            &format!("/harvest/workflows/{exec}"),
+            |body| body["execution"]["state"] == "COMPLETED",
+        )
+        .await;
+        assert_replays(&slot_harvest(&host, target).await, &exec, slot_flow_info()).await;
+    }
+
+    let target = slot(8192);
+    let mut options = StartOptions::new();
+    options.workflow_id = Some(id_on(4, "slot_flow", target, "foreign"));
+    let foreign = slot_harvest(&host, target)
+        .await
+        .start("slot_flow", json!(true), options.tenant("globex"))
+        .await
+        .expect("start a run of another tenant")
+        .exec_id;
+    host.client
+        .get(&format!("/harvest/workflows/{foreign}"))
+        .send()
+        .await
+        .assert_status(404);
+    host.close_all().await;
+}
+
+/// In slot mode the run-defaults recompute moves the runs of the control
+/// file only. No route fans out over the slots yet. So the report names each
+/// slot as an unavailable shard, and a slot run keeps its SLA.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_recompute_names_each_slot_as_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let response = host
+        .client
+        .patch("/harvest/admin/workflow-types/slot_flow/run-defaults")
+        .json(&json!({ "sla_secs": 60, "recompute_in_flight": true }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let report = &body["recompute"];
+    assert_eq!(report["moved_runs"], 0, "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    let named: Vec<i64> = report["unavailable_shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|shard| {
+            assert!(
+                shard["reason"].as_str().unwrap().contains("slot"),
+                "{report}"
+            );
+            shard["shard_id"].as_i64().unwrap()
+        })
+        .collect();
+    let slots: Vec<i64> = fleet_slot_shards(4)
+        .unwrap()
+        .iter()
+        .map(|slot| i64::from(slot.as_i32()))
+        .collect();
+    assert_eq!(named, slots);
+    host.close_all().await;
+}
+
+/// In slot mode the activity cap rewrite sets the live rows of the control
+/// file only. No route fans out over the slots yet. So the report names each
+/// slot as an unavailable shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_activity_cap_rewrite_names_each_slot_as_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let response = host
+        .client
+        .patch("/harvest/admin/activity-types/slot_capped/defaults")
+        .json(&json!({ "max_concurrent": 1 }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let report = &body["cap_rewrite"];
+    assert_eq!(report["rewritten_tasks"], 0, "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    let named: Vec<i64> = report["unavailable_shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|shard| {
+            assert!(
+                shard["reason"].as_str().unwrap().contains("slot"),
+                "{report}"
+            );
+            shard["shard_id"].as_i64().unwrap()
+        })
+        .collect();
+    let slots: Vec<i64> = fleet_slot_shards(4)
+        .unwrap()
+        .iter()
+        .map(|slot| i64::from(slot.as_i32()))
+        .collect();
+    assert_eq!(named, slots);
+    host.close_all().await;
+}

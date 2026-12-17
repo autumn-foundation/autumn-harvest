@@ -154,6 +154,19 @@ impl HarvestBuilder {
         self
     }
 
+    /// The history archiver of the builder, or `None` when none is set.
+    ///
+    /// Pre-build counterpart of [`BuiltHarvest::history_archiver`]. A backend
+    /// that never calls `build` reads the archiver here.
+    ///
+    /// [`BuiltHarvest::history_archiver`]: crate::builder::BuiltHarvest::history_archiver
+    #[must_use]
+    pub fn configured_history_archiver(
+        &self,
+    ) -> Option<Arc<dyn crate::retention::HistoryArchiver>> {
+        self.history_archiver.clone()
+    }
+
     /// Register a partition archiver (issue #2009).
     ///
     /// The retention sweep then exports each aged `harvest_events` partition,

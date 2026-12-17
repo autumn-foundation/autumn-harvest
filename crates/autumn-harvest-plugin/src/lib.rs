@@ -13,6 +13,8 @@ pub mod api;
 pub mod api_rate_limit;
 /// Scoped API tokens + rotation for the management API (issue #942).
 pub mod api_token;
+/// The archived-history read, shared by both backends.
+mod archived_history;
 mod auth_store;
 /// Pluggable authorizer hook for the management API (issue #1803).
 pub mod authz;
@@ -21,6 +23,8 @@ pub mod authz;
 /// Implements [`autumn_harvest::completion_callback::CompletionCallbackDeliverer`],
 /// auto-wired by [`crate::plugin::HarvestPlugin`].
 pub mod callback_deliverer;
+/// The batch history export, shared by both backends.
+mod history_bundle;
 pub mod http;
 
 mod agent_profile_api;
@@ -96,6 +100,8 @@ pub mod shard_health;
 pub mod sqlite;
 pub mod state;
 pub mod status_summary;
+/// Stream frames and producer loops that both backends share.
+mod stream_core;
 /// Strict percent-decoding for raw HTTP query strings.
 ///
 /// Shared by every management API route that filters on a raw `(key, value)`

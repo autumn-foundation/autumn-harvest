@@ -103,6 +103,11 @@ const CANDIDATES: &str = "\
 /// index `idx_harvest_executions_fork_source`. The bound is one link past
 /// the lineage walk, as on Postgres.
 ///
+/// A fork is open while it runs or is paused. A `FAILED` fork with a dead
+/// letter is open too, as on Postgres. A redrive deletes the dead letter
+/// and reopens the run in one commit, so each snapshot sees one of the two
+/// open shapes. A `CALLBACK` dead letter redrives only a delivery.
+///
 /// The last `WorkflowForked` marker of a fork sets its mode. A fork with no
 /// marker, or a marker with no `effects` key, fails safe as recorded. A live
 /// fork and a quiet live fork read no source, so they keep nothing.
@@ -118,7 +123,11 @@ const PINNED_BY_RECORDED_FORK: &str = "\
     ) \
     SELECT EXISTS ( \
         SELECT 1 FROM descendant d JOIN harvest_executions f ON f.exec_id = d.id \
-         WHERE f.state IN ('RUNNING', 'PAUSED') \
+         WHERE (f.state IN ('RUNNING', 'PAUSED') \
+                OR (f.state = 'FAILED' AND EXISTS ( \
+                    SELECT 1 FROM harvest_dead_letters dl \
+                     WHERE dl.exec_id = f.exec_id \
+                       AND upper(dl.task_type) <> 'CALLBACK'))) \
            AND COALESCE((SELECT json_extract(m.event_json, '$.data.effects') \
                  FROM harvest_events m \
                  WHERE m.exec_id = f.exec_id \
@@ -241,6 +250,18 @@ pub struct PurgeCursor {
 // SQLite stores no NaN, so no stored id breaks the equality.
 impl Eq for PurgeCursor {}
 
+impl PurgeCursor {
+    /// The cursor at `position` in the scope `scope`.
+    #[must_use]
+    pub(crate) fn at(scope: ScopeKey, (closed_at, exec_id): Position) -> Self {
+        Self {
+            scope,
+            closed_at,
+            exec_id,
+        }
+    }
+}
+
 /// What one retention pass removed, or would remove in a dry run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -262,6 +283,9 @@ pub struct PurgeReport {
     /// Where the next call starts, when [`complete`](Self::complete) is
     /// `false`.
     pub next_cursor: Option<PurgeCursor>,
+    /// `true` when an archive failed or timed out. The pass stops at that
+    /// run and keeps it.
+    pub archive_failed: bool,
 }
 
 /// The scope of one pass, in the order of [`purge_with`].
@@ -269,7 +293,7 @@ pub struct PurgeReport {
 /// The derived order is that order: each tenant pass by name, then each type
 /// pass by name, then the global pass.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum ScopeKey {
+pub enum ScopeKey {
     /// The runs of one tenant, of every type.
     Tenant(String),
     /// The runs of one type, apart from the runs of a tenant pass.
@@ -279,28 +303,28 @@ enum ScopeKey {
 }
 
 /// The runs of one scoped pass.
-struct Scope<'a> {
+pub struct Scope<'a> {
     /// The purge time in epoch microseconds. A hold active at it keeps a run.
-    now_micros: i64,
+    pub now_micros: i64,
     /// The one type of the pass, or `None` for every type.
-    only: Option<&'a str>,
+    pub only: Option<&'a str>,
     /// The types that the pass leaves alone, as a JSON array.
-    except: String,
+    pub except: String,
     /// The one tenant of the pass, or `None` for every tenant.
-    tenant: Option<&'a str>,
+    pub tenant: Option<&'a str>,
     /// The tenants that the pass leaves alone, as a JSON array.
-    except_tenants: String,
-    dry_run: bool,
+    pub except_tenants: String,
+    pub dry_run: bool,
     /// The summary tier. `None` removes a run with no trace.
-    summary: Option<SummaryPolicy>,
+    pub summary: Option<SummaryPolicy>,
 }
 
 /// A position in one scope: the close time and the id of the last run
 /// read.
-type Position = (i64, Value);
+pub type Position = (i64, Value);
 
 /// The position before the oldest run.
-const fn origin() -> Position {
+pub const fn origin() -> Position {
     (i64::MIN, Value::Text(String::new()))
 }
 
@@ -348,56 +372,25 @@ pub fn purge_with(
     now_micros: i64,
     policy: &PurgePolicy,
 ) -> SqliteResult<PurgeReport> {
-    let cutoff = |age: Duration| {
-        let window = i64::try_from(age.as_micros()).unwrap_or(i64::MAX);
-        now_micros.saturating_sub(window)
-    };
     let mut report = PurgeReport {
         dry_run: policy.dry_run,
         complete: true,
         ..PurgeReport::default()
     };
     let mut budget = policy.max_batches;
-    let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
-    let names = serde_json::to_string(&names)?;
-    let tenants: Vec<&str> = policy.tenant_overrides.keys().map(String::as_str).collect();
-    let tenants = serde_json::to_string(&tenants)?;
-    let scopes = policy
-        .tenant_overrides
-        .iter()
-        .map(|(tenant, age)| (ScopeKey::Tenant(tenant.clone()), *age))
-        .chain(
-            policy
-                .overrides
-                .iter()
-                .map(|(name, age)| (ScopeKey::Type(name.clone()), *age)),
-        )
-        .chain(policy.max_age.map(|age| (ScopeKey::Global, age)));
-    for (key, age) in scopes {
-        let Some(from) = start_of(policy.resume_from.as_ref(), &key) else {
-            continue;
-        };
-        // A tenant pass takes each type. The other passes leave the runs of
-        // each tenant pass alone, so a tenant age wins.
-        let (only, except, tenant, except_tenants) = match &key {
-            ScopeKey::Tenant(tenant) => (None, "[]".to_owned(), Some(tenant.as_str()), "[]"),
-            ScopeKey::Type(name) => (Some(name.as_str()), "[]".to_owned(), None, &*tenants),
-            ScopeKey::Global => (None, names.clone(), None, &*tenants),
-        };
-        let scope = Scope {
-            now_micros,
-            only,
-            except,
-            tenant,
-            except_tenants: except_tenants.to_owned(),
-            dry_run: policy.dry_run,
-            summary: policy.summary,
-        };
-        let stop = purge_scope(conn, cutoff(age), &scope, from, &mut budget, &mut report)?;
+    for pass in scopes(now_micros, policy)? {
+        let stop = purge_scope(
+            conn,
+            pass.cutoff,
+            &pass.scope,
+            pass.from,
+            &mut budget,
+            &mut report,
+        )?;
         if let Some((closed_at, exec_id)) = stop {
             report.complete = false;
             report.next_cursor = Some(PurgeCursor {
-                scope: key,
+                scope: pass.key,
                 closed_at,
                 exec_id,
             });
@@ -405,6 +398,76 @@ pub fn purge_with(
         }
     }
     Ok(report)
+}
+
+/// One scoped pass of a policy: its key, its cutoff, its runs and where it
+/// starts.
+pub struct ScopedPass<'a> {
+    pub key: ScopeKey,
+    /// The cutoff of the pass, in epoch microseconds.
+    pub cutoff: i64,
+    pub scope: Scope<'a>,
+    pub from: Position,
+}
+
+/// The scoped passes of `policy`, in the order of [`purge_with`].
+///
+/// A pass before the cursor of [`PurgePolicy::resume_from`] is left out.
+pub fn scopes(now_micros: i64, policy: &PurgePolicy) -> SqliteResult<Vec<ScopedPass<'_>>> {
+    let cutoff = |age: Duration| {
+        let window = i64::try_from(age.as_micros()).unwrap_or(i64::MAX);
+        now_micros.saturating_sub(window)
+    };
+    let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
+    let names = serde_json::to_string(&names)?;
+    let tenants: Vec<&str> = policy.tenant_overrides.keys().map(String::as_str).collect();
+    let tenants = serde_json::to_string(&tenants)?;
+    // Each entry is the key, the one type, the one tenant and the age.
+    let keys = policy
+        .tenant_overrides
+        .iter()
+        .map(|(tenant, age)| {
+            let key = ScopeKey::Tenant(tenant.clone());
+            (key, None, Some(tenant.as_str()), *age)
+        })
+        .chain(policy.overrides.iter().map(|(name, age)| {
+            let key = ScopeKey::Type(name.clone());
+            (key, Some(name.as_str()), None, *age)
+        }))
+        .chain(
+            policy
+                .max_age
+                .map(|age| (ScopeKey::Global, None, None, age)),
+        );
+    let mut passes = Vec::new();
+    for (key, only, tenant, age) in keys {
+        let Some(from) = start_of(policy.resume_from.as_ref(), &key) else {
+            continue;
+        };
+        // A tenant pass takes each type. The other passes leave the runs of
+        // each tenant pass alone, so a tenant age wins.
+        let (except, except_tenants) = match &key {
+            ScopeKey::Tenant(_) => ("[]".to_owned(), "[]".to_owned()),
+            ScopeKey::Type(_) => ("[]".to_owned(), tenants.clone()),
+            ScopeKey::Global => (names.clone(), tenants.clone()),
+        };
+        let scope = Scope {
+            now_micros,
+            only,
+            except,
+            tenant,
+            except_tenants,
+            dry_run: policy.dry_run,
+            summary: policy.summary,
+        };
+        passes.push(ScopedPass {
+            key,
+            cutoff: cutoff(age),
+            scope,
+            from,
+        });
+    }
+    Ok(passes)
 }
 
 /// Where the scope `key` starts under the cursor `resume`. `None` skips the
@@ -449,34 +512,11 @@ fn purge_scope(
             return Ok(Some(cursor));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows: Vec<(i64, Value, Value)> = tx
-            .prepare(CANDIDATES)?
-            .query_map(
-                params![
-                    cutoff_micros,
-                    cursor.0,
-                    cursor.1,
-                    PURGE_BATCH,
-                    scope.only,
-                    scope.except,
-                    scope.now_micros,
-                    scope.tenant,
-                    scope.except_tenants
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?
-            .collect::<Result<_, _>>()?;
+        let rows = candidates(&tx, cutoff_micros, scope, &cursor, PURGE_BATCH)?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
             return Ok(None);
         };
-        let mut batch: Vec<(&str, &str)> = rows
-            .iter()
-            .filter_map(|(_, id, name)| match (id, name) {
-                (Value::Text(id), Value::Text(name)) => Some((id.as_str(), name.as_str())),
-                (Value::Text(id), _) => Some((id.as_str(), "")),
-                _ => None,
-            })
-            .collect();
+        let mut batch = named(&rows);
         // A run that an open recorded fork reads stays. The cursor still
         // moves past it, so the pass makes progress.
         batch = unpinned(&tx, batch)?;
@@ -513,8 +553,52 @@ fn purge_scope(
     }
 }
 
+/// One candidate row: its close time, its id and its workflow name.
+pub type CandidateRow = (i64, Value, Value);
+
+/// At most `limit` candidates of `scope` after `cursor`, oldest first.
+pub fn candidates(
+    conn: &Connection,
+    cutoff_micros: i64,
+    scope: &Scope<'_>,
+    cursor: &Position,
+    limit: u32,
+) -> SqliteResult<Vec<CandidateRow>> {
+    Ok(conn
+        .prepare_cached(CANDIDATES)?
+        .query_map(
+            params![
+                cutoff_micros,
+                cursor.0,
+                cursor.1,
+                limit,
+                scope.only,
+                scope.except,
+                scope.now_micros,
+                scope.tenant,
+                scope.except_tenants
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
+        .collect::<Result<_, _>>()?)
+}
+
+/// The id and the workflow name of each row of `rows`.
+///
+/// A row whose `exec_id` is not text is damaged. It is left out, so one bad
+/// row cannot stop retention.
+pub fn named(rows: &[CandidateRow]) -> Vec<(&str, &str)> {
+    rows.iter()
+        .filter_map(|(_, id, name)| match (id, name) {
+            (Value::Text(id), Value::Text(name)) => Some((id.as_str(), name.as_str())),
+            (Value::Text(id), _) => Some((id.as_str(), "")),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The runs of `batch` that no open recorded fork reads.
-fn unpinned<'a>(
+pub fn unpinned<'a>(
     tx: &Connection,
     batch: Vec<(&'a str, &'a str)>,
 ) -> SqliteResult<Vec<(&'a str, &'a str)>> {
@@ -533,7 +617,7 @@ fn unpinned<'a>(
 /// Returns the runs removed and the blobs that no run references after the
 /// delete. A blob that another run still references stays, as a blob of a
 /// continue-as-new successor or of a fork does.
-fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<String>)> {
+pub fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<String>)> {
     let blobs = crate::payload_refs::keys_of_runs(tx, ids)?;
     let mut deleted = 0;
     for table in RUN_TABLES {

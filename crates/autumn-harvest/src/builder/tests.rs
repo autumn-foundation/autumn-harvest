@@ -33,6 +33,30 @@ impl crate::partition_archive::PartitionArchiver for NullPartitionArchiver {
     }
 }
 
+/// A history archiver that accepts each document.
+struct NullHistoryArchiver;
+
+impl crate::retention::HistoryArchiver for NullHistoryArchiver {
+    fn archive(
+        &self,
+        _doc: &crate::history_export::HistoryExportDocument,
+    ) -> crate::retention::ArchiverFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A backend that never builds reads the archiver before the build.
+#[test]
+fn the_history_archiver_is_readable_before_the_build() {
+    assert!(
+        HarvestBuilder::new()
+            .configured_history_archiver()
+            .is_none()
+    );
+    let builder = HarvestBuilder::new().history_archiver(NullHistoryArchiver);
+    assert!(builder.configured_history_archiver().is_some());
+}
+
 /// A straggler delete removes orphan rows that no export holds, so the
 /// build refuses both together (issue #2009).
 #[test]
@@ -1893,6 +1917,50 @@ fn validate_workflow_duration_fields_rejects_chain_execution_timeout_past_the_ce
             } if workflow == "report_wf"
         ),
         "expected UnrepresentableWorkflowDuration naming chain_execution_timeout, got: {err}"
+    );
+}
+
+/// A backend that never calls `try_build` refuses the same duration.
+#[test]
+fn validate_workflow_durations_refuses_what_try_build_refuses() {
+    let over = chrono_duration_ceiling() + Duration::from_nanos(1);
+    let builder =
+        HarvestBuilder::new().workflows(vec![wf_info_with_durations(None, Some(over), None)]);
+    let err = builder.validate_workflow_durations().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HarvestBuilderError::UnrepresentableWorkflowDuration {
+                field: "chain_execution_timeout",
+                ..
+            }
+        ),
+        "got: {err}"
+    );
+    assert!(
+        HarvestBuilder::new()
+            .workflows(vec![wf_info_with_durations(None, None, None)])
+            .validate_workflow_durations()
+            .is_ok()
+    );
+}
+
+/// The two run ceilings read back before the build.
+#[test]
+fn the_run_ceilings_read_back_before_the_build() {
+    let builder = HarvestBuilder::new();
+    assert_eq!(builder.max_workflow_execution_timeout_config(), None);
+    assert_eq!(builder.max_workflow_chain_timeout_config(), None);
+    let builder = builder
+        .max_workflow_execution_timeout(Duration::from_secs(60))
+        .max_workflow_chain_timeout(Duration::from_secs(3600));
+    assert_eq!(
+        builder.max_workflow_execution_timeout_config(),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+        builder.max_workflow_chain_timeout_config(),
+        Some(Duration::from_secs(3600))
     );
 }
 

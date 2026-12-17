@@ -13,7 +13,50 @@
 
 use autumn_harvest::audit_export::{AuditBatch, AuditSink, SinkAttempt, SinkFuture};
 use autumn_harvest::write_ledger::{WriteLedgerBatch, WriteLedgerSink};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// The runtime config of the `audit_export_*` options, or `None` with no
+/// sink (issue #953).
+///
+/// An embedder sink wins. A webhook alone gets a [`ReqwestAuditSink`]. Each
+/// backend of the plugin resolves its config here, so the two cannot
+/// drift.
+pub(crate) fn runtime_config(
+    audit_config: &autumn_harvest::audit_export::AuditExportBuilderConfig,
+) -> Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>> {
+    let sink: Option<Arc<dyn autumn_harvest::audit_export::AuditSink>> =
+        audit_config.sink.clone().or_else(|| {
+            audit_config.webhook_url.as_ref().map(|url| {
+                Arc::new(crate::audit_sink::ReqwestAuditSink::new(url.clone()))
+                    as Arc<dyn autumn_harvest::audit_export::AuditSink>
+            })
+        });
+    sink.map(|sink| {
+        // `HarvestBuilder::try_build` rejects a webhook with no secret. So the
+        // empty-key fallback means an embedder-supplied sink that authenticates
+        // some other way (IAM, mTLS, a local file). Warn rather than fail: a
+        // signature is not always the relevant control there.
+        let secret = audit_config.secret.clone().unwrap_or_else(|| {
+            tracing::warn!(
+                "no audit-export HMAC secret was configured via \
+                 HarvestBuilder::audit_export_secret(...) -- exported batches will carry \
+                 an X-Harvest-Signature computed with an empty key, which any third party \
+                 can reproduce; it conveys no authenticity and a receiver must not treat \
+                 it as tamper evidence"
+            );
+            autumn_harvest::completion_callback::CallbackSecret::new(Vec::new())
+        });
+        Arc::new(autumn_harvest::audit_export::AuditExportRuntimeConfig {
+            sink,
+            secret,
+            batch_size: audit_config.effective_batch_size(),
+            backoff: audit_config.backoff.clone(),
+            lease: audit_config.effective_lease(),
+            chain_key: autumn_harvest::audit_export::runtime_chain_key(audit_config),
+        })
+    })
+}
 
 /// Default request timeout for one audit-export batch delivery.
 ///
