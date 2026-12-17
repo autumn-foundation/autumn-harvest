@@ -154,6 +154,9 @@ mod replay_sample_parity;
 #[path = "sqlite_plugin/archived_history_parity.rs"]
 mod archived_history_parity;
 
+#[path = "sqlite_plugin/run_defaults_parity.rs"]
+mod run_defaults_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

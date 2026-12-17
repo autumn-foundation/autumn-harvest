@@ -19,7 +19,9 @@ use autumn_harvest::error::HarvestError;
 use autumn_harvest::run_default_rules::{
     RunDefaultChange, RunDefaultColumns, RunDefaultRow, check_patch, plan_change,
 };
-use autumn_harvest::run_defaults::{RUN_DEFAULTS_TTL, RunDefaultOverride, RunDefaultsCache};
+use autumn_harvest::run_defaults::{
+    RUN_DEFAULTS_TTL, Recompute, RunDefaultOverride, RunDefaultsCache,
+};
 use jiff::Timestamp;
 use rusqlite::{
     Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, named_params,
@@ -250,4 +252,21 @@ pub fn refresh_if_stale(cache: &RunDefaultsCache, conn: &Connection) -> SqliteRe
     }
     refresh(cache, conn)?;
     Ok(true)
+}
+
+/// Move the SLA of the in-flight runs of one type to `sla`.
+///
+/// # Errors
+///
+/// [`SqliteError::Unsupported`] until the recompute is built.
+pub fn recompute_in_flight_sla(
+    _conn: &Connection,
+    _store: Option<&Connection>,
+    _workflow_name: &str,
+    _code_sla: Option<std::time::Duration>,
+    _sla: Option<std::time::Duration>,
+) -> SqliteResult<Recompute> {
+    Err(SqliteError::Unsupported(
+        "the in-flight SLA recompute".to_owned(),
+    ))
 }

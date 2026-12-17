@@ -37,10 +37,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/shards/health", 2949),
     ("GET /admin/status", 2949),
     ("GET /admin/tasks/{id}/eligibility", 2948),
-    (
-        "GET /admin/workflow-types/{workflow_name}/run-defaults",
-        2941,
-    ),
     ("GET /executions/{exec_id}/events/stream", 2941),
     ("GET /workers", 2948),
     ("GET /workers/drain-preview", 2948),
@@ -53,10 +49,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /workflows/{id}/stream", 2941),
     ("GET /workflows/{id}/stream/durable", 2941),
     ("PATCH /admin/activity-types/{activity_name}/defaults", 2941),
-    (
-        "PATCH /admin/workflow-types/{workflow_name}/run-defaults",
-        2941,
-    ),
     ("PATCH /tasks/{id}", 2948),
     ("POST /admin/build-routing/compat", 2948),
     ("POST /admin/build-routing/policies", 2948),

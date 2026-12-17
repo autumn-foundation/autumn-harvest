@@ -476,6 +476,117 @@ async fn the_fleet_execution_ceiling_caps_the_override() {
     assert_eq!(f.hard_and_soft(exec), (secs(1800), secs(1800)));
 }
 
+// ── In-flight recompute ─────────────────────────────────────────────────────
+
+/// Recompute the SLA of the in-flight runs of `name` on the file of `f`.
+fn recompute(
+    f: &Fixture,
+    name: &str,
+    code_sla: Option<Duration>,
+    sla: Option<Duration>,
+) -> autumn_harvest::run_defaults::Recompute {
+    run_defaults::recompute_in_flight_sla(&raw(&f.path), None, name, code_sla, sla)
+        .expect("recompute")
+}
+
+const THREE_HOURS: Option<Duration> = Some(Duration::from_hours(3));
+
+/// The recompute moves only the open runs of the type that have not
+/// breached. Each run keeps its SLA anchor. The breach scan then fires on
+/// the new deadline. `the_recompute_moves_in_flight_runs_and_the_scanner_fires`
+/// of `run_defaults_integration.rs` is the Postgres twin.
+#[tokio::test]
+async fn the_recompute_moves_the_open_runs_and_keeps_the_anchor() {
+    let mut f = Fixture::new();
+    let running = start(&mut f, "rd_sla");
+    let done = start(&mut f, "rd_sla");
+    let breached = start(&mut f, "rd_sla");
+    let other = start(&mut f, "rd_other");
+    for exec in [running, done, breached, other] {
+        f.rt.run_until_blocked(exec).await.unwrap();
+    }
+    f.finish(done).await;
+    raw(&f.path)
+        .execute(
+            "UPDATE harvest_executions SET sla_breached = 1 WHERE exec_id = ?1",
+            rusqlite::params![breached.to_string()],
+        )
+        .unwrap();
+
+    f.set_ms(T0 + 10 * MINUTE);
+    f.set("rd_sla", sla_patch(60));
+    let moved = recompute(&f, "rd_sla", THREE_HOURS, Some(Duration::from_mins(1)));
+    assert_eq!((moved.moved, moved.superseded), (1, false));
+    assert_eq!(f.budgets(running).sla_ms, secs(60));
+    assert_eq!(
+        f.budgets(running).sla_deadline_at,
+        Some(T0 + 60 * SEC),
+        "the run keeps its anchor at its start"
+    );
+    assert_eq!(
+        f.budgets(running).deadline_at,
+        None,
+        "the hard deadline stays"
+    );
+    for exec in [done, breached, other] {
+        assert_eq!(f.budgets(exec).sla_ms, secs(3 * 3600));
+    }
+
+    let again = recompute(&f, "rd_sla", THREE_HOURS, Some(Duration::from_mins(1)));
+    assert_eq!(again.moved, 0, "a moved run does not move twice");
+
+    f.rt.poll_once().await.unwrap();
+    let flagged = |exec: ExecutionId| -> bool {
+        raw(&f.path)
+            .query_row(
+                "SELECT sla_breached FROM harvest_executions WHERE exec_id = ?1",
+                rusqlite::params![exec.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 1
+    };
+    assert!(flagged(running), "the moved run is past its SLA");
+    assert!(!flagged(other), "another type keeps its deadline");
+
+    f.finish(running).await;
+    f.finish(other).await;
+    for exec in [running, done, other] {
+        f.assert_replays(exec).await;
+    }
+}
+
+/// The new SLA clamps to the execution timeout of the run, as at start. A
+/// run whose SLA already holds that value does not move. `None` removes the
+/// SLA and its deadline.
+#[tokio::test]
+async fn the_recompute_clamps_to_the_run_timeout() {
+    let mut f = Fixture::new();
+    let exec = start(&mut f, "rd_batch");
+    f.rt.run_until_blocked(exec).await.unwrap();
+    assert_eq!(f.hard_and_soft(exec), (secs(3600), secs(3600)));
+
+    f.set("rd_batch", sla_patch(2 * 3600));
+    let clamped = recompute(&f, "rd_batch", THREE_HOURS, Some(Duration::from_hours(2)));
+    assert_eq!(clamped.moved, 0, "the clamp keeps the one-hour SLA");
+
+    f.set("rd_batch", sla_patch(1800));
+    let moved = recompute(&f, "rd_batch", THREE_HOURS, Some(Duration::from_mins(30)));
+    assert_eq!(moved.moved, 1);
+    assert_eq!(f.hard_and_soft(exec), (secs(3600), secs(1800)));
+    assert_eq!(f.budgets(exec).sla_deadline_at, Some(T0 + 30 * MINUTE));
+
+    f.clear("rd_batch");
+    let removed = recompute(&f, "rd_batch", None, None);
+    assert_eq!(removed.moved, 1);
+    assert_eq!(f.budgets(exec).sla_ms, None);
+    assert_eq!(f.budgets(exec).sla_deadline_at, None);
+    assert_eq!(f.budgets(exec).deadline_at, Some(T0 + HOUR));
+
+    f.finish(exec).await;
+    f.assert_replays(exec).await;
+}
+
 // ── Batch start ─────────────────────────────────────────────────────────────
 
 fn batch_item(name: &str, workflow_id: &str) -> BatchStartItem {

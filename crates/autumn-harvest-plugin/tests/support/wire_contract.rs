@@ -1371,3 +1371,104 @@ pub fn archived_history_shape(body: &Value, exec: &str, events: usize) {
         ],
     );
 }
+
+// ── GET and PATCH /admin/workflow-types/{workflow_name}/run-defaults ─────────
+
+/// The ten run-default fields. Each one is a number or `null`.
+const RUN_DEFAULT_FIELDS: &[&str] = &[
+    "sla_secs",
+    "execution_timeout_secs",
+    "chain_execution_timeout_secs",
+    "concurrency_limit",
+    "quota_max_active_executions",
+    "quota_max_history_bytes",
+    "quota_max_dead_letters",
+    "retry_max_attempts",
+    "retry_initial_interval_ms",
+    "retry_max_interval_ms",
+];
+
+/// One set of run-default fields, as `code` and `effective` hold them.
+fn run_default_fields_shape(fields: &Value) {
+    has_exactly(fields, RUN_DEFAULT_FIELDS);
+    for field in RUN_DEFAULT_FIELDS {
+        let value = &fields[*field];
+        assert!(value.is_null() || value.is_u64(), "{field}: {fields}");
+    }
+}
+
+/// A shard that a pass could not reach.
+fn unavailable_shards_shape(shards: &Value) {
+    for shard in shards.as_array().expect("unavailable_shards is an array") {
+        has_exactly(shard, &["shard_id", "reason"]);
+        assert!(shard["shard_id"].is_i64(), "{shard}");
+        assert!(shard["reason"].is_string(), "{shard}");
+    }
+}
+
+/// `GET /admin/workflow-types/{workflow_name}/run-defaults`: the code, the
+/// stored override or `null`, and the effective values. A `GET` carries no
+/// pass report.
+pub fn run_defaults_view_shape(body: &Value, workflow_name: &str) {
+    has_exactly(body, &["workflow_name", "code", "override", "effective"]);
+    run_defaults_body_shape(body, workflow_name);
+}
+
+/// The fields that a `GET` and a `PATCH` share.
+fn run_defaults_body_shape(body: &Value, workflow_name: &str) {
+    assert_eq!(body["workflow_name"], workflow_name, "{body}");
+    run_default_fields_shape(&body["code"]);
+    run_default_fields_shape(&body["effective"]);
+    let stored = &body["override"];
+    if !stored.is_null() {
+        let mut keys: Vec<&str> = RUN_DEFAULT_FIELDS.to_vec();
+        keys.extend(["reason", "updated_by", "updated_at"]);
+        has_exactly(stored, &keys);
+        for field in RUN_DEFAULT_FIELDS {
+            let value = &stored[*field];
+            assert!(value.is_null() || value.is_u64(), "{field}: {stored}");
+        }
+        assert!(
+            stored["reason"].is_null() || stored["reason"].is_string(),
+            "{stored}"
+        );
+        assert!(stored["updated_by"].is_string(), "{stored}");
+        assert!(stored["updated_at"].is_string(), "{stored}");
+    }
+}
+
+/// `PATCH /admin/workflow-types/{workflow_name}/run-defaults`: the view,
+/// with `recompute` when the request asked for one and `concurrency_raise`
+/// when it can change the limit of a type with a policy.
+pub fn run_defaults_patch_shape(body: &Value, workflow_name: &str) {
+    for key in keys(body) {
+        assert!(
+            [
+                "workflow_name",
+                "code",
+                "override",
+                "effective",
+                "recompute",
+                "concurrency_raise",
+            ]
+            .contains(&key),
+            "unexpected key {key}: {body}"
+        );
+    }
+    run_defaults_body_shape(body, workflow_name);
+    if let Some(recompute) = body.get("recompute") {
+        has_exactly(
+            recompute,
+            &["moved_runs", "unavailable_shards", "superseded"],
+        );
+        assert!(recompute["moved_runs"].is_u64(), "{recompute}");
+        assert!(recompute["superseded"].is_boolean(), "{recompute}");
+        unavailable_shards_shape(&recompute["unavailable_shards"]);
+    }
+    if let Some(raise) = body.get("concurrency_raise") {
+        has_exactly(raise, &["raised_tasks", "unavailable_shards", "superseded"]);
+        assert!(raise["raised_tasks"].is_u64(), "{raise}");
+        assert!(raise["superseded"].is_boolean(), "{raise}");
+        unavailable_shards_shape(&raise["unavailable_shards"]);
+    }
+}

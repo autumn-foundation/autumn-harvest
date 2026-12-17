@@ -784,3 +784,78 @@ fn an_older_file_gains_the_table_on_open() {
     change(&path, WF, set_sla(300));
     assert!(get(&path, WF).is_some());
 }
+
+const THREE_HOURS: Option<Duration> = Some(Duration::from_hours(3));
+
+/// A recompute for an SLA that a newer change replaced stops, and moves
+/// nothing. `a_superseded_recompute_stops` of `run_defaults_db_tests.rs` is
+/// the Postgres twin.
+#[test]
+fn a_superseded_recompute_stops() {
+    let file = control_file();
+    change(&file.path, WF, set_sla(300));
+    let conn = rusqlite::Connection::open(&file.path).expect("open");
+    let stale = run_defaults::recompute_in_flight_sla(
+        &conn,
+        None,
+        WF,
+        THREE_HOURS,
+        Some(Duration::from_secs(600)),
+    )
+    .expect("recompute");
+    assert!(stale.superseded);
+    assert_eq!(stale.moved, 0);
+
+    let current = run_defaults::recompute_in_flight_sla(
+        &conn,
+        None,
+        WF,
+        THREE_HOURS,
+        Some(Duration::from_secs(300)),
+    )
+    .expect("recompute");
+    assert!(!current.superseded);
+
+    // With no override stored, the code value is the current one.
+    change(
+        &file.path,
+        WF,
+        RunDefaultPatch {
+            sla: Some(None),
+            ..RunDefaultPatch::default()
+        },
+    );
+    let code = run_defaults::recompute_in_flight_sla(&conn, None, WF, THREE_HOURS, THREE_HOURS)
+        .expect("recompute");
+    assert!(!code.superseded);
+}
+
+/// A recompute on a tenant file reads the override of the control file, as
+/// a Postgres shard reads the default shard.
+#[test]
+fn a_recompute_on_a_tenant_file_reads_the_control_file() {
+    let control = control_file();
+    let tenant = control_file();
+    change(&control.path, WF, set_sla(300));
+    let store = rusqlite::Connection::open(&control.path).expect("open the control file");
+    let conn = rusqlite::Connection::open(&tenant.path).expect("open the tenant file");
+    let stale = run_defaults::recompute_in_flight_sla(
+        &conn,
+        Some(&store),
+        WF,
+        THREE_HOURS,
+        Some(Duration::from_secs(600)),
+    )
+    .expect("recompute");
+    assert!(stale.superseded, "the control file holds a newer SLA");
+    let current = run_defaults::recompute_in_flight_sla(
+        &conn,
+        Some(&store),
+        WF,
+        THREE_HOURS,
+        Some(Duration::from_secs(300)),
+    )
+    .expect("recompute");
+    assert!(!current.superseded);
+    assert!(conn.is_autocommit(), "each batch closes its own turn");
+}

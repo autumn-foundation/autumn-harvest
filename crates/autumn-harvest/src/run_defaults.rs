@@ -611,14 +611,43 @@ impl RunDefaultsCache {
 
 pub use crate::run_default_rules::{RunDefaultChange, check_retry_limits, check_retry_patch};
 
+/// The number of runs that one recompute statement moves.
+///
+/// A batch bounds the row locks that one statement holds on the hot
+/// executions table. Both backends use it.
+pub const RECOMPUTE_BATCH: i64 = 500;
+
+/// The result of an in-flight SLA recompute on one shard or file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recompute {
+    /// The number of runs that moved.
+    pub moved: u64,
+    /// Whether a newer change replaced `sla`, so the recompute stopped.
+    pub superseded: bool,
+}
+
+/// The SLA that a recompute moves the in-flight runs of a type to.
+///
+/// It is the SLA of the stored override, else `code_sla`. Each recompute
+/// batch reads the stored override and compares this value with its own
+/// target. A different value means that a newer change replaced the target,
+/// so the batch stops. Both backends use this rule.
+#[must_use]
+pub fn recompute_sla(
+    stored: Option<&RunDefaultOverride>,
+    code_sla: Option<Duration>,
+) -> Option<Duration> {
+    stored.map_or(code_sla, |stored| stored.fields.sla.or(code_sla))
+}
+
 #[cfg(feature = "db")]
 pub use db::*;
 
 #[cfg(feature = "db")]
 mod db {
     use super::{
-        ConcurrencyPolicy, QuotaPolicy, RUN_DEFAULTS_TTL, RetryPolicy, RetryPolicySource,
-        RunDefaultChange, RunDefaultOverride, RunDefaultsCache,
+        ConcurrencyPolicy, QuotaPolicy, RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, Recompute, RetryPolicy,
+        RetryPolicySource, RunDefaultChange, RunDefaultOverride, RunDefaultsCache, recompute_sla,
     };
     use crate::run_default_rules::{RunDefaultColumns, RunDefaultRow, check_patch, plan_change};
     use std::time::Duration;
@@ -629,12 +658,6 @@ mod db {
     use jiff_diesel::ToDiesel;
 
     use crate::error::HarvestResult;
-
-    /// The number of runs that one recompute statement moves.
-    ///
-    /// A batch bounds the row locks that one statement holds on the hot
-    /// executions table.
-    pub const RECOMPUTE_BATCH: i64 = 500;
 
     #[derive(Debug, Clone, Queryable, Selectable)]
     #[diesel(table_name = crate::schema::harvest_run_default_overrides)]
@@ -934,15 +957,6 @@ mod db {
         Ok(())
     }
 
-    /// The result of [`recompute_in_flight_sla`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct Recompute {
-        /// The number of runs that moved.
-        pub moved: u64,
-        /// Whether a newer change replaced `sla`, so the recompute stopped.
-        pub superseded: bool,
-    }
-
     /// Move the SLA of the in-flight runs of one type to `sla`. Call it on
     /// every shard.
     ///
@@ -1020,8 +1034,7 @@ mod db {
                     Some(store) => get_run_default_override(store, workflow_name).await?,
                     None => get_run_default_override(conn, workflow_name).await?,
                 };
-                let current = stored.map_or(code_sla, |stored| stored.fields.sla.or(code_sla));
-                if current != sla {
+                if recompute_sla(stored.as_ref(), code_sla) != sla {
                     return Ok(None);
                 }
                 diesel::sql_query(SQL)
