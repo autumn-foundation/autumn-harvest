@@ -306,6 +306,8 @@ pub struct RunCeilings {
     pub max_workflow_execution_timeout: Option<std::time::Duration>,
     /// `HarvestBuilder::max_workflow_chain_timeout`.
     pub max_workflow_chain_timeout: Option<std::time::Duration>,
+    /// `HarvestBuilder::max_workflow_attempts`.
+    pub max_workflow_attempts: Option<u32>,
 }
 
 /// The [`store::RunConfig`] of a fresh run that starts at `now`, from its

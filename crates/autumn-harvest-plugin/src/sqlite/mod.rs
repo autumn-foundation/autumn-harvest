@@ -333,6 +333,7 @@ impl StartParts {
             run_ceilings: autumn_harvest_sqlite::RunCeilings {
                 max_workflow_execution_timeout: builder.max_workflow_execution_timeout_config(),
                 max_workflow_chain_timeout: builder.max_workflow_chain_timeout_config(),
+                max_workflow_attempts: None,
             },
             worker_config: builder.worker_config().clone(),
             payload_caps: builder.payload_caps_view(),
@@ -1956,6 +1957,39 @@ mod tests {
         );
         let ledger = parts.write_ledger.expect("the switch is on");
         assert_eq!(ledger.root_id().as_str(), "root-1");
+    }
+
+    /// The run ceilings of the builder reach the start parts, so each
+    /// runtime applies them, as the Postgres registry does.
+    #[test]
+    fn the_run_ceilings_of_the_builder_reach_the_start_parts() {
+        let take = |mut builder: HarvestBuilder| {
+            StartParts::take(
+                &mut builder,
+                Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                crate::cost::CostDeferral::default(),
+                false,
+            )
+            .run_ceilings
+        };
+        assert_eq!(
+            take(HarvestBuilder::default()),
+            autumn_harvest_sqlite::RunCeilings::default()
+        );
+        let ceilings = take(
+            HarvestBuilder::default()
+                .max_workflow_execution_timeout(Duration::from_secs(60))
+                .max_workflow_chain_timeout(Duration::from_secs(3600))
+                .max_workflow_attempts(3),
+        );
+        assert_eq!(
+            ceilings,
+            autumn_harvest_sqlite::RunCeilings {
+                max_workflow_execution_timeout: Some(Duration::from_secs(60)),
+                max_workflow_chain_timeout: Some(Duration::from_secs(3600)),
+                max_workflow_attempts: Some(3),
+            }
+        );
     }
 
     /// A cap of `0` or less turns sessions off, as on Postgres.

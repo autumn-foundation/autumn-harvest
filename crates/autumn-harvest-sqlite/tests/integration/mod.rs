@@ -79,6 +79,7 @@ mod retention;
 mod retention_archive;
 mod retention_policy;
 mod retention_summary;
+mod retry_override;
 mod retry_policy_and_failure_fidelity;
 mod reuse_policy;
 mod review_fixes;

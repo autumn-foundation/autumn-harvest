@@ -2073,6 +2073,7 @@ mod tests {
         let ceilings = autumn_harvest_sqlite::RunCeilings {
             max_workflow_execution_timeout: Some(Duration::from_secs(60)),
             max_workflow_chain_timeout: Some(Duration::from_secs(3600)),
+            max_workflow_attempts: Some(3),
         };
         let registry = Registry {
             run_ceilings: ceilings,

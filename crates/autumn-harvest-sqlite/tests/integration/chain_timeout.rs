@@ -671,6 +671,7 @@ async fn a_rerun_applies_the_ceilings_again() {
     f.rt.set_run_ceilings(RunCeilings {
         max_workflow_execution_timeout: Some(Duration::from_hours(1)),
         max_workflow_chain_timeout: Some(Duration::from_hours(24)),
+        ..RunCeilings::default()
     });
     f.set_ms(T0 + 3 * HOUR);
     let rerun =
