@@ -16,6 +16,7 @@ impl HistoryMatcher {
             return None;
         }
         let tail = self.events.split_off(horizon);
+        self.lent_prefix_bytes = None;
         let hidden_signals = self.pending_signals.split_off_from(horizon);
         Some(ViewCut {
             tail,

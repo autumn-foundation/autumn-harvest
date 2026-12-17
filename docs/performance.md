@@ -3148,6 +3148,11 @@ standalone note rather than part of the claim-path attribution table above:
   unread. That was 23.29% of the cart replay at N=800. A replay now builds
   no live value: -28.07% `Ir` for the cart, -14.52% for the counter, and
   -18.74% heap blocks.
+* [`docs/performance-entity-history-bytes.md`](performance-entity-history-bytes.md)
+  — a keyed entity on `SqliteRuntime`, one drive per op. Each cycle
+  serialized the whole history to count its bytes: 53.13% of all `Ir` at
+  N=400. A lent matcher now keeps its count, so a resident cycle counts only
+  the new events: -26.33% `Ir` at N=400, -15.78% heap bytes at N=200.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

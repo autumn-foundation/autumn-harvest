@@ -163,12 +163,25 @@ impl HistoryMatcher {
     ///
     /// It estimates the stored history size. The store can encode or offload
     /// a payload, so the stored size can differ (issue #1975).
+    ///
+    /// A lent matcher keeps the count of the events that it counted. A
+    /// resident decision appends its new events to them, so it counts only
+    /// the new events. Without this, each cycle of an entity serializes the
+    /// whole history again, and a run of N ops costs O(N²). See
+    /// `docs/performance-entity-history-bytes.md`.
     #[must_use]
-    pub(crate) fn loaded_bytes(&self) -> u64 {
-        self.events
-            .iter()
-            .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len() as u64))
-            .sum()
+    pub(crate) fn loaded_bytes(&mut self) -> u64 {
+        if self.lent_len.is_none() {
+            self.lent_prefix_bytes = None;
+            return json_bytes(&self.events);
+        }
+        let (counted, prefix) = self
+            .lent_prefix_bytes
+            .filter(|(count, _)| *count <= self.events.len())
+            .unwrap_or((0, 0));
+        let bytes = prefix + json_bytes(&self.events[counted..]);
+        self.lent_prefix_bytes = Some((self.events.len(), bytes));
+        bytes
     }
 
     /// Returns `true` if unconsumed events other than terminal lifecycle events
@@ -504,4 +517,13 @@ impl HistoryMatcher {
             self.cursor += 1;
         }
     }
+}
+
+/// The sum of the serialized JSON bytes of `events`. An event that does not
+/// serialize counts as zero.
+fn json_bytes(events: &[WorkflowEvent]) -> u64 {
+    events
+        .iter()
+        .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len() as u64))
+        .sum()
 }

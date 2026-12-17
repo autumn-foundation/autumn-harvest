@@ -143,6 +143,7 @@ impl HistoryMatcher {
             update_results: std::cell::RefCell::default(),
             lent_len: None,
             released_len: None,
+            lent_prefix_bytes: None,
         }
     }
 
@@ -156,6 +157,8 @@ impl HistoryMatcher {
     /// the output that it gets.
     pub(crate) const fn lend_events(&mut self) {
         self.lent_len = Some(self.events.len());
+        // The events may have changed while the matcher owned them.
+        self.lent_prefix_bytes = None;
     }
 
     /// Take the lent events back, unchanged.
@@ -173,6 +176,8 @@ impl HistoryMatcher {
     pub(crate) fn reclaim_events(&mut self) -> Option<Vec<WorkflowEvent>> {
         let lent = self.lent_len.take()?;
         if self.events.len() != lent {
+            // The matcher now owns its events, so it can change them.
+            self.lent_prefix_bytes = None;
             return None;
         }
         self.released_len = Some(lent);
