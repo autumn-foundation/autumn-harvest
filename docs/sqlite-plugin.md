@@ -1010,8 +1010,10 @@ steps. One file is one shard, so each body names shard `0`.
   payload. A workflow or activity type that declares a larger cap raises its
   own cap. The runtime offloads no payload by size. So the cap and offload
   fields report the configuration of the builder, not the limits that apply.
-- `GET /admin/overrides` lists the schedule overrides. This backend has no
-  run default or activity default override, so those lists are empty.
+- `GET /admin/overrides` lists the schedule overrides. The control file
+  stores run-default overrides, but this route does not read them yet
+  (#2941). This backend has no activity default override. So those lists
+  are empty.
 - `GET /admin/preflight` runs `api_reachability`, `migrations`,
   `shard_availability`, `writer_lock`, `worker_coverage`,
   `dlq_read_access`, `admin_auth_boundary` and `scanner_liveness`. The

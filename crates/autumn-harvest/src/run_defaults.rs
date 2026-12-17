@@ -310,9 +310,15 @@ struct Snapshot {
     /// The count of activity write-throughs. A load that started before the
     /// last write-through does not replace the map.
     activity_writes: u64,
+    /// The count of workflow write-throughs, with the same rule for the
+    /// workflow map.
+    workflow_writes: u64,
 }
 
 /// The count of workflow write-throughs before a load started.
+///
+/// [`RunDefaultsCache::replace_loaded`] compares it to the count when the
+/// load ends. A write-through between the two is newer than the load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunDefaultsLoadTicket {
     writes: u64,
@@ -539,18 +545,39 @@ impl RunDefaultsCache {
     }
 
     /// The ticket of a workflow load that starts now.
+    ///
+    /// Take it before the load sends its query.
     #[must_use]
-    pub const fn load_ticket(&self) -> RunDefaultsLoadTicket {
-        RunDefaultsLoadTicket { writes: 0 }
+    pub fn load_ticket(&self) -> RunDefaultsLoadTicket {
+        RunDefaultsLoadTicket {
+            writes: self
+                .snapshot
+                .read()
+                .map_or(0, |snapshot| snapshot.workflow_writes),
+        }
     }
 
     /// Replace the workflow overrides with a load that took `ticket`.
+    ///
+    /// A write-through after the ticket is newer than the load. The method
+    /// then keeps the map and the load time. So the process that served a
+    /// change keeps it, and its next refresh loads again. The activity
+    /// overrides stay as they are.
     pub fn replace_loaded(
         &self,
-        _ticket: RunDefaultsLoadTicket,
+        ticket: RunDefaultsLoadTicket,
         overrides: impl IntoIterator<Item = RunDefaultOverride>,
     ) {
-        self.replace(overrides);
+        let map = overrides
+            .into_iter()
+            .map(|value| (value.workflow_name, value.fields))
+            .collect();
+        if let Ok(mut snapshot) = self.snapshot.write()
+            && snapshot.workflow_writes == ticket.writes
+        {
+            snapshot.loaded_at = Some(Instant::now());
+            snapshot.overrides = Arc::new(map);
+        }
     }
 
     /// Write one change through to the snapshot.
@@ -567,6 +594,7 @@ impl RunDefaultsCache {
                 map.insert(workflow_name.to_string(), fields);
             }
             snapshot.overrides = Arc::new(map);
+            snapshot.workflow_writes += 1;
         }
     }
 
@@ -581,17 +609,18 @@ impl RunDefaultsCache {
     }
 }
 
+pub use crate::run_default_rules::{RunDefaultChange, check_retry_limits, check_retry_patch};
+
 #[cfg(feature = "db")]
 pub use db::*;
 
 #[cfg(feature = "db")]
 mod db {
     use super::{
-        ConcurrencyPolicy, MAX_CONCURRENCY_LIMIT, MAX_QUOTA_HISTORY_BYTES, MAX_RETRY_ATTEMPTS,
-        MAX_RETRY_INTERVAL, MAX_RUN_DEFAULT, QuotaLimits, QuotaLimitsPatch, QuotaPolicy,
-        RUN_DEFAULTS_TTL, RetryLimits, RetryLimitsPatch, RetryPolicy, RetryPolicySource,
-        RunDefaultFields, RunDefaultOverride, RunDefaultPatch, RunDefaultsCache,
+        ConcurrencyPolicy, QuotaPolicy, RUN_DEFAULTS_TTL, RetryPolicy, RetryPolicySource,
+        RunDefaultChange, RunDefaultOverride, RunDefaultsCache,
     };
+    use crate::run_default_rules::{RunDefaultColumns, RunDefaultRow, check_patch, plan_change};
     use std::time::Duration;
 
     use diesel::prelude::*;
@@ -599,7 +628,7 @@ mod db {
     use jiff::Timestamp;
     use jiff_diesel::ToDiesel;
 
-    use crate::error::{HarvestError, HarvestResult};
+    use crate::error::HarvestResult;
 
     /// The number of runs that one recompute statement moves.
     ///
@@ -631,125 +660,43 @@ mod db {
     }
 
     impl OverrideRow {
-        /// Decode a stored row. A negative value is an error, not an inherit.
+        /// Decode a stored row with the shared rules. A negative value is an
+        /// error, not an inherit.
         fn decode(self) -> HarvestResult<RunDefaultOverride> {
-            let secs = |field: &str, value: Option<i64>| -> HarvestResult<Option<Duration>> {
-                value
-                    .map(|n| {
-                        u64::try_from(n).map(Duration::from_secs).map_err(|_| {
-                            HarvestError::Config(format!(
-                                "run-default override for '{}' holds an unreadable {field} ({n})",
-                                self.workflow_name
-                            ))
-                        })
-                    })
-                    .transpose()
-            };
-            let unreadable = |field: &str, n: i64| {
-                HarvestError::Config(format!(
-                    "run-default override for '{}' holds an unreadable {field} ({n})",
-                    self.workflow_name
-                ))
-            };
-            let count = |field: &str, value: Option<i64>| -> HarvestResult<Option<u32>> {
-                value
-                    .map(|n| {
-                        u32::try_from(n)
-                            .ok()
-                            .filter(|n| *n > 0)
-                            .ok_or_else(|| unreadable(field, n))
-                    })
-                    .transpose()
-            };
-            let millis = |field: &str, value: Option<i64>| -> HarvestResult<Option<Duration>> {
-                value
-                    .map(|n| {
-                        u64::try_from(n)
-                            .ok()
-                            .map(Duration::from_millis)
-                            .filter(|d| !d.is_zero() && *d <= MAX_RETRY_INTERVAL)
-                            .ok_or_else(|| unreadable(field, n))
-                    })
-                    .transpose()
-            };
-            let quota = QuotaLimits {
-                max_active_executions: count(
-                    "quota_max_active_executions",
-                    self.quota_max_active_executions,
-                )?,
-                max_history_bytes: self
-                    .quota_max_history_bytes
-                    .map(|n| {
-                        u64::try_from(n)
-                            .ok()
-                            .filter(|n| *n > 0)
-                            .ok_or_else(|| unreadable("quota_max_history_bytes", n))
-                    })
-                    .transpose()?,
-                max_dead_letters: count("quota_max_dead_letters", self.quota_max_dead_letters)?,
-            };
-            let fields = RunDefaultFields {
-                execution_timeout: secs("execution_timeout_secs", self.execution_timeout_secs)?,
-                sla: secs("sla_secs", self.sla_secs)?,
-                chain_execution_timeout: secs(
-                    "chain_execution_timeout_secs",
-                    self.chain_execution_timeout_secs,
-                )?,
-                concurrency_limit: self
-                    .concurrency_limit
-                    .map(|n| {
-                        u32::try_from(n).ok().filter(|n| *n > 0).ok_or_else(|| {
-                            HarvestError::Config(format!(
-                                "run-default override for '{}' holds an unreadable \
-                                 concurrency_limit ({n})",
-                                self.workflow_name
-                            ))
-                        })
-                    })
-                    .transpose()?,
-                quota,
-                retry: RetryLimits {
-                    max_attempts: self
-                        .retry_max_attempts
-                        .map(|n| {
-                            u32::try_from(n)
-                                .ok()
-                                .filter(|n| *n > 0)
-                                .ok_or_else(|| unreadable("retry_max_attempts", i64::from(n)))
-                        })
-                        .transpose()?,
-                    initial_interval: millis(
-                        "retry_initial_interval_ms",
-                        self.retry_initial_interval_ms,
-                    )?,
-                    max_interval: millis("retry_max_interval_ms", self.retry_max_interval_ms)?,
-                },
-            };
-            Ok(RunDefaultOverride {
+            RunDefaultRow {
                 workflow_name: self.workflow_name,
-                fields,
+                columns: RunDefaultColumns {
+                    sla_secs: self.sla_secs,
+                    execution_timeout_secs: self.execution_timeout_secs,
+                    chain_execution_timeout_secs: self.chain_execution_timeout_secs,
+                    concurrency_limit: self.concurrency_limit.map(i64::from),
+                    quota_max_active_executions: self.quota_max_active_executions,
+                    quota_max_history_bytes: self.quota_max_history_bytes,
+                    quota_max_dead_letters: self.quota_max_dead_letters,
+                    retry_max_attempts: self.retry_max_attempts.map(i64::from),
+                    retry_initial_interval_ms: self.retry_initial_interval_ms,
+                    retry_max_interval_ms: self.retry_max_interval_ms,
+                },
                 reason: self.reason,
                 updated_by: self.updated_by,
                 created_at: self.created_at,
                 updated_at: self.updated_at,
-            })
+            }
+            .decode()
         }
     }
 
-    fn to_secs(value: Duration) -> i64 {
-        i64::try_from(value.as_secs()).unwrap_or(i64::MAX)
-    }
-
-    fn to_millis(value: Duration) -> i64 {
-        i64::try_from(value.as_millis()).unwrap_or(i64::MAX)
+    /// An `INTEGER` column value. The rules bound it, so it never saturates.
+    fn to_integer(n: i64) -> i32 {
+        i32::try_from(n).unwrap_or(i32::MAX)
     }
 
     /// Load every override. Call it on the default shard.
     ///
     /// # Errors
     ///
-    /// Returns [`HarvestError::Database`] when the read fails, and
-    /// [`HarvestError::Config`] when a stored row does not decode.
+    /// Returns [`HarvestError::Database`](crate::error::HarvestError::Database) when the read fails, and
+    /// [`HarvestError::Config`](crate::error::HarvestError::Config) when a stored row does not decode.
     pub async fn load_run_default_overrides(
         conn: &mut AsyncPgConnection,
     ) -> HarvestResult<Vec<RunDefaultOverride>> {
@@ -795,21 +742,6 @@ mod db {
         row.map(OverrideRow::decode).transpose()
     }
 
-    /// One change to the override of a type.
-    #[derive(Debug, Clone, Copy)]
-    pub struct RunDefaultChange<'a> {
-        /// The workflow type name.
-        pub workflow_name: &'a str,
-        /// The fields to change.
-        pub patch: RunDefaultPatch,
-        /// Delete the stored override before `patch` merges.
-        pub clear: bool,
-        /// The actor that makes the change.
-        pub actor: &'a str,
-        /// The operator's stated reason, if any.
-        pub reason: Option<&'a str>,
-    }
-
     /// Apply a change to the override of one type. Call it on the default
     /// shard.
     ///
@@ -823,8 +755,8 @@ mod db {
     ///
     /// # Errors
     ///
-    /// Returns [`HarvestError::Config`] for a zero or out-of-range value, and
-    /// [`HarvestError::Database`] when a read or write fails.
+    /// Returns [`HarvestError::Config`](crate::error::HarvestError::Config) for a zero or out-of-range value, and
+    /// [`HarvestError::Database`](crate::error::HarvestError::Database) when a read or write fails.
     pub async fn update_run_default_override(
         conn: &mut AsyncPgConnection,
         change: &RunDefaultChange<'_>,
@@ -840,39 +772,25 @@ mod db {
             // neither one merges over a read that the other replaces.
             lock_type(conn, change.workflow_name).await?;
             let stored = select_override(conn, change.workflow_name, true).await?;
-            let base = if change.clear {
-                RunDefaultFields::default()
-            } else {
-                stored.map(|value| value.fields).unwrap_or_default()
-            };
-            let merged = change.patch.merge(base);
-            if merged.is_empty() {
+            let Some(merged) = plan_change(stored.map(|value| value.fields), &change)? else {
                 diesel::delete(dsl::harvest_run_default_overrides.find(change.workflow_name))
                     .execute(conn)
                     .await
                     .map_err(crate::error::database_error)?;
                 return Ok(None);
-            }
+            };
             let now = Timestamp::now().to_diesel();
-            let sla_secs = merged.sla.map(to_secs);
-            let execution_timeout_secs = merged.execution_timeout.map(to_secs);
-            let chain_execution_timeout_secs = merged.chain_execution_timeout.map(to_secs);
-            let concurrency_limit = merged
-                .concurrency_limit
-                .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-            let quota_max_active_executions = merged.quota.max_active_executions.map(i64::from);
-            let quota_max_history_bytes = merged
-                .quota
-                .max_history_bytes
-                .map(|n| i64::try_from(n).unwrap_or(i64::MAX));
-            let quota_max_dead_letters = merged.quota.max_dead_letters.map(i64::from);
-            check_retry_limits(merged.retry)?;
-            let retry_max_attempts = merged
-                .retry
-                .max_attempts
-                .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-            let retry_initial_interval_ms = merged.retry.initial_interval.map(to_millis);
-            let retry_max_interval_ms = merged.retry.max_interval.map(to_millis);
+            let columns = RunDefaultColumns::encode(merged);
+            let sla_secs = columns.sla_secs;
+            let execution_timeout_secs = columns.execution_timeout_secs;
+            let chain_execution_timeout_secs = columns.chain_execution_timeout_secs;
+            let concurrency_limit = columns.concurrency_limit.map(to_integer);
+            let quota_max_active_executions = columns.quota_max_active_executions;
+            let quota_max_history_bytes = columns.quota_max_history_bytes;
+            let quota_max_dead_letters = columns.quota_max_dead_letters;
+            let retry_max_attempts = columns.retry_max_attempts.map(to_integer);
+            let retry_initial_interval_ms = columns.retry_initial_interval_ms;
+            let retry_max_interval_ms = columns.retry_max_interval_ms;
             diesel::insert_into(dsl::harvest_run_default_overrides)
                 .values((
                     dsl::workflow_name.eq(change.workflow_name),
@@ -914,141 +832,6 @@ mod db {
             select_override(conn, change.workflow_name, false).await
         }))
         .await
-    }
-
-    /// Refuse a value that no start can use.
-    ///
-    /// A zero duration is refused, because a zero SLA breaches at once and a
-    /// zero timeout ends the run or the chain at once. A zero concurrency
-    /// limit or quota cap is refused, because no start can then run.
-    fn check_patch(patch: &RunDefaultPatch) -> HarvestResult<()> {
-        for (field, value) in [
-            ("execution_timeout", patch.execution_timeout),
-            ("sla", patch.sla),
-            ("chain_execution_timeout", patch.chain_execution_timeout),
-        ] {
-            if value.flatten().is_some_and(|d| d.as_secs() == 0) {
-                return Err(HarvestError::Config(format!(
-                    "{field} must be at least one second"
-                )));
-            }
-            if value.flatten().is_some_and(|d| d > MAX_RUN_DEFAULT) {
-                return Err(HarvestError::Config(format!(
-                    "{field} must be at most {} seconds (100 years)",
-                    MAX_RUN_DEFAULT.as_secs()
-                )));
-            }
-        }
-        match patch.concurrency_limit.flatten() {
-            Some(0) => {
-                return Err(HarvestError::Config(
-                    "concurrency_limit must be at least 1".to_string(),
-                ));
-            }
-            Some(limit) if limit > MAX_CONCURRENCY_LIMIT => {
-                return Err(HarvestError::Config(format!(
-                    "concurrency_limit must be at most {MAX_CONCURRENCY_LIMIT}"
-                )));
-            }
-            _ => {}
-        }
-        check_quota_patch(&patch.quota)?;
-        check_retry_patch(&patch.retry)
-    }
-
-    /// Refuse a retry value that no failure can use (issue #2409).
-    ///
-    /// The first attempt has already run when the override applies, so zero
-    /// attempts has no meaning. Use `1` to stop the retries. The write refuses
-    /// a zero delay, as it refuses every other zero duration. The column holds
-    /// whole milliseconds, so the write also refuses a delay under 1 ms. A
-    /// delay above [`MAX_RETRY_INTERVAL`] would make the retry start fail.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HarvestError::Config`] that names the refused field.
-    pub fn check_retry_patch(retry: &RetryLimitsPatch) -> HarvestResult<()> {
-        match retry.max_attempts.flatten() {
-            Some(0) => {
-                return Err(HarvestError::Config(
-                    "retry_max_attempts must be at least 1".to_string(),
-                ));
-            }
-            Some(n) if n > MAX_RETRY_ATTEMPTS => {
-                return Err(HarvestError::Config(format!(
-                    "retry_max_attempts must be at most {MAX_RETRY_ATTEMPTS}"
-                )));
-            }
-            _ => {}
-        }
-        for (field, value) in [
-            ("retry_initial_interval_ms", retry.initial_interval),
-            ("retry_max_interval_ms", retry.max_interval),
-        ] {
-            if value.flatten().is_some_and(|d| d.as_millis() == 0) {
-                return Err(HarvestError::Config(format!("{field} must be at least 1")));
-            }
-            if value.flatten().is_some_and(|d| d > MAX_RETRY_INTERVAL) {
-                return Err(HarvestError::Config(format!(
-                    "{field} must be at most {} (365 days)",
-                    MAX_RETRY_INTERVAL.as_millis()
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuse merged retry limits whose cap is below the first delay (issue
-    /// #2409).
-    ///
-    /// `max_interval` caps each delay, so such a cap hides the first delay.
-    /// The check runs on the merged row, because a patch can set one field
-    /// and keep the stored value of the other.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HarvestError::Config`] when the cap is below the first delay.
-    pub fn check_retry_limits(retry: RetryLimits) -> HarvestResult<()> {
-        if let (Some(initial), Some(max)) = (retry.initial_interval, retry.max_interval)
-            && max < initial
-        {
-            return Err(HarvestError::Config(
-                "retry_max_interval_ms must be at least retry_initial_interval_ms".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Refuse a quota cap of zero, or one past its column (issue #2408).
-    ///
-    /// A zero cap refuses every admission of the type. A pause does that
-    /// already, so the write refuses it, as for the concurrency limit.
-    fn check_quota_patch(quota: &QuotaLimitsPatch) -> HarvestResult<()> {
-        for (field, value) in [
-            (
-                "quota_max_active_executions",
-                quota.max_active_executions.flatten().map(u64::from),
-            ),
-            ("quota_max_history_bytes", quota.max_history_bytes.flatten()),
-            (
-                "quota_max_dead_letters",
-                quota.max_dead_letters.flatten().map(u64::from),
-            ),
-        ] {
-            if value == Some(0) {
-                return Err(HarvestError::Config(format!("{field} must be at least 1")));
-            }
-        }
-        if quota
-            .max_history_bytes
-            .flatten()
-            .is_some_and(|n| n > MAX_QUOTA_HISTORY_BYTES)
-        {
-            return Err(HarvestError::Config(format!(
-                "quota_max_history_bytes must be at most {MAX_QUOTA_HISTORY_BYTES}"
-            )));
-        }
-        Ok(())
     }
 
     /// The effective quota policy of one type, from the process cache (issue
@@ -1112,10 +895,11 @@ mod db {
         /// [`load_activity_default_overrides`](crate::activity_defaults::load_activity_default_overrides).
         /// A failure of the workflow load wins.
         pub async fn refresh(&self, conn: &mut AsyncPgConnection) -> HarvestResult<()> {
+            let ticket = self.load_ticket();
             let writes = self.activity_writes();
             let workflows = load_run_default_overrides(conn).await;
             let activities = crate::activity_defaults::load_activity_default_overrides(conn).await;
-            let workflows = workflows.map(|overrides| self.replace(overrides));
+            let workflows = workflows.map(|overrides| self.replace_loaded(ticket, overrides));
             let activities =
                 activities.map(|overrides| self.replace_activities_loaded_at(writes, overrides));
             workflows.and(activities)
@@ -1184,8 +968,8 @@ mod db {
     ///
     /// # Errors
     ///
-    /// Returns [`HarvestError::Database`] when a read or an update fails, and
-    /// [`HarvestError::Config`] when the stored override does not decode.
+    /// Returns [`HarvestError::Database`](crate::error::HarvestError::Database) when a read or an update fails, and
+    /// [`HarvestError::Config`](crate::error::HarvestError::Config) when the stored override does not decode.
     pub async fn recompute_in_flight_sla(
         conn: &mut AsyncPgConnection,
         mut store: Option<&mut AsyncPgConnection>,
@@ -1301,8 +1085,8 @@ mod db {
     ///
     /// # Errors
     ///
-    /// Returns [`HarvestError::Database`] when a read or an update fails, and
-    /// [`HarvestError::Config`] when the stored override does not decode.
+    /// Returns [`HarvestError::Database`](crate::error::HarvestError::Database) when a read or an update fails, and
+    /// [`HarvestError::Config`](crate::error::HarvestError::Config) when the stored override does not decode.
     pub async fn raise_waiting_concurrency_caps(
         conn: &mut AsyncPgConnection,
         mut store: Option<&mut AsyncPgConnection>,

@@ -357,3 +357,18 @@ plugin suite, its Postgres twins in `archived_history_api_tests`,
 `a_tenant_route_serves_only_the_archives_of_its_tenant` in
 `sqlite_plugin_fleet`, and `retention_archive_carries_the_run_tenant` on
 both backends.
+
+**The rules of a run-default override are shared, and SQLite stores the
+overrides.** `autumn_harvest::run_default_rules` holds the checks of a
+change, the merge, the delete on an empty merge and the row codec. Postgres
+and the new `autumn_harvest_sqlite::run_defaults` store both call it, so the
+two backends refuse the same change with the same text. The control file
+gains `harvest_run_default_overrides` with the Postgres bounds, and an
+older file gains it on its next open. A write joins the writer turn of its
+caller, so a route can add its audit row to the same turn. No route and no
+start reads the SQLite table yet. The run-default cache had a refresh race
+on Postgres: a load that started before a write-through could bring back
+the old value for up to `RUN_DEFAULTS_TTL`. The workflow map now keeps a
+newer write-through, as the activity map did. Tests: `run_defaults` in the
+`autumn-harvest-sqlite` suite, the `run_default_rules` unit tests and
+`a_workflow_load_older_than_a_write_through_keeps_the_write`.

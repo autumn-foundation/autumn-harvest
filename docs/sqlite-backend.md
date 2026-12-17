@@ -2737,7 +2737,8 @@ implementation does not ship. The silent gaps follow the list.
 
 - A schedule `queue_name`: #2948. A schedule `all_writable_shards`:
   #2949.
-- The management routes that answer `501`: #2941.
+- The management routes that answer `501`: #2941. The control file
+  stores run-default overrides, but no start applies them yet: #2941.
 - The offload of an over-threshold payload to the payload store, the codec
   column encoding, and the activation and retirement of a codec key with
   the key state table: #2945.

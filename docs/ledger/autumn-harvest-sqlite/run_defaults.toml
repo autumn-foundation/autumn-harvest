@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/run_defaults.rs`. See `docs/ledger/README.md`.
+
+["get_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_run_default_overrides"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"
+
+["load_rows"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_run_default_overrides"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"
+
+["write_in"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write", "read"]
+tables = ["harvest_run_default_overrides"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"

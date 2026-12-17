@@ -1299,6 +1299,62 @@ CREATE TABLE IF NOT EXISTS harvest_tls_policy (
     updated_by    TEXT    NOT NULL CHECK (updated_by <> ''),
     updated_at_us INTEGER NOT NULL
 );
+
+-- The run-default overrides that an operator stored, as on Postgres. The
+-- control file holds them. A row overrides the code defaults of one workflow
+-- type, and a NULL column inherits the code value. Each CHECK keeps the
+-- Postgres bound, so the table refuses a value that the engine cannot read.
+-- One such row would fail the load of every override. A value must also be
+-- an integer, as the Postgres column types require. The `_us` columns hold
+-- epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file. An older file holds no row, so the code decides.
+CREATE TABLE IF NOT EXISTS harvest_run_default_overrides (
+    workflow_name                TEXT    PRIMARY KEY,
+    sla_secs                     INTEGER CHECK (sla_secs IS NULL
+        OR (typeof(sla_secs) = 'integer' AND sla_secs > 0)),
+    execution_timeout_secs       INTEGER CHECK (execution_timeout_secs IS NULL
+        OR (typeof(execution_timeout_secs) = 'integer' AND execution_timeout_secs > 0)),
+    chain_execution_timeout_secs INTEGER CHECK (chain_execution_timeout_secs IS NULL
+        OR (typeof(chain_execution_timeout_secs) = 'integer'
+            AND chain_execution_timeout_secs > 0)),
+    concurrency_limit            INTEGER CHECK (concurrency_limit IS NULL
+        OR (typeof(concurrency_limit) = 'integer'
+            AND concurrency_limit BETWEEN 1 AND 2147483647)),
+    quota_max_active_executions  INTEGER CHECK (quota_max_active_executions IS NULL
+        OR (typeof(quota_max_active_executions) = 'integer'
+            AND quota_max_active_executions BETWEEN 1 AND 4294967295)),
+    quota_max_history_bytes      INTEGER CHECK (quota_max_history_bytes IS NULL
+        OR (typeof(quota_max_history_bytes) = 'integer' AND quota_max_history_bytes > 0)),
+    quota_max_dead_letters       INTEGER CHECK (quota_max_dead_letters IS NULL
+        OR (typeof(quota_max_dead_letters) = 'integer'
+            AND quota_max_dead_letters BETWEEN 1 AND 4294967295)),
+    retry_max_attempts           INTEGER CHECK (retry_max_attempts IS NULL
+        OR (typeof(retry_max_attempts) = 'integer'
+            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
+    retry_initial_interval_ms    INTEGER CHECK (retry_initial_interval_ms IS NULL
+        OR (typeof(retry_initial_interval_ms) = 'integer'
+            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
+    retry_max_interval_ms        INTEGER CHECK (retry_max_interval_ms IS NULL
+        OR (typeof(retry_max_interval_ms) = 'integer'
+            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
+    reason                       TEXT,
+    updated_by                   TEXT    NOT NULL,
+    created_at_us                INTEGER NOT NULL,
+    updated_at_us                INTEGER NOT NULL,
+    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
+    CHECK (
+        sla_secs IS NOT NULL
+        OR execution_timeout_secs IS NOT NULL
+        OR chain_execution_timeout_secs IS NOT NULL
+        OR concurrency_limit IS NOT NULL
+        OR quota_max_active_executions IS NOT NULL
+        OR quota_max_history_bytes IS NOT NULL
+        OR quota_max_dead_letters IS NOT NULL
+        OR retry_max_attempts IS NOT NULL
+        OR retry_initial_interval_ms IS NOT NULL
+        OR retry_max_interval_ms IS NOT NULL
+    )
+);
 "
 );
 
