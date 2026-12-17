@@ -877,6 +877,11 @@ curl -X DELETE /admin/tls/key-exchange-policy   # the config decides again
   the config of each process decides again.
 - The serving process applies a change at once. Each other `HarvestPlugin`
   process reads the row every 5 seconds.
+- The changes and the refresh of a process apply through one revision
+  fence. Two changes can finish out of commit order. The fence then
+  refuses the older revision, so the process keeps the newest policy.
+  A row with a lower revision, as from a restored backup, applies to a
+  running process only after its restart.
 - A process that cannot read the row keeps the policy that it has. A
   database outage so never turns `require-pq` off.
 - A new process starts under its config policy. Its first read of the row
@@ -895,7 +900,9 @@ curl -X DELETE /admin/tls/key-exchange-policy   # the config decides again
 
 An embedder that runs no `HarvestPlugin` reads the row with
 `autumn_harvest::pq_tls::store::refresh`. Call it every
-`store::REFRESH_TTL`.
+`store::REFRESH_TTL`. An embedder that also applies changes uses
+`store::refresh_fenced` and `RevisionFence::apply_change`, with one fence
+for the two.
 
 ### Post-quantum inbound TLS (issue #2868)
 

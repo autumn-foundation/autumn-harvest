@@ -177,14 +177,19 @@ async fn refresh_run_defaults(
 /// [`REFRESH_TTL`](autumn_harvest::pq_tls::store::REFRESH_TTL) (issue #2920).
 ///
 /// A stored policy beats the config. A failed read keeps the policy that the
-/// process has, so a database outage never turns `require-pq` off.
+/// process has, so a database outage never turns `require-pq` off. The tick
+/// applies through the revision fence of the app, as the admin routes do.
 #[derive(Default)]
 struct TlsPolicyRefresh {
     last: Option<std::time::Instant>,
 }
 
 impl TlsPolicyRefresh {
-    async fn tick(&mut self, conn: &mut diesel_async::AsyncPgConnection) {
+    async fn tick(
+        &mut self,
+        conn: &mut diesel_async::AsyncPgConnection,
+        fence: &autumn_harvest::pq_tls::store::RevisionFence,
+    ) {
         use autumn_harvest::pq_tls::store;
         if self
             .last
@@ -193,7 +198,7 @@ impl TlsPolicyRefresh {
             return;
         }
         self.last = Some(std::time::Instant::now());
-        if let Err(error) = store::refresh(conn).await {
+        if let Err(error) = store::refresh_fenced(conn, fence).await {
             tracing::warn!(
                 error = %error,
                 "TLS key exchange policy refresh failed; keeping the last policy"
@@ -258,7 +263,9 @@ pub fn spawn_gate_refresh(
             match acquire_conn(&pool).await {
                 Ok(mut conn) => {
                     refresh_run_defaults(&api_state, &mut conn).await;
-                    tls_policy.tick(&mut conn).await;
+                    tls_policy
+                        .tick(&mut conn, &api_state.tls_policy_fence())
+                        .await;
                     match autumn_harvest::admission_gate::db::load_active_gates(&mut conn).await {
                         Ok(gates) => {
                             let count = i64::try_from(gates.len()).unwrap_or(0);

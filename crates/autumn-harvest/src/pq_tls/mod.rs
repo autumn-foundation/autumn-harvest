@@ -304,7 +304,7 @@ pub mod testing {
     use rustls::crypto::CryptoProvider;
 
     use super::policy::PolicyCell;
-    use super::stored::{StoredKxPolicy, effective};
+    use super::stored::{KxPolicyChange, RevisionFence, StoredKxPolicy, effective};
     use super::{GatedParts, KxPolicy, KxStats};
     #[cfg(feature = "db")]
     use crate::error::HarvestResult;
@@ -339,6 +339,28 @@ pub mod testing {
         #[cfg(feature = "db")]
         pub async fn refresh(&self, conn: &mut AsyncPgConnection) -> HarvestResult<KxPolicy> {
             super::store::refresh_cell(conn, self.cell, self.config).await
+        }
+
+        /// Read the stored row and apply it through `fence`, as the refresh
+        /// loop of a process that serves the admin routes does.
+        ///
+        /// # Errors
+        ///
+        /// As [`super::store::read`]. The policy then stays as it was.
+        #[cfg(feature = "db")]
+        pub async fn refresh_fenced(
+            &self,
+            conn: &mut AsyncPgConnection,
+            fence: &RevisionFence,
+        ) -> HarvestResult<KxPolicy> {
+            super::store::refresh_cell_fenced(conn, self.cell, self.config, fence).await
+        }
+
+        /// Apply a committed change through `fence`, as the handler that
+        /// served it does. Returns `true` when the change applied.
+        #[must_use]
+        pub fn apply_change(&self, fence: &RevisionFence, change: &KxPolicyChange) -> bool {
+            fence.apply_change(change, self.config, |policy| self.cell.set_policy(policy))
         }
 
         /// Apply a stored row that a peer read, as the refresh loop does.

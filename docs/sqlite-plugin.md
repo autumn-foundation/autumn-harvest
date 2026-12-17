@@ -1065,6 +1065,11 @@ router serves the routes.
   process has, so an unreadable file never turns `require-pq` off.
 - A refresh applies the row only when it changed since the last read. So a
   file with no row leaves the policy of the boot alone.
+- Each change and each refresh apply through one revision fence per app,
+  as on Postgres. The fence refuses a revision older than the newest one
+  that it applied. So a change that applies late never undoes a newer row.
+  A row with a lower revision, as from a restored backup, applies to a
+  running process only after its restart.
 - `GET /admin/usage` counts the starts, the terminal events and the agent
   cost ledger rows of each group, as on Postgres. The worker records an
   `ActivityStarted` for each attempt that it runs, so the activity metrics

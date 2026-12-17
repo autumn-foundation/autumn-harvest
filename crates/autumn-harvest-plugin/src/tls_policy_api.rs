@@ -11,7 +11,8 @@
 //!
 //! A change and its success audit row commit in one transaction. So a
 //! change never lands without its audit row. The process applies the new
-//! policy only after the commit.
+//! policy only after the commit, through the revision fence of the app. A
+//! change that applies late never undoes a newer one.
 //!
 //! The process that serves a change applies it at once. Each other process
 //! reads the row within one
@@ -24,7 +25,7 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::models::NewAuditRecord;
-use autumn_harvest::pq_tls::store::{self, KxPolicyChange, StoredKxPolicy};
+use autumn_harvest::pq_tls::store::{self, KxPolicyChange, RevisionFence, StoredKxPolicy};
 use autumn_harvest::pq_tls::{self, KxPolicy, KxStats};
 use autumn_web::AutumnError;
 use autumn_web::reexports::axum;
@@ -112,6 +113,20 @@ impl TlsPolicyChangeView {
             key_exchange: change.new.unwrap_or_else(pq_tls::config_policy),
         }
     }
+}
+
+/// Apply a committed change to this process, and return its body.
+///
+/// Both backends apply through the fence of the app. Two handlers, or a
+/// handler and the refresh, can apply out of commit order. The fence then
+/// refuses the older revision. The body names the policy that the process
+/// applies now, so a refused change reports the newer policy.
+pub fn apply_change(fence: &RevisionFence, change: &KxPolicyChange) -> TlsPolicyChangeView {
+    let mut view = TlsPolicyChangeView::applied(change);
+    if !fence.apply_change(change, pq_tls::config_policy(), pq_tls::set_policy) {
+        view.key_exchange = pq_tls::policy();
+    }
+    view
 }
 
 /// Read the stored row on the default shard.
@@ -226,11 +241,7 @@ async fn change(
     policy: Option<KxPolicy>,
 ) -> Result<Json<TlsPolicyChangeView>, AutumnError> {
     match commit_change(api_state, call, policy).await {
-        Ok(change) => {
-            let view = TlsPolicyChangeView::applied(&change);
-            pq_tls::set_policy(view.key_exchange);
-            Ok(Json(view))
-        }
+        Ok(change) => Ok(Json(apply_change(&api_state.tls_policy_fence(), &change))),
         Err(error) => {
             audit_refusal(api_state, call, &error.to_string()).await;
             Err(error)

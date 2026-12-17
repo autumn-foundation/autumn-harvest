@@ -358,6 +358,19 @@ plugin suite, its Postgres twins in `archived_history_api_tests`,
 `sqlite_plugin_fleet`, and `retention_archive_carries_the_run_tenant` on
 both backends.
 
+**A late TLS policy change no longer undoes a newer one.** A handler
+applies its change after the commit, so two changes can apply out of
+commit order. On SQLite, the refresh skips an unchanged row. A late older
+change then held the process on the wrong policy until the next change
+or a restart. On Postgres, it held for up to one refresh. Each change
+and each refresh now apply through one `RevisionFence` per app, on both
+backends. The fence refuses a revision older than the newest one that it
+applied. Tests:
+`a_late_change_never_undoes_a_newer_revision` and
+`the_same_revision_applies_again` in `pq_tls::stored`, and
+`a_late_change_never_undoes_a_newer_refresh` in `sqlite::tls_policy` and
+`tls_policy_integration`.
+
 **The rules of a run-default override are shared, and SQLite stores the
 overrides.** `autumn_harvest::run_default_rules` holds the checks of a
 change, the merge, the delete on an empty merge and the row codec. Postgres

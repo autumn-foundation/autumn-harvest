@@ -19,7 +19,7 @@ use jiff_diesel::ToDiesel;
 use super::KxPolicy;
 #[cfg(feature = "testing")]
 use super::policy::PolicyCell;
-pub use super::stored::{KxPolicyChange, REFRESH_TTL, StoredKxPolicy, effective};
+pub use super::stored::{KxPolicyChange, REFRESH_TTL, RevisionFence, StoredKxPolicy, effective};
 use crate::error::{HarvestResult, database_error};
 use crate::schema::harvest_tls_policy::dsl;
 use crate::tls_policy_rules::{check_actor, decode_revision, next_revision, revision_column};
@@ -137,6 +137,39 @@ pub async fn refresh(conn: &mut AsyncPgConnection) -> HarvestResult<KxPolicy> {
     let policy = effective(super::config_policy(), stored.as_ref());
     super::set_policy(policy);
     Ok(policy)
+}
+
+/// Read the stored row and apply it to the process through `fence`.
+///
+/// A process that also serves the admin routes applies each change through
+/// the same fence. So a refresh never undoes a newer change, and a late
+/// change never undoes a newer refresh.
+///
+/// Returns the policy that the process applies now.
+///
+/// # Errors
+///
+/// As [`read`]. The process then keeps the policy that it has.
+pub async fn refresh_fenced(
+    conn: &mut AsyncPgConnection,
+    fence: &RevisionFence,
+) -> HarvestResult<KxPolicy> {
+    let stored = read(conn).await?;
+    fence.apply_stored(stored.as_ref(), super::config_policy(), super::set_policy);
+    Ok(super::policy())
+}
+
+/// Read the stored row and apply it to `cell` through `fence`.
+#[cfg(feature = "testing")]
+pub(crate) async fn refresh_cell_fenced(
+    conn: &mut AsyncPgConnection,
+    cell: &PolicyCell,
+    config: KxPolicy,
+    fence: &RevisionFence,
+) -> HarvestResult<KxPolicy> {
+    let stored = read(conn).await?;
+    fence.apply_stored(stored.as_ref(), config, |policy| cell.set_policy(policy));
+    Ok(cell.policy())
 }
 
 /// Read the stored row and apply it to `cell`, over the config `config`.
