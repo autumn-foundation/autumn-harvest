@@ -264,16 +264,9 @@ impl WorkflowContext {
     /// Keep the replay history whole, so that
     /// [`reclaim_history`](Self::reclaim_history) can return it. See
     /// [`HistoryMatcher::lend_events`].
-    pub(crate) fn lend_history(&self) {
-        self.matcher
-            .lock()
-            .expect("matcher lock poisoned")
-            .lend_events();
-    }
-
-    /// [`Self::lend_history`] with the byte count of the first events, from
-    /// another matcher of the same history. See
-    /// [`HistoryMatcher::seed_prefix_bytes`].
+    ///
+    /// `prefix` is the byte count of the first events, from another matcher
+    /// of the same history. See [`HistoryMatcher::seed_prefix_bytes`].
     pub(crate) fn lend_history_counted(&self, prefix: Option<CountedPrefix>) {
         let mut matcher = self.matcher.lock().expect("matcher lock poisoned");
         matcher.lend_events();

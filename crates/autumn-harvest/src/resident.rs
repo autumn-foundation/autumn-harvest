@@ -1012,7 +1012,7 @@ pub async fn start_lending(
     Option<Vec<WorkflowEvent>>,
 ) {
     let ctx = crate::executor::default_task_context(exec_id, history);
-    ctx.lend_history();
+    ctx.lend_history_counted(None);
     let key = ResidentKey::new(handler, None, &HashMap::new());
     let drive = crate::executor::drive_workflow_keep(ctx, handler, input, None, Some(key)).await;
     (drive.outcome, drive.resident.into_workflow(), drive.history)

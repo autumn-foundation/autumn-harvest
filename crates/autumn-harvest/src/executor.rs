@@ -2461,7 +2461,7 @@ pub(crate) struct DriveResult {
     /// The history that the caller lent to the context. A resident cycle
     /// returns it with the events of its delta on top. `None` when the
     /// context was not lent its history
-    /// ([`WorkflowContext::lend_history`]), or could not give it back whole.
+    /// ([`WorkflowContext::lend_history_counted`]), or could not give it back whole.
     pub(crate) history: Option<Vec<WorkflowEvent>>,
 }
 
