@@ -3153,6 +3153,9 @@ standalone note rather than part of the claim-path attribution table above:
   serialized the whole history to count its bytes: 53.13% of all `Ir` at
   N=400. A lent matcher now keeps its count, so a resident cycle counts only
   the new events: -26.33% `Ir` at N=400, -15.78% heap bytes at N=200.
+* [`docs/performance-entity-cold-cycle-bytes.md`](performance-entity-cold-cycle-bytes.md)
+  — the same workload. The cold cycle after a declined resident counted
+  the whole history again: 36.23% of all `Ir` at N=400.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole
