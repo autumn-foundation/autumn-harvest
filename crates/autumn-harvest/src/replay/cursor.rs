@@ -184,6 +184,33 @@ impl HistoryMatcher {
         bytes
     }
 
+    /// The kept byte count of a history that this matcher gave back.
+    ///
+    /// Returns `(count, bytes)` only while the matcher holds none of its
+    /// events and `delta_start` events came back. A driver that resumes the
+    /// matcher lends the same first `delta_start` events again. So the count
+    /// stays true for each matcher of that history.
+    #[must_use]
+    pub(crate) fn released_prefix_bytes(&self, delta_start: usize) -> Option<(usize, u64)> {
+        if self.released_len != Some(delta_start) {
+            return None;
+        }
+        self.lent_prefix_bytes
+            .filter(|(count, _)| *count <= delta_start)
+    }
+
+    /// Take the byte count of the first events of a lent history.
+    ///
+    /// A driver passes the count that another matcher of the same history
+    /// kept (see [`Self::released_prefix_bytes`]). [`Self::loaded_bytes`]
+    /// then counts only the events after it. An owned matcher, or a count of
+    /// more events than the matcher holds, keeps no count.
+    pub(crate) const fn seed_prefix_bytes(&mut self, prefix: (usize, u64)) {
+        if self.lent_len.is_some() && prefix.0 <= self.events.len() {
+            self.lent_prefix_bytes = Some(prefix);
+        }
+    }
+
     /// Returns `true` if unconsumed events other than terminal lifecycle events
     /// remain, or if buffered signals were never delivered via `wait_for_signal`.
     ///
