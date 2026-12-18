@@ -2177,6 +2177,7 @@ pub async fn run_workflow_lending_history(
         default_activity_retry_policy,
         default_activity_start_to_close,
         false,
+        None,
     )
     .await
 }
@@ -2188,6 +2189,11 @@ pub async fn run_workflow_lending_history(
 /// parked workflow in [`LentCycle::residency`]. The cycle is otherwise the
 /// same. Resume the workflow with
 /// [`ResidentWorkflow::resume_lending_cycle`](crate::resident::ResidentWorkflow::resume_lending_cycle).
+///
+/// `counted` is the byte count that a declined resident kept of the same
+/// history (see
+/// [`ResidentWorkflow::counted_prefix`](crate::resident::ResidentWorkflow::counted_prefix)).
+/// The cycle then counts only the events after it.
 ///
 /// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
 #[doc(hidden)]
@@ -2219,6 +2225,7 @@ pub async fn run_workflow_lending_history_keep(
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     default_activity_start_to_close: Option<std::time::Duration>,
     keep: bool,
+    counted: Option<crate::resident::CountedPrefix>,
 ) -> LentCycle {
     // The key holds the inputs that the parked context depends on. A resume
     // under another key declines.
@@ -2248,7 +2255,7 @@ pub async fn run_workflow_lending_history_keep(
     for (name, bytes) in activity_input_caps {
         ctx = ctx.with_activity_input_override(name, *bytes);
     }
-    ctx.lend_history();
+    ctx.lend_history_counted(counted);
     // The keep future holds the context by value. On the heap, it adds only a
     // pointer to each caller frame in a debug build (issue #2752).
     let mut result =

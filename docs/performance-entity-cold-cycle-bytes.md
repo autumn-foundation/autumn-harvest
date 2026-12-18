@@ -7,7 +7,8 @@ removes it.
 
 This page follows idea 3 of
 [`performance-entity-history-bytes.md`](performance-entity-history-bytes.md).
-Baseline at `trunk-dev` `3806a5e`.
+Baseline at `trunk-dev` `3806a5e`. The [change](#change) below passes the
+count of a declined resident to the cold cycle: -34.23% `Ir` at N=400.
 
 ## Workload
 
@@ -91,3 +92,64 @@ covers all but the last few events. The cold matcher reads the same
 history. If the driver passes that count to the cold matcher, the cold
 cycle counts only the events after it. `loaded_history_bytes` should then
 fall from O(N) to O(1) per op.
+
+## Change
+
+`ResidentWorkflow::counted_prefix` reads the kept count of the parked
+matcher before a resume. It returns the count only when the matcher gave
+back exactly `delta_start` events, the same check that a resume makes.
+On a decline, the driver passes the count to the cold cycle.
+`WorkflowContext::lend_history_counted` lends the history and seeds the
+new matcher with it. Then `loaded_bytes` counts only the events after it.
+
+Both drivers do this: `SqliteRuntime::drive_loaded_cycle`, through the new
+`counted` argument of `run_workflow_lending_history_keep`, and the Postgres
+worker in `worker/workflow_task.rs`. A decline with
+`HistoryNotReturned` reloads the history, so it passes no count.
+
+The seeded count is the count that a successful resume would use. The
+first `delta_start` events are the events that the resident gave back,
+and a lent matcher never changes an event. So each count equals a fresh
+count of the same events, and each checkpoint decision is the same. The
+matcher refuses a seed when it owns its events or holds fewer events than
+the count. Four unit tests check these cases, and one resident test checks
+the decline path end to end.
+
+Same harness, same session, callgrind whole program:
+
+| N | Before `Ir` | After `Ir` | Delta |
+|---:|---:|---:|---:|
+| 100 | 286,508,454 | 216,277,153 | -24.51% |
+| 200 | 900,868,836 | 607,213,461 | -32.60% |
+| 400 | 3,167,808,862 | 2,083,313,442 | -34.23% |
+
+`loaded_history_bytes` at N=400 fell from 1,147,580,809 to 5,945,851 `Ir`
+(-99.48%). It now grows 2.0x per doubling of N, so it is linear.
+
+Dhat at N=200:
+
+| Counter | Before | After | Delta |
+|---|---:|---:|---:|
+| Total bytes | 251,849,019 | 204,597,015 | -18.76% |
+| Total blocks | 1,352,227 | 1,213,307 | -10.27% |
+| `loaded_history_bytes` bytes | 47,746,688 | 480,256 | -98.99% |
+| `loaded_history_bytes` blocks | 140,316 | 1,396 | -99.01% |
+
+## What is left
+
+The total still grows 2.81x, then 3.43x, per doubling, because the cold
+cycle replays the whole run. Inclusive rows at N=400 after the change:
+
+| Function | Inclusive `Ir` | Share |
+|---|---:|---:|
+| `Entity::run_loop` | 1,747,276,750 | 83.87% |
+| `entity::record_snapshot` | 655,394,311 | 31.46% |
+| `HistoryMatcher::match_entity_snapshot` | 273,747,642 | 13.14% |
+| `EntityMessage::<Add>` deserialize | 206,395,348 | 9.91% |
+| `WorkflowContext::begin_signal_wait` | 156,471,112 | 7.51% |
+| `Published::of` | 153,178,400 | 7.35% |
+| `sqlite3_step` | 147,059,527 | 7.06% |
+
+The replay of each snapshot and each op signal is the quadratic term now.
+Idea 4 of the earlier page, to skip the cold cycle after a live op, removes
+it. That changes the resident protocol, so it needs a design decision.

@@ -530,7 +530,10 @@ pub(super) async fn process_workflow_task(
         // then give it back.
         let mut history_lent = false;
         let workflow_drive = async {
+            // The byte count that a declined resident kept of this history.
+            let mut counted = None;
             if let Some(resident) = warm_resident.take() {
+                counted = resident.counted_prefix(prepared.delta_start);
                 // The resident workflow holds no events of its own. It
                 // borrows the history for this drive, takes the delta with
                 // no copy, and gives every event back.
@@ -606,7 +609,9 @@ pub(super) async fn process_workflow_task(
                 .fold(ctx, |ctx, (name, bytes)| {
                     ctx.with_activity_input_override(name, bytes)
                 });
-            ctx.lend_history();
+            // The cold matcher counts only the events after the count of a
+            // declined resident. A success never reaches this line.
+            ctx.lend_history_counted(counted);
             Ok(crate::executor::drive_workflow_keep(
                 ctx,
                 workflow.handler,

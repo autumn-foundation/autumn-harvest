@@ -3155,7 +3155,9 @@ standalone note rather than part of the claim-path attribution table above:
   the new events: -26.33% `Ir` at N=400, -15.78% heap bytes at N=200.
 * [`docs/performance-entity-cold-cycle-bytes.md`](performance-entity-cold-cycle-bytes.md)
   — the same workload. The cold cycle after a declined resident counted
-  the whole history again: 36.23% of all `Ir` at N=400.
+  the whole history again: 36.23% of all `Ir` at N=400. The cold cycle now
+  takes the count of the declined resident: -34.23% `Ir` at N=400, -18.76%
+  heap bytes at N=200.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole
