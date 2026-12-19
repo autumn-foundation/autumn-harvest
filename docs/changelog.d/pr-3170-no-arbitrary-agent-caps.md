@@ -19,6 +19,8 @@ follows the request cap of the run or names the failure it prevents.
   valid fact. Its output cap bounds what the model writes. A history from
   before the change keeps the old cut on replay (patch
   `agent_consolidate_unbounded_facts`), so its write input still matches.
+  A write over the activity payload cap rejects its largest edits until
+  it fits, so a pass over a large block still moves on.
 - `DEFAULT_MAX_TEXT_BYTES` (1,000) and `DEFAULT_MAX_PASS_EPISODES` (20).
   `EpisodeSettings::max_text_bytes` and `max_pass_episodes` are now
   `Option<u32>`, unset by default. An episode keeps the whole answer. A
@@ -51,6 +53,7 @@ byte overlay), `a_large_skill_set_cuts_its_listing_to_the_request_cap`
 (runs, cuts and replays), `a_long_listing_cuts_back_in_steps`,
 `a_pass_fits_its_episodes_to_the_request_cap`,
 `a_fitted_pass_request_fits_the_cap`, `a_long_single_episode_is_cut_to_fit`,
+`a_write_over_the_payload_cap_rejects_its_largest_edits`,
 `a_long_reply_keeps_every_fact_and_an_older_pass_replays` (an older
 history replays with the old cut), `the_legacy_cut_matches_the_old_bounds`,
 `a_pass_keeps_every_valid_fact`, `an_unset_notes_bound_follows_the_request_cap`,

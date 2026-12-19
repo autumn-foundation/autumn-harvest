@@ -680,9 +680,10 @@ pub async fn agent_consolidate(
         return Ok(report);
     };
     let (facts, rejected) = pass_fact_ops(ctx, &proposed, &read);
-    report.facts_rejected = rejected;
     let dropped = read.dropped;
-    let write = pass_write(read, key, facts);
+    let mut write = pass_write(read, key, facts);
+    let oversized = fit_write(&mut write);
+    report.facts_rejected = rejected.saturating_add(oversized);
     let written: FactsWritten = ctx
         .execute_activity(&agent_consolidate_write_info(), write)
         .await
@@ -752,6 +753,33 @@ fn pass_write(read: ConsolidateRead, key: EditKey, facts: Vec<PassFact>) -> Fact
         episode_scope: read.episode_scope,
         block: read.settings.facts_block,
     }
+}
+
+/// Reject the largest edits of `write` until it fits the activity payload
+/// cap, and return how many it rejected (issue #3163).
+///
+/// A replace carries its target and its new text, so a valid edit of a
+/// large block can exceed the cap. A write over the cap fails before it
+/// marks an episode, and the next pass meets the same episodes again. A
+/// rejected edit counts under `facts_rejected`, as an invalid fact does.
+/// A pass recorded before issue #3163 has short parts, so its write
+/// always fits, and its replay rejects nothing here.
+fn fit_write(write: &mut FactWrite) -> u64 {
+    let payload = autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES;
+    let mut rejected = 0_u64;
+    while !write.facts.is_empty() && crate::bounds::exceeds_bytes(&*write, payload) {
+        let largest = write
+            .facts
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, fact)| (crate::bounds::json_len(fact), *index))
+            .map(|(index, _)| index);
+        if let Some(index) = largest {
+            write.facts.remove(index);
+            rejected = rejected.saturating_add(1);
+        }
+    }
+    rejected
 }
 
 /// The union of the flow labels of `episodes`.
@@ -1803,6 +1831,40 @@ mod tests {
                 .text
                 .contains("1000 of 1000 bytes are left out")
         );
+    }
+
+    /// Issue #3163: a write over the payload cap loses its largest edits,
+    /// and each counts as rejected.
+    #[test]
+    fn a_write_over_the_payload_cap_rejects_its_largest_edits() {
+        let mib = usize::try_from(autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES / 2)
+            .unwrap_or(usize::MAX);
+        let read = ConsolidateRead::new(
+            EpisodeSettings::default(),
+            MemoryScope::new("agent:desk/d1"),
+            MemoryScope::new("agent:desk/d1:episodes"),
+            vec![episode("e1", &[])],
+            0,
+        );
+        let ids = vec!["e1".to_owned()];
+        let facts = vec![
+            PassFact::add("ada likes tea [episodes: e1]".to_owned(), ids.clone()),
+            PassFact::replace("a".repeat(mib), "b".repeat(mib), ids.clone()),
+            PassFact::add("bob likes jam [episodes: e1]".to_owned(), ids),
+        ];
+        let key = EditKey::new("pass");
+        let mut write = pass_write(read.clone(), key.clone(), facts.clone());
+        assert_eq!(fit_write(&mut write), 1);
+        assert_eq!(write.facts.len(), 2);
+        assert!(write.facts.iter().all(|fact| fact.verb.is_add()));
+
+        let mut small = pass_write(read, key, vec![facts[0].clone()]);
+        assert_eq!(
+            fit_write(&mut small),
+            0,
+            "a write that fits keeps each edit"
+        );
+        assert_eq!(small.facts.len(), 1);
     }
 
     /// Issue #3163: one episode over the cap is cut, says so, and fits.
