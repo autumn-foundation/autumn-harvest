@@ -1380,8 +1380,9 @@ that call.
 - The workflow refuses a second follow-up in one segment.
 - The prompt is at most a quarter of the request cap, in bytes (issue
   #3163). `Followups::max_prompt_chars(n)` sets a fixed bound in
-  characters instead. A task recorded before issue #3163 keeps its bound
-  of 2 000 characters on replay. The count includes white space, because
+  characters instead. A setting recorded before issue #3163 has no
+  `prompt_follows_cap`, so it keeps its bound of 2 000 characters on
+  replay, and it encodes to its recorded shape. The count includes white space, because
   the transcript keeps the prompt as the model wrote it.
 - The delay is at most the `max_delay` of `Followups::new`. The shortest
   delay is one minute. A durable agent counts the delay from the end of the

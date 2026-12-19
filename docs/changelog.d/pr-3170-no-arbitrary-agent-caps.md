@@ -23,7 +23,7 @@ follows the request cap of the run or names the failure it prevents.
   `EpisodeSettings::max_text_bytes` and `max_pass_episodes` are now
   `Option<u32>`, unset by default. An episode keeps the whole answer. A
   pass reads the oldest episodes that fit, and the rest wait for the next
-  pass. The read result and the turn input each fit the activity payload
+  pass. One episode over a cap is cut, with a note of the bytes left out. The read result and the turn input each fit the activity payload
   cap whole, and the model request, with its instructions, fits the
   request cap.
 - `DEFAULT_MAX_NOTES_BYTES` (8 KiB). `ContextReset::max_notes_bytes` is now
@@ -32,7 +32,9 @@ follows the request cap of the run or names the failure it prevents.
 - `followup::MAX_PROMPT_CHARS` (2,000). With no
   `Followups::max_prompt_chars`, a prompt takes at most a quarter of the
   request cap. A recorded task with no field keeps 2,000 characters on
-  replay (`LEGACY_MAX_PROMPT_CHARS`).
+  replay (`LEGACY_MAX_PROMPT_CHARS`). `Followups::new` sets the new field
+  `prompt_follows_cap`. A recorded setting has no such field, so it
+  encodes to its recorded shape, and activity inputs that carry it match.
 
 **Kept, with the failure each prevents in its doc comment:**
 `DEFAULT_MAX_EPISODES` (storage of the episode log), and the MCP import
@@ -48,7 +50,7 @@ keep their signatures. `context_reset::definition` takes the request cap.
 byte overlay), `a_large_skill_set_cuts_its_listing_to_the_request_cap`
 (runs, cuts and replays), `a_long_listing_cuts_back_in_steps`,
 `a_pass_fits_its_episodes_to_the_request_cap`,
-`a_fitted_pass_request_fits_the_cap`,
+`a_fitted_pass_request_fits_the_cap`, `a_long_single_episode_is_cut_to_fit`,
 `a_long_reply_keeps_every_fact_and_an_older_pass_replays` (an older
 history replays with the old cut), `the_legacy_cut_matches_the_old_bounds`,
 `a_pass_keeps_every_valid_fact`, `an_unset_notes_bound_follows_the_request_cap`,

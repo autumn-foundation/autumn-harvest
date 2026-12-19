@@ -27,8 +27,8 @@ use crate::message::ToolDefinition;
 pub const FOLLOWUP_TOOL: &str = "schedule_followup";
 
 /// The follow-up prompt bound of a task recorded before issue #3163, in
-/// characters. A recorded task with no `max_prompt_chars` field decodes
-/// with it, so its replay refuses the same prompts.
+/// characters. A recorded setting has neither `max_prompt_chars` nor
+/// `prompt_follows_cap`, so its replay applies this bound.
 pub const LEGACY_MAX_PROMPT_CHARS: u32 = 2_000;
 
 /// The default cap on follow-ups in one chain.
@@ -36,14 +36,6 @@ pub const DEFAULT_MAX_CHAIN: u32 = 10;
 
 const fn default_max_chain() -> u32 {
     DEFAULT_MAX_CHAIN
-}
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "serde needs the field type for a default"
-)]
-const fn legacy_max_prompt_chars() -> Option<u32> {
-    Some(LEGACY_MAX_PROMPT_CHARS)
 }
 
 /// The follow-up settings of a run.
@@ -57,11 +49,21 @@ pub struct Followups {
     /// Let a follow-up segment run tools that write or act outside.
     #[serde(default)]
     pub allow_actions: bool,
-    /// The longest follow-up prompt, in characters. `None` bounds it by a
-    /// share of the request cap instead, in bytes (issue #3163). The prompt
-    /// stays in the transcript, so it shares the request with the rest.
-    #[serde(default = "legacy_max_prompt_chars")]
+    /// The longest follow-up prompt, in characters. `None` leaves the
+    /// bound to `prompt_follows_cap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_prompt_chars: Option<u32>,
+    /// With no `max_prompt_chars`, bound the prompt by a share of the
+    /// request cap, in bytes (issue #3163). The prompt stays in the
+    /// transcript, so it shares the request with the rest.
+    ///
+    /// A setting recorded before issue #3163 has neither field. It decodes
+    /// to `false`, so its replay keeps [`LEGACY_MAX_PROMPT_CHARS`]. Both
+    /// fields are left out when unset, so the setting encodes to its
+    /// recorded shape again. An activity input that carries it then
+    /// matches on replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_follows_cap: bool,
 }
 
 impl Followups {
@@ -76,6 +78,7 @@ impl Followups {
             max_chain: DEFAULT_MAX_CHAIN,
             allow_actions: false,
             max_prompt_chars: None,
+            prompt_follows_cap: true,
         }
     }
 
@@ -141,7 +144,8 @@ pub(crate) const WAKE_MESSAGE: &str = "[Scheduled follow-up] The follow-up you b
 /// this segment already booked one. `raw_length` measures the prompt as the
 /// model wrote it. A history recorded before that rule needs `false`, so
 /// replay gives the same answer. `cap` is the request cap of the run. With
-/// no `max_prompt_chars`, a prompt takes at most a share of it.
+/// no `max_prompt_chars`, a prompt takes at most a share of it, or
+/// [`LEGACY_MAX_PROMPT_CHARS`] for a setting recorded before issue #3163.
 pub(crate) fn plan(
     arguments: &serde_json::Value,
     settings: &Followups,
@@ -166,10 +170,14 @@ pub(crate) fn plan(
         .ok_or("give a `prompt` for the follow-up")?;
     // The untrimmed arguments stay in the transcript, so measure those.
     let measured = if raw_length { prompt } else { prompt.trim() };
-    match (
-        settings.max_prompt_chars,
-        crate::bounds::prompt_part_budget(cap),
-    ) {
+    let chars = settings
+        .max_prompt_chars
+        .or(if settings.prompt_follows_cap {
+            None
+        } else {
+            Some(LEGACY_MAX_PROMPT_CHARS)
+        });
+    match (chars, crate::bounds::prompt_part_budget(cap)) {
         (Some(chars), _) => {
             if measured.chars().count() > usize::try_from(chars).unwrap_or(usize::MAX) {
                 return Err(format!(
@@ -241,11 +249,24 @@ mod tests {
     /// A task recorded before issue #3163 keeps the old bound on replay.
     #[test]
     fn a_recorded_setting_without_the_field_keeps_the_old_bound() {
-        let old: Followups = serde_json::from_value(json!({"max_delay_secs": 60})).expect("decode");
-        assert_eq!(old.max_prompt_chars, Some(LEGACY_MAX_PROMPT_CHARS));
+        let recorded = json!({"max_delay_secs": 60, "max_chain": 10, "allow_actions": false});
+        let old: Followups = serde_json::from_value(recorded.clone()).expect("decode");
+        assert_eq!(old.max_prompt_chars, None);
+        assert!(!old.prompt_follows_cap);
+        assert_eq!(
+            serde_json::to_value(old).expect("encode"),
+            recorded,
+            "a recorded setting encodes to its recorded shape"
+        );
+        let call = json!({"prompt": "x".repeat(2_001), "delay_minutes": 1});
+        let error = plan(&call, &old, 0, false, true, 0).unwrap_err();
+        assert!(error.contains("at most 2000 characters"), "{error}");
+
         let new = serde_json::to_value(Followups::new(Duration::from_secs(60))).expect("encode");
         let back: Followups = serde_json::from_value(new).expect("decode");
         assert_eq!(back.max_prompt_chars, None);
+        assert!(back.prompt_follows_cap);
+        assert!(plan(&call, &back, 0, false, true, 0).is_ok());
     }
 
     #[test]

@@ -1255,11 +1255,58 @@ fn fit_pass(blocks: &[MemoryBlock], cap: u64, read: &mut ConsolidateRead) {
             &read.settings.facts_block,
             &pass_labels(&read.episodes),
         );
-        if read.episodes.len() <= 1 || pass_fits(read, cap) {
+        if pass_fits(read, cap) {
+            return;
+        }
+        if read.episodes.len() <= 1 {
+            fit_one(read, cap);
             return;
         }
         read.episodes.pop();
     }
+}
+
+/// Cut the one episode of a pass until the pass fits.
+///
+/// An episode keeps the whole answer, so one episode with the block entries
+/// can be over a cap. A read over the payload cap fails, and the next pass
+/// reads the same episode again. So the pass cuts the episode text and
+/// says how much it left out. When no text is left and the pass is still
+/// over a cap, it reads no block entry. Such a pass can only add.
+fn fit_one(read: &mut ConsolidateRead, cap: u64) {
+    let Some(first) = read.episodes.first() else {
+        return;
+    };
+    let whole = first.text.clone();
+    let mut keep = whole.len();
+    while !pass_fits(read, cap) {
+        if keep == 0 {
+            read.facts.clear();
+            return;
+        }
+        let over = usize::try_from(pass_overshoot(read, cap)).unwrap_or(usize::MAX);
+        keep = whole.floor_char_boundary(keep.saturating_sub(over.max(1)));
+        let text = format!(
+            "{}\n[The pass cut this episode: {} of {} bytes are left out.]",
+            &whole[..keep],
+            whole.len() - keep,
+            whole.len()
+        );
+        if let Some(first) = read.episodes.first_mut() {
+            first.text = text;
+        }
+    }
+}
+
+/// The bytes by which the pass of `read` is over its largest cap.
+fn pass_overshoot(read: &ConsolidateRead, cap: u64) -> u64 {
+    let payload = autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES;
+    let turn = ConsolidateTurn::of(read);
+    let request = pass_request_with_block(&turn.facts, &turn.episodes, turn.max_output_tokens);
+    let over = |len: u64, cap: u64| if cap == 0 { 0 } else { len.saturating_sub(cap) };
+    over(crate::bounds::json_len(read), payload)
+        .max(over(crate::bounds::json_len(&turn), payload))
+        .max(over(crate::bounds::json_len(&request.messages), cap))
 }
 
 /// Whether each payload of the pass of `read` fits.
@@ -1750,6 +1797,37 @@ mod tests {
         let mut read = read_of(all);
         fit_pass(&blocks, 10, &mut read);
         assert_eq!(read.episodes.len(), 1, "one episode always goes");
+        assert!(read.facts.is_empty(), "no room is left for the block");
+        assert!(
+            read.episodes[0]
+                .text
+                .contains("1000 of 1000 bytes are left out")
+        );
+    }
+
+    /// Issue #3163: one episode over the cap is cut, says so, and fits.
+    #[test]
+    fn a_long_single_episode_is_cut_to_fit() {
+        let mut block = MemoryBlock::new("memory", "facts", 100_000);
+        block.entries.push("ada likes tea".to_owned());
+        let blocks = [block];
+        let long = Episode {
+            text: "é".repeat(20_000),
+            ..episode("e0", &[])
+        };
+        let mut read = ConsolidateRead::new(
+            EpisodeSettings::default().facts_block("memory"),
+            MemoryScope::new("agent:desk/d1"),
+            MemoryScope::new("agent:desk/d1:episodes"),
+            vec![long],
+            0,
+        );
+        fit_pass(&blocks, 20_000, &mut read);
+        assert!(pass_fits(&read, 20_000));
+        assert_eq!(read.facts, ["ada likes tea"], "the block stays");
+        let text = &read.episodes[0].text;
+        assert!(text.starts_with("éé"), "{text}");
+        assert!(text.contains("of 40000 bytes are left out"), "{text}");
     }
 
     /// Issue #3163: the request of a fitted pass fits the cap whole, with
