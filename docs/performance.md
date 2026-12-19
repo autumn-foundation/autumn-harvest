@@ -3167,7 +3167,8 @@ standalone note rather than part of the claim-path attribution table above:
   — a fan-out of N activities on `SqliteRuntime`. The resident resume runs
   one step per result and parks every sibling again, so it is quadratic:
   2.28x the cold replay at N=800. Two lists of waits grew one push at a
-  time: 59.3% of the heap bytes at N=400.
+  time: 59.3% of the heap bytes at N=400. They are now sized once: -30.69%
+  heap bytes at N=400, -7.35% `Ir` at N=800. Issue #3166 tracks the rest.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

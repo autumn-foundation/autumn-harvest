@@ -6,7 +6,9 @@ workflow resumes that delta as one step per result (issue #2008, risk
 R10). Each step parks every unresolved sibling again. This page measures
 that path.
 
-Baseline at `trunk-dev` `3cebe80`.
+Baseline at `trunk-dev` `3cebe80`. The [change](#change) below sizes the
+re-park lists once: -30.69% heap bytes at N=400, -7.35% `Ir` at N=800.
+Issue #3166 tracks the quadratic term.
 
 ## Workload
 
@@ -104,3 +106,47 @@ sites should fall by about half, and the `grow_one` rows should go.
 
 This does not change the number of steps or of waits. The quadratic term
 stays. See [What is left](#what-is-left).
+
+## Change
+
+`ResidentWorkflow::step` sizes its list of waits and its list of re-parked
+ids to the count of unresolved awaits. A step that resolves every await
+allocates nothing, as before. `WorkflowContext::begin_resident_cycle` reserves
+room for every wait in the command buffer before it pushes them. The
+order and content of the commands do not change.
+
+Same harness, same session, callgrind whole program, resident on:
+
+| N | Before `Ir` | After `Ir` | Delta |
+|---:|---:|---:|---:|
+| 200 | 177,122,930 | 173,514,011 | -2.04% |
+| 400 | 393,093,389 | 379,854,392 | -3.37% |
+| 800 | 1,068,557,680 | 990,063,935 | -7.35% |
+
+The cold run at N=800 is unchanged: 468,241,173 `Ir`. Both `grow_one`
+rows are gone from the resident profile. The sequential drive of
+`runtime_drive_profile` at N=200 moves from 167,791,421 to 167,810,293
+`Ir` (+0.01%).
+
+Dhat at N=400:
+
+| Counter | Before | After | Delta |
+|---|---:|---:|---:|
+| Total bytes | 212,777,736 | 147,478,207 | -30.69% |
+| Total blocks | 241,301 | 234,781 | -2.70% |
+| Command buffer bytes | 66,885,760 | 43,100,864 | -35.56% |
+| List of waits bytes | 59,450,368 | 20,428,800 | -65.64% |
+
+## What is left
+
+The resident resume is still quadratic and still costs more than a cold
+replay on this shape. At N=800 after the change, `begin_resident_cycle`
+is 18.17% of `Ir`, `ResidentWorkflow::capture` 15.01%, `Awaiting::take_from`
+9.38% and the `WorkflowOutcome` drop 8.35%. Each one is O(parked) per step.
+
+Issue #3166 lists three options. The first keeps re-parked siblings out of
+the command shuttle, so an intermediate step costs O(new commands). The
+second declines a resume whose re-park work exceeds a cold replay. The
+third drops the closed channel that `take_from` makes per park. Each one
+changes the resident protocol or `WorkflowCommand`, so each needs a
+design decision.
