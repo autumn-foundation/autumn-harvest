@@ -16,12 +16,16 @@ follows the request cap of the run or names the failure it prevents.
   A history from before the change keeps its whole listing on replay
   (patch `agent_skill_listing_fit`).
 - `MAX_PASS_FACTS` (32) and `MAX_FACT_PART_CHARS` (200). A pass keeps every
-  valid fact. Its output cap bounds what the model writes.
+  valid fact. Its output cap bounds what the model writes. A history from
+  before the change keeps the old cut on replay (patch
+  `agent_consolidate_unbounded_facts`), so its write input still matches.
 - `DEFAULT_MAX_TEXT_BYTES` (1,000) and `DEFAULT_MAX_PASS_EPISODES` (20).
   `EpisodeSettings::max_text_bytes` and `max_pass_episodes` are now
   `Option<u32>`, unset by default. An episode keeps the whole answer. A
-  pass reads the oldest episodes that fit its request cap, and the rest
-  wait for the next pass.
+  pass reads the oldest episodes that fit, and the rest wait for the next
+  pass. The read result and the turn input each fit the activity payload
+  cap whole, and the model request, with its instructions, fits the
+  request cap.
 - `DEFAULT_MAX_NOTES_BYTES` (8 KiB). `ContextReset::max_notes_bytes` is now
   `Option<u32>`. With no setting, `ContextReset::notes_bound` gives half
   the room that `reset_at_percent` leaves under the request cap.
@@ -44,6 +48,9 @@ keep their signatures. `context_reset::definition` takes the request cap.
 byte overlay), `a_large_skill_set_cuts_its_listing_to_the_request_cap`
 (runs, cuts and replays), `a_long_listing_cuts_back_in_steps`,
 `a_pass_fits_its_episodes_to_the_request_cap`,
+`a_fitted_pass_request_fits_the_cap`,
+`a_long_reply_keeps_every_fact_and_an_older_pass_replays` (an older
+history replays with the old cut), `the_legacy_cut_matches_the_old_bounds`,
 `a_pass_keeps_every_valid_fact`, `an_unset_notes_bound_follows_the_request_cap`,
 `an_unset_bound_follows_the_request_cap` and the decode tests for recorded
 settings.

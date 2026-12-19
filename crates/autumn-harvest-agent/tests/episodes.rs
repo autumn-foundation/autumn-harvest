@@ -23,9 +23,10 @@ use autumn_harvest::failure::IntoActivityErrorString as _;
 use autumn_harvest::llm_budget::LlmBudgetExceeded;
 use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::testing::WorkflowTestEnv;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_agent::consolidate::{
-    CONSOLIDATE_WORKFLOW_NAME, ConsolidateRead, ConsolidationReport, ConsolidationStop,
-    agent_consolidate_info,
+    CONSOLIDATE_WORKFLOW_NAME, ConsolidateFacts, ConsolidateRead, ConsolidationReport,
+    ConsolidationStop, UNBOUNDED_FACTS_PATCH, agent_consolidate_info, legacy_fact_ops,
 };
 use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeSettings, EpisodeStore, InMemoryEpisodeStore,
@@ -1429,4 +1430,125 @@ async fn a_crash_mid_pass_and_a_rerun_write_no_fact_twice() {
     // The text skip of `MemoryOp::Add` hides a lost key, so check the keys.
     // The replay writes the second fact and repeats no key of the first.
     assert_eq!(stores.read().applied.len(), 2, "one key per fact");
+}
+
+/// A reply of 40 facts. The first one has an object of 300 characters.
+fn forty_facts(ids: &[String]) -> String {
+    let facts: Vec<serde_json::Value> = (0..40)
+        .map(|n| {
+            let object = if n == 0 {
+                "o".repeat(300)
+            } else {
+                "tea".to_owned()
+            };
+            json!({"subject": format!("s{n}"), "relation": "likes", "object": object, "episodes": [ids[0]]})
+        })
+        .collect();
+    json!({ "facts": facts }).to_string()
+}
+
+/// The recorded output of the activity `name` in `events`.
+fn output_of(events: &[WorkflowEvent], name: &str) -> serde_json::Value {
+    let id = events
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id,
+                name: activity,
+                ..
+            } if activity == name => Some(*activity_id),
+            _ => None,
+        })
+        .unwrap();
+    events
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output,
+            } if *activity_id == id => Some(output.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Issue #3163: a pass keeps every fact of a long reply, and its history
+/// holds the patch marker. A history from before the patch has no marker
+/// and the old cut in its write input. It replays with the old cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_reply_keeps_every_fact_and_an_older_pass_replays() {
+    let (_dir, db) = fresh_db();
+    let episodes = Arc::new(InMemoryEpisodeStore::default());
+    let memory = Arc::new(InMemoryMemoryStore::new());
+    let model = model(forty_facts);
+    let harness = AgentHarness::new(model.clone())
+        .memory(memory.clone())
+        .episodes(episodes.clone())
+        .agent(profile(Some(EpisodeSettings::default().every(1))));
+    let mut rt = runtime(&db, harness);
+    say(&mut rt, "one").await;
+    assert_eq!(pass_count(&model), 1);
+
+    let reports = pass_reports(&rt);
+    assert_eq!(reports.len(), 1);
+    // The block size is an operator setting, so it may refuse some facts.
+    // The pass itself rejects none.
+    let report = &reports[0];
+    assert_eq!(report.facts_rejected, 0, "{report:?}");
+    assert_eq!(report.facts_written + report.facts_refused, 40);
+    let block = facts(memory.as_ref()).await;
+    assert!(block.entries[0].contains(&"o".repeat(300)));
+
+    let filter = ExecutionFilter::new().workflow_name(CONSOLIDATE_WORKFLOW_NAME);
+    let exec = rt.list_executions(&filter).unwrap().executions[0]
+        .execution_id()
+        .unwrap();
+    let events = rt.load_history(exec).unwrap();
+    let marker = format!("patch:{UNBOUNDED_FACTS_PATCH}");
+    assert!(events.iter().any(|event| {
+        matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if *name == marker)
+    }));
+    let replay = |events: Vec<WorkflowEvent>| async move {
+        WorkflowReplayer::new()
+            .register(vec![agent_consolidate_info()])
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await
+            .status
+    };
+    assert!(matches!(
+        replay(events.clone()).await,
+        ReplayStatus::ReplaySucceeded
+    ));
+
+    // The history that the old code recorded: no marker, and the old cut
+    // in the write input.
+    let read: ConsolidateRead =
+        serde_json::from_value(output_of(&events, "agent_consolidate_read")).unwrap();
+    let answer: ConsolidateFacts =
+        serde_json::from_value(output_of(&events, "agent_consolidate_turn")).unwrap();
+    let (old, _) = legacy_fact_ops(&answer.facts.unwrap(), &read.episodes, &read.facts);
+    assert_eq!(old.len(), 32);
+    let unmarked: Vec<WorkflowEvent> = events
+        .into_iter()
+        .filter(
+            |event| !matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if *name == marker),
+        )
+        .collect();
+    assert!(
+        !matches!(
+            replay(unmarked.clone()).await,
+            ReplayStatus::ReplaySucceeded
+        ),
+        "with no marker, the replay takes the old cut"
+    );
+    let mut older = unmarked;
+    for event in &mut older {
+        if let WorkflowEvent::ActivityScheduled { name, input, .. } = event
+            && name == "agent_consolidate_write"
+        {
+            input["facts"] = serde_json::to_value(&old).unwrap();
+        }
+    }
+    assert!(matches!(replay(older).await, ReplayStatus::ReplaySucceeded));
 }

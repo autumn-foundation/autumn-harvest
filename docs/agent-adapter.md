@@ -2611,9 +2611,13 @@ fn support(
   the whole log, so a kind whose passes fail would grow it without end.
 - **Pass.** The workflow `agent_consolidate` reads the oldest
   unconsolidated episodes that fit the request cap of the profile (issue
-  #3163). The rest wait for the next pass, and a pass always reads at
-  least one. `max_pass_episodes` sets a fixed count on top. Each valid fact
-  is kept, at any count or length. A model that the profile
+  #3163). The model request, with its instructions, fits that cap. The
+  read result and the turn input each fit the activity payload cap. The
+  rest wait for the next pass, and a pass always reads at least one.
+  `max_pass_episodes` sets a fixed count on top. Each valid fact is kept,
+  at any count or length. A pass recorded before issue #3163 keeps 32
+  facts of at most 200 characters a part on replay, through the patch
+  `agent_consolidate_unbounded_facts`. A model that the profile
   mandate forbids disables the pass. It checks the LLM budget and the
   budget of the agent mesh (issue #2272). It then calls the model once, and records one cost ledger call under the pass
   run. Each valid fact becomes one entry of `facts_block`:

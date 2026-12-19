@@ -69,6 +69,22 @@ pub const CONSOLIDATE_WORKFLOW_NAME: &str = "agent_consolidate";
 /// agent id, so `harvest agents erase` finds the pass.
 pub const CONSOLIDATION_ATTR: &str = "agent_consolidation_of";
 
+/// The patch that drops the old fact bounds of a pass (issue #3163).
+///
+/// A pass before the patch kept at most [`LEGACY_MAX_PASS_FACTS`] facts,
+/// and cut each part to [`LEGACY_MAX_FACT_PART_CHARS`] characters. The
+/// facts feed the write input, so a replay must keep the old cut. Only a
+/// reply that the old bounds change asks for the marker.
+pub const UNBOUNDED_FACTS_PATCH: &str = "agent_consolidate_unbounded_facts";
+
+/// The fact count of a pass before [`UNBOUNDED_FACTS_PATCH`]. Only the
+/// replay of an older history applies it.
+pub const LEGACY_MAX_PASS_FACTS: usize = 32;
+
+/// The part length of a fact before [`UNBOUNDED_FACTS_PATCH`], in
+/// characters. Only the replay of an older history applies it.
+pub const LEGACY_MAX_FACT_PART_CHARS: usize = 200;
+
 /// The most bytes of one refusal reason in a report.
 pub const MAX_REFUSAL_BYTES: usize = 256;
 
@@ -663,7 +679,7 @@ pub async fn agent_consolidate(
         };
         return Ok(report);
     };
-    let (facts, rejected) = fact_ops(&proposed, &read.episodes, &read.facts);
+    let (facts, rejected) = pass_fact_ops(ctx, &proposed, &read);
     report.facts_rejected = rejected;
     let dropped = read.dropped;
     let write = pass_write(read, key, facts);
@@ -847,6 +863,68 @@ pub fn fact_ops(
         facts.push(built);
     }
     (facts, rejected)
+}
+
+/// The fact edits of a recorded reply (issue #3163).
+///
+/// A reply inside the old bounds gives the same edits on both paths, so it
+/// asks for no marker. A reply over them asks for
+/// [`UNBOUNDED_FACTS_PATCH`]. A history from before the patch holds no
+/// marker, so its replay keeps the old cut, and the write input matches.
+fn pass_fact_ops(
+    ctx: &WorkflowContext,
+    proposed: &[ProposedFact],
+    read: &ConsolidateRead,
+) -> (Vec<PassFact>, u64) {
+    if !legacy_bounds_apply(proposed) || ctx.patched(UNBOUNDED_FACTS_PATCH) {
+        return fact_ops(proposed, &read.episodes, &read.facts);
+    }
+    legacy_fact_ops(proposed, &read.episodes, &read.facts)
+}
+
+/// Whether the old fact bounds change the edits of `proposed`.
+fn legacy_bounds_apply(proposed: &[ProposedFact]) -> bool {
+    proposed.len() > LEGACY_MAX_PASS_FACTS
+        || proposed.iter().any(|fact| {
+            [&fact.subject, &fact.relation, &fact.object]
+                .iter()
+                .any(|part| clean(part).chars().count() > LEGACY_MAX_FACT_PART_CHARS)
+        })
+}
+
+/// The edits of `proposed` under the old fact bounds.
+///
+/// Each fact past [`LEGACY_MAX_PASS_FACTS`] is rejected. Each part is cut
+/// to [`LEGACY_MAX_FACT_PART_CHARS`] characters. A cut part is clean
+/// already, and [`clean`] keeps clean text as it is. So [`fact_ops`] then
+/// gives the edits of the old code.
+#[must_use]
+pub fn legacy_fact_ops(
+    proposed: &[ProposedFact],
+    episodes: &[Episode],
+    block: &[String],
+) -> (Vec<PassFact>, u64) {
+    let cut = |part: &str| -> String {
+        clean(part)
+            .chars()
+            .take(LEGACY_MAX_FACT_PART_CHARS)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    let kept: Vec<ProposedFact> = proposed
+        .iter()
+        .take(LEGACY_MAX_PASS_FACTS)
+        .map(|fact| ProposedFact {
+            subject: cut(&fact.subject),
+            relation: cut(&fact.relation),
+            object: cut(&fact.object),
+            ..fact.clone()
+        })
+        .collect();
+    let (facts, rejected) = fact_ops(&kept, episodes, block);
+    let over = u64::try_from(proposed.len().saturating_sub(kept.len())).unwrap_or(u64::MAX);
+    (facts, rejected.saturating_add(over))
 }
 
 /// The entry text of an add or a replace, or `None` when a part is empty
@@ -1131,9 +1209,9 @@ pub(crate) async fn read_pass(
     let limit = settings
         .max_pass_episodes
         .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-    let mut episodes = log.pending(limit);
-    let (facts, memory_generation) = if episodes.is_empty() {
-        (Vec::new(), None)
+    let episodes = log.pending(limit);
+    let (blocks, memory_generation) = if episodes.is_empty() {
+        (None, None)
     } else {
         let memory = harness.memory_store()?;
         // The generation goes first. A clear between the two reads then
@@ -1144,18 +1222,19 @@ pub(crate) async fn read_pass(
         let blocks = harness
             .hooked("the memory store", memory.load(&memory_scope))
             .await?;
-        let cap = profile
-            .max_request_bytes
-            .unwrap_or(autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES);
-        let facts = fit_pass(&blocks, &settings.facts_block, cap, &mut episodes);
-        (facts, generation)
+        (Some(blocks), generation)
     };
     let mut read = ConsolidateRead::new(settings, memory_scope, scope, episodes, log.dropped());
-    read.facts = facts;
     read.memory_generation = memory_generation;
     read.generation = log.generation();
     read.model = model;
     read.mesh = profile.mesh;
+    if let Some(blocks) = blocks {
+        let cap = profile
+            .max_request_bytes
+            .unwrap_or(autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES);
+        fit_pass(&blocks, cap, &mut read);
+    }
     Ok(read)
 }
 
@@ -1168,22 +1247,35 @@ pub(crate) async fn read_pass(
 /// always moves on. The readable entries follow the labels of the kept
 /// episodes, so the pass reads them again after each cut.
 ///
-/// The check measures the entries and the episodes of the turn input. The
-/// engine refuses an activity input over its cap, and the model request
-/// holds the same text.
-fn fit_pass(
-    blocks: &[MemoryBlock],
-    label: &str,
-    cap: u64,
-    episodes: &mut Vec<Episode>,
-) -> Vec<String> {
+/// The check measures each payload of the pass. See [`pass_fits`].
+fn fit_pass(blocks: &[MemoryBlock], cap: u64, read: &mut ConsolidateRead) {
     loop {
-        let facts = readable_facts(blocks, label, &pass_labels(episodes));
-        if episodes.len() <= 1 || !crate::bounds::exceeds_bytes(&(&facts, &*episodes), cap) {
-            return facts;
+        read.facts = readable_facts(
+            blocks,
+            &read.settings.facts_block,
+            &pass_labels(&read.episodes),
+        );
+        if read.episodes.len() <= 1 || pass_fits(read, cap) {
+            return;
         }
-        episodes.pop();
+        read.episodes.pop();
     }
+}
+
+/// Whether each payload of the pass of `read` fits.
+///
+/// The engine refuses an activity payload over its cap. The read is the
+/// result of the read activity, and the turn is the input of the model
+/// turn. Both carry metadata beside the episodes, so each is measured
+/// whole. The model request adds the instructions, the markup and the
+/// escapes, so its messages are measured against the request cap `cap`.
+fn pass_fits(read: &ConsolidateRead, cap: u64) -> bool {
+    let payload = autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES;
+    let turn = ConsolidateTurn::of(read);
+    let request = pass_request_with_block(&turn.facts, &turn.episodes, turn.max_output_tokens);
+    !crate::bounds::exceeds_bytes(read, payload)
+        && !crate::bounds::exceeds_bytes(&turn, payload)
+        && !crate::bounds::exceeds_bytes(&request.messages, cap)
 }
 
 /// The entries of the block `label` that a pass may read (ADR 0020).
@@ -1631,21 +1723,97 @@ mod tests {
             ..episode(id, &[])
         };
         let all: Vec<Episode> = (0..10).map(|n| long(&format!("e{n}"))).collect();
+        let read_of = |episodes: Vec<Episode>| {
+            ConsolidateRead::new(
+                EpisodeSettings::default().facts_block("memory"),
+                MemoryScope::new("agent:desk/d1"),
+                MemoryScope::new("agent:desk/d1:episodes"),
+                episodes,
+                0,
+            )
+        };
 
-        let mut episodes = all.clone();
-        let facts = fit_pass(&blocks, "memory", 0, &mut episodes);
-        assert_eq!(episodes.len(), 10, "a zero cap is no cap");
-        assert_eq!(facts, ["ada likes tea"]);
+        let mut read = read_of(all.clone());
+        fit_pass(&blocks, 0, &mut read);
+        assert_eq!(read.episodes.len(), 10, "a zero cap is no cap");
+        assert_eq!(read.facts, ["ada likes tea"]);
 
-        let mut episodes = all.clone();
-        fit_pass(&blocks, "memory", 4_000, &mut episodes);
-        assert_eq!(episodes.len(), 3, "the oldest that fit");
-        assert_eq!(episodes[0].id, "e0");
-        assert!(!crate::bounds::exceeds_bytes(&(&facts, &episodes), 4_000));
+        let mut read = read_of(all.clone());
+        fit_pass(&blocks, 4_000, &mut read);
+        assert_eq!(read.episodes.len(), 2, "the oldest that fit");
+        assert_eq!(read.episodes[0].id, "e0");
+        assert!(pass_fits(&read, 4_000));
+        let mut more = read.clone();
+        more.episodes.push(all[2].clone());
+        assert!(!pass_fits(&more, 4_000), "one more episode is over the cap");
 
-        let mut episodes = all;
-        fit_pass(&blocks, "memory", 10, &mut episodes);
-        assert_eq!(episodes.len(), 1, "one episode always goes");
+        let mut read = read_of(all);
+        fit_pass(&blocks, 10, &mut read);
+        assert_eq!(read.episodes.len(), 1, "one episode always goes");
+    }
+
+    /// Issue #3163: the request of a fitted pass fits the cap whole, with
+    /// its instructions and markup.
+    #[test]
+    fn a_fitted_pass_request_fits_the_cap() {
+        let blocks = [MemoryBlock::new("memory", "facts", 100_000)];
+        let episodes: Vec<Episode> = (0..40)
+            .map(|n| Episode {
+                text: "<&>".repeat(300),
+                ..episode(&format!("e{n}"), &[])
+            })
+            .collect();
+        let mut read = ConsolidateRead::new(
+            EpisodeSettings::default().facts_block("memory"),
+            MemoryScope::new("agent:desk/d1"),
+            MemoryScope::new("agent:desk/d1:episodes"),
+            episodes,
+            0,
+        );
+        let cap = 20_000;
+        fit_pass(&blocks, cap, &mut read);
+        let request = pass_request_with_block(&read.facts, &read.episodes, None);
+        assert!(read.episodes.len() > 1);
+        assert!(!crate::bounds::exceeds_bytes(&request.messages, cap));
+    }
+
+    /// Issue #3163: the replay of an older pass keeps the old fact cut.
+    /// Fact 33 is rejected, and a long part is cut to 200 characters.
+    #[test]
+    fn the_legacy_cut_matches_the_old_bounds() {
+        let episodes = [episode("e1", &[])];
+        let mut proposed: Vec<ProposedFact> =
+            (0..33).map(|n| fact(&format!("s{n}"), &["e1"])).collect();
+        proposed[0].object = format!("  {}  ", "o".repeat(300));
+        assert!(legacy_bounds_apply(&proposed));
+
+        let (old, rejected) = legacy_fact_ops(&proposed, &episodes, &[]);
+        assert_eq!(old.len(), 32);
+        assert_eq!(rejected, 1);
+        assert_eq!(
+            old[0].entry,
+            format!("s0 likes {} [episodes: e1]", "o".repeat(200))
+        );
+
+        let (new, rejected) = fact_ops(&proposed, &episodes, &[]);
+        assert_eq!(new.len(), 33);
+        assert_eq!(rejected, 0);
+        assert!(new[0].entry.contains(&"o".repeat(300)));
+    }
+
+    /// Issue #3163: a reply inside the old bounds asks for no marker, and
+    /// both cuts give the same edits.
+    #[test]
+    fn a_reply_inside_the_old_bounds_is_the_same_on_both_paths() {
+        let episodes = [episode("e1", &[])];
+        let mut proposed: Vec<ProposedFact> =
+            (0..32).map(|n| fact(&format!("s{n}"), &["e1"])).collect();
+        proposed[0].object = format!(" [{}] ", "o".repeat(198));
+        assert!(!legacy_bounds_apply(&proposed));
+        assert_eq!(
+            legacy_fact_ops(&proposed, &episodes, &[]),
+            fact_ops(&proposed, &episodes, &[])
+        );
     }
 
     fn fact(subject: &str, ids: &[&str]) -> ProposedFact {
