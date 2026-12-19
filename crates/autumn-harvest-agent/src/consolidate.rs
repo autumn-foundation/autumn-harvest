@@ -69,13 +69,6 @@ pub const CONSOLIDATE_WORKFLOW_NAME: &str = "agent_consolidate";
 /// agent id, so `harvest agents erase` finds the pass.
 pub const CONSOLIDATION_ATTR: &str = "agent_consolidation_of";
 
-/// The most facts of one pass. The rest are rejected.
-pub const MAX_PASS_FACTS: usize = 32;
-
-/// The most characters of the subject, the relation or the object of one
-/// fact.
-pub const MAX_FACT_PART_CHARS: usize = 200;
-
 /// The most bytes of one refusal reason in a report.
 pub const MAX_REFUSAL_BYTES: usize = 256;
 
@@ -774,9 +767,9 @@ pub fn fact_id(index: usize) -> String {
 /// number of rejected facts (ADR 0020).
 ///
 /// `block` holds the entries that the pass read, in the order of the
-/// request. Each fact needs a known verb. Past [`MAX_PASS_FACTS`] facts,
-/// each fact is rejected. An unknown episode id drops. Each part is one
-/// line of at most [`MAX_FACT_PART_CHARS`] characters.
+/// request. Each fact needs a known verb. An unknown episode id drops. Each
+/// part is one line. No count or length is fixed (issue #3163). The output
+/// cap of the pass bounds what the model writes.
 ///
 /// - An add needs a subject, a relation, an object and at least one id of
 ///   `episodes`. A second equal add is skipped, and it counts as neither
@@ -800,7 +793,7 @@ pub fn fact_ops(
     let mut facts: Vec<PassFact> = Vec::new();
     let mut targets: BTreeSet<&str> = BTreeSet::new();
     let mut rejected = 0_u64;
-    for (index, fact) in proposed.iter().enumerate() {
+    for fact in proposed {
         let mut sources: Vec<&str> = Vec::new();
         for id in &fact.episodes {
             if known.contains(id.as_str()) && !sources.contains(&id.as_str()) {
@@ -813,10 +806,6 @@ pub fn fact_ops(
             .map(str::trim)
             .and_then(|id| (0..block.len()).find(|&n| fact_id(n) == id))
             .and_then(|n| block.get(n));
-        if index >= MAX_PASS_FACTS {
-            rejected = rejected.saturating_add(1);
-            continue;
-        }
         let built = match fact.verb {
             FactVerb::Add => {
                 entry_text(fact, &sources).map(|entry| PassFact::add(entry, owned(&sources)))
@@ -882,7 +871,7 @@ fn owned(sources: &[&str]) -> Vec<String> {
     sources.iter().map(|id| (*id).to_owned()).collect()
 }
 
-/// One trimmed line of at most [`MAX_FACT_PART_CHARS`] characters.
+/// One trimmed line.
 ///
 /// A part has no `[` or `]`, so it cannot forge the source list. Each
 /// control, line separator and bidi control becomes a space, so a part
@@ -897,12 +886,7 @@ fn clean(part: &str) -> String {
             c => c,
         })
         .collect();
-    line.trim()
-        .chars()
-        .take(MAX_FACT_PART_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    line.trim().to_owned()
 }
 
 /// A line separator, a bidi control or a zero-width character.
@@ -1144,8 +1128,10 @@ pub(crate) async fn read_pass(
     let log = harness
         .hooked("the episode store", store.load(&scope))
         .await?;
-    let limit = usize::try_from(settings.max_pass_episodes).unwrap_or(usize::MAX);
-    let episodes = log.pending(limit);
+    let limit = settings
+        .max_pass_episodes
+        .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let mut episodes = log.pending(limit);
     let (facts, memory_generation) = if episodes.is_empty() {
         (Vec::new(), None)
     } else {
@@ -1158,7 +1144,10 @@ pub(crate) async fn read_pass(
         let blocks = harness
             .hooked("the memory store", memory.load(&memory_scope))
             .await?;
-        let facts = readable_facts(&blocks, &settings.facts_block, &pass_labels(&episodes));
+        let cap = profile
+            .max_request_bytes
+            .unwrap_or(autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES);
+        let facts = fit_pass(&blocks, &settings.facts_block, cap, &mut episodes);
         (facts, generation)
     };
     let mut read = ConsolidateRead::new(settings, memory_scope, scope, episodes, log.dropped());
@@ -1168,6 +1157,33 @@ pub(crate) async fn read_pass(
     read.model = model;
     read.mesh = profile.mesh;
     Ok(read)
+}
+
+/// Fit the episodes of one pass to the request cap `cap`, and return the
+/// block entries that the pass reads (issue #3163).
+///
+/// The pass reads its episodes oldest first. While its request is over the
+/// cap, the newest episode waits for the next pass. So the cut is gradual,
+/// and no episode is lost. The pass keeps at least one episode, so the log
+/// always moves on. The readable entries follow the labels of the kept
+/// episodes, so the pass reads them again after each cut.
+///
+/// The check measures the entries and the episodes of the turn input. The
+/// engine refuses an activity input over its cap, and the model request
+/// holds the same text.
+fn fit_pass(
+    blocks: &[MemoryBlock],
+    label: &str,
+    cap: u64,
+    episodes: &mut Vec<Episode>,
+) -> Vec<String> {
+    loop {
+        let facts = readable_facts(blocks, label, &pass_labels(episodes));
+        if episodes.len() <= 1 || !crate::bounds::exceeds_bytes(&(&facts, &*episodes), cap) {
+            return facts;
+        }
+        episodes.pop();
+    }
 }
 
 /// The entries of the block `label` that a pass may read (ADR 0020).
@@ -1603,6 +1619,35 @@ mod tests {
         }
     }
 
+    /// Issue #3163: a pass reads the oldest episodes that fit its request
+    /// cap. The rest wait for the next pass, and one episode always goes.
+    #[test]
+    fn a_pass_fits_its_episodes_to_the_request_cap() {
+        let mut block = MemoryBlock::new("memory", "facts", 100_000);
+        block.entries.push("ada likes tea".to_owned());
+        let blocks = [block];
+        let long = |id: &str| Episode {
+            text: "t".repeat(1_000),
+            ..episode(id, &[])
+        };
+        let all: Vec<Episode> = (0..10).map(|n| long(&format!("e{n}"))).collect();
+
+        let mut episodes = all.clone();
+        let facts = fit_pass(&blocks, "memory", 0, &mut episodes);
+        assert_eq!(episodes.len(), 10, "a zero cap is no cap");
+        assert_eq!(facts, ["ada likes tea"]);
+
+        let mut episodes = all.clone();
+        fit_pass(&blocks, "memory", 4_000, &mut episodes);
+        assert_eq!(episodes.len(), 3, "the oldest that fit");
+        assert_eq!(episodes[0].id, "e0");
+        assert!(!crate::bounds::exceeds_bytes(&(&facts, &episodes), 4_000));
+
+        let mut episodes = all;
+        fit_pass(&blocks, "memory", 10, &mut episodes);
+        assert_eq!(episodes.len(), 1, "one episode always goes");
+    }
+
     fn fact(subject: &str, ids: &[&str]) -> ProposedFact {
         ProposedFact {
             subject: subject.to_owned(),
@@ -1643,15 +1688,17 @@ mod tests {
         );
     }
 
+    /// Issue #3163: a pass keeps every valid fact, at any count or length.
     #[test]
-    fn facts_past_the_cap_are_rejected() {
+    fn a_pass_keeps_every_valid_fact() {
         let episodes = [episode("e1", &[])];
-        let many: Vec<ProposedFact> = (0..MAX_PASS_FACTS + 2)
-            .map(|n| fact(&format!("s{n}"), &["e1"]))
-            .collect();
+        let mut many: Vec<ProposedFact> =
+            (0..100).map(|n| fact(&format!("s{n}"), &["e1"])).collect();
+        many[0].object = "t".repeat(1_000);
         let (entries, rejected) = fact_entries(&many, &episodes);
-        assert_eq!(entries.len(), MAX_PASS_FACTS);
-        assert_eq!(rejected, 2);
+        assert_eq!(entries.len(), 100);
+        assert_eq!(rejected, 0);
+        assert!(entries[0].entry.contains(&"t".repeat(1_000)));
     }
 
     fn verb(verb: FactVerb, fact: Option<&str>, subject: &str, ids: &[&str]) -> ProposedFact {

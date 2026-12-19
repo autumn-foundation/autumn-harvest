@@ -55,9 +55,6 @@ use crate::refine::policy::{
 /// The most characters in an operator id.
 pub const MAX_AUTHOR_LEN: usize = 256;
 
-/// The most bytes in the JSON of one stored overlay.
-pub const MAX_OVERLAY_BYTES: usize = 64 * 1024;
-
 /// The clock of a store (issue #2394). An auto adoption counts its daily
 /// cap in the UTC day of this clock, and logs its move at this time.
 ///
@@ -517,14 +514,6 @@ pub enum OverlayStoreError {
         /// The last revision at the time of the refusal.
         actual: Option<u64>,
     },
-    /// The JSON of the overlay is above [`MAX_OVERLAY_BYTES`].
-    #[error("the overlay has {bytes} bytes, above the limit of {limit}")]
-    TooLarge {
-        /// The size of the JSON.
-        bytes: usize,
-        /// The limit.
-        limit: usize,
-    },
     /// The version counter of the kind is full.
     #[error("the overlay version counter is full")]
     Full,
@@ -652,8 +641,7 @@ pub trait ProfileOverlayStore: Send + Sync + std::fmt::Debug {
     /// # Errors
     ///
     /// The errors of [`OverlayValidator::validate`],
-    /// [`OverlayStoreError::InvalidProvenance`],
-    /// [`OverlayStoreError::TooLarge`], [`OverlayStoreError::Full`] and
+    /// [`OverlayStoreError::InvalidProvenance`], [`OverlayStoreError::Full`] and
     /// [`OverlayStoreError::Backend`].
     fn put<'a>(
         &'a self,
@@ -1027,14 +1015,7 @@ fn encode_valid(
     policy: &RefinePolicy,
 ) -> Result<Vec<u8>, OverlayStoreError> {
     validator.validate(kind, overlay, policy)?;
-    let bytes = serde_json::to_vec(overlay).map_err(backend)?;
-    if bytes.len() > MAX_OVERLAY_BYTES {
-        return Err(OverlayStoreError::TooLarge {
-            bytes: bytes.len(),
-            limit: MAX_OVERLAY_BYTES,
-        });
-    }
-    Ok(bytes)
+    serde_json::to_vec(overlay).map_err(backend)
 }
 
 /// The version of a stored row, or [`OverlayStoreError::Full`] when the
@@ -2410,27 +2391,34 @@ mod tests {
         assert_eq!(Provenance::operator("ops@exämple").check(), Ok(()));
     }
 
+    /// Issue #3163: a skill set of 77,752 bytes failed every put under the
+    /// old 64 KiB cap. A store now takes it, and a later read returns it.
     #[tokio::test]
-    async fn a_large_overlay_is_refused() {
+    async fn a_large_skill_overlay_is_stored() {
         let store = InMemoryOverlayStore::new(Arc::new(harness()));
+        let skills = (0..10)
+            .map(|n| {
+                let text = crate::skill::SkillText::new(
+                    format!("Use for task {n}."),
+                    "x".repeat(8 * 1024),
+                );
+                (format!("skill-{n}"), text)
+            })
+            .collect();
         let big = ProfileOverlay {
-            system: Some("x".repeat(MAX_OVERLAY_BYTES)),
+            skills,
             ..ProfileOverlay::default()
         };
-        let err = store
+        let bytes = serde_json::to_vec(&big).expect("encode").len();
+        assert!(bytes > 77_752, "the fixture has {bytes} bytes");
+        let version = store
             .put("support", &big, Provenance::operator("ops"))
-            .await;
-        assert!(
-            matches!(
-                err,
-                Err(OverlayStoreError::TooLarge {
-                    limit: MAX_OVERLAY_BYTES,
-                    ..
-                })
-            ),
-            "{err:?}"
-        );
-        assert_eq!(store.list("support").await.expect("list"), []);
+            .await
+            .expect("a large overlay is stored");
+        let listed = store.list("support").await.expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].version(), version);
+        assert_eq!(listed[0].overlay(), &big);
     }
 
     #[test]

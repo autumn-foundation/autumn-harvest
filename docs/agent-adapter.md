@@ -1378,8 +1378,11 @@ a fixed user message that the app controls, which tells the model to act on
 that call.
 
 - The workflow refuses a second follow-up in one segment.
-- The prompt is at most 2 000 characters. The count includes white space,
-  because the transcript keeps the prompt as the model wrote it.
+- The prompt is at most a quarter of the request cap, in bytes (issue
+  #3163). `Followups::max_prompt_chars(n)` sets a fixed bound in
+  characters instead. A task recorded before issue #3163 keeps its bound
+  of 2 000 characters on replay. The count includes white space, because
+  the transcript keeps the prompt as the model wrote it.
 - The delay is at most the `max_delay` of `Followups::new`. The shortest
   delay is one minute. A durable agent counts the delay from the end of the
   segment, so a long segment never books a follow-up that is already due.
@@ -1512,8 +1515,11 @@ let task = AgentTask::new("audit the ledger")
 - The model gets the `save_progress` tool. Its `notes` argument replaces
   the notes of the run. The workflow handles the call, so no activity runs.
   Replay reads the call from the recorded model turn.
-- Notes over `max_notes_bytes` get an error result. The earlier notes stay.
-  The default bound is 8 192 bytes.
+- Notes over their bound get an error result. The earlier notes stay.
+  `max_notes_bytes` sets the bound. With no setting, the notes take half
+  the room that `reset_at_percent` leaves under the request cap (issue
+  #3163). At 80 % of a 2 MiB cap, that is about 200 KiB. A threshold of 100
+  counts as 99 for this bound. A zero cap sets no bound.
 - Before each request, the loop measures it against the request cap of
   [Payload caps](#payload-caps-issue-2040). When the request reaches
   `reset_at_percent` of the cap and a reset is left, a reset is due. 0 counts
@@ -1527,8 +1533,8 @@ let task = AgentTask::new("audit the ledger")
 - The reset runs before the next request. It also runs when the save turn
   answers in text, or when its round does not fit the cap. The reply to the
   notice is no answer. A failed save keeps the earlier notes.
-- The save turn needs room under the cap for the notice and
-  `max_notes_bytes`. Without that room, the reset runs at once.
+- The save turn needs room under the cap for the notice and the notes
+  bound. Without that room, the reset runs at once.
 - The new window is the system prompt and `AgentTask::input`. In a segment
   that a follow-up woke, the booking that woke it and the wake message
   follow. A booking of the segment itself follows them. Then the notes and
@@ -2592,16 +2598,22 @@ fn support(
 
 - **Episode.** At the end of an op, the activity `agent_episode_append`
   appends one episode to the scope `agent:<id>:episodes`. It holds the run
-  id, the answer cut to `max_text_bytes`, the stop, the recorded time and
+  id, the answer, the stop, the recorded time and
   the flow labels of the agent. The key is `episode:<run id>`, so a retry
-  or a crash appends once.
+  or a crash appends once. `max_text_bytes` cuts the answer. By default
+  the episode keeps it whole (issue #3163).
 - **Which ops.** Only a segment that keeps its transcript and may write
   memory appends, as for progress notes. A silent tick, a failed op and a
   read-only op append nothing.
-- **Bound.** The log keeps `max_episodes`. The oldest goes first. The next
-  pass reports each unconsolidated episode that an eviction dropped.
-- **Pass.** The workflow `agent_consolidate` reads at most
-  `max_pass_episodes` unconsolidated episodes. A model that the profile
+- **Bound.** The log keeps `max_episodes`, 200 by default. The oldest goes
+  first. The next pass reports each unconsolidated episode that an
+  eviction dropped. This bound is a storage guard. Each op loads and saves
+  the whole log, so a kind whose passes fail would grow it without end.
+- **Pass.** The workflow `agent_consolidate` reads the oldest
+  unconsolidated episodes that fit the request cap of the profile (issue
+  #3163). The rest wait for the next pass, and a pass always reads at
+  least one. `max_pass_episodes` sets a fixed count on top. Each valid fact
+  is kept, at any count or length. A model that the profile
   mandate forbids disables the pass. It checks the LLM budget and the
   budget of the agent mesh (issue #2272). It then calls the model once, and records one cost ledger call under the pass
   run. Each valid fact becomes one entry of `facts_block`:
@@ -2628,7 +2640,7 @@ fn support(
   0 sets no cap. With no cap, the provider default applies: Anthropic
   needs a wire value and gets its adapter default of 16000, and an
   OpenAI-compatible server may use a small one. A cap that cuts a reply
-  makes it unparsable, so size a cap to `max_pass_episodes`. A reply with
+  makes it unparsable, so size a cap to the episodes of a pass. A reply with
   no cap can also pass the run token budget by one reply.
 - **Labels.** A fact takes the labels of every episode of its pass. A
   memory store that cannot keep labels refuses a labelled fact, and the
@@ -3102,11 +3114,15 @@ let profile = AgentProfile::new("support")
   like any tool result.
 - A run with no skills offers no `load_skill` tool. A call to it is an
   unknown tool. The harness never shows an app tool with that name.
-- A skill name follows the agent name rules. A summary is one line of at
-  most `MAX_SKILL_SUMMARY_CHARS` characters, with no control character. A
-  body has at most `MAX_SKILL_BODY_BYTES`, and a map holds at most
-  `MAX_SKILLS`. Each segment checks the skills first, so a bad skill fails
-  the run or the op before any model call.
+- A skill name follows the agent name rules. A summary is one line with no
+  control character. Each segment checks the skills first, so a bad skill
+  fails the run or the op before any model call.
+- No count, summary length or body size is fixed (issue #3163). The list
+  takes at most a quarter of the request cap. Over that budget it cuts
+  back in steps: later skills show their name only, then the rest are left
+  out. A last line counts what the list left out. A `load_skill` call cuts
+  the body to its room in the request. An overlay store keeps any size of
+  overlay. The engine payload caps bound what one run records.
 - The mandate tool allowlist does not need to name `load_skill`.
 - `eval::evaluate` treats a `load_skill` call as any tool call. A recorded
   call takes its recorded body. A new call gets the stub and counts in

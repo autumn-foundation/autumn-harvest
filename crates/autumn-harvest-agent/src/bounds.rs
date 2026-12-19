@@ -25,6 +25,27 @@ pub fn json_len<T: Serialize + ?Sized>(value: &T) -> u64 {
     serde_json::to_vec(value).map_or(0, |json| json.len() as u64)
 }
 
+/// The divisor of the request cap that gives one growable part of the
+/// prompt its default bound (issue #3163).
+///
+/// The skill list, the progress notes and a follow-up prompt each grow with
+/// what an operator or the model writes. Each one shares the request with
+/// the task, the transcript and the tool results. A quarter of the cap
+/// leaves those the rest. The bound follows the cap, so a worker with a
+/// larger cap gets larger parts.
+pub const PROMPT_PART_DIVISOR: u64 = 4;
+
+/// The default bound of one growable part of the prompt under `cap`, in
+/// bytes. A `cap` of zero is no cap, so the part has no bound either.
+#[must_use]
+pub const fn prompt_part_budget(cap: u64) -> Option<u64> {
+    if cap == 0 {
+        None
+    } else {
+        Some(cap / PROMPT_PART_DIVISOR)
+    }
+}
+
 /// Is `value` larger than `cap` bytes once serialised?
 ///
 /// A `cap` of zero is no cap, as it is in the engine.

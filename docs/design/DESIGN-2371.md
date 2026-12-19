@@ -78,8 +78,9 @@ harvest_agent_overlay_heads kind PK, latest, active -> harvest_agent_overlays (k
   so no version number comes back. The foreign key stops the delete of an
   active version. On SQLite, a trigger does the same, also on a connection
   with no `foreign_keys` pragma.
-- `put` refuses an overlay whose JSON is above `MAX_OVERLAY_BYTES`
-  (64 KiB), and an operator id with padded or invisible text.
+- `put` refuses an operator id with padded or invisible text. Issue #3163
+  removed the 64 KiB `MAX_OVERLAY_BYTES` cap. It rejected a whole skill set
+  for one byte over, and it bounded storage, not a prompt.
 - The raw log functions do not validate, so they are `doc(hidden)`.
 
 ## Brainstorm
@@ -111,7 +112,7 @@ How can the store break its promise? Each attack has a guard.
 | Store bytes that a later decode reads differently. | `get` returns the stored bytes, and decodes them with `deny_unknown_fields`. |
 | Write with no author. | `Provenance` refuses an empty or long id. The table checks too. |
 | Write an author that looks like another one. | `Provenance` refuses padded text and invisible characters. |
-| Fill the table with one huge overlay per refine round. | `put` refuses JSON above `MAX_OVERLAY_BYTES`. |
+| Fill the table with one huge overlay per refine round. | A refine round writes what the model proposes, so its output cap and the engine payload caps bound each version. Issue #3163 removed the fixed 64 KiB cap. |
 | Delete a head row, so a version number comes back with other bytes. | A trigger refuses the delete on both backends. |
 | A version counter overflows. | `next_overlay_version` returns `None`, and `put` returns `Full`. |
 

@@ -14,8 +14,6 @@ use thiserror::Error;
 use super::AgentProfile;
 use crate::harness::{AgentHarness, DEFAULT_MODEL, truncate};
 use crate::mesh::MAX_NAME_LEN;
-#[cfg(test)]
-use crate::skill::MAX_SKILL_SUMMARY_CHARS;
 use crate::skill::{SkillText, first_invalid};
 use crate::transcript::hex;
 
@@ -976,7 +974,6 @@ mod tests {
     fn an_invalid_skill_is_refused() {
         let profile = rich_profile();
         let ceilings = Ceilings::from_profile(&profile);
-        let long = "x".repeat(MAX_SKILL_SUMMARY_CHARS + 1);
         for (name, summary, reason) in [
             (
                 "Bad Name",
@@ -991,7 +988,6 @@ mod tests {
             ("triage", "", "the summary is empty"),
             ("triage", "  ", "the summary is empty"),
             ("triage", "two\nlines", "the summary has a line break"),
-            ("triage", long.as_str(), "the summary is too long"),
         ] {
             let err = apply(
                 &profile,
@@ -1008,15 +1004,16 @@ mod tests {
                 "{name:?} {summary:?}"
             );
         }
-        let at_cap = "x".repeat(MAX_SKILL_SUMMARY_CHARS);
+        // Issue #3163: a summary has no fixed length.
+        let long = "x".repeat(10_000);
         let out = apply(
             &profile,
-            &with_skill("triage", &at_cap),
+            &with_skill("triage", &long),
             &ceilings,
             &registry(&[]),
         )
-        .expect("a summary at the cap applies");
-        assert_eq!(out.skills["triage"].summary, at_cap);
+        .expect("a long summary applies");
+        assert_eq!(out.skills["triage"].summary, long);
     }
 
     #[test]
@@ -1086,7 +1083,7 @@ mod tests {
             1 => Just(String::new()),
             1 => Just("two\nlines".to_owned()),
             1 => Just("a\u{2028}b\tc".to_owned()),
-            1 => Just("x".repeat(MAX_SKILL_SUMMARY_CHARS + 1)),
+            1 => Just("x".repeat(1_000)),
         ];
         (summary, "[a-z\n ]{0,24}").prop_map(|(summary, body)| SkillText::new(summary, body))
     }
@@ -1291,8 +1288,8 @@ mod tests {
         }
         let mut skills = profile.skills.clone();
         skills.extend(overlay.skills.clone());
-        for (index, (skill, text)) in skills.iter().enumerate() {
-            let reason = skill_reason(index, skill, text);
+        for (skill, text) in &skills {
+            let reason = skill_reason(skill, text);
             if let Some(reason) = reason {
                 return Err(OverlayError::InvalidSkill {
                     skill: skill.clone(),
@@ -1323,7 +1320,7 @@ mod tests {
     }
 
     /// Why the skill at `index` breaks a rule of `docs/design/DESIGN-2373.md`.
-    fn skill_reason(index: usize, skill: &str, text: &SkillText) -> Option<&'static str> {
+    fn skill_reason(skill: &str, text: &SkillText) -> Option<&'static str> {
         let name_ok = !skill.is_empty()
             && skill.len() <= 64
             && skill
@@ -1337,9 +1334,7 @@ mod tests {
                 || c == '\u{200e}'
                 || c == '\u{200f}'
         };
-        if index >= 32 {
-            Some("there are more than 32 skills")
-        } else if !name_ok {
+        if !name_ok {
             Some("the name must hold 1 to 64 of a-z, 0-9, _ and -")
         } else if text.summary.trim().is_empty() {
             Some("the summary is empty")
@@ -1347,10 +1342,6 @@ mod tests {
             Some("the summary has a line break")
         } else if text.summary.chars().any(odd) {
             Some("the summary has a control or format character")
-        } else if text.summary.chars().count() > MAX_SKILL_SUMMARY_CHARS {
-            Some("the summary is too long")
-        } else if text.body.len() > 32 * 1024 {
-            Some("the body is too long")
         } else {
             None
         }

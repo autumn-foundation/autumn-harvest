@@ -52,6 +52,11 @@ use crate::tool::{Tool, ToolContext, ToolEffect};
 ///
 /// The description is untrusted text that goes into each prompt of the run.
 /// So the adapter cuts it, on a char boundary.
+///
+/// It is a guard against untrusted input, not a prompt budget (issue
+/// #3163). Without it, a hostile or careless server can fill each request
+/// of the run with its own text, and push out the task and the transcript.
+/// An operator writes no such text, so no operator text meets this bound.
 pub const MAX_DESCRIPTION: usize = 4096;
 
 /// The most bytes of the canonical input schema of a server that the model
@@ -60,6 +65,9 @@ pub const MAX_DESCRIPTION: usize = 4096;
 /// A schema holds free text too: descriptions, titles, enum strings and
 /// definitions. It goes into each prompt of the run, as the description
 /// does. So a longer schema falls back to an open object.
+///
+/// It is a guard against untrusted input, for the reason of
+/// [`MAX_DESCRIPTION`] (issue #3163).
 pub const MAX_INPUT_SCHEMA: usize = 16 * 1024;
 
 /// The most bytes of the error text of an `isError` result.

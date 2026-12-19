@@ -38,9 +38,9 @@ Both parts are text, so an overlay can carry them.
 - `apply` refuses a skill with `OverlayError::InvalidSkill` when a rule
   fails. The name must be a valid name. The summary must be one line, not
   empty and not too long. It must hold no control or format character.
-- A body has at most `MAX_SKILL_BODY_BYTES`. A map has at most
-  `MAX_SKILLS` skills. So the bodies of a recorded profile or task stay
-  under 1 MiB.
+- Issue #3163 removed the caps on the body, the summary and the count.
+  The engine payload caps bound a recorded profile or task. The listing
+  fits a quarter of the request cap and cuts back in steps.
 - Each segment checks the skills of its task before it builds the system
   prompt. A durable agent runs its segments outside `drive`, so the check
   sits in the shared prompt builder. A bad skill fails the run or the op
@@ -99,7 +99,7 @@ guard.
 | Guidance for a tool that the harness does not have. | `apply` refuses it with `UnknownTool`. |
 | Guidance that claims a tool is safe, to change its effect. | Guidance changes only the description. The policy reads `effect()`. |
 | Guidance for `delegate` or `memory`. | An app tool with the name of a built-in is not a registered tool. |
-| A body in the summary, to grow every prompt. | A summary is one line of at most 200 characters, and a map holds at most 32 skills. |
+| A body in the summary, to grow every prompt. | A summary is one line. The listing fits a quarter of the request cap, and cuts back in steps over it (issue #3163). |
 | A summary with a line separator, an escape or a direction mark. | A summary holds no control or format character. |
 | A skill name with a line break or a heading. | A name has only `a-z`, `0-9`, `_` and `-`. |
 | A huge body, to fill the recorded profile or task. | A body has at most 32 KiB. |

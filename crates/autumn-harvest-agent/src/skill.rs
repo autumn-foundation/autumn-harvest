@@ -28,17 +28,6 @@ pub const LOAD_SKILL_TOOL: &str = "load_skill";
 /// The heading of the skill list in the system prompt.
 pub const SKILLS_HEADING: &str = "## Skills";
 
-/// The most characters in the summary of one skill.
-pub const MAX_SKILL_SUMMARY_CHARS: usize = 200;
-
-/// The most skills of one profile or task. With
-/// [`MAX_SKILL_SUMMARY_CHARS`], it bounds the skill list in the prompt.
-pub const MAX_SKILLS: usize = 32;
-
-/// The most bytes in the body of one skill. With [`MAX_SKILLS`], it keeps
-/// the bodies of a recorded profile or task to 1 MiB.
-pub const MAX_SKILL_BODY_BYTES: usize = 32 * 1024;
-
 /// The text of one skill.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,10 +53,12 @@ impl SkillText {
 /// Why the skill `name` with `text` is not valid, or `Ok`.
 ///
 /// A name follows [`valid_name`]. It joins the system prompt, so it carries
-/// no other text. A summary is one line of 1 to
-/// [`MAX_SKILL_SUMMARY_CHARS`] characters, with no control or format
-/// character. So the listing stays small, and a body cannot hide in it. A
-/// body has at most [`MAX_SKILL_BODY_BYTES`] bytes.
+/// no other text. A summary is one line with no control or format
+/// character, so it cannot hide text from a person who reads the prompt.
+///
+/// No count, summary length or body size is checked (issue #3163). The
+/// listing fits the request cap when the prompt is built, and a
+/// `load_skill` call cuts a body to its room in the request.
 ///
 /// # Errors
 ///
@@ -81,10 +72,6 @@ pub fn check(name: &str, text: &SkillText) -> Result<(), &'static str> {
         Err("the summary has a line break")
     } else if text.summary.chars().any(hidden) {
         Err("the summary has a control or format character")
-    } else if text.summary.chars().count() > MAX_SKILL_SUMMARY_CHARS {
-        Err("the summary is too long")
-    } else if text.body.len() > MAX_SKILL_BODY_BYTES {
-        Err("the body is too long")
     } else {
         Ok(())
     }
@@ -100,32 +87,64 @@ const fn hidden(c: char) -> bool {
         )
 }
 
-/// The first skill of `skills` that is not valid, with the reason. A skill
-/// past [`MAX_SKILLS`] is not valid.
+/// The first skill of `skills` that is not valid, with the reason.
 pub(crate) fn first_invalid(
     skills: &BTreeMap<String, SkillText>,
 ) -> Option<(&String, &'static str)> {
-    skills.iter().enumerate().find_map(|(index, (name, text))| {
-        if index >= MAX_SKILLS {
-            return Some((name, "there are more than 32 skills"));
-        }
-        check(name, text).err().map(|reason| (name, reason))
-    })
+    skills
+        .iter()
+        .find_map(|(name, text)| check(name, text).err().map(|reason| (name, reason)))
 }
 
 /// The skill list of the system prompt, or `None` with no skills. It holds
 /// each name and summary, in name order. It holds no body.
-pub(crate) fn listing(skills: &BTreeMap<String, SkillText>) -> Option<String> {
+///
+/// `budget` is the most bytes of the list, or `None` for no bound. The list
+/// cuts back in steps, never all at once (issue #3163). First a skill shows
+/// its name and summary. When the next full line does not fit, each later
+/// skill shows its name only. When a name does not fit, the skill is left
+/// out. A last line then counts what was left out, so the model knows the
+/// list is short. The note can pass the budget by its own few bytes.
+pub(crate) fn listing(
+    skills: &BTreeMap<String, SkillText>,
+    budget: Option<usize>,
+) -> Option<String> {
     if skills.is_empty() {
         return None;
     }
+    let budget = budget.unwrap_or(usize::MAX);
     let mut text =
         format!("{SKILLS_HEADING}\n\nCall `{LOAD_SKILL_TOOL}` with a name to read a skill.\n");
+    let mut bare = 0_usize;
+    let mut unlisted = 0_usize;
     for (name, skill) in skills {
+        let full = format!("\n- `{name}`: {}", skill.summary);
+        let short = format!("\n- `{name}`");
+        if bare == 0 && unlisted == 0 && text.len().saturating_add(full.len()) <= budget {
+            text.push_str(&full);
+        } else if unlisted == 0 && text.len().saturating_add(short.len()) <= budget {
+            text.push_str(&short);
+            bare = bare.saturating_add(1);
+        } else {
+            unlisted = unlisted.saturating_add(1);
+        }
+    }
+    if bare > 0 || unlisted > 0 {
         // A write to a `String` cannot fail.
-        let _ = write!(text, "\n- `{name}`: {}", skill.summary);
+        let _ = write!(
+            text,
+            "\n\nThe request has no room for the whole list: {bare} skills show no \
+             summary, and {unlisted} skills are not listed."
+        );
     }
     Some(text)
+}
+
+/// The bytes that the skill list may take in a request under `cap`, or
+/// `None` for a cap of zero, which is no cap.
+#[must_use]
+pub(crate) fn listing_budget(cap: u64) -> Option<usize> {
+    crate::bounds::prompt_part_budget(cap).map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX))
 }
 
 /// The skill name that a `load_skill` call asks for, if any.
@@ -258,12 +277,45 @@ mod tests {
 
     #[test]
     fn the_listing_holds_names_and_summaries_only() {
-        let text = listing(&skills()).expect("two skills");
+        let text = listing(&skills(), None).expect("two skills");
         assert_eq!(
             text,
             "## Skills\n\nCall `load_skill` with a name to read a skill.\n\n- `refund`: Pay.\n- `triage`: Sort."
         );
-        assert_eq!(listing(&BTreeMap::new()), None);
+        assert_eq!(listing(&BTreeMap::new(), None), None);
+        assert_eq!(listing(&skills(), Some(text.len())), Some(text));
+    }
+
+    /// Issue #3163: a list over its budget cuts back in steps and says what
+    /// it left out. It never drops the whole list.
+    #[test]
+    fn a_long_listing_cuts_back_in_steps() {
+        let many: BTreeMap<String, SkillText> = (0..100)
+            .map(|i| (format!("s{i:03}"), SkillText::new("x".repeat(100), "b")))
+            .collect();
+        let full = listing(&many, None).expect("skills");
+        assert!(full.contains("- `s099`: "), "every skill is listed");
+        let budget = 2_000;
+        let cut = listing(&many, Some(budget)).expect("skills");
+        assert!(
+            cut.contains("- `s000`: x"),
+            "the first skill keeps its summary"
+        );
+        let bare = cut
+            .lines()
+            .filter(|line| line.starts_with("- `") && line.ends_with('`'));
+        assert!(bare.count() > 0, "later skills keep their names");
+        assert!(cut.contains("skills show no summary"), "{cut}");
+        let note = cut.rfind("\n\n").expect("a note");
+        assert!(note <= budget, "the list without its note fits the budget");
+        let tiny = listing(&many, Some(1)).expect("skills");
+        assert!(tiny.ends_with("0 skills show no summary, and 100 skills are not listed."));
+    }
+
+    #[test]
+    fn the_listing_budget_is_a_share_of_the_cap() {
+        assert_eq!(listing_budget(0), None);
+        assert_eq!(listing_budget(4_000), Some(1_000));
     }
 
     #[test]
@@ -314,22 +366,16 @@ mod tests {
         );
     }
 
+    /// Issue #3163: no count, summary length or body size makes a skill
+    /// set invalid.
     #[test]
-    fn a_body_and_a_count_have_bounds() {
-        let at_cap = SkillText::new("Sort.", "x".repeat(MAX_SKILL_BODY_BYTES));
-        assert_eq!(check("triage", &at_cap), Ok(()));
-        let over = SkillText::new("Sort.", "x".repeat(MAX_SKILL_BODY_BYTES + 1));
-        assert_eq!(check("triage", &over), Err("the body is too long"));
-        let mut many: BTreeMap<String, SkillText> = (0..MAX_SKILLS)
-            .map(|i| (format!("s{i:02}"), SkillText::new("Sort.", "b")))
+    fn a_skill_set_has_no_fixed_size() {
+        let large = SkillText::new("s".repeat(1_000), "x".repeat(256 * 1024));
+        assert_eq!(check("triage", &large), Ok(()));
+        let many: BTreeMap<String, SkillText> = (0..500)
+            .map(|i| (format!("s{i:03}"), SkillText::new("Sort.", "b")))
             .collect();
         assert_eq!(first_invalid(&many), None);
-        many.insert("zz".to_owned(), SkillText::new("Sort.", "b"));
-        let (name, reason) = first_invalid(&many).expect("one skill too many");
-        assert_eq!(
-            (name.as_str(), reason),
-            ("zz", "there are more than 32 skills")
-        );
     }
 
     #[test]

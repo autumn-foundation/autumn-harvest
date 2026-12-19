@@ -54,6 +54,11 @@ pub const LIST_CHANGED: &str = "notifications/tools/list_changed";
 pub const MAX_LIST_PAGES: usize = 64;
 
 /// The most tools that one listing holds.
+///
+/// It is a guard against untrusted input (issue #3163). A hostile server
+/// can list tools without end inside [`MAX_LIST_PAGES`]. Each tool costs
+/// memory in the worker and a definition in each request, so the listing
+/// fails rather than grow the run without bound.
 pub const MAX_LISTED_TOOLS: usize = 1024;
 
 /// The most bytes of server error text that an error keeps.

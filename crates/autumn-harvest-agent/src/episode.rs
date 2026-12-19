@@ -25,13 +25,12 @@ use crate::model::BoxFuture;
 use crate::types::AgentStop;
 
 /// The default bound on the episodes of one agent.
+///
+/// It is a storage guard, not a prompt bound (issue #3163). Each op loads
+/// and saves the whole log. A kind whose passes fail would otherwise grow
+/// the log, and the cost of each op, without end. An evicted episode that no
+/// pass read counts in [`EpisodeLog::dropped`], so a report shows the loss.
 pub const DEFAULT_MAX_EPISODES: u32 = 200;
-
-/// The default bound on the text of one episode, in bytes.
-pub const DEFAULT_MAX_TEXT_BYTES: u32 = 1_000;
-
-/// The default bound on the episodes that one pass reads.
-pub const DEFAULT_MAX_PASS_EPISODES: u32 = 20;
 
 /// The default memory block of the facts.
 pub const DEFAULT_FACTS_BLOCK: &str = "memory";
@@ -121,8 +120,11 @@ pub struct EpisodeSettings {
     /// The most episodes that the log keeps. The oldest goes first. 0
     /// counts as 1.
     pub max_episodes: u32,
-    /// The bound on the text of one episode, in bytes.
-    pub max_text_bytes: u32,
+    /// The bound on the text of one episode, in bytes. `None` keeps the
+    /// whole answer (issue #3163). A pass fits its episodes to its request
+    /// cap, so a long answer never fails a pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_text_bytes: Option<u32>,
     /// When a pass runs.
     pub trigger: ConsolidationTrigger,
     /// The harness model of a pass. `None` takes the profile model.
@@ -131,7 +133,10 @@ pub struct EpisodeSettings {
     /// The memory block that gets the facts.
     pub facts_block: String,
     /// The most episodes that one pass reads, oldest first. 0 counts as 1.
-    pub max_pass_episodes: u32,
+    /// `None` reads as many as fit the request cap of the pass (issue
+    /// #3163). A set bound reads at most that many, also when more fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_pass_episodes: Option<u32>,
     /// The most tokens that the model may write in one pass. `None` sets
     /// no cap, so the engine adds none and the provider default applies.
     /// 0 counts as `None`. A reply that a cap cuts off does not parse.
@@ -143,11 +148,11 @@ impl Default for EpisodeSettings {
     fn default() -> Self {
         Self {
             max_episodes: DEFAULT_MAX_EPISODES,
-            max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
+            max_text_bytes: None,
             trigger: ConsolidationTrigger::Schedule,
             model: None,
             facts_block: DEFAULT_FACTS_BLOCK.to_owned(),
-            max_pass_episodes: DEFAULT_MAX_PASS_EPISODES,
+            max_pass_episodes: None,
             max_pass_output_tokens: None,
         }
     }
@@ -185,14 +190,14 @@ impl EpisodeSettings {
     /// Cut the text of each episode to `bytes`.
     #[must_use]
     pub const fn max_text_bytes(mut self, bytes: u32) -> Self {
-        self.max_text_bytes = bytes;
+        self.max_text_bytes = Some(bytes);
         self
     }
 
     /// Read at most `n` episodes in one pass.
     #[must_use]
     pub const fn max_pass_episodes(mut self, n: u32) -> Self {
-        self.max_pass_episodes = n;
+        self.max_pass_episodes = Some(n);
         self
     }
 
@@ -589,6 +594,31 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// Issue #3163: a new setting keeps each answer whole and reads as many
+    /// episodes as fit. A recorded setting keeps its bounds on replay.
+    #[test]
+    fn the_text_and_pass_bounds_are_unset_by_default() {
+        let settings = EpisodeSettings::default();
+        assert_eq!(settings.max_text_bytes, None);
+        assert_eq!(settings.max_pass_episodes, None);
+        let encoded = serde_json::to_value(&settings).unwrap();
+        assert!(encoded.get("max_text_bytes").is_none());
+        let old: EpisodeSettings = serde_json::from_value(serde_json::json!({
+            "max_text_bytes": 1000,
+            "max_pass_episodes": 20
+        }))
+        .unwrap();
+        assert_eq!(old.max_text_bytes, Some(1_000));
+        assert_eq!(old.max_pass_episodes, Some(20));
+        let set = EpisodeSettings::default()
+            .max_text_bytes(5)
+            .max_pass_episodes(2);
+        assert_eq!(
+            (set.max_text_bytes, set.max_pass_episodes),
+            (Some(5), Some(2))
+        );
+    }
 
     fn episode(id: &str) -> Episode {
         Episode {
