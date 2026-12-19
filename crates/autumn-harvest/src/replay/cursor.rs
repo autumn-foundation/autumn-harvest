@@ -163,12 +163,52 @@ impl HistoryMatcher {
     ///
     /// It estimates the stored history size. The store can encode or offload
     /// a payload, so the stored size can differ (issue #1975).
+    ///
+    /// A lent matcher keeps the count of the events that it counted. A
+    /// resident decision appends its new events to them, so it counts only
+    /// the new events. Without this, each cycle of an entity serializes the
+    /// whole history again, and a run of N ops costs O(N²). See
+    /// `docs/performance-entity-history-bytes.md`.
     #[must_use]
-    pub(crate) fn loaded_bytes(&self) -> u64 {
-        self.events
-            .iter()
-            .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len() as u64))
-            .sum()
+    pub(crate) fn loaded_bytes(&mut self) -> u64 {
+        if self.lent_len.is_none() {
+            self.lent_prefix_bytes = None;
+            return json_bytes(&self.events);
+        }
+        let (counted, prefix) = self
+            .lent_prefix_bytes
+            .filter(|(count, _)| *count <= self.events.len())
+            .unwrap_or((0, 0));
+        let bytes = prefix + json_bytes(&self.events[counted..]);
+        self.lent_prefix_bytes = Some((self.events.len(), bytes));
+        bytes
+    }
+
+    /// The kept byte count of a history that this matcher gave back.
+    ///
+    /// Returns `(count, bytes)` only while the matcher holds none of its
+    /// events and `delta_start` events came back. A driver that resumes the
+    /// matcher lends the same first `delta_start` events again. So the count
+    /// stays true for each matcher of that history.
+    #[must_use]
+    pub(crate) fn released_prefix_bytes(&self, delta_start: usize) -> Option<(usize, u64)> {
+        if self.released_len != Some(delta_start) {
+            return None;
+        }
+        self.lent_prefix_bytes
+            .filter(|(count, _)| *count <= delta_start)
+    }
+
+    /// Take the byte count of the first events of a lent history.
+    ///
+    /// A driver passes the count that another matcher of the same history
+    /// kept (see [`Self::released_prefix_bytes`]). [`Self::loaded_bytes`]
+    /// then counts only the events after it. An owned matcher, or a count of
+    /// more events than the matcher holds, keeps no count.
+    pub(crate) const fn seed_prefix_bytes(&mut self, prefix: (usize, u64)) {
+        if self.lent_len.is_some() && prefix.0 <= self.events.len() {
+            self.lent_prefix_bytes = Some(prefix);
+        }
     }
 
     /// Returns `true` if unconsumed events other than terminal lifecycle events
@@ -504,4 +544,13 @@ impl HistoryMatcher {
             self.cursor += 1;
         }
     }
+}
+
+/// The sum of the serialized JSON bytes of `events`. An event that does not
+/// serialize counts as zero.
+fn json_bytes(events: &[WorkflowEvent]) -> u64 {
+    events
+        .iter()
+        .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len() as u64))
+        .sum()
 }

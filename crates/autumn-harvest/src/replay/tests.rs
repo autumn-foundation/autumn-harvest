@@ -268,6 +268,143 @@ fn restore_refuses_events_that_the_matcher_did_not_release() {
     released.restore_events(held).expect("the full events fit");
 }
 
+/// The loaded bytes of `events`, counted by a fresh matcher.
+fn fresh_loaded_bytes(events: &[WorkflowEvent]) -> u64 {
+    HistoryMatcher::new(events.to_vec()).loaded_bytes()
+}
+
+/// A resident drive counts only the events after its last count. The sum
+/// is the count of the whole history (issue #1975).
+#[test]
+fn a_resident_drive_counts_the_same_loaded_bytes_as_a_cold_one() {
+    let (_first, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let (_second, later) = activity_completed_events("log_email", serde_json::json!({"k": "v"}));
+    let all: Vec<WorkflowEvent> = events.iter().chain(&later).cloned().collect();
+
+    let mut matcher = HistoryMatcher::new(events.clone());
+    matcher.lend_events();
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events));
+    let held = matcher.reclaim_events().expect("the events come back");
+    matcher.restore_events(held).expect("the same events fit");
+    matcher.append_consumed_owned(later);
+
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&all));
+    assert_eq!(
+        matcher.lent_prefix_bytes.map(|(count, _)| count),
+        Some(all.len())
+    );
+}
+
+/// A matcher that gave its events back reports its kept count, but only
+/// for the number of events that came back.
+#[test]
+fn a_released_matcher_reports_its_kept_count() {
+    let (_id, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let mut matcher = HistoryMatcher::new(events.clone());
+    matcher.lend_events();
+    let bytes = matcher.loaded_bytes();
+    assert_eq!(
+        matcher.released_prefix_bytes(events.len()),
+        None,
+        "still held"
+    );
+
+    let _held = matcher.reclaim_events().expect("the events come back");
+
+    assert_eq!(
+        matcher.released_prefix_bytes(events.len()),
+        Some((events.len(), bytes))
+    );
+    assert_eq!(matcher.released_prefix_bytes(events.len() + 1), None);
+    assert_eq!(matcher.released_prefix_bytes(events.len() - 1), None);
+}
+
+/// A cold matcher that takes the count of a declined resident counts only
+/// the events after it. The sum equals a fresh count of the whole history.
+#[test]
+fn a_seeded_matcher_counts_the_same_loaded_bytes_as_a_fresh_one() {
+    let (_first, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let (_second, later) = activity_completed_events("log_email", serde_json::json!({"k": "v"}));
+    let all: Vec<WorkflowEvent> = events.iter().chain(&later).cloned().collect();
+    let prefix = (events.len(), fresh_loaded_bytes(&events));
+
+    let mut cold = HistoryMatcher::new(all.clone());
+    cold.lend_events();
+    cold.seed_prefix_bytes(prefix);
+
+    assert_eq!(cold.lent_prefix_bytes, Some(prefix), "the seed is kept");
+    assert_eq!(cold.loaded_bytes(), fresh_loaded_bytes(&all));
+    assert_eq!(
+        cold.lent_prefix_bytes.map(|(count, _)| count),
+        Some(all.len())
+    );
+}
+
+/// An owned matcher, or a count of more events than the matcher holds,
+/// keeps no seed.
+#[test]
+fn a_matcher_refuses_a_seed_that_it_cannot_keep() {
+    let (_id, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let mut owned = HistoryMatcher::new(events.clone());
+    owned.seed_prefix_bytes((1, 1));
+    assert!(owned.lent_prefix_bytes.is_none(), "an owned matcher");
+
+    let mut lent = HistoryMatcher::new(events.clone());
+    lent.lend_events();
+    lent.seed_prefix_bytes((events.len() + 1, 1));
+    assert!(lent.lent_prefix_bytes.is_none(), "a count past the end");
+    assert_eq!(lent.loaded_bytes(), fresh_loaded_bytes(&events));
+}
+
+/// An owned matcher moves a matched output out of its event. It counts
+/// again on each call, so the count shows the event as it is now.
+#[test]
+fn an_owned_matcher_counts_its_events_as_they_are_now() {
+    let output = serde_json::json!({"email_id": "msg-001"});
+    let (_id, events) = activity_completed_events("send_email", output);
+    let mut matcher = HistoryMatcher::new(events.clone());
+    let before = matcher.loaded_bytes();
+    assert_eq!(before, fresh_loaded_bytes(&events));
+
+    let _ = matcher.match_activity("send_email");
+
+    assert!(matcher.loaded_bytes() < before, "the output is gone");
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&matcher.events));
+    assert!(matcher.lent_prefix_bytes.is_none());
+}
+
+/// A view cut drops the kept count. The count after the cut and after its
+/// restore matches a fresh count of the same events.
+#[test]
+fn a_view_cut_counts_only_the_events_in_view() {
+    let (_id, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let mut matcher = HistoryMatcher::new(events.clone());
+    matcher.lend_events();
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events));
+
+    let cut = matcher.cut_view(1).expect("the cut hides an event");
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events[..1]));
+    matcher.restore_view(cut);
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events));
+}
+
+/// A failed reclaim gives the events to the matcher. It drops the kept
+/// count, because it may now change its events.
+#[test]
+fn a_failed_reclaim_drops_the_kept_count() {
+    let (id, events) = activity_completed_events("send_email", Value::Null);
+    let mut matcher = HistoryMatcher::new(events);
+    matcher.lend_events();
+    let _ = matcher.loaded_bytes();
+    matcher.append_consumed(&[WorkflowEvent::ActivityCompleted {
+        activity_id: id,
+        output: Value::Null,
+    }]);
+
+    assert!(matcher.reclaim_events().is_none(), "the count changed");
+    assert!(matcher.lent_prefix_bytes.is_none());
+}
+
 /// A cloning resident append adds events that the caller did not lend.
 #[test]
 fn a_lent_matcher_returns_nothing_after_an_append() {

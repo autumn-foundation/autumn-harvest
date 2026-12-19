@@ -2179,6 +2179,7 @@ pub async fn run_workflow_lending_history(
         false,
         CycleRouter::Global,
         None,
+        None,
     )
     .await
 }
@@ -2199,6 +2200,11 @@ pub async fn run_workflow_lending_history(
 /// `activity_overrides` holds the operator overrides of the activity
 /// defaults. A typed call resolves them, as the Postgres worker installs
 /// them. `None` applies none.
+///
+/// `counted` is the byte count that a declined resident kept of the same
+/// history (see
+/// [`ResidentWorkflow::counted_prefix`](crate::resident::ResidentWorkflow::counted_prefix)).
+/// The cycle then counts only the events after it.
 ///
 /// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
 #[doc(hidden)]
@@ -2232,6 +2238,7 @@ pub async fn run_workflow_lending_history_keep(
     keep: bool,
     shard_router: Option<crate::shard::ShardRouter>,
     activity_overrides: Option<std::sync::Arc<crate::run_defaults::RunDefaultsCache>>,
+    counted: Option<crate::resident::CountedPrefix>,
 ) -> LentCycle {
     lend_cycle(
         exec_id,
@@ -2258,6 +2265,7 @@ pub async fn run_workflow_lending_history_keep(
         keep,
         CycleRouter::Placement(shard_router),
         activity_overrides,
+        counted,
     )
     .await
 }
@@ -2303,6 +2311,7 @@ async fn lend_cycle(
     keep: bool,
     router: CycleRouter,
     activity_overrides: Option<std::sync::Arc<crate::run_defaults::RunDefaultsCache>>,
+    counted: Option<crate::resident::CountedPrefix>,
 ) -> LentCycle {
     // The key holds the inputs that the parked context depends on. A resume
     // under another key declines.
@@ -2340,7 +2349,7 @@ async fn lend_cycle(
     if let Some(cache) = activity_overrides {
         ctx = ctx.with_activity_overrides(cache);
     }
-    ctx.lend_history();
+    ctx.lend_history_counted(counted);
     // The keep future holds the context by value. On the heap, it adds only a
     // pointer to each caller frame in a debug build (issue #2752).
     let mut result =
@@ -2546,7 +2555,7 @@ pub(crate) struct DriveResult {
     /// The history that the caller lent to the context. A resident cycle
     /// returns it with the events of its delta on top. `None` when the
     /// context was not lent its history
-    /// ([`WorkflowContext::lend_history`]), or could not give it back whole.
+    /// ([`WorkflowContext::lend_history_counted`]), or could not give it back whole.
     pub(crate) history: Option<Vec<WorkflowEvent>>,
 }
 
@@ -3152,6 +3161,7 @@ mod tests {
             false,
             None,
             Some(cache),
+            None,
         )
         .await;
         let WorkflowOutcome::Suspended { commands } = lent.outcome else {

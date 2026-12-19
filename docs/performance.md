@@ -3148,6 +3148,21 @@ standalone note rather than part of the claim-path attribution table above:
   unread. That was 23.29% of the cart replay at N=800. A replay now builds
   no live value: -28.07% `Ir` for the cart, -14.52% for the counter, and
   -18.74% heap blocks.
+* [`docs/performance-entity-query-view.md`](performance-entity-query-view.md)
+  — each replayed entity op serialized the state into the query view and
+  dropped the old view. No query reads a view before the loop waits. That
+  was 31.18% of the cart replay at N=800. The loop now publishes it when it
+  waits or ends: -30.85% `Ir` for the cart, -22.88% heap blocks.
+* [`docs/performance-entity-history-bytes.md`](performance-entity-history-bytes.md)
+  — a keyed entity on `SqliteRuntime`, one drive per op. Each cycle
+  serialized the whole history to count its bytes: 53.13% of all `Ir` at
+  N=400. A lent matcher now keeps its count, so a resident cycle counts only
+  the new events: -26.33% `Ir` at N=400, -15.78% heap bytes at N=200.
+* [`docs/performance-entity-cold-cycle-bytes.md`](performance-entity-cold-cycle-bytes.md)
+  — the same workload. The cold cycle after a declined resident counted
+  the whole history again: 36.23% of all `Ir` at N=400. The cold cycle now
+  takes the count of the declined resident: -34.23% `Ir` at N=400, -18.76%
+  heap bytes at N=200.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

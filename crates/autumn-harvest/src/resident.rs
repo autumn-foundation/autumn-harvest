@@ -130,6 +130,24 @@ pub enum ResumeDeclined {
     HistoryNotReturned,
 }
 
+/// The JSON byte count of the first events of a history.
+///
+/// A resident matcher keeps it between two decisions. When the resident
+/// declines, the driver passes it to the matcher of the cold cycle. That
+/// matcher then counts only the events after it, so a cold cycle after a
+/// decline does not serialize the whole history again. See
+/// `docs/performance-entity-cold-cycle-bytes.md`.
+///
+/// `#[doc(hidden)]`: the `SQLite` runtime passes it. Not a stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountedPrefix {
+    /// The number of events counted.
+    pub(crate) events: usize,
+    /// Their JSON bytes.
+    pub(crate) bytes: u64,
+}
+
 /// The resident state of one suspension (issue #1798, issue #2007).
 ///
 /// The cache keeps it with the snapshot. The next decision reads it to
@@ -684,6 +702,19 @@ impl ResidentWorkflow {
         Ok(resolved)
     }
 
+    /// The byte count that this workflow kept of the history it gave back.
+    ///
+    /// Read it before a resume. If the resume declines, pass it to the cold
+    /// cycle over the same history. Returns `None` unless the workflow gave
+    /// back exactly `delta_start` events, as the resume itself requires.
+    ///
+    /// `#[doc(hidden)]`: the `SQLite` runtime calls it. Not a stable API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn counted_prefix(&self, delta_start: usize) -> Option<CountedPrefix> {
+        self.ctx.released_prefix_bytes(delta_start)
+    }
+
     /// Resumes this workflow with the events written since it suspended.
     ///
     /// `key` is the key of this decision. `None` skips the key check.
@@ -981,7 +1012,7 @@ pub async fn start_lending(
     Option<Vec<WorkflowEvent>>,
 ) {
     let ctx = crate::executor::default_task_context(exec_id, history);
-    ctx.lend_history();
+    ctx.lend_history_counted(None);
     let key = ResidentKey::new(handler, None, &HashMap::new());
     let drive = crate::executor::drive_workflow_keep(ctx, handler, input, None, Some(key)).await;
     (drive.outcome, drive.resident.into_workflow(), drive.history)
@@ -2219,6 +2250,60 @@ mod tests {
             resident.resume(&own).await.err(),
             Some(ResumeDeclined::NoResolution),
             "only an activity can wait again"
+        );
+    }
+
+    /// Reads the loaded history bytes, then waits on a lone timer.
+    fn counted_timer_workflow(ctx: &WorkflowContext, _input: Value) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            let _ = ctx.loaded_history_bytes();
+            ctx.timer("tick", 1).await.map_err(|e| e.to_string())?;
+            Ok(json!("done"))
+        })
+    }
+
+    #[tokio::test]
+    async fn a_declined_resident_passes_its_byte_count_to_the_cold_cycle() {
+        let (outcome, resident, returned) = start_lending(
+            ExecutionId::new(),
+            vec![started(Value::Null)],
+            counted_timer_workflow,
+            Value::Null,
+        )
+        .await;
+        let WorkflowOutcome::Suspended { commands } = outcome else {
+            panic!("the first decision must suspend");
+        };
+        let resident = resident.expect("a timer suspension is resident");
+        let mut history = returned.expect("a cold drive returns its history");
+        let delta_start = history.len();
+        let counted = resident
+            .counted_prefix(delta_start)
+            .expect("the drive counted its history");
+        assert_eq!(
+            counted,
+            CountedPrefix {
+                events: delta_start,
+                bytes: crate::replay::HistoryMatcher::new(history.clone()).loaded_bytes(),
+            }
+        );
+        assert_eq!(resident.counted_prefix(delta_start + 1), None);
+
+        history.extend(own_events(&commands));
+        assert_eq!(
+            resident
+                .resume_lending(&mut history, delta_start)
+                .await
+                .err(),
+            Some(ResumeDeclined::NoResolution)
+        );
+
+        // The cold cycle over the same history counts what a fresh one does.
+        let cold = crate::executor::default_task_context(ExecutionId::new(), history.clone());
+        cold.lend_history_counted(Some(counted));
+        assert_eq!(
+            cold.loaded_history_bytes(),
+            crate::replay::HistoryMatcher::new(history).loaded_bytes()
         );
     }
 

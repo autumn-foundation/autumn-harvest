@@ -333,6 +333,9 @@ impl SqliteRuntime {
         // resumes with the events after it.
         let seen = loaded.events.len();
         let mut cycle = None;
+        // The byte count that a declined resident kept of this history. The
+        // cold cycle then counts only the events after it.
+        let mut counted = None;
         if let Some(Residence::Parked {
             workflow,
             seen: parked_seen,
@@ -341,6 +344,7 @@ impl SqliteRuntime {
             let mut history = std::mem::take(&mut loaded.events);
             // The cold drive passes no context headers, so the key has none.
             let headers = std::collections::HashMap::new();
+            let kept = workflow.counted_prefix(parked_seen);
             let resumed = boxed(|| {
                 workflow.resume_lending_cycle(
                     &mut history,
@@ -364,6 +368,7 @@ impl SqliteRuntime {
                     outcome_label = Some(ResidentOutcome::Declined);
                     tracing::debug!(%exec, ?reason, "resident workflow declined; replaying cold");
                     loaded.events = history;
+                    counted = kept;
                 }
             }
         }
@@ -430,6 +435,7 @@ impl SqliteRuntime {
                     // A typed call resolves the operator override here, as on
                     // a Postgres worker.
                     Some(std::sync::Arc::clone(self.run_defaults())),
+                    counted,
                 )
             })
             .await;

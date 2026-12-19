@@ -288,7 +288,9 @@ measurement.
 2. **Publish the query view lazily.** The worker calls no query handler
    during a decision. A view built when a query asks for it saves the
    second serialization and its free. The bound is 599,217,202 `Ir`,
-   24.01%.
+   24.01%. Done: see [the query view](performance-entity-query-view.md).
+   The loop now publishes the view when it waits or ends. The cart replay
+   fell by 30.85%.
 3. **Count the loaded bytes at load.** The store reads each event row, so it
    can keep the byte sizes. The bound is 224,120,393 `Ir`, 8.98% of the
    cart replay and 28.59% of the counter replay.

@@ -7,6 +7,7 @@ use crate::context::state::BufferedCommand;
 use crate::error::{HarvestError, HarvestResult, PayloadKind};
 use crate::event::WorkflowEvent;
 use crate::replay::HistoryMatcher;
+use crate::resident::CountedPrefix;
 use crate::types::ActivityExecId;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -263,11 +264,25 @@ impl WorkflowContext {
     /// Keep the replay history whole, so that
     /// [`reclaim_history`](Self::reclaim_history) can return it. See
     /// [`HistoryMatcher::lend_events`].
-    pub(crate) fn lend_history(&self) {
+    ///
+    /// `prefix` is the byte count of the first events, from another matcher
+    /// of the same history. See [`HistoryMatcher::seed_prefix_bytes`].
+    pub(crate) fn lend_history_counted(&self, prefix: Option<CountedPrefix>) {
+        let mut matcher = self.matcher.lock().expect("matcher lock poisoned");
+        matcher.lend_events();
+        if let Some(CountedPrefix { events, bytes }) = prefix {
+            matcher.seed_prefix_bytes((events, bytes));
+        }
+    }
+
+    /// The byte count that the matcher kept of a history that it gave back.
+    /// See [`HistoryMatcher::released_prefix_bytes`].
+    pub(crate) fn released_prefix_bytes(&self, delta_start: usize) -> Option<CountedPrefix> {
         self.matcher
             .lock()
             .expect("matcher lock poisoned")
-            .lend_events();
+            .released_prefix_bytes(delta_start)
+            .map(|(events, bytes)| CountedPrefix { events, bytes })
     }
 
     /// Take the replay history back after the cycle. See

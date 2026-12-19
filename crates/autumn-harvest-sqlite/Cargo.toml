@@ -78,5 +78,11 @@ harness = false
 name = "runtime_throughput_profile"
 harness = false
 
+# A long-lived keyed entity, one warm decision per op. See
+# `benches/entity_decision_profile.rs`.
+[[bench]]
+name = "entity_decision_profile"
+harness = false
+
 [lints]
 workspace = true

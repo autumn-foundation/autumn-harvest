@@ -968,16 +968,19 @@ mod tests {
     }
 
     impl ProgressSource for FakeProgress {
-        async fn follow(&mut self) -> Result<(), LeftFence> {
-            self.follows.pop_front().unwrap_or(Ok(()))
+        fn follow(&mut self) -> impl std::future::Future<Output = Result<(), LeftFence>> + Send {
+            std::future::ready(self.follows.pop_front().unwrap_or(Ok(())))
         }
 
-        async fn wait(&mut self, _timeout: Duration) -> ProgressWake {
-            self.wakes.pop_front().unwrap_or(ProgressWake::TimedOut)
+        fn wait(
+            &mut self,
+            _timeout: Duration,
+        ) -> impl std::future::Future<Output = ProgressWake> + Send {
+            std::future::ready(self.wakes.pop_front().unwrap_or(ProgressWake::TimedOut))
         }
 
-        async fn live_state(&mut self) -> ProgressPoll {
-            self.polls.pop_front().unwrap_or(ProgressPoll::Wait)
+        fn live_state(&mut self) -> impl std::future::Future<Output = ProgressPoll> + Send {
+            std::future::ready(self.polls.pop_front().unwrap_or(ProgressPoll::Wait))
         }
     }
 
@@ -1090,37 +1093,50 @@ mod tests {
     }
 
     impl DurableSource for FakeDurable {
-        async fn read_after(&mut self, cursor: Option<i64>, limit: i64) -> DurableRead {
-            DurableRead::Rows(
-                self.rows
-                    .iter()
-                    .filter(|(o, _)| cursor.is_none_or(|c| *o > c))
-                    .take(usize::try_from(limit).expect("limit"))
-                    .cloned()
-                    .collect(),
-            )
+        fn read_after(
+            &mut self,
+            cursor: Option<i64>,
+            limit: i64,
+        ) -> impl std::future::Future<Output = DurableRead> + Send {
+            std::future::ready({
+                DurableRead::Rows(
+                    self.rows
+                        .iter()
+                        .filter(|(o, _)| cursor.is_none_or(|c| *o > c))
+                        .take(usize::try_from(limit).expect("limit"))
+                        .cloned()
+                        .collect(),
+                )
+            })
         }
 
-        async fn follow(&mut self) -> Result<(), LeftFence> {
-            Ok(())
+        fn follow(&mut self) -> impl std::future::Future<Output = Result<(), LeftFence>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn wait(&mut self, _timeout: Duration) -> DurableWake {
-            let wake = self.wakes.pop_front().unwrap_or(DurableWake::Closed);
-            if matches!(wake, DurableWake::Woken)
-                && let Some(more) = self.grow.pop_front()
-            {
-                self.rows.extend(more);
-            }
-            wake
+        fn wait(
+            &mut self,
+            _timeout: Duration,
+        ) -> impl std::future::Future<Output = DurableWake> + Send {
+            std::future::ready({
+                let wake = self.wakes.pop_front().unwrap_or(DurableWake::Closed);
+                if matches!(wake, DurableWake::Woken)
+                    && let Some(more) = self.grow.pop_front()
+                {
+                    self.rows.extend(more);
+                }
+                wake
+            })
         }
 
-        async fn live_state(&mut self) -> ProgressPoll {
-            let poll = self.polls.pop_front().unwrap_or(ProgressPoll::Wait);
-            if matches!(poll, ProgressPoll::End(_)) {
-                self.rows.append(&mut self.terminal);
-            }
-            poll
+        fn live_state(&mut self) -> impl std::future::Future<Output = ProgressPoll> + Send {
+            std::future::ready({
+                let poll = self.polls.pop_front().unwrap_or(ProgressPoll::Wait);
+                if matches!(poll, ProgressPoll::End(_)) {
+                    self.rows.append(&mut self.terminal);
+                }
+                poll
+            })
         }
     }
 
@@ -1255,20 +1271,23 @@ mod tests {
     }
 
     impl EventSource for FakeEvents {
-        async fn follow(&mut self) -> Result<(), LeftFence> {
-            Ok(())
+        fn follow(&mut self) -> impl std::future::Future<Output = Result<(), LeftFence>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn wait(&mut self, _timeout: Duration) -> EventWake {
-            self.wakes.pop_front().unwrap_or(EventWake::Failed)
+        fn wait(
+            &mut self,
+            _timeout: Duration,
+        ) -> impl std::future::Future<Output = EventWake> + Send {
+            std::future::ready(self.wakes.pop_front().unwrap_or(EventWake::Failed))
         }
 
-        async fn read_after(&mut self) -> EventRead {
-            self.reads.pop_front().unwrap_or(EventRead::Skip)
+        fn read_after(&mut self) -> impl std::future::Future<Output = EventRead> + Send {
+            std::future::ready(self.reads.pop_front().unwrap_or(EventRead::Skip))
         }
 
-        async fn row_state(&mut self) -> Option<String> {
-            self.state.clone()
+        fn row_state(&mut self) -> impl std::future::Future<Output = Option<String>> + Send {
+            std::future::ready(self.state.clone())
         }
     }
 

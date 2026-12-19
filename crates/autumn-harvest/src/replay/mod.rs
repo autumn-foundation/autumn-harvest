@@ -244,6 +244,14 @@ pub struct HistoryMatcher {
     /// matcher between two decisions (issue #1798), and
     /// [`Self::restore_events`] fills it again.
     released_len: Option<usize>,
+    /// The JSON bytes of the first events of a lent history, as
+    /// `(count, bytes)`. [`Self::loaded_bytes`] then counts only the events
+    /// after them.
+    ///
+    /// Only a lent matcher keeps it. A lent matcher keeps each event whole,
+    /// so a count of its first events stays true. An owned matcher can move
+    /// an activity output out of an event, which changes its bytes.
+    lent_prefix_bytes: Option<(usize, u64)>,
 }
 
 /// The first `UpdateCompleted` or `UpdateFailed` position of each update.
