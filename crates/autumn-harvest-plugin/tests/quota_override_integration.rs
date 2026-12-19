@@ -110,6 +110,7 @@ fn noop_handler<'a>(
 
 fn info(name: &'static str, quota: Option<QuotaPolicy>) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota,
         declared_activities: None,
         declared_children: None,

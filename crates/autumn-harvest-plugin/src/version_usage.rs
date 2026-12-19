@@ -196,7 +196,7 @@ async fn observe_shard(
     shard_fanout::observe_shard_result(shard_id, load_version_usage(&mut conn, &filters).await)
 }
 
-fn build_report_from_observations(
+pub(crate) fn build_report_from_observations(
     observed_at: Timestamp,
     filters: VersionUsageReportFilters,
     observations: Vec<ShardObservation>,

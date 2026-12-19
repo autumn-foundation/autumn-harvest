@@ -52,34 +52,10 @@ impl HarvestPlugin {
                 self.connector_coordinates_starts(),
             ),
             Check::new(
-                "HarvestPlugin::with_metrics_scrape",
-                2946,
-                self.metrics_scrape_set(),
-            ),
-            Check::new(
                 "HarvestPlugin::synthetic_canary",
                 2946,
                 self.canary_config.is_some(),
             ),
-            Check::new(
-                "HarvestPlugin::agent_overlay_store",
-                2947,
-                self.agent_overlay_store.is_some(),
-            ),
-            // This backend stores no codec envelope, so a read has nothing to
-            // decode. The option would only look like a protection.
-            Check::new(
-                "HarvestPlugin::decode_payloads_on_read",
-                2945,
-                self.decode_payloads_on_read,
-            ),
-            // The SQLite worker reads no cost hold, so a held type would run.
-            Check::new(
-                "HarvestPlugin::cost_deferrable_activities",
-                2947,
-                !self.cost_deferral.activities.is_empty(),
-            ),
-            crate::sqlite::tenant_check(&self.builder, self.sqlite_per_tenant),
         ];
         checks.extend(crate::sqlite::builder_checks(&self.builder));
         checks
@@ -118,17 +94,6 @@ impl HarvestPlugin {
         false
     }
 
-    #[cfg(all(feature = "sqlite", feature = "metrics"))]
-    const fn metrics_scrape_set(&self) -> bool {
-        self.metrics_scrape_enabled
-    }
-
-    #[cfg(all(feature = "sqlite", not(feature = "metrics")))]
-    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
-    const fn metrics_scrape_set(&self) -> bool {
-        false
-    }
-
     /// Build on the SQLite backend (issue #2467).
     ///
     /// Each option that this backend cannot honour yet is collected with
@@ -148,8 +113,7 @@ impl HarvestPlugin {
             mcp_tools_prefix,
             mcp_tasks_enabled,
             mcp_tasks_path,
-            // `sqlite_option_checks` refuses it when set.
-            decode_payloads_on_read: _,
+            decode_payloads_on_read,
             role_auth_enabled,
             api_tokens_enabled,
             authorizer,
@@ -166,10 +130,10 @@ impl HarvestPlugin {
             require_embedded_harvest_mode: _,
             // `sqlite_option_checks` refuses it when set.
             canary_config: _,
-            agent_overlay_store: _,
-            cost_deferral: _,
+            agent_overlay_store,
+            cost_deferral,
             #[cfg(feature = "metrics")]
-                metrics_scrape_enabled: _,
+            metrics_scrape_enabled,
             #[cfg(feature = "webhooks")]
             webhook_triggers,
             #[cfg(feature = "connectors")]
@@ -195,6 +159,7 @@ impl HarvestPlugin {
                 api_path,
                 api_middleware,
                 allow_unauthenticated_mutations,
+                decode_payloads_on_read,
                 path: sqlite_path,
                 per_tenant: sqlite_per_tenant,
                 tenant_replica: sqlite_tenant_replica,
@@ -224,6 +189,10 @@ impl HarvestPlugin {
                 connectors,
                 #[cfg(feature = "oidc")]
                 oidc,
+                #[cfg(feature = "metrics")]
+                metrics_scrape: metrics_scrape_enabled,
+                cost_deferral,
+                agent_overlay_store,
                 refused,
             },
         )

@@ -103,8 +103,12 @@ Enable the in-tree `metrics-rs` adapter in your application's `Cargo.toml`:
 ```toml
 [dependencies]
 autumn-harvest = { version = "0.12", features = ["metrics-rs"] }
-metrics-exporter-prometheus = "0.16"
+metrics-exporter-prometheus = "0.19"
 ```
+
+The adapter records through `metrics` 0.25. An exporter must use the same
+`metrics` release, or it gets no Harvest sample.
+`metrics-exporter-prometheus` 0.19 is the first release on `metrics` 0.25.
 
 Then install an exporter and wire the recorder before starting any workers:
 
@@ -342,7 +346,7 @@ metric is emitted in the source code.
 
 | Metric | Instrument | Call site |
 |--------|-----------|-----------|
-| `harvest.workflow.started` | Counter | `worker.rs` — `process_workflow_task`, on first live invocation |
+| `harvest.workflow.started` | Counter | `worker.rs` — `process_workflow_task`, on first live invocation. The first claim counts only when the history holds no scheduled work. A fork or a reset carries the history of its source. When that history holds an activity, a timer, a child, a local activity, an external activity or a marker, the fork or reset records no start here. It still records `harvest.workflow.terminal` when it ends. So read `started` against `terminal` with that difference in mind. The SQLite runtime counts the start of such a fork or reset, through a start marker on the run row. See [the SQLite drive model](sqlite-backend.md#7-the-drive-model) |
 | `harvest.workflow.duration` | Histogram | `worker.rs` — `process_workflow_task`, on executor cycle completion |
 | `harvest.workflow.resident` | Counter | `worker.rs` — `process_workflow_task`, once per decision attempt after its first drive, on a worker with resident state on (issue #2007). The SQLite runtime records it too, in `autumn-harvest-sqlite` `runtime/loaded_cycle.rs`, once per cycle, while resident workflows are on and the history cache budget is above zero. Its `queue` label is empty. A decision that does not commit runs again and records again. `outcome` is `hit` when the decision resumed a resident workflow (issue #1798). Each other value names why the decision replayed. The hit rate is `hit` over all outcomes. See [Resident workflows](sticky-routing.md#resident-workflows) |
 | `harvest.workflow.resident.duration` | Histogram (seconds) | `worker.rs` — `process_workflow_task`, with each `harvest.workflow.resident` count and the same `outcome` (issue #2257). The clock starts before the history load and stops at the end of the first drive. The window also holds the cache take, the wake ingest, the pre-drive writes, such as the mutex lease renew, and the live part of the first drive. So a `cold` sample holds more than the history read and the replay. Read the `hit` p99 beside it: that part stays with a disk cache. The stage 2 gate reads the p99 of `outcome="cold"`. Give the exporter a bucket bound at 0.05 s, so the 50 ms threshold resolves. See [Resident workflows](sticky-routing.md#resident-workflows) |

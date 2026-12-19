@@ -2816,6 +2816,12 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-sqlite-driver-idle.md`](performance-sqlite-driver-idle.md)
   — an idle SQLite driver waits for its next deadline, not a tick. Idle CPU
   falls 95% with 1,000 parked runs, and a timer fires within 5 ms.
+* [`docs/performance-sqlite-sealed-drain.md`](performance-sqlite-sealed-drain.md)
+  — the drain of the runs that a connection sealed. Each call opened a write
+  transaction on the `TEMP` database, even with nothing to drain. The drain
+  was 5.40% of all `Ir` and 47.59% of all heap bytes in the throughput
+  harness. It now reads first and deletes only a row it read: -41.83% heap
+  bytes and -3.59% `Ir`.
 * [`docs/performance-cold-decision-lent-history.md`](performance-cold-decision-lent-history.md)
   — the Postgres worker lends its history to each replay, and a parked run
   shares that one history with its resident workflow.
@@ -3137,6 +3143,32 @@ standalone note rather than part of the claim-path attribution table above:
   `executor::run_workflow`: O(M×S) at about 172 `Ir` per snapshot byte.
   Baseline only. Skipping the discarded live snapshot, publishing the query
   view lazily and counting loaded bytes at load bound a 56.6% saving.
+* [`docs/performance-entity-snapshot-lazy-live.md`](performance-entity-snapshot-lazy-live.md)
+  — a replayed entity snapshot serialized the live state and dropped it
+  unread. That was 23.29% of the cart replay at N=800. A replay now builds
+  no live value: -28.07% `Ir` for the cart, -14.52% for the counter, and
+  -18.74% heap blocks.
+* [`docs/performance-entity-query-view.md`](performance-entity-query-view.md)
+  — each replayed entity op serialized the state into the query view and
+  dropped the old view. No query reads a view before the loop waits. That
+  was 31.18% of the cart replay at N=800. The loop now publishes it when it
+  waits or ends: -30.85% `Ir` for the cart, -22.88% heap blocks.
+* [`docs/performance-entity-history-bytes.md`](performance-entity-history-bytes.md)
+  — a keyed entity on `SqliteRuntime`, one drive per op. Each cycle
+  serialized the whole history to count its bytes: 53.13% of all `Ir` at
+  N=400. A lent matcher now keeps its count, so a resident cycle counts only
+  the new events: -26.33% `Ir` at N=400, -15.78% heap bytes at N=200.
+* [`docs/performance-entity-cold-cycle-bytes.md`](performance-entity-cold-cycle-bytes.md)
+  — the same workload. The cold cycle after a declined resident counted
+  the whole history again: 36.23% of all `Ir` at N=400. The cold cycle now
+  takes the count of the declined resident: -34.23% `Ir` at N=400, -18.76%
+  heap bytes at N=200.
+* [`docs/performance-resident-fan-out.md`](performance-resident-fan-out.md)
+  — a fan-out of N activities on `SqliteRuntime`. The resident resume runs
+  one step per result and parks every sibling again, so it is quadratic:
+  2.28x the cold replay at N=800. Two lists of waits grew one push at a
+  time: 59.3% of the heap bytes at N=400. They are now sized once: -30.69%
+  heap bytes at N=400, -7.35% `Ir` at N=800. Issue #3166 tracks the rest.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

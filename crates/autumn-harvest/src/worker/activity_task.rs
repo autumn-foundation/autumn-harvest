@@ -15,7 +15,9 @@ use super::activity_run::{
 #[cfg(feature = "wasm-activities")]
 use super::activity_start::lost_marker_committed;
 use super::activity_start::{append_start_or_reconcile, claim_of_task, log_lease_lost};
-use super::activity_timeout::{observe_task_cancellation, warn_llm_calls_after_commit};
+use super::activity_timeout::{
+    observe_task_cancellation, warn_llm_calls_after_commit, warn_writes_after_commit,
+};
 #[cfg(feature = "wasm-activities")]
 use super::attempt_support::refund_debited_token;
 use super::attempt_support::{
@@ -649,6 +651,7 @@ pub(super) async fn process_activity_task(
         worker_id,
         activity_name,
         llm_calls: &[],
+        staged_writes: None,
         // A failure written before the handler runs stores no result.
         result_writer: false,
     };
@@ -790,6 +793,9 @@ pub(super) async fn process_activity_task(
             .and_then(|d| std::time::Duration::try_from(d).ok()),
     )
     .with_metrics(registry.telemetry().metrics.clone())
+    // Issue #3073: the attempt stages write ledger entries only when the
+    // deployment opted in.
+    .with_write_ledger(registry.write_ledger())
     .with_idempotency_key(IdempotencyKey::from_activity_exec_id(activity_id))
     .with_attempt(task_attempt(task))
     // The getter takes the larger of this count and `attempt - 1` (issue
@@ -1198,6 +1204,20 @@ pub(super) async fn process_activity_task(
     } else {
         Vec::new()
     };
+    // Issue #3073: the staged write ledger entries follow the same rule. A
+    // transactional commit already stored its entries, and a failure drops
+    // them.
+    let staged_writes = ctx.take_staged_writes();
+    let staged_writes = if committed_transactionally {
+        if let Some(late) = &staged_writes {
+            warn_writes_after_commit(activity_name, late.len());
+        }
+        None
+    } else if activity_result.is_err() {
+        None
+    } else {
+        staged_writes
+    };
     // The adaptive limit reads a timeout as overload (issue #1836).
     let attempt_deadline = ctx.deadline();
 
@@ -1522,6 +1542,7 @@ pub(super) async fn process_activity_task(
         worker_id,
         activity_name,
         llm_calls: &llm_calls,
+        staged_writes: staged_writes.as_ref(),
         result_writer,
     };
     let finalized = write_activity_result(
@@ -1728,6 +1749,9 @@ struct ActivityAttempt<'a> {
     /// The LLM calls the attempt recorded (issue #1996). A completion
     /// writes them with its event. A failure drops them.
     llm_calls: &'a [crate::llm_ledger::LlmCall],
+    /// The staged write ledger entries of the attempt (issue #3073). A
+    /// completion stores them with its event. A failure drops them.
+    staged_writes: Option<&'a crate::write_ledger::StagedWrites>,
     /// Whether the row asks the worker to write the result (issue #1986).
     /// The attempt decodes the headers once and carries the answer here. A
     /// later decode that fails cannot turn a writer row into a plain one
@@ -1773,6 +1797,7 @@ async fn write_activity_result(
         worker_id,
         activity_name,
         llm_calls,
+        staged_writes,
         result_writer,
     } = *attempt_of;
     let mut conn = crate::pool::acquire_with_retries(pool, FINALIZE_ACQUIRE_ATTEMPTS).await?;
@@ -1818,6 +1843,7 @@ async fn write_activity_result(
             result_writer,
             stored.as_ref(),
             llm_calls,
+            staged_writes,
         )
         .await;
         match outcome {

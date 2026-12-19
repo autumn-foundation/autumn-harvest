@@ -69,16 +69,30 @@ pub const LABELS_CHANGED: &str = "labels_changed";
 /// code of the tool, because a code is tool text.
 pub const TOOL_REFUSED: &str = "tool_refused";
 
+/// The code of an undo whose entry changed after its forward call (issue
+/// #3062).
+///
+/// The token, the live manifest entry or the tool differs from the entry
+/// that the forward recorded. So the inverse is not the one that the
+/// decision saw.
+pub const ENTRY_DIGEST_CHANGED: &str = "entry_digest_changed";
+
+/// The code of an undo of an imported pair whose pins could not be checked
+/// again after a `tools/list_changed` (issue #3062). The token stays open.
+pub const ENTRY_UNCHECKED: &str = "entry_unchecked";
+
 /// The codes of a refusal that leaves its token open. The harness could not
 /// read the source, the root of the tree still runs, or the admission could
 /// not return the pass (issue #3048). Or the request named a child run as
-/// its root (issue #3049). So the inverse never ran.
-const OPEN_CODES: [&str; 5] = [
+/// its root (issue #3049). Or the pins of an imported pair could not be
+/// checked again (issue #3062). So the inverse never ran.
+const OPEN_CODES: [&str; 6] = [
     UNDO_SOURCE_MISSING,
     SOURCE_UNREADABLE,
     super::compensation::ROOT_RUNNING,
     super::compensation::ADMISSION_TOO_LARGE,
     super::compensation::NOT_ROOT,
+    ENTRY_UNCHECKED,
 ];
 
 /// The longest JSON of a [`Compensated`] that the harness returns, in
@@ -239,8 +253,10 @@ impl CompensationStatus {
 
     /// The status as the kernel reads it (issue #3038).
     ///
-    /// A refusal for [`UNDO_SOURCE_MISSING`] or [`SOURCE_UNREADABLE`] reads
-    /// [`Compensation::RefusedOpen`]. Each other refusal reads
+    /// A refusal that leaves its token open reads
+    /// [`Compensation::RefusedOpen`]. These are [`UNDO_SOURCE_MISSING`],
+    /// [`SOURCE_UNREADABLE`], [`ENTRY_UNCHECKED`] and the codes of an
+    /// admission that cannot run. Each other refusal reads
     /// [`Compensation::Refused`].
     #[must_use]
     pub fn kernel(&self) -> Compensation {

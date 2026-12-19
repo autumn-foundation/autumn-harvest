@@ -184,6 +184,8 @@ pub async fn start_tool(
         State(api_state(handle, flags)),
         Path(name),
         None,
+        // A tenant-bound caller never reaches a tool, so no tenant applies.
+        None,
         headers,
         body,
     )

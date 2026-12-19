@@ -1491,7 +1491,7 @@ jobs:
           manifest-key: ${{ github.job }}-${{ strategy.job-index }}
       # The shards install the same version. The archive format is internal
       # to nextest, so the two ends must agree.
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         if: needs.changes.outputs.code == 'true'
         with:
           tool: cargo-nextest@0.9.111
@@ -1731,7 +1731,7 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: cargo xtask ci runner free-disk
       # The same version as `test-db-archive`, which wrote the archive.
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         if: needs.changes.outputs.code == 'true'
         with:
           tool: cargo-nextest@0.9.111
@@ -2347,6 +2347,12 @@ jobs:
         run: "cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --lib -- sqlite:: sqlite_split_tests state::tests"
       - name: SQLite plugin end-to-end suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin
+      # The metrics scrape tests need the `metrics` feature, which the
+      # suite above leaves off.
+      - name: SQLite plugin metrics scrape tests
+        run: cargo test -p autumn-harvest-plugin --features sqlite,metrics --test sqlite_plugin -- observability_parity
+      - name: Clippy autumn-harvest-plugin (sqlite and metrics features)
+        run: cargo clippy -p autumn-harvest-plugin --features sqlite,metrics --lib --test sqlite_plugin -- -D warnings
       # Per-tenant Harvest in a SQLite fleet (issue #2472). No Docker.
       - name: SQLite plugin fleet suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test sqlite_plugin_fleet
@@ -2742,6 +2748,16 @@ jobs:
         # check covered them. Nothing compiled them against the API.
         # See xtask/src/check/dags_schedules_examples.rs.
         run: cargo xtask check dags-schedules-examples
+      - name: Check chapter 7 reliability-knob snippets compile
+        # Chapter 7 shows 11 retry, timeout, SLA, continue-as-new and
+        # versioning blocks a reader pastes verbatim. Nothing compiled them.
+        # See xtask/src/check/reliability_knobs_examples.rs.
+        run: cargo xtask check reliability-knobs-examples
+      - name: Check activities page snippets compile
+        # The activities page shows 8 heartbeat, cancellation, interceptor
+        # and local-activity blocks. Nothing compiled them.
+        # See xtask/src/check/activities_examples.rs.
+        run: cargo xtask check activities-examples
       - name: "Run agent guide snippet guards (issue #2482)"
         # The guards refuse a Rust fence that rustdoc skips in the two agent
         # guides. They also check the harness and the step below.
@@ -3014,7 +3030,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check (advisories, licenses, bans, sources)

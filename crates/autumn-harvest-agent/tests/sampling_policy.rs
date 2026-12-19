@@ -533,6 +533,7 @@ async fn the_tool_call_activity_checks_the_effect_set_again() {
         approval: None,
         precondition: None,
         undo_intent: None,
+        entry_digest: None,
     };
     // A decision recorded on a worker with other rules still cannot run it.
     let refused = harness

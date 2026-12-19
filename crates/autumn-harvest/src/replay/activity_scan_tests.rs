@@ -2155,3 +2155,70 @@ fn the_scan_role_and_the_external_key_agree() {
     }
     assert_eq!(terminals, 6, "the six external terminal kinds");
 }
+
+fn started(id: ActivityExecId) -> WorkflowEvent {
+    WorkflowEvent::ActivityStarted {
+        activity_id: id,
+        worker_id: crate::types::WorkerId::new("w"),
+    }
+}
+
+/// An activity that started, but has no terminal event, is still open.
+/// Its start and heartbeat are not drift when the drive ends there.
+#[test]
+fn the_progress_of_an_open_activity_is_not_drift() {
+    each_mode(|pad| {
+        let a = ActivityExecId::new();
+        let mut matcher = HistoryMatcher::new(join(vec![
+            vec![scheduled(a, "x"), started(a)],
+            padding(pad),
+            vec![
+                WorkflowEvent::ActivityHeartbeat {
+                    activity_id: a,
+                    details: Value::Null,
+                },
+                WorkflowEvent::WorkflowCancelled {
+                    reason: "stop".into(),
+                },
+            ],
+        ]));
+        assert_eq!(
+            matcher.match_activity("x"),
+            HistoryMatch::ActivityInProgress { activity_id: a },
+            "pad {pad}"
+        );
+        assert!(!matcher.has_non_lifecycle_unconsumed(), "pad {pad}");
+    });
+}
+
+/// Two open activities of one join keep their starts. Neither start is
+/// drift.
+#[test]
+fn the_starts_of_two_open_activities_are_not_drift() {
+    let a = ActivityExecId::new();
+    let b = ActivityExecId::new();
+    let mut matcher = HistoryMatcher::new(vec![
+        scheduled(a, "x"),
+        scheduled(b, "y"),
+        started(a),
+        started(b),
+    ]);
+    assert_eq!(
+        matcher.match_activity("x"),
+        HistoryMatch::ActivityInProgress { activity_id: a }
+    );
+    assert_eq!(
+        matcher.match_activity("y"),
+        HistoryMatch::ActivityInProgress { activity_id: b }
+    );
+    assert!(!matcher.has_non_lifecycle_unconsumed());
+}
+
+/// Control: an activity that the code never schedules is still drift. Its
+/// schedule comes before its start, so the schedule flags.
+#[test]
+fn an_unmatched_schedule_with_a_start_is_still_drift() {
+    let a = ActivityExecId::new();
+    let matcher = HistoryMatcher::new(vec![scheduled(a, "x"), started(a)]);
+    assert!(matcher.has_non_lifecycle_unconsumed());
+}

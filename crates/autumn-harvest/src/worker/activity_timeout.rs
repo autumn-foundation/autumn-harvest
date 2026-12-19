@@ -321,6 +321,20 @@ pub(super) async fn record_schedule_to_close_activity_timeout(
     .await
 }
 
+/// Warn when write ledger entries were staged during a transactional
+/// commit (issue #3073). `record_write` refuses an entry after the commit,
+/// so only an entry that raced the commit reaches here. It has no row.
+pub(super) fn warn_writes_after_commit(activity_name: &str, dropped: usize) {
+    if dropped > 0 {
+        tracing::warn!(
+            activity = activity_name,
+            dropped,
+            "write ledger entries staged during the run_transactional commit are not in the \
+             ledger; stage them before the commit"
+        );
+    }
+}
+
 /// Log the LLM calls an activity recorded after its transactional commit.
 ///
 /// The commit already wrote the completion, so the engine drops these calls

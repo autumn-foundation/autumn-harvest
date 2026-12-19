@@ -1878,7 +1878,8 @@ payloads. The probe then reads an offloaded source input, and offloads a
 large probe input.
 
 The default of `RefinePolicy::probe_effects` is `[read_only]`. An empty set
-refuses each tool. SQLite has no fork, so its host returns
+refuses each tool. The SQLite agent host does not run a live probe yet,
+although `SqliteRuntime::fork` serves the fork. So it returns
 `EvalError::Unsupported`. A refused overlay, an erased source or a source
 that is not an `agent_loop` run writes nothing. The design is in
 [`DESIGN-2378.md`](design/DESIGN-2378.md).
@@ -2404,7 +2405,8 @@ answers a wait with the "Answer agent wait" form.
 **Profile overlays (issue #2374).** The `profile` commands use the routes
 of the overlay store. Install the store with
 `HarvestPlugin::agent_overlay_store`. Without it, each route is `404`. The
-SQLite plugin does not serve these routes yet (epic #2466).
+SQLite plugin serves these routes on its control router, and writes their
+audit rows to the Harvest file.
 
 - `list` shows each version with its provenance and created time. The
   active version has `active: true`.
@@ -3378,7 +3380,8 @@ with the non-retryable error `SamplingPolicyInvalid`.
 Only an operator. The routes are `PUT` and `DELETE`
 `/admin/agents/{kind}/sampling-policy`, and both need the operator role.
 Without it, the call returns 403 and nothing changes. `GET` reads the
-policy and its newest audit rows.
+policy and its newest audit rows. On the SQLite plugin, the policy and
+both audit trails live in the control Harvest file.
 
 ```sh
 harvest agents sampling policy researcher show
@@ -3760,8 +3763,8 @@ admits the check. The checks go in this order:
 3. A profile with a tenant belongs to the tenant of the run
    (`other_tenant`). On Postgres, the run tenant that the engine keeps
    applies, not `AgentTask::tenant`. So a run with no tenant cannot use a
-   profile with a tenant. SQLite keeps no run tenant, so there
-   `AgentTask::tenant` applies.
+   profile with a tenant. SQLite keeps the run tenant too, so the same
+   rule holds there.
 4. `retries` is at most `max_answer_retries` (`too_many_answer_retries`).
 5. The policy allows the scorer and its judge model
    (`scorer_not_allowed`, `judge_model_not_allowed`).
@@ -3926,9 +3929,9 @@ On Postgres, install `postgres::Sources::new(pg)` and start the workflow
   re-probe with `probe_effects`. The fork applies the overlay under the
   policy ceilings, as the stages do. The fork id comes from the
   idempotency key of the probe activity. A retry after a crash waits for
-  the fork of the first attempt, and forks nothing. SQLite has no fork,
-  so the probe records `live re-probe skipped: SQLite has no fork` in the
-  stage notes.
+  the fork of the first attempt, and forks nothing. The SQLite agent host
+  does not run a live re-probe yet, so the probe records
+  `live re-probe skipped: SQLite has no fork` in the stage notes.
 - **Compose and select.** An `OverlayComposer` reads the probes under
   opaque ids, with the anonymised pool. The pool redacts
   each route that a probe asked for, with its model id. So a route that a
@@ -4175,8 +4178,8 @@ a tool call, and a call with no recorded outcome gets an error stub
 asks for a live re-probe on a fork. The tool-call activity of that fork
 runs only the `ToolEffect`s of `probe_effects`. By default,
 `probe_effects` holds `read_only` only. So a live re-probe runs no tool
-that declares a write. SQLite has no fork, so a SQLite run skips the
-live re-probe and notes it.
+that declares a write. The SQLite agent host does not run a live re-probe
+yet, so a SQLite run skips it and notes it.
 
 ### Adoption
 
@@ -4537,12 +4540,15 @@ pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
 `Shadow` mode, which only counts what a gate would do. A run that does not
 opt in still records the same bytes as before. Phase 2 adds outcome kinds
 and allows the `Enforce` mode (issue #3031). Phase 3 adds undo tokens and
-compensation, and lifts the class clamp (issue #3052).
+compensation, and lifts the class clamp (issue #3052). Phase 4 imports the
+tools of an MCP server at the top class (issue #3067). Phase 5 records
+each resolved write in an opt-in [write ledger](#the-write-ledger-phase-5).
 [Shadow mode](#shadow-mode-phase-1) below tells an operator how to opt in
 safely. [Enforce mode](#enforce-mode-phase-2) says when to turn it on.
 [The lift of the class clamp](#the-lift-of-the-class-clamp-phase-3) says
 what phase 3 changes for a tool that declares a class below
-`Irreversible`.
+`Irreversible`. [Imported MCP tools](#imported-mcp-tools-phase-4) says how
+an operator pins an imported tool.
 
 **Declare a tool.** `Tool` has new provided methods. A tool that
 overrides none of them keeps its behaviour and reads as `Irreversible`.
@@ -4802,8 +4808,12 @@ never lower a Deny, and the pivot rule ignores them.
   harness holds an equal waiver, because any client can start a run.
   `AgentHarness::waiver` refuses a waiver with no source or of an unknown
   kind.
-- A `native` waiver matches a compiled-in tool. An `mcp` waiver matches
-  nothing until phase 4. A waiver of a demoted tool matches nothing.
+- A `native` waiver matches a compiled-in tool by its exact name, and
+  never an imported MCP tool. An `mcp` waiver names the server, the tool
+  on the server and the `entry_digest` of its manifest entry. It matches
+  only while that entry applies with that digest. A drift or a new pin
+  voids it, so the tool asks again. A waiver of a demoted tool matches
+  nothing.
 
 **Units and the pivot rule.** A unit is a span of work that may hold at
 most one pivot: compensable steps, then one irreversible step, then
@@ -5375,4 +5385,350 @@ Read the
 in the phase 3 upgrade guide before you deploy. It also lists each struct
 literal that breaks and the undo source that each worker installs. The
 [phase 3 gate](design/DESIGN-2972-3-compensation.md#10-gate-and-what-it-ships)
+lists what the phase ships.
+
+### Imported MCP tools (phase 4)
+
+Phase 4 lets an agent call the tools of another MCP server (issue #3067).
+The server is untrusted. Its hints can only raise the class of a tool. Only
+an operator manifest entry lowers one, and an imported tool is never
+`Clean`. Section 5.1 of
+[DESIGN-2972-4-mcp.md](design/DESIGN-2972-4-mcp.md#51-mcp-manifest) holds
+the rules as built. Phase 4 adds no `WorkflowEvent` variant, no migration
+and no patch id. A run that registers no imported tool records the same
+bytes as before.
+
+**Connect a server.** `McpImportClient` lists and calls the tools of one
+server over an `ImportTransport`. Phase 4 ships no network transport, so
+the operator writes one, for example over Streamable HTTP. Issue #3120
+tracks a shipped HTTP transport. A transport does these things:
+
+- It returns the JSON-RPC `result` of `tools/list` and `tools/call`. It
+  reports each fault after the send as `TransportFault::NoAnswer`, so the
+  outcome is unknown, never a success.
+- It passes each `notifications/tools/list_changed` to
+  `ListChanges::observe`. Give it the count of the client
+  (`McpImportClient::list_changes`). It calls
+  `ListChanges::session_started` at each new session, so the first list of
+  that session checks the pins again.
+- It checks the credentials of the principal in
+  `ImportTransport::authorization`, and it sends nothing to the server
+  there. A request returned there parks the call before the send.
+- Each method is safe to drop at any await. The client drops it at the
+  deadline.
+
+A request with no deadline ends after one minute. Set
+`McpImportClient::with_timeout` to the tool budget of the harness. Build
+one `McpTool` for each listed tool with `McpTool::new`, and register it
+with `AgentHarness::tool`. `McpTool::with_name` gives an alias when two
+servers list the same name.
+
+```rust,no_run
+use std::sync::Arc;
+
+use autumn_harvest_agent::AgentHarness;
+use autumn_harvest_agent::mcp_import::{
+    Bounds, ImportTransport, Manifest, McpImportClient, McpTool,
+};
+
+async fn import_crm(
+    mut harness: AgentHarness,
+    transport: Arc<dyn ImportTransport>,
+    manifest: &Manifest,
+) -> Result<AgentHarness, Box<dyn std::error::Error>> {
+    let client = Arc::new(McpImportClient::shared("crm", transport));
+    let listing = client.list_tools(&Bounds::default()).await?;
+    for (tool, _definition) in listing.tools() {
+        let adapter = McpTool::new(Arc::clone(&client), &listing, tool, manifest)?
+            .with_name(format!("crm_{tool}"));
+        harness = harness.tool(adapter.shared());
+    }
+    Ok(harness)
+}
+```
+
+**With no entry.** An imported tool with no entry is
+`(External, Irreversible)`. It is not retriable, and `idempotent()`,
+`reconciles()` and `compensates()` are false. A server hint never lowers
+it: `readOnlyHint: true` keeps the top cell, and `idempotentHint: true`
+sets no flag. So under `Enforce` the table asks for each call, and under
+`Shadow` it only counts the Ask. A draw or a probe under `Enforce` refuses
+each imported tool, a pinned read included, because the speculative rule
+admits a `HarnessVerified` `Clean` read only.
+
+**Pin an entry.** The manifest holds one entry for each `(server, tool)`
+pair. It comes from operator config (`Manifest::from_json`) or operator
+code (`Manifest::load`), and no database table holds it. An entry sets the
+`scope`, a `class` of `residue` or `irreversible`, and the flags
+`idempotent`, `reconciles`, `retriable` and `trusts_refusal`. Load refuses
+`clean`. An entry with `retriable` and `idempotent` is a trusted basis for
+R, as a built-in on the fixed list is.
+
+Each entry pins the SHA-256 digest of each canonical definition that it
+names: the forward, the inverse and each read. Compute each pin with
+`mcp_import::canonical::definition_digest` on the definition that the
+server lists. An outside JCS tool can differ by one bit on a long decimal.
+An entry applies only while each live definition matches its pin. A
+server hint still raises a pinned scope. `openWorldHint: true` raises it to
+`External`, and `readOnlyHint: false` or `destructiveHint: true` raises a
+scope below `Write` to `Write`.
+
+```rust
+use autumn_harvest_agent::mcp_import::canonical::definition_digest;
+use autumn_harvest_agent::mcp_import::{Manifest, ManifestError, Proof, Refusal};
+use serde_json::json;
+
+let member_schema = json!({
+    "type": "object",
+    "properties": {"team": {"type": "string"}, "user": {"type": "string"}},
+    "required": ["team", "user"]
+});
+let add_member = json!({
+    "name": "add_member",
+    "description": "Add a user to a team.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "team": {"type": "string"},
+            "user": {"type": "string"},
+            "idempotency_key": {"type": "string"}
+        },
+        "required": ["team", "user"]
+    }
+});
+let remove_member = json!({
+    "name": "remove_member",
+    "description": "Remove a user from a team.",
+    "inputSchema": member_schema.clone()
+});
+let get_member = json!({
+    "name": "get_member",
+    "description": "Tell whether a user is a member of a team.",
+    "inputSchema": member_schema
+});
+
+let config = json!({"entries": [{
+    "server": "crm",
+    "tool": "add_member",
+    "forward_digest": definition_digest(&add_member),
+    "scope": "external",
+    "class": "residue",
+    "key_param": "idempotency_key",
+    "inverse": {
+        "tool": "remove_member",
+        "inverse_digest": definition_digest(&remove_member),
+        "scope": "external",
+        "target_params": {"team": "$.args.team", "user": "$.args.user"}
+    },
+    "classify": {
+        "tool": "get_member",
+        "read_digest": definition_digest(&get_member),
+        "params": {"team": "$.args.team", "user": "$.args.user"},
+        "present": "member"
+    }
+}]});
+let manifest = Manifest::from_json(&config.to_string()).expect("the manifest loads");
+let entry = manifest.entry("crm", "add_member").expect("the pair has an entry");
+assert_eq!(entry.proof(), Proof::Classify);
+
+// A constant can name any object, so load refuses it as a target.
+let mut constant = config.clone();
+constant["entries"][0]["inverse"]["target_params"]["team"] = json!("ops");
+let refused = Manifest::from_json(&constant.to_string());
+assert!(matches!(
+    refused,
+    Err(ManifestError::Refused { refusal: Refusal::Constant { .. }, .. })
+));
+```
+
+**Target params (R28).** An inverse names each of its arguments as a
+target param. Each one maps only from `$.args.<ptr>`, from `$.key` (the
+forward key, which needs a `key_param`), or from `$.result.<ptr>`. A
+`$.result` target needs `requires_key_readback`, a forward `key_param` and
+a `readback`. Load refuses a constant, model text, a free param, an unknown
+root and an inverse with a wider scope than the forward.
+
+**The proof of an inverse.** A target from `$.args` proves nothing about
+the prior state, so an inverse needs one of two proofs. Without one, the
+forward gates as `Irreversible` and its undo is `Unsupported`.
+
+- An inverse of `$.args` and `$.key` targets needs a `classify` read. It
+  names a read tool, its digest, its params and the `present` pointer into
+  the structured result of the read. The adapter runs it in
+  `agent_tool_effect`, before the send. An answer of `true` means that the
+  target already holds the effect: the forward runs and mints a token that
+  discards nothing. Its undo is `AlreadyRestored`. A read that fails, an
+  answer of another shape and a re-run refuse the forward before the send.
+  A `classify` read on an entry with a `readback` decides the token too.
+- An inverse with a `$.result` target needs a `readback` by the forward
+  key, at compensation. A target binds only when the structured result of
+  the read holds the same value at the same pointer. A miss or a failed
+  read gives `Unsupported`. Another value gives `Unsupported` and demotes
+  the pair. The target is unconfirmed at the decision, so the table asks
+  for the forward at any scope.
+- Inverse arguments over 2048 bytes mint no token.
+
+Only a run where phase 3 acts runs a read or mints a token: `Enforce`
+under the patch `agent_reversibility_compensation`.
+
+**Filled params.** The harness fills the param that `key_param` names with
+the forward key of the call, `ToolContext::effect_key`. It fills the param
+that `precondition_param` names with the precondition of the call, for
+example `{"kind":"if_match","version":"v3"}`. The model does not see either
+param, and a call whose model arguments set one is refused before the
+send. The adapter does not capture, so today the effect route refuses a
+precondition for it, and the precondition fill does not act yet.
+
+**Failures.** The adapter maps each server error and each `isError` result
+to `ErrorKind::Tool`, so the outcome is unknown. Only an entry with
+`trusts_refusal` reads the JSON-RPC codes `-32700`, `-32600`, `-32601` and
+`-32602` as `Refused`. A refusal before the send reached no server, so a
+first start records `NoEffect`. After an earlier start, that start may have
+sent the call, so the refusal is a refused re-run and its outcome is
+unknown. A timeout of the client records the cause `tool_error`,
+and it is unknown too. An answer of the server that asks for an
+authorization came after the send, so it is unknown as well.
+
+**Drift.** After a `tools/list_changed` the pair reads as top until a
+recheck: `McpTool::refresh`, or the next call of the pair. The tool-call
+activity checks a stale pair before it reads the class of an opted-in call,
+so a notification for another tool raises no class. Call
+`McpTool::refresh` once the transport sees the notification. A recheck
+that finds a changed or missing definition demotes the pair to
+`(External, Irreversible)` until a new pin. No listing lifts a demotion. A
+new pin has a new `entry_digest`, so it applies. The demoted pairs live in
+the client, so a restart forgets them, and its first list checks each pin
+again. Each worker holds its own set. Each worker that lists a changed
+definition demotes the pair. An undo demotion stays on the worker that ran
+the undo. `McpImportClient::with_demotions` shares one set between two clients
+of one server.
+
+**The recorded digest.** In a run where phase 3 acts, the model-turn
+activity records the `entry_digest` of each imported call with its class.
+The workflow copies it into the request, and the call runs on
+`agent_tool_effect`. When the live entry differs, the adapter refuses the
+send with "call the tool again". An undo compares the recorded digest,
+the digest of its token and the live digest.
+
+- A mismatch gives `entry_digest_changed`. It settles the token, so the
+  undo escalates, and it demotes the pair.
+- A stale pair whose listing fails gives `entry_unchecked`. The token stays
+  open, because nothing proves a change.
+- A failed inverse demotes the pair too, on the worker that ran it only.
+
+**Waivers.** An `mcp` waiver names the server, the tool on the server and
+the `entry_digest`. A `native` waiver never matches an imported tool. A
+drift or a new pin voids an `mcp` waiver, so the tool asks again. Under a
+mandate, an `mcp` waiver of a tool with an alias is dropped, so the cell
+can only rise.
+
+**Run demotions.** The violation rule of phase 1 demotes an imported tool
+in the run tree under its model name, not under its `mcp` key. Clear it
+with `harvest agents demotion clear "$ID" --tool <name>`. A clear with
+`--mcp` matches no entry of an imported tool yet, and a new pin does not
+lift a run demotion. Issue #3119 tracks the fix.
+
+**Export.** The other direction publishes a workflow to MCP clients. Its
+[export hints](mcp-tools.md#export-hints-issue-3065) set
+`destructiveHint`, `idempotentHint` and the class key on the MCP Tasks
+route only.
+
+Read the
+[drain before an imported tool](upgrading/agent-mcp-import.md#drain-before-an-imported-tool-in-an-enforce-run)
+in the phase 4 upgrade guide before you deploy. It also lists each struct
+literal and signature that breaks. The
+[phase 4 gate](design/DESIGN-2972-4-mcp.md#10-gate-and-what-it-ships)
+lists what the phase ships.
+
+### The write ledger (phase 5)
+
+Phase 5 records each resolved write of the agent in an opt-in write ledger
+(issues #3068 to #3077). A record holds codes, ids, times and keyed
+digests only, never a payload. It streams to a sink of your SIEM under a
+keyed chain. It is not a Ledger profile of `docs/ledger/`, which describes
+SQL. Phase 5 adds no `WorkflowEvent` variant, no writer of
+`harvest_events` and no patch id.
+
+**Turn it on.** The ledger is off by default. The switch is an engine
+option, so it works on both backends:
+
+| Where | Call |
+|---|---|
+| Postgres | `HarvestBuilder::write_ledger(config)` |
+| SQLite | `SqliteRuntime::set_write_ledger(Some(Arc::new(config)))` |
+| `HarvestPlugin` | `HarvestPlugin::write_ledger(config)` |
+
+`reversibility::ledger::write_ledger_config` builds the config. It names
+the four write-path activities in `WRITE_PATH_ACTIVITIES`. The names are
+reserved for a codes-only row of a terminal timeout or cancel, and no
+engine path reads them yet. The root seals
+the digest key of each run, so keep it outside the database.
+
+```rust
+use autumn_harvest::builder::HarvestBuilder;
+use autumn_harvest::ledger_digest::LedgerRoot;
+use autumn_harvest::write_ledger::LedgerCode;
+use autumn_harvest_agent::reversibility::ledger::{
+    WRITE_PATH_ACTIVITIES, write_ledger_config,
+};
+
+fn with_ledger(
+    builder: HarvestBuilder,
+    root: &[u8],
+) -> Result<HarvestBuilder, Box<dyn std::error::Error>> {
+    let root = LedgerRoot::from_bytes(root)?;
+    let config = write_ledger_config(LedgerCode::new("root-2026")?, root)?;
+    for name in WRITE_PATH_ACTIVITIES {
+        assert!(config.is_write_activity(name));
+    }
+    Ok(builder.write_ledger(config))
+}
+```
+
+Add `WriteLedgerConfig::with_export` to stream the rows. Without an export
+the rows stay in the store.
+
+**What the agent records.** With the switch on, each reversibility mode
+writes rows, `Off` included. A row holds what history holds. With
+reversibility `Off`, the outcome kind and the class are `null`.
+
+- A resolved call of `agent_tool_call`, `agent_tool_effect` or
+  `agent_tool_reconcile` stages one `call` row through
+  `reversibility::ledger::stage_call`. The digest of the input covers the
+  JSON bytes of the arguments, under the role `tool_args`. The digest of
+  the output covers the result text that the model reads, under the role
+  `tool_result`.
+- A call with an unknown outcome and its reconcile record two rows.
+- `agent_tool_compensate` stages one `compensation` row through
+  `stage_compensation`. It names the compensated call and its status, and
+  holds no digest. So a compensation run creates no key.
+- A tool name or a call id that fails the id check records as `null`. The
+  row still records.
+- The row keeps the tool name only when the name resolves to a tool of the
+  mandate that the harness knows. The model chooses the name, so an
+  unknown name can hold personal data, and erasure never reaches a ledger
+  row. A refused or unknown tool records the name as `null`.
+- The waiver field stays `null`, because the activity input does not
+  carry the waiver of the model turn.
+- A terminal timeout or a cancel writes no row yet, on either backend.
+
+A ledger write changes no decision. The engine stores the staged rows in
+the transaction that completes the attempt, so a failed attempt and a
+replay write none.
+
+**Erasure.** Each digest is an HMAC under a random key of the run. Postgres
+erasure destroys that key, and changes no ledger row. So the chain still
+verifies. The live store and the root cannot recompute an old digest. A
+backup, replica or WAL copy from before the erasure keeps the sealed key
+until it expires (docs/audit-export.md). SQLite erasure destroys the key
+in the same way. `SqliteRuntime::destroy_write_ledger_key`, or
+`HarvestSqlite::destroy_write_ledger_key` under `HarvestPlugin`, destroys
+the key of one run on its own.
+
+[The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
+section of the audit export guide holds the fields, the OCSF shape, the
+digest formula, the chain field order and the erasure rule. Read the
+[write ledger upgrade guide](upgrading/agent-write-ledger.md) before you
+turn it on. The
+[phase 5 gate](design/DESIGN-2972-5-ledger-export.md#10-gate-and-what-it-ships)
 lists what the phase ships.

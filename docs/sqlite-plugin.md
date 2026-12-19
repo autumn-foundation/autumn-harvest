@@ -219,6 +219,27 @@ The auth layer and the #1802 mutation gate cover these routes too. The gate
 passes a read, and a read opens its tenant, which starts its driver. Put the
 API behind `api_with_auth` outside `dev`.
 
+### The fleet key and the run tenant
+
+The fleet key picks a Harvest file. The run tenant is a verified claim on
+one run (issue #1977), as on Postgres. A start by a tenant-bound caller
+stamps the tenant, and each later call checks it on the row.
+
+- **A tenant run lives in the file of its tenant.** A tenant-bound caller
+  is bound to the file of its tenant on every route. On a control route,
+  such as `POST /harvest/workflows/{name}/start`, the API serves the fleet
+  file of the verified tenant. A run with no tenant stays in the control
+  file.
+- **A tenant route must name the verified tenant.** The path key of
+  `/tenants/{key}/..` fills the tenant header. So a caller bound to `acme`
+  gets `403` on `/tenants/globex/..`, with an audit row.
+- **The row check stays.** In a `slot` fleet many tenants share one file.
+  A run of another tenant in the same file is `404`, the same as an unknown
+  id. An agent id and a workflow id are unique for each file, not for each
+  tenant.
+- **No tenant file, no run.** The binding never creates a tenant. A
+  tenant-bound call for a tenant with no file is `404`.
+
 ### Waking a closed tenant
 
 The fleet closes an idle tenant, and a closed tenant runs no driver. So each
@@ -272,6 +293,13 @@ sequenceDiagram
 
 ### Limits
 
+- With ownership, the payload store deletes no blob: no orphan sweep and
+  no purge release. Other hosts keep some tenant files, so a blob can
+  have a reference that this host cannot read. See
+  [Payload store](#payload-store).
+- With `restore_missing` replication, the payload store deletes no blob
+  either. A tenant can exist only in its replica until its next open, so
+  this disk does not show every reference.
 - A closed tenant runs no timer, retry or activity until the wake sweep
   opens it. An app with no control database runs no sweep: the next open
   resumes the runs, and the boot logs a warning.
@@ -431,6 +459,17 @@ flowchart LR
 - **Worker labels.** `WorkerConfig::labels` are the labels of each file. An
   activity with `requires` runs only when they meet it. See
   [the backend guide](sqlite-backend.md#activity-dispatch-options).
+- **Cost hold.** `cost_deferrable_activities` and
+  `WorkerConfig::with_cost_hold` hold their activity types while the cost
+  signal is high, as on Postgres. Each driver shares the one hold, so one
+  signal holds every file. A held task stays `PENDING`. The driver wakes at
+  `cost_hold_recheck` to read the signal again. A local activity in the
+  hold fails the build. See [Cost-aware deferral](cost-deferral.md).
+- **Pause ceiling.** `WorkerConfig::max_workflow_pause_duration` is the
+  longest pause of a run in each file. A longer pause resumes itself, as on
+  Postgres. `HarvestSqlite::pause_workflow` and `resume_workflow` pause and
+  resume a run from app code. See
+  [the backend guide](sqlite-backend.md#pause-and-resume-a-run-issue-2938).
 
 ## App state in activities
 
@@ -526,17 +565,75 @@ delays the next write. An activity runs on the driver task, so make these
 calls from app code. A call from an activity body can wait for its own
 driver and hang.
 
-SQLite keeps no run tenant, so an answer check admits the tenant that the
-task declares. The agent keys its memory and its workspace by agent id,
-with no tenant. So the build refuses `agent` with `sqlite_per_tenant()`.
+An answer check reads the run tenant, as on Postgres. A task tenant alone
+admits nothing.
+
+The agent keys its stores by agent id, with no tenant. With
+`sqlite_per_tenant()`, each tenant driver shares the one harness. So the
+plugin puts the memory, episode, transcript, workspace and response cache
+keys of a tenant run in the namespace of its fleet database. Two tenants
+with one agent id then keep their own data. A run on the control driver
+keeps the keys as they are. A store call off every driver has no tenant,
+so the harness refuses it. A `CacheScope::Shared` response cache stays
+shared, as its scope asks. In a `slot` fleet, the tenants of one slot
+share one namespace, as they share one Harvest file. The overlay,
+sampling policy, directory and mesh spend stores hold data of a kind or
+of the app, so they keep their keys.
 
 The agent reads its profile overlays through the store of the harness,
 such as `SqliteOverlayStore` in a file of its own. In a fleet database that
 a replicator checkpoints, open it with `SqliteOverlayStore::with_connector`.
 Each call then opens its own connection with the pragmas of the fleet. See
-the profile overlay section of `docs/agent-adapter.md`. The
-`/agents/{kind}/profile` routes still need Postgres, so the build refuses
-`agent_overlay_store`.
+the profile overlay section of `docs/agent-adapter.md`.
+
+Pass the same store to `HarvestPlugin::agent_overlay_store` to serve the
+`/agents/{kind}/profile` routes, as on Postgres. The control router serves
+them and the `/admin/agents/{kind}/sampling-policy` routes. The sampling
+policy lives in the control Harvest file. Each audit row of these routes
+goes to that file, so `GET /admin/audit` lists it. No `/tenants/{key}/..`
+route serves them, because the stores are global to the app.
+
+## The write ledger
+
+`HarvestPlugin::write_ledger(config)` turns on the opt-in write ledger of
+agent writes (epic #2972, phase 5). It is off by default. It works as on
+Postgres:
+
+- The driver gives the config to the runtime of the control file and of
+  each fleet tenant file. Each file holds its own ledger tables and its
+  own digest keys.
+- With the switch on, each resolved write of the agent stores one row in
+  the transaction that completes its attempt. A run that does not opt in
+  writes no ledger row.
+- With `WriteLedgerConfig::with_export`, a pump streams the rows at the
+  driver tick. The claim and the apply run on the driver, and the delivery
+  on a task of its own. The control file streams as
+  `harvest_write_ledger`, and each fleet tenant file under its own stream
+  id. A tenant id over 36 bytes does not fit a stream id, so that file
+  records its ledger and streams nothing. The plugin logs an error.
+- Each file draws a random shard once, when it is created. A fleet file
+  that you delete and create again under the same tenant id gets a new
+  shard, so a receiver never drops its new records as duplicates.
+- A fleet tenant file that the plugin wakes for its due work sends its
+  ledger backlog before the file closes. A file that closes with a backlog
+  records a wake, so the rows stream without a new run.
+- `POST /workflows/{id}/erase-payloads` destroys the key of each run that
+  it erases. `HarvestSqlite::destroy_write_ledger_key` destroys the key of
+  one run on its own. `HarvestFleet::open_for` gives the handle of a
+  tenant.
+
+The build does not refuse the write ledger with `sqlite_per_tenant()`. The
+agent runs per tenant too (see [The durable agent](#the-durable-agent)), so
+each tenant file records the ledger rows of its own agent runs, and of each
+activity of your own that calls `ActivityContext::record_write`.
+
+[The write ledger](audit-export.md#the-write-ledger-of-agent-writes-epic-2972)
+section of the audit export guide has the fields, the OCSF shape, the
+keyed digests, the chain and the erasure rule.
+
+The write ledger is not the audit export. The `audit_export_webhook`,
+`audit_export_sink` and other `audit_export_*` options do nothing on SQLite
+yet: this backend streams no `harvest_audit_log` row until #2947.
 
 ## The transactional outbox
 
@@ -605,22 +702,28 @@ stores, so it can be a subset of the Postgres body.
 | Route | Notes |
 | --- | --- |
 | `GET /health`, `/health/live`, `/health/ready` | `/health` adds `backend: "sqlite"` and `path`. `/health/ready` reads the file |
-| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `limit`, `page_size`, `cursor` |
+| `GET /workflows` | `workflow_name`, `workflow_id`, `workflow_id_prefix`, `state`, `owner`, `severity`, `legal_hold`, `limit`, `page_size`, `cursor` |
 | `GET /workflows/registered` | |
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
 | `GET /workflows/{id}/result` | `wait` |
-| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429` |
-| `POST /workflows/{workflow_name}/signal-with-start` | |
-| `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query |
-| `POST /workflows/{id}/cancel`, `/terminate` | optional `reason` |
+| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429`. A DAG answers `400`. Each call adds the Postgres audit row |
+| `POST /workflows/{workflow_name}/signal-with-start` | A DAG answers `400`. Each call adds the Postgres audit row |
+| `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
+| `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
 | `GET`/`POST /workflows/{id}/query/{query_name}` | |
 | `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
+| `GET /workflows/{id}/update/{update_id}/result` | searches the retry chain, deepest first. `200`, `409`, `202` or `404`, as on Postgres |
+| `POST /workflows/{workflow_name}/update-with-start` | starts or attaches, and runs the update in the request. Each call adds the Postgres audit row. See [Update-with-start](#update-with-start) |
+| `GET /workflows/{id}/queries` | the sorted names of the query handlers of the run |
+| `GET /workflows/types/{workflow_name}/handlers` | the declared query and update handlers. An unknown type lists none |
 | `GET /workflows/by-id/{workflow_name}/{workflow_id}` | also `/result` |
-| `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | |
+| `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | adds the audit row of the execution route. A key with no run adds one failed row on this route |
+| `GET`/`POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` | wraps the answer as `execution_id` and `result` |
+| `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` | admin only. Optional `reason`. The row of the cancel names the execution route, as on Postgres |
 | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
 | `GET /workflows/count` | `group_by`, `workflow_name`, `state`, `started_after`, `started_before`, `limit_groups` (#2468) |
-| `GET /workflows/summaries` | admin only. Always empty: this backend never demotes a run |
+| `GET /workflows/summaries` | admin only. The Postgres filters, order and keyset cursor. Each row has `shard_id: 0` |
 | `GET /workflows/registered/{name}/schema`, `/interface` | |
 | `GET /workflows/{id}/children` | `status`, `workflow_name`, `limit`, `cursor`, `depth`. Also by-id |
 | `GET /workflows/{id}/tree` | `max_depth`, `max_nodes`, `summary` |
@@ -633,14 +736,44 @@ stores, so it can be a subset of the Postgres body.
 | `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
 | `GET`/`POST /admin/tokens`, `DELETE /admin/tokens/{id}` | the Postgres handlers. See [Auth](#auth-tokens-roles-and-audit) |
 | `GET /admin/audit` | the Postgres handler and filters |
+| `GET /openapi.json` | the Postgres document. It needs no admin |
+| `GET /admin/config`, `/admin/overrides`, `/admin/preflight` | admin only. See [Admin reads](#admin-reads) |
+| `GET /admin/usage` | admin only. `from`, `to`, `group_by` |
+| `GET /admin/version-gates/usage` | admin only. `workflow_name`, `change_id`, `recorded_version`, `state_group`, `shard_id` |
+| `GET /admin/version-gates/retirement-check` | admin only. `change_id`, `min_safe_version`, `workflow_name`, `state_group`, `shard_id` |
+| `GET /admin/workflow-types/reachability` | admin only. `workflow_type` |
+| `POST /workflows/{id}/replay-diagnosis` | admin only. It writes nothing |
 | `GET /admin/schedules`, `GET /admin/schedules/{id}` | [Schedules](#schedules-and-retention) (#2471) |
 | `POST /admin/schedules/workflow` | upserts, and answers `201` |
 | `PATCH`, `DELETE /admin/schedules/{id}` | a `PATCH` of a code schedule sets an override |
 | `POST /admin/schedules/{id}/pause`, `/resume` | |
 | `POST /admin/schedules/{id}/trigger` | admin only. `?force=true` triggers a paused schedule |
 | `GET /admin/retention`, `POST /admin/retention/run-now` | admin only. [Retention](#schedules-and-retention) |
+| `POST /workflows/{id}/pause`, `/resume` | admin only. Optional `reason` on a pause. Also by-id. See [Pause routes](#pause-routes) |
+| `POST /activities/{activity_name}/pause`, `/resume` | admin only. Optional `reason` and `actor` on a pause |
+| `POST /admin/queues/{queue_name}/pause`, `/resume` | admin only. A pause needs a `reason`. `shard_id` takes only `0` |
+| `GET /admin/queues/paused` | |
+| `GET /activities`, `GET /activities/{activity_name}` | admin only. See [Activity routes](#activity-routes) |
+| `POST /workflows/{id}/activities/{activity_exec_id}/retry-now`, `/fail-now` | admin only. Each call adds one audit row |
+| `POST /activities/external/{token}/complete`, `/fail`, `/heartbeat` | a complete or a fail adds one audit row |
+| `GET /admin/external-handoffs`, `GET /admin/external-handoffs/{token}` | `state`, `workflow_name`, `execution_id`, `activity_name`, `token`, `shard_id`, `due_before`, `updated_before`, `limit` |
 | `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
 | `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
+| `GET /admin/gates` | the gates and the producer contract. See [Admission gates](#admission-gates) |
+| `POST /admin/gates`, `DELETE /admin/gates/{id}` | admin only. A create or a lift adds one audit row |
+| `GET /admin/circuits`, `GET /admin/circuits/{activity_name}` | admin only. See [Circuit and rate-limit routes](#circuit-and-rate-limit-routes) |
+| `POST /admin/circuits/{activity_name}/force-open`, `/force-close` | admin only. Each force adds one audit row |
+| `GET /admin/rate-limits`, `POST /admin/rate-limits/{key}` | admin only. The list holds the start throttle buckets too |
+| `POST`, `DELETE /admin/rate-limits/{activity_name}/override` | admin only. Each write adds one audit row |
+| `POST /workflows/{id}/reset` | `?dry_run=true` answers the plan. See [Reset, fork, rerun and batch routes](#reset-fork-rerun-and-batch-routes) |
+| `POST /workflows/{id}/fork`, `/rerun` | admin only. An empty rerun body clones the source input |
+| `POST /workflows/batch_reset`, `/workflows/batch_start` | admin only |
+| `GET /batch-operations`, `GET /batch-operations/{id}` | `status`, `action`, `limit` |
+| `POST /batch-operations` | admin only. `dry_run` answers the preview. `idempotency_key` names one job |
+| `POST /dags/{dag_name}/runs/{run_exec_id}/retry` | `from_nodes`, `reason`, `operator_id`, `dry_run` |
+| `PATCH /dags/{dag_name}` | `paused`, the override fields, `clear_override`, `reason`. Each outcome adds one audit row |
+| `PATCH /workflows/{id}/triage` | admin only. `owner`, `severity`, `note`. It appends no event. Each call adds one audit row |
+| `POST /workflows/{id}/legal-hold`, `/legal-hold/release` | admin only. `reason`, `hold_until` on a set. Retention keeps a held run |
 
 `GET /workflows/{id}/result` follows the Postgres polling contract. A run
 that is not terminal answers `204` with `Retry-After: 1`. A terminal run
@@ -674,7 +807,287 @@ the Harvest file. `GET /workflows/{id}/logs` reads them. The cap and the
 marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
-Every other management route answers `501` and links the epic.
+The sections below list more served routes: the admin reads, the
+schedules and calendars, erasure, the codec rotation, the metrics and the
+agent routes. A route that the plugin does not serve yet answers `501` and
+links the epic. These are the routes of these groups:
+
+- the queue, worker, build routing and task eligibility routes, and
+  `PATCH /tasks/{id}` (#2948);
+- `GET /admin/status`, `GET /admin/shards/health`, and the dead letter and
+  DLQ routes (#2949);
+- the audit export routes (#2947);
+- the canary routes (#2946);
+- the TLS policy, the activity and run defaults, the completion triggers and
+  deliveries, the history exports, the archived history, the diagnosis and
+  the stream routes (#2941).
+
+The test `route_parity` in the SQLite plugin suite holds this list. It fails
+when a listed route is served, or when a route answers `501` and is not
+listed.
+
+### Admin reads
+
+The admin reads answer with the Postgres bodies, built by the same pure
+steps. One file is one shard, so each body names shard `0`.
+
+- `GET /admin/config` reports the configuration that the plugin started
+  with. The payload caps and the usage limits come from the builder, as on
+  Postgres. `tls.stored` is `null`, because this backend stores no TLS
+  policy. The runtime does not apply the payload caps of the builder. It
+  enforces the engine defaults: 2 MiB for a workflow input, a memo, an
+  activity input and an activity result, and 256 KiB for a signal payload.
+  A workflow or activity type that declares a larger cap raises its own cap.
+  The runtime offloads no payload by size. So the cap and offload fields
+  report the configuration of the builder, not the limits that apply.
+- `GET /admin/overrides` lists the schedule overrides. This backend has no
+  run default or activity default override, so those lists are empty.
+- `GET /admin/preflight` runs `api_reachability`, `migrations`,
+  `shard_availability`, `writer_lock`, `worker_coverage`,
+  `admin_auth_boundary` and `scanner_liveness`. The checks that read the
+  file share the Postgres budget. The Postgres checks of the catalog, the
+  schedules, the dead letters, the retention visibility and the history
+  ceiling do not run here yet.
+- `GET /admin/usage` counts the starts, the terminal events and the agent
+  cost ledger rows of each group, as on Postgres. The worker records an
+  `ActivityStarted` for each attempt that it runs, so the activity metrics
+  count each attempt.
+- `GET /admin/version-gates/usage` and `/retirement-check` read the
+  `version:` markers, as on Postgres. A run with no start time from an old
+  file reads as the oldest run.
+- `POST /workflows/{id}/replay-diagnosis` replays the stored history with
+  the history policy and the app state of the drive. It writes nothing.
+
+### Metrics
+
+`with_metrics_scrape()` works as on Postgres. One `HarvestMetricsRecorder`
+backs the engine of each driver and `/actuator/prometheus`. The runtime
+records the starts, the run durations and terminal statuses, the activity
+attempts, the timers, the schedule runs and skips, the retention passes and
+the SLA breaches. A plugin with no scrape records on a no-op recorder.
+
+The engine records differ from Postgres in three ways:
+
+- A run records its duration once, when it ends. Postgres records one
+  sample for each executor cycle, a suspended cycle included.
+- A run records its start once, on its first drive, on every start path.
+  A restart does not count it again. A fork or a reset whose carried
+  history holds scheduled work records its start here. Postgres does not
+  count that fork or reset.
+- Each label `queue` is `default`, because the driver drains every queue.
+
+`GET /admin/metrics` serves the four queue gauges in the Postgres text,
+built by the Postgres formatter. It needs no admin, as on Postgres. Two
+values differ:
+
+- The counts read the activity tasks only. A workflow runs on the driver,
+  so it has no task row.
+- `harvest_queue_active_workers` is `1` for each listed queue, because the
+  driver is the one worker.
+
+Describe returns the SLA fields of the Postgres row: `sla` as
+`[seconds, nanoseconds]`, `sla_deadline_at`, `sla_breached` and
+`sla_breached_at`. `GET /workflows?sla_breached=true` lists the breached
+runs only.
+
+### Payload decode on read
+
+The history stores codec envelopes, as on Postgres. The runtime and the
+reader use the payload codecs of the builder. `decode_payloads_on_read()`
+opts the admin reads into decode, with the Postgres gate: the flag and an
+admin caller. These reads then decode their response copies:
+
+- `GET /workflows/{id}` and its by-id form: the events and the carry-over.
+- `GET /workflows/{id}/history`.
+- `GET /workflows/{id}/history/export` with `payload_policy=full`. A
+  `redacted` export never decodes.
+- `POST /workflows/{id}/replay-diagnosis`. With the gate closed, only the
+  identity codec decodes. Another codec then gives the Postgres `410`.
+
+A field that does not decode becomes an `_harvest_undecodable` marker, and
+the read still answers `200`. Each read that meets an envelope writes one
+`payload.decode_read` audit row with no payload in it. A caller that is not
+an admin gets the stored envelopes.
+
+The run columns hold plain values on this backend. So the result and stack
+reads decode nothing. Column encoding is not ported yet
+([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+
+### Payload store
+
+The plugin opens each SQLite file with the `PayloadStore` of the builder.
+A fan-out with the result writer then stores each result in it, as on
+Postgres, and the history records a small reference. Retention deletes
+the blobs of the runs it purges, and `payload_orphan_grace_secs` sweeps
+the orphaned blobs. This backend offloads no other payload by size, so
+the offload threshold has no effect here
+([#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945)).
+
+With `sqlite_per_tenant`, the control file and every tenant file share
+the one store. A blob is deleted only when no file references it, as
+Postgres checks every shard. The orphan sweep and the purge release read
+the control file and the Harvest file of each tenant database on disk,
+open or closed. A file that cannot be read deletes nothing. The control
+file runs the orphan sweep for the whole store, so a tenant file runs
+none. A purge in a tenant still releases its blobs, with the same check.
+
+A fleet with ownership keeps some tenant files on other hosts. The plugin
+cannot read them, so the orphan sweep and the release delete are off, and
+the log says so once. A fleet with `restore_missing` replication is the
+same. A tenant can exist only in its replica, for example after a host
+replacement. Its Harvest file comes back at its next open, with its
+references. So the orphan sweep and the release delete are off there too.
+A replicated fleet without `restore_missing` keeps the sweep. Do not
+share the store with another app or
+deployment. Its references are invisible here.
+
+### Payload erasure
+
+`POST /workflows/{id}/erase-payloads` keeps the Postgres body, status codes
+and audit row. It needs harvest admin. It tombstones the payloads of a
+terminal run and of its terminal children, and answers the Postgres
+`EraseOutcome`. The erasure also tombstones the copies that this backend
+keeps outside the events: the task input, its heartbeat checkpoint, the
+output of a successful attempt and the input of an external activity
+handoff. `GET /admin/external-handoffs` then serves the tombstone as the
+input. See the PII erasure paragraph of
+[the SQLite backend guide](sqlite-backend.md). A run that is not terminal,
+or that is under an active legal hold, answers `409` with the Postgres
+text. A held child is a skip in the
+answer. A file has one residence, so the answer lists no prior residence.
+
+### Codec key rotation
+
+Each driver runs one batch of the codec re-encryption sweep per tick, as
+the Postgres timeout scanner does. The batch takes
+`WorkerConfig::codec_rotation_batch_size` rows, and `0` turns the sweep
+off. Register the new key with the payload codecs of the builder and make
+it the active key. The sweep then moves each stored envelope onto it.
+
+`GET /admin/codec/rotation` keeps the Postgres body and needs harvest
+admin. It reports the rows under each key id and the sweep cursor of the
+file as shard `0`. A failed read reports the shard as unavailable, never as
+zero rows remaining. The activation and retirement of a key with the
+Postgres key state table are not ported. Read this report before you
+retire a key.
+
+### Update-with-start
+
+`POST /workflows/{workflow_name}/update-with-start` takes the Postgres body
+and keeps its checks, in the Postgres order. Its reuse matrix is the one of
+signal-with-start. A paused run refuses the update with `409`, as on
+Postgres.
+
+An update runs in the request on this backend. So the answer carries the
+update result, as the Postgres default `wait_for_stage: "completed"` does.
+A fresh run answers `201`, and an attach answers `200`. A failed handler
+answers `409` with the ids, and the error in `result`.
+
+A fresh start and its update commit in one transaction. So a refused
+update, such as a validator rejection, starts no run.
+
+With an `idempotency_key`, the update id derives from the key, as on
+Postgres. A retry answers its first admission and its result, and writes
+nothing.
+
+Four rules differ:
+
+- `wait_for_stage` takes `completed` only, and `timeout_secs` is refused.
+  The update completes in the request, so there is nothing to wait for.
+- `queue`, `memo`, `search_attrs` and `execution_timeout_secs` are refused
+  by name, as on signal-with-start.
+- A fresh start of a workflow with a throttle or a batch is refused with
+  `400`. The Postgres route refuses only a debounce. An attach passes on
+  both backends.
+- An update with no handler writes nothing. Postgres admits it and then
+  fails it. The answer is the same `409`.
+
+### Activity routes
+
+Each route answers the Postgres body, status codes and texts, and writes
+the Postgres audit row. The Postgres helpers build the activity list and
+the handoff bodies, so a field cannot drift.
+
+- `GET /activities` merges the registered activities with the activity
+  holds. A held name that is not registered still shows.
+- `retry-now` makes a backing-off task claimable now, with its attempt
+  kept. A claimable task is a no-op `202`. Any other state is a `409`.
+- `fail-now` fails a `RUNNING` task once, with a non-retryable
+  `OperatorForceFailed` error. A repeat is a no-op `202`. The drain then
+  finds the task gone and writes no second result.
+- A heartbeat with no `extend_by_secs` extends the deadline by the window
+  that the handoff recorded, as on Postgres.
+- A handoff read names shard `0`. A `shard_id` filter on another shard
+  answers `status: "unavailable"`.
+
+The driver runs one activity body or one command at a time. A fail-now
+thus waits until a body in flight returns, and cannot stop a hung body.
+On Postgres a fail-now from another process stops the wait at once. A
+drive of a run also hands a `RUNNING` row with no body back to the claim.
+So a fail-now finds a `RUNNING` task in practice only in a paused run.
+
+### Reset, fork, rerun and batch routes
+
+Each route answers the Postgres body, status codes and texts, and writes
+the Postgres audit row. The bodies and the error maps are the Postgres
+types and helpers, so the field set cannot drift.
+
+- A reset answers `201` with the new run. A dry run answers `200` with the
+  plan and writes no audit row. An invalid reset point answers `400` with
+  the unresolved side effects and the nearest valid points.
+- A batch reset and a batch operation preview read `status: "complete"`.
+  One file is one shard, so a preview names shard `0`.
+- A batch start answers `200` with each item result. An atomic batch with a
+  bad item answers `409` and starts nothing. An atomic start that fails
+  later also starts nothing, unlike Postgres. See
+  [Batch operations](sqlite-backend.md#batch-operations).
+- A batch operation answers `202` with its job id. A drive pass then runs
+  one chunk of each open job.
+- A DAG retry forks a `FAILED`, `CANCELLED` or `TIMED_OUT` run of the DAG
+  at its failed node. It answers `201` with the new run. Its audit row
+  names shard `0`, as each hold row of this backend does.
+- A fork answers `201` with the new run. It defaults to recorded effects,
+  so it runs no effect again. A refusal answers the Postgres fork error.
+  This backend stores no completion callbacks, so a live fork has no
+  callback target to check. See [Fork a run](sqlite-backend.md#fork-a-run).
+- A rerun answers `201` with the new run, and never echoes the input. An
+  empty body clones the source input. A source that the gates refuse
+  answers `409` with the Postgres text. A reserved source type answers
+  `403`, a DAG `400` and an unregistered type `404`. See
+  [Rerun a run](sqlite-backend.md#rerun-a-run).
+- Fork and rerun need harvest admin. The describe body of a run names how
+  it started, in `start_source` and `start_source_ref`.
+
+The audit store is a second connection to the Harvest file. So an audit row
+commits after the write that it records, and a failed audit write never
+fails the route. The Postgres reset route answers `503` when it cannot
+write its success row.
+
+### Pause routes
+
+Each pause route answers the Postgres body and writes the Postgres audit
+row. The answers come from the provenance and audit helpers of the
+Postgres routes, so the field set cannot drift. One file is one shard, so
+each hold answer reads `status: "complete"` and names shard `0`.
+
+- A workflow pause returns `200` with the run state and its provenance. A
+  repeat pause returns the first provenance with `newly_paused: false`. A
+  reason over 500 characters is a `400`. A terminal run is a `409`.
+- A resume of a run that is not paused returns `200` with
+  `newly_resumed: false` and `pause_duration_secs: 0.0`.
+- A pause or resume of a `FAILED` run with a live retry acts on the retry.
+- A by-id call names the resolved run in `X-Harvest-Execution-Id`. A
+  failed resolution writes one failed audit row on the `name/id` target.
+- An activity pause without a reason stores the Postgres default reason.
+  A body `actor` labels the hold, and the audit row keeps the caller. A
+  registered local activity takes no task, so its pause is a `400`.
+- A queue pause with `shard_id: 0` holds the whole file, so
+  `scope_shard_id` reads `null`. Any other shard is the Postgres `400`.
+- A queue hold holds activity tasks only. A run has no task queue on this
+  backend, so its decision cycles keep going.
+
+The rules of each hold are in
+[the backend guide](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
 
 ### Admission views
 
@@ -684,10 +1097,10 @@ body. Each row carries `shard_id: 0`, and a held start names the queue
 
 - `GET /admin/concurrency` counts the open runs of each key, as a
   supersede counts them. A `defer` holds no task here, so `pending` is 0.
-- `GET /admin/quotas` counts the runs and the history bytes that a quota
-  check counts. This backend stores no quota override. So `override` is
-  `null` and `override_source` is `none`. It has no dead letter queue, so
-  `dead_letters` is 0.
+- `GET /admin/quotas` counts the runs, the history bytes and the dead
+  letters that a quota check counts. A key with dead letters and no open
+  run has a row, as on Postgres. This backend stores no quota override. So
+  `override` is `null` and `override_source` is `none`.
 - `GET /admin/debounce`, `GET /batches/pending` and `GET
   /admin/start-throttle` list the held starts. The `id` of a debounce or a
   batch is a UUID v5 of its type and key.
@@ -696,6 +1109,55 @@ An override of a start throttle replaces the declared rate or burst of the
 static bucket of a type until its `ttl_secs` ends. The cap is one day, as on
 Postgres. A start, the fire pass and the wake read use it. A type with a key
 expression answers `409`, and a type with no throttle answers `404`.
+
+### Admission gates
+
+The gate routes answer the Postgres bodies, status codes and texts, and
+write the Postgres audit rows. The gates are rows of the Harvest file, so a
+gate binds each process on the file, and it survives a restart.
+
+- `GET /admin/gates` lists each gate that is not lifted, expired gates too.
+  Its `producers` block holds the Postgres contract entry of each start
+  producer of this backend. This backend has no completion trigger and no
+  transactional start, so the block leaves them out.
+- `POST /admin/gates` answers `201` with the gate. A blank reason is a
+  `400`, and a full cap is a `429`. Each refusal adds one failed audit row.
+- `DELETE /admin/gates/{id}` answers `{"lifted": true}`. A lift of an
+  unknown or lifted gate answers `{"lifted": false}` with no audit row.
+
+A run on this backend has the queue `default` and the shard 0, so a gate
+with another queue or shard never matches. A blocked start, signal-with-start,
+update-with-start, rerun or fork answers the Postgres `503` body with
+`gate_id` and `reason`. A blocked schedule trigger or DAG trigger answers
+`503` with the gate text and adds a failed audit row. A backfill fails
+each slot with the gate text. See
+[Admission gates](sqlite-backend.md#admission-gates) for each producer.
+
+### Circuit and rate-limit routes
+
+Each route answers the Postgres body, status codes and texts, and writes
+the Postgres audit row. The bodies are the Postgres types, so the field set
+cannot drift.
+
+- The circuit routes read the breakers of the runtime of the Harvest file
+  for each request. The drain reads the same breakers, so a force holds the
+  next claim of the activity. An activity with no breaker is a `404` with
+  no audit row.
+- `GET /admin/rate-limits` lists the activity buckets and the start
+  throttle buckets, sorted by key. Postgres keeps both kinds in one table.
+  One file is one shard, so `shard_disagreement` is always `false`.
+- `POST /admin/rate-limits/{key}` sets the permanent baseline of any key.
+  A start throttle key writes its throttle bucket. A later registration
+  keeps the baseline.
+- An override replaces the rate, the burst or both until its `ttl_secs`
+  ends. The cap is one day, as on Postgres. The next claim uses it, so a
+  waiting task runs at once. An unknown activity or one with no rate limit
+  is a `404`, and a dynamic per-key limit is a `409`. Each refusal adds one
+  failed audit row.
+
+Breaker state lives in each process on both backends. On Postgres, a
+force reaches the worker of the API process only. SQLite runs the routes
+and the drain in one process, so a force always reaches the drain.
 
 ### Agent answers
 
@@ -775,16 +1237,32 @@ HarvestPlugin::new()
   as on Postgres. The run counts against the next slot. Its
   `workflow_id` is `manual-<workflow name>-<millis>-<nonce>`. Postgres puts
   the schedule id where this backend puts the workflow name.
-- **Supported fields.** A cron or interval expression with its time zone,
-  `input`, `paused`, `max_active_runs`, and the `skip` and `allow_all`
-  overlap policies. Each other field is a `400` that names it, unless it has
-  the value that `GET` shows, such as `catchup: false` or `jitter_secs: 0`.
-  Catch-up is always off. The engine ignores the jitter of a code schedule,
-  because one writer has no fleet to spread. The admin routes refuse a
-  `jitter_secs` above zero.
-- **Not ported.** Backfill, `/runs`, `/decisions`, `/preview` and the
-  [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) answer
-  `501`.
+- **Fields.** A create and a `PATCH` take each field of the Postgres body,
+  with the same validation and the same `400` messages. That includes
+  `catchup`, `jitter_secs`, `calendar`, `skip_policy`, `end_at`,
+  `max_runs`, `catchup_policy` and `retry_policy`. A calendar must exist,
+  as on Postgres. A `queue_name` other than `default` is a `400` that names
+  it (#2948). An API schedule gets the default jitter, as on Postgres.
+- **Calendars.** `/calendars` lists, creates, replaces and deletes named
+  calendars, with the Postgres status codes. Each write needs harvest
+  admin. A built-in calendar cannot be deleted.
+- **Decisions.** `/admin/schedules/decisions` and
+  `/admin/schedules/{id}/decisions` read the tick decision log, newest
+  first, with the Postgres filters. Each row names shard `0`.
+- **Preview and herd.** `/admin/schedules/{id}/preview`,
+  `POST /admin/schedules/preview` and the
+  [herd forecast](management-api.md#schedule-herd-forecast) (`/herd`) run
+  the Postgres projection over the stored rows. The tick seeds its jitter
+  with the schedule `{id}`, so a preview shows the times at which it fires.
+- **Run history.** `/admin/schedules/{id}/runs` lists the runs of a
+  schedule with their origin and slot, with the Postgres filters, cursor
+  and merge. It needs harvest admin. The summary counts the `scheduled`
+  runs only.
+- **Backfill.** `POST /admin/schedules/{id}/backfill` takes the Postgres
+  body and answers in the Postgres shape, with the same refusals. The
+  Postgres planner plans the slots. Each run records the `backfill`
+  origin. Each backfill adds an audit row and a log row. The schedule
+  routes show the newest log row as `last_backfill`.
 
 A tenant driver fires the schedules that its own file stores. Only the
 control Harvest gets the code schedules.
@@ -795,11 +1273,13 @@ control Harvest gets the code schedules.
 
 | `RetentionConfig` field | On SQLite |
 | --- | --- |
-| `max_age_secs`, `overrides` | honoured: a type override wins, and a type with neither stays |
+| `max_age_secs`, `overrides` | honoured: a type override wins, and a type with neither stays. A run under an active legal hold stays |
+| `tenant_overrides` | honoured: a tenant override wins over a type override and over `max_age_secs`, as on Postgres. A tenant override alone starts the pass. A run with no tenant takes the type and global ages |
 | `dry_run` | honoured: a pass counts and removes nothing. It counts at most 2,048 runs |
 | `tick_interval_secs` | the interval of the pass. The first pass runs at boot |
 | `audit_retention_days` | honoured by the token and audit store |
-| `tenant_overrides`, `summary`, `payload_orphan_grace_secs` | refused at build: SQLite has no run tenant, no summary table and no payload store |
+| `payload_orphan_grace_secs` | honoured: each pass sweeps the orphaned blobs of the payload store of the builder, as on Postgres. The grace alone starts the pass. With `sqlite_per_tenant`, the control file sweeps for every file |
+| `summary` | honoured: a pass demotes each removed run into a summary row, with the Postgres payload caps. Each pass then removes the rows past the summary age. A dry run writes and removes no row |
 
 The other fields tune Postgres machinery, such as partitions and the
 task-queue janitor. They change nothing here.
@@ -807,10 +1287,16 @@ task-queue janitor. They change nothing here.
 - **One writer.** The pass runs on the driver in steps of eight batches of
   256 runs. The driver yields between steps, so a large backlog never holds
   it for long. A pass removes the events, tasks, timers, signals, attempts,
-  ledger rows, logs and row of each run.
+  ledger rows, logs, blob references and row of each run. Each step then
+  deletes the blobs that no run references any more.
+- **Each step resumes.** A step starts where the step before stopped, as
+  the Postgres tick starts at its scan cursor. Runs that an open recorded
+  fork reads can fill a whole step. The next step starts past them, so the
+  pass reaches its end. A dry pass that stops early also leaves its cursor
+  for the next pass.
 - **`GET /admin/retention`** answers the Postgres `RetentionStatus`, with
-  one shard: `deleted_count`, `candidate_count`, `deleted_by_workflow` and
-  `last_error` of the last finished pass. A dry run counts its would-be
+  one shard: `deleted_count`, `candidate_count`, `deleted_by_workflow`,
+  `summarized_count` and `last_error` of the last finished pass. A dry run counts its would-be
   deletes in `deleted_count`, as on Postgres. `oldest_age_secs_skipped` is
   always `null`.
 - **`POST /admin/retention/run-now`** queues a pass, as on Postgres. The
@@ -900,14 +1386,14 @@ stay off until #2949. The pages hold no form that writes.
   storage. Postgres keeps the whole reason.
 - A cancel or a terminate body has no `failed_task_count`. This backend
   deletes the pending tasks of the run. It does not mark them failed.
-- `GET /workflows/summaries` is always empty. A purge removes a whole run,
-  so no run is ever a summary.
 - A run chain gives each run its execution id as `run_id`. This backend
   has no separate run id. A key with more than 256 runs answers the queried
   run alone, with `head_unknown: true`. Postgres reads the whole chain.
-- The plugin does not serve the external activity routes, such as
-  `/activities/external/{token}/complete`. Call the `SqliteRuntime`
-  methods instead (issue #2607).
+- A fail-now waits for an activity body in flight. The driver runs one
+  body or one command at a time, so a fail-now cannot stop a hung body.
+  A drive hands a `RUNNING` row with no body back to the claim, so a
+  fail-now finds a `RUNNING` task in practice only in a paused run. See
+  [Activity routes](#activity-routes).
 - A stack lists no external handoff and has no worker id. A task stores no
   attempt start and no heartbeat time, so `start_to_close_deadline`,
   `heartbeat_deadline` and `last_heartbeat_at` are `null`. `scheduled_at`
@@ -989,16 +1475,13 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **No tenant binding.** The SQLite store keeps no tenant on a run. So it
-  cannot check a tenant-bound credential (#1977). A token mint with a
-  `tenant` is a `400`. A request with a verified tenant, from a token or
-  from `VerifiedTenant`, is a `501` on each non-public route. Both name the
-  epic. Neither runs the request unchecked.
-- **The workflow routes write no audit row.** On Postgres, a start, a
-  signal, a cancel and the other mutations each write one. On SQLite,
-  `GET /admin/audit` lists the token and deny rows. It also lists each
-  refusal of a reserved name or type, and each agent answer (issue #2972).
-  See [Agent answers](#agent-answers).
+- **An audit row is best effort.** A start, a signal, a signal-with-start,
+  an update-with-start, a cancel, a terminate, a pause and the operator
+  routes write the Postgres rows. A failed write logs a warning, and the
+  call keeps its answer. On Postgres a start or a signal that cannot write
+  its succeeded row answers an error, although the write took effect.
+- **A webhook or connector start writes no audit row.** On Postgres the
+  trigger calls the start route, which writes one (#2947).
 - The token and audit routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 
@@ -1011,16 +1494,11 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| `decode_payloads_on_read`: this backend stores no codec envelope, so a read has nothing to decode | [#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945) |
 | `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
-| `agent_overlay_store`, `cost_deferrable_activities`, `WorkerConfig::with_cost_hold` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
-| `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |
-| `RetentionConfig::tenant_overrides`, `summary`, `payload_orphan_grace_secs` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947), [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) and [#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945): see [Retention](#retention) |
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
 | `harvest.worker_enabled = false` | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
-| `with_metrics_scrape` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the
@@ -1035,7 +1513,9 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions` and `labels`, `load_shed`, `ramp_guard`,
+`max_concurrent_sessions`, `labels`, `cost_hold` and
+`max_workflow_pause_duration`,
+`load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 

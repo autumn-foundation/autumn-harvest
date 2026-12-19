@@ -177,27 +177,163 @@ async fn a_paused_dag_schedule_refuses_a_trigger_with_409() {
     response.assert_body_contains("paused");
 }
 
+/// `PATCH /dags/{dag_name}` with `body`, as status and JSON body.
+async fn patch_dag(client: &TestClient, dag: &str, body: &Value) -> (u16, Value) {
+    let response = client
+        .patch(&format!("/harvest/dags/{dag}"))
+        .json(body)
+        .send()
+        .await;
+    let status = response.status.as_u16();
+    (
+        status,
+        serde_json::from_slice(&response.body).unwrap_or(Value::Null),
+    )
+}
+
+/// The schedule entry of `name` in `GET /admin/schedules`.
+async fn schedule_entry(client: &TestClient, name: &str) -> Value {
+    let rows: Value = client.get("/harvest/admin/schedules").send().await.json();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("no schedule entry for {name}: {rows}"))
+}
+
+/// The `dag.patch` audit rows of `dag`, newest first.
+async fn dag_patch_audit(client: &TestClient, dag: &str) -> Vec<Value> {
+    let rows: Value = client
+        .get("/harvest/admin/audit?operation=dag.patch")
+        .send()
+        .await
+        .json();
+    rows.as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row["target_id"] == dag)
+        .collect()
+}
+
+/// `PATCH /dags/{dag_name}` sets and clears a schedule override, as
+/// `harvest_api_patch_dag_sets_and_clears_a_schedule_override` does on
+/// Postgres. The override wins over the code value, a pause keeps it, and a
+/// bad value writes nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_unported_dag_routes_answer_501_and_name_their_issues() {
+async fn a_dag_patch_sets_and_clears_a_schedule_override() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    let exec = trigger(&client, "plugin_etl", &json!({})).await;
 
-    let patch = client
-        .patch("/harvest/dags/plugin_etl")
-        .json(&json!({ "paused": true }))
-        .send()
-        .await;
-    patch.assert_status(501);
-    patch.assert_body_contains("issues/2940");
+    let (status, body) = patch_dag(
+        &client,
+        "plugin_nightly",
+        &json!({ "schedule_expr": "interval:60", "reason": "incident" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["schedule_expr"], "interval:60");
+    assert_eq!(body["dag_name"], "plugin_nightly");
+    assert!(body["next_run_at"].is_string(), "{body}");
 
-    let retry = client
-        .post(&format!("/harvest/dags/plugin_etl/runs/{exec}/retry"))
-        .json(&json!({ "from_node": "dag_total" }))
+    for bad in [
+        json!({ "schedule_expr": "interval:0" }),
+        json!({ "schedle_expr": "interval:30" }),
+        json!({}),
+        json!({ "timezone": "UTC" }),
+        json!({ "overlap_policy": "sometimes" }),
+        json!({ "clear_override": true, "catchup": true }),
+    ] {
+        let (status, body) = patch_dag(&client, "plugin_nightly", &bad).await;
+        assert_eq!(status, 400, "{bad} -> {body}");
+    }
+    assert_eq!(
+        schedule_entry(&client, "plugin_nightly").await["schedule_expr"],
+        "interval:60",
+        "a rejected patch must leave the override in force"
+    );
+
+    let (status, body) = patch_dag(&client, "plugin_nightly", &json!({ "paused": true })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["is_paused"], true);
+    assert_eq!(
+        body["schedule_expr"], "interval:60",
+        "a pause keeps the override"
+    );
+
+    let (status, body) = patch_dag(
+        &client,
+        "plugin_nightly",
+        &json!({ "clear_override": true }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["schedule_expr"], "cron:0 0 3 * * *");
+    assert_eq!(
+        body["is_paused"], true,
+        "clearing the override keeps the pause"
+    );
+
+    let (status, body) = patch_dag(
+        &client,
+        "not_registered",
+        &json!({ "schedule_expr": "interval:60" }),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+
+    // Each outcome writes one audit row, as on Postgres.
+    let rows = dag_patch_audit(&client, "plugin_nightly").await;
+    assert_eq!(rows.len(), 9, "{rows:?}");
+    let failed = rows.iter().filter(|row| row["status"] == "failed").count();
+    assert_eq!(failed, 6, "{rows:?}");
+    let missing = dag_patch_audit(&client, "not_registered").await;
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0]["status"], "failed");
+}
+
+/// A trigger of an on-demand DAG keeps its override. The trigger writes the
+/// `Manual` row of the DAG, and that write must not drop the override.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_keeps_the_override_of_an_on_demand_dag() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let first = trigger(&client, "plugin_etl", &json!({})).await;
+    super::wait_completed(&client, &first).await;
+
+    let (status, body) = patch_dag(&client, "plugin_etl", &json!({ "max_active_runs": 7 })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["max_active_runs"], 7);
+
+    let second = trigger(&client, "plugin_etl", &json!({})).await;
+    super::wait_completed(&client, &second).await;
+
+    assert_eq!(
+        schedule_entry(&client, "plugin_etl").await["max_active_runs"],
+        7
+    );
+}
+
+/// A DAG schedule reports `kind: "dag"` and the DAG name, in the list and in
+/// the read by id, as the Postgres schedule routes do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dag_schedule_entry_reports_kind_dag() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+
+    let entry = schedule_entry(&client, "plugin_nightly").await;
+    assert_eq!(entry["kind"], "dag", "{entry}");
+    assert_eq!(entry["name"], "plugin_nightly", "{entry}");
+
+    let id = entry["id"].as_str().unwrap();
+    let one: Value = client
+        .get(&format!("/harvest/admin/schedules/{id}"))
         .send()
-        .await;
-    retry.assert_status(501);
-    retry.assert_body_contains("issues/2939");
+        .await
+        .json();
+    assert_eq!(one["kind"], "dag", "{one}");
+    assert_eq!(one["name"], "plugin_nightly", "{one}");
 }
 
 /// The run graph is an admin read on Postgres, so an anonymous read outside
@@ -248,4 +384,57 @@ async fn the_mcp_start_tool_triggers_the_dag() {
     let exec = body["execution_id"].as_str().unwrap();
     let run = super::wait_completed(&client, exec).await;
     assert_eq!(run["input"], json!({ "day": 2 }));
+}
+
+/// A DAG starts through its trigger route only. The workflow start routes
+/// answer the Postgres `400` and write one failed row each, as
+/// `start_workflow`, `signal_with_start_workflow` and
+/// `update_with_start_workflow` do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_route_refuses_a_dag_and_audits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let calls = [
+        (
+            "start",
+            "workflow.start",
+            json!({}),
+            "registered DAG cannot be started via workflow route",
+        ),
+        (
+            "signal-with-start",
+            "workflow.signal_with_start",
+            json!({ "workflow_id": "w", "signal_name": "go" }),
+            "registered DAG cannot receive signal-with-start via workflow route",
+        ),
+        (
+            "update-with-start",
+            "workflow.update_with_start",
+            json!({ "workflow_id": "w", "update_name": "go" }),
+            "registered DAG cannot receive update-with-start via workflow route",
+        ),
+    ];
+    for (verb, operation, body, summary) in calls {
+        let response = client
+            .post(&format!("/harvest/workflows/plugin_etl/{verb}"))
+            .json(&body)
+            .send()
+            .await;
+        response.assert_status(400);
+        let answer: Value = response.json();
+        assert!(
+            answer.to_string().contains("is a registered DAG"),
+            "{verb}: {answer}"
+        );
+        let rows: Value = client
+            .get(&format!("/harvest/admin/audit?operation={operation}"))
+            .send()
+            .await
+            .json();
+        let rows = rows.as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 1, "{verb}: {rows:?}");
+        assert_eq!(rows[0]["status"], "failed");
+        assert_eq!(rows[0]["target_id"], "plugin_etl");
+        assert_eq!(rows[0]["error_summary"], summary);
+    }
 }

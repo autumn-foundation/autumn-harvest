@@ -582,7 +582,8 @@ async fn deliver(
     match target {
         Target::Execution(id) => {
             let exec = parse_exec(id)?;
-            Ok(deliver_to_exec(&handle, exec, signal_name, payload, key).await)
+            let delivered = deliver_to_exec(&handle, exec, signal_name, payload, key).await;
+            Ok((delivered.response, delivered.error))
         }
         Target::BusinessId {
             workflow_name,
@@ -595,7 +596,8 @@ async fn deliver(
                 payload,
                 key,
             };
-            Ok(deliver_by_key(&handle, signal).await)
+            let delivered = deliver_by_key(&handle, signal).await;
+            Ok((delivered.response, delivered.error))
         }
     }
 }

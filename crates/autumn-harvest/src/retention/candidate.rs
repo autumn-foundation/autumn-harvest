@@ -565,6 +565,16 @@ pub(super) async fn delete_candidate_execution(
         .await
         .map_err(database_error)?;
 
+        // Issue #3075: the write ledger digest key goes with the run, on a
+        // purge and on a demotion to a summary. The key table has no
+        // foreign key to this hot table, so no cascade removes it. Each
+        // ledger row stays, because the keyed chain covers it.
+        crate::write_ledger::pg::delete_keys_of_run(
+            conn,
+            crate::types::ExecutionId::from_uuid(candidate_id),
+        )
+        .await?;
+
         diesel::delete(
             harvest_workflow_executions::table
                 .filter(harvest_workflow_executions::id.eq(candidate_id)),

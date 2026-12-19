@@ -45,7 +45,8 @@
 //! - `harvest_activity_attempts` — a per-attempt audit log. **Retryable** activity
 //!   failures live here, not in `harvest_events`, mirroring the Postgres engine's
 //!   `requeue_for_retry` (which stores the attempt error on the task-queue row,
-//!   not `harvest_events`). Only terminal outcomes reach the replayable log.
+//!   not `harvest_events`). The replayable log gets one `ActivityStarted` per
+//!   attempt and the terminal outcome, as on Postgres.
 //! - `harvest_mutex_locks`, `harvest_mutex_waiters` and `harvest_mutex_seq` —
 //!   the workflow mutex (issue #2029). A lock row holds a key. The waiter rows
 //!   form a FIFO queue per key. The counter mints each fencing `lock_seq`.
@@ -65,10 +66,21 @@
 //!   admission options. See [`admission`](crate::runtime::admission).
 //! - `harvest_rate_limit_buckets` — the token buckets of the activity rate
 //!   limits. See [`dispatch`](crate::dispatch).
+//! - `harvest_activity_pauses` and `harvest_queue_pauses` — the operator holds
+//!   on an activity type and on a queue. One row per held name, as on
+//!   Postgres. See [`dispatch_pause`](crate::dispatch_pause).
+//! - `harvest_batch_jobs` — the batch operations. One row per job, with its
+//!   progress, as on Postgres. See [`batch`](crate::batch).
+//! - `harvest_write_ledger`, `harvest_write_ledger_keys`,
+//!   `harvest_write_ledger_cursor` and `harvest_write_ledger_file` — the
+//!   opt-in write ledger of agent writes
+//!   (issue #3072), as on Postgres. A row holds codes, ids, times and keyed
+//!   digests only. Guards refuse each `UPDATE` but the one stamp of the
+//!   claim. See [`write_ledger`](crate::write_ledger).
 //!
-//! Two triggers keep `harvest_events` append-only (issue #2031). They refuse
-//! every `UPDATE`, and an `INSERT` over a stored `(exec_id, seq)`. See
-//! [`APPEND_ONLY_GUARD`].
+//! Two triggers keep `harvest_events` append-only (issue #2031). One refuses
+//! each `UPDATE` that a sanctioned writer does not make. The other refuses an
+//! `INSERT` over a stored `(exec_id, seq)`. See [`APPEND_ONLY_GUARD`].
 
 /// The DDL of the agent cost ledger (issue #2275).
 ///
@@ -120,6 +132,314 @@ CREATE INDEX IF NOT EXISTS idx_harvest_llm_ledger_recorded_at
     };
 }
 
+/// The DDL of the write ledger (issue #3072), as on Postgres.
+///
+/// [`SCHEMA`] holds it, so each open adds the tables and their guards to an
+/// older file. A macro keeps the ledger DDL in one block, because `concat!`
+/// takes only literals.
+macro_rules! write_ledger_ddl {
+    () => {
+        r"
+-- The write ledger of agent writes (issue #3072, epic #2972 phase 5). The
+-- Postgres migration `20261214173135_harvest_write_ledger` holds the same
+-- tables. `write_ledger/row.rs` in the core crate maps an entry to these
+-- columns, so both backends store one shape.
+--
+-- A row holds codes, ids, times and keyed 32-byte digests only. A code is 1
+-- to 64 bytes of `a-z`, `0-9`, `_`, `.`, `:` and `-`. An id is 1 to 128
+-- bytes of ASCII letters, digits, `_`, `.`, `:`, `/` and `-`. A list column
+-- holds at most 16 tags or codes, with one space between two of them. A tag
+-- is `kind` or `kind=code`. GLOB cannot check the length of each tag, so
+-- the decode in the core crate checks it on each read.
+--
+-- `flags` packs four booleans: 1 retriable, 2 confined, 4 reconcilable and
+-- 8 truncated. `occurred_at_us` is the epoch microsecond, the precision of
+-- the Postgres `timestamptz`.
+CREATE TABLE IF NOT EXISTS harvest_write_ledger (
+    exec_id         TEXT    NOT NULL,
+    activity_id     TEXT    NOT NULL,
+    attempt         INTEGER NOT NULL,
+    entry_index     INTEGER NOT NULL,
+    step            TEXT    NOT NULL,
+    activity_type   TEXT    NOT NULL,
+    occurred_at_us  INTEGER NOT NULL,
+    call_exec_id    TEXT,
+    call_step       INTEGER,
+    call_id         TEXT,
+    tool            TEXT,
+    outcome         TEXT,
+    unknown_cause   TEXT,
+    unknown_attempt INTEGER,
+    class_scope     TEXT,
+    class_code      TEXT,
+    class_declared  TEXT,
+    class_basis     TEXT,
+    flags           INTEGER NOT NULL,
+    residue         TEXT    NOT NULL,
+    irreversible    TEXT    NOT NULL,
+    violations      TEXT    NOT NULL,
+    waiver          TEXT,
+    compensation    TEXT,
+    input_digest    BLOB,
+    output_digest   BLOB,
+    -- The stamp of the claim (issue #3074). All three stay NULL until the
+    -- claim stamps the row once.
+    export_seq      INTEGER,
+    chain_prev      BLOB,
+    chain_hash      BLOB,
+    PRIMARY KEY (exec_id, activity_id, attempt, entry_index),
+    CHECK (
+        length(exec_id) = 36 AND length(activity_id) = 36
+        AND (call_exec_id IS NULL OR length(call_exec_id) = 36)
+        AND attempt BETWEEN 0 AND 4294967295
+        AND entry_index BETWEEN 0 AND 63
+        AND (call_step IS NULL OR call_step BETWEEN 0 AND 4294967295)
+        AND (unknown_attempt IS NULL OR unknown_attempt BETWEEN 0 AND 4294967295)
+        AND flags BETWEEN 0 AND 15
+        AND typeof(occurred_at_us) = 'integer'
+    ),
+    CHECK (step IN ('call', 'compensation', 'timeout', 'cancel')),
+    CHECK (
+        (length(activity_type) BETWEEN 1 AND 64 AND activity_type NOT GLOB '*[^a-z0-9_.:-]*')
+        AND (outcome IS NULL OR (length(outcome) BETWEEN 1 AND 64 AND outcome NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (unknown_cause IS NULL OR (length(unknown_cause) BETWEEN 1 AND 64 AND unknown_cause NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_scope IS NULL OR (length(class_scope) BETWEEN 1 AND 64 AND class_scope NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_code IS NULL OR (length(class_code) BETWEEN 1 AND 64 AND class_code NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_declared IS NULL OR (length(class_declared) BETWEEN 1 AND 64 AND class_declared NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (class_basis IS NULL OR (length(class_basis) BETWEEN 1 AND 64 AND class_basis NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (waiver IS NULL OR (length(waiver) BETWEEN 1 AND 64 AND waiver NOT GLOB '*[^a-z0-9_.:-]*'))
+    ),
+    CHECK (
+        (call_id IS NULL OR (length(call_id) BETWEEN 1 AND 128 AND call_id NOT GLOB '*[^A-Za-z0-9_.:/-]*'))
+        AND (tool IS NULL OR (length(tool) BETWEEN 1 AND 128 AND tool NOT GLOB '*[^A-Za-z0-9_.:/-]*'))
+    ),
+    CHECK (
+        (residue = '' OR (length(residue) <= 2079
+            AND residue NOT GLOB '*[^a-z0-9_.:= -]*'
+            AND residue NOT GLOB ' *' AND residue NOT GLOB '* ' AND residue NOT GLOB '*  *'
+            AND residue NOT GLOB '=*' AND residue NOT GLOB '*=' AND residue NOT GLOB '* =*'
+            AND residue NOT GLOB '*= *' AND residue NOT GLOB '*==*'
+            AND length(residue) - length(replace(residue, ' ', '')) <= 15))
+        AND (irreversible = '' OR (length(irreversible) <= 2079
+            AND irreversible NOT GLOB '*[^a-z0-9_.:= -]*'
+            AND irreversible NOT GLOB ' *' AND irreversible NOT GLOB '* ' AND irreversible NOT GLOB '*  *'
+            AND irreversible NOT GLOB '=*' AND irreversible NOT GLOB '*=' AND irreversible NOT GLOB '* =*'
+            AND irreversible NOT GLOB '*= *' AND irreversible NOT GLOB '*==*'
+            AND length(irreversible) - length(replace(irreversible, ' ', '')) <= 15))
+        AND (violations = '' OR (length(violations) <= 1039
+            AND violations NOT GLOB '*[^a-z0-9_.: -]*'
+            AND violations NOT GLOB ' *' AND violations NOT GLOB '* '
+            AND violations NOT GLOB '*  *'
+            AND length(violations) - length(replace(violations, ' ', '')) <= 15))
+        AND (compensation IS NULL OR (length(compensation) BETWEEN 1 AND 129
+            AND compensation NOT GLOB '*[^a-z0-9_.:=-]*'
+            AND compensation NOT GLOB '=*' AND compensation NOT GLOB '*='
+            AND compensation NOT GLOB '*=*=*'))
+    ),
+    -- A call reference is whole or absent. So is an unknown outcome and a
+    -- class. A class bit needs a class, and the reconcilable bit needs an
+    -- unknown outcome.
+    CHECK (
+        ((call_exec_id IS NULL) = (call_step IS NULL) AND (call_step IS NULL) = (call_id IS NULL))
+        AND (unknown_cause IS NULL) = (unknown_attempt IS NULL)
+        AND ((class_scope IS NULL) = (class_code IS NULL)
+             AND (class_code IS NULL) = (class_basis IS NULL))
+        AND (class_scope IS NOT NULL OR (class_declared IS NULL AND (flags & 3) = 0))
+        AND (unknown_cause IS NOT NULL OR (flags & 4) = 0)
+    ),
+    -- Only a call step holds a digest, and a digest is 32 bytes.
+    CHECK (
+        (input_digest IS NULL OR (step = 'call' AND typeof(input_digest) = 'blob'
+                                  AND length(input_digest) = 32))
+        AND (output_digest IS NULL OR (step = 'call' AND typeof(output_digest) = 'blob'
+                                       AND length(output_digest) = 32))
+    ),
+    -- The stamp is whole or absent, and its seq starts at 1.
+    CHECK (
+        (export_seq IS NULL) = (chain_prev IS NULL)
+        AND (chain_prev IS NULL) = (chain_hash IS NULL)
+        AND (export_seq IS NULL OR export_seq >= 1)
+        AND (chain_prev IS NULL OR (typeof(chain_prev) = 'blob' AND length(chain_prev) = 32))
+        AND (chain_hash IS NULL OR (typeof(chain_hash) = 'blob' AND length(chain_hash) = 32))
+    )
+);
+
+-- The claim scan reads the unstamped rows in time order.
+CREATE INDEX IF NOT EXISTS harvest_write_ledger_unexported_idx
+    ON harvest_write_ledger (occurred_at_us, exec_id, activity_id, attempt, entry_index)
+    WHERE export_seq IS NULL;
+
+-- The delivery scan reads by seq. The index is unique, so no two rows of
+-- one file share a seq.
+CREATE UNIQUE INDEX IF NOT EXISTS harvest_write_ledger_export_seq_idx
+    ON harvest_write_ledger (export_seq)
+    WHERE export_seq IS NOT NULL;
+
+-- A row changes once: the claim sets the three stamp columns of an
+-- unstamped row. Each other `UPDATE` fails. The guard names each other
+-- column, and a test in `schema.rs` checks that it names each one.
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_stamp_once
+    BEFORE UPDATE ON harvest_write_ledger
+    WHEN OLD.export_seq IS NOT NULL
+      OR NEW.export_seq IS NULL
+      OR NEW.exec_id IS NOT OLD.exec_id
+      OR NEW.activity_id IS NOT OLD.activity_id
+      OR NEW.attempt IS NOT OLD.attempt
+      OR NEW.entry_index IS NOT OLD.entry_index
+      OR NEW.step IS NOT OLD.step
+      OR NEW.activity_type IS NOT OLD.activity_type
+      OR NEW.occurred_at_us IS NOT OLD.occurred_at_us
+      OR NEW.call_exec_id IS NOT OLD.call_exec_id
+      OR NEW.call_step IS NOT OLD.call_step
+      OR NEW.call_id IS NOT OLD.call_id
+      OR NEW.tool IS NOT OLD.tool
+      OR NEW.outcome IS NOT OLD.outcome
+      OR NEW.unknown_cause IS NOT OLD.unknown_cause
+      OR NEW.unknown_attempt IS NOT OLD.unknown_attempt
+      OR NEW.class_scope IS NOT OLD.class_scope
+      OR NEW.class_code IS NOT OLD.class_code
+      OR NEW.class_declared IS NOT OLD.class_declared
+      OR NEW.class_basis IS NOT OLD.class_basis
+      OR NEW.flags IS NOT OLD.flags
+      OR NEW.residue IS NOT OLD.residue
+      OR NEW.irreversible IS NOT OLD.irreversible
+      OR NEW.violations IS NOT OLD.violations
+      OR NEW.waiver IS NOT OLD.waiver
+      OR NEW.compensation IS NOT OLD.compensation
+      OR NEW.input_digest IS NOT OLD.input_digest
+      OR NEW.output_digest IS NOT OLD.output_digest
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger is append-only: the claim stamps a row once (issue #3072)');
+END;
+-- `INSERT OR REPLACE` deletes the old row and fires no `UPDATE` trigger.
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_no_replace
+    BEFORE INSERT ON harvest_write_ledger
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger
+                 WHERE exec_id = NEW.exec_id AND activity_id = NEW.activity_id
+                   AND attempt = NEW.attempt AND entry_index = NEW.entry_index)
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger is append-only: a row is never replaced (issue #3072)');
+END;
+
+-- The sealed digest key of each run. A row with no root and no key marks a
+-- destroyed key, so a later insert adds no fresh key. `created_at` is the
+-- epoch millisecond. A key row never changes.
+CREATE TABLE IF NOT EXISTS harvest_write_ledger_keys (
+    exec_id    TEXT    PRIMARY KEY,
+    root_id    TEXT,
+    sealed_key BLOB,
+    created_at INTEGER NOT NULL,
+    CHECK (
+        length(exec_id) = 36
+        AND (root_id IS NULL) = (sealed_key IS NULL)
+        AND (root_id IS NULL OR (length(root_id) BETWEEN 1 AND 64 AND root_id NOT GLOB '*[^a-z0-9_.:-]*'))
+        AND (sealed_key IS NULL OR (typeof(sealed_key) = 'blob' AND length(sealed_key) = 32))
+    )
+);
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_keys_immutable_upd
+    BEFORE UPDATE ON harvest_write_ledger_keys
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_keys is append-only: a key row never changes (issue #3072)');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_keys_immutable_ins
+    BEFORE INSERT ON harvest_write_ledger_keys
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger_keys WHERE exec_id = NEW.exec_id)
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_keys is append-only: a key row never changes (issue #3072)');
+END;
+
+-- The shard of the file in the ledger stream: one row, drawn at random when
+-- the file is created. A receiver dedupes on the stream, the shard and the
+-- seq. A deleted and re-created file restarts its seq at 1, so its new shard
+-- keeps its records apart from the old ones. The row never changes.
+CREATE TABLE IF NOT EXISTS harvest_write_ledger_file (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    shard_id   INTEGER NOT NULL CHECK (shard_id BETWEEN 1 AND 2147483647),
+    created_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_once
+    BEFORE INSERT ON harvest_write_ledger_file
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger_file)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_upd
+    BEFORE UPDATE ON harvest_write_ledger_file
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_del
+    BEFORE DELETE ON harvest_write_ledger_file
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');
+END;
+INSERT INTO harvest_write_ledger_file (id, shard_id, created_at)
+    VALUES (1, abs(random() % 2147483647) + 1, CAST(unixepoch('subsec') * 1000 AS INTEGER));
+
+-- The delivery cursor of the stream, one row per stream and shard. The
+-- shard is the shard of the file. Its shape follows the Postgres cursor.
+-- Each time is the epoch millisecond. The exporter provisions the row
+-- (issue #3074).
+CREATE TABLE IF NOT EXISTS harvest_write_ledger_cursor (
+    stream_id            TEXT    NOT NULL,
+    shard_id             INTEGER NOT NULL,
+    last_assigned_seq    INTEGER NOT NULL DEFAULT 0,
+    last_acked_seq       INTEGER NOT NULL DEFAULT 0,
+    claim_epoch          INTEGER NOT NULL DEFAULT 0,
+    lease_until          INTEGER,
+    next_attempt_at      INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_status          INTEGER,
+    last_error           TEXT,
+    last_delivered_at    INTEGER,
+    updated_at           INTEGER NOT NULL DEFAULT 0,
+    retired_at           INTEGER,
+    chain_head           BLOB,
+    chain_start_seq      INTEGER,
+    chain_head_seq       INTEGER,
+    chain_newest_at      INTEGER,
+    chain_mac            BLOB,
+    PRIMARY KEY (stream_id, shard_id),
+    CHECK (
+        (length(stream_id) BETWEEN 1 AND 64 AND stream_id NOT GLOB '*[^a-z0-9_.:-]*')
+        AND shard_id >= 0
+        AND last_acked_seq >= 0
+        AND last_assigned_seq >= 0
+        AND claim_epoch >= 0
+        AND consecutive_failures >= 0
+        AND last_acked_seq <= last_assigned_seq
+        AND (chain_head IS NULL OR length(chain_head) = 32)
+        AND (chain_mac IS NULL OR length(chain_mac) = 32)
+    )
+);
+-- The assigned seq and the epoch never move back, so no seq and no epoch is
+-- used twice. A row is never deleted or replaced, because a new row would
+-- restart the seq at 0.
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_forward
+    BEFORE UPDATE ON harvest_write_ledger_cursor
+    WHEN NEW.stream_id IS NOT OLD.stream_id
+      OR NEW.shard_id IS NOT OLD.shard_id
+      OR NEW.last_assigned_seq < OLD.last_assigned_seq
+      OR NEW.claim_epoch < OLD.claim_epoch
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_cursor never moves back (issue #3072)');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_keep
+    BEFORE DELETE ON harvest_write_ledger_cursor
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_cursor: a cursor row is never deleted (issue #3072)');
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_no_replace
+    BEFORE INSERT ON harvest_write_ledger_cursor
+    WHEN EXISTS (SELECT 1 FROM harvest_write_ledger_cursor
+                 WHERE stream_id = NEW.stream_id AND shard_id = NEW.shard_id)
+BEGIN
+    SELECT RAISE(ABORT, 'harvest_write_ledger_cursor: a cursor row is never deleted (issue #3072)');
+END;
+"
+    };
+}
+
 /// The full schema, applied idempotently on
 /// [`SqliteRuntime::open`](crate::SqliteRuntime::open).
 pub const SCHEMA: &str = concat!(
@@ -139,8 +459,9 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- distinct per run (mirrors the Postgres worker,
                                            -- which injects StartWorkflowParams.workflow_id).
     input_json    TEXT NOT NULL,
-    state         TEXT NOT NULL,          -- RUNNING | COMPLETED | FAILED | CANCELLED |
-                                           -- TERMINATED | TIMED_OUT | CONTINUED_AS_NEW
+    state         TEXT NOT NULL,          -- RUNNING | PAUSED | COMPLETED | FAILED |
+                                           -- CANCELLED | TERMINATED | TIMED_OUT |
+                                           -- CONTINUED_AS_NEW
     output_json   TEXT,
     error         TEXT,
     cancel_reason TEXT,                    -- a cooperative cancel request (issue #2021).
@@ -186,8 +507,49 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- NULL = not a scheduled run.
     concurrency_key TEXT,                  -- the resolved concurrency key. A
                                            -- successor copies it. NULL = no key.
-    quota_key TEXT                         -- the resolved quota key. A successor
+    quota_key TEXT,                        -- the resolved quota key. A successor
                                            -- copies it. NULL = no key.
+    paused_at INTEGER,                     -- the pause time in epoch microseconds.
+                                           -- NULL while the run is not PAUSED.
+    pause_reason TEXT,                     -- the operator reason of the pause, if any.
+    pause_actor TEXT,                      -- who paused the run. NULL while the run
+                                           -- is not PAUSED.
+    start_source TEXT,                     -- how the run started: `reset`, `fork`
+                                           -- or `batch`. NULL for an ordinary start.
+    start_source_ref TEXT,                 -- the run that this run started from. NULL
+                                           -- for an ordinary start.
+    schedule_origin TEXT,                  -- how a schedule started this run:
+                                           -- `scheduled`, `backfill` or
+                                           -- `manual_trigger`. NULL for another run.
+    scheduled_for INTEGER,                 -- the slot of a schedule run in epoch
+                                           -- microseconds. NULL for a manual trigger.
+    owner TEXT,                            -- the triage owner tag. NULL = not set.
+    severity TEXT,                         -- the triage severity tag. NULL = not set.
+    triage_note TEXT,                      -- the triage note. NULL = not set.
+    legal_hold_set_at INTEGER,             -- the hold time in epoch microseconds.
+                                           -- NULL = no hold. A held run is not purged.
+    legal_hold_until INTEGER,              -- the hold end in epoch microseconds.
+                                           -- NULL = the hold has no end.
+    legal_hold_reason TEXT,                -- the reason of the hold, if any.
+    legal_hold_actor TEXT,                 -- who set the hold.
+    sla_ms INTEGER,                        -- the soft SLA budget in milliseconds,
+                                           -- clamped to the execution timeout.
+                                           -- NULL = no SLA. A successor re-anchors
+                                           -- its SLA deadline with it.
+    sla_deadline_at INTEGER,               -- the epoch-millisecond SLA deadline.
+                                           -- NULL = no SLA. A pause moves it.
+    sla_breached INTEGER NOT NULL DEFAULT 0, -- 1 once a drive pass saw the run
+                                           -- pass its SLA deadline. Each run
+                                           -- breaches at most once.
+    sla_breached_at INTEGER,               -- the time of the breach scan in epoch
+                                           -- microseconds. NULL = no breach.
+    start_pending INTEGER NOT NULL DEFAULT 0, -- 1 until the start metric of the
+                                           -- run is recorded. Each start writes 1.
+                                           -- The first cycle sets it to 0, so a
+                                           -- reopen does not count the run again.
+    tenant TEXT                            -- the verified tenant of the run (issue
+                                           -- #1977). NULL = no tenant. A derived
+                                           -- run copies it. History never holds it.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -330,10 +692,25 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     required_capabilities TEXT,            -- The `requires` string of the activity. A
                                            -- worker runs the row only when its labels
                                            -- meet it. NULL = any worker.
-    parked INTEGER NOT NULL DEFAULT 0      -- 1 = the labels of this worker do not meet
+    parked INTEGER NOT NULL DEFAULT 0,     -- 1 = the labels of this worker do not meet
                                            -- `required_capabilities`. A claim then skips
                                            -- the row until its start or close deadline.
                                            -- A change of labels clears it.
+    start_credit_ms INTEGER NOT NULL DEFAULT 0, -- The hold time that a resume credits to a
+                                           -- start budget that is not set yet. The first
+                                           -- claim adds it to the start deadline.
+    close_credit_ms INTEGER NOT NULL DEFAULT 0, -- The pause span that a workflow resume
+                                           -- credits to a total deadline that is not set
+                                           -- yet. The first claim adds it to that deadline.
+    rate_deferred INTEGER NOT NULL DEFAULT 0, -- 1 = the rate limit gate moved `run_at` to the
+                                           -- next token. The gate only meets a due row, so
+                                           -- such a row has no backoff left. A pacing change
+                                           -- wakes it. A claim and each other move of
+                                           -- `run_at` clear it.
+    result_writer INTEGER NOT NULL DEFAULT 0 -- 1 = a fan-out with the result writer scheduled
+                                           -- the task. The worker then stores
+                                           -- the result in the PayloadStore, and history
+                                           -- records a reference.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -453,8 +830,72 @@ CREATE TABLE IF NOT EXISTS harvest_schedules (
                                            -- (issue #2390). The row holds the
                                            -- effective value; an override
                                            -- merges over this one.
-    pause_reason    TEXT                   -- the reason of the pause, while
+    pause_reason    TEXT,                  -- the reason of the pause, while
                                            -- paused (issue #2471)
+    effective_json  TEXT,                  -- the effective `WorkflowSchedule`
+                                           -- as JSON. NULL on an old row.
+    buffered_runs_json TEXT NOT NULL DEFAULT '[]', -- the buffered slots
+    runs_started    INTEGER NOT NULL DEFAULT 0,
+    exhausted_at    INTEGER,               -- when a bound ended the schedule
+    exhausted_reason TEXT,                 -- end_at_reached | max_runs_exhausted
+    consecutive_failure_count INTEGER NOT NULL DEFAULT 0,
+    auto_paused_at  INTEGER,               -- when the failure limit paused it
+    due_at          INTEGER,               -- the jittered fire time of the
+                                           -- next slot, for the wake time
+    last_catchup_dropped INTEGER NOT NULL DEFAULT 0,
+    last_catchup_at INTEGER
+);
+
+-- The decision log of the schedule tick, as on Postgres. Each fire and each
+-- skip adds one row. The id orders the rows.
+CREATE TABLE IF NOT EXISTS harvest_schedule_decisions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    schedule_name TEXT NOT NULL,           -- the schedule, or the DAG
+    target_kind   TEXT NOT NULL,           -- workflow | dag
+    decision      TEXT NOT NULL,           -- fired | skipped
+    reason_code   TEXT NOT NULL,
+    detail_json   TEXT,
+    occurred_at   INTEGER NOT NULL,        -- epoch milliseconds
+    next_fire_at  INTEGER NOT NULL         -- epoch milliseconds
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_schedule_decisions_name
+    ON harvest_schedule_decisions (schedule_name, id);
+
+-- The backfill log, as on Postgres. Each backfill of a schedule adds one
+-- row. The schedule routes show the newest row as `last_backfill`.
+CREATE TABLE IF NOT EXISTS harvest_backfill_log (
+    id            TEXT PRIMARY KEY,        -- a UUID v4
+    schedule_name TEXT NOT NULL,
+    actor         TEXT NOT NULL,
+    source        TEXT NOT NULL,
+    from_ts       INTEGER NOT NULL,        -- epoch microseconds
+    to_ts         INTEGER NOT NULL,        -- epoch microseconds
+    dry_run       INTEGER NOT NULL,
+    total         INTEGER NOT NULL,
+    dispatched    INTEGER NOT NULL,
+    skipped       INTEGER NOT NULL,
+    failed        INTEGER NOT NULL,
+    status        TEXT NOT NULL,           -- dry_run | complete | partial
+    error_summary TEXT,
+    started_at    INTEGER NOT NULL,        -- epoch microseconds
+    completed_at  INTEGER                  -- epoch microseconds
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_backfill_log_schedule
+    ON harvest_backfill_log (schedule_name, started_at);
+
+-- Named sets of excluded dates for calendar-aware schedules, as on
+-- Postgres. A built-in calendar cannot be deleted.
+CREATE TABLE IF NOT EXISTS harvest_calendars (
+    name        TEXT PRIMARY KEY,
+    description TEXT,
+    built_in    INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,          -- epoch milliseconds
+    updated_at  INTEGER NOT NULL           -- epoch milliseconds
+);
+CREATE TABLE IF NOT EXISTS harvest_calendar_exclusions (
+    calendar_name TEXT NOT NULL REFERENCES harvest_calendars(name) ON DELETE CASCADE,
+    excluded_date TEXT NOT NULL,           -- YYYY-MM-DD
+    PRIMARY KEY (calendar_name, excluded_date)
 );
 
 CREATE TABLE IF NOT EXISTS harvest_schedule_overrides (
@@ -518,6 +959,25 @@ CREATE INDEX IF NOT EXISTS idx_harvest_sessions_exec
 CREATE INDEX IF NOT EXISTS idx_harvest_sessions_host
     ON harvest_sessions (host_worker_id, state);
 
+-- The references of each run to its payload blobs, as the
+-- Postgres `harvest_payload_refs`. The result writer adds one row per stored
+-- result, in the transaction of its completion event. A fork adds a row for
+-- each blob that its copied history names. A purge deletes the rows of its
+-- runs, and a blob with no row left goes from the store. The table is new,
+-- so `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_payload_refs (
+    blob_key   TEXT    NOT NULL,
+    exec_id    TEXT    NOT NULL,
+    store_id   TEXT    NOT NULL,
+    byte_len   INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,           -- epoch milliseconds
+    PRIMARY KEY (blob_key, exec_id)
+);
+
+-- A purge deletes the references of a batch of runs by `exec_id`.
+CREATE INDEX IF NOT EXISTS idx_harvest_payload_refs_exec
+    ON harvest_payload_refs (exec_id);
+
 CREATE TABLE IF NOT EXISTS harvest_activity_attempts (
     attempt_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     exec_id     TEXT NOT NULL,
@@ -534,6 +994,7 @@ CREATE INDEX IF NOT EXISTS idx_harvest_activity_attempts_exec
 
 ",
     llm_ledger_ddl!(),
+    write_ledger_ddl!(),
     r"
 -- The durable workflow log lines (issue #2468), as on Postgres (issue #790).
 -- `seq` is the call ordinal of a line, so a re-driven cycle stores it once.
@@ -597,7 +1058,11 @@ CREATE TABLE IF NOT EXISTS harvest_start_throttle_buckets (
     last_refilled_at     INTEGER NOT NULL,
     override_refill_rate REAL,                 -- NULL = the declared rate
     override_burst       REAL,                 -- NULL = the declared burst
-    override_expires_at  INTEGER               -- NULL = no override
+    override_expires_at  INTEGER,              -- NULL = no override
+    created_at           INTEGER,              -- epoch milliseconds
+    updated_at           INTEGER,              -- the last operator or config write
+    baseline_set_at      INTEGER,              -- the last permanent operator baseline
+    last_registered_at   INTEGER               -- the last registration
 );
 
 -- The deferred throttled starts. A bucket admits its rows in `deferred_at`
@@ -620,13 +1085,182 @@ CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_id
 
 -- The token buckets of the activity rate limits, as on Postgres. The first
 -- schedule of a key adds its row with a full bucket. A claim takes one token.
+-- An operator override replaces the rate or the burst until it expires. The
+-- times are epoch milliseconds. An old row has no create or update time.
 CREATE TABLE IF NOT EXISTS harvest_rate_limit_buckets (
-    bucket_key       TEXT    PRIMARY KEY,
-    tokens           REAL    NOT NULL,
-    refill_rate      REAL    NOT NULL,          -- tokens per second
-    burst            REAL    NOT NULL,
-    last_refilled_at INTEGER NOT NULL           -- epoch milliseconds
+    bucket_key           TEXT    PRIMARY KEY,
+    tokens               REAL    NOT NULL,
+    refill_rate          REAL    NOT NULL,      -- tokens per second
+    burst                REAL    NOT NULL,
+    last_refilled_at     INTEGER NOT NULL,
+    override_refill_rate REAL,                  -- NULL = the declared rate
+    override_burst       REAL,                  -- NULL = the declared burst
+    override_expires_at  INTEGER,               -- NULL = no override
+    created_at           INTEGER,
+    updated_at           INTEGER,               -- the last operator or config write
+    baseline_set_at      INTEGER,               -- the last permanent operator baseline
+    last_registered_at   INTEGER                -- the last registration
 );
+
+-- The operator holds on an activity type and on a queue, as on Postgres.
+-- A row holds the `PENDING` tasks of its name until a resume deletes it.
+-- `paused_at` holds epoch microseconds. Postgres also stores the shard scope
+-- of a hold. This backend has one shard, so every hold is fleet-wide. The
+-- tables are new, so `CREATE TABLE IF NOT EXISTS` adds them to an older file.
+CREATE TABLE IF NOT EXISTS harvest_activity_pauses (
+    activity_name TEXT    PRIMARY KEY,
+    reason        TEXT    NOT NULL,
+    paused_by     TEXT    NOT NULL,
+    paused_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS harvest_queue_pauses (
+    queue_name TEXT    PRIMARY KEY,
+    reason     TEXT    NOT NULL,
+    paused_by  TEXT    NOT NULL,
+    paused_at  INTEGER NOT NULL
+);
+
+-- A pause counts the held tasks of its name, and a resume credits them. The
+-- task table keeps its `DONE` rows until retention, so these partial indexes
+-- hold only the `PENDING` rows. A hold then reads its backlog, not the whole
+-- history of the file.
+CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_name
+    ON harvest_tasks (name) WHERE state = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_queue
+    ON harvest_tasks (queue) WHERE state = 'PENDING';
+-- The queue gauges of `GET /admin/metrics` count the live tasks of each
+-- queue. This partial index holds only those rows, as the Postgres live
+-- index does, so a scrape never reads the `DONE` history.
+CREATE INDEX IF NOT EXISTS idx_harvest_tasks_live_queue
+    ON harvest_tasks (queue) WHERE state IN ('PENDING', 'RUNNING');
+
+-- A batch operation, as on Postgres. The row is the durable job state, so a
+-- job goes on after a reopen. Each drive pass dispatches one chunk of each
+-- open job. The times hold epoch microseconds. The table is new, so
+-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_batch_jobs (
+    id                 TEXT    PRIMARY KEY,
+    action             TEXT    NOT NULL,           -- `Cancel`, `Terminate` or `Signal`.
+    filter_json        TEXT    NOT NULL,           -- the `BatchFilter` as JSON.
+    signal_name        TEXT,                       -- set for a `Signal` job only.
+    signal_payload_json TEXT,
+    status             TEXT    NOT NULL DEFAULT 'Pending',
+    total              INTEGER NOT NULL DEFAULT 0, -- the targets at the first claim.
+    completed          INTEGER NOT NULL DEFAULT 0,
+    failed             INTEGER NOT NULL DEFAULT 0,
+    errors_json        TEXT    NOT NULL DEFAULT '[]',
+    processed_ids_json TEXT    NOT NULL DEFAULT '[]', -- each dispatched run, so a
+                                                      -- later pass skips it.
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    started_at         INTEGER,
+    completed_at       INTEGER,
+    idempotency_key    TEXT,
+    created_by         TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_harvest_batch_jobs_idempotency_key
+    ON harvest_batch_jobs (idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_status
+    ON harvest_batch_jobs (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_created_at
+    ON harvest_batch_jobs (created_at);
+
+-- An operator admission gate, as on Postgres. Each start producer reads the
+-- active gates in its start transaction and refuses a matching new run. A
+-- lift sets `lifted_at`, so the row stays as an audit of the gate. The times
+-- hold epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_admission_gates (
+    id          TEXT    PRIMARY KEY,
+    scope_kind  TEXT    NOT NULL,   -- `fleet`, `workflow_name`, `queue`, `shard_id` or `owner`.
+    scope_value TEXT,               -- NULL for a `fleet` gate.
+    reason      TEXT    NOT NULL,
+    message     TEXT,
+    created_at  INTEGER NOT NULL,
+    created_by  TEXT    NOT NULL,
+    expires_at  INTEGER,            -- NULL = no expiry.
+    lifted_at   INTEGER,            -- NULL = not lifted.
+    lifted_by   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_admission_gates_open
+    ON harvest_admission_gates (created_at) WHERE lifted_at IS NULL;
+
+-- The cursor of the codec re-encryption sweep, as on Postgres. A file is one
+-- shard, so the table holds one row at most. `last_event_id` is the last
+-- `harvest_events` rowid that the pass examined. A cursor of another key is
+-- stale, and the next pass starts from the first row. The times hold epoch
+-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it to
+-- an older file.
+CREATE TABLE IF NOT EXISTS harvest_codec_rotation_cursor (
+    shard_id             INTEGER PRIMARY KEY,
+    active_key_id        TEXT    NOT NULL,
+    last_event_id        INTEGER NOT NULL,
+    rows_reencrypted     INTEGER NOT NULL,
+    unresolved_rows      INTEGER NOT NULL,
+    completed_at         INTEGER,          -- NULL until a census confirms the pass.
+    updated_at           INTEGER NOT NULL,
+    next_revalidation_at INTEGER           -- the next re-census of a completed pass.
+);
+
+-- The summary tier of retention, as on Postgres. A purge with a summary
+-- policy writes one row for each run that it removes, in the transaction of
+-- the delete. The times hold epoch microseconds. `result` and `error` stay
+-- NULL unless the policy captures the payload. A file is one shard, so the
+-- table has no shard column. The table is new, so `CREATE TABLE IF NOT
+-- EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_execution_summaries (
+    exec_id        TEXT PRIMARY KEY,
+    workflow_name  TEXT    NOT NULL,
+    workflow_id    TEXT    NOT NULL,
+    state          TEXT    NOT NULL,
+    started_at     INTEGER NOT NULL,
+    completed_at   INTEGER NOT NULL,
+    duration_ms    INTEGER,
+    search_attrs   TEXT,
+    result         TEXT,
+    error          TEXT,
+    parent_exec_id TEXT,
+    summarized_at  INTEGER NOT NULL
+);
+-- The summary GC and the keyset list read the rows in this order.
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_completed
+    ON harvest_execution_summaries (completed_at, exec_id);
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_key
+    ON harvest_execution_summaries (workflow_name, workflow_id);
+-- The cascade of an erasure finds the summarized children of a run.
+CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_parent
+    ON harvest_execution_summaries (parent_exec_id) WHERE parent_exec_id IS NOT NULL;
+
+-- The dead letters of the runs of this file, as on Postgres. A history cap
+-- writes one row in the transaction of the seal. `failed_at` holds epoch
+-- microseconds. `workflow_name` and `quota_key` copy the run, so the quota
+-- stock never reads the run row. The table is new, so `CREATE TABLE IF NOT
+-- EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_dead_letters (
+    id               TEXT    PRIMARY KEY,
+    original_task_id TEXT    NOT NULL,
+    queue_name       TEXT    NOT NULL,
+    task_type        TEXT    NOT NULL,   -- `workflow` or `activity`.
+    exec_id          TEXT    NOT NULL,   -- the run of the task.
+    activity_name    TEXT,
+    input_json       TEXT    NOT NULL,   -- the stored input of the task.
+    error            TEXT    NOT NULL,
+    attempts         INTEGER NOT NULL,
+    failed_at        INTEGER NOT NULL,
+    owner            TEXT,
+    severity         TEXT,
+    workflow_name    TEXT,
+    quota_key        TEXT
+);
+-- The list reads the newest rows first, and the bulk filters the oldest.
+CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_failed_at
+    ON harvest_dead_letters (failed_at, id);
+-- The quota stock counts the rows of one type and key.
+CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_quota
+    ON harvest_dead_letters (workflow_name, quota_key) WHERE quota_key IS NOT NULL;
+-- The purge and the redrive filter read the rows of one run.
+CREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_exec
+    ON harvest_dead_letters (exec_id);
 "
 );
 
@@ -634,19 +1268,48 @@ CREATE TABLE IF NOT EXISTS harvest_rate_limit_buckets (
 /// the Postgres trigger of issue #1817.
 ///
 /// Replay reads the log back in order, so a rewritten event changes what a
-/// past run means. This backend has no sanctioned rewrite, so the guard
-/// refuses every `UPDATE`. `INSERT OR REPLACE` deletes the old row and fires
-/// no `UPDATE` trigger. So a second trigger refuses an `INSERT` over a stored
-/// key. `DELETE` stays open, because retention needs it.
+/// past run means. The guard keeps the Postgres rules for each updated row:
 ///
-/// [`SqliteRuntime::open`](crate::SqliteRuntime::open) applies it after
-/// [`SCHEMA`]. Both statements are idempotent, so an older file gains the
-/// guard on its next open.
+/// - `event_json` changes only under a sanction. A sanction is a row in
+///   `harvest_event_rewrite_sanction` with the value of a sanctioned writer.
+/// - The `type` key inside `event_json` never changes.
+/// - No other column changes, the `rowid` included.
+///
+/// A `SQLite` trigger cannot compare whole rows. So a new column of
+/// `harvest_events` needs its own term in the first check.
+///
+/// A writer adds its sanction row inside its write transaction and deletes
+/// it before the commit. Another connection never sees an uncommitted row.
+/// [`SqliteRuntime::open`](crate::SqliteRuntime::open) deletes a row that a
+/// crash left, so a leaked row cannot open the guard.
+///
+/// `INSERT OR REPLACE` deletes the old row and fires no `UPDATE` trigger. So
+/// a second trigger refuses an `INSERT` over a stored key. `DELETE` stays
+/// open, because retention needs it.
+///
+/// The open applies the guard after [`SCHEMA`]. Each statement is
+/// idempotent, so an older file gains the guard on its next open. The guard
+/// of an older file refused every `UPDATE` under another trigger name. The
+/// open drops that trigger.
 pub const APPEND_ONLY_GUARD: &str = r"
-CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_upd
+CREATE TABLE IF NOT EXISTS harvest_event_rewrite_sanction (
+    rewrite TEXT NOT NULL
+);
+DROP TRIGGER IF EXISTS harvest_events_append_only_upd;
+CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_guard
     BEFORE UPDATE ON harvest_events
 BEGIN
-    SELECT RAISE(ABORT, 'harvest_events is append-only (issue #2031)');
+    SELECT RAISE(ABORT, 'harvest_events is append-only: the update changes a column other than event_json')
+     WHERE NEW.rowid IS NOT OLD.rowid
+        OR NEW.exec_id IS NOT OLD.exec_id
+        OR NEW.seq IS NOT OLD.seq
+        OR NEW.recorded_at IS NOT OLD.recorded_at;
+    SELECT RAISE(ABORT, 'harvest_events is append-only: the update changes the event type')
+     WHERE json_extract(NEW.event_json, '$.type') IS NOT json_extract(OLD.event_json, '$.type');
+    SELECT RAISE(ABORT, 'harvest_events is append-only: the update rewrites event_json without a sanction')
+     WHERE NEW.event_json IS NOT OLD.event_json
+       AND NOT EXISTS (SELECT 1 FROM harvest_event_rewrite_sanction
+                       WHERE rewrite IN ('erase', 'codec_rotation'));
 END;
 CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_ins
     BEFORE INSERT ON harvest_events
@@ -657,8 +1320,9 @@ BEGIN
 END;
 ";
 
-/// Drop both triggers of [`APPEND_ONLY_GUARD`].
+/// Drop both triggers of [`APPEND_ONLY_GUARD`]. The sanction table stays.
 pub const DROP_APPEND_ONLY_GUARD: &str = "\
+    DROP TRIGGER IF EXISTS harvest_events_append_only_guard; \
     DROP TRIGGER IF EXISTS harvest_events_append_only_upd; \
     DROP TRIGGER IF EXISTS harvest_events_append_only_ins;";
 
@@ -692,8 +1356,8 @@ use crate::error::SqliteResult;
 ///   task. It defaults to 0, so an old row has no counted reclaim.
 /// - **activity dispatch options** — `harvest_tasks.heartbeat_timeout_ms`,
 ///   `schedule_to_start_ms`, `concurrency_key`, `concurrency_cap`,
-///   `rate_limit_key`, `required_capabilities` and `parked`. Each is nullable
-///   or defaults to 0, so an old row has no dispatch option. The index of the
+///   `rate_limit_key`, `required_capabilities`, `parked` and `rate_deferred`.
+///   Each is nullable or defaults to 0, so an old row has no dispatch option. The index of the
 ///   `RUNNING` rows of a concurrency key is built here, after its column. The
 ///   bucket table is new, so the base [`SCHEMA`] adds it.
 /// - **issue #2026** — `harvest_executions.parent_exec_id` and
@@ -736,10 +1400,48 @@ use crate::error::SqliteResult;
 ///   the base [`SCHEMA`] adds it.
 /// - **issue #2275** — the `harvest_llm_ledger` table and its index. Both are
 ///   new, so the base [`SCHEMA`] adds them to an older file.
+/// - **issue #3072** — the three write ledger tables, their indexes and their
+///   guards. All are new, so the base [`SCHEMA`] adds them to an older file.
 /// - **the `OpenRouter` alias** — the model check of `harvest_llm_ledger` now
 ///   accepts `~`. `CREATE TABLE IF NOT EXISTS` keeps the old check of an
 ///   older file, so this step rebuilds that table. The rows and the index
 ///   come over unchanged.
+/// - **workflow pause** — `harvest_executions.paused_at`, `pause_reason` and
+///   `pause_actor`. Each is nullable, so an old row is not paused.
+/// - **workflow reset** — `harvest_executions.start_source` and
+///   `start_source_ref`. Each is nullable, so an old row is an ordinary
+///   start.
+/// - **schedule origin** — `harvest_executions.schedule_origin` and
+///   `scheduled_for`. Each is nullable, so an old row has no origin.
+/// - **schedule fields** — the tick state columns of `harvest_schedules`.
+///   Each is nullable or has a default, so an old row is a plain schedule.
+///   The decision and calendar tables are new, so the base [`SCHEMA`] adds
+///   them. The built-in calendars are seeded once.
+/// - **workflow rerun** — `idx_harvest_executions_retry_of`, a partial index
+///   on `retry_of_exec_id`. The column comes from issue #2029.
+/// - **bucket admin** — the override, create, update, baseline and
+///   registration columns of `harvest_rate_limit_buckets`, and the last four
+///   of them on `harvest_start_throttle_buckets`. Each is nullable, so an old
+///   row has no override and no operator baseline.
+/// - **admission gates** — the `harvest_admission_gates` table and its
+///   index. Both are new, so the base [`SCHEMA`] adds them to an older file.
+/// - **triage and legal hold** — `harvest_executions.owner`, `severity`,
+///   `triage_note` and the four `legal_hold_*` columns. Each is nullable, so
+///   an old row has no tags and no hold.
+/// - **payload store** — `harvest_tasks.result_writer`. It defaults to 0, so
+///   an old row writes its result inline. The `harvest_payload_refs` table
+///   is new, so the base [`SCHEMA`] adds it.
+/// - **workflow SLA** — `harvest_executions.sla_ms`, `sla_deadline_at`,
+///   `sla_breached` and `sla_breached_at`. Each is nullable or defaults to
+///   0, so an old row has no SLA and no breach. The partial index of the
+///   breach scan is built here, after the columns.
+/// - **start marker** — `harvest_executions.start_pending`. It defaults to
+///   0, so an open run of an older file records no second start. The
+///   upgrade sets it on each open run whose history holds one event. So a
+///   run that the old runtime never drove still records its start.
+/// - **issue #1977** — `harvest_executions.tenant`, the verified tenant of a
+///   run. It is nullable, so an old row has no tenant. A tenant start then
+///   counts the row as a run of another tenant, as on Postgres.
 ///
 /// # Errors
 ///
@@ -782,18 +1484,14 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_tasks ADD COLUMN reclaims INTEGER NOT NULL DEFAULT 0",
     )?;
     // issue #2021: store a cooperative cancel request until the seal.
-    add_column_if_absent(
-        conn,
-        "harvest_executions",
-        "cancel_reason",
-        "ALTER TABLE harvest_executions ADD COLUMN cancel_reason TEXT",
-    )?;
-    add_column_if_absent(
-        conn,
-        "harvest_executions",
-        "cancel_from_seq",
-        "ALTER TABLE harvest_executions ADD COLUMN cancel_from_seq INTEGER",
-    )?;
+    for (column, ddl) in [("cancel_reason", "TEXT"), ("cancel_from_seq", "INTEGER")] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
     // issue #2026: the parent link of a child run.
     for column in ["parent_exec_id", "parent_close_policy"] {
         add_column_if_absent(
@@ -824,7 +1522,99 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     ] {
         add_column_if_absent(conn, "harvest_executions", column, sql)?;
     }
-    // issue #2029: the execution timeout and the workflow retry.
+    add_run_config_columns(conn)?;
+    // issues #2031 and #2951: the schedule of a run, and the indexes that
+    // schedules and retention read.
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "schedule_name",
+        "ALTER TABLE harvest_executions ADD COLUMN schedule_name TEXT",
+    )?;
+    conn.execute_batch(SCHEDULE_AND_RETENTION_INDEXES)?;
+    add_admission_keys(conn)?;
+    add_recorded_at(conn)?;
+    add_schedule_code(conn)?;
+    seed_calendars(conn)?;
+    add_signal_key(conn)?;
+    add_pause_columns(conn)?;
+    add_bucket_admin_columns(conn)?;
+    add_start_source_columns(conn)?;
+    add_schedule_origin_columns(conn)?;
+    add_triage_hold_columns(conn)?;
+    add_sla_columns(conn)?;
+    add_start_marker(conn)?;
+    // issue #1977: the verified tenant of a run.
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "tenant",
+        "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
+    )?;
+    widen_ledger_model_check(conn)
+}
+
+/// Add the start marker of the start metric to an older file.
+///
+/// An old row reads 0, so an open run that the old runtime counted records
+/// no second start. The old runtime counted a run at its first drive, while
+/// its history held only `WorkflowStarted`. So the upgrade sets the marker
+/// on each open run with one event, and that run counts its start once.
+///
+/// A run with one event that waits for a signal was counted already. It can
+/// count once more, as a restart of the old runtime counted it again. The
+/// back-fill runs only when this call adds the column, so a reopen never
+/// sets the marker again.
+fn add_start_marker(conn: &Connection) -> SqliteResult<()> {
+    let added = add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "start_pending",
+        "ALTER TABLE harvest_executions ADD COLUMN start_pending INTEGER NOT NULL DEFAULT 0",
+    )?;
+    let has_events: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+           WHERE type = 'table' AND name = 'harvest_events')",
+        [],
+        |row| row.get(0),
+    )?;
+    if added && has_events {
+        conn.execute(
+            "UPDATE harvest_executions SET start_pending = 1 \
+             WHERE state = 'RUNNING' \
+               AND (SELECT count(*) FROM harvest_events e \
+                    WHERE e.exec_id = harvest_executions.exec_id) = 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Add the soft SLA of a run to an older file, and the index that the
+/// breach scan reads. An old row has no budget, no deadline and no breach.
+/// The index is built here, because the base [`SCHEMA`] runs before an old
+/// table has the columns.
+fn add_sla_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("sla_ms", "INTEGER"),
+        ("sla_deadline_at", "INTEGER"),
+        ("sla_breached", "INTEGER NOT NULL DEFAULT 0"),
+        ("sla_breached_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    conn.execute_batch(crate::sla::SLA_INDEX)?;
+    Ok(())
+}
+
+/// Add the execution timeout and the workflow retry of issue #2029 to an
+/// older file, and the index of the retry of a run.
+fn add_run_config_columns(conn: &Connection) -> SqliteResult<()> {
     for (column, ddl) in [
         ("execution_timeout_ms", "INTEGER"),
         ("deadline_at", "INTEGER"),
@@ -841,20 +1631,143 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
             &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
         )?;
     }
-    // issues #2031 and #2951: the schedule of a run, and the indexes that
-    // schedules and retention read.
-    add_column_if_absent(
-        conn,
-        "harvest_executions",
-        "schedule_name",
-        "ALTER TABLE harvest_executions ADD COLUMN schedule_name TEXT",
-    )?;
-    conn.execute_batch(SCHEDULE_AND_RETENTION_INDEXES)?;
-    add_admission_keys(conn)?;
-    add_recorded_at(conn)?;
-    add_schedule_code(conn)?;
-    add_signal_key(conn)?;
-    widen_ledger_model_check(conn)
+    conn.execute_batch(RETRY_OF_INDEX)?;
+    Ok(())
+}
+
+/// The index of the workflow retry of a run. A rerun reads it to refuse a
+/// failed source that a retry continues. It is partial, so a run that is not
+/// a retry costs nothing in it.
+const RETRY_OF_INDEX: &str = "\
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_retry_of \
+        ON harvest_executions (retry_of_exec_id) WHERE retry_of_exec_id IS NOT NULL;";
+
+/// Add the triage tags and the legal hold of a run to an older file. An
+/// old row reads NULL in each, so it has no tags and no hold.
+fn add_triage_hold_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("owner", "TEXT"),
+        ("severity", "TEXT"),
+        ("triage_note", "TEXT"),
+        ("legal_hold_set_at", "INTEGER"),
+        ("legal_hold_until", "INTEGER"),
+        ("legal_hold_reason", "TEXT"),
+        ("legal_hold_actor", "TEXT"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Add the three pause columns of a run to an older file. An old row reads
+/// NULL in each, so it is not paused.
+fn add_pause_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("paused_at", "INTEGER"),
+        ("pause_reason", "TEXT"),
+        ("pause_actor", "TEXT"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Add the operator columns of the token buckets to an older file. An old
+/// row reads NULL in each column, so it has no override and no baseline.
+///
+/// A file opened by `SqliteRuntime::open` always has both tables, because
+/// the base [`SCHEMA`] creates them first. A bare older file may not.
+fn add_bucket_admin_columns(conn: &Connection) -> SqliteResult<()> {
+    if !table_exists(conn, "harvest_rate_limit_buckets")?
+        || !table_exists(conn, "harvest_start_throttle_buckets")?
+    {
+        return Ok(());
+    }
+    for (column, ddl) in [
+        ("override_refill_rate", "REAL"),
+        ("override_burst", "REAL"),
+        ("override_expires_at", "INTEGER"),
+        ("created_at", "INTEGER"),
+        ("updated_at", "INTEGER"),
+        ("baseline_set_at", "INTEGER"),
+        ("last_registered_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_rate_limit_buckets",
+            column,
+            &format!("ALTER TABLE harvest_rate_limit_buckets ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    for column in [
+        "created_at",
+        "updated_at",
+        "baseline_set_at",
+        "last_registered_at",
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_start_throttle_buckets",
+            column,
+            &format!("ALTER TABLE harvest_start_throttle_buckets ADD COLUMN {column} INTEGER"),
+        )?;
+    }
+    Ok(())
+}
+
+/// True iff the file has the table `name`.
+fn table_exists(conn: &Connection, name: &str) -> SqliteResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+/// Add the start provenance of a run to an older file. An old row reads
+/// NULL in each column, so it is an ordinary start.
+fn add_start_source_columns(conn: &Connection) -> SqliteResult<()> {
+    for column in ["start_source", "start_source_ref"] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} TEXT"),
+        )?;
+    }
+    conn.execute_batch(FORK_SOURCE_INDEX)?;
+    Ok(())
+}
+
+/// The index of the forks of a run. Retention walks it down a fork lineage
+/// to keep each run that an open recorded fork reads. It is partial, so a
+/// run that is not a fork costs nothing in it.
+const FORK_SOURCE_INDEX: &str = "\
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_fork_source \
+        ON harvest_executions (start_source_ref) WHERE start_source = 'fork';";
+
+/// Add the schedule origin and slot of a run to an older file. An old row
+/// reads NULL in each, as a Postgres row from before the origin column does.
+fn add_schedule_origin_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [("schedule_origin", "TEXT"), ("scheduled_for", "INTEGER")] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Add the admission keys of a run, and their indexes, to an older file.
@@ -938,6 +1851,76 @@ fn add_recorded_at(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
+/// The tick state columns of `harvest_schedules`, with their types. Each is
+/// nullable or has a default, so an old row is a plain schedule.
+const SCHEDULE_STATE_COLUMNS: &[(&str, &str)] = &[
+    ("effective_json", "TEXT"),
+    ("buffered_runs_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("runs_started", "INTEGER NOT NULL DEFAULT 0"),
+    ("exhausted_at", "INTEGER"),
+    ("exhausted_reason", "TEXT"),
+    ("consecutive_failure_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("auto_paused_at", "INTEGER"),
+    ("due_at", "INTEGER"),
+    ("last_catchup_dropped", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_catchup_at", "INTEGER"),
+];
+
+/// Seed the built-in calendars and their dates, as the Postgres migration
+/// does. `INSERT OR IGNORE` keeps the rows and dates that exist, so an
+/// operator edit of a built-in calendar survives each open. A bare older
+/// file has no calendar table, so it gets no seed.
+fn seed_calendars(conn: &Connection) -> SqliteResult<()> {
+    use autumn_harvest::calendar::{NYSE_HOLIDAYS_2025_2026, US_FEDERAL_HOLIDAYS_2025_2026};
+    let has_calendars: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+           WHERE type = 'table' AND name = 'harvest_calendars')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_calendars {
+        return Ok(());
+    }
+    let now = jiff::Timestamp::now().as_millisecond();
+    let calendars: [(&str, &str, &[&str]); 3] = [
+        ("weekends-off", "Excludes Saturdays and Sundays", &[]),
+        (
+            "us-federal-holidays",
+            "US federal public holidays (observed dates, 2025-2026)",
+            US_FEDERAL_HOLIDAYS_2025_2026,
+        ),
+        (
+            "nyse",
+            "NYSE market holidays (2025-2026)",
+            NYSE_HOLIDAYS_2025_2026,
+        ),
+    ];
+    let tx = conn.unchecked_transaction()?;
+    for (name, description, dates) in calendars {
+        let added = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO harvest_calendars \
+                   (name, description, built_in, created_at, updated_at) \
+                 VALUES (?1, ?2, 1, ?3, ?3)",
+            )?
+            .execute(rusqlite::params![name, description, now])?;
+        // Only a new calendar takes the seed dates. An operator may have
+        // removed a seed date from an existing one.
+        if added == 0 {
+            continue;
+        }
+        for date in dates {
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO harvest_calendar_exclusions \
+                   (calendar_name, excluded_date) VALUES (?1, ?2)",
+            )?
+            .execute([name, date])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Issue #2390: the code value of a schedule, which an override merges over.
 ///
 /// A file opened by `SqliteRuntime::open` always has the table, because the
@@ -963,6 +1946,15 @@ fn add_schedule_code(conn: &Connection) -> SqliteResult<()> {
             "pause_reason",
             "ALTER TABLE harvest_schedules ADD COLUMN pause_reason TEXT",
         )?;
+        // The schedule fields: the effective value and the tick state.
+        for (column, ddl) in SCHEDULE_STATE_COLUMNS {
+            add_column_if_absent(
+                conn,
+                "harvest_schedules",
+                column,
+                &format!("ALTER TABLE harvest_schedules ADD COLUMN {column} {ddl}"),
+            )?;
+        }
     }
     Ok(())
 }
@@ -1078,6 +2070,11 @@ fn add_dispatch_task_columns(conn: &Connection) -> SqliteResult<()> {
         ("rate_limit_key", "TEXT"),
         ("required_capabilities", "TEXT"),
         ("parked", "INTEGER NOT NULL DEFAULT 0"),
+        ("start_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("close_credit_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("rate_deferred", "INTEGER NOT NULL DEFAULT 0"),
+        // The result writer flag of a fan-out task.
+        ("result_writer", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         add_column_if_absent(
             conn,
@@ -1136,6 +2133,39 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{SCHEMA, add_recorded_at, column_exists, migrate};
+
+    /// The stamp-once guard of `harvest_write_ledger` (issue #3072) names
+    /// each column but the three stamp columns. So a new column is guarded,
+    /// or this test fails.
+    #[test]
+    fn the_write_ledger_guard_names_each_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let guard: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' \
+                 AND name = 'harvest_write_ledger_stamp_once'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(harvest_write_ledger)")
+            .unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(columns.len(), 29, "the Postgres table has 29 columns too");
+        for column in columns {
+            if ["export_seq", "chain_prev", "chain_hash"].contains(&column.as_str()) {
+                continue;
+            }
+            let check = format!("NEW.{column} IS NOT OLD.{column}");
+            assert!(guard.contains(&check), "the guard must name {column}");
+        }
+    }
 
     // The pre-#1068 `harvest_tasks` shape (no freeze columns) — the 14 columns that
     // existed before this change.
@@ -1392,6 +2422,20 @@ mod tests {
         assert!(column_exists(&conn, "harvest_executions", "cancel_from_seq").unwrap());
     }
 
+    // An old `harvest_tasks` gets the two credit columns and the rate gate mark.
+    #[test]
+    fn migrate_adds_the_credit_columns() {
+        for column in ["start_credit_ms", "close_credit_ms", "rate_deferred"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(&format!("ALTER TABLE harvest_tasks DROP COLUMN {column}"))
+                .unwrap();
+            assert!(!column_exists(&conn, "harvest_tasks", column).unwrap());
+            migrate(&conn).unwrap();
+            assert!(column_exists(&conn, "harvest_tasks", column).unwrap());
+        }
+    }
+
     // Issue #2390: an old `harvest_schedules` gets `code_json`. The old row
     // keeps its data and has no code value until its next upsert.
     #[test]
@@ -1448,6 +2492,223 @@ mod tests {
         assert_eq!(state, "RUNNING");
         assert_eq!(reason, None);
         assert_eq!(from, None);
+    }
+
+    // An old `harvest_executions` gets the three pause columns. The old row
+    // keeps its state and is not paused. A fresh schema has the columns too.
+    #[test]
+    fn migrate_adds_the_pause_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (String, Option<i64>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT state, paused_at, pause_reason, pause_actor FROM harvest_executions \
+                 WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("RUNNING".to_string(), None, None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["paused_at", "pause_reason", "pause_actor"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // An old `harvest_executions` gets the four SLA columns. The old row has
+    // no SLA and no breach.
+    #[test]
+    fn migrate_adds_the_sla_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<i64>, Option<i64>, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT sla_ms, sla_deadline_at, sla_breached, sla_breached_at \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, 0, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in [
+            "sla_ms",
+            "sla_deadline_at",
+            "sla_breached",
+            "sla_breached_at",
+        ] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // An old `harvest_executions` gets the two start provenance columns. The
+    // old row reads NULL in both, so it is an ordinary start.
+    #[test]
+    fn migrate_adds_the_start_source_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT start_source, start_source_ref FROM harvest_executions \
+                 WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["start_source", "start_source_ref"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // An old file gains the start marker. The upgrade sets it on an open run
+    // with one event, which the old runtime had not counted. A run with more
+    // events, or a terminal run, reads 0. A second open sets nothing again.
+    #[test]
+    fn an_old_file_gains_the_start_marker() {
+        let conn = old_database();
+        conn.execute_batch(
+            "CREATE TABLE harvest_events (exec_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+               event_json TEXT NOT NULL, PRIMARY KEY (exec_id, seq)); \
+             INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) VALUES \
+               ('fresh', 'wf', '{}', 'RUNNING'), ('driven', 'wf', '{}', 'RUNNING'), \
+               ('done', 'wf', '{}', 'COMPLETED'); \
+             INSERT INTO harvest_events (exec_id, seq, event_json) VALUES \
+               ('fresh', 1, '{}'), ('driven', 1, '{}'), ('driven', 2, '{}'), ('done', 1, '{}');",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "harvest_executions", "start_pending").unwrap());
+        let pending = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT start_pending FROM harvest_executions WHERE exec_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        migrate(&conn).unwrap();
+
+        assert!(column_exists(&conn, "harvest_executions", "start_pending").unwrap());
+        assert_eq!(pending("fresh"), 1, "a run that never ran counts its start");
+        assert_eq!(pending("driven"), 0, "a driven run records no second start");
+        assert_eq!(pending("done"), 0, "a terminal run records no start");
+
+        conn.execute(
+            "UPDATE harvest_executions SET start_pending = 0 WHERE exec_id = 'fresh'",
+            [],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(pending("fresh"), 0, "a reopen sets no marker again");
+
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        assert!(column_exists(&fresh, "harvest_executions", "start_pending").unwrap());
+    }
+
+    // The schedule origin columns reach an older file. An old row reads NULL
+    // in both, as a Postgres row from before the origin column does.
+    #[test]
+    fn migrate_adds_the_schedule_origin_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT schedule_origin, scheduled_for FROM harvest_executions \
+                 WHERE exec_id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["schedule_origin", "scheduled_for"] {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
+    }
+
+    // The triage and legal hold columns reach an older file. An old row
+    // reads NULL in each, so it has no tags and no hold.
+    #[test]
+    fn migrate_adds_the_triage_and_hold_columns() {
+        const COLUMNS: [&str; 7] = [
+            "owner",
+            "severity",
+            "triage_note",
+            "legal_hold_set_at",
+            "legal_hold_until",
+            "legal_hold_reason",
+            "legal_hold_actor",
+        ];
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES ('e1', 'wf', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let nulls: i64 = conn
+            .query_row(
+                "SELECT (owner IS NULL) + (severity IS NULL) + (triage_note IS NULL) \
+                      + (legal_hold_set_at IS NULL) + (legal_hold_until IS NULL) \
+                      + (legal_hold_reason IS NULL) + (legal_hold_actor IS NULL) \
+                 FROM harvest_executions WHERE exec_id = 'e1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nulls, 7);
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in COLUMNS {
+            assert!(column_exists(&fresh, "harvest_executions", column).unwrap());
+        }
     }
 
     /// The six timeout and retry columns of one row (issue #2029).
@@ -1761,7 +3022,9 @@ mod tests {
 
     /// An older file has the task index on `exec_id` alone. An open replaces
     /// it with the claim index and keeps each stored task. The migration also
-    /// adds the index of the `RUNNING` rows of a concurrency key.
+    /// adds the index of the `RUNNING` rows of a concurrency key. The schema
+    /// adds the indexes of the `PENDING` rows of a name and of a queue. It
+    /// also adds the index of the live rows of a queue.
     #[test]
     fn the_schema_replaces_the_task_index_of_an_older_file() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1786,7 +3049,10 @@ mod tests {
             task_indexes(&conn),
             [
                 "idx_harvest_tasks_exec_state_seq",
+                "idx_harvest_tasks_live_queue",
                 "idx_harvest_tasks_parked",
+                "idx_harvest_tasks_pending_name",
+                "idx_harvest_tasks_pending_queue",
                 "idx_harvest_tasks_running_key",
                 "idx_harvest_tasks_seq"
             ],

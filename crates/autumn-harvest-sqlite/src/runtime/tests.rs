@@ -13,6 +13,7 @@ use serde_json::Value;
 fn open() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(schema::SCHEMA).unwrap();
+    crate::codec::install_identity(&conn).unwrap();
     schema::migrate(&conn).unwrap();
     conn
 }
@@ -503,7 +504,6 @@ mod feature_gate_tests {
     fn pure_metadata_and_observability_register() {
         // These fields change no execution here.
         let mut info = base_wf_info();
-        info.sla = Some(Duration::from_secs(3600));
         info.owner = Some("payments-team");
         info.runbook_url = Some("https://runbook.example/x");
         info.severity = Some("high");
@@ -1176,6 +1176,51 @@ mod history_cache_tests {
             !rt.history_cache.holds(exec),
             "an ended run leaves the cache"
         );
+    }
+
+    /// The cache, the full load and the stored mark read one byte measure
+    /// under a resizing codec. The drive takes its cap base from the cache,
+    /// so that base equals the stored, encoded size of the history.
+    #[tokio::test]
+    async fn the_cache_and_the_stored_mark_read_one_byte_measure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, "measure.db");
+        rt.set_payload_codecs(crate::codec::PadCodec::codecs())
+            .unwrap();
+        let exec = rt.start_workflow("works_waits_works", json!(1)).unwrap();
+        let blocked = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
+
+        let plain: u64 = rt
+            .load_history(exec)
+            .unwrap()
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap().len() as u64)
+            .sum();
+        let summed: i64 = rt
+            .conn
+            .query_row(
+                "SELECT SUM(length(CAST(event_json AS BLOB))) FROM harvest_events \
+                  WHERE exec_id = ?1",
+                [exec.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let summed = u64::try_from(summed).unwrap();
+        assert!(summed > plain, "the codec grows the stored rows");
+
+        let stored = crate::store::stored_mark(&rt.conn, exec).unwrap();
+        assert_eq!(stored.bytes, summed);
+        assert_eq!(
+            crate::store::load_history_sized(&rt.conn, exec).unwrap().1,
+            stored
+        );
+        assert!(rt.history_cache.holds(exec), "a blocked run stays warm");
+        let warm = rt.history_cache.load(&rt.conn, exec).unwrap();
+        assert_eq!(warm.mark(), stored, "the warm cache");
+        rt.history_cache.clear();
+        let cold = rt.history_cache.load(&rt.conn, exec).unwrap();
+        assert_eq!(cold.mark(), stored, "the cold load");
     }
 
     /// The stored form of each event. `WorkflowEvent` has no `PartialEq`.

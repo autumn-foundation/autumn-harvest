@@ -3077,8 +3077,9 @@ mod tests {
              > Cargo.toml\nprintf '{lib}' > src/lib.rs\n\
              cargo build --offline -q\ncargo test --offline 2>&1\n\
              cargo clippy --offline -q -- -D warnings\n\
-             find target/debug -type f -executable -name 'demo-*' \
-                 -exec grep -aq 'Linker: LLD' {{}} + && echo lld-ok\necho all-ok\n"
+             find target/debug -type f -name 'demo-*' -perm -u=x \
+             -exec grep -aq 'Linker: LLD' {{}} \\; -print | grep -q . && echo lld-ok\n\
+             echo all-ok\n"
         );
         let request = SandboxRequest::new("sh", code)
             .with_env("RUSTUP_HOME", rustup.display().to_string())
@@ -3101,7 +3102,10 @@ mod tests {
             out.stderr
         );
         assert!(out.stdout.contains("Doc-tests demo"), "{}", out.stdout);
-        // The default linker of the toolchain is its `lld` wrapper.
+        // The default linker of the toolchain is its `lld` wrapper. A stable
+        // cargo puts the test binary in `target/debug/deps`. The pinned
+        // coverage nightly puts it under `target/debug/build`. So the check
+        // finds the binary in either place.
         assert!(out.stdout.contains("lld-ok\n"), "{}", out.stdout);
     }
 }

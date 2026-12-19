@@ -1,0 +1,96 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/erase.rs`. See `docs/ledger/README.md`.
+
+["child_ids"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["delete_ledger"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_llm_ledger"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["delete_logs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_workflow_logs"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["gate_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_activity_rows"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_activity_attempts", "harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_dead_letters"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+
+["scrub_entity_state"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_entity_state"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_events"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_event_rewrite_sanction", "harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_execution_row"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_external_inputs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_external_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_signals"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_signals"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"
+
+["scrub_summary"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/erase.md"

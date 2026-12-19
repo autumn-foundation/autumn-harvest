@@ -36,6 +36,11 @@ pub enum SqliteError {
         source: std::io::Error,
     },
 
+    /// The files that share the payload store cannot all be read. The orphan
+    /// sweep and the purge release then delete nothing.
+    #[error(transparent)]
+    PayloadScope(#[from] crate::PayloadScopeError),
+
     /// A JSON (de)serialization error while reading or writing a payload.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -80,6 +85,26 @@ pub enum SqliteError {
         reason: crate::HistoryCapReason,
     },
 
+    /// No activity task of this run has this id.
+    ///
+    /// A retry-now or a fail-now of an unknown task, or of a task of another
+    /// run, returns it, as Postgres returns `NotFound`. The management API
+    /// answers `404`.
+    #[error("activity task {task_id} not found for workflow {execution_id}")]
+    ActivityTaskNotFound {
+        /// The run that the call named.
+        execution_id: ExecutionId,
+        /// The task id that the call named.
+        task_id: uuid::Uuid,
+    },
+
+    /// The state of an activity task refuses a retry-now or a fail-now.
+    ///
+    /// The message is the Postgres message of the same refusal. The
+    /// management API answers `409`.
+    #[error("{0}")]
+    ActivityTaskConflict(String),
+
     /// A deadline extension targeted a token that is no longer `PENDING`.
     #[error("external task {token} is already terminal ({state}); cannot extend its deadline")]
     ExternalTaskNotPending {
@@ -112,6 +137,107 @@ pub enum SqliteError {
         /// Its current terminal state, for example `COMPLETED` or `CANCELLED`.
         state: String,
     },
+
+    /// No dead letter has this id.
+    ///
+    /// The text is the Postgres `NotFound` text of a dead letter, so both
+    /// backends answer with the same words.
+    #[error("workflow execution not found: dead-letter {0}")]
+    DeadLetterNotFound(uuid::Uuid),
+
+    /// A redrive refused a dead letter. The text is the Postgres `Config`
+    /// text of the same refusal.
+    #[error("{0}")]
+    DeadLetterRefused(String),
+
+    /// A reset refused its source or its reset point.
+    ///
+    /// The inner error is the Postgres `WorkflowResetError`, so the text and
+    /// the management API status match the Postgres reset. The refusal writes
+    /// nothing.
+    #[error(transparent)]
+    Reset(#[from] autumn_harvest::reset_plan::WorkflowResetError),
+
+    /// A fork refused its source or its request.
+    ///
+    /// The inner error is the Postgres `WorkflowForkError`, so the text
+    /// matches the Postgres fork. The refusal writes nothing. The box keeps
+    /// this error small.
+    #[error(transparent)]
+    Fork(Box<autumn_harvest::fork_plan::WorkflowForkError>),
+
+    /// A rerun refused its source.
+    ///
+    /// The text is the Postgres text from [`autumn_harvest::rerun_plan`],
+    /// such as the refusal of a live source. Postgres answers it with `409`.
+    /// The refusal writes nothing.
+    #[error("{0}")]
+    Rerun(String),
+
+    /// An erasure refused its target run.
+    ///
+    /// The run is not terminal, or it is under an active legal hold. The
+    /// text is the text of the Postgres `HarvestError::Config`, and the
+    /// management API answers `409`. The refusal writes nothing.
+    #[error("invalid configuration: {0}")]
+    EraseRefused(String),
+
+    /// A batch request that Postgres refuses with `400`.
+    ///
+    /// The text is the Postgres text, such as the refusal of an empty filter
+    /// or of a cohort over the cap. The refusal writes nothing.
+    #[error("{0}")]
+    InvalidBatch(String),
+
+    /// A batch start with more items than the Postgres cap.
+    ///
+    /// The text is the Postgres text. The management API answers `413`, as
+    /// on Postgres. The refusal writes nothing.
+    #[error("{0}")]
+    BatchTooLarge(String),
+
+    /// An update reached a `PAUSED` run.
+    ///
+    /// An update can change the state of a workflow, so a pause refuses it
+    /// and does not queue it. The text is the text of the Postgres
+    /// `WorkflowPaused`, and the management API answers `409`. The call
+    /// writes no event.
+    #[error("workflow paused: {execution_id}")]
+    WorkflowPaused {
+        /// The paused execution.
+        execution_id: ExecutionId,
+    },
+
+    /// A pause reached a run with a pending cancel.
+    ///
+    /// A paused run runs no cycle, so the cancel could never end the run.
+    /// Postgres refuses this pause too. The management API answers `409`.
+    #[error("workflow execution {execution_id} has a pending cancel, so the run cannot be paused")]
+    PauseRefused {
+        /// The run that the pause targeted.
+        execution_id: ExecutionId,
+        /// The reason of the pending cancel.
+        reason: String,
+    },
+
+    /// A pause reason is longer than `limit` characters.
+    ///
+    /// The text is the Postgres text. The management API answers `400`.
+    #[error("pause reason exceeds {limit} characters")]
+    PauseReasonTooLong {
+        /// The largest reason, in characters.
+        limit: usize,
+    },
+
+    /// An activity hold or a queue hold has a name or a reason that Postgres
+    /// refuses.
+    ///
+    /// A name is blank, has surrounding whitespace or is over 255 bytes. A
+    /// queue reason is blank. The text is the text of the Postgres
+    /// `HarvestError::Config`, and the management API answers `400`. The
+    /// call stores nothing.
+    #[error("invalid configuration: {0}")]
+    InvalidPause(String),
 
     /// The workflow has no update handler with this name (issue #2025).
     ///
@@ -321,6 +447,29 @@ pub enum SqliteError {
     #[error("invalid admission: {0}")]
     InvalidAdmission(String),
 
+    /// An active admission gate matches a start that would create a run.
+    ///
+    /// The text is the text of the Postgres `HarvestError::AdmissionBlocked`.
+    /// The refused start writes no run and no event.
+    #[error("admission blocked by gate {gate_id}: {reason}")]
+    AdmissionBlocked {
+        /// The id of the gate that matched.
+        gate_id: uuid::Uuid,
+        /// The reason that the operator gave the gate.
+        reason: String,
+    },
+
+    /// A gate that cannot be created, such as one with an empty reason.
+    #[error("{0}")]
+    InvalidGate(String),
+
+    /// The active gates reach their cap, so no gate can be added.
+    #[error("cannot create admission gate: active gate limit of {limit} reached")]
+    GateLimitReached {
+        /// The cap: [`MAX_ACTIVE_GATES`](autumn_harvest::admission_gate::MAX_ACTIVE_GATES).
+        limit: usize,
+    },
+
     /// A start carrying the [`RejectDuplicate`](autumn_harvest::WorkflowIdReusePolicy::RejectDuplicate)
     /// reuse policy collided with an existing, non-sealed execution for the same
     /// `(workflow_name, workflow_id)` key (issue #1068).
@@ -341,6 +490,27 @@ pub enum SqliteError {
         /// Its current state — `RUNNING`, `COMPLETED`, or `FAILED`.
         existing_state: String,
     },
+
+    /// A start with a tenant met a prior run of another tenant (issue #1977).
+    ///
+    /// The start changes nothing. It does not attach to, cancel, replace or
+    /// seal the prior run. A run with no tenant counts as another tenant.
+    /// The error names no execution, so a caller learns only that the id is
+    /// in use. It mirrors
+    /// [`HarvestError::TenantConflict`](autumn_harvest::HarvestError::TenantConflict).
+    #[error("workflow id {workflow_name}/{workflow_id} is in use by a run of another tenant")]
+    TenantConflict {
+        /// The workflow type of the start.
+        workflow_name: String,
+        /// The business key of the start.
+        workflow_id: String,
+    },
+
+    /// The tenant of a start breaks a rule of
+    /// [`validate_tenant`](autumn_harvest::tenant::validate_tenant) (issue
+    /// #1977). The text is the text of the Postgres `HarvestError::Config`.
+    #[error("{0}")]
+    InvalidTenant(String),
 
     /// No run exists for this `(workflow_name, workflow_id)` key (issue
     /// #2028). [`send_signal_by_workflow_id`](crate::SqliteRuntime::send_signal_by_workflow_id)
@@ -419,9 +589,28 @@ pub enum SqliteError {
     #[error("schedule not found: {0}")]
     ScheduleNotFound(String),
 
+    /// No calendar has this name, as the Postgres `NotFound` of a calendar.
+    #[error("calendar '{0}' not found")]
+    CalendarNotFound(String),
+
+    /// A calendar of this name exists already, as on Postgres.
+    #[error("calendar '{0}' already exists")]
+    CalendarExists(String),
+
+    /// The calendar is built in, so a delete is refused, as on Postgres.
+    #[error(
+        "built-in calendar '{0}' cannot be deleted; create a custom calendar with the same name          to shadow it"
+    )]
+    BuiltInCalendar(String),
+
     /// A value stored in `SQLite` could not be parsed back into its Rust type.
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
+
+    /// A write ledger entry, or a stored ledger row, breaks a ledger rule
+    /// (issue #3072). A refused batch writes no row.
+    #[error(transparent)]
+    WriteLedger(#[from] autumn_harvest::write_ledger::WriteLedgerError),
 
     /// A walk of a workflow retry chain passed its bound (issue #2489).
     ///
@@ -589,6 +778,12 @@ pub enum SqliteError {
     /// [`Stuck`](Self::Stuck).
     #[error("fleet driver made no progress within the iteration safety bound (runaway)")]
     Runaway,
+}
+
+impl From<autumn_harvest::fork_plan::WorkflowForkError> for SqliteError {
+    fn from(error: autumn_harvest::fork_plan::WorkflowForkError) -> Self {
+        Self::Fork(Box::new(error))
+    }
 }
 
 impl SqliteError {

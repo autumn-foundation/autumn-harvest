@@ -124,6 +124,7 @@ fn update_info(name: &'static str, handler: UpdateHandlerFn) -> UpdateHandlerInf
 
 fn workflow(handler: WorkflowHandlerFn) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

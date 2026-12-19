@@ -221,6 +221,7 @@ fn with_shard_assignments_keeps_one_entry_when_every_entry_is_the_same() {
 
 fn fake_workflow_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -1648,6 +1649,7 @@ fn builder_rejects_zero_workflow_concurrency_limit() {
     use crate::concurrency::ConcurrencyPolicy;
     let result = HarvestBuilder::new()
         .workflows(vec![WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -1690,6 +1692,7 @@ fn builder_rejects_zero_workflow_concurrency_limit() {
 /// for the `validate_workflow_throttle_policies` tests below.
 fn throttled_wf_info(throttle: crate::throttle::ThrottlePolicy) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -1808,6 +1811,7 @@ fn wf_info_with_durations(
     sla: Option<Duration>,
 ) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -1992,6 +1996,7 @@ fn builder_accepts_workflow_with_nonzero_concurrency_limit() {
     use crate::concurrency::ConcurrencyPolicy;
     let result = HarvestBuilder::new()
         .workflows(vec![WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -3674,6 +3679,65 @@ fn builder_rejects_an_audit_export_webhook_with_no_hmac_secret() {
          recompute, so an unconfigured secret is worse than none -- it must \
          fail the build, got {result:?}"
     );
+}
+
+/// A sink of the write ledger stream that names its endpoint.
+struct LedgerEndpoint(&'static str);
+
+impl crate::write_ledger::WriteLedgerSink for LedgerEndpoint {
+    fn deliver<'a>(
+        &'a self,
+        _batch: &'a crate::write_ledger::WriteLedgerBatch<'a>,
+    ) -> crate::audit_export::SinkFuture<'a> {
+        Box::pin(async { crate::audit_export::SinkAttempt::success(200) })
+    }
+
+    fn endpoint(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+fn ledger_posting_to(url: &'static str) -> crate::write_ledger::WriteLedgerConfig {
+    let export = crate::write_ledger::WriteLedgerExport::new(
+        Arc::new(LedgerEndpoint(url)),
+        crate::completion_callback::CallbackSecret::new(b"ledger".to_vec()),
+        crate::audit_chain::AuditChainKey::new(vec![7; 32]).expect("a chain key"),
+    )
+    .expect("an export");
+    crate::write_ledger::WriteLedgerConfig::new(
+        crate::write_ledger::LedgerCode::new("root-1").expect("a code"),
+        crate::ledger_digest::LedgerRoot::generate(),
+    )
+    .with_export(export)
+}
+
+/// Issue #3074: each stream needs its own URL, so a ledger sink on the
+/// audit webhook URL fails the build. A distinct URL builds.
+#[test]
+fn builder_rejects_a_ledger_sink_on_the_audit_webhook_url() {
+    let audit = || {
+        HarvestBuilder::new()
+            .audit_export_allowlist(
+                crate::completion_callback::HostAllowlist::new().with_pattern("siem.example.com"),
+            )
+            .audit_export_webhook("https://siem.example.com/audit")
+            .audit_export_secret(b"audit".to_vec())
+    };
+    let shared = audit()
+        .write_ledger(ledger_posting_to("https://siem.example.com/audit"))
+        .try_build();
+    assert!(
+        matches!(
+            &shared,
+            Err(HarvestBuilderError::LedgerSinkSharesAuditWebhook { url })
+                if !url.contains("/audit")
+        ),
+        "got {shared:?}"
+    );
+    let distinct = audit()
+        .write_ledger(ledger_posting_to("https://siem.example.com/ledger"))
+        .try_build();
+    assert!(distinct.is_ok(), "got {distinct:?}");
 }
 
 #[test]

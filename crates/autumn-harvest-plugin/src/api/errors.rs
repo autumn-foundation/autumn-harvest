@@ -64,11 +64,11 @@ pub fn map_error(error: HarvestError) -> AutumnError {
         | HarvestError::WorkflowFailed {
             reason: message, ..
         } => AutumnError::bad_request_msg(message),
-        // Both map to 400, the status of a plain `Config` error.
+        // Each maps to 400, the status of a plain `Config` error. A payload
+        // past the depth cap is a 400 on the SQLite plugin too.
         error @ (HarvestError::RetryChainMaxDepthExceeded { .. }
-        | HarvestError::InvalidParentClosePolicy { .. }) => {
-            AutumnError::bad_request_msg(error.to_string())
-        }
+        | HarvestError::InvalidParentClosePolicy { .. }
+        | HarvestError::PayloadTooDeep { .. }) => AutumnError::bad_request_msg(error.to_string()),
         HarvestError::UpdateRejected { reason } => {
             AutumnError::bad_request_msg(reason).with_status(axum::http::StatusCode::CONFLICT)
         }

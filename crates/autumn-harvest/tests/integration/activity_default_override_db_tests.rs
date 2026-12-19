@@ -448,6 +448,7 @@ fn act_info(name: &'static str, queue: &'static str, handler: ActivityHandlerFn)
 
 fn wf_info(name: &'static str, handler: WorkflowHandlerFn) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

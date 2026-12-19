@@ -14,7 +14,8 @@ use autumn_harvest_sqlite::{
 };
 use serde_json::{Value, json};
 
-/// Runs `step` forever. Each turn adds two events.
+/// Runs `step` forever. Each turn adds three events: the schedule, the start
+/// and the completion.
 #[workflow]
 async fn endless_loop(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
     loop {
@@ -119,7 +120,7 @@ async fn a_run_past_the_event_cap_fails_with_history_cap_exceeded() {
             workflow_type,
         } => {
             assert_eq!(*cap, 10);
-            assert_eq!(*count, 10, "the decision that adds event 10 breaches");
+            assert_eq!(*count, 11, "the decision that adds event 11 breaches");
             assert_eq!(workflow_type, "endless_loop");
         }
         other @ HistoryCapReason::HistoryBytesCapExceeded { .. } => {
@@ -127,11 +128,12 @@ async fn a_run_past_the_event_cap_fails_with_history_cap_exceeded() {
         }
     }
     assert_failed_event(&rt, exec, &reason);
-    // The breaching `ActivityScheduled` rolled back: 9 events, then the failure.
+    // The breaching `ActivityScheduled` rolled back: 10 events, then the
+    // failure.
     let history = rt.load_history(exec).unwrap();
-    assert_eq!(history.len(), 10);
+    assert_eq!(history.len(), 11);
     assert!(matches!(
-        history[8],
+        history[9],
         WorkflowEvent::ActivityCompleted { .. }
     ));
     // A later drive returns the stored failure and runs nothing.
@@ -168,8 +170,9 @@ async fn a_run_past_the_byte_cap_fails_with_history_bytes_cap_exceeded() {
 #[tokio::test]
 async fn a_continuing_run_is_exempt_from_the_cap() {
     let mut rt = runtime();
-    // Phase 0 holds 9 events when it continues: one start and four pairs.
-    rt.set_history_event_hard_cap(Some(9));
+    // Phase 0 holds 13 events when it continues: the workflow start and four
+    // steps of three events each.
+    rt.set_history_event_hard_cap(Some(13));
     let first = rt
         .start_workflow("four_steps_then_continue", json!(0))
         .unwrap();
@@ -220,9 +223,9 @@ async fn a_completing_run_at_the_cap_fails_and_its_rows_go() {
     let mut rt = SqliteRuntime::open(&path).unwrap();
     rt.register_workflow(&four_steps_then_complete_info());
     rt.register_activity_raw("step", ActivitySpec::new(1, |_: Value| Ok(json!(null))));
-    // The completing decision holds 10 events before its terminal event. One
+    // The completing decision holds 14 events before its terminal event. One
     // of them is the staged signal, which the first decision appends (#2020).
-    rt.set_history_event_hard_cap(Some(10));
+    rt.set_history_event_hard_cap(Some(14));
     let exec = rt
         .start_workflow("four_steps_then_complete", json!(0))
         .unwrap();
@@ -234,13 +237,13 @@ async fn a_completing_run_at_the_cap_fails_and_its_rows_go() {
     assert_eq!(
         reason,
         HistoryCapReason::HistoryCapExceeded {
-            count: 10,
-            cap: 10,
+            count: 14,
+            cap: 14,
             workflow_type: "four_steps_then_complete".into(),
         }
     );
     assert_failed_event(&rt, exec, &reason);
-    assert_eq!(rt.load_history(exec).unwrap().len(), 11);
+    assert_eq!(rt.load_history(exec).unwrap().len(), 15);
     let raw = rusqlite::Connection::open(&path).unwrap();
     let staged: i64 = raw
         .query_row(
@@ -256,7 +259,7 @@ async fn a_completing_run_at_the_cap_fails_and_its_rows_go() {
 
     // Without the signal, the same cap leaves room for the run to complete.
     let mut rt = runtime();
-    rt.set_history_event_hard_cap(Some(10));
+    rt.set_history_event_hard_cap(Some(14));
     let exec = rt
         .start_workflow("four_steps_then_complete", json!(0))
         .unwrap();

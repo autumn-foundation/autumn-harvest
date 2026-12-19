@@ -7,11 +7,25 @@ kind = ["write"]
 tables = ["harvest_rate_limit_buckets"]
 measured = "unmeasured"
 
+["refund_token"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+
 ["running_with_key"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_tasks"]
+measured = "unmeasured"
+
+["stored_bucket"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_rate_limit_buckets"]
 measured = "unmeasured"
 
 ["take_token"]

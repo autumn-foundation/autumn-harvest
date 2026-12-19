@@ -280,6 +280,12 @@ fn saturate(total: i128) -> u64 {
     u64::try_from(total.clamp(0, i128::from(i64::MAX))).unwrap_or(0)
 }
 
+/// A total from its two summed halves, capped at `i64::MAX`, as the
+/// Postgres usage report caps it.
+pub fn saturated_total(high: i64, low: i64) -> i64 {
+    i64::try_from(saturate(split_total(high, low))).unwrap_or(i64::MAX)
+}
+
 fn table_exists(conn: &Connection) -> SqliteResult<bool> {
     let found: Option<i64> = conn
         .prepare_cached(

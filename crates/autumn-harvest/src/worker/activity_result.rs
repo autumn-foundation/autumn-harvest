@@ -57,6 +57,9 @@ pub(super) async fn handle_activity_result(
     stored: Option<&crate::fan_out::StoredResult>,
     // Issue #1996: the LLM calls a completion writes with its event.
     llm_calls: &[crate::llm_ledger::LlmCall],
+    // Issue #3073: the write ledger entries a completion stores with its
+    // event.
+    staged_writes: Option<&crate::write_ledger::StagedWrites>,
 ) -> HarvestResult<queue::ClaimWrite> {
     match activity_result {
         // Issue #1986: a writer row that this worker cannot write records the
@@ -116,6 +119,7 @@ pub(super) async fn handle_activity_result(
                 codecs,
                 stored,
                 llm_calls,
+                staged_writes,
             )
             .await
         }
@@ -243,6 +247,7 @@ pub async fn write_activity_result_for_task(
         task_writes_result(task, codecs),
         None,
         &[],
+        None,
     )
     .await
 }

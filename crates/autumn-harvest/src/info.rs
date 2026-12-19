@@ -608,6 +608,17 @@ pub struct WorkflowInfo {
     /// *workflow* catalog. See [`declared_activities`](Self::declared_activities)
     /// for the shared three-state semantics and caveats.
     pub declared_children: Option<&'static [&'static str]>,
+    /// The MCP export hints of the `start_{name}` tool (issue #3064).
+    ///
+    /// Set via the `reversibility`, `additive_only` and `idempotent`
+    /// arguments of `#[workflow(mcp)]`, or the
+    /// [`with_mcp_hints`](Self::with_mcp_hints) builder.
+    /// [`McpHints::DEFAULT`](crate::McpHints::DEFAULT) declares nothing, so the
+    /// start tool keeps the conservative MCP defaults.
+    ///
+    /// The core crate never consults this field. Like [`mcp`](Self::mcp), it
+    /// is an HTTP-edge concern with no effect on execution, history or replay.
+    pub mcp_hints: crate::mcp_hints::McpHints,
 }
 
 impl WorkflowInfo {
@@ -769,6 +780,26 @@ impl WorkflowInfo {
     #[must_use]
     pub const fn with_mcp(mut self) -> Self {
         self.mcp = true;
+        self
+    }
+
+    /// Set the MCP export hints of the start tool (issue #3064).
+    ///
+    /// Fluent parity with the `reversibility`, `additive_only` and
+    /// `idempotent` arguments of `#[workflow(mcp)]`:
+    /// ```rust,ignore
+    /// use autumn_harvest::{McpHints, McpReversibility};
+    ///
+    /// let info = onboarding_info()
+    ///     .with_mcp()
+    ///     .with_mcp_hints(McpHints::DEFAULT.with_reversibility(McpReversibility::Residue));
+    /// ```
+    ///
+    /// The macro refuses a hint without `mcp`. This builder does not check,
+    /// and a hint on a workflow that is not exposed is never published.
+    #[must_use]
+    pub const fn with_mcp_hints(mut self, hints: crate::mcp_hints::McpHints) -> Self {
+        self.mcp_hints = hints;
         self
     }
 
@@ -1794,6 +1825,7 @@ impl DagInfo {
     #[must_use]
     pub fn as_workflow_info(&self) -> Option<WorkflowInfo> {
         self.workflow_handler.map(|handler| WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             name: self.name,
             module: self.module,
             handler,
@@ -1868,6 +1900,7 @@ impl std::fmt::Debug for WorkflowInfo {
             .field("mcp", &self.mcp)
             .field("declared_activities", &self.declared_activities)
             .field("declared_children", &self.declared_children)
+            .field("mcp_hints", &self.mcp_hints)
             .finish()
     }
 }
@@ -1968,6 +2001,7 @@ mod tests {
     #[test]
     fn workflow_info_fields_accessible() {
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2002,6 +2036,7 @@ mod tests {
     #[test]
     fn workflow_info_sla_field_is_accessible_and_defaults_none() {
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2033,6 +2068,7 @@ mod tests {
     #[test]
     fn workflow_info_sla_field_can_be_set() {
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2064,6 +2100,7 @@ mod tests {
     #[test]
     fn workflow_info_execution_timeout_field_is_accessible() {
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2100,6 +2137,7 @@ mod tests {
     #[test]
     fn workflow_info_description_field_accessible() {
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2134,6 +2172,7 @@ mod tests {
     #[test]
     fn workflow_info_with_description_builder() {
         let base = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2185,6 +2224,7 @@ mod tests {
         }
 
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2228,6 +2268,7 @@ mod tests {
     #[test]
     fn registered_workflow_record_serialises_nulls_when_no_schema() {
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2268,6 +2309,7 @@ mod tests {
             serde_json::json!({"type": "object"})
         }
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2316,6 +2358,7 @@ mod tests {
             })
         }
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2357,6 +2400,7 @@ mod tests {
             })
         }
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2392,6 +2436,7 @@ mod tests {
     #[test]
     fn validate_input_returns_ok_when_no_schema() {
         let info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2640,6 +2685,7 @@ mod tests {
     #[test]
     fn info_debug_formats_correctly() {
         let workflow_info = WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             mcp: false,
@@ -2725,6 +2771,7 @@ mod tests {
 
     fn plain_workflow_info(name: &'static str) -> WorkflowInfo {
         WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             declared_activities: None,
             declared_children: None,
             name,

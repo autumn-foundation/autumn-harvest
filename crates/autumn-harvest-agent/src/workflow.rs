@@ -1943,6 +1943,9 @@ struct Slot<'a> {
     /// #3021). `None` when no person approved it. The tool-call request
     /// carries it only when the run passed the phase 2 patch.
     approval: Option<&'a str>,
+    /// The entry digest that the turn recorded for an imported MCP call
+    /// (issue #3061). Only a run where phase 3 acts reads it.
+    entry_digest: Option<&'a str>,
 }
 
 impl Slot<'_> {
@@ -1961,6 +1964,7 @@ impl Slot<'_> {
             class: None,
             bound: None,
             approval: None,
+            entry_digest: None,
         }
     }
 
@@ -2339,6 +2343,7 @@ async fn act(
         compensates: u32::try_from(position).is_ok_and(|at| turn.compensates.contains(&at)),
         class: recorded_class_at(turn, calls.len(), position),
         bound: bounds.get(position),
+        entry_digest: recorded_entry_digest(turn, position),
         ..slot
     };
     let call = calls[position].clone();
@@ -2357,6 +2362,13 @@ fn recorded_class_at(turn: &ModelTurn, calls: usize, position: usize) -> Option<
     } else {
         None
     }
+}
+
+/// The entry digest that `turn` recorded for the imported call at
+/// `position`, or `None` (issue #3061).
+fn recorded_entry_digest(turn: &ModelTurn, position: usize) -> Option<&str> {
+    let at = u32::try_from(position).ok()?;
+    turn.entry_digests.get(&at).map(String::as_str)
 }
 
 /// The union of the recorded labels of the calls in `span`, or `None` when
@@ -3240,6 +3252,13 @@ async fn run_tool(
     if tree.mode.acts() && slot.compensates {
         request.undo_intent = Some(UndoIntent::Token);
     }
+    // The digest of the entry that the decision applied to an imported tool
+    // comes from the recorded turn, never from the live manifest (issue
+    // #3061). So a manifest change after the decision replays unchanged.
+    // Only `agent_tool_effect` reads it, so the call goes there.
+    if tree.mode.acts() {
+        request.entry_digest = slot.entry_digest.map(str::to_owned);
+    }
     // The capture gives its class to pivot accounting, which a precondition
     // that the call echoes may lower (V23, issue #3052).
     let held = capture
@@ -3248,7 +3267,9 @@ async fn run_tool(
     // Such a request goes only to `agent_tool_effect` (M6). An old worker
     // lacks it, so it never runs the write unguarded (R12).
     let captured = capture.is_some();
-    let route = if routes_to_effect(captured, request.precondition.as_ref(), request.undo_intent) {
+    let route = if routes_to_effect(captured, request.precondition.as_ref(), request.undo_intent)
+        || request.entry_digest.is_some()
+    {
         Route::Effect
     } else {
         Route::Call
@@ -3485,6 +3506,7 @@ fn tool_request(
             .map(str::to_owned),
         precondition: None,
         undo_intent: None,
+        entry_digest: None,
     }
 }
 
@@ -6179,18 +6201,39 @@ pub(crate) async fn tool_call_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let staged = staged_request(harness, ctx, &request);
     let call =
         harness.tool_call_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
+    }
+    Ok(outcome)
+}
+
+/// The request that the write ledger stages, and whether its tool
+/// resolves. `None` with the switch off, so a run with no opt-in clones
+/// nothing.
+fn staged_request(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: &ToolCallRequest,
+) -> Option<(ToolCallRequest, bool)> {
+    if !ctx.write_ledger_enabled() {
+        return None;
+    }
+    Some((request.clone(), harness.resolves(request)))
 }
 
 /// One guarded write, as an activity (issue #3037).
 ///
 /// The workflow sends a call here only under the phase 3 patch. The call
-/// must hold a capture, a precondition or an undo intent (M6). It
-/// runs once, as [`agent_tool_call`] does. The tool runs
+/// must hold a capture, a precondition, an undo intent (M6) or the entry
+/// digest of an imported tool (issue #3061). It runs once, as
+/// [`agent_tool_call`] does. The tool runs
 /// [`Tool::execute_effect`](crate::Tool::execute_effect) with the
-/// precondition of the request, and echoes it.
+/// precondition and the entry digest of the request, and echoes the
+/// precondition.
 ///
 /// An old worker has no handler for this activity. It releases the task by
 /// capability miss, so it never runs the write unguarded (R12). Past the
@@ -6217,9 +6260,14 @@ pub(crate) async fn tool_effect_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let staged = staged_request(harness, ctx, &request);
     let call =
         harness.tool_effect_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
+    }
+    Ok(outcome)
 }
 
 /// The reconcile of one call whose outcome is unknown, as an activity
@@ -6258,8 +6306,13 @@ pub(crate) async fn tool_reconcile_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let staged = staged_request(harness, ctx, &request.call);
     let call = harness.tool_reconcile(request, cancel.clone(), deadline);
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let outcome = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some((request, resolved)) = staged {
+        crate::reversibility::ledger::stage_call(ctx, &request, &outcome, resolved);
+    }
+    Ok(outcome)
 }
 
 /// The capture of one call before it runs, as an activity (issue #3036).
@@ -6356,8 +6409,13 @@ pub(crate) async fn tool_compensate_in(
         deadline,
         earlier_starts: ctx.earlier_starts(),
     };
+    let staged = ctx.write_ledger_enabled().then(|| request.clone());
     let call = harness.tool_compensate_for(request, Some(caller), attempt);
-    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+    let result = forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await?;
+    if let Some(request) = staged {
+        crate::reversibility::ledger::stage_compensation(ctx, &request, &result);
+    }
+    Ok(result)
 }
 
 /// The most attempts of one capture. A capture is a read, so a retry acts
@@ -7160,6 +7218,7 @@ mod tests {
             waived: Vec::new(),
             captures: Vec::new(),
             compensates: Vec::new(),
+            entry_digests: std::collections::BTreeMap::new(),
         };
         let (exercised, released) = flow_after(&tree, &turn);
         assert_eq!(

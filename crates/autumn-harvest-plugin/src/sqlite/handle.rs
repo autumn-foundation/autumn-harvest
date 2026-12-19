@@ -5,12 +5,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
 use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
+use autumn_harvest::queue_pause::{PauseOutcome, PausedQueue, ResumeOutcome};
 use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowResult, WorkflowResultState};
 use autumn_harvest_sqlite::{
     Admission, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
-    HistoryFilter, HistoryPage, SignalDelivery, SignalWithStartOutcome, SqliteError, SqliteReader,
-    StartOptions, StartOutcome,
+    HistoryFilter, HistoryPage, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
+    SignalWithStartOutcome, SqliteError, SqliteReader, StartOptions, StartOutcome,
+    UpdateWithStartOutcome,
 };
 use autumn_web::AppState;
 use autumn_web::error::AutumnError;
@@ -22,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::driver::{
     Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
-    RoutedUpdate, SignalWithStartParams, Started, StopAck,
+    RoutedUpdate, SignalWithStartParams, Started, StopAck, UpdateWithStartParams,
 };
 
 /// Why a [`HarvestSqlite`] call failed.
@@ -448,6 +451,27 @@ impl HarvestSqlite {
         )
     }
 
+    /// Start a run of the key, or attach to its live run, and admit one
+    /// update in the same call.
+    ///
+    /// The handler runs in the call, so the outcome carries its result. A
+    /// fresh start and its update commit together.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`]. A
+    /// start input that fails the schema is
+    /// [`HarvestSqliteError::InvalidInput`].
+    pub(crate) async fn update_with_start(
+        &self,
+        request: UpdateWithStartParams,
+    ) -> Result<UpdateWithStartOutcome, HarvestSqliteError> {
+        Self::lift(
+            self.call(|reply| Command::UpdateWithStart { request, reply })
+                .await?,
+        )
+    }
+
     /// Signal one run. Returns `false` when the idempotency key was already
     /// delivered.
     ///
@@ -596,6 +620,163 @@ impl HarvestSqlite {
             .await??)
     }
 
+    /// Destroy the write ledger digest key of `exec` (issue #3075).
+    ///
+    /// An erasure destroys the key of each run that it erases. This call
+    /// destroys the key of one run on its own. It runs
+    /// `SqliteRuntime::destroy_write_ledger_key` on the driver task. No
+    /// ledger row changes, so the keyed chain still verifies. The delete
+    /// zeroes the freed page, so the live file and the root cannot
+    /// recompute an old digest of the run. A fleet replica or a restore from
+    /// before the call keeps the sealed key until that copy expires.
+    ///
+    /// Returns `true` when a live key was deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error, or [`HarvestSqliteError::Stopped`].
+    pub async fn destroy_write_ledger_key(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<bool, HarvestSqliteError> {
+        Ok(self
+            .run(move |runtime| runtime.destroy_write_ledger_key(exec))
+            .await??)
+    }
+
+    /// Pause a run, as `SqliteRuntime::pause_workflow` does.
+    ///
+    /// A paused run runs no cycle until a resume. A repeat call answers with
+    /// `newly_paused: false` and the first provenance. A `FAILED` run with a
+    /// live retry hands the call to the retry, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal, such as a terminal run or a reason
+    /// that is too long, or [`HarvestSqliteError::Stopped`].
+    pub async fn pause_workflow(
+        &self,
+        exec: ExecutionId,
+        reason: Option<&str>,
+        actor: &str,
+    ) -> Result<PausedWorkflowExecution, HarvestSqliteError> {
+        let reason = reason.map(ToOwned::to_owned);
+        let actor = actor.to_owned();
+        Ok(self
+            .run(move |runtime| {
+                let exec = super::driver::live_attempt(runtime, exec)?;
+                runtime.pause_workflow(exec, reason.as_deref(), &actor)
+            })
+            .await??)
+    }
+
+    /// Resume a paused run, as `SqliteRuntime::resume_workflow` does.
+    ///
+    /// A run that is not paused answers with `newly_resumed: false` and its
+    /// state. A `FAILED` run with a live retry hands the call to the retry,
+    /// as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn resume_workflow(
+        &self,
+        exec: ExecutionId,
+        actor: &str,
+    ) -> Result<ResumedWorkflowExecution, HarvestSqliteError> {
+        let actor = actor.to_owned();
+        Ok(self
+            .run(move |runtime| {
+                let exec = super::driver::live_attempt(runtime, exec)?;
+                runtime.resume_workflow(exec, &actor)
+            })
+            .await??)
+    }
+
+    /// Hold the tasks of the activity type `activity_name`, as
+    /// `SqliteRuntime::pause_activity` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal, such as a bad name, or
+    /// [`HarvestSqliteError::Stopped`].
+    pub async fn pause_activity(
+        &self,
+        activity_name: &str,
+        reason: &str,
+        paused_by: &str,
+    ) -> Result<ActivityPauseOutcome, HarvestSqliteError> {
+        let (name, reason, paused_by) = (
+            activity_name.to_owned(),
+            reason.to_owned(),
+            paused_by.to_owned(),
+        );
+        Ok(self
+            .run(move |runtime| runtime.pause_activity(&name, &reason, &paused_by))
+            .await??)
+    }
+
+    /// Release the hold on the activity type `activity_name`, as
+    /// `SqliteRuntime::resume_activity` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn resume_activity(
+        &self,
+        activity_name: &str,
+    ) -> Result<ActivityResumeOutcome, HarvestSqliteError> {
+        let name = activity_name.to_owned();
+        Ok(self
+            .run(move |runtime| runtime.resume_activity(&name))
+            .await??)
+    }
+
+    /// Hold the activity tasks of the queue `queue_name`, as
+    /// `SqliteRuntime::pause_queue` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal, such as a bad name or a blank reason,
+    /// or [`HarvestSqliteError::Stopped`].
+    pub async fn pause_queue(
+        &self,
+        queue_name: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<PauseOutcome, HarvestSqliteError> {
+        let (name, reason, actor) = (queue_name.to_owned(), reason.to_owned(), actor.to_owned());
+        Ok(self
+            .run(move |runtime| runtime.pause_queue(&name, &reason, &actor))
+            .await??)
+    }
+
+    /// Release the hold on the queue `queue_name`, as
+    /// `SqliteRuntime::resume_queue` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn resume_queue(
+        &self,
+        queue_name: &str,
+        actor: &str,
+    ) -> Result<ResumeOutcome, HarvestSqliteError> {
+        let (name, actor) = (queue_name.to_owned(), actor.to_owned());
+        Ok(self
+            .run(move |runtime| runtime.resume_queue(&name, &actor))
+            .await??)
+    }
+
+    /// Every held queue with its held backlog, oldest hold first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error or [`HarvestSqliteError::Stopped`].
+    pub async fn list_paused_queues(&self) -> Result<Vec<PausedQueue>, HarvestSqliteError> {
+        Ok(self.run(|runtime| runtime.list_paused_queues()).await??)
+    }
+
     /// Call a query handler. The replay runs on this task, not the driver.
     ///
     /// # Errors
@@ -616,6 +797,25 @@ impl HarvestSqlite {
                 reply,
             })
             .await?;
+        Ok(replay.await?)
+    }
+
+    /// List the query handler names of the live attempt of `exec`, sorted.
+    /// The replay runs on this task, not the driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub(crate) async fn query_names(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<Vec<String>, HarvestSqliteError> {
+        let replay = self
+            .run(move |runtime| {
+                super::driver::live_attempt(runtime, exec)
+                    .map(move |exec| runtime.query_names(exec))
+            })
+            .await??;
         Ok(replay.await?)
     }
 
@@ -677,6 +877,20 @@ impl HarvestSqlite {
         exec: ExecutionId,
     ) -> Result<ExecutionDescription, HarvestSqliteError> {
         self.read(move |reader| reader.describe(exec)).await
+    }
+
+    /// The verified tenant of one run, or `None` for a run with no tenant
+    /// (issue #1977).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub async fn run_tenant(
+        &self,
+        exec: ExecutionId,
+    ) -> Result<Option<String>, HarvestSqliteError> {
+        self.read(move |reader| reader.run_tenant(exec)).await
     }
 
     /// One page of runs, newest first.
@@ -782,7 +996,7 @@ impl HarvestSqlite {
                 .workflow_name(workflow_name.clone())
                 .workflow_id(workflow_id.clone())
                 .limit(1);
-            for filter in [key.clone().state("RUNNING"), key] {
+            for filter in [key.clone().state("RUNNING").state("PAUSED"), key] {
                 let page = reader.list_executions(&filter)?;
                 if let Some(exec) = page
                     .executions
@@ -831,6 +1045,12 @@ pub struct Catalog {
     pub dags: Vec<autumn_harvest::DagInfo>,
     /// The declared attempt cap of each `#[activity]`, by name.
     attempt_caps: HashMap<String, u32>,
+    /// Each `#[activity]` by name: its default queue and whether it is
+    /// local. The activity pause route refuses a local activity.
+    pub activities: std::collections::BTreeMap<String, crate::api::ActivityCatalogEntry>,
+    /// The declared rate limit of each `#[activity]` that has one, by name.
+    /// The pacing override routes read it.
+    pub rate_limits: std::collections::BTreeMap<String, DeclaredRateLimit>,
     /// The declarative `#[signal]` handlers.
     pub signals: Vec<autumn_harvest::SignalHandlerInfo>,
     /// The declarative `#[query]` handlers.
@@ -840,6 +1060,9 @@ pub struct Catalog {
     /// The workflow names of the code schedules (issue #2471). A `PATCH`
     /// of one sets an override. A `PATCH` of another schedule edits it.
     pub code_schedules: std::collections::BTreeSet<String>,
+    /// The configuration that `GET /admin/config` reports.
+    pub effective_config:
+        Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
     /// The app state of a replay.
     ///
     /// The state holds `AppState`, and `AppState` holds this handle. A weak
@@ -865,6 +1088,31 @@ impl Catalog {
                     (info.name.to_owned(), cap)
                 })
                 .collect(),
+            activities: registry
+                .activities
+                .iter()
+                .map(|info| {
+                    let entry = crate::api::ActivityCatalogEntry {
+                        queue_name: info.default_queue.unwrap_or("default"),
+                        is_local: info.is_local,
+                    };
+                    (info.name.to_owned(), entry)
+                })
+                .collect(),
+            rate_limits: registry
+                .activities
+                .iter()
+                .filter_map(|info| {
+                    let rps = info.rate_limit_rps?;
+                    let declared = DeclaredRateLimit {
+                        refill_rate: rps,
+                        burst: info.rate_limit_burst.unwrap_or(rps),
+                        key: info.rate_limit_key.unwrap_or(info.name).to_owned(),
+                        key_expr: info.rate_limit_key_expr,
+                    };
+                    Some((info.name.to_owned(), declared))
+                })
+                .collect(),
             signals: registry.signals.clone(),
             queries: registry.queries.clone(),
             updates: registry.updates.clone(),
@@ -873,6 +1121,7 @@ impl Catalog {
                 .iter()
                 .map(|schedule| schedule.workflow_name.clone())
                 .collect(),
+            effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }
     }
@@ -890,6 +1139,19 @@ impl Catalog {
             .upgrade()
             .unwrap_or_else(autumn_harvest::context::empty_shared_state)
     }
+}
+
+/// The declared rate limit of one activity, as the Postgres override routes
+/// resolve it from the registry.
+pub struct DeclaredRateLimit {
+    /// The declared refill rate, in tokens per second.
+    pub refill_rate: f64,
+    /// The declared burst. It is the rate when the activity declares none.
+    pub burst: f64,
+    /// The static bucket key: `rate_limit_key`, or the activity name.
+    pub key: String,
+    /// The key expression of a dynamic per-key limit.
+    pub key_expr: Option<&'static str>,
 }
 
 /// The result of a chain walk (issue #2489).

@@ -448,6 +448,45 @@ async fn an_unknown_agent_has_no_run_and_no_state() {
     assert!(backend.state(&id).await.is_none());
 }
 
+/// A paused run stays the live run of its agent, as on Postgres. So the
+/// state still reads, and a resume keeps the same run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_agent_keeps_its_current_run() {
+    let mut backend = Plugin::new();
+    backend
+        .serve(AgentHarness::new(PromptModel::new()).agent(AgentProfile::new("support")))
+        .await;
+    let id = AgentId::new("support", "paused").unwrap();
+    backend.send(&id, &AgentOp::message("hello")).await;
+    backend
+        .settle(&id, &|state: &AgentState| state.segments >= 1)
+        .await;
+    let exec = agent::current_run(backend.handle(), &id)
+        .await
+        .unwrap()
+        .expect("a live run");
+
+    let paused = backend
+        .handle()
+        .pause_workflow(exec, Some("hold"), "ops")
+        .await
+        .unwrap();
+    assert!(paused.newly_paused);
+    assert_eq!(
+        agent::current_run(backend.handle(), &id).await.unwrap(),
+        Some(exec),
+        "a paused run is live"
+    );
+    assert!(backend.state(&id).await.is_some(), "the state reads");
+
+    let resumed = backend.handle().resume_workflow(exec, "ops").await.unwrap();
+    assert!(resumed.newly_resumed);
+    assert_eq!(
+        agent::current_run(backend.handle(), &id).await.unwrap(),
+        Some(exec)
+    );
+}
+
 /// A client retry of an op with the same key runs the op once. So does a
 /// retry of an interrupt.
 #[tokio::test(flavor = "multi_thread")]
@@ -510,14 +549,18 @@ impl Scorer for PassAll {
     }
 }
 
-/// Run one `agent_loop` task through the handle, and return its result.
-async fn run_task(handle: &HarvestSqlite, task: &AgentTask) -> WorkflowResult {
+/// Run one `agent_loop` task as a run of `tenant`, and return its result.
+async fn run_task_as(
+    handle: &HarvestSqlite,
+    task: &AgentTask,
+    tenant: Option<&str>,
+) -> WorkflowResult {
+    let options = StartOptions {
+        tenant: tenant.map(str::to_owned),
+        ..StartOptions::default()
+    };
     let started = handle
-        .start(
-            WORKFLOW_NAME,
-            serde_json::to_value(task).unwrap(),
-            StartOptions::default(),
-        )
+        .start(WORKFLOW_NAME, serde_json::to_value(task).unwrap(), options)
         .await
         .unwrap();
     let deadline = Instant::now() + LIMIT;
@@ -531,10 +574,10 @@ async fn run_task(handle: &HarvestSqlite, task: &AgentTask) -> WorkflowResult {
     }
 }
 
-/// SQLite keeps no run tenant, so the answer check admits the tenant that
-/// the task declares, as the `sqlite` module of the agent crate does.
+/// The answer check reads the run tenant, as on Postgres. The tenant that a
+/// task declares does not admit it.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_answer_check_reads_the_task_tenant() {
+async fn the_answer_check_reads_the_run_tenant() {
     let dir = tempfile::tempdir().unwrap();
     let policies = Arc::new(InMemorySamplingPolicyStore::new());
     let policy = SamplingPolicy {
@@ -556,12 +599,14 @@ async fn the_answer_check_reads_the_task_tenant() {
             .tenant(tenant)
     };
 
-    let own = run_task(&handle, &task("acme")).await;
+    for (run_tenant, declared) in [(Some("globex"), "globex"), (None, "acme")] {
+        let refused = run_task_as(&handle, &task(declared), run_tenant).await;
+        assert_eq!(refused.state, WorkflowResultState::Failed);
+        let error = refused.error.unwrap_or_default();
+        assert!(error.contains("other_tenant"), "{error}");
+    }
+    let own = run_task_as(&handle, &task("acme"), Some("acme")).await;
     assert_eq!(own.state, WorkflowResultState::Completed, "{:?}", own.error);
-    let other = run_task(&handle, &task("globex")).await;
-    assert_eq!(other.state, WorkflowResultState::Failed);
-    let error = other.error.unwrap_or_default();
-    assert!(error.contains("other_tenant"), "{error}");
 }
 
 /// A model that calls `send` once in each of its first four turns, then

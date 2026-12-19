@@ -90,7 +90,7 @@ struct RetirementCheckSqlRow {
 }
 
 /// Maximum number of sample blocker IDs returned per row.
-const SAMPLE_BLOCKER_LIMIT: i64 = 10;
+pub const SAMPLE_BLOCKER_LIMIT: i64 = 10;
 
 const RETIREMENT_CHECK_SQL_TEMPLATE: &str = r"
 WITH version_markers AS (

@@ -23,12 +23,19 @@
 use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::history_export::HistoryPayloadPolicy;
+use autumn_harvest::models::ExecutionSummary;
+use autumn_harvest::retention::SummaryQuery;
 use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
-use autumn_harvest_sqlite::{ChildRun, CountFilter, ExecutionDescription, LogFilter, SqliteReader};
+use autumn_harvest_sqlite::{
+    ChildRun, CountFilter, ExecutionDescription, LogFilter, SqliteReader, SummaryRow,
+};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
+use autumn_web::session::Session;
 use axum::Json;
 use axum::extract::{Path, RawQuery, State};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -157,17 +164,76 @@ pub(super) async fn count(
 
 /// `GET /workflows/summaries` (issue #752).
 ///
-/// This backend never demotes a run to a summary. A purge removes the whole
-/// run (issue #2031). So the page is always empty, after the filters pass
-/// the Postgres checks.
+/// The filters, the order and the cursor are the Postgres ones. The read
+/// asks for one row past the page, as each Postgres shard does. That row
+/// only says that a next page exists.
 pub(super) async fn summaries(
+    State(state): State<ApiState>,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<api::SummaryListPage>, AutumnError> {
-    api::parse_summary_filters(&decode(raw.as_deref())?)?;
+    let filters = api::parse_summary_filters(&decode(raw.as_deref())?)?;
+    let query = SummaryQuery {
+        workflow_name: filters.workflow_name.clone(),
+        workflow_id: filters.workflow_id.clone(),
+        states: filters.states.clone(),
+        completed_after: filters.completed_after,
+        completed_before: filters.completed_before,
+        search_attrs: filters.search_attrs.clone(),
+        cursor: filters.cursor,
+        ascending: filters.order == api::WorkflowSortOrder::Asc,
+    };
+    let probe = u32::try_from(filters.limit.saturating_add(1)).unwrap_or(u32::MAX);
+    let mut rows = state
+        .handle()?
+        .read(move |reader| reader.list_summaries(&query, probe))
+        .await
+        .map_err(map_error)?;
+    let limit = usize::try_from(filters.limit).unwrap_or(usize::MAX);
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let summaries = rows
+        .into_iter()
+        .map(|row| {
+            Ok(api::SummaryListItem {
+                summary: execution_summary(row)?,
+                summarized: true,
+                history_available: false,
+            })
+        })
+        .collect::<Result<Vec<_>, AutumnError>>()?;
+    let next_cursor = more.then(|| summaries.last()).flatten().map(|last| {
+        api::encode_workflow_list_cursor_raw(&last.summary.completed_at, &last.summary.execution_id)
+    });
     Ok(Json(api::SummaryListPage {
-        summaries: Vec::new(),
-        next_cursor: None,
+        summaries,
+        next_cursor,
     }))
+}
+
+/// A stored summary in the Postgres shape, on shard 0. A file has one
+/// residence, so no summary names an earlier shard.
+fn execution_summary(row: SummaryRow) -> Result<ExecutionSummary, AutumnError> {
+    let id = |text: &str| {
+        uuid::Uuid::parse_str(text).map_err(|_| {
+            AutumnError::internal_server_error_msg(format!("summary id '{text}' is not a uuid"))
+        })
+    };
+    Ok(ExecutionSummary {
+        execution_id: id(&row.exec_id)?,
+        workflow_name: row.workflow_name,
+        workflow_id: row.workflow_id,
+        state: row.state,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        duration_ms: row.duration_ms,
+        shard_id: SHARD,
+        search_attrs: row.search_attrs,
+        result: row.result,
+        error: row.error,
+        parent_id: row.parent_exec_id.as_deref().map(id).transpose()?,
+        summarized_at: row.summarized_at,
+        migrated_from_shards: None,
+    })
 }
 
 // ── Registered workflows ────────────────────────────────────────────────────
@@ -461,9 +527,11 @@ pub(super) async fn tree(
 /// The continue-as-new chain that `exec` belongs to (issue #701).
 ///
 /// A run names its successor in its last event. A successor keeps the
-/// workflow id, so the runs of the key hold the whole chain. The read links
-/// each `CONTINUED_AS_NEW` run to its successor, then orders the links from
-/// the queried run, as the Postgres legacy path does.
+/// workflow id, so the runs of the id hold the whole chain. A cross-type
+/// successor has another type, so the read does not filter by type. The read
+/// links each `CONTINUED_AS_NEW` run to its successor, then orders the links
+/// from the queried run. A run of the id outside the chain has no link to
+/// it, so the order skips that run.
 fn run_chain(
     reader: &SqliteReader,
     exec: ExecutionId,
@@ -474,7 +542,6 @@ fn run_chain(
     let queried = Run::read(reader, exec)?;
     let cap = u32::try_from(api::MAX_LEGACY_CANDIDATES + 1).unwrap_or(u32::MAX);
     let filter = autumn_harvest_sqlite::ExecutionFilter::new()
-        .workflow_name(queried.workflow_name.clone())
         .workflow_id(queried.workflow_id.clone())
         .limit(cap);
     let mut candidates = Vec::new();
@@ -1001,23 +1068,35 @@ pub(super) async fn stack_by_id(
 
 // ── History export ──────────────────────────────────────────────────────────
 
+/// The route template of the export, for its decode audit row.
+const EXPORT_ROUTE: &str = "GET /workflows/{id}/history/export";
+
 /// `GET /workflows/{id}/history/export` (issue #544).
 ///
-/// This backend stores no codec envelope, so the export decodes nothing.
-/// The `redacted` policy still drops each payload.
+/// The export reads the stored history, as on Postgres. The `redacted`
+/// policy drops each payload, envelope and all, and never decodes. The
+/// `full` policy decodes under the read-path gate and writes its audit row.
 pub(super) async fn history_export(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let query = api::parse_history_export_query(&pairs)?;
     let (run, replay) = state
         .handle()?
-        .read(move |reader| Ok((Run::read(reader, exec)?, reader.replay_input(exec)?)))
+        .read(move |reader| Ok((Run::read(reader, exec)?, reader.stored_replay_input(exec)?)))
         .await
         .map_err(map_error)?;
+    // A decode only to redact would expose plaintext for nothing.
+    let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
+        super::decode::decoder(&state, session).await
+    } else {
+        None
+    };
     let (execution_timeout, deadline_at) = replay.deadline();
     let request = autumn_harvest::history_export::HistoryExportRequest {
         workflow_name: run.workflow_name,
@@ -1037,10 +1116,16 @@ pub(super) async fn history_export(
         start_provenance: None,
     };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
-    Ok(
-        match autumn_harvest::history_export::export_history_decoded(request, None, &mut outcome) {
-            Ok(document) => Json(document).into_response(),
-            Err(error) => api::history_export_error_response(error),
-        },
-    )
+    let result = autumn_harvest::history_export::export_history_decoded(
+        request,
+        decoder.as_ref(),
+        &mut outcome,
+    );
+    // The decode runs before the size check, so a rejected export is
+    // audited too, as on Postgres.
+    super::decode::audit_decoded(&state, &headers, exec, EXPORT_ROUTE, outcome).await;
+    Ok(match result {
+        Ok(document) => Json(document).into_response(),
+        Err(error) => api::history_export_error_response(error),
+    })
 }

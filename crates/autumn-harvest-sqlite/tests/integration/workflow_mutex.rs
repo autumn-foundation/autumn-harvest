@@ -14,6 +14,7 @@ use autumn_harvest_sqlite::{
     ActivitySpec, ExecutionOutcome, RunState, SqliteError, SqliteRuntime,
     UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
 /// Takes the lock, runs one activity under it, and releases it.
@@ -324,17 +325,67 @@ async fn a_release_is_progress_when_the_holder_then_blocks() {
     assert_eq!(passes, [true, true, false], "grant, release, then blocked");
 }
 
-// Postgres accepts a timer await beside an acquire, but the shape does not
-// replay. A timer that fires first puts `TimerFired` where the positional
-// grant matcher expects `MutexGranted`. This backend rejects it.
+/// The event names of `history`, in order.
+fn kinds(history: &[WorkflowEvent]) -> Vec<&'static str> {
+    history.iter().map(WorkflowEvent::type_name).collect()
+}
+
+// An acquire may share its batch with a timer await, as on Postgres. With no
+// contention, the grant lands before the timer can fire.
 #[tokio::test]
-async fn an_acquire_beside_a_timer_await_ends_failed() {
+async fn an_acquire_beside_a_timer_await_runs_and_replays() {
     let info = locks_beside_a_timer_info();
     let mut rt = runtime(&[&info]);
+    let t0 = Timestamp::from_second(1_000_000).unwrap();
     let exec = rt.start_workflow(info.name, json!(0)).unwrap();
-    let err = rt.run_until_blocked(exec).await.unwrap_err();
+
+    rt.run_until_blocked_as_of(exec, t0).await.unwrap();
+    let state = rt
+        .run_until_blocked_as_of(exec, t0 + SignedDuration::from_secs(10))
+        .await
+        .unwrap();
+
+    assert!(matches!(state, RunState::Completed(_)), "got {state:?}");
+    let history = rt.load_history(exec).unwrap();
+    let order: Vec<&str> = kinds(&history)
+        .into_iter()
+        .filter(|k| ["TimerStarted", "MutexGranted", "TimerFired"].contains(k))
+        .collect();
+    assert_eq!(order, ["TimerStarted", "MutexGranted", "TimerFired"]);
+    assert_replays(info.name, info.handler, history).await;
+}
+
+// A queued acquire holds the timers of its run until the grant. So the timer
+// can never fire before `MutexGranted`, and the history replays.
+#[tokio::test]
+async fn a_queued_acquire_holds_its_timer_until_the_grant() {
+    let holder = holds_until_signal_info();
+    let waiter = locks_beside_a_timer_info();
+    let mut rt = runtime(&[&holder, &waiter]);
+    let t0 = Timestamp::from_second(1_000_000).unwrap();
+    let h = rt.start_workflow(holder.name, json!(0)).unwrap();
+    rt.run_until_blocked_as_of(h, t0).await.unwrap();
+    let w = rt.start_workflow(waiter.name, json!(0)).unwrap();
+    rt.run_until_blocked_as_of(w, t0).await.unwrap();
+
+    // The timer is due, but the run still waits for the lock.
+    let late = t0 + SignedDuration::from_secs(30);
+    let state = rt.run_until_blocked_as_of(w, late).await.unwrap();
+    assert!(matches!(state, RunState::WaitingMutex(_)), "got {state:?}");
     assert!(
-        matches!(err, SqliteError::Unsupported(ref m) if m.starts_with("AcquireMutex") && m.contains("ArmTimer")),
-        "got {err:?}"
+        !kinds(&rt.load_history(w).unwrap()).contains(&"TimerFired"),
+        "the timer waits for the grant"
     );
+
+    rt.send_signal(h, "release", json!(null)).unwrap();
+    rt.run_until_blocked_as_of(h, late).await.unwrap();
+    let state = rt.run_until_blocked_as_of(w, late).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "got {state:?}");
+    let history = rt.load_history(w).unwrap();
+    let order: Vec<&str> = kinds(&history)
+        .into_iter()
+        .filter(|k| ["MutexGranted", "TimerFired"].contains(k))
+        .collect();
+    assert_eq!(order, ["MutexGranted", "TimerFired"]);
+    assert_replays(waiter.name, waiter.handler, history).await;
 }

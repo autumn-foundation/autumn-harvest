@@ -3276,6 +3276,316 @@ mod tool_timeout_run {
     }
 }
 
+/// The opt-in write ledger of an agent run on `SQLite` (issue #3073).
+///
+/// The core suites hold the Postgres twin of each store path. These cases
+/// drive the real agent loop, so they prove the write-path activities stage
+/// one entry per resolved call.
+#[cfg(feature = "sqlite")]
+mod write_ledger_run {
+    use std::sync::Arc;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::ledger_digest::{DigestRole, LedgerRoot};
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::write_ledger::{
+        LedgerCode, LedgerId, LedgerStep, ROLE_TOOL_ARGS, ROLE_TOOL_RESULT, StoredLedgerKey,
+    };
+    use autumn_harvest_agent::model::{BoxFuture, ChatRequest};
+    use autumn_harvest_agent::reversibility::ledger::write_ledger_config;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ContentPart, RevMode, Rule, Tool, ToolContext,
+        ToolEffect, ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use autumn_harvest_sqlite::write_ledger::{entries_of, load_key};
+    use serde_json::{Value, json};
+
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the write tool.
+    const SEND: &str = "send_y";
+
+    /// The root of these cases. A deployment holds its root outside the
+    /// database.
+    const ROOT: [u8; 32] = [0x3c; 32];
+
+    /// A `Write` tool that returns at once.
+    #[derive(Debug)]
+    struct Send;
+
+    impl Tool for Send {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"sent": input["to"]}))))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// The count of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls the tool twice in one turn, then answers.
+    /// Its ceiling allows a `Shadow` opt-in.
+    fn harness() -> AgentHarness {
+        harness_sending("a", "b")
+    }
+
+    /// The harness of [`harness`], with `first` and `second` as the
+    /// argument of each call.
+    fn harness_sending(first: &'static str, second: &'static str) -> AgentHarness {
+        let model = TryFnModel::new(move |request| match results(request) {
+            0 => calls(
+                &[
+                    ("c1", SEND, json!({"to": first})),
+                    ("c2", SEND, json!({"to": second})),
+                ],
+                1,
+            ),
+            _ => answer("both are sent", 1),
+        });
+        AgentHarness::new(model)
+            .tool(Arc::new(Send))
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// Run the agent on a new file. Returns the file, the run and the tool
+    /// results that the model read.
+    /// `mode` is the reversibility opt-in of the task.
+    async fn run(
+        dir: &tempfile::TempDir,
+        opt_in: bool,
+        mode: Option<RevMode>,
+    ) -> (std::path::PathBuf, ExecutionId, Vec<String>) {
+        let db = dir
+            .path()
+            .join(format!("agent-{opt_in}-{}.db", mode.is_some()));
+        let mut rt = runtime(&db, harness());
+        if opt_in {
+            let root = LedgerRoot::from_bytes(&ROOT).unwrap();
+            let config = write_ledger_config(LedgerCode::new("root-1").unwrap(), root).unwrap();
+            rt.set_write_ledger(Some(Arc::new(config)));
+        }
+        let mut task = AgentTask::new("send both");
+        task.reversibility = mode;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let results = tool_results(&report(state));
+        (db, exec, results)
+    }
+
+    fn rows(db: &std::path::Path) -> i64 {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row("SELECT count(*) FROM harvest_write_ledger", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_opt_in_writes_no_ledger_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (off_db, off, off_results) = run(&dir, false, None).await;
+        assert_eq!(rows(&off_db), 0);
+        let conn = rusqlite::Connection::open(&off_db).unwrap();
+        assert_eq!(load_key(&conn, off).unwrap(), None);
+        let keys: i64 = conn
+            .query_row("SELECT count(*) FROM harvest_write_ledger_keys", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(keys, 0);
+
+        // The switch on changes no result that the model reads.
+        let (_, _, on_results) = run(&dir, true, None).await;
+        assert_eq!(off_results, on_results);
+    }
+
+    /// With reversibility off, history holds no outcome kind and no class.
+    /// So each row records the call, the tool and the digests only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_resolved_call_records_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, exec, results) = run(&dir, true, None).await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows = entries_of(&conn, exec).unwrap();
+        assert_eq!(rows.len(), 2, "one row per call: {rows:?}");
+        for row in &rows {
+            assert_eq!(row.entry.tool.as_ref().map(LedgerId::as_str), Some(SEND));
+            assert!(row.entry.outcome.is_none(), "{:?}", row.entry);
+            assert!(row.entry.class.is_none(), "{:?}", row.entry);
+            assert!(row.entry.input_digest.is_some());
+            assert!(row.entry.output_digest.is_some());
+        }
+        assert_eq!(results.len(), 2, "{results:?}");
+    }
+
+    /// Under `Shadow`, each row also records the outcome kind and the class
+    /// that history holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_run_records_the_outcome_and_the_class_of_each_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, exec, results) = run(&dir, true, Some(RevMode::Shadow)).await;
+        assert_eq!(results.len(), 2, "{results:?}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows = entries_of(&conn, exec).unwrap();
+        assert_eq!(rows.len(), 2, "one row per call: {rows:?}");
+        let Some(StoredLedgerKey::Live { sealed, .. }) = load_key(&conn, exec).unwrap() else {
+            panic!("a run that digests a value has a live key");
+        };
+        let key = sealed.unseal(&LedgerRoot::from_bytes(&ROOT).unwrap(), exec);
+        let args = DigestRole::new(ROLE_TOOL_ARGS).unwrap();
+        let result = DigestRole::new(ROLE_TOOL_RESULT).unwrap();
+        let mut ids = Vec::new();
+        for row in &rows {
+            let entry = &row.entry;
+            assert_eq!(entry.step, LedgerStep::Call);
+            assert_eq!(entry.tool.as_ref().map(LedgerId::as_str), Some(SEND));
+            assert!(entry.outcome.is_some(), "{entry:?}");
+            assert!(
+                entry.class.is_some(),
+                "the outcome records its class: {entry:?}"
+            );
+            let call = entry.call.as_ref().expect("a call ref");
+            assert_eq!(call.execution_id, exec);
+            ids.push(call.call_id.as_str().to_owned());
+            let to = if call.call_id.as_str() == "c1" {
+                "a"
+            } else {
+                "b"
+            };
+            let input = serde_json::to_vec(&json!({"to": to})).unwrap();
+            let digest = entry.input_digest.as_ref().expect("an input digest");
+            assert!(key.matches(args, &input, digest));
+            let output = entry.output_digest.as_ref().expect("an output digest");
+            let mut matched = 0;
+            for text in &results {
+                if key.matches(result, text.as_bytes(), output) {
+                    matched += 1;
+                }
+            }
+            assert_eq!(matched, 1, "the result digest matches one tool result");
+        }
+        ids.sort();
+        assert_eq!(ids, ["c1", "c2"]);
+    }
+
+    /// Issue #3076: the end-to-end case of phase 5 on this backend.
+    ///
+    /// An opted-in agent calls a write tool twice. The runtime exports both
+    /// rows under the keyed chain. The key-destroy operation stands in for
+    /// erasure until #2945. The export then still verifies, and nobody can
+    /// recompute an old digest. The Postgres twin is in
+    /// `agent_reversibility_postgres.rs`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_tool_call_exports_and_survives_erasure_end_to_end() {
+        use crate::common::ledger::{
+            Keep, SECRET_A, SECRET_B, chain_key, check_after_erasure, check_export, config, unseal,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent-e2e.db");
+        let mut rt = runtime(&db, harness_sending(SECRET_A, SECRET_B));
+        let sink = Arc::new(Keep::default());
+        let switch = Arc::new(config(&sink));
+        rt.set_write_ledger(Some(Arc::clone(&switch)));
+
+        // Opt in and call.
+        let mut task = AgentTask::new("send both");
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let results = tool_results(&report(state));
+        assert_eq!(results.len(), 2, "{results:?}");
+
+        // Export. A second pass finds nothing due.
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 2);
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 0);
+        let records = sink.records_of(exec);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let stored = entries_of(&conn, exec).unwrap();
+        let key = unseal(load_key(&conn, exec).unwrap(), exec);
+        check_export(exec, &records, &stored, &key, SEND, &results);
+        drop(key);
+
+        // Erase: destroy the key of the run.
+        assert!(
+            rt.destroy_write_ledger_key(exec).unwrap(),
+            "a live key goes"
+        );
+        assert_eq!(
+            entries_of(&conn, exec).unwrap(),
+            stored,
+            "the destroy changes no ledger row"
+        );
+
+        // Verify: the stored chain, the delivered records and the digests.
+        let chain = rt
+            .verify_write_ledger_chain(&[chain_key().secret().clone()], None)
+            .unwrap();
+        assert!(chain.is_intact(), "{chain:?}");
+        assert_eq!(chain.checked, 2);
+        assert_eq!(rt.export_write_ledger_once().await.unwrap(), 0);
+        assert_eq!(sink.records_of(exec), records, "no record goes again");
+        let stored_key = load_key(&conn, exec).unwrap();
+        check_after_erasure(exec, &records, stored_key, &switch, &results);
+        assert_eq!(
+            records[0].stamp().chain_prev,
+            autumn_harvest::audit_chain::GENESIS,
+            "the first record of a new file links to the genesis"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_with_the_switch_on_replays_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, exec, _) = run(&dir, true, Some(RevMode::Shadow)).await;
+        let rt = runtime(&db, harness());
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness())
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+    }
+}
+
 /// The `attended` modifier and the operator waivers of the policy table
 /// (issue #3001).
 ///
@@ -13043,5 +13353,466 @@ mod lift {
         let replay = ScriptedModel::new(Vec::new());
         let worker = harness_in(&replay, tools(), RevMode::Shadow);
         assert_replays(worker, exec, events).await;
+    }
+}
+
+/// The entry digest of an imported MCP call (issue #3061, phase 4 record
+/// sections 5.1 and 6).
+///
+/// The model-turn activity records the digest of the manifest entry with
+/// the class of the call. The workflow copies it into the request, so a
+/// replay never reads the live manifest. Only `agent_tool_effect` reads it.
+#[cfg(feature = "sqlite")]
+mod mcp_entry {
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest::remote_task::RemoteFuture;
+    use autumn_harvest_agent::mcp_import::canonical::definition_digest;
+    use std::collections::BTreeMap;
+
+    use autumn_harvest_agent::mcp_import::{
+        Bounds, ClassifyConfig, EntryConfig, ImportTransport, InverseConfig, Manifest,
+        ManifestConfig, McpImportClient, McpTool, TransportFault,
+    };
+    use autumn_harvest_agent::reversibility::Reversibility;
+    use autumn_harvest_agent::{AgentHarness, AgentTask, RevMode, Rule, ToolEffect, ToolRules};
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled, scheduled_count};
+    use crate::common::{ScriptedModel, answer, calls};
+
+    /// The name of the model-turn activity in a history.
+    const TURN: &str = "agent_model_turn";
+
+    /// The name of the tool-call activity in a history.
+    const TOOL_CALL: &str = "agent_tool_call";
+
+    /// The name of the guarded-write activity in a history.
+    const EFFECT: &str = "agent_tool_effect";
+
+    /// The definition of `add_member` that the server lists.
+    fn definition() -> Value {
+        json!({
+            "name": "add_member",
+            "description": "Add a user to a team.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"team": {"type": "string"}, "user": {"type": "string"}},
+            },
+        })
+    }
+
+    /// An in-process MCP server that lists `add_member` and answers each
+    /// call. It records the arguments of each call.
+    #[derive(Debug, Default)]
+    struct Server {
+        calls: Mutex<Vec<Value>>,
+    }
+
+    impl Server {
+        fn calls(&self) -> usize {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+    }
+
+    impl ImportTransport for Server {
+        fn tools_list<'a>(
+            &'a self,
+            _server: &'a str,
+            _params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            Box::pin(std::future::ready(Ok(json!({"tools": [definition()]}))))
+        }
+
+        fn tools_call<'a>(
+            &'a self,
+            _server: &'a str,
+            params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(params["arguments"].clone());
+            Box::pin(std::future::ready(Ok(json!({
+                "content": [{"type": "text", "text": "added"}],
+            }))))
+        }
+    }
+
+    /// The manifest of `add_member` on `teams` at `(Write, Irreversible)`,
+    /// pinned to [`definition`]. `trusting` sets `trusts_refusal`, which
+    /// changes the entry digest and not the class.
+    fn manifest(trusting: bool) -> Manifest {
+        let mut entry = EntryConfig::new(
+            "teams",
+            "add_member",
+            definition_digest(&definition()),
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+        );
+        entry.trusts_refusal = trusting;
+        Manifest::load(&ManifestConfig::new(vec![entry])).expect("the entry loads")
+    }
+
+    /// The entry digest of `add_member` in `manifest`.
+    fn digest(manifest: &Manifest) -> String {
+        manifest
+            .entry("teams", "add_member")
+            .expect("the entry")
+            .entry_digest()
+            .to_owned()
+    }
+
+    /// The adapter of `add_member` on `server`, under `manifest`.
+    async fn adapter(server: &Arc<Server>, manifest: &Manifest) -> McpTool {
+        let transport: Arc<dyn ImportTransport> = Arc::clone(server) as Arc<dyn ImportTransport>;
+        let client = Arc::new(McpImportClient::shared("teams", transport));
+        let bounds = Bounds::new(
+            Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+            CancellationToken::new(),
+        );
+        let listing = client.list_tools(&bounds).await.expect("a listing");
+        let tool = McpTool::new(client, &listing, "add_member", manifest).expect("listed");
+        assert!(tool.entry().is_some(), "the pins match");
+        tool
+    }
+
+    /// An `Enforce` harness whose model is `model` and whose one tool is
+    /// `tool`.
+    fn harness(model: Arc<ScriptedModel>, tool: McpTool) -> AgentHarness {
+        AgentHarness::new(model)
+            .tool(tool.shared())
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+    }
+
+    /// One call of `add_member`, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(
+                &[("m1", "add_member", json!({"team": "ops", "user": "ann"}))],
+                1,
+            ),
+            answer("done", 1),
+        ])
+    }
+
+    fn task() -> AgentTask {
+        let mut task = AgentTask::new("add ann to ops");
+        task.reversibility = Some(RevMode::Enforce);
+        task
+    }
+
+    /// The input of each scheduled activity named `name`.
+    fn inputs(events: &[autumn_harvest::event::WorkflowEvent], name: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for event in events {
+            if let autumn_harvest::event::WorkflowEvent::ActivityScheduled {
+                name: scheduled,
+                input,
+                ..
+            } = event
+                && scheduled == name
+            {
+                out.push(input.clone());
+            }
+        }
+        out
+    }
+
+    /// Issue #3061, the failing test first. The turn records the entry
+    /// digest of the imported call with its class. The workflow copies it
+    /// into the request, and the call goes to `agent_tool_effect`. The
+    /// operator then changes the entry, so a new decision records another
+    /// digest. The history still replays strictly on a worker with the new
+    /// manifest. The workflow reads the digest from the recorded turn, never
+    /// from the live manifest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_change_after_the_decision_replays_unchanged() {
+        let server = Arc::new(Server::default());
+        let first = manifest(false);
+        let changed = manifest(true);
+        let (old, new) = (digest(&first), digest(&changed));
+        assert_ne!(old, new, "the change moves the digest");
+
+        let (_dir, db) = fresh_db();
+        let tool = adapter(&server, &first).await;
+        let (exec, results, events) = run(&db, harness(model(), tool), &task()).await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(server.calls(), 1, "the call ran once");
+        let turns = outputs(&events, TURN);
+        assert_eq!(turns[0]["entry_digests"], json!({"0": old}), "{}", turns[0]);
+        assert!(turns[1].get("entry_digests").is_none(), "{}", turns[1]);
+        assert_eq!(
+            scheduled_count(&events, TOOL_CALL),
+            0,
+            "{:?}",
+            scheduled(&events)
+        );
+        let effects = inputs(&events, EFFECT);
+        assert_eq!(effects.len(), 1, "{:?}", scheduled(&events));
+        assert_eq!(effects[0]["entry_digest"], json!(old), "{}", effects[0]);
+
+        let replay = adapter(&server, &changed).await;
+        assert_replays(
+            harness(ScriptedModel::new(Vec::new()), replay),
+            exec,
+            events,
+        )
+        .await;
+        assert_eq!(server.calls(), 1, "a replay calls nothing");
+
+        let (_dir, db) = fresh_db();
+        let tool = adapter(&server, &changed).await;
+        let (_, _, events) = run(&db, harness(model(), tool), &task()).await;
+        let effects = inputs(&events, EFFECT);
+        assert_eq!(effects.len(), 1, "{:?}", scheduled(&events));
+        assert_eq!(effects[0]["entry_digest"], json!(new), "{}", effects[0]);
+    }
+
+    /// The definitions that [`ProofServer`] lists: the forward, its inverse
+    /// and the classify read.
+    fn proof_definitions() -> Vec<Value> {
+        let inverse = json!({
+            "name": "remove_member",
+            "description": "Remove a user from a team.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"team": {"type": "string"}, "user": {"type": "string"}},
+                "required": ["team", "user"],
+            },
+        });
+        let read = json!({
+            "name": "get_member",
+            "description": "Tell whether a user is a member of a team.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"team": {"type": "string"}, "user": {"type": "string"}},
+                "required": ["team", "user"],
+            },
+        });
+        vec![definition(), inverse, read]
+    }
+
+    /// An in-process MCP server with a forward, its inverse and a classify
+    /// read. The read answers that the user is not a member yet. It records
+    /// the name and the arguments of each call.
+    #[derive(Debug, Default)]
+    struct ProofServer {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl ProofServer {
+        fn calls_of(&self, name: &str) -> Vec<Value> {
+            let calls = self
+                .calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let mut out = Vec::new();
+            for (called, arguments) in &calls {
+                if called == name {
+                    out.push(arguments.clone());
+                }
+            }
+            out
+        }
+    }
+
+    impl ImportTransport for ProofServer {
+        fn tools_list<'a>(
+            &'a self,
+            _server: &'a str,
+            _params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            Box::pin(std::future::ready(Ok(
+                json!({"tools": proof_definitions()}),
+            )))
+        }
+
+        fn tools_call<'a>(
+            &'a self,
+            _server: &'a str,
+            params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            let name = params["name"].as_str().unwrap_or_default().to_owned();
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((name.clone(), params["arguments"].clone()));
+            let structured = if name == "get_member" {
+                json!({"member": false})
+            } else {
+                json!({"ok": true})
+            };
+            Box::pin(std::future::ready(Ok(json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "structuredContent": structured,
+            }))))
+        }
+    }
+
+    /// The manifest of `add_member` at `(Write, Residue)` with the inverse
+    /// `remove_member` of `$.args` targets, proved by the classify read
+    /// `get_member` (issue #3063).
+    fn proved_manifest() -> Manifest {
+        let definitions = proof_definitions();
+        let mut entry = EntryConfig::new(
+            "teams",
+            "add_member",
+            definition_digest(&definitions[0]),
+            ToolEffect::Write,
+            Reversibility::Residue,
+        );
+        let targets = BTreeMap::from([
+            ("team".to_owned(), json!("$.args.team")),
+            ("user".to_owned(), json!("$.args.user")),
+        ]);
+        entry.inverse = Some(InverseConfig::new(
+            "remove_member",
+            definition_digest(&definitions[1]),
+            ToolEffect::Write,
+            targets.clone(),
+        ));
+        entry.classify = Some(ClassifyConfig::new(
+            "get_member",
+            definition_digest(&definitions[2]),
+            targets,
+            "member",
+        ));
+        Manifest::load(&ManifestConfig::new(vec![entry])).expect("the entry loads")
+    }
+
+    /// Issue #3063 end to end. In an `Enforce` run where phase 3 acts, the
+    /// turn lists the proved imported call as compensable and records its
+    /// class as `Residue`. The effect route runs the classify read before
+    /// the forward and records a token whose inverse names the entry digest.
+    /// The undo of the recorded call runs the bound inverse once. The
+    /// history replays strictly, and the replay calls nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proved_imported_call_records_a_token_and_compensates() {
+        use autumn_harvest_agent::ToolCallRequest;
+        use autumn_harvest_agent::reversibility::{CompensationStatus, UndoToken};
+
+        let server = Arc::new(ProofServer::default());
+        let manifest = proved_manifest();
+        let digest = digest(&manifest);
+        let transport: Arc<dyn ImportTransport> = Arc::clone(&server) as Arc<dyn ImportTransport>;
+        let client = Arc::new(McpImportClient::shared("teams", transport));
+        let bounds = Bounds::new(
+            Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+            CancellationToken::new(),
+        );
+        let listing = client.list_tools(&bounds).await.expect("a listing");
+        let tool = McpTool::new(client, &listing, "add_member", &manifest).expect("listed");
+        assert!(tool.entry().is_some(), "the pins match");
+
+        let (_dir, db) = fresh_db();
+        let (exec, results, events) = run(&db, harness(model(), tool.clone()), &task()).await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        let turns = outputs(&events, TURN);
+        assert_eq!(
+            turns[0]["entry_digests"],
+            json!({"0": digest}),
+            "{}",
+            turns[0]
+        );
+        assert_eq!(
+            turns[0]["classes"][0]["class"],
+            json!("residue"),
+            "{}",
+            turns[0]
+        );
+        assert_eq!(
+            server.calls_of("get_member").len(),
+            1,
+            "the read runs first"
+        );
+        assert_eq!(server.calls_of("add_member").len(), 1);
+
+        let requests = inputs(&events, EFFECT);
+        assert_eq!(requests.len(), 1, "{:?}", scheduled(&events));
+        let request: ToolCallRequest =
+            serde_json::from_value(requests[0].clone()).expect("a request");
+        let effects = outputs(&events, EFFECT);
+        let token: UndoToken =
+            serde_json::from_value(effects[0]["undo"].clone()).expect("a recorded token");
+        let inverse = serde_json::to_value(token.inverse()).expect("it encodes");
+        assert_eq!(
+            inverse,
+            json!({
+                "kind": "mcp",
+                "entry_digest": digest,
+                "tool": "remove_member",
+                "args": {"team": "ops", "user": "ann"},
+            })
+        );
+
+        let replay = AgentHarness::new(ScriptedModel::new(Vec::new()))
+            .tool(tool.clone().shared())
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed");
+        assert_replays(replay, exec, events).await;
+        assert_eq!(
+            server.calls_of("add_member").len(),
+            1,
+            "a replay calls nothing"
+        );
+
+        let undo = harness(ScriptedModel::new(Vec::new()), tool)
+            .compensate_call_with_starts(
+                &request,
+                &token,
+                CancellationToken::new(),
+                Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+                0,
+            )
+            .await
+            .expect("a status");
+        assert_eq!(undo.status, CompensationStatus::Restored);
+        assert_eq!(
+            server.calls_of("remove_member"),
+            vec![json!({"team": "ops", "user": "ann"})]
+        );
+    }
+
+    /// A run with no opt-in, and a `Shadow` run, record no entry digest. An
+    /// imported call there takes the plain route, as before phase 4.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_does_not_act_records_no_entry_digest() {
+        let server = Arc::new(Server::default());
+        let manifest = manifest(false);
+        for mode in [None, Some(RevMode::Shadow)] {
+            let (_dir, db) = fresh_db();
+            let tool = adapter(&server, &manifest).await;
+            let mut task = task();
+            task.reversibility = mode;
+            let (exec, _, events) = run(&db, harness(model(), tool), &task).await;
+            for turn in outputs(&events, TURN) {
+                assert!(turn.get("entry_digests").is_none(), "{mode:?}: {turn}");
+            }
+            assert_eq!(scheduled_count(&events, EFFECT), 0, "{mode:?}");
+            for input in inputs(&events, TOOL_CALL) {
+                assert!(input.get("entry_digest").is_none(), "{mode:?}: {input}");
+            }
+            let replay = adapter(&server, &manifest).await;
+            assert_replays(
+                harness(ScriptedModel::new(Vec::new()), replay),
+                exec,
+                events,
+            )
+            .await;
+        }
     }
 }

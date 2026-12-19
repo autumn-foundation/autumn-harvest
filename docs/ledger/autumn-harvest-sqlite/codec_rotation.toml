@@ -1,0 +1,81 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/codec_rotation.rs`. See `docs/ledger/README.md`.
+
+["claim_revalidation"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_codec_rotation_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["column_cell_pending"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_entity_state"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["compare_and_swap_event"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_event_rewrite_sanction", "harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["count_rows_by_key_id"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_entity_state", "harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["load_cursor"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_codec_rotation_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["sweep_cell"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_entity_state"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["sweep_columns"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_entity_state"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["sweep_once"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["table_present"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_codec_rotation_cursor", "harvest_entity_state"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"
+
+["write_cursor"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_codec_rotation_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/codec_rotation.md"

@@ -608,9 +608,13 @@ pub struct ActivityContext {
     /// #783). Set by the constructor, not by the caller's identity, so it can
     /// never disagree with the dispatch path that actually built the context.
     is_local: bool,
-    /// `false` on a backend that stores no run tenant, such as
-    /// `autumn-harvest-sqlite`. The embedded constructors clear it.
+    /// `false` on a backend that stores no run tenant. The embedded
+    /// constructors clear it. An embedded backend that seeds the tenant sets
+    /// it again.
     keeps_run_tenant: bool,
+    /// The run tenant that an embedded backend read at claim (issue #1977).
+    /// [`Self::run_tenant`] returns it when the context has no pool.
+    embedded_run_tenant: Option<String>,
     /// The dispatch task queue (issue #783); the owning workflow task's queue
     /// for a local activity.
     queue_name: String,
@@ -643,6 +647,12 @@ pub struct ActivityContext {
     /// The engine takes them when the attempt completes and writes them to
     /// `harvest_llm_ledger` in the completion transaction.
     llm_calls: crate::llm_ledger::LlmCallSlot,
+    /// The write ledger entries this attempt staged (issue #3073).
+    ///
+    /// The slot holds the config only when the run opted in. The engine takes
+    /// the entries when the attempt completes and stores them in the
+    /// completion transaction.
+    write_ledger: crate::write_ledger::WriteLedgerSlot,
     /// Where the live chunks of [`Self::publish_progress`] go (issue #2268).
     /// Set once: by [`Self::with_progress_sink`], or at the first chunk.
     progress_sink: std::sync::OnceLock<

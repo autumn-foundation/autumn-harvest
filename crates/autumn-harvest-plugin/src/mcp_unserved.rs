@@ -99,6 +99,7 @@ mod tests {
 
     fn workflow(name: &'static str, mcp: bool) -> WorkflowInfo {
         WorkflowInfo {
+            mcp_hints: autumn_harvest::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

@@ -1,0 +1,221 @@
+//! The stored side of a PII erasure: each read and each scrub of one run.
+//!
+//! The rules follow the Postgres `erase.rs`. Each function runs inside the
+//! erase transaction of
+//! [`SqliteRuntime::erase_workflow_payloads`](crate::SqliteRuntime::erase_workflow_payloads).
+//! An event keeps its type, its `seq` and its append time. Only the payload
+//! fields under `data` change, under the `erase` sanction of the guard.
+
+use autumn_harvest::append_only::EventRewrite;
+use autumn_harvest::erase::{EraseGate, erasure_tombstone, tombstone_payload_fields};
+use autumn_harvest::time::from_microsecond_clamped;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+use crate::ExecutionId;
+use crate::error::{SqliteError, SqliteResult};
+
+/// The tombstone as stored JSON text.
+fn tombstone_text() -> String {
+    erasure_tombstone().to_string()
+}
+
+/// Read the state and the legal hold of `exec`. `None` for an unknown run.
+///
+/// The erase transaction holds the write lock, so no hold can land between
+/// this read and the scrub.
+pub fn gate_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<EraseGate>> {
+    conn.prepare_cached(
+        "SELECT state, legal_hold_set_at, legal_hold_until, legal_hold_reason \
+         FROM harvest_executions WHERE exec_id = ?1",
+    )?
+    .query_row(params![exec.to_string()], |r| {
+        Ok(EraseGate {
+            state: r.get(0)?,
+            legal_hold_set_at: r.get::<_, Option<i64>>(1)?.map(from_microsecond_clamped),
+            legal_hold_until: r.get::<_, Option<i64>>(2)?.map(from_microsecond_clamped),
+            legal_hold_reason: r.get(3)?,
+        })
+    })
+    .optional()
+    .map_err(Into::into)
+}
+
+/// The children of `exec`: the runs in start order, then the summaries in
+/// start order, as the Postgres `collect_child_ids` reads both.
+///
+/// A terminal child can be purged before its parent. Only its summary then
+/// names its parent, so the cascade of an erasure reads the summaries too.
+pub fn child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<ExecutionId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT exec_id FROM harvest_executions WHERE parent_exec_id = ?1 \
+         ORDER BY started_at, rowid",
+    )?;
+    let runs = stmt.query_map(params![exec.to_string()], |r| r.get::<_, String>(0))?;
+    let mut ids: Vec<String> = runs.collect::<Result<_, _>>()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT exec_id FROM harvest_execution_summaries WHERE parent_exec_id = ?1 \
+         ORDER BY started_at, exec_id",
+    )?;
+    let summaries = stmt.query_map(params![exec.to_string()], |r| r.get::<_, String>(0))?;
+    for id in summaries {
+        let id = id?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.into_iter()
+        .map(|id| id.parse().map_err(|_| SqliteError::corrupt("exec_id")))
+        .collect()
+}
+
+/// Tombstone the result and the search attributes of the summary of
+/// `exec`, as the Postgres `erase_execution_summary` does. The error text
+/// stays, as it does on the run row. Returns `false` when `exec` has no
+/// summary.
+pub fn scrub_summary(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
+    let tombstone = tombstone_text();
+    let updated = conn
+        .prepare_cached(
+            "UPDATE harvest_execution_summaries SET result = ?2, search_attrs = ?2 \
+             WHERE exec_id = ?1",
+        )?
+        .execute(params![exec.to_string(), tombstone])?;
+    Ok(updated > 0)
+}
+
+/// Tombstone each payload field of the stored events of `exec`. Returns
+/// `(events_scrubbed, fields_tombstoned)`.
+///
+/// The read takes the stored text, not the decoded value. So a codec
+/// envelope goes as a whole, and no key is needed.
+pub fn scrub_events(conn: &Connection, exec: ExecutionId) -> SqliteResult<(usize, usize)> {
+    let id = exec.to_string();
+    let rows: Vec<(i64, String)> = conn
+        .prepare_cached("SELECT seq, event_json FROM harvest_events WHERE exec_id = ?1")?
+        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut events_scrubbed = 0usize;
+    let mut fields_tombstoned = 0usize;
+    crate::append_only::sanction(conn, EventRewrite::Erase)?;
+    for (seq, text) in rows {
+        let mut event: Value = serde_json::from_str(&text)?;
+        let count = tombstone_payload_fields(&mut event);
+        if count > 0 {
+            conn.prepare_cached(
+                "UPDATE harvest_events SET event_json = ?3 WHERE exec_id = ?1 AND seq = ?2",
+            )?
+            .execute(params![id, seq, event.to_string()])?;
+            events_scrubbed += 1;
+            fields_tombstoned += count;
+        }
+    }
+    crate::append_only::revoke(conn)?;
+    Ok((events_scrubbed, fields_tombstoned))
+}
+
+/// Tombstone the payload columns of the run row of `exec`.
+///
+/// `input_json`, `output_json`, `memo` and `search_attrs` take the
+/// tombstone, as the Postgres row scrub writes it.
+pub fn scrub_execution_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET input_json = ?2, output_json = ?2, memo = ?2, \
+           search_attrs = ?2 \
+         WHERE exec_id = ?1",
+    )?
+    .execute(params![exec.to_string(), tombstone_text()])?;
+    Ok(())
+}
+
+/// Tombstone the payload of each signal of `exec`. Returns the row count.
+pub fn scrub_signals(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_signals SET payload_json = ?2 WHERE exec_id = ?1")?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
+/// Tombstone the activity payloads that this backend keeps outside the
+/// events.
+///
+/// A task row keeps the input of its activity after the run ends. It also
+/// keeps the last heartbeat checkpoint, because completion does not clear
+/// it. A checkpoint is author data, so it takes the tombstone too. A task
+/// that never sent a heartbeat keeps its `NULL`. An attempt row keeps the
+/// output of a success. A failure keeps its error text, as Postgres keeps
+/// operational error text.
+///
+/// Each filter skips a row that holds the tombstone already. So a second
+/// erasure writes no row, as on Postgres.
+pub fn scrub_activity_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    let (id, tombstone) = (exec.to_string(), tombstone_text());
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET input_json = ?2, \
+           heartbeat_details = CASE WHEN heartbeat_details IS NULL THEN NULL ELSE ?2 END \
+         WHERE exec_id = ?1 \
+           AND (input_json IS NOT ?2 \
+                OR (heartbeat_details IS NOT NULL AND heartbeat_details IS NOT ?2))",
+    )?
+    .execute(params![id, tombstone])?;
+    conn.prepare_cached(
+        "UPDATE harvest_activity_attempts SET detail = ?2 \
+         WHERE exec_id = ?1 AND ok = 1 AND detail IS NOT ?2",
+    )?
+    .execute(params![id, tombstone])?;
+    Ok(())
+}
+
+/// Tombstone the input of each dead letter of `exec`. Returns the row count.
+///
+/// A history cap copies the input of the run into its dead letter, so the
+/// row holds the same PII as the run row. Each row counts, as the Postgres
+/// scrub counts each dead letter of the run. The error text, the attempts
+/// and the triage tags stay. A redrive refuses a run with an erased input,
+/// so a scrubbed row never runs again.
+pub fn scrub_dead_letters(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_dead_letters SET input_json = ?2 WHERE exec_id = ?1")?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
+/// Delete the log lines of `exec`. Returns the row count.
+pub fn delete_logs(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("DELETE FROM harvest_workflow_logs WHERE exec_id = ?1")?
+        .execute(params![exec.to_string()])?)
+}
+
+/// Delete the cost ledger rows of `exec`. Returns the row count.
+pub fn delete_ledger(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("DELETE FROM harvest_llm_ledger WHERE exec_id = ?1")?
+        .execute(params![exec.to_string()])?)
+}
+
+/// Tombstone the entity state snapshot that `exec` wrote last. Returns the
+/// row count. A row that holds the tombstone already does not count.
+pub fn scrub_entity_state(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE harvest_entity_state SET snapshot = ?2 \
+             WHERE exec_id = ?1 AND snapshot IS NOT ?2",
+        )?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
+/// Tombstone the input of each external activity handoff of `exec`. Returns
+/// the row count. A row that holds the tombstone already does not count.
+///
+/// The handoff row copies the input of its awaiting event, and it keeps that
+/// copy after a settle, a time-out and a cancel. The Postgres handoff row
+/// holds no input, so the event scrub alone clears it there. The state, the
+/// deadline and the update time stay, as Postgres leaves delivery scheduling
+/// alone.
+pub fn scrub_external_inputs(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE harvest_external_tasks SET input_json = ?2 \
+             WHERE exec_id = ?1 AND input_json IS NOT ?2",
+        )?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}

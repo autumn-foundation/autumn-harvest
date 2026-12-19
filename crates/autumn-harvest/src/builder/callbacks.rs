@@ -113,6 +113,21 @@ impl HarvestBuilder {
         self
     }
 
+    /// Turn on the opt-in write ledger of agent writes (issue #3073).
+    ///
+    /// The ledger is off by default. With it on, each write-path activity
+    /// stages one entry per resolved step. The engine stores the entries in
+    /// the transaction that completes the attempt. An entry holds codes and
+    /// keyed digests only, never a payload. A digest is an HMAC under a
+    /// random key of the run, sealed under the root of `config`.
+    ///
+    /// The `SQLite` plugin passes the same config to its runtime.
+    #[must_use]
+    pub fn write_ledger(mut self, config: crate::write_ledger::WriteLedgerConfig) -> Self {
+        self.write_ledger = Some(Arc::new(config));
+        self
+    }
+
     /// Supply a custom [`crate::audit_export::AuditSink`] — a Kinesis writer,
     /// an OTLP-logs bridge, a file appender — instead of the plugin's default
     /// signed webhook. Takes precedence over

@@ -16,6 +16,8 @@ impl HistoryMatcher {
     /// scans forward for a terminal event (`ActivityCompletedExternally`,
     /// `ActivityFailedExternally`, or `ActivityTimedOut`) with the same
     /// `activity_id`. `ActivityExternalDeadlineExtended` events are skipped.
+    /// The scan also crosses a marker, a side effect, a timer event and a
+    /// detached spawn. The cursor then rewinds to the first one crossed.
     ///
     /// Returns:
     /// - [`HistoryMatch::Matched`] when the external system completed the activity
@@ -128,7 +130,15 @@ impl HistoryMatcher {
                     self.consumed_out_of_order_events.insert(scan_cursor);
                     scan_cursor += 1;
                 }
-                WorkflowEvent::ChildWorkflowSpawnedDetached { .. } => {
+                // A bookkeeping command of the same batch, or a sibling timer,
+                // can record an event before the result. The scan crosses it,
+                // and the cursor rewinds to it, so its own matcher reads it.
+                WorkflowEvent::ChildWorkflowSpawnedDetached { .. }
+                | WorkflowEvent::MarkerRecorded { .. }
+                | WorkflowEvent::SideEffectRecorded { .. }
+                | WorkflowEvent::TimerStarted { .. }
+                | WorkflowEvent::TimerCancelled { .. }
+                | WorkflowEvent::TimerFired { .. } => {
                     first_interleaved_command.get_or_insert(scan_cursor);
                     scan_cursor += 1;
                 }
@@ -144,15 +154,7 @@ impl HistoryMatcher {
                 // #757). Stash them so their own matchers can find them after
                 // the activity resolves, rather than breaking the scan
                 // prematurely.
-                WorkflowEvent::ExternalSignalRequested { .. }
-                | WorkflowEvent::ExternalSignalDelivered { .. }
-                | WorkflowEvent::ExternalSignalFailed { .. }
-                | WorkflowEvent::ExternalCancelRequested { .. }
-                | WorkflowEvent::ExternalCancelDelivered { .. }
-                | WorkflowEvent::ExternalCancelFailed { .. }
-                | WorkflowEvent::ExternalAwaitRequested { .. }
-                | WorkflowEvent::ExternalAwaitResolved { .. }
-                | WorkflowEvent::ExternalAwaitFailed { .. } => {
+                ev if Self::is_transparent_external_event(ev) => {
                     self.stash_transparent_external_event(scan_cursor);
                     scan_cursor += 1;
                 }

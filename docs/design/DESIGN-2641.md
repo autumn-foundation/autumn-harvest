@@ -27,11 +27,11 @@ management API, no Harvest UI, and a job loop of its own.
   driver calls it with the plugin state.
 - Each agent activity reads the harness with `ctx.state::<AgentHarness>()`.
   No body reads a Postgres table. Each context call has a SQLite form:
-  `check_llm_budget` passes, `run_tenant` reads `None`, and
+  `check_llm_budget` passes, `run_tenant` reads the run tenant, and
   `record_llm_call` writes a ledger row with the completion.
 - No agent `#[activity]` declares a feature that the SQLite audit refuses.
-- One body differs. The answer check reads the run tenant. The closure
-  path reads the task tenant, because SQLite keeps no run tenant.
+- The answer check reads the run tenant on both backends. SQLite keeps a
+  run tenant, so the closure path reads it as the `#[activity]` body does.
 
 So the `#[activity]` bodies run on the plugin driver, with one tenant
 fix. The gap is the registration and the client calls, not the driver.
@@ -60,8 +60,8 @@ binding of `autumn_harvest_agent::sqlite`. The copies would drift.
 |---|---|
 | A builder outside the plugin needs the `postgres` feature. | `register` is at the crate root with no feature gate. |
 | A steer races a checkpoint and fails the send. | `send` routes the steer by workflow id in one driver command. A run that is not live skips it. |
-| The answer check refuses the tenant of the task. | `ActivityContext::keeps_run_tenant` is `false` on SQLite. The check then reads the task tenant. |
-| Two fleet tenants share one agent memory. | The build refuses `agent` with `sqlite_per_tenant()`. |
+| The answer check refuses the tenant of the task. | SQLite keeps the run tenant, so the check reads it, as on Postgres. |
+| Two fleet tenants share one agent memory. | Each tenant run keys the agent stores in the namespace of its fleet database (issue #2947). |
 | An activity calls the handle and waits for its own driver. | The module docs say to call from app code. |
 | The Postgres call drifts from the neutral one. | `postgres::register` calls `register`. |
 | A steer or an interrupt queues behind the op that it must stop. | `send` signals the running run first, as the `sqlite` module does. |

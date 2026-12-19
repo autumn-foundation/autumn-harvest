@@ -40,6 +40,7 @@ fn child_wf_info() -> WorkflowInfo {
         Box::pin(async { Ok(Value::Null) })
     }
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         name: "child_wf",
         module: "cross_shard_child_context_tests",
         handler: never,

@@ -86,17 +86,52 @@ impl CostDeferral {
     /// A hold that the worker config already sets is replaced, with a
     /// warning, because the plugin call is the later, narrower one.
     pub(crate) fn apply(&self, builder: &mut HarvestBuilder, state: &AppState) {
-        if self.activities.is_empty() {
-            return;
-        }
         let config = builder.worker_config_mut();
-        if config.cost_hold.is_some() {
+        config.cost_hold = self.resolve(config.cost_hold.take(), state);
+    }
+
+    /// The hold that the workers use: this one, or else `configured`, the
+    /// hold of the worker config.
+    ///
+    /// The SQLite build calls it at start, when the app state is ready. The
+    /// Postgres build calls it through [`Self::apply`].
+    pub(crate) fn resolve(
+        &self,
+        configured: Option<CostHold>,
+        state: &AppState,
+    ) -> Option<CostHold> {
+        if self.activities.is_empty() {
+            return configured;
+        }
+        if configured.is_some() {
             tracing::warn!(
                 "WorkerConfig sets a cost hold; HarvestPlugin::cost_deferrable_activities \
                  replaces it"
             );
         }
-        config.cost_hold = Some(self.hold(state));
+        Some(self.hold(state))
+    }
+
+    /// Check the hold that [`Self::resolve`] gives against `activities`, as
+    /// `try_build` does on Postgres.
+    ///
+    /// The SQLite build calls it before the app state exists. So it checks
+    /// the names of this hold, or else those of `configured`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message of the first invalid name, such as a local
+    /// activity.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn check(
+        &self,
+        configured: Option<&CostHold>,
+        activities: &[autumn_harvest::info::ActivityInfo],
+    ) -> Result<(), String> {
+        if self.activities.is_empty() {
+            return configured.map_or(Ok(()), |hold| hold.validate(activities));
+        }
+        CostHold::new(|| false, self.activities.iter().cloned()).validate(activities)
     }
 }
 

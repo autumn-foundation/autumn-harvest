@@ -6,12 +6,10 @@ use autumn_harvest::ExecutionId;
 use jiff::Timestamp;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::{schedule, store};
+use crate::store;
 
 use super::SqliteRuntime;
-use super::admission::{self, SlotGate};
 use super::outcome::{MAX_ITERATIONS, PassReport, RunState};
-use super::start_tx::start_slot;
 use super::support::record_fleet_error;
 
 impl SqliteRuntime {
@@ -285,6 +283,9 @@ impl SqliteRuntime {
         // so a later pass drains the rest. Each fire removes its row, so the
         // loop still ends.
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        progress |= self.auto_resume_expired(now)?;
+        // Each open batch job dispatches one bounded chunk per pass.
+        progress |= self.drive_batch_jobs()?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
@@ -298,7 +299,8 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
-                    | RunState::WaitingMutex(_),
+                    | RunState::WaitingMutex(_)
+                    | RunState::Paused,
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => {
@@ -313,7 +315,17 @@ impl SqliteRuntime {
                 }
             }
         }
+        self.scan_sla_breaches((self.now_fn)().as_microsecond())?;
         Ok((progress, first_error))
+    }
+
+    /// Flag each run past its SLA deadline, after the runs of a pass.
+    ///
+    /// A run that closes late in the pass is then flagged in the same pass.
+    /// A breach is no progress: it changes no run, so it never keeps an idle
+    /// loop going.
+    fn scan_sla_breaches(&self, now_us: i64) -> SqliteResult<()> {
+        crate::sla::enforce_breaches(&self.conn, now_us, self.metrics.as_ref()).map(drop)
     }
 
     /// Like [`poll_once`](Self::poll_once) but with an injected "as-of" time. A
@@ -327,12 +339,15 @@ impl SqliteRuntime {
     /// this pass from driving the rest of the fleet (issue #1530).
     #[doc(hidden)]
     pub async fn poll_once_as_of(&mut self, now: Timestamp) -> SqliteResult<bool> {
+        let now_us = now.as_microsecond();
         // Millisecond precision — see `run_until_blocked_as_of` (issue #1069).
         let now = now.as_millisecond();
         // `_as_of` simulation: `failure_now() == now` (deterministic, sleep-free).
         let failure_now = move || now;
         let mut first_error = None;
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        progress |= self.auto_resume_expired(now)?;
+        progress |= self.drive_batch_jobs()?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
             match self.drive_one_cycle(exec, now, &failure_now).await {
@@ -341,12 +356,14 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
-                    | RunState::WaitingMutex(_),
+                    | RunState::WaitingMutex(_)
+                    | RunState::Paused,
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => record_fleet_error(exec, err, &mut first_error),
             }
         }
+        self.scan_sla_breaches(now_us)?;
         first_error.map_or_else(|| Ok(progress), Err)
     }
 
@@ -397,89 +414,5 @@ impl SqliteRuntime {
             }
         }
         Err(first_error.unwrap_or(SqliteError::Runaway))
-    }
-
-    /// Fire each schedule due at `now` (issue #2031). Returns `true` when a
-    /// fire started a run.
-    ///
-    /// One schedule's error does not stop the others. Its slot stays due.
-    ///
-    /// - An unregistered workflow or a damaged row only logs a warning. It
-    ///   does not fail the pass, so one stale schedule cannot stop the
-    ///   fleet. The slot of an unregistered workflow fires once the app
-    ///   registers it.
-    /// - A quota refusal only logs a warning. The slot stays due, so a later
-    ///   pass tries it again, as a later Postgres tick does.
-    /// - Any other error, such as a failed write, goes to `first_error`, as
-    ///   a run's error does. So the caller sees that a due slot did not fire.
-    fn fire_due_schedules(
-        &mut self,
-        now: i64,
-        first_error: &mut Option<SqliteError>,
-    ) -> SqliteResult<bool> {
-        let mut started = false;
-        for name in schedule::due_names(&self.conn, now)? {
-            match self.fire_schedule(&name, now) {
-                Ok(fired) => started |= fired,
-                Err(err) => {
-                    tracing::warn!(schedule = %name, error = %err, "a due schedule did not fire");
-                    if !matches!(
-                        err,
-                        SqliteError::UnknownWorkflow(_)
-                            | SqliteError::Corrupt(_)
-                            | SqliteError::Json(_)
-                            | SqliteError::QuotaExceeded { .. }
-                    ) {
-                        first_error.get_or_insert(err);
-                    }
-                }
-            }
-        }
-        Ok(started)
-    }
-
-    /// Fire the schedule `name` if it is still due at `now`. Returns `true`
-    /// when the fire started a run.
-    ///
-    /// The overlap check, the start and the move to the next slot share one
-    /// transaction. So a crash cannot start a slot twice or lose it.
-    ///
-    /// Under `skip`, a schedule at its run limit drops the slot. A run past
-    /// its deadline, or with a pending cancel, does not count. Postgres has
-    /// already ended such a run.
-    ///
-    /// The run of a slot has a fixed `workflow_id` and starts under
-    /// `RejectDuplicate`, as on Postgres. A slot that already has its run is
-    /// dispatched, so it becomes `last_run_at`. It starts no second run.
-    fn fire_schedule(&mut self, name: &str, now: i64) -> SqliteResult<bool> {
-        self.check_registered(name)?;
-        let config = self.start_config(name, now)?;
-        let tx = self.conn.transaction()?;
-        let Some(due) = schedule::load_due(&tx, name, now)? else {
-            return Ok(false);
-        };
-        let full = !due.allow_all && schedule::active_runs(&tx, name, now)? >= due.max_active_runs;
-        let admission = self.workflow_policies.get(name).map(|p| &p.admission);
-        let created = if full {
-            tracing::info!(schedule = %name, "a schedule slot is dropped: its run limit is reached");
-            false
-        } else {
-            // The start throttle paces a slot, as on Postgres. A held slot
-            // starts at a later fire.
-            let slot_id = schedule::slot_workflow_id(name, due.slot);
-            match admission::gate_slot(&tx, admission, name, &slot_id, &due.input, now)? {
-                SlotGate::Held => false,
-                SlotGate::Open(bucket) => {
-                    let created = start_slot(&tx, &due, &config, admission, now)?;
-                    if !created && let Some(bucket) = bucket {
-                        admission::give_back_slot(&tx, &bucket, now)?;
-                    }
-                    created
-                }
-            }
-        };
-        schedule::advance(&tx, &due, now, !full)?;
-        tx.commit()?;
-        Ok(created)
     }
 }

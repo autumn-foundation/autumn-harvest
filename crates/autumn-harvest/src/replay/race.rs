@@ -196,15 +196,7 @@ impl HistoryMatcher {
                 // pending race, and ExternalCancel/ExternalAwait triplets are
                 // likewise transparent to signal-or-timer race scans (issue
                 // #492, issue #757). Stash them for their own matchers.
-                WorkflowEvent::ExternalSignalRequested { .. }
-                | WorkflowEvent::ExternalSignalDelivered { .. }
-                | WorkflowEvent::ExternalSignalFailed { .. }
-                | WorkflowEvent::ExternalCancelRequested { .. }
-                | WorkflowEvent::ExternalCancelDelivered { .. }
-                | WorkflowEvent::ExternalCancelFailed { .. }
-                | WorkflowEvent::ExternalAwaitRequested { .. }
-                | WorkflowEvent::ExternalAwaitResolved { .. }
-                | WorkflowEvent::ExternalAwaitFailed { .. } => {
+                ev if Self::is_transparent_external_event(ev) => {
                     self.stash_transparent_external_event(scan_cursor);
                     scan_cursor += 1;
                 }

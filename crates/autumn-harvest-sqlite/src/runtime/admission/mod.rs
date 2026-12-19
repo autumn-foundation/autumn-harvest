@@ -10,6 +10,7 @@
 
 mod admit;
 mod deferred;
+pub(super) mod gate;
 mod quota;
 pub mod status;
 mod throttle;
@@ -30,7 +31,11 @@ use crate::error::{SqliteError, SqliteResult};
 
 use super::outcome::StartOutcome;
 
-pub(in crate::runtime) use admit::{SlotGate, gate_slot, give_back_slot};
+pub(in crate::runtime) use admit::{
+    SlotGate, SlotRun, gate_slot, give_back_slot, is_throttled, slot_is_held,
+};
+pub use gate::producer_contract;
+pub(in crate::runtime) use quota::enforce_history_bytes;
 pub use quota::llm_budget;
 pub use status::{
     ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
@@ -55,6 +60,8 @@ pub(super) struct AdmissionPolicy {
     pub(super) batch: Option<BatchPolicy>,
     /// The start throttle.
     pub(super) throttle: Option<ThrottlePolicy>,
+    /// The team owner of the type. An `owner` admission gate matches it.
+    pub(super) owner: Option<&'static str>,
 }
 
 impl AdmissionPolicy {
@@ -67,6 +74,7 @@ impl AdmissionPolicy {
             debounce: info.debounce,
             batch: info.batch.clone(),
             throttle: info.throttle,
+            owner: info.owner,
         }
     }
 
@@ -98,6 +106,11 @@ impl AdmissionPolicy {
     /// Whether a debounce of the type applies to `input`.
     pub(super) fn resolves_debounce(&self, input: &Value) -> bool {
         self.debounce_key(input).is_some()
+    }
+
+    /// Whether a start throttle of the type applies to `input`.
+    pub(super) fn resolves_throttle(&self, input: &Value) -> bool {
+        self.throttle_key(input).is_some()
     }
 
     /// The debounce key of `input`, if the type debounces it.
@@ -228,14 +241,7 @@ pub(super) fn admit_run(
     if keys.concurrency.is_none() && keys.quota.is_none() {
         return Ok(());
     }
-    conn.prepare_cached(
-        "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3 WHERE exec_id = ?1",
-    )?
-    .execute(params![
-        exec.to_string(),
-        keys.concurrency.as_deref(),
-        keys.quota.as_deref()
-    ])?;
+    record_keys(conn, exec, keys)?;
     if let (Some(limit), Some(key)) = (policy.concurrency, &keys.concurrency)
         && supersede
         && limit.on_conflict.is_cancel_running()
@@ -247,6 +253,26 @@ pub(super) fn admit_run(
     {
         quota::enforce(conn, exec, workflow_name, key, quota)?;
     }
+    Ok(())
+}
+
+/// Store `keys` on the run `exec`, with no admission check.
+///
+/// A cross-type continue-as-new uses it. Its successor counts toward the
+/// keys of its type, but it is exempt from the quota, as on Postgres.
+pub(super) fn record_keys(
+    conn: &Connection,
+    exec: ExecutionId,
+    keys: &RunKeys,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3 WHERE exec_id = ?1",
+    )?
+    .execute(params![
+        exec.to_string(),
+        keys.concurrency.as_deref(),
+        keys.quota.as_deref()
+    ])?;
     Ok(())
 }
 
@@ -275,19 +301,22 @@ pub fn admit_child(
     admit_run(conn, exec, workflow_name, policy, &keys, false)
 }
 
-/// The open runs of a key, oldest first. A run with a pending cancel is no
-/// longer counted: its next drive ends it.
+/// The open runs of a key, oldest first, with their states. A run with a
+/// pending cancel is no longer counted: its next drive ends it. A `PAUSED`
+/// run counts, as on Postgres.
 const OPEN_RUNS_OF_KEY_SQL: &str = "\
-SELECT exec_id FROM harvest_executions \
+SELECT exec_id, state FROM harvest_executions \
  WHERE workflow_name = ?1 AND concurrency_key = ?2 AND exec_id <> ?3 \
-   AND state = 'RUNNING' AND cancel_reason IS NULL \
+   AND state IN ('RUNNING', 'PAUSED') AND cancel_reason IS NULL \
  ORDER BY started_at, rowid";
 
 /// Ask the oldest open runs of `key` to cancel, so that the new run `exec`
 /// and at most `limit - 1` others stay open.
 ///
 /// The cancel is cooperative. The next drive of each run ends it with
-/// [`SUPERSEDE_CANCEL_REASON`](concurrency::SUPERSEDE_CANCEL_REASON). One
+/// [`SUPERSEDE_CANCEL_REASON`](concurrency::SUPERSEDE_CANCEL_REASON). A
+/// paused run runs no cycle, so it ends `CANCELLED` at once instead, as a
+/// Postgres cancel of a paused run does. One
 /// start sheds at most
 /// [`SUPERSEDE_SCAN_LIMIT`](concurrency::SUPERSEDE_SCAN_LIMIT) runs.
 fn supersede_oldest(
@@ -297,16 +326,25 @@ fn supersede_oldest(
     key: &str,
     limit: u32,
 ) -> SqliteResult<()> {
-    let others: Vec<String> = conn
+    let others: Vec<(String, String)> = conn
         .prepare_cached(OPEN_RUNS_OF_KEY_SQL)?
         .query_map(params![workflow_name, key, exec.to_string()], |row| {
-            row.get(0)
+            Ok((row.get(0)?, row.get(1)?))
         })?
         .collect::<Result<_, _>>()?;
     let plan = concurrency::supersede_plan(others.len(), 0, limit);
-    for id in others.iter().take(plan.shed) {
+    for (id, state) in others.iter().take(plan.shed) {
         let id: ExecutionId = id.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
-        crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;
+        if state == crate::pause::PAUSED_STATE {
+            crate::composition::cancel_execution(
+                conn,
+                id,
+                concurrency::SUPERSEDE_CANCEL_REASON,
+                jiff::Timestamp::now().as_millisecond(),
+            )?;
+        } else {
+            crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;
+        }
     }
     Ok(())
 }

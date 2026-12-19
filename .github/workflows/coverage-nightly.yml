@@ -68,6 +68,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The sandbox lib test `a_pivot_runs_cargo_through_the_rustup_proxies`
+      # runs `cargo clippy` on the toolchain of `RUSTUP_TOOLCHAIN`. So this
+      # job installs clippy for the pinned nightly too.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -120,7 +123,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-          components: llvm-tools-preview, clippy
+          components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: coverage-db

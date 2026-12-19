@@ -69,18 +69,6 @@ pub(super) async fn create_token_handler(
             .into_response();
     }
 
-    if body.tenant.is_some() && !api_state.stores_run_tenants() {
-        // The binding layer would refuse every call of this token, so refuse the mint.
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "a tenant-bound token needs a tenant on each run; this backend keeps \
-                          none (autumn-harvest#2466)"
-            })),
-        )
-            .into_response();
-    }
-
     let Some(store) = api_state.auth_store() else {
         return no_auth_store().into_response();
     };

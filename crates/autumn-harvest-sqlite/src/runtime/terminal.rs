@@ -14,7 +14,6 @@ use crate::history_cap::CapCheck;
 use crate::{composition, queue, session, store, update, worker, workflow_log};
 
 use super::commands::apply_timer_command;
-use super::features::command_name;
 use super::outcome::UPDATE_TIMEOUT;
 use super::run_rows::RetryPlan;
 
@@ -126,11 +125,11 @@ pub(super) struct TerminalDrain<'a> {
 /// `WorkflowReplayer` re-mint a different value on replay (`SideEffectDrift`),
 /// violating the crate's cross-backend guarantee.
 ///
-/// `SetCurrentDetails` is a benign no-op here (as in [`apply_commands`]). Any
-/// OTHER command in a terminal drain is out of the supported subset. It is
-/// rejected LOUDLY with [`SqliteError::Unsupported`], never silently dropped.
-/// The `?` drops the caller's uncommitted terminal transaction, rolling back
-/// every side effect persisted so far this cycle.
+/// `SetCurrentDetails` is a benign no-op here (as in [`apply_commands`]). Each
+/// command has its own arm, with no wildcard, so a new command does not
+/// compile until it has a terminal policy. An error drops the uncommitted
+/// terminal transaction of the caller. That rolls back each side effect of
+/// this cycle.
 pub(super) fn persist_terminal_pending_commands<'c>(
     conn: &Connection,
     drain: &TerminalDrain<'_>,
@@ -169,22 +168,8 @@ pub(super) fn persist_terminal_pending_commands<'c>(
             // A failing cycle that dropped a fresh child dispatch records it as
             // abandoned (issue #952). A completing cycle, or a re-park of a
             // started child, records nothing.
-            WorkflowCommand::StartChildWorkflow {
-                child_id,
-                workflow_name,
-                input,
-                ..
-            } => {
-                if drain.cycle == TerminalCycle::Failing {
-                    composition::record_abandoned_child(
-                        conn,
-                        exec,
-                        drain.history,
-                        *child_id,
-                        workflow_name,
-                        input,
-                    )?;
-                }
+            cmd @ WorkflowCommand::StartChildWorkflow { .. } => {
+                record_abandoned_child(conn, drain, exec, cmd)?;
             }
             WorkflowCommand::RecordMarker { name, details } => {
                 store::append_event(
@@ -260,22 +245,114 @@ pub(super) fn persist_terminal_pending_commands<'c>(
             // An external activity that the last cycle does not await records
             // nothing, as Postgres. A recorded handoff of the run becomes
             // `CANCELLED` when the terminal setter runs.
-            | WorkflowCommand::ScheduleExternalActivity { .. } => {}
+            | WorkflowCommand::ScheduleExternalActivity { .. }
+            // A timer or a signal wait that the last cycle does not await
+            // records nothing, as on Postgres. The run ends, so no row is made.
+            | WorkflowCommand::StartTimer { .. }
+            | WorkflowCommand::WaitForSignal { .. }
+            // The outcome commands are the terminal itself. The caller writes it.
+            | WorkflowCommand::Complete { .. }
+            | WorkflowCommand::Fail { .. }
+            | WorkflowCommand::ContinueAsNew { .. } => {}
             // Issue #2029: a fresh arm records `TimerStarted`, and a cancel
             // records `TimerCancelled`. An await arm needs no row, because the
             // run ends. This is the Postgres terminal policy.
             cmd @ (WorkflowCommand::ArmTimer { .. } | WorkflowCommand::CancelTimer { .. }) => {
                 apply_timer_command(conn, exec, cmd, None)?;
             }
-            // Any OTHER out-of-subset command in a terminal drain is rejected BY
-            // NAME via `command_name`. No current variant is an opaque `"Unknown"`
-            // (issue #1069).
-            other => return Err(SqliteError::Unsupported(command_name(other).to_string())),
+            // A failing cycle records a fresh activity dispatch that it
+            // dropped as abandoned, as on Postgres. A completing cycle records
+            // nothing.
+            cmd @ WorkflowCommand::ScheduleActivity { .. } => {
+                record_abandoned_activity(conn, drain, exec, cmd)?;
+            }
         }
     }
     // The terminal cycle's lines share the terminal transaction (issue #2468).
     workflow_log::append_commands(conn, exec, pending, drain.log_policy);
     Ok(())
+}
+
+/// Record a child dispatch that a failing cycle dropped. A completing cycle
+/// records nothing.
+fn record_abandoned_child(
+    conn: &Connection,
+    drain: &TerminalDrain<'_>,
+    exec: ExecutionId,
+    cmd: &WorkflowCommand,
+) -> SqliteResult<()> {
+    let WorkflowCommand::StartChildWorkflow {
+        child_id,
+        workflow_name,
+        input,
+        ..
+    } = cmd
+    else {
+        return Ok(());
+    };
+    if drain.cycle != TerminalCycle::Failing {
+        return Ok(());
+    }
+    composition::record_abandoned_child(conn, exec, drain.history, *child_id, workflow_name, input)
+}
+
+/// Record an activity dispatch that a failing cycle dropped.
+///
+/// The run gets `ActivityScheduled`, then a non-retryable `ActivityFailed`
+/// with the core abandoned-dispatch reason. No task row is made, so the
+/// activity never runs. The call skips a completing cycle, and an activity
+/// that history records. These are the Postgres events.
+fn record_abandoned_activity(
+    conn: &Connection,
+    drain: &TerminalDrain<'_>,
+    exec: ExecutionId,
+    cmd: &WorkflowCommand,
+) -> SqliteResult<()> {
+    let WorkflowCommand::ScheduleActivity {
+        activity_id,
+        name,
+        input,
+        queue,
+        ..
+    } = cmd
+    else {
+        return Ok(());
+    };
+    let activity_id = *activity_id;
+    if drain.cycle != TerminalCycle::Failing {
+        return Ok(());
+    }
+    let recorded = drain.history.iter().any(|event| {
+        matches!(
+            event,
+            WorkflowEvent::ActivityScheduled { activity_id: id, .. } if *id == activity_id
+        )
+    });
+    if recorded {
+        return Ok(());
+    }
+    store::append_event(
+        conn,
+        exec,
+        &WorkflowEvent::ActivityScheduled {
+            activity_id,
+            name: name.clone(),
+            input: input.clone(),
+            queue: queue.clone(),
+        },
+    )?;
+    store::append_event(
+        conn,
+        exec,
+        &WorkflowEvent::ActivityFailed {
+            activity_id,
+            error: autumn_harvest::event::ABANDONED_DISPATCH_REASON.to_owned(),
+            attempt: 1,
+            error_type: "Error".to_owned(),
+            non_retryable: true,
+            details: None,
+        },
+    )
 }
 
 /// Resolve a [`WorkflowCommand::CancelRaceLosers`] bookkeeping command (issue
@@ -319,7 +396,10 @@ pub(super) fn apply_cancel_race_losers(
     // never started has no row, and Postgres skips it too. A scope cancel
     // gives its own reason (issue #1984).
     for child in children {
-        if composition::state_of(conn, *child)?.as_deref() == Some("RUNNING") {
+        if composition::state_of(conn, *child)?
+            .as_deref()
+            .is_some_and(crate::pause::is_live)
+        {
             composition::cancel_execution(conn, *child, reason.message(), now)?;
             changed = true;
         }
@@ -330,7 +410,7 @@ pub(super) fn apply_cancel_race_losers(
         }
     }
     for activity_id in activities {
-        if queue::cancel_activity_task(conn, exec, *activity_id)? {
+        if queue::cancel_activity_task(conn, exec, *activity_id, reason.message())? {
             store::append_event(
                 conn,
                 exec,

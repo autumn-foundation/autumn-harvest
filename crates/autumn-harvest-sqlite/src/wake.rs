@@ -6,15 +6,26 @@
 //! The value is the earliest time at which a drive has due work:
 //!
 //! - an unfired timer of a running run, an external task deadline included;
-//! - the slot of an unpaused schedule, while the scheduler is on;
+//! - the jittered slot of an unpaused schedule, while the scheduler is on.
+//!   An auto-paused or exhausted schedule has no slot;
 //! - the retry backoff or rate limit wait of a pending activity task of a
 //!   running run;
 //! - the start or close deadline of a parked activity task;
+//! - the close deadline of an activity task that an operator hold covers;
 //! - the deadline of a running run;
+//! - the SLA deadline of a running run that has not breached. A run breaches
+//!   strictly after its deadline, so it is due one millisecond later;
+//! - the end of the pause ceiling of a paused run;
 //! - the backoff of a running run (`start_at` and `local_retry_at`);
 //! - the fire of a held debounce or batch start;
 //! - the first token of a start throttle bucket with a held start, and the
-//!   expiry of a held start.
+//!   expiry of a held start;
+//! - an open batch job. Each drive dispatches a chunk of it, so the job is
+//!   due again at once. Its wake is its last write, and never before the
+//!   bound of the read;
+//! - the recheck of a cost hold, while its signal is high and a task of a
+//!   held type is ready. The runtime adds it with [`has_ready_task_of`],
+//!   because the hold lives in memory.
 //!
 //! A backoff gates a drive only until it ends. A drive does not clear it.
 //! So a backoff that ended before the last drive started is no deadline.
@@ -47,9 +58,20 @@ use crate::error::SqliteResult;
 /// only its start or close deadline counts. A parked task with neither is
 /// no deadline. `MIN` with a `NULL` argument is `NULL`, so each argument
 /// falls back to the other one.
-const NEXT_WAKE_AT_SQL: &str = "\
+///
+/// A ready task of a type that a cost hold holds now waits for the signal
+/// to fall. `?6` names those types. Only its deadlines count here, as for a
+/// parked task. The runtime adds the recheck of the hold.
+///
+/// A held task waits for a resume, not for a time. Its start budget does not
+/// apply while it is held. So only its close deadline counts, and a held
+/// task with none is no deadline. Its due time is in the past, so a read
+/// that counted it would wake a host again at once, with no work to do.
+const NEXT_WAKE_AT_SQL: &str = concat!(
+    "\
 WITH running AS MATERIALIZED (
-    SELECT exec_id, deadline_at, start_at, local_retry_at FROM harvest_executions
+    SELECT exec_id, deadline_at, start_at, local_retry_at, sla_deadline_at, sla_breached
+      FROM harvest_executions
      WHERE cast(state as blob) = cast('RUNNING' as blob)
 )
 SELECT MIN(at) FROM (
@@ -57,7 +79,12 @@ SELECT MIN(at) FROM (
       FROM running r CROSS JOIN harvest_timers t ON t.exec_id = r.exec_id
      WHERE t.fired = 0
     UNION ALL
-    SELECT CASE WHEN k.parked = 0 THEN k.run_at
+    SELECT CASE WHEN ",
+    crate::dispatch_pause::held_task_sql!("k"),
+    " THEN k.schedule_to_close_at
+                WHEN k.parked = 0
+                 AND NOT (k.run_at <= ?4 AND k.name IN (SELECT value FROM json_each(?6)))
+                THEN k.run_at
                 ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
                          COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
@@ -65,11 +92,17 @@ SELECT MIN(at) FROM (
     UNION ALL
     SELECT deadline_at FROM running
     UNION ALL
+    SELECT MIN(sla_deadline_at, 9223372036854775806) + 1 FROM running WHERE sla_breached = 0
+    UNION ALL
     SELECT start_at FROM running WHERE start_at > ?1
     UNION ALL
     SELECT local_retry_at FROM running WHERE local_retry_at > ?1
     UNION ALL
-    SELECT next_run_at FROM harvest_schedules WHERE ?2 AND paused = 0
+    SELECT (paused_at + 999) / 1000 + ?5 FROM harvest_executions
+     WHERE cast(state as blob) = cast('PAUSED' as blob) AND ?5 IS NOT NULL
+    UNION ALL
+    SELECT COALESCE(due_at, next_run_at) FROM harvest_schedules
+     WHERE ?2 AND paused = 0 AND auto_paused_at IS NULL AND exhausted_at IS NULL
     UNION ALL
     SELECT effective_fire_at FROM harvest_debounce
     UNION ALL
@@ -90,31 +123,97 @@ SELECT MIN(at) FROM (
     SELECT b.override_expires_at FROM harvest_start_throttle_buckets b
      WHERE b.override_expires_at > ?4
        AND EXISTS (SELECT 1 FROM harvest_start_throttle s WHERE s.bucket_key = b.bucket_key)
-) WHERE at > ?3";
+    UNION ALL
+    SELECT MAX(MAX(updated_at) / 1000, ?3 + 1) FROM harvest_batch_jobs
+     WHERE status IN ('Pending', 'Running')
+) WHERE at > ?3"
+);
+
+/// The inputs of one [`next_wake_after`] read.
+#[derive(Debug, Clone, Copy)]
+pub struct Wake<'a> {
+    /// The start of the last drive, in epoch milliseconds. That drive
+    /// started each run whose backoff ended before it. So a backoff counts
+    /// only after `consumed`.
+    pub consumed: i64,
+    /// `false` while the scheduler is off. A slot then fires nothing, so it
+    /// is no deadline.
+    pub schedules: bool,
+    /// Only a deadline after this time counts. Pass `i64::MIN` for every
+    /// deadline.
+    pub after: i64,
+    /// The time of the read. It picks the throttle rates in effect.
+    pub now: i64,
+    /// The pause ceiling in milliseconds. A paused run resumes at
+    /// `paused_at` plus the ceiling. `None` means that no pause ends.
+    pub pause_ceiling_ms: Option<i64>,
+    /// The activity types that a cost hold holds now. Empty when no hold
+    /// is set, or when its signal is low.
+    pub cost_held: &'a [String],
+}
 
 /// The earliest time, in epoch milliseconds, at which a drive has due work
-/// after `after`. `None` when no source has such a deadline.
+/// after `wake.after`. `None` when no source has such a deadline.
 ///
-/// `consumed` is the start of the last drive. That drive started each run
-/// whose backoff ended before it. So a backoff counts only after
-/// `consumed`. `schedules` is `false` while the scheduler is off. A slot
-/// then fires nothing, so it is no deadline. Pass `i64::MIN` as `after` for
-/// every deadline. `now` picks the throttle rates in effect.
+/// The pause ceiling ends in whole milliseconds, rounded up from the stored
+/// microseconds. So the wake is never early.
 ///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
 /// fails.
-pub fn next_wake_after(
-    conn: &Connection,
-    consumed: i64,
-    schedules: bool,
-    after: i64,
-    now: i64,
-) -> SqliteResult<Option<i64>> {
+pub fn next_wake_after(conn: &Connection, wake: &Wake<'_>) -> SqliteResult<Option<i64>> {
     let mut stmt = conn.prepare_cached(NEXT_WAKE_AT_SQL)?;
-    Ok(stmt.query_row(params![consumed, schedules, after, now], |row| row.get(0))?)
+    Ok(stmt.query_row(
+        params![
+            wake.consumed,
+            wake.schedules,
+            wake.after,
+            wake.now,
+            wake.pause_ceiling_ms,
+            names_json(wake.cost_held)
+        ],
+        |row| row.get(0),
+    )?)
 }
+
+/// `names` as a JSON array, for `json_each`.
+fn names_json(names: &[String]) -> String {
+    serde_json::to_string(names).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// Whether a running run has a ready task of one of `names` at `now`.
+///
+/// A ready task is `PENDING`, due, not parked and not held by an operator.
+/// A cost hold skips such a task, so the host must come back for it. A task
+/// that is due later has its own wake in [`next_wake_after`].
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
+/// fails.
+pub fn has_ready_task_of(conn: &Connection, names: &[String], now: i64) -> SqliteResult<bool> {
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached(HAS_READY_TASK_OF_SQL)?;
+    Ok(stmt.query_row(params![names_json(names), now], |row| row.get(0))?)
+}
+
+/// The read of [`has_ready_task_of`]. It reads the running runs through the
+/// state index, then their `PENDING` tasks by key, as the wake read does.
+const HAS_READY_TASK_OF_SQL: &str = concat!(
+    "\
+SELECT EXISTS (
+    SELECT 1
+      FROM harvest_executions r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
+     WHERE cast(r.state as blob) = cast('RUNNING' as blob)
+       AND k.state = 'PENDING' AND k.parked = 0 AND k.run_at <= ?2
+       AND k.name IN (SELECT value FROM json_each(?1))
+       AND NOT ",
+    crate::dispatch_pause::held_task_sql!("k"),
+    ")"
+);
 
 #[cfg(test)]
 mod tests {
@@ -129,9 +228,10 @@ mod tests {
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_WAKE_AT_SQL}"))
             .unwrap()
-            .query_map(params![0_i64, true, 0_i64, 0_i64], |row| {
-                row.get::<_, String>(3)
-            })
+            .query_map(
+                params![0_i64, true, 0_i64, 0_i64, 60_000_i64, "[]"],
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -158,5 +258,31 @@ mod tests {
                 "{alias}: {plan:#?}"
             );
         }
+    }
+
+    /// The held task read finds the running runs through the state index,
+    /// then their `PENDING` tasks by key.
+    #[test]
+    fn the_held_task_read_finds_tasks_by_run() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {HAS_READY_TASK_OF_SQL}"))
+            .unwrap()
+            .query_map(params![r#"["a"]"#, 0_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH r USING INDEX idx_harvest_executions_state")),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH k ")
+                    && step.ends_with("(exec_id=? AND state=?)")),
+            "{plan:#?}"
+        );
     }
 }

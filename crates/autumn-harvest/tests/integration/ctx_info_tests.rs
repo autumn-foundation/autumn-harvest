@@ -67,6 +67,7 @@ fn ctx_info_registry() -> Arc<HandlerRegistry> {
     Arc::new(HandlerRegistry::new(
         vec![
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,
@@ -92,6 +93,7 @@ fn ctx_info_registry() -> Arc<HandlerRegistry> {
                 retry_policy: None,
             },
             WorkflowInfo {
+                mcp_hints: autumn_harvest::McpHints::DEFAULT,
                 quota: None,
                 declared_activities: None,
                 declared_children: None,

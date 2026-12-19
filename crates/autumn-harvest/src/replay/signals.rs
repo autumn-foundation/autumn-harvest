@@ -406,15 +406,7 @@ impl HistoryMatcher {
             // tokio::join!(wait_for_signal, signal_external).
             // ExternalCancel/ExternalAwait triplets are likewise transparent
             // here (issue #492, issue #757). Stash them for their own matchers.
-            WorkflowEvent::ExternalSignalRequested { .. }
-            | WorkflowEvent::ExternalSignalDelivered { .. }
-            | WorkflowEvent::ExternalSignalFailed { .. }
-            | WorkflowEvent::ExternalCancelRequested { .. }
-            | WorkflowEvent::ExternalCancelDelivered { .. }
-            | WorkflowEvent::ExternalCancelFailed { .. }
-            | WorkflowEvent::ExternalAwaitRequested { .. }
-            | WorkflowEvent::ExternalAwaitResolved { .. }
-            | WorkflowEvent::ExternalAwaitFailed { .. } => {
+            ev if Self::is_transparent_external_event(ev) => {
                 self.stash_transparent_external_event(at);
                 None
             }

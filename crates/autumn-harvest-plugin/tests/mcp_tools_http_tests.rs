@@ -16,6 +16,7 @@
 
 use autumn_harvest::prelude::*;
 use autumn_harvest_plugin::HarvestApiState;
+use autumn_harvest_plugin::mcp_tasks::REVERSIBILITY_META;
 use autumn_harvest_plugin::mcp_tools::{
     build_mcp_tool_routes, collect_descriptors, record_schemas,
 };
@@ -25,6 +26,37 @@ use serde_json::{Value, json};
 #[workflow(mcp, description = "Processes an order end to end")]
 async fn order_flow(_ctx: &WorkflowContext, _order_id: String) -> Result<String, String> {
     Ok("done".into())
+}
+
+/// Declares a class only (issue #3066).
+#[workflow(mcp, reversibility = "residue")]
+async fn classed_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(mcp, additive_only)]
+async fn additive_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(mcp, idempotent)]
+async fn idempotent_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(mcp, idempotent, reversibility = "clean", additive_only)]
+async fn declared_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[workflow(
+    mcp,
+    reversibility = "irreversible",
+    additive_only = false,
+    idempotent = false
+)]
+async fn explicit_flow(_ctx: &WorkflowContext, _id: String) -> Result<(), String> {
+    Ok(())
 }
 
 #[workflow]
@@ -260,6 +292,72 @@ async fn annotations_mark_mutating_tools_not_read_only() {
             json!(false),
             "{effectful} is effectful and must not be read-only"
         );
+    }
+}
+
+/// A client with the hint workflows of issue #3066 beside `order_flow`.
+fn build_hinted_client() -> TestClient {
+    let workflows = vec![
+        __autumn_workflow_info_order_flow().with_input_schema_fn(order_input_schema),
+        __autumn_workflow_info_classed_flow(),
+        __autumn_workflow_info_additive_flow(),
+        __autumn_workflow_info_idempotent_flow(),
+        __autumn_workflow_info_declared_flow(),
+        __autumn_workflow_info_explicit_flow(),
+    ];
+    let descriptors = collect_descriptors(&workflows, &[], &[]);
+    record_schemas(&descriptors);
+    let routes = build_mcp_tool_routes(
+        "/api/harvest/mcp",
+        &descriptors,
+        &open_mutations_state(),
+        None,
+        false,
+    );
+    TestApp::new().routes(routes).mount_mcp("/mcp").build()
+}
+
+/// The workflow-tool route emits no export hint (issue #3066, option C of
+/// #3053).
+///
+/// autumn-web 0.12.0 builds the annotations of this route, and its route API
+/// carries no hint field. So each `start_{wf}` carries `readOnlyHint: false`
+/// and no `destructiveHint`, `idempotentHint` or class key, under every
+/// declaration. MCP reads a missing `destructiveHint` as true and a missing
+/// `idempotentHint` as false, so the gap fails safe. The check is per key.
+/// A dependency bump that emits a hint turns it red, and the Tasks route
+/// assertions must then cover this route too.
+#[tokio::test]
+async fn a_workflow_tool_with_no_class_is_destructive() {
+    let client = build_hinted_client();
+    let tools = tools(&client).await;
+    let starts = [
+        "start_order_flow",
+        "start_classed_flow",
+        "start_additive_flow",
+        "start_idempotent_flow",
+        "start_declared_flow",
+        "start_explicit_flow",
+    ];
+    for name in starts {
+        let start = tool(&tools, name);
+        let annotations = start["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} has no annotations object: {start}"));
+        assert_eq!(
+            annotations.get("readOnlyHint"),
+            Some(&json!(false)),
+            "{start}"
+        );
+        assert!(!annotations.contains_key("destructiveHint"), "{start}");
+        assert!(!annotations.contains_key("idempotentHint"), "{start}");
+        assert!(!annotations.contains_key(REVERSIBILITY_META), "{start}");
+    }
+    for listed in &tools {
+        let class = listed
+            .get("_meta")
+            .and_then(|meta| meta.get(REVERSIBILITY_META));
+        assert!(class.is_none(), "no tool carries the class key: {listed}");
     }
 }
 

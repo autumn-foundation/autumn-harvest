@@ -22,6 +22,9 @@ const FIRE_BATCH_SIZE: i64 = autumn_harvest::throttle::THROTTLE_FIRE_BATCH_SIZE;
 
 /// Create the bucket of `bucket` with a full balance, or take the declared
 /// rate and burst of `policy` for a bucket that exists.
+///
+/// A bucket with a permanent operator baseline keeps its rate and burst.
+/// Each call stamps `last_registered_at`.
 pub(super) fn ensure_bucket(
     conn: &Connection,
     bucket: &str,
@@ -30,10 +33,14 @@ pub(super) fn ensure_bucket(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_start_throttle_buckets \
-           (bucket_key, tokens, refill_rate, burst, last_refilled_at) \
-         VALUES (?1, ?3, ?2, ?3, ?4) \
+           (bucket_key, tokens, refill_rate, burst, last_refilled_at, created_at, updated_at, \
+            last_registered_at) \
+         VALUES (?1, ?3, ?2, ?3, ?4, ?4, ?4, ?4) \
          ON CONFLICT (bucket_key) DO UPDATE SET \
-           refill_rate = excluded.refill_rate, burst = excluded.burst",
+           refill_rate = CASE WHEN baseline_set_at IS NULL THEN excluded.refill_rate \
+                              ELSE refill_rate END, \
+           burst = CASE WHEN baseline_set_at IS NULL THEN excluded.burst ELSE burst END, \
+           last_registered_at = excluded.last_registered_at",
     )?
     .execute(params![bucket, policy.refill_per_sec, policy.burst, now])?;
     Ok(())
@@ -142,10 +149,11 @@ pub fn set_override(
     let tokens = tokens.map_or(cap, |tokens| tokens.min(cap));
     conn.prepare_cached(
         "INSERT INTO harvest_start_throttle_buckets (bucket_key, tokens, refill_rate, burst, \
-           last_refilled_at, override_refill_rate, override_burst, override_expires_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+           last_refilled_at, override_refill_rate, override_burst, override_expires_at, \
+           created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?5, ?5) \
          ON CONFLICT (bucket_key) DO UPDATE SET tokens = excluded.tokens, \
-           last_refilled_at = excluded.last_refilled_at, \
+           last_refilled_at = excluded.last_refilled_at, updated_at = excluded.updated_at, \
            override_refill_rate = excluded.override_refill_rate, \
            override_burst = excluded.override_burst, \
            override_expires_at = excluded.override_expires_at",
@@ -178,8 +186,8 @@ pub fn clear_override(
     };
     conn.prepare_cached(
         "UPDATE harvest_start_throttle_buckets SET tokens = MIN(burst, ?2), \
-           last_refilled_at = ?3, override_refill_rate = NULL, override_burst = NULL, \
-           override_expires_at = NULL \
+           last_refilled_at = ?3, updated_at = ?3, override_refill_rate = NULL, \
+           override_burst = NULL, override_expires_at = NULL \
          WHERE bucket_key = ?1",
     )?
     .execute(params![bucket, tokens, now])?;

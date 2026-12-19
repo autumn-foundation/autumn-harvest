@@ -71,6 +71,21 @@ pub(super) fn history_cap_preempts_continue_as_new(policy: WorkflowHistoryPolicy
 }
 
 impl HarvestBuilder {
+    /// The audit webhook URL, when the write ledger sink posts to it too
+    /// (issue #3074).
+    ///
+    /// Two streams on one URL would reach one receiver that dedupes on the
+    /// seq. The ledger seq and the audit seq each start at 1, so a receiver
+    /// that ignores the stream header would drop records of one stream.
+    fn ledger_sink_shares_the_audit_webhook(&self) -> Option<&str> {
+        let audit = self.audit_export_config.webhook_url.as_deref()?;
+        let ledger = self
+            .write_ledger
+            .as_deref()
+            .and_then(crate::write_ledger::WriteLedgerConfig::export)?;
+        (ledger.sink().endpoint() == Some(audit)).then_some(audit)
+    }
+
     /// Finalize the builder into a reusable harvest registration set.
     ///
     /// # Panics
@@ -194,6 +209,11 @@ impl HarvestBuilder {
                 min: crate::audit_chain::MIN_CHAIN_KEY_BYTES,
             });
         }
+        if let Some(url) = self.ledger_sink_shares_the_audit_webhook() {
+            return Err(HarvestBuilderError::LedgerSinkSharesAuditWebhook {
+                url: crate::audit_export::redact_webhook_url(url),
+            });
+        }
 
         warn_if_history_cap_preempts_continue_as_new(self.history_policy);
 
@@ -220,6 +240,8 @@ impl HarvestBuilder {
             self.worker_config.default_activity_start_to_close,
         );
 
+        let usage_window_ceiling = self.resolved_usage_window_ceiling();
+        let usage_max_groups = self.resolved_usage_max_groups();
         let mut worker_config = self.worker_config;
         let max_workflow_start_delay = self
             .max_workflow_start_delay
@@ -230,13 +252,6 @@ impl HarvestBuilder {
             .unknown_target_grace_window
             .unwrap_or(worker_config.unknown_target_grace_window);
         worker_config.unknown_target_grace_window = unknown_target_grace_window;
-
-        let usage_window_ceiling = self
-            .usage_window_ceiling
-            .unwrap_or_else(crate::usage::default_usage_window_ceiling);
-        let usage_max_groups = self
-            .usage_max_groups
-            .unwrap_or_else(crate::usage::default_usage_max_groups);
 
         let telemetry_arc = Arc::new(self.telemetry.unwrap_or_default());
         let payload_offloader = self.payload_store.clone().map(|store| {
@@ -285,6 +300,7 @@ impl HarvestBuilder {
             usage_max_groups,
             completion_callback_config: self.completion_callback_config,
             audit_export_config: self.audit_export_config,
+            write_ledger: self.write_ledger,
             start_idempotency_window: self
                 .start_idempotency_window
                 .unwrap_or(crate::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW),

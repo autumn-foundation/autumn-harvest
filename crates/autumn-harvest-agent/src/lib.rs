@@ -36,6 +36,11 @@
 //! that a generic ingress refuses (issue #2972). Only the answer route of
 //! an [`AnswerKind`] delivers an agent answer.
 //!
+//! The [`mcp_import`] module holds the operator manifest of imported MCP
+//! tools (issue #3054). Only an entry of it lowers the class of an
+//! imported tool. A server hint never does. Its client lists and calls the
+//! tools of one server (issue #3055).
+//!
 //! The [`sampling`] module holds the operator sampling policy of each kind
 //! (issue #2439). [`sampling::agent_draws`] reads it once, then runs the
 //! draws of a strategy. [`sampling::agent_sample`] also scores the draws
@@ -122,6 +127,7 @@ pub mod harness;
 pub mod heartbeat;
 pub mod live;
 pub mod loop_guard;
+pub mod mcp_import;
 pub mod memory;
 pub mod mesh;
 pub mod mesh_control;
@@ -146,6 +152,7 @@ pub mod score;
 pub mod skill;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+pub mod store_scope;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod stores;
 pub mod swarm;
@@ -266,6 +273,7 @@ pub use score::{
     agent_sample_score_info, agent_score, agent_score_info, select,
 };
 pub use skill::{LOAD_SKILL_TOOL, SkillText};
+pub use store_scope::StoreScope;
 #[cfg(feature = "postgres")]
 pub use stores::{PostgresEpisodeStore, PostgresMemoryStore, PostgresTranscriptStore};
 #[cfg(feature = "sqlite")]

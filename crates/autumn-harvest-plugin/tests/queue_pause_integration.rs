@@ -62,6 +62,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 /// Actor identity sent as `x-harvest-actor` — the header the default
@@ -295,6 +298,7 @@ async fn pause_list_resume_round_trip_with_audit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "pause body: {body}");
+    wire_contract::queue_pause_shape(&body);
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["newly_paused"], true);
     assert_eq!(body["reason"], "SMTP provider outage");
@@ -311,6 +315,7 @@ async fn pause_list_resume_round_trip_with_audit() {
     // ── list (AC7) ───────────────────────────────────────────────────────
     let (status, body) = get_json(&app, "/admin/queues/paused").await;
     assert_eq!(status, StatusCode::OK, "list body: {body}");
+    wire_contract::paused_queues_shape(&body);
     let queues = body["paused_queues"].as_array().expect("queues array");
     assert_eq!(queues.len(), 1, "exactly one paused queue: {body}");
     let q = &queues[0];
@@ -341,6 +346,7 @@ async fn pause_list_resume_round_trip_with_audit() {
     // ── resume ───────────────────────────────────────────────────────────
     let (status, body) = post_json(&app, "/admin/queues/email-workers/resume", json!({})).await;
     assert_eq!(status, StatusCode::OK, "resume body: {body}");
+    wire_contract::queue_resume_shape(&body);
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["newly_resumed"], true);
     assert_eq!(

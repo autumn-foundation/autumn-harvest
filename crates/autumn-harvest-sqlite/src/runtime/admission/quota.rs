@@ -9,18 +9,22 @@ use crate::error::{SqliteError, SqliteResult};
 
 /// The open runs of a quota key and the bytes of their histories.
 ///
-/// A run with a pending cancel is no longer open: its next drive ends it.
-/// Postgres ends such a run at once. This backend has no dead letter
-/// queue, so that stock is zero.
-const QUOTA_USAGE_SQL: &str = "\
-WITH active AS ( \
-    SELECT exec_id FROM harvest_executions \
-     WHERE workflow_name = ?1 AND quota_key = ?2 AND exec_id <> ?3 \
-       AND state = 'RUNNING' AND cancel_reason IS NULL \
-) \
-SELECT (SELECT COUNT(*) FROM active), \
-       COALESCE((SELECT SUM(length(CAST(e.event_json AS BLOB))) \
-                   FROM harvest_events e WHERE e.exec_id IN (SELECT exec_id FROM active)), 0)";
+/// A `PAUSED` run is open, as on Postgres. A run with a pending cancel is
+/// no longer open: its next drive ends it.
+/// Postgres ends such a run at once. The dead letters of the key count by
+/// their copied type and key, so a purged run leaves no stale count.
+const QUOTA_USAGE_SQL: &str = concat!(
+    "WITH active AS ( \
+         SELECT exec_id FROM harvest_executions \
+          WHERE workflow_name = ?1 AND quota_key = ?2 AND exec_id <> ?3 \
+            AND state IN ('RUNNING', 'PAUSED') AND cancel_reason IS NULL \
+     ) \
+     SELECT (SELECT COUNT(*) FROM active), \
+            COALESCE((SELECT SUM(",
+    crate::store::stored_bytes_sql!("e"),
+    ") FROM harvest_events e WHERE e.exec_id IN (SELECT exec_id FROM active)), 0), \
+     (SELECT COUNT(*) FROM harvest_dead_letters WHERE workflow_name = ?1 AND quota_key = ?2)"
+);
 
 /// The usage of the quota key `key` of `workflow_name`, without the run
 /// `exec`.
@@ -30,15 +34,15 @@ fn usage(
     workflow_name: &str,
     key: &str,
 ) -> SqliteResult<QuotaUsage> {
-    let (active_executions, history_bytes) = conn
+    let (active_executions, history_bytes, dead_letters) = conn
         .prepare_cached(QUOTA_USAGE_SQL)?
         .query_row(params![workflow_name, key, exec.to_string()], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     Ok(QuotaUsage {
         active_executions,
         history_bytes,
-        dead_letters: 0,
+        dead_letters,
     })
 }
 
@@ -60,6 +64,34 @@ pub(super) fn enforce(
         resource: violation.resource,
         limit: violation.limit,
         current: violation.current,
+    })
+}
+
+/// Refuse the new run `exec` of `key` when the history of the other runs
+/// of the key and its own `bytes` pass `limit`.
+///
+/// A fork starts with a copied history, so its own bytes count, as in the
+/// Postgres `check_stored_history`. The reported usage is the usage of the
+/// other runs.
+pub(in crate::runtime) fn enforce_history_bytes(
+    conn: &Connection,
+    exec: ExecutionId,
+    workflow_name: &str,
+    key: &str,
+    limit: u64,
+    bytes: u64,
+) -> SqliteResult<()> {
+    let usage = usage(conn, exec, workflow_name, key)?;
+    let current = u64::try_from(usage.history_bytes).unwrap_or(0);
+    if current.saturating_add(bytes) <= limit {
+        return Ok(());
+    }
+    Err(SqliteError::QuotaExceeded {
+        workflow_name: workflow_name.to_string(),
+        key: key.to_string(),
+        resource: autumn_harvest::quota::QuotaResource::HistoryBytes,
+        limit,
+        current,
     })
 }
 

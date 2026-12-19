@@ -147,7 +147,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         if: runner.os != 'Windows'
         with:
           tool: cargo-auditable@0.7.7,cargo-cyclonedx@0.5.9
@@ -504,7 +504,7 @@ jobs:
           persist-credentials: false
       # `validate` has checked that CHANGELOG.md has a section for the tag.
       - name: Install git-cliff
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: git-cliff
       # The notes name the image by digest, the form to pin.

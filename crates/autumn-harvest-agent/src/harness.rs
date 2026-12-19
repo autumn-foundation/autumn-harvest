@@ -24,6 +24,7 @@ use crate::flow::{FlowRules, Released, call_labels};
 use crate::followup::FOLLOWUP_TOOL;
 use crate::heartbeat::{HeartbeatTask, Precheck};
 use crate::live::{Coalescer, LiveEvent, LiveSink};
+use crate::mcp_import::{imported, live_entry_digest};
 use crate::memory::{MEMORY_TOOL, MemoryScope, MemorySnapshot, MemoryStore, MemoryTool};
 use crate::mesh::{DELEGATE_TOOL, Peer, delegate_definition, valid_name};
 use crate::mesh_control::{MESH_BUDGET_EXCEEDED, MeshBudget, MeshBudgetExceeded, MeshSpend};
@@ -36,16 +37,17 @@ use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::kernel::{self, CallPath, may_execute, refused_path};
 use crate::reversibility::landing::reported_class;
-use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
+use crate::reversibility::outcome::{self, classified, trusted_read};
 use crate::reversibility::{
     Against, BASE_VOCAB, BeforeImage, CAPTURE_FAILED, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED,
     CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, CeilingRefused, Checked, Dropped,
-    EFFECT_NOT_OPTED_IN, Executed, Fence, IrreversibleEffect, Modifiers, OUTCOME_UNKNOWN,
-    OutcomeKind, Precondition, ReconcileRequest, Reconciled, RemoteCopy, Residue, RevMode, RevTurn,
-    UndoIntent, UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
-    check_capture, check_ceiling, check_reconciled, check_waiver, clamp_token, confined,
-    copy_in_time, echo_holds, effect_request_refusal, fence_capture, recheck, recorded_class,
-    recorded_class_in, routes_to_effect, token_copy, waived, with_run_rules, with_table,
+    EFFECT_NOT_OPTED_IN, ENTRY_DIGEST_ON_PLAIN_CALL, Executed, Fence, IrreversibleEffect,
+    Modifiers, OUTCOME_UNKNOWN, OutcomeKind, Precondition, ReconcileRequest, Reconciled,
+    RemoteCopy, Residue, RevMode, RevTurn, UndoIntent, UndoToken, Violation, Waiver, WaiverRefused,
+    call_request_refusal, capture_limit, check_capture, check_ceiling, check_reconciled,
+    check_waiver, clamp_token, confined, copy_in_time, echo_holds, effect_request_refusal,
+    entry_digest_refusal, fence_capture, live_key, recheck, recorded_class, recorded_class_in,
+    routes_to_effect, token_copy, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -53,6 +55,7 @@ use crate::sampling::{
 };
 use crate::score::Scorer;
 use crate::skill::{LOAD_SKILL_TOOL, SkillTool};
+use crate::store_scope::StoreScope;
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES;
 use autumn_harvest::failure::{ActivityFailure, IntoActivityErrorString};
@@ -1018,6 +1021,51 @@ impl AgentHarness {
         self
     }
 
+    /// Put each key of the memory, episode, transcript, workspace and
+    /// response cache stores in the namespace that `scope` names.
+    ///
+    /// An app that runs this harness on a Harvest per tenant calls it, so
+    /// two tenants with one agent id never share data. Call it after each
+    /// store is set. A store set later is not scoped.
+    ///
+    /// A [`CacheScope::Shared`](crate::CacheScope::Shared) response cache
+    /// keeps one namespace, as its scope asks. The other stores of the
+    /// harness hold data of a kind or of the app, so they keep their keys.
+    #[must_use]
+    pub fn scope_stores(mut self, scope: Arc<dyn StoreScope>) -> Self {
+        use crate::store_scope::{
+            ScopedBlobs, ScopedEpisodes, ScopedIndex, ScopedMemory, ScopedTranscripts,
+        };
+        self.memory = self.memory.map(|inner| -> Arc<dyn MemoryStore> {
+            Arc::new(ScopedMemory {
+                inner,
+                scope: Arc::clone(&scope),
+            })
+        });
+        self.episodes = self.episodes.map(|inner| -> Arc<dyn EpisodeStore> {
+            Arc::new(ScopedEpisodes {
+                inner,
+                scope: Arc::clone(&scope),
+            })
+        });
+        self.transcripts = Arc::new(ScopedTranscripts {
+            inner: self.transcripts,
+            scope: Arc::clone(&scope),
+        });
+        self.workspace = self.workspace.map(|store| {
+            store.map_blobs(|inner| {
+                Arc::new(ScopedBlobs {
+                    inner,
+                    scope: Arc::clone(&scope),
+                })
+            })
+        });
+        self.cache = self
+            .cache
+            .map(|cache| cache.map_index(|inner| Arc::new(ScopedIndex { inner, scope })));
+        self
+    }
+
     /// The whole window of `request`: its prefix from the transcript store,
     /// then its messages. A turn with `remember` keeps the window in the
     /// store.
@@ -1529,7 +1577,9 @@ impl AgentHarness {
     ///
     /// A request that carries `rev` also records the class of each call in
     /// `turn.classes`, and adds the reversibility table as the last layer
-    /// (issue #2999). Under `Shadow` the layer changes no decision.
+    /// (issue #2999). Under `Shadow` the layer changes no decision. A run
+    /// where phase 3 acts also records the entry digest of each imported
+    /// call in `turn.entry_digests` (issue #3061).
     ///
     /// One deadline bounds the whole decision phase. A per-call budget would
     /// let many stalled calls add up past `start_to_close`. The phase spends
@@ -1581,7 +1631,7 @@ impl AgentHarness {
         // waits releases nothing for the calls after it.
         let mut seen = exercised.clone();
         let can_release = self.flow.can_release();
-        for call in turn.calls() {
+        for (index, call) in turn.calls().into_iter().enumerate() {
             if can_release {
                 turn.releases.push(Released::new());
             }
@@ -1591,7 +1641,20 @@ impl AgentHarness {
                 let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
                 let class = recorded_class_in(tool, rev.vocab, self.lifts(rev.compensation));
                 turn.classes.push(class.clone());
-                (rev, class, tool.is_some_and(stand_in), tool.is_some())
+                // A run where phase 3 acts records the entry digest of an
+                // imported call with its class (issue #3061). The workflow
+                // copies it into the request, so a replay never reads the
+                // live manifest. Any other turn keeps its bytes.
+                if rev.compensation
+                    && let (Some(digest), Ok(at)) =
+                        (tool.and_then(live_entry_digest), u32::try_from(index))
+                {
+                    turn.entry_digests.insert(at, digest.to_owned());
+                }
+                // The key that a waiver must name. An unknown tool has none
+                // (issue #3058).
+                let key = tool.and_then(live_key);
+                (rev, class, tool.is_some_and(stand_in), key)
             });
             if !permits(builtins, allowed, &call.name) {
                 turn.decisions.push(ToolDecision::Deny {
@@ -1632,13 +1695,13 @@ impl AgentHarness {
             }
             // The workflow gates a tool that it runs itself by its own
             // class, so the table skips its stand-in.
-            if let Some((rev, class, false, registered)) = &class {
+            if let Some((rev, class, false, key)) = &class {
                 let table = Table {
                     rev,
                     waivers: &held,
                     now,
                 };
-                decision = table.layer(turn, &call.name, class, *registered, decision);
+                decision = table.layer(turn, key.as_deref(), class, decision);
             }
             turn.decisions.push(decision);
         }
@@ -1919,17 +1982,19 @@ impl AgentHarness {
     /// activity (issue #3037).
     ///
     /// `agent_tool_effect` calls it for a request with a capture, a
-    /// precondition or an undo intent. The call takes the path of
+    /// precondition, an undo intent or an entry digest. The call takes the path of
     /// [`tool_call_with_starts`](Self::tool_call_with_starts), with three
     /// changes:
     ///
     /// - The harness refuses some requests before the tool runs. It refuses
     ///   a request that does not opt in, an `Unknown` precondition and an
     ///   `Unknown` undo intent. It also refuses a precondition for a tool
-    ///   that does not capture or that uses the workspace. On a first start
-    ///   each refusal is `NoEffect`.
+    ///   that does not capture or that uses the workspace. It refuses an
+    ///   entry digest of another shape, or for a tool that is not imported
+    ///   (issue #3061). On a first start each refusal is `NoEffect`.
     /// - The tool runs [`Tool::execute_effect`] with
-    ///   [`ToolContext::precondition`] set from the request.
+    ///   [`ToolContext::precondition`] and [`ToolContext::entry_digest`] set
+    ///   from the request.
     /// - A result with a missing or different echo of the precondition
     ///   records [`Violation::PreconditionEcho`]. The outcome keeps its live
     ///   class and drops its undo token. A token stays only for a request
@@ -1987,6 +2052,14 @@ impl AgentHarness {
             let refusal = self.error_outcome(&format!("unknown tool {name:?}"));
             return Ok(self.unresolved(refusal, opted_in, name, earlier_starts));
         };
+        // A stale imported pair reads as top. A `tools/list_changed` for
+        // another tool must not raise the class of this call, so the pins
+        // are checked again before the live class is read. Only a real diff
+        // then demotes the pair.
+        if opted_in {
+            self.refresh_imported(tool, started.deadline, &started.cancel, SAVE_RESERVE)
+                .await;
+        }
         // An opted-in call records the live class on each outcome once the
         // tool resolves, a refusal and an error included (issue #3000). It
         // uses the clamps of the model-turn activity. Only a run where
@@ -2018,7 +2091,7 @@ impl AgentHarness {
             let (kind, unknown) = classified(
                 ended.path,
                 Some(class),
-                refusal_trusted(tool),
+                ended.refusal_trusted,
                 tool.reconciles(),
                 ended.attempt,
             );
@@ -2061,6 +2134,32 @@ impl AgentHarness {
         }
     }
 
+    /// Whether the call of `request` names a tool in its mandate that this
+    /// harness knows, as the tool-call activity checks it.
+    ///
+    /// The write ledger records a tool name only when this holds. The model
+    /// chooses the name, so an unknown name can hold personal data. Erasure
+    /// never reaches a ledger row (record section 5.1, R29).
+    pub(crate) fn resolves(&self, request: &ToolCallRequest) -> bool {
+        let mut builtins = self.builtins_labelled(
+            request.memory_scope.as_ref(),
+            std::iter::empty(),
+            &request.flow_labels,
+        );
+        if request.skill.is_some() {
+            builtins.push(Arc::new(SkillTool));
+        }
+        let name = request.call.name.as_str();
+        if !permits(&builtins, request.allowed_tools.as_ref(), name) {
+            return false;
+        }
+        let mut found = false;
+        for tool in self.visible(&builtins) {
+            found |= tool.name() == name;
+        }
+        found
+    }
+
     /// The outcome of a refusal of a call to `tool` before the tool
     /// resolves: the mandate or an unknown name. It records no class.
     ///
@@ -2088,6 +2187,41 @@ impl AgentHarness {
         }
         fit_recorded(&mut refusal, self.max_result_bytes);
         refusal
+    }
+
+    /// Check the pins of `tool` again when it is an imported pair that is
+    /// stale.
+    ///
+    /// A stale pair reads as top until a listing checks it. The listing
+    /// ends inside the stage budget of `deadline`, with `reserve` kept, and
+    /// under a child of `cancel`. A failed listing leaves the pair stale, so
+    /// it still reads as top and fails closed. A tool that is not an
+    /// adapter, and a pair that is not stale, send nothing.
+    pub(crate) async fn refresh_imported(
+        &self,
+        tool: &dyn Tool,
+        deadline: Option<tokio::time::Instant>,
+        cancel: &CancellationToken,
+        reserve: Duration,
+    ) {
+        let Some(adapter) = crate::mcp_import::imported(tool) else {
+            return;
+        };
+        if adapter.pinned_digest().is_none() || !adapter.is_stale() {
+            return;
+        }
+        let budget = self.stage_budget(deadline, reserve);
+        let bounds = crate::mcp_import::Bounds::new(
+            Some(tokio::time::Instant::now() + budget),
+            cancel.child_token(),
+        );
+        if let Err(err) = adapter.refresh(&bounds).await {
+            tracing::warn!(
+                tool = %tool.name(),
+                error = %err,
+                "the pins of an imported MCP tool could not be checked again",
+            );
+        }
     }
 
     /// The earlier starts that the re-run guard reads: 0 when
@@ -2156,13 +2290,11 @@ impl AgentHarness {
         // activity still reaches it, as a parent.
         let budget = self.stage_budget(deadline, SAVE_RESERVE);
         let call_cancel = cancel.child_token();
-        // Only the effect route reads the precondition and the undo intent
-        // (M6). The plain route never passes them to the tool.
-        let sent = route
-            .effect()
-            .then(|| request.precondition.take())
-            .flatten();
-        let intent = route.effect().then_some(request.undo_intent).flatten();
+        let (sent, intent, entry_digest) = route.guards(
+            &mut request.precondition,
+            request.undo_intent,
+            &mut request.entry_digest,
+        );
         let undo_deadline = self.effect_deadline(tool, request.rev.is_some(), route);
         let ctx = ToolContext {
             session_id: request.session_id,
@@ -2176,6 +2308,7 @@ impl AgentHarness {
             attempt,
             precondition: sent.clone(),
             undo_deadline,
+            entry_digest,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let ended = bounded(
@@ -2186,6 +2319,8 @@ impl AgentHarness {
         .await;
         let mut fault = false;
         let mut extras = None;
+        // Only the `ToolRefused` path reads it (basis 4, issue #3060).
+        let mut refusal_trusted = true;
         let (mut outcome, path) = match ended {
             Ok(Ok(executed)) if request.read_only && changed_workspace(handle.as_ref()) => {
                 // A discarded call keeps no token, but its echo still counts.
@@ -2214,12 +2349,9 @@ impl AgentHarness {
             }
             Ok(Err(err)) => {
                 tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
-                let path = if err.kind() == ErrorKind::Refused {
-                    CallPath::ToolRefused
-                } else {
-                    CallPath::ToolError
-                };
-                (self.error_outcome(err.message()), path)
+                let failed = self.tool_failure(tool, live, &err, earlier_starts);
+                (refusal_trusted, fault) = (failed.refusal_trusted, failed.fault);
+                (failed.outcome, failed.path)
             }
             // A call whose kind is `Unknown` reads the text of an unknown
             // outcome instead (issue #3018).
@@ -2239,6 +2371,7 @@ impl AgentHarness {
             path,
             attempt: ctx.attempt,
             fault,
+            refusal_trusted,
             minted,
         })
     }
@@ -2269,6 +2402,44 @@ impl AgentHarness {
             return Some(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
         }
         Some(refused)
+    }
+
+    /// The end of a call whose `tool` returned `err`, which asks for no
+    /// authorization.
+    ///
+    /// A refusal of an imported tool, or one marked not sent, proves only
+    /// that this attempt sent nothing. An earlier start may have sent the
+    /// forward and then lost its worker. So the refusal reads as a harness
+    /// refusal after an earlier start does: the fault path P3, unless the
+    /// class proves the repeat safe (V12). A compiled-in tool keeps basis 4.
+    fn tool_failure(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        err: &AgentError,
+        earlier_starts: u32,
+    ) -> Failure {
+        let imported = err.was_not_sent() || crate::mcp_import::imported(tool).is_some();
+        if err.kind() == ErrorKind::Refused && imported {
+            let class = live
+                .cloned()
+                .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+            let doubted = self.doubted(earlier_starts);
+            if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
+                return Failure {
+                    outcome: self.error_outcome(RERUN_REFUSAL),
+                    path: CallPath::Rerun,
+                    refusal_trusted: true,
+                    fault: true,
+                };
+            }
+        }
+        Failure {
+            outcome: self.error_outcome(err.message()),
+            path: error_path(err),
+            refusal_trusted: outcome::refusal_trusted(tool, err),
+            fault: false,
+        }
     }
 
     /// The second checks of the decision, in the tool-call activity. Each
@@ -2521,6 +2692,9 @@ impl AgentHarness {
         );
         let wants_token = request.undo_intent == Some(UndoIntent::Token) && tool.compensates();
         let call = request.call;
+        // A reconcile can run the forward again. So it keeps the entry
+        // digest of the forward, and the adapter of an imported tool checks
+        // it as on the effect route (issue #3061).
         let ctx = ToolContext {
             session_id: request.session_id,
             step: request.step,
@@ -2533,6 +2707,7 @@ impl AgentHarness {
             undo_deadline: compensable
                 .then(|| self.deadline_at(Timestamp::now()))
                 .flatten(),
+            entry_digest: request.entry_digest,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let answer = bounded(
@@ -2855,6 +3030,7 @@ impl AgentHarness {
                 path: CallPath::Succeeded,
                 attempt: FIRST_ATTEMPT,
                 fault: false,
+                refusal_trusted: true,
                 minted: None,
             },
             (SkillLookup::Missing, Some(name)) => Ended::refused(self.error_outcome(&format!(
@@ -3164,9 +3340,12 @@ struct Table<'a> {
 }
 
 impl Table<'_> {
-    /// The decision of a call to `tool` of class `class` after the table
-    /// layer and the speculative rule (issue #3008). The app layers decided
-    /// `app`.
+    /// The decision of a call of class `class` after the table layer and
+    /// the speculative rule (issue #3008). The app layers decided `app`.
+    ///
+    /// `key` is the live key of the tool, which a waiver must name. It is
+    /// `None` for an unknown tool and for an imported tool with no live
+    /// entry digest (issue #3058).
     ///
     /// When a live waiver lowers the cell, the index of the call joins
     /// `turn.waived`. The workflow reads that index back, so it computes
@@ -3174,9 +3353,8 @@ impl Table<'_> {
     fn layer(
         &self,
         turn: &mut ModelTurn,
-        tool: &str,
+        key: Option<&str>,
         class: &CallClass,
-        registered: bool,
         app: ToolDecision,
     ) -> ToolDecision {
         let attended = self.rev.attended;
@@ -3184,15 +3362,8 @@ impl Table<'_> {
         let index = u32::try_from(turn.decisions.len());
         // An index that does not fit cannot be recorded, so it lowers
         // nothing.
-        let lowered = index.is_ok()
-            && waived(
-                tool,
-                class,
-                registered,
-                self.waivers,
-                (attended, lifted),
-                self.now,
-            );
+        let lowered =
+            index.is_ok() && waived(key, class, self.waivers, (attended, lifted), self.now);
         if let (true, Ok(index)) = (lowered, index) {
             turn.waived.push(index);
         }
@@ -3479,12 +3650,32 @@ impl Route {
         Box::pin(async move { run.await.map(Executed::new) })
     }
 
+    /// The precondition, the undo intent and the entry digest of a request
+    /// that the route passes to the tool.
+    ///
+    /// Only the effect route reads them (M6, issue #3061). It takes the
+    /// precondition and the digest out of the request. The plain route
+    /// never passes them to the tool. Only the adapter of an imported tool
+    /// reads the entry digest.
+    const fn guards(
+        self,
+        precondition: &mut Option<Precondition>,
+        intent: Option<UndoIntent>,
+        entry_digest: &mut Option<String>,
+    ) -> (Option<Precondition>, Option<UndoIntent>, Option<String>) {
+        if !self.effect() {
+            return (None, None, None);
+        }
+        (precondition.take(), intent, entry_digest.take())
+    }
+
     /// The refusal of a request that the route may not run, or `None`.
     /// `refuse` builds the outcome of a refusal text.
     ///
-    /// The plain route refuses a precondition and an undo intent, which
-    /// only the effect route reads. Each refusal comes before the tool
-    /// runs, so it is basis 1.
+    /// The plain route refuses a precondition, an undo intent and an entry
+    /// digest, which only the effect route reads. The effect route refuses
+    /// an entry digest that it cannot check (issue #3061). Each refusal
+    /// comes before the tool runs, so it is basis 1.
     fn checks(
         self,
         tool: &dyn Tool,
@@ -3494,7 +3685,12 @@ impl Route {
         // A client-built request must pass the opt-in before any code acts
         // on its precondition or its intent.
         let refusal = if !self.effect() {
-            call_request_refusal(request.precondition.as_ref(), request.undo_intent)
+            call_request_refusal(request.precondition.as_ref(), request.undo_intent).or_else(|| {
+                request
+                    .entry_digest
+                    .is_some()
+                    .then_some(ENTRY_DIGEST_ON_PLAIN_CALL)
+            })
         } else if request.rev.is_none() {
             Some(EFFECT_NOT_OPTED_IN)
         } else {
@@ -3504,6 +3700,9 @@ impl Route {
                 tool.captures(),
                 tool.uses_workspace(),
             )
+            .or_else(|| {
+                entry_digest_refusal(request.entry_digest.as_deref(), imported(tool).is_some())
+            })
         };
         refusal.map(|text| Ended::refused(refuse(text)))
     }
@@ -3645,6 +3844,11 @@ struct Ended {
     /// The call ended on a fault path: the timeout P1, the failed save P2
     /// or the refused re-run P3. Its kind is recorded in every mode (M9).
     fault: bool,
+    /// Whether the harness trusts that a refusal of the tool changed
+    /// nothing: basis 4. Only the `ToolRefused` path reads it. An imported
+    /// tool gets it only from an operator entry or a refusal before the
+    /// send (issue #3060).
+    refusal_trusted: bool,
     /// The remote copy that the token of the tool named, on the effect
     /// route (issue #3047). The harness deletes it when the outcome keeps
     /// no token that names it.
@@ -3659,6 +3863,7 @@ impl Ended {
             path: CallPath::Refused,
             attempt: FIRST_ATTEMPT,
             fault: false,
+            refusal_trusted: true,
             minted: None,
         }
     }
@@ -3670,8 +3875,32 @@ impl Ended {
             path: CallPath::Rerun,
             attempt,
             fault: true,
+            refusal_trusted: true,
             minted: None,
         }
+    }
+}
+
+/// How a call whose tool returned an error ended (issue #3060).
+struct Failure {
+    /// The outcome that the model reads.
+    outcome: ToolOutcome,
+    /// `ToolError`, `ToolRefused`, or `Rerun` for an imported refusal after
+    /// an earlier start.
+    path: CallPath,
+    /// Whether the harness trusts that a refusal changed nothing: basis 4.
+    refusal_trusted: bool,
+    /// The call ended on the fault path P3, the refused re-run.
+    fault: bool,
+}
+
+/// The path of a call whose tool returned `err`, which asks for no
+/// authorization.
+fn error_path(err: &AgentError) -> CallPath {
+    if err.kind() == ErrorKind::Refused {
+        CallPath::ToolRefused
+    } else {
+        CallPath::ToolError
     }
 }
 
@@ -4527,6 +4756,7 @@ mod tests {
             waived: Vec::new(),
             captures: Vec::new(),
             compensates: Vec::new(),
+            entry_digests: std::collections::BTreeMap::new(),
         }
     }
 

@@ -78,6 +78,51 @@ impl HarvestTenant {
     }
 }
 
+/// The agent store namespace of the calling run.
+///
+/// The agent keys its stores by agent id, with no tenant. Each tenant
+/// driver shares the one harness. So a tenant run uses the name of its
+/// fleet database as the namespace. A run on the control driver keeps each
+/// key as it is. A call off every driver has no tenant, so it is refused.
+#[derive(Debug)]
+struct FleetStoreScope;
+
+impl autumn_harvest_agent::StoreScope for FleetStoreScope {
+    fn namespace(&self) -> Result<Option<String>, autumn_harvest_agent::AgentError> {
+        if let Some(key) = HarvestTenant::current() {
+            return Ok(Some(key.name()));
+        }
+        if super::driver::on_driver() {
+            return Ok(None);
+        }
+        Err(autumn_harvest_agent::AgentError::new(
+            autumn_harvest_agent::ErrorKind::Config,
+            "an agent store call runs off every Harvest driver, so it has no tenant",
+        ))
+    }
+}
+
+/// `state` with the agent stores in the namespace of each tenant, when the
+/// app runs a Harvest `per_tenant`.
+///
+/// A state with no agent harness does not change.
+pub fn scope_agent_stores(
+    mut state: autumn_harvest::context::SharedStateMap,
+    per_tenant: bool,
+) -> autumn_harvest::context::SharedStateMap {
+    let id = std::any::TypeId::of::<autumn_harvest_agent::AgentHarness>();
+    let Some(entry) = per_tenant.then(|| state.remove(&id)).flatten() else {
+        return state;
+    };
+    let entry: Box<dyn std::any::Any + Send + Sync> =
+        match entry.downcast::<autumn_harvest_agent::AgentHarness>() {
+            Ok(harness) => Box::new(harness.scope_stores(Arc::new(FleetStoreScope))),
+            Err(other) => other,
+        };
+    state.insert(id, entry);
+    state
+}
+
 /// Where the Harvest file of a fleet database goes: `acme.db` gives
 /// `acme.harvest.db`, in the same directory.
 #[must_use]
@@ -522,7 +567,8 @@ impl Shared {
         if let Some(replicas) = &self.replicas {
             replicas.prepare(&key, &path, db.path(), epoch)?;
         }
-        let runtime = Driver::open_with(&path, &registry, self.replicas.is_some())?;
+        let mut runtime = Driver::open_with(&path, &registry, self.replicas.is_some())?;
+        let export = tenant_export(&mut runtime, &registry, &key);
         if self.replicas.is_some()
             && let Some(epoch) = epoch
         {
@@ -530,11 +576,12 @@ impl Shared {
                 .raise_fleet_epoch(epoch)
                 .map_err(|error| format!("cannot record the epoch of {key}: {error}"))?;
         }
-        // Each tenant file has its own retention status (issue #2471).
-        let retention = Arc::new(Retention::new(&registry.retention));
+        // Each tenant file has its own retention status (issue #2471). The
+        // control file sweeps the shared payload store for each tenant.
+        let retention = Arc::new(Retention::for_tenant(&registry.retention));
+        let reader = super::open_reader(&path, &registry);
         drop(registry);
-        let reader = autumn_harvest_sqlite::SqliteReader::open(&path)
-            .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))?;
+        let reader = reader?;
         if let Some(replicas) = &self.replicas {
             super::replica::record_database(&path, db.path())?;
             replicas.attach(&key, &path, epoch);
@@ -574,10 +621,16 @@ impl Shared {
             }
             return Err(format!("{key} closed while its Harvest started"));
         }
-        Ok(
-            HarvestSqlite::new(sender, reader, path, Arc::clone(&self.catalog), retention)
-                .for_tenant(key),
-        )
+        let handle = HarvestSqlite::new(sender, reader, path, Arc::clone(&self.catalog), retention)
+            .for_tenant(key);
+        // The pump claims and applies through the driver. Its own token
+        // lets the fleet stop it before the database closes (issue #3074).
+        if let Some(export) = export {
+            let pump_stop = stop.child_token();
+            let pump = super::ledger::spawn(handle.clone(), export, self.tick, pump_stop.clone());
+            db.register_worker(pump_stop, pump);
+        }
+        Ok(handle)
     }
 
     /// Remove the slot of `key` when it still has `generation`.
@@ -625,6 +678,30 @@ impl Shared {
             }
         }
     }
+}
+
+/// The export of a tenant file, after its runtime gets its own stream id
+/// (issue #3074).
+///
+/// Returns `None` with no export. It also returns `None` when the key name
+/// does not fit a stream id. That file then records its ledger, but no
+/// pump streams it.
+fn tenant_export(
+    runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
+    registry: &Registry,
+    key: &FleetDbKey,
+) -> Option<autumn_harvest::write_ledger::WriteLedgerExport> {
+    let export = registry.write_ledger.as_deref()?.export()?.clone();
+    let name = key.name();
+    let Some(stream) = super::ledger::tenant_stream(&name) else {
+        tracing::error!(
+            tenant = %key,
+            "the tenant id is too long for a write ledger stream id; this file is not exported"
+        );
+        return None;
+    };
+    runtime.set_write_ledger_stream(stream);
+    Some(export)
 }
 
 /// Clears a `Starting` slot when its start does not finish.

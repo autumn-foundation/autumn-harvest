@@ -1,28 +1,48 @@
 //! The embedded, single-writer runtime: registration, start/signal ingress, the
 //! decision loop, and the two atomic-persist sites (dispatch + terminal).
 
+mod activity_ops;
 mod admission;
 mod apply;
+mod batch_jobs;
+mod batch_reset;
+mod batch_start;
 mod block;
+mod calendars;
 mod cancel;
 mod cancel_seal;
 mod checks;
+mod codec_rotation;
 mod commands;
 mod cycle;
 mod dags;
+mod dead_letters;
+mod dispatch_pause;
 mod drive;
+mod engine_metrics;
+mod erase;
 mod external;
 mod features;
+mod fork;
+mod ledger_export;
+mod ledger_key;
 mod loaded_cycle;
 mod local_activity;
 mod open;
 mod outcome;
+mod pause;
+mod payloads;
 mod purge;
 mod queries;
+mod rate_limits;
 mod read;
 mod register;
+mod rerun;
+mod reset;
 mod run_rows;
 mod schedule_activity;
+mod schedule_backfill;
+mod schedule_fire;
 mod schedules;
 mod sealed_runs;
 mod sessions;
@@ -30,8 +50,10 @@ mod signal;
 mod spec;
 mod start;
 mod start_tx;
+mod successor;
 mod support;
 mod terminal;
+mod triage;
 mod updates;
 
 #[cfg(test)]
@@ -41,6 +63,8 @@ mod resident_tests;
 #[cfg(test)]
 mod tests;
 
+pub use activity_ops::{ForceFailActivityOutcome, RetryActivityNowOutcome};
+pub use admission::producer_contract as admission_producer_contract;
 pub use admission::status as admission_status;
 pub use admission::{
     Admission, BatchAdmission, DebounceAdmission, PendingKind, PendingStart, ThrottleAdmission,
@@ -50,10 +74,19 @@ pub use admission::{
     ThrottleBacklog, ThrottleBucket, ThrottleOverride,
 };
 pub use admission::{admit_child, llm_budget};
+pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
+pub use batch_start::{BatchStartReport, BatchStartRequest};
+pub use engine_metrics::QUEUE as METRICS_QUEUE;
+pub use ledger_export::deliver_write_ledger_claim;
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    UpdateWithStart, UpdateWithStartOutcome,
 };
+pub use pause::{
+    AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
+};
+pub use rerun::SqliteRerunRequest;
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
     WorkflowPolicy, fresh_run_config,
@@ -170,6 +203,15 @@ pub struct SqliteRuntime {
     /// The capability labels of this worker. A task runs here only when
     /// they meet its `requires`.
     worker_labels: std::sync::Arc<HashMap<String, String>>,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off, so no attempt stages an entry.
+    write_ledger: Option<std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The stream id of the ledger export of this file (issue #3074). It is
+    /// `LEDGER_STREAM` unless a fleet gives each tenant file its own.
+    write_ledger_stream: autumn_harvest::write_ledger::LedgerCode,
+    /// The cost hold of this worker. While its signal is high, a claim
+    /// skips each task of a held activity type.
+    cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
     /// The breaker policy of each registered activity that is not local.
     breaker_policies: HashMap<String, autumn_harvest::policy::CircuitBreakerPolicy>,
     /// The in-process circuit breakers, as on a Postgres worker. Each
@@ -178,6 +220,27 @@ pub struct SqliteRuntime {
     /// The declared input cap of each activity, by name. A schedule uses
     /// the larger of it and the global cap.
     activity_input_caps: HashMap<String, u64>,
+    /// The longest pause. A drive resumes a run paused for longer, as the
+    /// Postgres auto-resume scanner does.
+    max_workflow_pause_duration: std::time::Duration,
+    /// The payload store of the fan-out result writer.
+    /// `None` has no store, as a Postgres worker without one.
+    payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The files that share the payload store. `None` checks the own file
+    /// only.
+    payload_ref_scope: Option<std::sync::Arc<dyn crate::PayloadRefScope>>,
+    /// Whether the runtime logged that its scope cannot name every file.
+    /// The sweep and the release delete then stay off, with one log line.
+    payload_scope_off_logged: bool,
+    /// The payload codecs that the codec functions of `conn` hold. The result
+    /// writer encodes a blob with them, as the history encodes an event.
+    payload_codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// Where the codec-column pass of the re-encryption sweep stopped. It
+    /// lives in memory, as the column cursor of a Postgres worker does.
+    codec_column_cursor: crate::codec_rotation::ColumnCursor,
+    /// The rows of one batch of the re-encryption sweep. `0` or less turns
+    /// the sweep off.
+    codec_rotation_batch_size: i64,
 }
 
 impl Drop for SqliteRuntime {

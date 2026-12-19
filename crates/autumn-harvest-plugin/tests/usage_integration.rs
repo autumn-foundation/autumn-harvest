@@ -40,7 +40,78 @@ fn init_sql() -> Vec<u8> {
 
 type HarvestApiApp = axum::Router;
 
-async fn setup_single_shard() -> (String, ContainerAsync<Postgres>) {
+/// Keeps the database of one test alive. A drop removes it.
+struct TestDb {
+    /// A testcontainers Postgres. Its drop stops the container.
+    _container: Option<ContainerAsync<Postgres>>,
+    /// The admin URL and the name of a database on the cluster of
+    /// `HARVEST_TEST_DATABASE_URL`.
+    cluster: Option<(String, String)>,
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let Some((admin_url, name)) = self.cluster.take() else {
+            return;
+        };
+        // A drop cannot await, and it can run on a runtime thread. So a new
+        // thread with its own runtime removes the database. The removal is
+        // best effort, and it never fails the test.
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                if let Ok(mut admin) =
+                    <AsyncPgConnection as AsyncConnection>::establish(&admin_url).await
+                {
+                    let _ =
+                        diesel::sql_query(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                            .execute(&mut admin)
+                            .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// A fresh migrated database for one test.
+///
+/// Set `HARVEST_TEST_DATABASE_URL` to a Postgres URL to create the database on
+/// that cluster. The drop of the returned [`TestDb`] removes that database.
+/// Otherwise the test starts a testcontainers Postgres 16.
+async fn setup_single_shard() -> (String, TestDb) {
+    if let Ok(base_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        let db = format!("harvest_usage_{}", Uuid::new_v4().simple());
+        let mut admin = <AsyncPgConnection as AsyncConnection>::establish(&base_url)
+            .await
+            .expect("admin connect");
+        diesel::sql_query(format!("CREATE DATABASE {db}"))
+            .execute(&mut admin)
+            .await
+            .expect("create db");
+        // From here, a failed step still removes the database.
+        let guard = TestDb {
+            _container: None,
+            cluster: Some((base_url.clone(), db.clone())),
+        };
+        let (prefix, _) = base_url.rsplit_once('/').expect("a database segment");
+        let url = format!("{prefix}/{db}");
+        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&url)
+            .await
+            .expect("connect test db");
+        diesel_async::SimpleAsyncConnection::batch_execute(
+            &mut conn,
+            &autumn_harvest::test_init_sql(),
+        )
+        .await
+        .expect("migrate test db");
+        return (url, guard);
+    }
     let container = Postgres::default()
         .with_init_sql(init_sql())
         .with_tag("16")
@@ -50,7 +121,11 @@ async fn setup_single_shard() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.expect("host");
     let port = container.get_host_port_ipv4(5432).await.expect("port");
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    let guard = TestDb {
+        _container: Some(container),
+        cluster: None,
+    };
+    (url, guard)
 }
 
 async fn setup_two_shards() -> ((String, String), ContainerAsync<Postgres>) {
@@ -1061,4 +1136,169 @@ async fn group_count_far_over_cap_is_still_413_via_bounded_shard_query() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
     assert!(detail.contains('2'), "error should name the cap: {detail}");
+}
+
+/// Real-worker twins of the SQLite usage tests in
+/// `sqlite_plugin/admin_read_parity.rs`. A worker runs each activity, so the
+/// engine writes each event. No test hand-inserts a row.
+// The `#[activity]` macro reads its unused input through an underscore binding.
+#[allow(clippy::used_underscore_binding)]
+mod real_worker {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::builder::WorkerConfig;
+    use autumn_harvest::policy::RetryPolicy;
+    use autumn_harvest::prelude::*;
+    use autumn_harvest::types::{ExecutionId, ShardId};
+    use autumn_harvest::worker::{HandlerRegistry, Worker, WorkerRuntimeConfig};
+    use autumn_harvest::{StartWorkflowParams, start_or_load_workflow_execution};
+    use diesel::prelude::*;
+    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Value, json};
+
+    use super::{build_pool, get_json, setup_single_shard, single_app};
+
+    /// Sleeps 50 ms, then returns its input. The sleep gives the attempt a
+    /// measurable span.
+    #[activity]
+    async fn pause_briefly(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(n)
+    }
+
+    /// Sleeps 20 ms, then fails on each of its two attempts.
+    #[activity(retry = RetryPolicy::fixed(2, Duration::from_millis(10)))]
+    async fn always_refuse(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Err("the downstream refuses".to_owned())
+    }
+
+    /// Runs `pause_briefly` once, then completes.
+    #[workflow]
+    async fn metered_run(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        ctx.execute_activity(&pause_briefly_info(), n)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Runs `always_refuse` until its retries run out, then fails.
+    #[workflow]
+    async fn doomed_run(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        ctx.execute_activity(&always_refuse_info(), n)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Start `name` on `url`, run a worker until the run is `state`, and stop
+    /// the worker.
+    async fn run_to_state(url: &str, name: &'static str, state: &str) {
+        let registry = Arc::new(HandlerRegistry::new(
+            workflows![metered_run, doomed_run],
+            activities![pause_briefly, always_refuse],
+        ));
+        let mut config = WorkerRuntimeConfig::from(WorkerConfig::default());
+        "usage-worker".clone_into(&mut config.worker_id);
+        config.poll_interval = Duration::from_millis(25);
+        config.shard_assignments = vec![ShardId::new(0)];
+        let worker = Arc::new(Worker::new(config, registry).expect("a valid worker"));
+        let pool = build_pool(url);
+        let task = tokio::spawn({
+            let worker = Arc::clone(&worker);
+            async move { worker.run(&pool).await }
+        });
+
+        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(url)
+            .await
+            .expect("connect");
+        let exec_id = ExecutionId::new_for_shard(ShardId::new(0));
+        start_or_load_workflow_execution(
+            &mut conn,
+            StartWorkflowParams::new(name, name, exec_id, json!(1), "default"),
+            None,
+        )
+        .await
+        .expect("start");
+
+        let reached = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let current: String = autumn_harvest::schema::harvest_workflow_executions::table
+                    .find(exec_id.as_uuid())
+                    .select(autumn_harvest::schema::harvest_workflow_executions::state)
+                    .first(&mut conn)
+                    .await
+                    .expect("load state");
+                if current == state {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        worker.shutdown();
+        let _ = task.await;
+        reached.unwrap_or_else(|_| panic!("{name} did not reach {state}"));
+    }
+
+    /// The usage group `name` of the window from one hour ago to one hour
+    /// ahead.
+    async fn usage_group(url: &str, name: &str) -> Value {
+        let now = Timestamp::now();
+        let at = |t: Timestamp| {
+            autumn_harvest::time::rfc3339_opts(t, autumn_harvest::time::SecondsFormat::Secs, true)
+        };
+        let (status, body) = get_json(
+            &single_app(url),
+            &format!(
+                "/admin/usage?from={}&to={}",
+                at(now - SignedDuration::from_hours(1)),
+                at(now + SignedDuration::from_hours(1))
+            ),
+        )
+        .await;
+        assert_eq!(status, super::StatusCode::OK, "{body}");
+        body["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .find(|group| group["group"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no group {name}: {body}"))
+    }
+
+    /// One completed attempt counts one execution and no failure. Its compute
+    /// time covers the 50 ms sleep of the body.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_real_completed_activity_counts_one_execution_and_its_span() {
+        let (url, _c) = setup_single_shard().await;
+        run_to_state(&url, "metered_run", "COMPLETED").await;
+
+        let group = usage_group(&url, "metered_run").await;
+        assert_eq!(group["completed"], json!(1), "{group}");
+        assert_eq!(group["activity_executions"], json!(1), "{group}");
+        assert_eq!(group["activity_executions_failed"], json!(0), "{group}");
+        let seconds = group["activity_compute_seconds"]
+            .as_f64()
+            .unwrap_or_default();
+        assert!(seconds >= 0.05, "the span covers the sleep: {group}");
+    }
+
+    /// Each of the two attempts counts one execution. Only the terminal
+    /// failure counts as failed, and its span covers the sleep of the final
+    /// attempt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_real_retried_failing_activity_counts_each_attempt_and_one_failure() {
+        let (url, _c) = setup_single_shard().await;
+        run_to_state(&url, "doomed_run", "FAILED").await;
+
+        let group = usage_group(&url, "doomed_run").await;
+        assert_eq!(group["failed"], json!(1), "{group}");
+        assert_eq!(group["activity_executions"], json!(2), "{group}");
+        assert_eq!(group["activity_executions_failed"], json!(1), "{group}");
+        let seconds = group["activity_compute_seconds"]
+            .as_f64()
+            .unwrap_or_default();
+        assert!(seconds >= 0.02, "the span covers the final sleep: {group}");
+    }
 }

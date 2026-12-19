@@ -268,6 +268,143 @@ fn restore_refuses_events_that_the_matcher_did_not_release() {
     released.restore_events(held).expect("the full events fit");
 }
 
+/// The loaded bytes of `events`, counted by a fresh matcher.
+fn fresh_loaded_bytes(events: &[WorkflowEvent]) -> u64 {
+    HistoryMatcher::new(events.to_vec()).loaded_bytes()
+}
+
+/// A resident drive counts only the events after its last count. The sum
+/// is the count of the whole history (issue #1975).
+#[test]
+fn a_resident_drive_counts_the_same_loaded_bytes_as_a_cold_one() {
+    let (_first, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let (_second, later) = activity_completed_events("log_email", serde_json::json!({"k": "v"}));
+    let all: Vec<WorkflowEvent> = events.iter().chain(&later).cloned().collect();
+
+    let mut matcher = HistoryMatcher::new(events.clone());
+    matcher.lend_events();
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events));
+    let held = matcher.reclaim_events().expect("the events come back");
+    matcher.restore_events(held).expect("the same events fit");
+    matcher.append_consumed_owned(later);
+
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&all));
+    assert_eq!(
+        matcher.lent_prefix_bytes.map(|(count, _)| count),
+        Some(all.len())
+    );
+}
+
+/// A matcher that gave its events back reports its kept count, but only
+/// for the number of events that came back.
+#[test]
+fn a_released_matcher_reports_its_kept_count() {
+    let (_id, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let mut matcher = HistoryMatcher::new(events.clone());
+    matcher.lend_events();
+    let bytes = matcher.loaded_bytes();
+    assert_eq!(
+        matcher.released_prefix_bytes(events.len()),
+        None,
+        "still held"
+    );
+
+    let _held = matcher.reclaim_events().expect("the events come back");
+
+    assert_eq!(
+        matcher.released_prefix_bytes(events.len()),
+        Some((events.len(), bytes))
+    );
+    assert_eq!(matcher.released_prefix_bytes(events.len() + 1), None);
+    assert_eq!(matcher.released_prefix_bytes(events.len() - 1), None);
+}
+
+/// A cold matcher that takes the count of a declined resident counts only
+/// the events after it. The sum equals a fresh count of the whole history.
+#[test]
+fn a_seeded_matcher_counts_the_same_loaded_bytes_as_a_fresh_one() {
+    let (_first, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let (_second, later) = activity_completed_events("log_email", serde_json::json!({"k": "v"}));
+    let all: Vec<WorkflowEvent> = events.iter().chain(&later).cloned().collect();
+    let prefix = (events.len(), fresh_loaded_bytes(&events));
+
+    let mut cold = HistoryMatcher::new(all.clone());
+    cold.lend_events();
+    cold.seed_prefix_bytes(prefix);
+
+    assert_eq!(cold.lent_prefix_bytes, Some(prefix), "the seed is kept");
+    assert_eq!(cold.loaded_bytes(), fresh_loaded_bytes(&all));
+    assert_eq!(
+        cold.lent_prefix_bytes.map(|(count, _)| count),
+        Some(all.len())
+    );
+}
+
+/// An owned matcher, or a count of more events than the matcher holds,
+/// keeps no seed.
+#[test]
+fn a_matcher_refuses_a_seed_that_it_cannot_keep() {
+    let (_id, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let mut owned = HistoryMatcher::new(events.clone());
+    owned.seed_prefix_bytes((1, 1));
+    assert!(owned.lent_prefix_bytes.is_none(), "an owned matcher");
+
+    let mut lent = HistoryMatcher::new(events.clone());
+    lent.lend_events();
+    lent.seed_prefix_bytes((events.len() + 1, 1));
+    assert!(lent.lent_prefix_bytes.is_none(), "a count past the end");
+    assert_eq!(lent.loaded_bytes(), fresh_loaded_bytes(&events));
+}
+
+/// An owned matcher moves a matched output out of its event. It counts
+/// again on each call, so the count shows the event as it is now.
+#[test]
+fn an_owned_matcher_counts_its_events_as_they_are_now() {
+    let output = serde_json::json!({"email_id": "msg-001"});
+    let (_id, events) = activity_completed_events("send_email", output);
+    let mut matcher = HistoryMatcher::new(events.clone());
+    let before = matcher.loaded_bytes();
+    assert_eq!(before, fresh_loaded_bytes(&events));
+
+    let _ = matcher.match_activity("send_email");
+
+    assert!(matcher.loaded_bytes() < before, "the output is gone");
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&matcher.events));
+    assert!(matcher.lent_prefix_bytes.is_none());
+}
+
+/// A view cut drops the kept count. The count after the cut and after its
+/// restore matches a fresh count of the same events.
+#[test]
+fn a_view_cut_counts_only_the_events_in_view() {
+    let (_id, events) = activity_completed_events("send_email", serde_json::json!("a"));
+    let mut matcher = HistoryMatcher::new(events.clone());
+    matcher.lend_events();
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events));
+
+    let cut = matcher.cut_view(1).expect("the cut hides an event");
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events[..1]));
+    matcher.restore_view(cut);
+    assert_eq!(matcher.loaded_bytes(), fresh_loaded_bytes(&events));
+}
+
+/// A failed reclaim gives the events to the matcher. It drops the kept
+/// count, because it may now change its events.
+#[test]
+fn a_failed_reclaim_drops_the_kept_count() {
+    let (id, events) = activity_completed_events("send_email", Value::Null);
+    let mut matcher = HistoryMatcher::new(events);
+    matcher.lend_events();
+    let _ = matcher.loaded_bytes();
+    matcher.append_consumed(&[WorkflowEvent::ActivityCompleted {
+        activity_id: id,
+        output: Value::Null,
+    }]);
+
+    assert!(matcher.reclaim_events().is_none(), "the count changed");
+    assert!(matcher.lent_prefix_bytes.is_none());
+}
+
 /// A cloning resident append adds events that the caller did not lend.
 #[test]
 fn a_lent_matcher_returns_nothing_after_an_append() {
@@ -5111,6 +5248,108 @@ fn matcher_external_activity_preserves_detached_spawn_before_external_completion
     );
 }
 
+/// One pending external activity, the event `between`, then its result.
+fn external_with(between: WorkflowEvent, output: &Value) -> Vec<WorkflowEvent> {
+    let activity_id = ActivityExecId::new();
+    let token = ExternalActivityToken::new();
+    vec![
+        WorkflowEvent::ActivityAwaitingExternal {
+            activity_id,
+            token,
+            name: "ship_order".into(),
+            input: Value::Null,
+            queue: "fulfillment".into(),
+            schedule_to_close_secs: 60,
+        },
+        between,
+        WorkflowEvent::ActivityCompletedExternally {
+            activity_id,
+            token,
+            output: output.clone(),
+        },
+    ]
+}
+
+#[test]
+fn match_external_activity_reads_past_a_side_effect() {
+    let output = serde_json::json!({"accepted": true});
+    let side_effect = WorkflowEvent::SideEffectRecorded {
+        kind: SideEffectKind::Custom,
+        name: Some("tag".into()),
+        value: serde_json::json!(7),
+    };
+    let mut matcher = HistoryMatcher::new(external_with(side_effect, &output));
+
+    assert_eq!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::Matched { output }
+    );
+    assert_eq!(
+        matcher.match_side_effect("tag"),
+        HistoryMatch::Matched {
+            output: serde_json::json!(7)
+        }
+    );
+    assert_eq!(matcher.first_unconsumed_command_event(), None);
+}
+
+#[test]
+fn match_external_activity_reads_past_a_marker() {
+    let output = serde_json::json!("done");
+    let marker = WorkflowEvent::MarkerRecorded {
+        name: "version:v1".into(),
+        details: serde_json::json!(2),
+    };
+    let mut matcher = HistoryMatcher::new(external_with(marker, &output));
+
+    assert_eq!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::Matched { output }
+    );
+    assert_eq!(matcher.match_version("v1", 1, 3), 2);
+}
+
+#[test]
+fn match_external_activity_reads_past_a_sibling_timer_fire() {
+    let output = serde_json::json!(1);
+    let fired = WorkflowEvent::TimerFired {
+        timer_id: TimerId::new("gate"),
+    };
+    let mut matcher = HistoryMatcher::new(external_with(fired, &output));
+
+    assert_eq!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::Matched { output }
+    );
+    assert_eq!(matcher.match_timer_or_cancel("gate"), TimerFireMatch::Fired);
+    assert_eq!(matcher.first_unconsumed_command_event(), None);
+}
+
+#[test]
+fn a_pending_external_activity_rewinds_to_a_crossed_side_effect() {
+    let mut events = external_with(
+        WorkflowEvent::SideEffectRecorded {
+            kind: SideEffectKind::Custom,
+            name: Some("tag".into()),
+            value: serde_json::json!(7),
+        },
+        &Value::Null,
+    );
+    events.pop();
+    let mut matcher = HistoryMatcher::new(events);
+
+    assert!(matches!(
+        matcher.match_external_activity("ship_order"),
+        HistoryMatch::AwaitingExternalCompletion { .. }
+    ));
+    assert_eq!(
+        matcher.match_side_effect("tag"),
+        HistoryMatch::Matched {
+            output: serde_json::json!(7)
+        }
+    );
+}
+
 #[test]
 fn matcher_external_signal_preserves_detached_spawn_before_delivery() {
     let signal_id = ExternalSignalId::new();
@@ -7651,6 +7890,224 @@ fn child_or_timer_stashes_interleaved_external_await_triplet() {
             output: serde_json::json!({"done": true})
         }
     );
+}
+
+// ── The transparent external event set (Echo clone class) ─────────────
+//
+// Several replay scans restate the set that `is_transparent_external_event`
+// names. These tests pin that set, and the scans that do not have their own
+// characterization test above.
+
+/// Builds a fresh `ExternalSignalRequested` + `ExternalSignalDelivered`
+/// pair. It mirrors `external_cancel_triplet` for issue #492's signal family.
+fn external_signal_triplet() -> (ExecutionId, WorkflowEvent, WorkflowEvent) {
+    let signal_id = ExternalSignalId::new();
+    let target = ExecutionId::new();
+    let requested = WorkflowEvent::ExternalSignalRequested {
+        signal_id,
+        target: crate::types::ExternalTarget::ExecutionId(target),
+        signal_name: "poke".into(),
+        payload: serde_json::json!({"n": 1}),
+        idempotency_key: None,
+    };
+    let delivered = WorkflowEvent::ExternalSignalDelivered { signal_id };
+    (target, requested, delivered)
+}
+
+/// Builds one event of each transparent family, in a fixed order.
+fn every_transparent_family() -> (
+    crate::types::ExternalTarget,
+    ExecutionId,
+    ExecutionId,
+    Vec<WorkflowEvent>,
+) {
+    let (signal_target, signal_requested, signal_delivered) = external_signal_triplet();
+    let (_, cancel_target, cancel_requested, cancel_delivered) = external_cancel_triplet();
+    let (_, await_target, await_requested, await_resolved) = external_await_triplet();
+    let events = vec![
+        WorkflowEvent::SignalReceived {
+            signal_name: "nudge".into(),
+            payload: serde_json::json!({"k": 1}),
+        },
+        signal_requested,
+        signal_delivered,
+        cancel_requested,
+        cancel_delivered,
+        await_requested,
+        await_resolved,
+    ];
+    (cancel_target, await_target, signal_target, events)
+}
+
+#[test]
+fn the_transparent_external_event_set_is_signals_and_the_external_families() {
+    let (signal_target, signal_requested, signal_delivered) = external_signal_triplet();
+    let signal_id = match &signal_requested {
+        WorkflowEvent::ExternalSignalRequested { signal_id, .. } => *signal_id,
+        _ => unreachable!("the helper builds a request"),
+    };
+    let (cancel_id, _, cancel_requested, cancel_delivered) = external_cancel_triplet();
+    let (await_id, await_target, await_requested, await_resolved) = external_await_triplet();
+    let inside = [
+        WorkflowEvent::SignalReceived {
+            signal_name: "nudge".into(),
+            payload: Value::Null,
+        },
+        signal_requested,
+        signal_delivered,
+        WorkflowEvent::ExternalSignalFailed {
+            signal_id,
+            reason_code: "gone".into(),
+        },
+        cancel_requested,
+        cancel_delivered,
+        WorkflowEvent::ExternalCancelFailed {
+            cancel_id,
+            reason_code: "gone".into(),
+        },
+        await_requested,
+        await_resolved,
+        WorkflowEvent::ExternalAwaitFailed {
+            await_id,
+            reason_code: "gone".into(),
+            message: None,
+            error_type: None,
+            details: None,
+            non_retryable: None,
+        },
+    ];
+    for event in &inside {
+        assert!(
+            HistoryMatcher::is_transparent_external_event(event),
+            "{event:?} must be transparent"
+        );
+        // The stash handles each event that the predicate admits.
+        let mut matcher = HistoryMatcher::new(vec![event.clone()]);
+        matcher.stash_transparent_external_event(0);
+    }
+    let outside = [
+        WorkflowEvent::TimerStarted {
+            timer_id: TimerId::new("t"),
+            duration_secs: 1,
+        },
+        WorkflowEvent::TimerFired {
+            timer_id: TimerId::new("t"),
+        },
+        WorkflowEvent::TimerCancelled {
+            timer_id: TimerId::new("t"),
+        },
+        child_started_event(signal_target),
+        WorkflowEvent::ChildWorkflowSpawnedDetached {
+            child_id: await_target,
+            workflow_name: "monitor".into(),
+            input: Value::Null,
+            parent_close_policy: ParentClosePolicy::Abandon,
+        },
+        WorkflowEvent::ActivityCompleted {
+            activity_id: ActivityExecId::new(),
+            output: Value::Null,
+        },
+        update_done(UpdateId::new(), 1),
+    ];
+    for event in &outside {
+        assert!(
+            !HistoryMatcher::is_transparent_external_event(event),
+            "{event:?} must not be transparent"
+        );
+    }
+}
+
+#[test]
+fn timer_cancel_scan_crosses_every_transparent_family() {
+    let (cancel_target, await_target, _, family) = every_transparent_family();
+    let mut events = vec![WorkflowEvent::TimerStarted {
+        timer_id: TimerId::new("other"),
+        duration_secs: 60,
+    }];
+    events.extend(family);
+    events.push(WorkflowEvent::TimerCancelled {
+        timer_id: TimerId::new("idle"),
+    });
+    let mut matcher = HistoryMatcher::new(events);
+    assert_eq!(
+        matcher.match_timer_cancel("idle"),
+        HistoryMatch::Matched {
+            output: Value::Null
+        }
+    );
+    assert_eq!(
+        matcher.match_external_cancel(&cancel_target),
+        HistoryMatch::Matched {
+            output: Value::Null
+        }
+    );
+    assert_eq!(
+        matcher.match_external_await(await_target),
+        HistoryMatch::Matched {
+            output: serde_json::json!({"done": true})
+        }
+    );
+}
+
+#[test]
+fn timer_fire_scan_crosses_every_transparent_family() {
+    let (cancel_target, await_target, _, family) = every_transparent_family();
+    let mut events = vec![WorkflowEvent::TimerStarted {
+        timer_id: TimerId::new("other"),
+        duration_secs: 60,
+    }];
+    events.extend(family);
+    events.push(WorkflowEvent::TimerFired {
+        timer_id: TimerId::new("idle"),
+    });
+    let mut matcher = HistoryMatcher::new(events);
+    assert_eq!(matcher.match_timer_or_cancel("idle"), TimerFireMatch::Fired);
+    assert_eq!(
+        matcher.match_external_cancel(&cancel_target),
+        HistoryMatch::Matched {
+            output: Value::Null
+        }
+    );
+    assert_eq!(
+        matcher.match_external_await(await_target),
+        HistoryMatch::Matched {
+            output: serde_json::json!({"done": true})
+        }
+    );
+}
+
+#[test]
+fn child_start_peek_skips_every_transparent_family() {
+    let timer_id = child_timer_id();
+    let (_, _, _, family) = every_transparent_family();
+    let mut events = family.clone();
+    events.push(child_started_event(ExecutionId::new()));
+    events.extend(family);
+    events.push(WorkflowEvent::TimerStarted {
+        timer_id: timer_id.clone(),
+        duration_secs: 300,
+    });
+    let matcher = HistoryMatcher::new(events);
+    assert!(matcher.peek_child_start_at_cursor(timer_id.as_str()));
+    assert!(!matcher.peek_child_start_at_cursor("__child_timeout:2:other"));
+}
+
+#[test]
+fn child_start_peek_stops_at_a_structural_event() {
+    let timer_id = child_timer_id();
+    let events = vec![
+        WorkflowEvent::MarkerRecorded {
+            name: "m".into(),
+            details: Value::Null,
+        },
+        child_started_event(ExecutionId::new()),
+        WorkflowEvent::TimerStarted {
+            timer_id: timer_id.clone(),
+            duration_secs: 300,
+        },
+    ];
+    let matcher = HistoryMatcher::new(events);
+    assert!(!matcher.peek_child_start_at_cursor(timer_id.as_str()));
 }
 
 // ── End-of-cycle command drift check (issue #1791) ────────────────────

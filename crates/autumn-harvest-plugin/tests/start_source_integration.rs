@@ -78,6 +78,7 @@ fn dummy_workflow<'a>(
 
 fn plain_info(name: &'static str) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

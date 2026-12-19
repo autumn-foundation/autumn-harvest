@@ -152,10 +152,7 @@ pub(super) struct PauseResumeRequest {
 }
 
 /// Resolve a request `jitter_secs`. An omitted value gets `default_schedule_jitter`.
-pub(super) fn requested_jitter(
-    jitter_secs: Option<u64>,
-    schedule: &Schedule,
-) -> std::time::Duration {
+pub fn requested_jitter(jitter_secs: Option<u64>, schedule: &Schedule) -> std::time::Duration {
     jitter_secs.map_or_else(
         || default_schedule_jitter(schedule),
         std::time::Duration::from_secs,
@@ -164,58 +161,58 @@ pub(super) fn requested_jitter(
 
 /// Request body for `POST /admin/schedules/workflow`.
 #[derive(Debug, Deserialize)]
-pub(super) struct CreateWorkflowScheduleRequest {
-    pub(super) workflow_name: String,
-    pub(super) schedule_expr: String,
+pub struct CreateWorkflowScheduleRequest {
+    pub workflow_name: String,
+    pub schedule_expr: String,
     /// IANA timezone the cron expression is evaluated in (e.g. `"America/Los_Angeles"`,
     /// `"Europe/London"`, `"UTC"`).
     ///
     /// Defaults to `"UTC"`. Ignored for `interval:*` and `manual` expressions.
     #[serde(default = "default_timezone")]
-    pub(super) timezone: String,
+    pub timezone: String,
     #[serde(default)]
-    pub(super) input: serde_json::Value,
+    pub input: serde_json::Value,
     #[serde(default)]
-    pub(super) catchup: bool,
+    pub catchup: bool,
     #[serde(default = "default_max_active_runs")]
-    pub(super) max_active_runs: u32,
+    pub max_active_runs: u32,
     #[serde(default)]
-    pub(super) paused: bool,
+    pub paused: bool,
     #[serde(default = "default_queue_name")]
-    pub(super) queue_name: String,
+    pub queue_name: String,
     /// Jitter window in seconds. `0` disables jitter. If the request omits this field, the schedule
     /// gets `default_schedule_jitter`.
     #[serde(default)]
-    pub(super) jitter_secs: Option<u64>,
+    pub jitter_secs: Option<u64>,
     /// Overlap policy string (e.g. `"skip"`, `"buffer_one"`, `"buffer_all"`,
     /// `"cancel_other"`, `"terminate_other"`, `"allow_all"`). Defaults to `"skip"`.
     #[serde(default = "default_overlap_policy")]
-    pub(super) overlap_policy: String,
+    pub overlap_policy: String,
     /// Maximum buffered slots under `BufferAll`. Defaults to `100`.
     #[serde(default = "default_buffer_all_max")]
-    pub(super) buffer_all_max: u32,
+    pub buffer_all_max: u32,
     /// Optional named calendar for business-day / holiday filtering.
     #[serde(default)]
-    pub(super) calendar: Option<String>,
+    pub calendar: Option<String>,
     /// What to do when the fire date is excluded by the calendar.
     /// Valid values: `"skip"`, `"run_next_business_day"`, `"run_prev_business_day"`.
     #[serde(default = "default_skip_policy")]
-    pub(super) skip_policy: String,
+    pub skip_policy: String,
     /// Auto-pause after this many consecutive `FAILED`/`TIMED_OUT` execution completions. `null`
     /// (the default) disables auto-pause.
     #[serde(default)]
-    pub(super) consecutive_failure_limit: Option<u32>,
+    pub consecutive_failure_limit: Option<u32>,
     /// Absolute UTC cutoff for this schedule. When `next_run_at >= end_at` the scheduler stops
     /// firing and marks the schedule exhausted. `null` (the default) = no cutoff.
     #[serde(
         default,
         deserialize_with = "autumn_harvest::time::parse::de::optional"
     )]
-    pub(super) end_at: Option<jiff::Timestamp>,
+    pub end_at: Option<jiff::Timestamp>,
     /// Total run budget for this schedule. Once `runs_started` reaches `max_runs` the schedule is
     /// exhausted. `null` = no limit.
     #[serde(default)]
-    pub(super) max_runs: Option<u32>,
+    pub max_runs: Option<u32>,
     /// Bounded catchup policy mode: one of `"skip_all"`, `"most_recent"`, `"window"`,
     /// `"unbounded"`. When omitted the legacy `catchup` bool governs catchup behaviour and the
     /// policy columns are left NULL. `"window"` additionally reads `catchup_window_secs`.
@@ -224,18 +221,18 @@ pub(super) struct CreateWorkflowScheduleRequest {
     /// resets the stored policy to "unset" (legacy-bool semantics). Send the
     /// mode explicitly to keep a bounded policy.
     #[serde(default)]
-    pub(super) catchup_policy: Option<String>,
+    pub catchup_policy: Option<String>,
     /// Window length in seconds for `catchup_policy = "window"`. Ignored for every other mode.
     /// `null`/omitted defaults to `0`.
     #[serde(default)]
-    pub(super) catchup_window_secs: Option<i64>,
+    pub catchup_window_secs: Option<i64>,
     /// Schedule-level workflow retry policy. When set, scheduler fires, backfills, and trigger-now
     /// runs for this schedule auto-retry a `FAILED` run per this policy (taking precedence over the
     /// workflow-type default). As with every field on this upsert endpoint, omitting it on an
     /// update resets the stored policy to NULL. The workflow-type default then applies. Send it
     /// explicitly to keep a schedule policy.
     #[serde(default)]
-    pub(super) retry_policy: Option<autumn_harvest::RetryPolicy>,
+    pub retry_policy: Option<autumn_harvest::RetryPolicy>,
 }
 
 /// Deserialize helper for tri-state PATCH fields.
@@ -275,52 +272,52 @@ where
 #[allow(clippy::option_option)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct UpdateWorkflowScheduleRequest {
+pub struct UpdateWorkflowScheduleRequest {
     /// NOT editable — present in the struct only to produce a targeted 400.
-    pub(super) workflow_name: Option<String>,
+    pub workflow_name: Option<String>,
     /// New schedule expression, mirroring the create vocabulary:
     /// bare cron / `cron:<expr>` / `cron_tz:<tz>:<expr>` / `interval:<secs>` /
     /// `manual`.
-    pub(super) schedule_expr: Option<String>,
+    pub schedule_expr: Option<String>,
     /// New IANA timezone for the cron expression. When provided without
     /// `schedule_expr`, the stored cron expression is re-anchored in this
     /// timezone. Ignored for interval/manual schedules (mirrors create).
-    pub(super) timezone: Option<String>,
-    pub(super) input: Option<serde_json::Value>,
-    pub(super) catchup: Option<bool>,
-    pub(super) max_active_runs: Option<u32>,
-    pub(super) queue_name: Option<String>,
-    pub(super) jitter_secs: Option<u64>,
-    pub(super) overlap_policy: Option<String>,
-    pub(super) buffer_all_max: Option<u32>,
+    pub timezone: Option<String>,
+    pub input: Option<serde_json::Value>,
+    pub catchup: Option<bool>,
+    pub max_active_runs: Option<u32>,
+    pub queue_name: Option<String>,
+    pub jitter_secs: Option<u64>,
+    pub overlap_policy: Option<String>,
+    pub buffer_all_max: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_tristate")]
-    pub(super) calendar: Option<Option<String>>,
-    pub(super) skip_policy: Option<String>,
+    pub calendar: Option<Option<String>>,
+    pub skip_policy: Option<String>,
     #[serde(default, deserialize_with = "deserialize_tristate")]
-    pub(super) consecutive_failure_limit: Option<Option<u32>>,
+    pub consecutive_failure_limit: Option<Option<u32>>,
     #[serde(
         default,
         deserialize_with = "autumn_harvest::time::parse::de::tristate"
     )]
-    pub(super) end_at: Option<Option<jiff::Timestamp>>,
+    pub end_at: Option<Option<jiff::Timestamp>>,
     #[serde(default, deserialize_with = "deserialize_tristate")]
-    pub(super) max_runs: Option<Option<u32>>,
+    pub max_runs: Option<Option<u32>>,
     #[serde(default, deserialize_with = "deserialize_tristate")]
-    pub(super) catchup_policy: Option<Option<String>>,
-    pub(super) catchup_window_secs: Option<i64>,
+    pub catchup_policy: Option<Option<String>>,
+    pub catchup_window_secs: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_tristate")]
-    pub(super) retry_policy: Option<Option<autumn_harvest::RetryPolicy>>,
+    pub retry_policy: Option<Option<autumn_harvest::RetryPolicy>>,
     /// Delete the stored override of a code-declared schedule before the other fields apply. With
     /// no other field, the schedule returns to its code value.
     #[serde(default)]
-    pub(super) clear_override: bool,
+    pub clear_override: bool,
     /// The operator's reason, stored with the override of a code-declared schedule.
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 impl UpdateWorkflowScheduleRequest {
     /// Whether the request edits a field, beyond `clear_override` and `reason`.
-    pub(super) const fn has_edit_fields(&self) -> bool {
+    pub const fn has_edit_fields(&self) -> bool {
         self.workflow_name.is_some()
             || self.schedule_expr.is_some()
             || self.timezone.is_some()

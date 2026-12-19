@@ -72,6 +72,21 @@ impl CacheKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// This key in `namespace`: the hash of the namespace and this key.
+    ///
+    /// A store scope keys the index with it. So two namespaces never share
+    /// an index entry.
+    pub(crate) fn in_namespace(&self, namespace: &str) -> Self {
+        let material = format!("{namespace}/{}", self.0);
+        Self(hex(&Sha256::digest(material.as_bytes())))
+    }
+
+    /// A key with the text `digest`, for a test.
+    #[cfg(test)]
+    pub(crate) fn from_digest(digest: &str) -> Self {
+        Self(digest.to_owned())
+    }
 }
 
 /// Maps a [`CacheKey`] to the key of its blob in the [`PayloadStore`].
@@ -267,6 +282,19 @@ impl ResponseCache {
             namespace: String::new(),
             max_age: None,
         }
+    }
+
+    /// This cache with its index replaced by `map` of it. A
+    /// [`CacheScope::Shared`] cache keeps its index, so each tenant still
+    /// shares its entries.
+    pub(crate) fn map_index(
+        mut self,
+        map: impl FnOnce(Arc<dyn CacheIndex>) -> Arc<dyn CacheIndex>,
+    ) -> Self {
+        if self.scope == CacheScope::Tenant {
+            self.index = map(self.index);
+        }
+        self
     }
 
     /// Set who may share an entry. The default is [`CacheScope::Tenant`].

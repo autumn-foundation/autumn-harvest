@@ -56,12 +56,13 @@ The comparison is strict, except for these rules in `compare.rs`:
 
 | Rule | What it relaxes | Why |
 |------|-----------------|-----|
-| N1 | Drops `ActivityStarted`. | Only the Postgres worker records a claim. The matcher skips it. |
+| N1 | Drops `ActivityStarted`. | Both backends record it, but its place on Postgres depends on timing. The matcher skips it. |
 | N2 | Masks `timestamp` and each `*_at` key at the top of the event data. Gives each UUID an alias by first appearance, such as `<id2>`. The outcome gets the same aliases. | Each backend mints its own ids and instants. An alias keeps the relations between ids. |
 | N3 | Masks the value of a `Uuid`, `Random` or `Now` side effect. | The runtime seeds it from the execution id or the clock. |
 | N4 | Moves the external signal, cancel and await requests to the front of each run of command events. | Postgres writes them in a phase of their own. The matcher reads each kind with its own cursor. |
 | N5 | Sorts each run of `ActivityCompleted` events by activity alias. | Postgres finishes parallel activities in any order. The matcher finds each result by its activity id. |
 | N6 | Moves each race-loser cancellation to the end of its run of command events. | Postgres writes the cancellations after the other command events of the cycle. |
+| N7 | Masks the `lock_seq` of a `MutexGranted`. | Postgres takes it from one sequence for the whole database. A replay reads the recorded value. |
 
 Add a rule only with its reason, here and in `compare.rs`.
 

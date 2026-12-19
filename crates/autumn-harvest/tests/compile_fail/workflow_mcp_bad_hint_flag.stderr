@@ -1,0 +1,5 @@
+error: expected boolean literal
+ --> tests/compile_fail/workflow_mcp_bad_hint_flag.rs:5:33
+  |
+5 | #[workflow(mcp, additive_only = "yes")]
+  |                                 ^^^^^

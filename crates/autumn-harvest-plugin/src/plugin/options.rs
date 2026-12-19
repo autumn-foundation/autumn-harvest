@@ -136,6 +136,17 @@ impl HarvestPlugin {
         self
     }
 
+    /// Turn on the opt-in write ledger of agent writes (issue #3073).
+    ///
+    /// It calls `HarvestBuilder::write_ledger`, so it works on both
+    /// backends. On SQLite the driver passes the config to each runtime, a
+    /// tenant runtime included. The ledger is off by default.
+    #[must_use]
+    pub fn write_ledger(mut self, config: autumn_harvest::write_ledger::WriteLedgerConfig) -> Self {
+        self.builder = self.builder.write_ledger(config);
+        self
+    }
+
     /// Configure the background retention job (history/audit pruning).
     #[must_use]
     pub fn retention(mut self, config: autumn_harvest::retention::RetentionConfig) -> Self {
@@ -253,6 +264,7 @@ impl HarvestPlugin {
 
     /// Set the time before a held dispatch reference returns to the channel
     /// (autumn#1720). Only a worker with a dispatch channel uses it. The
+    /// SQLite driver also wakes at it while it holds a ready task. The
     /// default is 5 seconds. The minimum is 1 second.
     #[must_use]
     pub const fn cost_hold_recheck(mut self, recheck: std::time::Duration) -> Self {

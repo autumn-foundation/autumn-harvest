@@ -32,6 +32,9 @@ mod wire_parity;
 #[path = "sqlite_plugin/read_parity.rs"]
 mod read_parity;
 
+#[path = "sqlite_plugin/summary_parity.rs"]
+mod summary_parity;
+
 #[path = "support/token_contract.rs"]
 mod token_contract;
 
@@ -72,6 +75,60 @@ mod route_parity;
 
 #[path = "sqlite_plugin/builtin_undo.rs"]
 mod builtin_undo;
+
+#[path = "sqlite_plugin/pause_parity.rs"]
+mod pause_parity;
+
+#[path = "sqlite_plugin/reset_parity.rs"]
+mod reset_parity;
+
+#[path = "sqlite_plugin/fork_rerun_parity.rs"]
+mod fork_rerun_parity;
+
+#[path = "sqlite_plugin/schedule_routes_parity.rs"]
+mod schedule_routes_parity;
+
+#[path = "sqlite_plugin/circuit_rate_parity.rs"]
+mod circuit_rate_parity;
+
+#[path = "sqlite_plugin/activity_ops_parity.rs"]
+mod activity_ops_parity;
+
+#[path = "sqlite_plugin/handler_parity.rs"]
+mod handler_parity;
+
+#[path = "sqlite_plugin/gate_parity.rs"]
+mod gate_parity;
+
+#[path = "sqlite_plugin/triage_parity.rs"]
+mod triage_parity;
+
+#[path = "sqlite_plugin/admin_read_parity.rs"]
+mod admin_read_parity;
+
+#[path = "sqlite_plugin/version_read_parity.rs"]
+mod version_read_parity;
+
+#[path = "sqlite_plugin/payload_codec_parity.rs"]
+mod payload_codec_parity;
+
+#[path = "sqlite_plugin/erase_parity.rs"]
+mod erase_parity;
+
+#[path = "sqlite_plugin/codec_rotation_parity.rs"]
+mod codec_rotation_parity;
+
+#[path = "sqlite_plugin/observability_parity.rs"]
+mod observability_parity;
+
+#[path = "sqlite_plugin/tenant_parity.rs"]
+mod tenant_parity;
+
+#[path = "sqlite_plugin/audit_parity.rs"]
+mod audit_parity;
+
+#[path = "sqlite_plugin/agent_routes_parity.rs"]
+mod agent_routes_parity;
 
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
@@ -334,41 +391,115 @@ async fn app_code_gets_the_handle_from_the_app_state() {
 #[test]
 fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
     let dir = tempfile::tempdir().unwrap();
-    let built = std::panic::catch_unwind(|| {
-        TestApp::new()
-            .config(config(dir.path()))
-            .plugin(plugin().decode_payloads_on_read())
-    });
+    let built =
+        std::panic::catch_unwind(|| {
+            TestApp::new()
+                .config(config(dir.path()))
+                .plugin(plugin().synthetic_canary(
+                    autumn_harvest_plugin::canary::CanaryConfig::new(Duration::from_secs(30)),
+                ))
+        });
     let payload = built.err().expect("the build refuses the option");
     let message = payload
         .downcast_ref::<String>()
         .cloned()
         .unwrap_or_default();
     assert!(
-        message.contains("decode_payloads_on_read (#2945)"),
+        message.contains("HarvestPlugin::synthetic_canary (#2946)"),
         "{message}"
     );
 }
 
-/// The SQLite worker reads no cost hold, so the plugin refuses the option
-/// rather than run a held type (autumn#1720).
+/// The SQLite driver holds a cost-deferrable activity while the autumn cost
+/// signal is high, as the Postgres worker does (autumn#1720). The run waits
+/// with its task `PENDING`. When the signal falls, the next pass runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cost_deferrable_activity_waits_for_the_signal_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let signal = autumn_web::cost::CostSignal::new(Some(400.0));
+    signal.set(520.0);
+    let app_signal = signal.clone();
+    let client = TestApp::new()
+        .config(config(dir.path()))
+        .profile("dev")
+        .state_initializer(move |state| state.insert_extension(app_signal))
+        .plugin(
+            plugin()
+                .cost_deferrable_activities(["shout"])
+                .cost_hold_recheck(Duration::from_secs(1)),
+        )
+        .build();
+    let exec = start(&client, &json!({ "input": "elk", "workflow_id": "w-cost" })).await;
+    let history = format!("/harvest/workflows/{exec}/history");
+    wait_for(&client, &history, |body| {
+        body["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|e| e["type"] == "ActivityScheduled"))
+    })
+    .await;
+    // Many passes run while the signal stays high. None of them runs the
+    // held activity.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let body: Value = client.get(&history).send().await.json();
+    assert!(
+        !body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "ActivityCompleted"),
+        "a held activity must not run: {body}"
+    );
+    let detail: Value = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .json();
+    assert_eq!(detail["execution"]["state"], "RUNNING");
+
+    // The signal falls. The recheck wakes the driver, and the run moves on.
+    signal.set(250.0);
+    wait_for(&client, &history, |body| {
+        body["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|e| e["type"] == "ActivityCompleted"))
+    })
+    .await;
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    handle
+        .signal_by_workflow_id("greet", "w-cost", "go", json!(1), None)
+        .await
+        .unwrap();
+    let result = wait_completed(&client, &exec).await;
+    assert_eq!(result["output"]["shouted"], "hi ELK app=true");
+}
+
+/// Runs inline in its workflow task, so no cost hold can defer it.
+#[activity(local = true)]
+async fn tally(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// A local activity runs inline in its workflow task, so a hold cannot
+/// defer it. The SQLite build refuses it, as `try_build` does on Postgres.
 #[test]
-fn a_cost_hold_fails_the_build_on_sqlite() {
+fn a_cost_hold_on_a_local_activity_fails_the_build() {
     let dir = tempfile::tempdir().unwrap();
     let built = std::panic::catch_unwind(|| {
-        TestApp::new()
-            .config(config(dir.path()))
-            .plugin(plugin().cost_deferrable_activities(["shout"]))
+        TestApp::new().config(config(dir.path())).plugin(
+            plugin()
+                .activities(activities![tally])
+                .cost_deferrable_activities(["tally"]),
+        )
     });
-    let payload = built.err().expect("the build refuses the option");
+    let payload = built.err().expect("the build refuses the hold");
     let message = payload
         .downcast_ref::<String>()
         .cloned()
         .unwrap_or_default();
-    assert!(
-        message.contains("HarvestPlugin::cost_deferrable_activities (#2947)"),
-        "{message}"
-    );
+    assert!(message.contains("local activity 'tally'"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

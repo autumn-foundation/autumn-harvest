@@ -51,6 +51,12 @@ fn compile_fail_cases() {
     t.compile_fail("tests/compile_fail/workflow_dependency_paren_container.rs");
     t.compile_fail("tests/compile_fail/workflow_duplicate_dependency_attr.rs");
     t.compile_fail("tests/compile_fail/workflow_unsupported_attribute.rs");
+    // Issue #3064: the MCP export hints of `#[workflow(mcp)]` refuse a bad
+    // value, a duplicate and a workflow that is not exposed over MCP.
+    t.compile_fail("tests/compile_fail/workflow_mcp_hint_without_mcp.rs");
+    t.compile_fail("tests/compile_fail/workflow_mcp_bad_reversibility.rs");
+    t.compile_fail("tests/compile_fail/workflow_mcp_bad_hint_flag.rs");
+    t.compile_fail("tests/compile_fail/workflow_mcp_duplicate_hint.rs");
     // Issue #940 AC2: an unknown chaos injection-point name is a compile error.
     t.compile_fail("tests/compile_fail/chaos_unknown_point_is_compile_error.rs");
     // Issue #1985: a promise handle takes one wait at a time.

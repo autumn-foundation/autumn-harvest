@@ -42,3 +42,10 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT closed_at, exec_id, workflow_name FROM harvest_executions INDEXED BY idx_harvest_execution...` | `harvest_executions`: Search on `idx_harvest_executions_closed` |
 
+## `unpinned`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `WITH RECURSIVE descendant(id, depth) AS ( SELECT f.exec_id, 1 FROM harvest_executions f WHERE f.s...` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1`<br>`harvest_executions`: Search on `idx_harvest_executions_fork_source`<br>`harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |

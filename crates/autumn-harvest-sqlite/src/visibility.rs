@@ -31,7 +31,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// `exec_id`, `workflow_name` and `state` are not here. Every file has them,
 /// so a query fails on a table without them.
-const OPTIONAL_COLUMNS: [&str; 8] = [
+const OPTIONAL_COLUMNS: [&str; 22] = [
     "workflow_id",
     "started_at",
     "closed_at",
@@ -40,6 +40,42 @@ const OPTIONAL_COLUMNS: [&str; 8] = [
     "input_json",
     "output_json",
     "error",
+    "start_source",
+    "start_source_ref",
+    "owner",
+    "severity",
+    "triage_note",
+    "legal_hold_set_at",
+    "legal_hold_until",
+    "legal_hold_reason",
+    "legal_hold_actor",
+    "sla_ms",
+    "sla_deadline_at",
+    "sla_breached",
+    "sla_breached_at",
+    "tenant",
+];
+
+/// The columns that a describe reads after the columns of a summary, in
+/// the order that `description` reads them.
+const PAYLOAD_COLUMNS: [&str; 17] = [
+    "input_json",
+    "output_json",
+    "error",
+    "start_source",
+    "start_source_ref",
+    "owner",
+    "severity",
+    "triage_note",
+    "legal_hold_set_at",
+    "legal_hold_until",
+    "legal_hold_reason",
+    "legal_hold_actor",
+    "sla_ms",
+    "sla_deadline_at",
+    "sla_breached",
+    "sla_breached_at",
+    "tenant",
 ];
 
 /// One stored field, read without failing its row.
@@ -126,6 +162,14 @@ pub struct ExecutionFilter {
     /// A value must be a JSON string, number, boolean or `null`. Numbers
     /// compare as numbers, so `1` matches `1.0`.
     pub search_attributes: Vec<(String, Value)>,
+    /// Only runs with exactly this triage owner.
+    pub owner: Option<String>,
+    /// Only runs with exactly this triage severity.
+    pub severity: Option<String>,
+    /// Only runs under a legal hold that is active at this time.
+    pub legal_hold_at: Option<Timestamp>,
+    /// Only runs that breached their SLA. `false` matches every run.
+    pub sla_breached: bool,
     /// Only rows before this cursor. `None` reads from the newest row.
     pub before: Option<ListCursor>,
     /// The page size. `None` is [`DEFAULT_LIST_LIMIT`].
@@ -195,6 +239,36 @@ impl ExecutionFilter {
         self
     }
 
+    /// Only runs with the triage owner `owner`.
+    #[must_use]
+    pub fn owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    /// Only runs with the triage severity `severity`.
+    #[must_use]
+    pub fn severity(mut self, severity: impl Into<String>) -> Self {
+        self.severity = Some(severity.into());
+        self
+    }
+
+    /// Only runs under a legal hold that is active at `now`. A hold is
+    /// active when it is set and its end, if any, is after `now`.
+    #[must_use]
+    pub const fn legal_hold_at(mut self, now: Timestamp) -> Self {
+        self.legal_hold_at = Some(now);
+        self
+    }
+
+    /// Only runs that breached their SLA, as the Postgres list filter
+    /// `sla_breached=true` keeps them.
+    #[must_use]
+    pub const fn sla_breached(mut self) -> Self {
+        self.sla_breached = true;
+        self
+    }
+
     /// Only rows before `cursor`.
     #[must_use]
     pub const fn before(mut self, cursor: ListCursor) -> Self {
@@ -254,6 +328,36 @@ pub struct ExecutionDescription {
     pub output_json: Stored<String>,
     /// The failure, cancel or terminate reason.
     pub error: Stored<String>,
+    /// How the run started, such as `rerun` or `fork`. An ordinary start
+    /// on this backend has none.
+    pub start_source: Stored<String>,
+    /// The run that this run started from, if any.
+    pub start_source_ref: Stored<String>,
+    /// The triage owner tag.
+    pub owner: Stored<String>,
+    /// The triage severity tag.
+    pub severity: Stored<String>,
+    /// The triage note.
+    pub triage_note: Stored<String>,
+    /// When the legal hold was placed. A run with no hold has none.
+    pub legal_hold_set_at: Stored<Timestamp>,
+    /// When the legal hold ends. A hold with no end has none.
+    pub legal_hold_until: Stored<Timestamp>,
+    /// The reason of the legal hold.
+    pub legal_hold_reason: Stored<String>,
+    /// Who placed the legal hold.
+    pub legal_hold_actor: Stored<String>,
+    /// The soft SLA budget in milliseconds. A run with no SLA has none.
+    pub sla_ms: Stored<i64>,
+    /// The SLA deadline. A run with no SLA has none.
+    pub sla_deadline_at: Stored<Timestamp>,
+    /// Whether a drive pass saw the run pass its SLA deadline.
+    pub sla_breached: Stored<bool>,
+    /// When the breach scan flagged the run. A run with no breach has none.
+    pub sla_breached_at: Stored<Timestamp>,
+    /// The verified tenant of the run (issue #1977). A run with no tenant
+    /// has none.
+    pub tenant: Stored<String>,
 }
 
 /// One page of a listing, newest first.
@@ -271,7 +375,7 @@ pub struct ExecutionPage {
 /// a live [`SqliteRuntime`](crate::SqliteRuntime). It cannot migrate a file.
 /// A column that an older file does not have reads as [`Stored::Null`].
 pub struct SqliteReader {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl SqliteReader {
@@ -285,7 +389,27 @@ impl SqliteReader {
         // A read waits this long for the writer to commit, as the runtime's
         // own connection does.
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        crate::codec::install_identity(&conn)?;
         Ok(Self { conn })
+    }
+
+    /// Set the payload codecs of this reader.
+    ///
+    /// [`load_history`](Self::load_history) and
+    /// [`replay_input`](Self::replay_input) then decode with them. The
+    /// history page and the timed history serve the stored rows, as the
+    /// Postgres operator reads do. The default codecs are the identity
+    /// codecs, so a full load fails on an envelope of another codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the codec
+    /// functions.
+    pub fn set_payload_codecs(
+        &self,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> SqliteResult<()> {
+        crate::codec::install(&self.conn, codecs)
     }
 
     /// Calls `observe` after each statement that this reader finishes, as
@@ -411,6 +535,17 @@ impl SqliteReader {
         crate::store::successor(&self.conn, exec)
     }
 
+    /// The verified tenant of `exec`, or `None` for a run with no tenant
+    /// (issue #1977).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id. Returns
+    /// [`SqliteError::Sqlite`] if the query fails.
+    pub fn run_tenant(&self, exec: ExecutionId) -> SqliteResult<Option<String>> {
+        crate::store::run_tenant(&self.conn, exec)
+    }
+
     /// The parent run of `exec`, if it is a child run (issue #2489).
     ///
     /// # Errors
@@ -477,6 +612,82 @@ impl SqliteReader {
         since: Timestamp,
     ) -> SqliteResult<autumn_harvest::llm_ledger::LedgerTotal> {
         crate::llm_ledger::spend_for_search_attribute(&self.conn, key, value, since)
+    }
+
+    /// Every named calendar, by name. See
+    /// [`SqliteRuntime::list_calendars`](crate::SqliteRuntime::list_calendars).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_calendars(&self) -> SqliteResult<Vec<crate::CalendarRow>> {
+        crate::calendar::list_calendars(&self.conn)
+    }
+
+    /// The calendar `name` and its excluded dates, if it exists. See
+    /// [`SqliteRuntime::calendar`](crate::SqliteRuntime::calendar).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored date that does not
+    /// parse, and [`SqliteError::Sqlite`] if a query fails.
+    pub fn calendar(&self, name: &str) -> SqliteResult<Option<crate::CalendarDetail>> {
+        crate::calendar::calendar_detail(&self.conn, name)
+    }
+
+    /// The schedule decisions that `filter` keeps, newest first. See
+    /// [`SqliteRuntime::list_schedule_decisions`](crate::SqliteRuntime::list_schedule_decisions).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged detail, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn list_schedule_decisions(
+        &self,
+        filter: &crate::DecisionFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleDecision>> {
+        crate::schedule::decisions(&self.conn, filter)
+    }
+
+    /// The runs of the schedule `schedule`. See
+    /// [`SqliteRuntime::schedule_runs`](crate::SqliteRuntime::schedule_runs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_runs(
+        &self,
+        schedule: &str,
+        filter: &crate::ScheduleRunFilter,
+    ) -> SqliteResult<Vec<crate::ScheduleRun>> {
+        crate::schedule_runs::list(&self.conn, schedule, filter)
+    }
+
+    /// The newest backfill log row of each schedule. See
+    /// [`SqliteRuntime::last_backfills`](crate::SqliteRuntime::last_backfills).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a damaged row, or
+    /// [`SqliteError::Sqlite`] if the read fails.
+    pub fn last_backfills(&self) -> SqliteResult<Vec<crate::BackfillLog>> {
+        crate::schedule_backfill::last_backfills(&self.conn)
+    }
+
+    /// The scheduled runs of `schedule` by state. See
+    /// [`SqliteRuntime::schedule_run_summary`](crate::SqliteRuntime::schedule_run_summary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the read fails.
+    pub fn schedule_run_summary(
+        &self,
+        schedule: &str,
+        since: Option<jiff::Timestamp>,
+        until: Option<jiff::Timestamp>,
+    ) -> SqliteResult<Vec<crate::ScheduleRunCount>> {
+        crate::schedule_runs::summary(&self.conn, schedule, since, until)
     }
 
     /// Every stored schedule, by workflow name (issue #2471). See
@@ -552,6 +763,17 @@ impl SqliteReader {
         crate::runtime::admission_status::throttle_bucket(&self.conn, &bucket)
     }
 
+    /// Each token bucket, activity and start throttle, sorted by key.
+    ///
+    /// Postgres keeps both kinds in one table, so its list holds both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn rate_limit_buckets(&self) -> SqliteResult<Vec<crate::RateLimitBucketRow>> {
+        crate::rate_limit_admin::list_buckets(&self.conn)
+    }
+
     /// The open runs of each concurrency key, as a supersede counts them.
     ///
     /// # Errors
@@ -573,6 +795,95 @@ impl SqliteReader {
 
 /// The operator reads of the management API (issue #2468).
 impl SqliteReader {
+    /// Every stored schedule override, by workflow name.
+    ///
+    /// A DAG schedule names its DAG. A row whose fields do not parse is
+    /// listed with its text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_overrides(&self) -> SqliteResult<Vec<crate::ScheduleOverrideRow>> {
+        crate::admin_reads::schedule_overrides(&self.conn)
+    }
+
+    /// Each table of the current schema that the file lacks.
+    /// A file that the runtime migrated lacks none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn missing_schema_tables(&self) -> SqliteResult<Vec<String>> {
+        crate::admin_reads::missing_schema_tables(&self.conn)
+    }
+
+    /// Each `version:` marker of each run, oldest run first.
+    ///
+    /// `workflow_name` and `change_id` narrow the rows when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn version_markers(
+        &self,
+        workflow_name: Option<&str>,
+        change_id: Option<&str>,
+    ) -> SqliteResult<Vec<crate::VersionMarkerRow>> {
+        crate::version_reads::version_markers(&self.conn, workflow_name, change_id)
+    }
+
+    /// Each run of `workflow_name` with no `version:{change_id}` marker,
+    /// oldest first. The retirement check counts these runs as version `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn runs_without_marker(
+        &self,
+        workflow_name: &str,
+        change_id: &str,
+    ) -> SqliteResult<Vec<crate::RunStartRow>> {
+        crate::version_reads::runs_without_marker(&self.conn, workflow_name, change_id)
+    }
+
+    /// The open runs of each workflow type, by name, with up to `sample` of
+    /// their ids. `workflow_name` narrows the rows to one type when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn open_runs_by_workflow(
+        &self,
+        workflow_name: Option<&str>,
+        sample: usize,
+    ) -> SqliteResult<Vec<crate::OpenRunCount>> {
+        crate::version_reads::open_runs_by_workflow(&self.conn, workflow_name, sample)
+    }
+
+    /// The usage of each group in the window of `query`, by group name.
+    /// It has the metrics of the Postgres usage report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if a query fails.
+    pub fn usage(&self, query: &crate::UsageQuery) -> SqliteResult<Vec<crate::UsageRow>> {
+        crate::admin_reads::usage(&self.conn, query)
+    }
+
+    /// The summaries that match `query`, up to `limit` rows, as the
+    /// Postgres `list_execution_summaries` reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_summaries(
+        &self,
+        query: &autumn_harvest::retention::SummaryQuery,
+        limit: u32,
+    ) -> SqliteResult<Vec<crate::SummaryRow>> {
+        crate::summaries::list(&self.conn, query, limit)
+    }
+
     /// The number of runs per `(state, workflow_name)` group.
     ///
     /// # Errors
@@ -583,6 +894,16 @@ impl SqliteReader {
         filter: &crate::CountFilter,
     ) -> SqliteResult<Vec<crate::ExecutionCount>> {
         crate::operator::count(&self.conn, filter)
+    }
+
+    /// The activity task counts of each queue that has a live task, by
+    /// queue name. A task is due when its run time is at or before `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn queue_task_counts(&self, now: Timestamp) -> SqliteResult<Vec<crate::QueueTaskCounts>> {
+        crate::operator::queue_task_counts(&self.conn, now)
     }
 
     /// The child runs of each of `parents`, oldest start first, as on
@@ -691,7 +1012,18 @@ impl SqliteReader {
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
     /// read error.
     pub fn replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
-        crate::query::ReplayInput::load(&self.conn, exec)
+        crate::query::ReplayInput::load_installed(&self.conn, exec)
+    }
+
+    /// As [`replay_input`](Self::replay_input), with the history as the store
+    /// holds it. A codec envelope stays an envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id, or a
+    /// read error.
+    pub fn stored_replay_input(&self, exec: ExecutionId) -> SqliteResult<crate::ReplayInput> {
+        crate::query::ReplayInput::load_stored(&self.conn, exec)
     }
 }
 
@@ -843,7 +1175,7 @@ fn build_query(
         column("memo"),
     ];
     if payloads {
-        select.extend(["input_json", "output_json", "error"].map(column));
+        select.extend(PAYLOAD_COLUMNS.map(column));
     }
 
     let mut params = vec![Param::Integer(
@@ -909,6 +1241,7 @@ fn build_query(
     for (key, value) in &filter.search_attributes {
         terms.push(search_attr_term(&mut params, &attrs, key, value)?);
     }
+    triage_terms(&column, filter, &mut params, &mut terms);
     let limit = bind(
         &mut params,
         Param::Integer(i64::from(page_size(filter)) + 1),
@@ -919,6 +1252,34 @@ fn build_query(
         terms.join(" AND ")
     );
     Ok((sql, params))
+}
+
+/// Add the terms of the triage tags and the legal hold of `filter`.
+///
+/// `column` gives the name of a column, or `NULL` when the file lacks it.
+fn triage_terms(
+    column: &impl Fn(&str) -> String,
+    filter: &ExecutionFilter,
+    params: &mut Vec<Param>,
+    terms: &mut Vec<String>,
+) {
+    for (name, value) in [("owner", &filter.owner), ("severity", &filter.severity)] {
+        if let Some(value) = value {
+            let p = bind(params, Param::Text(value.clone()));
+            terms.push(format!("{} = {p}", column(name)));
+        }
+    }
+    if let Some(now) = filter.legal_hold_at {
+        // The predicate of `legal_hold_active`, as the Postgres list uses.
+        let p = bind(params, Param::Integer(now.as_microsecond()));
+        let (set_at, until) = (column("legal_hold_set_at"), column("legal_hold_until"));
+        terms.push(format!(
+            "{set_at} IS NOT NULL AND ({until} IS NULL OR {until} > {p})"
+        ));
+    }
+    if filter.sla_breached {
+        terms.push(format!("{} = 1", column("sla_breached")));
+    }
 }
 
 /// The term that matches rows whose search attribute `key` equals `value`.
@@ -976,7 +1337,7 @@ pub fn search_attr_term(
 const I64_RANGE_EDGE: f64 = 9_223_372_036_854_775_808.0;
 
 /// Push `value` and return its placeholder.
-fn bind(params: &mut Vec<Param>, value: Param) -> String {
+pub fn bind(params: &mut Vec<Param>, value: Param) -> String {
     params.push(value);
     format!("?{}", params.len())
 }
@@ -1007,7 +1368,43 @@ fn description(row: &Row<'_>) -> SqliteResult<ExecutionDescription> {
         input_json: text(row.get_ref(9)?),
         output_json: text(row.get_ref(10)?),
         error: text(row.get_ref(11)?),
+        start_source: text(row.get_ref(12)?),
+        start_source_ref: text(row.get_ref(13)?),
+        owner: text(row.get_ref(14)?),
+        severity: text(row.get_ref(15)?),
+        triage_note: text(row.get_ref(16)?),
+        legal_hold_set_at: time(row.get_ref(17)?),
+        legal_hold_until: time(row.get_ref(18)?),
+        legal_hold_reason: text(row.get_ref(19)?),
+        legal_hold_actor: text(row.get_ref(20)?),
+        sla_ms: integer(row.get_ref(21)?),
+        sla_deadline_at: millis_time(row.get_ref(22)?),
+        sla_breached: match integer(row.get_ref(23)?) {
+            Stored::Value(flag) => Stored::Value(flag != 0),
+            Stored::Null => Stored::Null,
+            Stored::Unreadable => Stored::Unreadable,
+        },
+        sla_breached_at: time(row.get_ref(24)?),
+        tenant: text(row.get_ref(25)?),
     })
+}
+
+/// An integer field.
+const fn integer(value: ValueRef<'_>) -> Stored<i64> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(int) => Stored::Value(int),
+        ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
+}
+
+/// An epoch-millisecond field.
+fn millis_time(value: ValueRef<'_>) -> Stored<Timestamp> {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(ms) => Stored::Value(autumn_harvest::time::from_millisecond_clamped(ms)),
+        ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => Stored::Unreadable,
+    }
 }
 
 /// A text field. A value of another class, or bytes that are not UTF-8, is
@@ -1060,7 +1457,10 @@ mod tests {
             .state("RUNNING")
             .workflow_id_prefix("order-")
             .started_after(jiff::Timestamp::now())
-            .search_attribute("stage", serde_json::json!("done"));
+            .search_attribute("stage", serde_json::json!("done"))
+            .owner("alice")
+            .severity("sev1")
+            .legal_hold_at(jiff::Timestamp::now());
         for payloads in [false, true] {
             let (sql, params) =
                 build_query(&present_columns(&conn).unwrap(), &filter, payloads).unwrap();

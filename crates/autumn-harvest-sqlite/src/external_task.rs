@@ -78,16 +78,23 @@ impl fmt::Display for ExternalTaskState {
 }
 
 impl ExternalTaskState {
+    /// The state of a stored name, such as `TIMED_OUT`. Any other name gives
+    /// `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "PENDING" => Some(Self::Pending),
+            "COMPLETED" => Some(Self::Completed),
+            "FAILED" => Some(Self::Failed),
+            "TIMED_OUT" => Some(Self::TimedOut),
+            "CANCELLED" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
     /// The state of a stored name. Any other name is a damaged row.
     fn parse(stored: &str) -> SqliteResult<Self> {
-        match stored {
-            "PENDING" => Ok(Self::Pending),
-            "COMPLETED" => Ok(Self::Completed),
-            "FAILED" => Ok(Self::Failed),
-            "TIMED_OUT" => Ok(Self::TimedOut),
-            "CANCELLED" => Ok(Self::Cancelled),
-            _ => Err(SqliteError::corrupt("harvest_external_tasks.state")),
-        }
+        Self::from_name(stored).ok_or_else(|| SqliteError::corrupt("harvest_external_tasks.state"))
     }
 }
 
@@ -100,14 +107,20 @@ impl ExternalTaskState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExternalHandoffFilter {
-    /// Only rows in this state.
-    pub state: Option<ExternalTaskState>,
+    /// Only rows in one of these states. An empty list reads every state.
+    pub states: Vec<ExternalTaskState>,
     /// Only rows of this activity name.
     pub activity_name: Option<String>,
+    /// Only rows of runs of this workflow name.
+    pub workflow_name: Option<String>,
     /// Only rows of this run.
     pub execution_id: Option<ExecutionId>,
     /// Only the row of this token.
     pub token: Option<ExternalActivityToken>,
+    /// Only rows with a deadline at or before this time.
+    pub due_before: Option<Timestamp>,
+    /// Only rows with a last update at or before this time.
+    pub updated_before: Option<Timestamp>,
     /// The most rows to return. `None` reads [`DEFAULT_HANDOFF_LIMIT`]
     /// rows. The read cuts a value to the range 1 to [`MAX_HANDOFF_LIMIT`].
     pub limit: Option<u32>,
@@ -126,10 +139,33 @@ impl ExternalHandoffFilter {
         Self::new().state(ExternalTaskState::Pending)
     }
 
-    /// Keep only the rows in `state`.
+    /// Keep also the rows in `state`. Each call adds one state to the list.
     #[must_use]
-    pub const fn state(mut self, state: ExternalTaskState) -> Self {
-        self.state = Some(state);
+    pub fn state(mut self, state: ExternalTaskState) -> Self {
+        if !self.states.contains(&state) {
+            self.states.push(state);
+        }
+        self
+    }
+
+    /// Keep only the rows of runs of the workflow `name`.
+    #[must_use]
+    pub fn workflow_name(mut self, name: impl Into<String>) -> Self {
+        self.workflow_name = Some(name.into());
+        self
+    }
+
+    /// Keep only the rows with a deadline at or before `at`.
+    #[must_use]
+    pub const fn due_before(mut self, at: Timestamp) -> Self {
+        self.due_before = Some(at);
+        self
+    }
+
+    /// Keep only the rows with a last update at or before `at`.
+    #[must_use]
+    pub const fn updated_before(mut self, at: Timestamp) -> Self {
+        self.updated_before = Some(at);
         self
     }
 
@@ -467,13 +503,22 @@ pub fn list(
     filter: &ExternalHandoffFilter,
 ) -> SqliteResult<Vec<ExternalHandoff>> {
     let limit = i64::from(filter.page_size());
+    let states = if filter.states.is_empty() {
+        None
+    } else {
+        let names: Vec<&str> = filter.states.iter().map(|s| s.as_str()).collect();
+        Some(serde_json::to_string(&names)?)
+    };
     let mut stmt = conn.prepare_cached(LIST_SQL)?;
     let rows = stmt.query_map(
         params![
-            filter.state.map(ExternalTaskState::as_str),
+            states,
             filter.activity_name,
             filter.execution_id.map(|e| e.to_string()),
             filter.token.map(|t| t.to_string()),
+            filter.workflow_name,
+            filter.due_before.map(Timestamp::as_millisecond),
+            filter.updated_before.map(Timestamp::as_millisecond),
             limit,
         ],
         |row| {
@@ -496,18 +541,22 @@ pub fn list(
     rows.map(|row| row?.decode()).collect()
 }
 
-/// A `NULL` parameter matches every row.
+/// A `NULL` parameter matches every row. `?1` is a JSON array of state
+/// names.
 const LIST_SQL: &str = "SELECT x.token, x.exec_id, e.workflow_id, e.workflow_name, \
        x.activity_id, x.name, x.queue, x.input_json, x.state, x.created_at, x.updated_at, \
        x.deadline_at \
      FROM harvest_external_tasks x \
      JOIN harvest_executions e ON e.exec_id = x.exec_id \
-     WHERE (?1 IS NULL OR x.state = ?1) \
+     WHERE (?1 IS NULL OR x.state IN (SELECT value FROM json_each(?1))) \
        AND (?2 IS NULL OR x.name = ?2) \
        AND (?3 IS NULL OR x.exec_id = ?3) \
        AND (?4 IS NULL OR x.token = ?4) \
+       AND (?5 IS NULL OR e.workflow_name = ?5) \
+       AND (?6 IS NULL OR x.deadline_at <= ?6) \
+       AND (?7 IS NULL OR x.updated_at <= ?7) \
      ORDER BY x.deadline_at ASC, x.updated_at DESC, x.token ASC \
-     LIMIT ?5";
+     LIMIT ?8";
 
 /// One stored row before the decode.
 struct RawHandoff {

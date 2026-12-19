@@ -104,6 +104,17 @@ impl HarvestBuilder {
         &self.retention
     }
 
+    /// The write ledger switch, or `None` when it is off (issue #3073).
+    ///
+    /// Pre-build counterpart of [`BuiltHarvest::write_ledger`]. The `SQLite`
+    /// plugin reads it, so both backends run the same switch.
+    #[must_use]
+    pub fn write_ledger_config(
+        &self,
+    ) -> Option<std::sync::Arc<crate::write_ledger::WriteLedgerConfig>> {
+        self.write_ledger.clone()
+    }
+
     /// Registered DAG metadata, in registration order.
     ///
     /// Pre-build counterpart of [`BuiltHarvest::dags`]. The plugin's MCP tool
@@ -135,6 +146,27 @@ impl HarvestBuilder {
     #[must_use]
     pub const fn payload_codecs(&self) -> &PayloadCodecs {
         &self.payload_codecs
+    }
+
+    /// The payload offloader that `build` makes, or `None` without a store.
+    ///
+    /// Pre-build counterpart of [`BuiltHarvest::payload_offloader`]. A
+    /// backend that never calls `build` reads the store and the
+    /// offload threshold here. The offloader records to the metrics of the
+    /// telemetry config, as the built one does.
+    #[must_use]
+    pub fn payload_offloader(
+        &self,
+    ) -> Option<std::sync::Arc<crate::payload_store::PayloadOffloader>> {
+        let store = self.payload_store.clone()?;
+        let metrics = self.telemetry.clone().unwrap_or_default().metrics;
+        Some(std::sync::Arc::new(
+            crate::payload_store::PayloadOffloader::new(
+                store,
+                self.payload_offload_threshold,
+                metrics,
+            ),
+        ))
     }
 
     /// Registered declarative query handlers, in registration order.

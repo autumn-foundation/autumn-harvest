@@ -57,12 +57,14 @@ impl ActivityContext {
             identity,
             is_local: false,
             keeps_run_tenant: true,
+            embedded_run_tenant: None,
             queue_name: String::new(),
             task_id: None,
             deadline: None,
             heartbeat_timeout: None,
             last_heartbeat_payload: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            write_ledger: crate::write_ledger::WriteLedgerSlot::default(),
             llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
@@ -117,6 +119,7 @@ impl ActivityContext {
             identity,
             is_local: false,
             keeps_run_tenant: true,
+            embedded_run_tenant: None,
             queue_name: String::new(),
             // The queue-row PK this attempt is running under — the id the
             // operator `retry-now`/`fail-now` routes address (issue #783).
@@ -125,6 +128,7 @@ impl ActivityContext {
             heartbeat_timeout: None,
             last_heartbeat_payload,
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            write_ledger: crate::write_ledger::WriteLedgerSlot::default(),
             llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
@@ -163,12 +167,14 @@ impl ActivityContext {
             // inline dispatch path, so it can never disagree with reality.
             is_local: true,
             keeps_run_tenant: true,
+            embedded_run_tenant: None,
             queue_name: String::new(),
             task_id: None,
             deadline: None,
             heartbeat_timeout: None,
             last_heartbeat_payload: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            write_ledger: crate::write_ledger::WriteLedgerSlot::default(),
             llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
@@ -225,6 +231,22 @@ impl ActivityContext {
                 .with_idempotency_key(key);
         ctx.keeps_run_tenant = false;
         ctx
+    }
+
+    /// Seed the verified tenant of the run, as an embedded backend read it
+    /// at claim (issue #1977).
+    ///
+    /// The context then keeps a run tenant, and
+    /// [`run_tenant`](Self::run_tenant) returns `tenant`. History never
+    /// records the value, so replay never depends on it.
+    ///
+    /// Not for activity authors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_embedded_run_tenant(mut self, tenant: Option<String>) -> Self {
+        self.keeps_run_tenant = true;
+        self.embedded_run_tenant = tenant;
+        self
     }
 
     /// Seed the checkpoint of the previous attempt and the auto-heartbeat
@@ -464,6 +486,23 @@ impl ActivityContext {
     #[must_use]
     pub const fn with_llm_budget(mut self, snapshot: crate::llm_budget::LlmBudgetSnapshot) -> Self {
         self.llm_budget = Some(snapshot);
+        self
+    }
+
+    /// Turn the write ledger on for this attempt (issue #3073).
+    ///
+    /// The worker calls it with the config of the run. `None` keeps the
+    /// ledger off, so the attempt stages nothing. An embedded backend calls
+    /// it too.
+    ///
+    /// Not for activity authors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_write_ledger(
+        mut self,
+        config: Option<std::sync::Arc<crate::write_ledger::WriteLedgerConfig>>,
+    ) -> Self {
+        self.write_ledger = crate::write_ledger::WriteLedgerSlot::new(config);
         self
     }
 

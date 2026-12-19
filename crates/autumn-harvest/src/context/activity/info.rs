@@ -70,6 +70,93 @@ impl ActivityContext {
         self.llm_calls.take()
     }
 
+    // ── Write ledger (issue #3073) ────────────────────────────────────────
+
+    /// Whether the run opted in to the write ledger (issue #3073).
+    ///
+    /// The switch is off by default. A write-path activity stages an entry
+    /// only when this is `true`. Replay never runs an activity, so it never
+    /// reads the switch.
+    #[must_use]
+    pub const fn write_ledger_enabled(&self) -> bool {
+        self.write_ledger.enabled()
+    }
+
+    /// A new ledger entry of `step` for this attempt (issue #3073).
+    ///
+    /// The entry names the run, the activity, its type and its attempt. Its
+    /// time is now. Set the other fields, then pass it to
+    /// [`Self::record_write`].
+    ///
+    /// Returns `None` when the switch is off, or when the activity type is
+    /// not a valid ledger code.
+    #[must_use]
+    pub fn write_ledger_entry(
+        &self,
+        step: crate::write_ledger::LedgerStep,
+    ) -> Option<crate::write_ledger::WriteLedgerEntry> {
+        self.write_ledger.entry(self.write_attempt(), step)
+    }
+
+    /// Stage one ledger entry of this attempt (issue #3073).
+    ///
+    /// The engine stores the staged entries in the transaction that
+    /// completes the attempt. A failed attempt drops them. With the switch
+    /// off, the call stages nothing and returns `Ok`.
+    ///
+    /// `input` and `output` are the bytes of the tool input and the tool
+    /// result. The engine digests them at commit, as an HMAC under the key
+    /// of the run. The ledger never stores the bytes. Only a call step may
+    /// pass them.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::write_ledger::WriteLedgerError`] in these cases:
+    ///
+    /// - The entry names another run, activity, type or attempt.
+    /// - The entry already holds a digest.
+    /// - A code-only step passes a value.
+    /// - The attempt already staged
+    ///   [`crate::write_ledger::MAX_LEDGER_ENTRIES_PER_ATTEMPT`] entries.
+    /// - The attempt already committed through `run_transactional`
+    ///   ([`crate::write_ledger::WriteLedgerError::AfterCommit`]). That
+    ///   commit stores the entries staged before it. So stage each entry
+    ///   before the commit, inside the closure or before the call.
+    pub fn record_write(
+        &self,
+        entry: crate::write_ledger::WriteLedgerEntry,
+        input: Option<&[u8]>,
+        output: Option<&[u8]>,
+    ) -> Result<(), crate::write_ledger::WriteLedgerError> {
+        #[cfg(feature = "db")]
+        if self.write_ledger.enabled() && self.transactional_commit_occurred() {
+            return Err(crate::write_ledger::WriteLedgerError::AfterCommit);
+        }
+        self.write_ledger
+            .record(self.write_attempt(), entry, input, output)
+    }
+
+    /// Take the staged ledger entries and empty the slot (issue #3073).
+    ///
+    /// The engine calls it when it writes the completion. Returns `None`
+    /// when the switch is off or nothing is staged.
+    ///
+    /// Not for activity authors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_staged_writes(&self) -> Option<crate::write_ledger::StagedWrites> {
+        self.write_ledger.take(self.execution_id())
+    }
+
+    fn write_attempt(&self) -> crate::write_ledger::AttemptIdentity<'_> {
+        crate::write_ledger::AttemptIdentity {
+            execution: self.execution_id(),
+            activity_id: self.activity_id(),
+            activity_type: self.activity_type(),
+            attempt: self.attempt(),
+        }
+    }
+
     /// The stable idempotency key for this logical activity invocation.
     ///
     /// Identical across all retry attempts for the same logical invocation
@@ -514,9 +601,10 @@ impl ActivityContext {
 
     /// Whether the backend stores a run tenant for [`run_tenant`](Self::run_tenant).
     ///
-    /// It is `false` on an embedded backend, such as `autumn-harvest-sqlite`.
-    /// There `run_tenant` always reads `None`, so a caller can use a tenant
-    /// that the input declares.
+    /// It is `false` on an embedded backend that keeps no run tenant. There
+    /// `run_tenant` always reads `None`, so a caller can use a tenant that the
+    /// input declares. `autumn-harvest-sqlite` keeps the tenant, so it is
+    /// `true` for each activity that a claim runs there.
     #[must_use]
     pub const fn keeps_run_tenant(&self) -> bool {
         self.keeps_run_tenant
@@ -527,7 +615,8 @@ impl ActivityContext {
     ///
     /// The value comes from `harvest_workflow_executions.tenant` (issue #1977).
     /// Each call runs one query. History does not record the value, so replay
-    /// never depends on it.
+    /// never depends on it. An embedded backend reads the value at claim, so
+    /// the call sends no query there.
     ///
     /// Returns `Ok(None)` for a run with no tenant. It also returns `Ok(None)`
     /// for a test context and for a build without the `db` feature.
@@ -572,7 +661,7 @@ impl ActivityContext {
                 HarvestError::Database(format!("execution {} is not on this shard", txn.exec_id))
             });
         }
-        Ok(None)
+        Ok(self.embedded_run_tenant.clone())
     }
 }
 
@@ -593,6 +682,33 @@ mod activity_info_tests {
             .with_queue_name("payments")
             .with_attempt(2)
             .with_max_attempts(5)
+    }
+
+    /// A ledger entry staged after `run_transactional` committed has no
+    /// commit left to store it in. The call refuses it, so the activity
+    /// learns that the call has no row (issue #3073).
+    #[cfg(feature = "db")]
+    #[test]
+    fn a_write_staged_after_a_transactional_commit_is_refused() {
+        let config = crate::write_ledger::WriteLedgerConfig::new(
+            crate::write_ledger::LedgerCode::new("root-1").expect("a code"),
+            crate::ledger_digest::LedgerRoot::generate(),
+        );
+        let ctx = configured().with_write_ledger(Some(std::sync::Arc::new(config)));
+        let entry = ctx
+            .write_ledger_entry(crate::write_ledger::LedgerStep::Call)
+            .expect("the switch is on");
+        ctx.record_write(entry, None, None)
+            .expect("before the commit the entry stages");
+        ctx.transactional_commit_occurred
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let late = ctx
+            .write_ledger_entry(crate::write_ledger::LedgerStep::Call)
+            .expect("the switch is on");
+        assert_eq!(
+            ctx.record_write(late, None, None),
+            Err(crate::write_ledger::WriteLedgerError::AfterCommit)
+        );
     }
 
     /// `with_activity_id` must keep the derived idempotency key in step.

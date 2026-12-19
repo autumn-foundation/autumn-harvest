@@ -516,6 +516,15 @@ Give each retention process the full shard list. The sweep checks only the
 databases in its own pool set. A reference on an unlisted database is
 invisible, and the sweep deletes that blob.
 
+The purge of a run applies the same check before it releases a blob of that
+run. It deletes the blob only when no database of the pool set references
+it. A content-addressed store gives one key to equal bytes, so a run on
+another shard can hold the same key. A failed check deletes no blob, and
+the orphan sweep collects it later.
+
+The SQLite backend applies the same rule to the files that share one store.
+See [A store that several files share](sqlite-backend.md#a-store-that-several-files-share).
+
 ---
 
 ## Operations & Debugging

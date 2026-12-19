@@ -42,3 +42,4 @@ them.
 | [0022](0022-end-user-authorization.md) | A tool call can wait for the end user to connect an account |
 | [0023](0023-write-reversibility.md) | A tool call carries a reversibility class, and a unit of work allows one pivot |
 | [0024](0024-wasm-sandbox-crate.md) | The wasmtime sandbox is its own crate |
+| [0025](0025-cross-platform-sandbox-backends.md) | Sandboxed code runs on every host, behind one isolation ladder |

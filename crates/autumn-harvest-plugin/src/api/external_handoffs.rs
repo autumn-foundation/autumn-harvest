@@ -302,3 +302,87 @@ fn unavailable_shards_summary(shards: &[UnavailableShard]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// The handoff filters of a raw list query, parsed as on Postgres.
+///
+/// The SQLite plugin reads the same query keys with this parser. So a key
+/// has the same meaning on both backends.
+#[cfg(feature = "sqlite")]
+pub fn parse_external_handoff_query(
+    raw_query: Option<&str>,
+) -> Result<external_task::ExternalHandoffFilters, AutumnError> {
+    let pairs = crate::strict_query::decode_or_autumn_error(raw_query)?;
+    parse_external_handoff_filters(&pairs)
+}
+
+/// The shard coverage of a store that holds one shard, `shard_id`.
+///
+/// A filter on another shard inspects nothing. It names that shard as
+/// unavailable, as the Postgres fan-out does for a shard with no pool.
+#[cfg(feature = "sqlite")]
+fn one_shard_coverage(
+    shard_id: i32,
+    target: Option<i32>,
+    matched: bool,
+) -> ExternalHandoffShardCoverage {
+    match target {
+        Some(target) if target != shard_id => ExternalHandoffShardCoverage {
+            inspected: Vec::new(),
+            matched: Vec::new(),
+            unavailable: vec![UnavailableShard {
+                shard_id: target,
+                reason: "shard pool is not configured".to_string(),
+            }],
+        },
+        _ => ExternalHandoffShardCoverage {
+            inspected: vec![shard_id],
+            matched: if matched { vec![shard_id] } else { Vec::new() },
+            unavailable: Vec::new(),
+        },
+    }
+}
+
+/// The list body of a store that holds one shard, `shard_id`.
+///
+/// `rows` are the sorted rows that `filters` select, cut to the limit. The
+/// body has the Postgres shape, field for field.
+#[cfg(feature = "sqlite")]
+pub fn one_shard_handoff_list(
+    rows: Vec<external_task::ExternalHandoffRow>,
+    filters: &external_task::ExternalHandoffFilters,
+    shard_id: i32,
+) -> serde_json::Value {
+    let coverage = one_shard_coverage(shard_id, filters.shard_id, !rows.is_empty());
+    let body = ExternalHandoffListResponse {
+        status: external_handoff_status(&coverage),
+        items: rows
+            .into_iter()
+            .map(ExternalHandoffResponse::from)
+            .collect(),
+        shard_coverage: coverage,
+    };
+    serde_json::to_value(body).unwrap_or(serde_json::Value::Null)
+}
+
+/// The detail body of `token` in a store that holds one shard, `shard_id`.
+///
+/// A missing row is a `404`, as on Postgres when every shard answered.
+#[cfg(feature = "sqlite")]
+pub fn one_shard_handoff_detail(
+    row: Option<external_task::ExternalHandoffRow>,
+    token: autumn_harvest::types::ExternalActivityToken,
+    shard_id: i32,
+) -> Result<serde_json::Value, AutumnError> {
+    let Some(row) = row else {
+        return Err(AutumnError::not_found_msg(format!(
+            "external handoff token {token}"
+        )));
+    };
+    let coverage = one_shard_coverage(shard_id, None, true);
+    let body = ExternalHandoffDetailResponse {
+        status: external_handoff_status(&coverage),
+        item: ExternalHandoffResponse::from(row),
+        shard_coverage: coverage,
+    };
+    Ok(serde_json::to_value(body).unwrap_or(serde_json::Value::Null))
+}

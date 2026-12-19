@@ -95,6 +95,7 @@ async fn test_replay_canary_api_endpoint() {
 
 fn activity_wf_info() -> autumn_harvest::info::WorkflowInfo {
     autumn_harvest::info::WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

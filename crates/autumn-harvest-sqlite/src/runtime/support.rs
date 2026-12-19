@@ -69,7 +69,8 @@ pub(super) fn drive_span_meta(
         execution_timeout: None,
         deadline_at: None,
         parent_execution_id,
-        // This backend does not record a start source (issue #2082).
+        // The worker passes no start source (issue #2082). The store sets the
+        // column for a batch, a fork, a reset and a re-run only.
         start_provenance: autumn_harvest::types::StartProvenance::default(),
         cancellation_reason: cancel_reason,
     }

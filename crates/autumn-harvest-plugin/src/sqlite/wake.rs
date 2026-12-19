@@ -128,6 +128,14 @@ enum Pending {
 /// A due row: its wake time and its tenant key.
 pub type DueRow = (i64, String);
 
+/// The count of deletes of one key at one moment.
+///
+/// A driver or a wake takes it as it begins. A later delete makes it old,
+/// and the book drops each change under an old generation. So a driver
+/// that began before a delete never writes the row again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Generation(u64);
+
 /// The wake times that wait for the control database.
 ///
 /// A driver never waits for the control database. It writes here, and the
@@ -138,6 +146,10 @@ pub struct WakeBook {
     /// owns, so a host that lost a range never overwrites the new owner.
     fleet: Option<DatabaseFleet>,
     pending: Mutex<HashMap<String, Pending>>,
+    /// The count of deletes of each key that this host deleted. It holds
+    /// one entry for each deleted key, so it grows only with deletes. Take
+    /// this lock before `pending`.
+    deletes: Mutex<HashMap<String, u64>>,
     /// One flush at a time. A flush takes the book under this lock, so an
     /// older value never lands after a newer one.
     flush_turn: tokio::sync::Mutex<()>,
@@ -173,6 +185,7 @@ impl WakeBook {
             pool,
             fleet,
             pending: Mutex::new(HashMap::new()),
+            deletes: Mutex::new(HashMap::new()),
             flush_turn: tokio::sync::Mutex::new(()),
         })
     }
@@ -181,20 +194,59 @@ impl WakeBook {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn lock_deletes(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.deletes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The generation of `tenant` now.
+    pub fn generation(&self, tenant: &FleetDbKey) -> Generation {
+        Generation(
+            self.lock_deletes()
+                .get(&tenant.name())
+                .copied()
+                .unwrap_or_default(),
+        )
+    }
+
     /// Record the wake time of `tenant`. `None` is no deadline.
     pub fn record(&self, tenant: &FleetDbKey, at: Option<i64>) {
+        let generation = self.generation(tenant);
+        self.record_in(tenant, at, generation);
+    }
+
+    /// Record the wake time of `tenant` under `generation`. A delete after
+    /// `generation` drops the change.
+    fn record_in(&self, tenant: &FleetDbKey, at: Option<i64>, generation: Generation) {
+        let name = tenant.name();
+        let deletes = self.lock_deletes();
+        if deletes.get(&name).copied().unwrap_or_default() != generation.0 {
+            return;
+        }
         let slot = tenant.routing_slot();
-        self.lock().insert(tenant.name(), Pending::Set { slot, at });
+        self.lock().insert(name, Pending::Set { slot, at });
+        // The check and the insert hold the delete lock, so no forget lands
+        // between them.
+        drop(deletes);
     }
 
-    /// Ask the next sweep to try `tenant` again after the retry delay.
-    pub fn defer(&self, tenant: &FleetDbKey) {
-        self.record(tenant, Some(now_ms().saturating_add(STUCK_RETRY_MS)));
+    /// Ask the next sweep to try `tenant` again after the retry delay. A
+    /// delete after `generation` drops the change.
+    pub fn defer(&self, tenant: &FleetDbKey, generation: Generation) {
+        let at = Some(now_ms().saturating_add(STUCK_RETRY_MS));
+        self.record_in(tenant, at, generation);
     }
 
-    /// Remove the row of `tenant`.
+    /// Remove the row of `tenant`. Each generation taken before this call
+    /// becomes old.
     pub fn forget(&self, tenant: &FleetDbKey) {
-        self.lock().insert(tenant.name(), Pending::Forget);
+        let name = tenant.name();
+        let mut deletes = self.lock_deletes();
+        let count = deletes.entry(name.clone()).or_default();
+        *count = count.saturating_add(1);
+        self.lock().insert(name, Pending::Forget);
+        // A record that checks the count after this call also sees the
+        // forget.
+        drop(deletes);
     }
 
     /// The ownership epoch under which this host writes the row of `name`.
@@ -388,6 +440,30 @@ pub fn report_value(
     Some(later().map_or(retry, |at| at.min(retry)))
 }
 
+/// The wake of a write ledger backlog that is due at `due`, for a stopped
+/// driver.
+///
+/// A closed file runs no pump, so rows that wait need a wake. A backlog
+/// that is due already waited through the last open. The wake drained what
+/// it could, so the rest waits for the retry delay. A broken sink or a
+/// chain that needs a re-anchor then never opens the tenant on each tick.
+const fn ledger_wake(due: i64, now: i64) -> i64 {
+    if due <= now {
+        now.saturating_add(STUCK_RETRY_MS)
+    } else {
+        due
+    }
+}
+
+/// The earlier of two optional times.
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 /// What the last idle point read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Last {
@@ -405,6 +481,8 @@ fn quiet(dirty: bool, last: Option<Last>, now: i64) -> bool {
 pub struct WakeReport {
     book: Arc<WakeBook>,
     tenant: FleetDbKey,
+    /// The generation of the tenant when the driver began.
+    generation: Generation,
     last: Option<Last>,
     /// The start of the last pass that made no progress.
     last_pass: i64,
@@ -416,10 +494,12 @@ impl WakeReport {
     /// The report of a driver that starts now. A crash before its first
     /// idle point leaves a due row, so the next sweep finishes the work.
     pub fn new(book: Arc<WakeBook>, tenant: FleetDbKey) -> Self {
-        book.record(&tenant, Some(now_ms()));
+        let generation = book.generation(&tenant);
+        book.record_in(&tenant, Some(now_ms()), generation);
         Self {
             book,
             tenant,
+            generation,
             last: None,
             last_pass: i64::MIN,
             dirty: true,
@@ -435,7 +515,8 @@ impl WakeReport {
         if !self.dirty {
             self.dirty = true;
             self.last = None;
-            self.book.record(&self.tenant, Some(now_ms()));
+            self.book
+                .record_in(&self.tenant, Some(now_ms()), self.generation);
         }
     }
 
@@ -466,7 +547,7 @@ impl WakeReport {
         self.last = Some(last);
         let later = || runtime.next_wake_after(pass_started).ok().flatten();
         let value = report_value(raw, last.stuck, later, now);
-        self.book.record(&self.tenant, value);
+        self.book.record_in(&self.tenant, value, self.generation);
     }
 
     /// The driver stops. Record the final value. The sweep writes it.
@@ -477,15 +558,22 @@ impl WakeReport {
     pub fn exit(&self, runtime: &SqliteRuntime) {
         let now = now_ms();
         if self.dirty {
-            self.book.record(&self.tenant, Some(now));
+            self.book
+                .record_in(&self.tenant, Some(now), self.generation);
             return;
         }
         // A backoff that ended after the last pass still counts.
         let raw = runtime.next_wake_since(self.last_pass).ok().flatten();
         let stuck = raw.is_some_and(|at| at <= self.last_pass);
         let later = || runtime.next_wake_after(self.last_pass).ok().flatten();
+        let value = report_value(raw, stuck, later, now);
+        let ledger = runtime
+            .write_ledger_due_at()
+            .ok()
+            .flatten()
+            .map(|due| ledger_wake(due, now));
         self.book
-            .record(&self.tenant, report_value(raw, stuck, later, now));
+            .record_in(&self.tenant, earliest(value, ledger), self.generation);
     }
 }
 
@@ -655,6 +743,8 @@ impl Drop for InFlight {
 /// not reopen on each tick. Only a fleet delete removes a row. A missing
 /// file can be a takeover that has not restored the tenant yet.
 async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
+    // A delete during the wake drops each retry that the wake records.
+    let generation = book.generation(key);
     let background = match fleet.database_fleet().open_background(key).await {
         Ok(Some(background)) => background,
         // No room now, a delete that removes the row, or another host that
@@ -662,14 +752,22 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
         Ok(None) | Err(FleetError::Deleting { .. } | FleetError::NotOwner { .. }) => return,
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot wake the tenant: it waits a minute");
-            book.defer(key);
+            book.defer(key, generation);
             return;
         }
     };
     let opened = background.opened;
     match fleet.handle_of(background.db).await {
         Ok(handle) => {
-            match tokio::time::timeout(WAKE_BUDGET, handle.settle()).await {
+            // The pump runs apart from the driver. So the wake streams the
+            // ledger rows of the drive itself before the fleet closes the
+            // tenant.
+            let settle = async {
+                handle.settle().await?;
+                super::ledger::drain(&handle).await;
+                Ok::<(), crate::sqlite::HarvestSqliteError>(())
+            };
+            match tokio::time::timeout(WAKE_BUDGET, settle).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::info!(tenant = %key, %error, "the woken tenant stopped before it was idle");
@@ -682,7 +780,7 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
         }
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot start the woken tenant: it waits a minute");
-            book.defer(key);
+            book.defer(key, generation);
         }
     }
     if opened {
@@ -983,6 +1081,49 @@ mod tests {
         assert!(at >= before && at <= now_ms());
     }
 
+    /// A delete wins over each driver that began before it. A sweep can wake
+    /// a tenant just before its delete. The late reports of that driver then
+    /// write no row. A driver that begins after the delete writes its row.
+    #[tokio::test]
+    async fn a_delete_wins_over_a_driver_that_began_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(dir.path()).await;
+        let acme = tenant("acme");
+        let t0 = 1_767_225_600_000;
+        let runtime = two_timers(dir.path(), t0).await;
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        book.flush().await.expect("flush");
+
+        book.forget(&acme);
+        report.idle(&runtime, t0);
+        report.touch();
+        report.exit(&runtime);
+        book.flush().await.expect("flush");
+        assert!(book.due_names(i64::MAX).await.unwrap().is_empty());
+
+        let mut later = WakeReport::new(Arc::clone(&book), acme.clone());
+        later.idle(&runtime, t0);
+        book.flush().await.expect("flush");
+        assert_eq!(book.due_names(i64::MAX).await.unwrap(), vec![acme.name()]);
+    }
+
+    /// A retry of a wake that began before a delete records nothing. A retry
+    /// under the generation of now records.
+    #[tokio::test]
+    async fn a_delete_drops_the_retry_of_an_older_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(dir.path()).await;
+        let acme = tenant("acme");
+        let old = book.generation(&acme);
+        book.forget(&acme);
+        book.lock().clear();
+
+        book.defer(&acme, old);
+        assert_eq!(book.pending_at(&acme), None);
+        book.defer(&acme, book.generation(&acme));
+        assert!(book.pending_at(&acme).flatten().is_some());
+    }
+
     /// An idle point records the next deadline once. A stuck deadline
     /// reports the next healthy one. Work then records now.
     #[tokio::test]
@@ -1035,5 +1176,73 @@ mod tests {
         report.exit(&runtime);
         let at = book.pending_at(&acme).flatten().expect("a value");
         assert!(at >= before, "a dirty stop records now");
+    }
+
+    /// A sink that answers each batch with 200.
+    struct Ack;
+
+    impl autumn_harvest::write_ledger::WriteLedgerSink for Ack {
+        fn deliver<'a>(
+            &'a self,
+            _batch: &'a autumn_harvest::write_ledger::WriteLedgerBatch<'a>,
+        ) -> autumn_harvest::audit_export::SinkFuture<'a> {
+            Box::pin(async { autumn_harvest::audit_export::SinkAttempt::success(200) })
+        }
+    }
+
+    /// A stop with ledger rows that no pump streamed yet records a wake. A
+    /// closed tenant then opens again and streams them, as the Postgres
+    /// resident does at its next tick.
+    #[tokio::test]
+    async fn a_stop_with_a_ledger_backlog_records_a_wake() {
+        use autumn_harvest::write_ledger::{
+            LedgerCode, LedgerStep, WriteLedgerConfig, WriteLedgerEntry, WriteLedgerExport,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(dir.path()).await;
+        let acme = tenant("acme");
+        let path = dir.path().join("t.harvest.db");
+        let mut runtime = SqliteRuntime::open(&path).expect("open");
+        let export = WriteLedgerExport::new(
+            Arc::new(Ack),
+            autumn_harvest::completion_callback::CallbackSecret::new(b"ledger".to_vec()),
+            autumn_harvest::audit_chain::AuditChainKey::new(vec![3; 32]).expect("a key"),
+        )
+        .expect("an export");
+        let config = WriteLedgerConfig::new(
+            LedgerCode::new("root-1").expect("a code"),
+            autumn_harvest::ledger_digest::LedgerRoot::generate(),
+        )
+        .with_export(export);
+        runtime.set_write_ledger(Some(Arc::new(config)));
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        report.idle(&runtime, now_ms());
+
+        book.lock().clear();
+        report.exit(&runtime);
+        assert_eq!(book.pending_at(&acme), Some(None), "no backlog, no wake");
+
+        let conn = rusqlite::Connection::open(&path).expect("connect");
+        let entry = WriteLedgerEntry::new(
+            autumn_harvest::types::ExecutionId::new(),
+            autumn_harvest::types::ActivityExecId::new(),
+            LedgerCode::new("agent_tool_effect").expect("a code"),
+            1,
+            LedgerStep::Call,
+            autumn_harvest::time::Timestamp::now(),
+        );
+        autumn_harvest_sqlite::write_ledger::insert_entries(&conn, &[entry]).expect("insert");
+        let before = now_ms();
+        report.exit(&runtime);
+        let at = book
+            .pending_at(&acme)
+            .flatten()
+            .expect("a backlog records a wake");
+        assert!(at >= before, "{at}");
+        assert!(at <= now_ms() + STUCK_RETRY_MS, "{at}");
+
+        runtime.export_write_ledger_once().await.expect("export");
+        report.exit(&runtime);
+        assert_eq!(book.pending_at(&acme), Some(None), "a drained file sleeps");
     }
 }

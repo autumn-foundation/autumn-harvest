@@ -42,6 +42,7 @@ type WfHandler = for<'a> fn(&'a WorkflowContext, Value) -> WfFuture<'a>;
 
 fn wf_info(name: &'static str, handler: WfHandler) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

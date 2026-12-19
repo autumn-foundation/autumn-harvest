@@ -1,0 +1,43 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/payload_refs.rs`. See `docs/ledger/README.md`.
+
+["insert_refs"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_payload_refs"]
+measured = "unmeasured"
+
+["keys_of_runs"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_payload_refs"]
+measured = "unmeasured"
+
+["load_refs"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_payload_refs"]
+measured = "unmeasured"
+
+["load_refs_for_keys"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_payload_refs"]
+measured = "unmeasured"
+
+["referenced_keys_in_file"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_payload_refs"]
+measured = "unmeasured"
+
+["referenced_keys"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_payload_refs"]
+measured = "unmeasured"

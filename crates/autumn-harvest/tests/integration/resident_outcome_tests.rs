@@ -296,6 +296,7 @@ fn echo_info(name: &'static str, handler: autumn_harvest::info::ActivityHandlerF
 
 fn info_for(name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

@@ -78,9 +78,9 @@ fn increment_activity() -> autumn_harvest_sqlite::ActivitySpec {
 }
 
 /// Errors on a LATER pass, not the first. Cycle 1 schedules a real activity
-/// (progress, no error). Only once that activity resolves does cycle 2 reach a
-/// cross-type continue-as-new, a DIFFERENT unsupported command than
-/// `broken_wf`'s refused mutex batch.
+/// (progress, no error). Only once that activity resolves does cycle 2 reach
+/// an unregistered activity. That error is different from the refused mutex
+/// batch of `broken_wf`.
 #[workflow]
 async fn broken_after_one_cycle_wf(
     ctx: &WorkflowContext,
@@ -90,8 +90,9 @@ async fn broken_after_one_cycle_wf(
         .execute_activity_raw("increment", json!(0), "default")
         .await
         .map_err(|e| e.to_string())?;
-    ctx.continue_as_new_as_type("healthy_wf", json!(0))
+    ctx.execute_activity_raw("not_registered", json!(0), "default")
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
@@ -357,7 +358,7 @@ async fn run_until_idle_keeps_the_first_error_seen_across_passes_not_a_later_one
             assert!(
                 msg.starts_with(REFUSED_BATCH),
                 "run_until_idle must keep pass 1's error (broken_wf's), not \
-                 pass 2's different error (ContinueAsNew.new_workflow_type); \
+                 pass 2's different error (an unregistered activity); \
                  got: {msg}"
             );
         }

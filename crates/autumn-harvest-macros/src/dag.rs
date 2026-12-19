@@ -412,6 +412,10 @@ fn emit_workflow_companion(
                 // `DagInfo::as_workflow_info`.
                 declared_activities: ::std::option::Option::None,
                 declared_children: ::std::option::Option::None,
+                // Issue #3064: a DAG start is not on the MCP Tasks route, so
+                // it always shows the default hints. Mirrors
+                // `DagInfo::as_workflow_info`.
+                mcp_hints: ::autumn_harvest::McpHints::DEFAULT,
             }
         }
     }

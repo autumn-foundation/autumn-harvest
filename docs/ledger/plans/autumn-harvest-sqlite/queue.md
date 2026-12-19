@@ -32,7 +32,15 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_tasks SET state = 'CANCELLED' WHERE exec_id = ?1 AND activity_id = ?2 AND state IN...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+| 1 | `UPDATE harvest_tasks SET state = 'CANCELLED', last_error = ?4 WHERE exec_id = ?1 AND activity_id ...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+
+## `claim_is_current`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS(SELECT 1 FROM harvest_tasks WHERE task_id = ?1 AND state = 'RUNNING' AND attempt = ?2)` | `harvest_tasks`: Search on `sqlite_autoindex_harvest_tasks_1` |
 
 ## `claim_next_ready_task_tx`
 
@@ -40,7 +48,7 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT task_id, activity_id, name, input_json, attempt, max_attempts, retry_policy_json, start_to...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+| 1 | `SELECT task_id, activity_id, name, input_json, attempt, max_attempts, retry_policy_json, start_to...` | `harvest_activity_pauses`: Search on `sqlite_autoindex_harvest_activity_pauses_1`<br>`harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1`<br>`harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
 | 2 | `UPDATE harvest_tasks SET state = 'RUNNING' WHERE task_id = ?1` | `harvest_tasks`: Search on `sqlite_autoindex_harvest_tasks_1` |
 
 ## `delete_pending_tasks_for_execution`
@@ -228,3 +236,10 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_tasks SET state = 'PENDING', attempt = ?2, run_at = ?3, seq = ?4, last_error = ?5 ...` | `harvest_tasks`: Search on `sqlite_autoindex_harvest_tasks_1` |
 
+## `settle_fork_task`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_tasks SET state = 'CANCELLED', last_error = ?3 WHERE exec_id = ?1 AND activity_id ...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |

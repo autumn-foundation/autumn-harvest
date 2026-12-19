@@ -3,6 +3,10 @@
 //! The SQLite plugin maps `RetentionConfig` to a [`PurgePolicy`]. The rule
 //! is the Postgres one: a type override wins over the global age, and a type
 //! with neither stays.
+//!
+//! A tenant override wins over both (issue #1977). The tenant tests mirror
+//! `retention_overrides_tests.rs` of the core crate. Each history replays on
+//! the core `WorkflowReplayer`.
 
 // A `#[workflow]` must be `async`, even when its body has no `.await`.
 #![allow(clippy::unused_async)]
@@ -12,7 +16,8 @@
 use std::time::Duration;
 
 use autumn_harvest::prelude::*;
-use autumn_harvest_sqlite::{PurgePolicy, RunState, SqliteError, SqliteRuntime};
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest_sqlite::{PurgePolicy, RunState, SqliteError, SqliteRuntime, StartOptions};
 use jiff::Timestamp;
 use serde_json::json;
 
@@ -175,4 +180,201 @@ async fn a_batch_limit_splits_a_purge_into_short_calls() {
         .unwrap();
     assert_eq!(unbounded.removed, 0);
     assert!(unbounded.complete);
+}
+
+/// Start `workflow` with `tenant` as `workflow_id`, and drive it to its end.
+///
+/// The history replays on the core replayer before the purge.
+async fn finish_for(
+    rt: &mut SqliteRuntime,
+    workflow: &str,
+    workflow_id: &str,
+    tenant: Option<&str>,
+) -> autumn_harvest::ExecutionId {
+    let mut options = StartOptions::new();
+    options.workflow_id = Some(workflow_id.to_owned());
+    if let Some(tenant) = tenant {
+        options = options.tenant(tenant);
+    }
+    let exec = rt
+        .start_workflow_with_options(workflow, json!(1), options)
+        .unwrap()
+        .exec_id;
+    assert!(matches!(
+        rt.run_until_blocked(exec).await.unwrap(),
+        RunState::Completed(_)
+    ));
+    let info = if workflow == "long" {
+        long_info()
+    } else {
+        short_info()
+    };
+    let report = WorkflowReplayer::new()
+        .register(vec![info])
+        .replay_from_events(rt.load_history(exec).unwrap())
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{workflow_id} must replay:\n{report}"
+    );
+    exec
+}
+
+/// The workflow ids of the runs that remain, in name order.
+fn surviving_ids(rt: &SqliteRuntime, runs: &[(&str, autumn_harvest::ExecutionId)]) -> Vec<String> {
+    let mut ids: Vec<String> = runs
+        .iter()
+        .filter(|(_, exec)| !gone(rt, *exec))
+        .map(|(id, _)| (*id).to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A tenant override applies to every run of that tenant. It wins over the
+/// type override and the global age. Runs of other tenants, and runs with
+/// no tenant, keep the type and global ages.
+///
+/// The runs are two hours old. The tenant override is one hour. The global
+/// age is one day, and the type override of `long` is thirty days.
+#[tokio::test]
+async fn tenant_override_deletes_only_that_tenants_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir.path().join("tenant.db"));
+    let runs = [
+        (
+            "acme-plain",
+            finish_for(&mut rt, "short", "acme-plain", Some("acme")).await,
+        ),
+        (
+            "acme-long",
+            finish_for(&mut rt, "long", "acme-long", Some("acme")).await,
+        ),
+        (
+            "globex-plain",
+            finish_for(&mut rt, "short", "globex-plain", Some("globex")).await,
+        ),
+        (
+            "none-plain",
+            finish_for(&mut rt, "short", "none-plain", None).await,
+        ),
+    ];
+
+    let policy = PurgePolicy::new()
+        .max_age(24 * HOUR)
+        .override_age("long", 720 * HOUR)
+        .tenant_age("acme", HOUR);
+    let report = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+
+    assert_eq!(
+        surviving_ids(&rt, &runs),
+        vec!["globex-plain".to_owned(), "none-plain".to_owned()],
+        "both acme runs expire under the tenant override; the others keep the global age"
+    );
+    assert_eq!(report.removed, 2);
+}
+
+/// A tenant override alone turns on history retention. A run of another
+/// tenant is never removed, because no global age is set.
+#[tokio::test]
+async fn tenant_override_only_config_keeps_other_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir.path().join("only.db"));
+    let runs = [
+        (
+            "acme-old",
+            finish_for(&mut rt, "short", "acme-old", Some("acme")).await,
+        ),
+        (
+            "globex-old",
+            finish_for(&mut rt, "short", "globex-old", Some("globex")).await,
+        ),
+        (
+            "none-old",
+            finish_for(&mut rt, "short", "none-old", None).await,
+        ),
+    ];
+
+    let policy = PurgePolicy::new().tenant_age("acme", 24 * HOUR);
+    let two_days_on = Timestamp::now() + jiff::SignedDuration::from_hours(48);
+    let report = rt.purge_with_as_of(two_days_on, &policy).unwrap();
+
+    assert_eq!(
+        surviving_ids(&rt, &runs),
+        vec!["globex-old".to_owned(), "none-old".to_owned()]
+    );
+    assert_eq!(report.removed, 1);
+}
+
+/// A tenant override longer than the global age keeps the run. This guards
+/// the precedence against a minimum of the ages. A dry run counts the
+/// tenant's runs and removes nothing.
+#[tokio::test]
+async fn longer_tenant_override_keeps_runs_and_dry_run_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(&dir.path().join("longer.db"));
+    let runs = [
+        (
+            "acme-old",
+            finish_for(&mut rt, "short", "acme-old", Some("acme")).await,
+        ),
+        (
+            "none-old",
+            finish_for(&mut rt, "short", "none-old", None).await,
+        ),
+    ];
+    let two_days_on = Timestamp::now() + jiff::SignedDuration::from_hours(48);
+
+    let policy = PurgePolicy::new()
+        .max_age(24 * HOUR)
+        .tenant_age("acme", 720 * HOUR);
+    let report = rt.purge_with_as_of(two_days_on, &policy).unwrap();
+    assert_eq!(
+        surviving_ids(&rt, &runs),
+        vec!["acme-old".to_owned()],
+        "the 30-day tenant override keeps the acme run past the 1-day global"
+    );
+    assert_eq!(report.removed, 1);
+
+    let dry = PurgePolicy::new().tenant_age("acme", HOUR).dry_run(true);
+    let report = rt.purge_with_as_of(two_days_on, &dry).unwrap();
+    assert_eq!(surviving_ids(&rt, &runs), vec!["acme-old".to_owned()]);
+    assert_eq!(report.by_workflow.get("short"), Some(&1));
+}
+
+/// A batch limit stops a call inside the tenant pass. The next call resumes
+/// there. The global pass still keeps the run that its longer age covers.
+#[tokio::test]
+async fn a_batch_limit_resumes_inside_the_tenant_pass() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_info());
+    let total = u64::from(autumn_harvest_sqlite::PURGE_BATCH) + 10;
+    for n in 0..total {
+        let mut options = StartOptions::new().tenant("acme");
+        options.workflow_id = Some(format!("acme-{n}"));
+        rt.start_workflow_with_options("short", json!(n), options)
+            .unwrap();
+    }
+    let plain = rt.start_workflow("short", json!(-1)).unwrap();
+    rt.run_until_idle().await.unwrap();
+
+    let policy = PurgePolicy::new()
+        .max_age(3 * HOUR)
+        .tenant_age("acme", HOUR)
+        .batch_limit(1);
+    let first = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+    assert_eq!(first.removed, u64::from(autumn_harvest_sqlite::PURGE_BATCH));
+    assert!(!first.complete, "the limit stops the call");
+    let next = rt
+        .purge_with_as_of(
+            two_hours_on(),
+            &policy.clone().resume_from(first.next_cursor),
+        )
+        .unwrap();
+    assert!(next.complete, "{next:?}");
+    assert_eq!(next.removed, 10, "the call resumes inside the tenant pass");
+    assert!(
+        !gone(&rt, plain),
+        "the global age keeps the run with no tenant"
+    );
 }

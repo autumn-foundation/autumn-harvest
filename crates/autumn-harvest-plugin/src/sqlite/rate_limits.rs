@@ -1,0 +1,354 @@
+//! The rate-limit admin routes on SQLite.
+//!
+//! Each route keeps its Postgres path, status codes, body and audit row.
+//! Every route needs harvest admin, as on Postgres. One file is one shard,
+//! so a listed bucket never reports a shard disagreement.
+//!
+//! - `GET /admin/rate-limits` lists the activity buckets and the start
+//!   throttle buckets. Postgres keeps both in one table.
+//! - `POST /admin/rate-limits/{key}` sets the permanent baseline of a key.
+//!   A start throttle key writes the throttle bucket.
+//! - The override routes set and clear the TTL'd pacing override of the
+//!   static bucket of an activity. The next claim uses it.
+
+// An audit route label names an axum path parameter, not a format argument.
+#![allow(clippy::literal_string_with_formatting_args)]
+
+use autumn_harvest::audit::{
+    OP_RATE_LIMIT_PACING_OVERRIDE_CLEAR, OP_RATE_LIMIT_PACING_OVERRIDE_SET, TARGET_RATE_LIMIT,
+};
+use autumn_harvest::models::RateLimitBucket;
+use autumn_harvest_sqlite::{RateLimitBucketRow, RatePacing};
+use autumn_web::error::AutumnError;
+use autumn_web::reexports::axum;
+use axum::Json;
+use axum::Router;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::api::{ApiState, map_error};
+use super::handle::DeclaredRateLimit;
+use super::ops::{Audit, audit};
+use crate::api::{
+    HarvestApiState, PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,
+    SetRateLimitRequest, pacing_override_expiry,
+};
+
+/// The route of the permanent set, for its audit row.
+const BASELINE_ROUTE: &str = "POST /admin/rate-limits/{key}";
+
+/// The route of the override set, for its audit row.
+const SET_ROUTE: &str = "POST /admin/rate-limits/{activity_name}/override";
+
+/// The route of the override clear, for its audit row.
+const CLEAR_ROUTE: &str = "DELETE /admin/rate-limits/{activity_name}/override";
+
+/// The path of an override route. A tenant route adds the tenant, so a
+/// bare `Path<String>` would refuse it.
+#[derive(Deserialize)]
+struct ActivityParams {
+    activity_name: String,
+}
+
+/// The path of the permanent route.
+#[derive(Deserialize)]
+struct KeyParams {
+    key: String,
+}
+
+/// The rate-limit admin routes.
+pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
+    Router::new()
+        .route("/admin/rate-limits", get(list).route_layer(admin.clone()))
+        .route(
+            "/admin/rate-limits/{key}",
+            post(set_baseline).route_layer(admin.clone()),
+        )
+        .route(
+            "/admin/rate-limits/{activity_name}/override",
+            post(set_override).delete(clear_override).route_layer(admin),
+        )
+}
+
+/// The Postgres model of one listed bucket.
+fn model_of(row: RateLimitBucketRow) -> RateLimitBucket {
+    RateLimitBucket {
+        key: row.key,
+        refill_rate: row.refill_rate,
+        burst: row.burst,
+        tokens: row.tokens,
+        last_refilled_at: row.last_refilled_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        override_refill_rate: row.override_refill_rate,
+        override_burst: row.override_burst,
+        override_expires_at: row.override_expires_at,
+        last_registered_at: row.last_registered_at,
+        baseline_set_at: row.baseline_set_at,
+    }
+}
+
+/// `GET /admin/rate-limits`, sorted by key.
+async fn list(
+    State(state): State<ApiState>,
+) -> Result<Json<Vec<RateLimitBucketView>>, AutumnError> {
+    let rows = state
+        .handle()?
+        .read(autumn_harvest_sqlite::SqliteReader::rate_limit_buckets)
+        .await
+        .map_err(map_error)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| RateLimitBucketView::from(model_of(row)))
+            .collect(),
+    ))
+}
+
+/// `POST /admin/rate-limits/{key}`. It checks the body before it audits, as
+/// on Postgres. A failed write adds a failed audit row and answers `503`.
+async fn set_baseline(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(KeyParams { key }): Path<KeyParams>,
+    Json(request): Json<SetRateLimitRequest>,
+) -> Result<Json<Value>, AutumnError> {
+    if request.refill_rate <= 0.0 {
+        return Err(AutumnError::bad_request_msg(
+            "refill_rate must be greater than zero",
+        ));
+    }
+    if request.burst < 1.0 {
+        return Err(AutumnError::bad_request_msg("burst must be at least 1.0"));
+    }
+    let target = key.clone();
+    let written = state
+        .handle()?
+        .run(move |runtime| runtime.set_rate_limit(&target, request.refill_rate, request.burst))
+        .await
+        .map_err(map_error)?;
+    let error = written.err().map(|error| error.to_string());
+    let row = Audit {
+        operation: "rate_limit_override",
+        target_type: "rate_limit",
+        target_id: Some(&key),
+        route: BASELINE_ROUTE,
+    };
+    audit(&state, &headers, &row, error.clone()).await;
+    if let Some(error) = error {
+        return Err(AutumnError::service_unavailable_msg(format!(
+            "rate-limit override not fully applied — shard error: {error}"
+        )));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The declared static rate limit of `activity_name`, or the Postgres error.
+/// An unknown activity or one with no rate limit is a `404`. A dynamic
+/// per-key limit is a `409`.
+fn static_limit(state: &ApiState, activity_name: &str) -> Result<DeclaredRateLimit, AutumnError> {
+    let handle = state.handle()?;
+    let catalog = handle.catalog();
+    if !catalog.activities.contains_key(activity_name) {
+        return Err(AutumnError::not_found_msg(format!(
+            "activity '{activity_name}' is not registered"
+        )));
+    }
+    let Some(declared) = catalog.rate_limits.get(activity_name) else {
+        return Err(AutumnError::not_found_msg(format!(
+            "activity '{activity_name}' has no declared rate limit; nothing to override"
+        )));
+    };
+    if let Some(expr) = declared.key_expr {
+        return Err(AutumnError::bad_request_msg(format!(
+            "activity '{activity_name}' uses a dynamic per-key rate limit \
+             (key expression '{expr}'); a pacing override targets a single \
+             static bucket and cannot be applied to a dynamically-keyed policy"
+        ))
+        .with_status(StatusCode::CONFLICT));
+    }
+    Ok(DeclaredRateLimit {
+        refill_rate: declared.refill_rate,
+        burst: declared.burst,
+        key: declared.key.clone(),
+        key_expr: None,
+    })
+}
+
+/// A checked override: its declared bucket and its pacing.
+struct CheckedOverride {
+    declared: DeclaredRateLimit,
+    pacing: RatePacing,
+}
+
+/// Check the override body in the Postgres order.
+fn check_override(
+    state: &ApiState,
+    activity_name: &str,
+    body: Result<Json<RateLimitPacingOverrideRequest>, JsonRejection>,
+) -> Result<CheckedOverride, AutumnError> {
+    let Json(request) = body.map_err(|rejection| {
+        AutumnError::bad_request_msg(format!("invalid request body: {}", rejection.body_text()))
+    })?;
+    if request
+        .refill_rate
+        .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
+    {
+        return Err(AutumnError::bad_request_msg(
+            "refill_rate must be a finite number greater than zero",
+        ));
+    }
+    if request
+        .burst
+        .is_some_and(|burst| !burst.is_finite() || burst < 1.0)
+    {
+        return Err(AutumnError::bad_request_msg(
+            "burst must be a finite number, at least 1.0",
+        ));
+    }
+    if request.refill_rate.is_none() && request.burst.is_none() {
+        return Err(AutumnError::bad_request_msg(
+            "must override at least one of refill_rate or burst",
+        ));
+    }
+    let expires_at = pacing_override_expiry(request.ttl_secs)?;
+    let declared = static_limit(state, activity_name)?;
+    Ok(CheckedOverride {
+        declared,
+        pacing: RatePacing {
+            refill_rate: request.refill_rate,
+            burst: request.burst,
+            expires_at,
+        },
+    })
+}
+
+/// The Postgres `503` of a failed write, with its failed audit row.
+async fn write_failed(
+    state: &ApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    error: String,
+) -> Response {
+    audit(state, headers, row, Some(error.clone())).await;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "errors": [error] })),
+    )
+        .into_response()
+}
+
+/// `POST /admin/rate-limits/{activity_name}/override`. Each call replaces
+/// the whole override. A refusal adds a failed audit row on the activity
+/// name. A success adds one row on the bucket key.
+async fn set_override(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(ActivityParams { activity_name }): Path<ActivityParams>,
+    body: Result<Json<RateLimitPacingOverrideRequest>, JsonRejection>,
+) -> Response {
+    let checked = match check_override(&state, &activity_name, body) {
+        Ok(checked) => checked,
+        Err(error) => {
+            let row = Audit {
+                operation: OP_RATE_LIMIT_PACING_OVERRIDE_SET,
+                target_type: TARGET_RATE_LIMIT,
+                target_id: Some(&activity_name),
+                route: SET_ROUTE,
+            };
+            audit(&state, &headers, &row, Some(error.to_string())).await;
+            return error.into_response();
+        }
+    };
+    let CheckedOverride { declared, pacing } = checked;
+    let key = declared.key.clone();
+    let row = Audit {
+        operation: OP_RATE_LIMIT_PACING_OVERRIDE_SET,
+        target_type: TARGET_RATE_LIMIT,
+        target_id: Some(&key),
+        route: SET_ROUTE,
+    };
+    let target = key.clone();
+    let seed = (declared.refill_rate, declared.burst);
+    let written = match state.handle() {
+        Ok(handle) => handle
+            .run(move |runtime| runtime.set_rate_limit_override(&target, seed, pacing))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|outcome| outcome.map_err(|error| error.to_string())),
+        Err(error) => return error.into_response(),
+    };
+    let (refill_rate, burst) = match written {
+        Ok(baseline) => baseline,
+        Err(error) => return write_failed(&state, &headers, &row, error).await,
+    };
+    audit(&state, &headers, &row, None).await;
+    Json(PacingOverrideResponse::build(
+        key.clone(),
+        refill_rate,
+        burst,
+        pacing.refill_rate,
+        pacing.burst,
+        Some(pacing.expires_at),
+    ))
+    .into_response()
+}
+
+/// `DELETE /admin/rate-limits/{activity_name}/override`. It is idempotent:
+/// a bucket with no override reports its baseline.
+async fn clear_override(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(ActivityParams { activity_name }): Path<ActivityParams>,
+) -> Response {
+    let declared = match static_limit(&state, &activity_name) {
+        Ok(declared) => declared,
+        Err(error) => {
+            let row = Audit {
+                operation: OP_RATE_LIMIT_PACING_OVERRIDE_CLEAR,
+                target_type: TARGET_RATE_LIMIT,
+                target_id: Some(&activity_name),
+                route: CLEAR_ROUTE,
+            };
+            audit(&state, &headers, &row, Some(error.to_string())).await;
+            return error.into_response();
+        }
+    };
+    let key = declared.key.clone();
+    let row = Audit {
+        operation: OP_RATE_LIMIT_PACING_OVERRIDE_CLEAR,
+        target_type: TARGET_RATE_LIMIT,
+        target_id: Some(&key),
+        route: CLEAR_ROUTE,
+    };
+    let target = key.clone();
+    let written = match state.handle() {
+        Ok(handle) => handle
+            .run(move |runtime| runtime.clear_rate_limit_override(&target))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|outcome| outcome.map_err(|error| error.to_string())),
+        Err(error) => return error.into_response(),
+    };
+    let baseline = match written {
+        Ok(baseline) => baseline,
+        Err(error) => return write_failed(&state, &headers, &row, error).await,
+    };
+    audit(&state, &headers, &row, None).await;
+    let (refill_rate, burst) = baseline.unwrap_or((declared.refill_rate, declared.burst));
+    Json(PacingOverrideResponse::build(
+        key.clone(),
+        refill_rate,
+        burst,
+        None,
+        None,
+        None,
+    ))
+    .into_response()
+}

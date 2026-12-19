@@ -7,12 +7,22 @@
 //! A run closed before issue #2027 has no `closed_at`. Its age is unknown,
 //! so it stays.
 //!
+//! A run under an active legal hold stays too, as on Postgres. A hold is
+//! active when it is set and its end, if any, is after the purge time.
+//!
 //! A [`PurgePolicy`] gives each workflow type its own age, as the Postgres
 //! `RetentionConfig::overrides` does. One scoped pass runs per age.
+//!
+//! A tenant age wins over a type age and over the global age, as the
+//! Postgres `RetentionConfig::tenant_overrides` does (issue #1977). Each
+//! tenant age runs its own pass first. The type and global passes leave the
+//! runs of each such tenant alone. A run with no tenant takes the type and
+//! global ages.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use autumn_harvest::retention::SummaryPolicy;
 use rusqlite::types::Value;
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -24,8 +34,11 @@ pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 11] = [
+const RUN_TABLES: [&str; 14] = [
     "harvest_events",
+    // The dead letters of a run go with it, as the Postgres purge deletes
+    // them.
+    "harvest_dead_letters",
     // The projection row of a key goes with its run, as the Postgres
     // foreign key removes it (issue #2259).
     "harvest_entity_state",
@@ -34,9 +47,15 @@ const RUN_TABLES: [&str; 11] = [
     "harvest_signals",
     "harvest_activity_attempts",
     "harvest_llm_ledger",
+    // The write ledger digest key of a run goes with it, as on Postgres
+    // (issue #3075). Each ledger row stays: the keyed chain covers it.
+    "harvest_write_ledger_keys",
     "harvest_workflow_logs",
     "harvest_external_tasks",
     "harvest_sessions",
+    // The blob references of a run go with it, as the Postgres foreign key
+    // removes them. The purge reads them first, to release the blobs.
+    "harvest_payload_refs",
     "harvest_executions",
 ];
 
@@ -51,6 +70,11 @@ const RUN_TABLES: [&str; 11] = [
 ///
 /// `?5` names the one type of the pass, or is `NULL` for every type. `?6`
 /// is a JSON array of the types that the pass leaves to their own pass.
+/// `?7` is the purge time. A run with a hold that is active at `?7` stays.
+///
+/// `?8` names the one tenant of the pass, or is `NULL` for every tenant.
+/// `?9` is a JSON array of the tenants that the pass leaves to their own
+/// pass. A run with no tenant is never in that list.
 const CANDIDATES: &str = "\
     SELECT closed_at, exec_id, workflow_name FROM harvest_executions \
     INDEXED BY idx_harvest_executions_closed \
@@ -60,13 +84,53 @@ const CANDIDATES: &str = "\
                     'TIMED_OUT', 'CONTINUED_AS_NEW') \
       AND (?5 IS NULL OR workflow_name = ?5) \
       AND workflow_name NOT IN (SELECT value FROM json_each(?6)) \
+      AND (?8 IS NULL OR tenant = ?8) \
+      AND (tenant IS NULL OR tenant NOT IN (SELECT value FROM json_each(?9))) \
+      AND NOT (legal_hold_set_at IS NOT NULL \
+               AND (legal_hold_until IS NULL OR legal_hold_until > ?7)) \
     ORDER BY closed_at, exec_id \
     LIMIT ?4";
 
+/// Whether an open recorded fork has the run `?1` in its fork lineage, as
+/// on Postgres.
+///
+/// A recorded fork reads its record source while it runs. A reset or a new
+/// fork of it walks its whole lineage and refuses a gap. So retention keeps
+/// each run in the lineage until each such fork is closed.
+///
+/// The walk goes down from `?1` through fork rows in any state, because a
+/// closed fork can have open forks below it. Each step probes the partial
+/// index `idx_harvest_executions_fork_source`. The bound is one link past
+/// the lineage walk, as on Postgres.
+///
+/// The last `WorkflowForked` marker of a fork sets its mode. A fork with no
+/// marker, or a marker with no `effects` key, fails safe as recorded. A live
+/// fork and a quiet live fork read no source, so they keep nothing.
+const PINNED_BY_RECORDED_FORK: &str = "\
+    WITH RECURSIVE descendant(id, depth) AS ( \
+        SELECT f.exec_id, 1 FROM harvest_executions f \
+         WHERE f.start_source = 'fork' AND f.start_source_ref = ?1 \
+        UNION \
+        SELECT f.exec_id, d.depth + 1 FROM descendant d \
+          JOIN harvest_executions f \
+            ON f.start_source = 'fork' AND f.start_source_ref = d.id \
+         WHERE d.depth < 65 \
+    ) \
+    SELECT EXISTS ( \
+        SELECT 1 FROM descendant d JOIN harvest_executions f ON f.exec_id = d.id \
+         WHERE f.state IN ('RUNNING', 'PAUSED') \
+           AND COALESCE((SELECT json_extract(m.event_json, '$.data.effects') \
+                 FROM harvest_events m \
+                 WHERE m.exec_id = f.exec_id \
+                   AND json_extract(m.event_json, '$.type') = 'WorkflowForked' \
+                 ORDER BY m.seq DESC LIMIT 1), 'recorded') NOT IN ('live', 'live_quiet') \
+    )";
+
 /// The ages of one retention pass (issue #2471).
 ///
-/// It mirrors the history part of the Postgres `RetentionConfig`. A type
-/// override wins over `max_age`. A type with neither stays.
+/// It mirrors the history part of the Postgres `RetentionConfig`. A tenant
+/// override wins over a type override, which wins over `max_age`. A run with
+/// none of them stays.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PurgePolicy {
@@ -74,11 +138,19 @@ pub struct PurgePolicy {
     pub max_age: Option<Duration>,
     /// The age of each named workflow type.
     pub overrides: BTreeMap<String, Duration>,
+    /// The age of each run of a named tenant (issue #1977). It wins over a
+    /// type override and over `max_age`.
+    pub tenant_overrides: BTreeMap<String, Duration>,
     /// `true` counts the runs and removes none.
     pub dry_run: bool,
     /// The most batches of one call. `None` has no bound. A bound keeps one
     /// call short, so a caller can yield between calls.
     pub max_batches: Option<u32>,
+    /// The summary tier. `None` removes a run with no trace.
+    pub summary: Option<SummaryPolicy>,
+    /// Where a call starts. `None` starts at the oldest run of the first
+    /// scope.
+    pub resume_from: Option<PurgeCursor>,
 }
 
 impl PurgePolicy {
@@ -102,6 +174,13 @@ impl PurgePolicy {
         self
     }
 
+    /// Set the age of each run of the tenant `tenant`.
+    #[must_use]
+    pub fn tenant_age(mut self, tenant: impl Into<String>, age: Duration) -> Self {
+        self.tenant_overrides.insert(tenant.into(), age);
+        self
+    }
+
     /// Count the runs, and remove none.
     #[must_use]
     pub const fn dry_run(mut self, dry_run: bool) -> Self {
@@ -109,17 +188,58 @@ impl PurgePolicy {
         self
     }
 
+    /// Demote each removed run into a summary row under `policy`.
+    #[must_use]
+    pub const fn summary(mut self, policy: SummaryPolicy) -> Self {
+        self.summary = Some(policy);
+        self
+    }
+
     /// Stop each call after `batches` batches of [`PURGE_BATCH`] runs.
     ///
-    /// A real purge resumes on the next call, because a removed run does not
-    /// come back. A dry run starts again from the oldest run, so its count is
-    /// a lower bound when [`PurgeReport::complete`] is `false`.
+    /// A call that stops early names its position in
+    /// [`PurgeReport::next_cursor`]. Pass it to
+    /// [`resume_from`](Self::resume_from), and the next call starts there.
+    ///
+    /// A call with no cursor starts at the oldest run. A real purge still
+    /// resumes, because a removed run does not come back. A kept run comes
+    /// back, though. Runs that an open recorded fork reads can fill each
+    /// call, so a caller that loops must pass the cursor. A dry run with no
+    /// cursor counts from the oldest run again, so its count is a lower
+    /// bound when [`PurgeReport::complete`] is `false`.
     #[must_use]
     pub const fn batch_limit(mut self, batches: u32) -> Self {
         self.max_batches = Some(batches);
         self
     }
+
+    /// Start the call at `cursor`, the [`PurgeReport::next_cursor`] of the
+    /// call before. `None` starts at the oldest run.
+    ///
+    /// A run can become a candidate behind the cursor, for example when its
+    /// fork closes. The next pass with no cursor removes it, as the next
+    /// Postgres scan from the start does.
+    #[must_use]
+    pub fn resume_from(mut self, cursor: Option<PurgeCursor>) -> Self {
+        self.resume_from = cursor;
+        self
+    }
 }
+
+/// Where a bounded call stopped: one scope of the pass and one position in
+/// it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PurgeCursor {
+    /// The scope of the pass that stopped.
+    scope: ScopeKey,
+    /// The close time of the last run read, in epoch microseconds.
+    closed_at: i64,
+    /// The id of the last run read.
+    exec_id: Value,
+}
+
+// SQLite stores no NaN, so no stored id breaks the equality.
+impl Eq for PurgeCursor {}
 
 /// What one retention pass removed, or would remove in a dry run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -129,40 +249,100 @@ pub struct PurgeReport {
     pub removed: u64,
     /// The same count by workflow type.
     pub by_workflow: BTreeMap<String, u64>,
+    /// The summary rows that the pass wrote. A dry run writes none.
+    pub summarized: u64,
     /// `true` when the pass removed nothing on purpose.
     pub dry_run: bool,
     /// `false` when the batch limit stopped the call before its end.
     pub complete: bool,
+    /// The payload blobs that no run references after the purge.
+    /// [`SqliteRuntime::release_blobs`](crate::SqliteRuntime::release_blobs)
+    /// deletes them from the store. A dry run names none.
+    pub released_blobs: Vec<String>,
+    /// Where the next call starts, when [`complete`](Self::complete) is
+    /// `false`.
+    pub next_cursor: Option<PurgeCursor>,
+}
+
+/// The scope of one pass, in the order of [`purge_with`].
+///
+/// The derived order is that order: each tenant pass by name, then each type
+/// pass by name, then the global pass.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ScopeKey {
+    /// The runs of one tenant, of every type.
+    Tenant(String),
+    /// The runs of one type, apart from the runs of a tenant pass.
+    Type(String),
+    /// Every other run.
+    Global,
 }
 
 /// The runs of one scoped pass.
 struct Scope<'a> {
+    /// The purge time in epoch microseconds. A hold active at it keeps a run.
+    now_micros: i64,
     /// The one type of the pass, or `None` for every type.
     only: Option<&'a str>,
     /// The types that the pass leaves alone, as a JSON array.
     except: String,
+    /// The one tenant of the pass, or `None` for every tenant.
+    tenant: Option<&'a str>,
+    /// The tenants that the pass leaves alone, as a JSON array.
+    except_tenants: String,
     dry_run: bool,
+    /// The summary tier. `None` removes a run with no trace.
+    summary: Option<SummaryPolicy>,
+}
+
+/// A position in one scope: the close time and the id of the last run
+/// read.
+type Position = (i64, Value);
+
+/// The position before the oldest run.
+const fn origin() -> Position {
+    (i64::MIN, Value::Text(String::new()))
 }
 
 /// Remove each terminal run closed before `cutoff_micros`, with all its
-/// rows. Returns the number of runs removed.
+/// rows. Returns the number of runs removed. A run with a hold that is
+/// active at `now_micros` stays.
 ///
 /// A candidate whose `exec_id` is not text is damaged. The purge skips it,
 /// so one bad row cannot stop retention.
-pub fn purge_terminal(conn: &mut Connection, cutoff_micros: i64) -> SqliteResult<u64> {
+pub fn purge_terminal(
+    conn: &mut Connection,
+    now_micros: i64,
+    cutoff_micros: i64,
+) -> SqliteResult<u64> {
     let scope = Scope {
+        now_micros,
         only: None,
         except: "[]".to_owned(),
+        tenant: None,
+        except_tenants: "[]".to_owned(),
         dry_run: false,
+        summary: None,
     };
-    let mut tally = BTreeMap::new();
-    purge_scope(conn, cutoff_micros, &scope, &mut tally, &mut None)
+    // No caller releases the blobs here. The orphan sweep deletes them.
+    let mut report = PurgeReport::default();
+    purge_scope(
+        conn,
+        cutoff_micros,
+        &scope,
+        origin(),
+        &mut None,
+        &mut report,
+    )?;
+    Ok(report.removed)
 }
 
 /// Apply `policy` with each window counted back from `now_micros`.
 ///
-/// Each override runs its own pass on its own type. The global pass then
-/// runs on every other type.
+/// Each tenant override runs its own pass on its own tenant, in name order.
+/// Each type override then runs its own pass on its own type, in name order.
+/// The global pass then runs on every other run. A call starts at
+/// [`PurgePolicy::resume_from`], and skips each scope before it.
 pub fn purge_with(
     conn: &mut Connection,
     now_micros: i64,
@@ -178,59 +358,95 @@ pub fn purge_with(
         ..PurgeReport::default()
     };
     let mut budget = policy.max_batches;
-    for (workflow_name, age) in &policy.overrides {
-        let scope = Scope {
-            only: Some(workflow_name),
-            except: "[]".to_owned(),
-            dry_run: policy.dry_run,
+    let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
+    let names = serde_json::to_string(&names)?;
+    let tenants: Vec<&str> = policy.tenant_overrides.keys().map(String::as_str).collect();
+    let tenants = serde_json::to_string(&tenants)?;
+    let scopes = policy
+        .tenant_overrides
+        .iter()
+        .map(|(tenant, age)| (ScopeKey::Tenant(tenant.clone()), *age))
+        .chain(
+            policy
+                .overrides
+                .iter()
+                .map(|(name, age)| (ScopeKey::Type(name.clone()), *age)),
+        )
+        .chain(policy.max_age.map(|age| (ScopeKey::Global, age)));
+    for (key, age) in scopes {
+        let Some(from) = start_of(policy.resume_from.as_ref(), &key) else {
+            continue;
         };
-        report.removed += purge_scope(
-            conn,
-            cutoff(*age),
-            &scope,
-            &mut report.by_workflow,
-            &mut budget,
-        )?;
-        if budget == Some(0) {
+        // A tenant pass takes each type. The other passes leave the runs of
+        // each tenant pass alone, so a tenant age wins.
+        let (only, except, tenant, except_tenants) = match &key {
+            ScopeKey::Tenant(tenant) => (None, "[]".to_owned(), Some(tenant.as_str()), "[]"),
+            ScopeKey::Type(name) => (Some(name.as_str()), "[]".to_owned(), None, &*tenants),
+            ScopeKey::Global => (None, names.clone(), None, &*tenants),
+        };
+        let scope = Scope {
+            now_micros,
+            only,
+            except,
+            tenant,
+            except_tenants: except_tenants.to_owned(),
+            dry_run: policy.dry_run,
+            summary: policy.summary,
+        };
+        let stop = purge_scope(conn, cutoff(age), &scope, from, &mut budget, &mut report)?;
+        if let Some((closed_at, exec_id)) = stop {
             report.complete = false;
+            report.next_cursor = Some(PurgeCursor {
+                scope: key,
+                closed_at,
+                exec_id,
+            });
             return Ok(report);
         }
-    }
-    if let Some(age) = policy.max_age {
-        let names: Vec<&str> = policy.overrides.keys().map(String::as_str).collect();
-        let scope = Scope {
-            only: None,
-            except: serde_json::to_string(&names)?,
-            dry_run: policy.dry_run,
-        };
-        report.removed += purge_scope(
-            conn,
-            cutoff(age),
-            &scope,
-            &mut report.by_workflow,
-            &mut budget,
-        )?;
-        report.complete = budget != Some(0);
     }
     Ok(report)
 }
 
-/// One scoped pass in batches. It adds each removed run to `tally`, by type.
+/// Where the scope `key` starts under the cursor `resume`. `None` skips the
+/// scope, because the cursor is past it.
 ///
-/// `budget` counts down one per full batch. At zero the pass stops, and the
-/// caller reads the zero as "more may remain".
+/// The scopes go in the order of [`purge_with`], which is the order of
+/// [`ScopeKey`]. A scope after the cursor starts at its oldest run.
+fn start_of(resume: Option<&PurgeCursor>, key: &ScopeKey) -> Option<Position> {
+    let Some(cursor) = resume else {
+        return Some(origin());
+    };
+    match key.cmp(&cursor.scope) {
+        std::cmp::Ordering::Less => None,
+        std::cmp::Ordering::Equal => Some((cursor.closed_at, cursor.exec_id.clone())),
+        std::cmp::Ordering::Greater => Some(origin()),
+    }
+}
+
+/// One scoped pass in batches, from the position `from`. It adds each
+/// removed run to `report`, by type.
+///
+/// Each blob that no run references after a batch goes to
+/// `report.released_blobs`. Each summary row that the pass writes adds one
+/// to `report.summarized`.
+///
+/// `budget` counts down one per full batch. At zero the pass stops and
+/// returns its position, because more may remain. It returns `None` when
+/// the pass reaches the end of its scope. A run that the pass keeps still
+/// moves the position, so the next call starts past it. The Postgres tick
+/// moves its scan cursor the same way.
 fn purge_scope(
     conn: &mut Connection,
     cutoff_micros: i64,
     scope: &Scope<'_>,
-    tally: &mut BTreeMap<String, u64>,
+    from: Position,
     budget: &mut Option<u32>,
-) -> SqliteResult<u64> {
-    let mut removed = 0;
-    let mut cursor = (i64::MIN, Value::Text(String::new()));
+    report: &mut PurgeReport,
+) -> SqliteResult<Option<Position>> {
+    let mut cursor = from;
     loop {
         if *budget == Some(0) {
-            return Ok(removed);
+            return Ok(Some(cursor));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows: Vec<(i64, Value, Value)> = tx
@@ -242,15 +458,18 @@ fn purge_scope(
                     cursor.1,
                     PURGE_BATCH,
                     scope.only,
-                    scope.except
+                    scope.except,
+                    scope.now_micros,
+                    scope.tenant,
+                    scope.except_tenants
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
             .collect::<Result<_, _>>()?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
-            return Ok(removed);
+            return Ok(None);
         };
-        let batch: Vec<(&str, &str)> = rows
+        let mut batch: Vec<(&str, &str)> = rows
             .iter()
             .filter_map(|(_, id, name)| match (id, name) {
                 (Value::Text(id), Value::Text(name)) => Some((id.as_str(), name.as_str())),
@@ -258,20 +477,34 @@ fn purge_scope(
                 _ => None,
             })
             .collect();
+        // A run that an open recorded fork reads stays. The cursor still
+        // moves past it, so the pass makes progress.
+        batch = unpinned(&tx, batch)?;
         let count = if scope.dry_run {
             batch.len()
         } else {
-            delete_runs(&tx, &batch)?
+            // One bound JSON array names the batch, so each table is one
+            // seek per id.
+            let ids: Vec<&str> = batch.iter().map(|(id, _)| *id).collect();
+            let ids = serde_json::to_string(&ids)?;
+            // The summary goes in before the run goes, in one transaction.
+            // So a run is never removed without its summary.
+            if let Some(policy) = &scope.summary {
+                report.summarized += crate::summaries::demote(&tx, &ids, policy, scope.now_micros)?;
+            }
+            let (count, blobs) = delete_runs(&tx, &ids)?;
+            report.released_blobs.extend(blobs);
+            count
         };
         tx.commit()?;
         if count == batch.len() {
             for (_, name) in &batch {
-                *tally.entry((*name).to_owned()).or_default() += 1;
+                *report.by_workflow.entry((*name).to_owned()).or_default() += 1;
             }
         }
-        removed += count as u64;
+        report.removed += count as u64;
         if rows.len() < PURGE_BATCH as usize {
-            return Ok(removed);
+            return Ok(None);
         }
         if let Some(left) = budget {
             *left -= 1;
@@ -280,27 +513,55 @@ fn purge_scope(
     }
 }
 
-/// Delete every row of each run in `batch`. Returns the runs removed.
-fn delete_runs(tx: &Connection, batch: &[(&str, &str)]) -> SqliteResult<usize> {
-    // One bound JSON array names the batch, so each table is one seek per id.
-    let ids: Vec<&str> = batch.iter().map(|(id, _)| *id).collect();
-    let ids = serde_json::to_string(&ids)?;
+/// The runs of `batch` that no open recorded fork reads.
+fn unpinned<'a>(
+    tx: &Connection,
+    batch: Vec<(&'a str, &'a str)>,
+) -> SqliteResult<Vec<(&'a str, &'a str)>> {
+    let mut pinned = tx.prepare_cached(PINNED_BY_RECORDED_FORK)?;
+    let mut kept = Vec::with_capacity(batch.len());
+    for run in batch {
+        if !pinned.query_row([run.0], |row| row.get::<_, bool>(0))? {
+            kept.push(run);
+        }
+    }
+    Ok(kept)
+}
+
+/// Delete every row of each run in `ids`, a JSON array of run ids.
+///
+/// Returns the runs removed and the blobs that no run references after the
+/// delete. A blob that another run still references stays, as a blob of a
+/// continue-as-new successor or of a fork does.
+fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<String>)> {
+    let blobs = crate::payload_refs::keys_of_runs(tx, ids)?;
     let mut deleted = 0;
     for table in RUN_TABLES {
         deleted = tx.execute(
             &format!("DELETE FROM {table} WHERE exec_id IN (SELECT value FROM json_each(?1))"),
-            [&ids],
+            [ids],
         )?;
     }
+    let still_referenced = crate::payload_refs::referenced_keys(tx, &blobs)?;
+    let released = blobs
+        .into_iter()
+        .filter(|key| !still_referenced.contains(key))
+        .collect();
     // The last delete is the execution rows, so it counts the runs.
-    Ok(deleted)
+    Ok((deleted, released))
 }
 
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
 
-    use super::{CANDIDATES, RUN_TABLES};
+    use autumn_harvest::event::ForkEffects;
+
+    use rusqlite::types::Value;
+
+    use super::{
+        CANDIDATES, PINNED_BY_RECORDED_FORK, PurgeCursor, RUN_TABLES, ScopeKey, origin, start_of,
+    };
     use crate::schema;
 
     fn plan(conn: &Connection, sql: &str) -> String {
@@ -330,7 +591,10 @@ mod tests {
                 .replace("?3", "''")
                 .replace("?4", "256")
                 .replace("?5", "'w'")
-                .replace("?6", "'[]'"),
+                .replace("?6", "'[]'")
+                .replace("?7", "0")
+                .replace("?8", "'acme'")
+                .replace("?9", "'[]'"),
         );
         assert!(
             candidates.contains("idx_harvest_executions_closed")
@@ -349,5 +613,86 @@ mod tests {
                 "{table}: {delete}"
             );
         }
+    }
+
+    // The fork pin walks the fork rows below a candidate. Each step probes
+    // the partial index of fork sources, so a run with no fork costs one seek.
+    #[test]
+    fn the_fork_pin_uses_the_fork_source_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+
+        let pin = plan(&conn, &PINNED_BY_RECORDED_FORK.replace("?1", "'e1'"));
+        assert!(pin.contains("idx_harvest_executions_fork_source"), "{pin}");
+        assert!(!pin.contains("SCAN harvest_executions"), "{pin}");
+    }
+
+    /// The labels in the `NOT IN` list of a pin query.
+    fn skipped_labels(sql: &str) -> Vec<&str> {
+        let list = sql
+            .split("NOT IN (")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next());
+        list.unwrap_or_default()
+            .split(',')
+            .map(|label| label.trim().trim_matches('\''))
+            .collect()
+    }
+
+    // Each live mode reads no source, so the pin skips it. The match fails to
+    // compile when a new mode comes, so the list cannot drift.
+    #[test]
+    fn the_fork_pin_skips_each_live_mode() {
+        let modes = |effects: ForkEffects| match effects {
+            ForkEffects::Recorded | ForkEffects::Live | ForkEffects::LiveQuiet => effects,
+        };
+        let skipped = skipped_labels(PINNED_BY_RECORDED_FORK);
+        for effects in [
+            ForkEffects::Recorded,
+            ForkEffects::Live,
+            ForkEffects::LiveQuiet,
+        ]
+        .map(modes)
+        {
+            assert_eq!(
+                skipped.contains(&effects.as_str()),
+                effects.is_live(),
+                "{effects:?}"
+            );
+        }
+    }
+
+    // A call resumes in the scope of its cursor. It skips each scope before
+    // it, and starts each scope after it at the oldest run.
+    #[test]
+    fn a_cursor_resumes_in_its_own_scope() {
+        let ty = |name: &str| ScopeKey::Type(name.to_owned());
+        let tenant = |name: &str| ScopeKey::Tenant(name.to_owned());
+        let at = |scope: ScopeKey| PurgeCursor {
+            scope,
+            closed_at: 7,
+            exec_id: Value::Text("e7".to_owned()),
+        };
+        let position = Some((7, Value::Text("e7".to_owned())));
+
+        let mid = at(ty("b"));
+        assert_eq!(start_of(Some(&mid), &tenant("z")), None);
+        assert_eq!(start_of(Some(&mid), &ty("a")), None);
+        assert_eq!(start_of(Some(&mid), &ty("b")), position);
+        assert_eq!(start_of(Some(&mid), &ty("c")), Some(origin()));
+        assert_eq!(start_of(Some(&mid), &ScopeKey::Global), Some(origin()));
+
+        let in_tenant = at(tenant("m"));
+        assert_eq!(start_of(Some(&in_tenant), &tenant("a")), None);
+        assert_eq!(start_of(Some(&in_tenant), &tenant("m")), position);
+        assert_eq!(start_of(Some(&in_tenant), &ty("a")), Some(origin()));
+
+        let global = at(ScopeKey::Global);
+        assert_eq!(start_of(Some(&global), &ty("z")), None);
+        assert_eq!(start_of(Some(&global), &ScopeKey::Global), position);
+
+        assert_eq!(start_of(None, &tenant("a")), Some(origin()));
+        assert_eq!(start_of(None, &ScopeKey::Global), Some(origin()));
     }
 }

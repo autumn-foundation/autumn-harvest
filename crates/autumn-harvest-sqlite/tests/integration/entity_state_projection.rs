@@ -60,6 +60,7 @@ fn stage(rt: &mut SqliteRuntime, message: EntityMessage<String>) {
         signal_name: ENTITY_OP_SIGNAL,
         signal_payload: serde_json::to_value(message).unwrap(),
         idempotency_key: None,
+        tenant: None,
     })
     .unwrap();
 }

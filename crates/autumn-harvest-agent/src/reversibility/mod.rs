@@ -58,7 +58,9 @@
 //!   waivers (issue #3001). The workflow keeps the waivers of each segment
 //!   with [`segment_waivers`] and [`mandate_waivers`]. The model-turn
 //!   activity decides liveness with [`waiver_live`] on its own clock. It
-//!   honours only a waiver that the harness holds.
+//!   honours only a waiver that the harness holds. A waiver matches the
+//!   live key of a tool, [`live_key`], so an `mcp` waiver voids when the
+//!   live entry digest differs (issue #3058).
 //! - Phase 1 keeps the unit of the pivot rule in the run tree (issue
 //!   #3002). The module `pivot` holds the unit state. The module `landing`
 //!   folds each call by the path that it took. Under `Shadow` the run
@@ -173,6 +175,9 @@ mod fence;
 pub mod kernel;
 mod key;
 pub(crate) mod landing;
+pub mod ledger;
+#[cfg(test)]
+mod ledger_tests;
 mod lint;
 pub(crate) mod made;
 mod marker;
@@ -225,8 +230,9 @@ pub use class::{Basis, CallClass, Residue, Reversibility};
 pub(crate) use compensate::Forward;
 pub use compensate::{
     COMPENSATE_ATTEMPTS, COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, EFFECT_WIDER,
-    KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, SOURCE_UNREADABLE,
-    TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoPark,
+    ENTRY_DIGEST_CHANGED, ENTRY_UNCHECKED, KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES,
+    NOT_OPTED_IN, SOURCE_UNREADABLE, TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED,
+    UNDO_SOURCE_MISSING, UndoPark,
 };
 pub(crate) use compensate::{FindForward, from_tool as compensation_from_tool};
 pub use compensation::{
@@ -247,8 +253,9 @@ pub(crate) use discard::recorded_copies;
 pub use discard::{DEFAULT_UNDO_WINDOW, DISCARD_TIMEOUT, MAX_UNDO_WINDOW, undo_deadline};
 pub(crate) use discard::{Dropped, clamp_token, copy_in_time, token_copy};
 pub use effect::{
-    EFFECT_NOT_OPTED_IN, GUARD_ON_PLAIN_CALL, PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION,
-    UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds, effect_request_refusal,
+    EFFECT_NOT_OPTED_IN, ENTRY_DIGEST_ON_PLAIN_CALL, ENTRY_DIGEST_REFUSED, GUARD_ON_PLAIN_CALL,
+    PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION, UNKNOWN_UNDO_INTENT, Violation,
+    call_request_refusal, echo_holds, effect_request_refusal, entry_digest_refusal,
     routes_to_effect,
 };
 pub(crate) use fence::fenced as fence_capture;
@@ -302,8 +309,8 @@ pub use undo_signal::{
 };
 pub use unit::{Phase, Role};
 pub use waiver::{
-    Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,
-    segment_waivers, waiver_live,
+    Waiver, WaiverRefused, WaiverSource, check_waiver, live_key, mandate_waivers, mcp_key,
+    native_key, segment_waivers, waiver_live,
 };
 pub use wire::{
     Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,

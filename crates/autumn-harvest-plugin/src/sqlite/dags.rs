@@ -10,13 +10,14 @@
 //! - `GET /dags/{dag_name}/runs/{run_exec_id}`: the annotated run graph.
 //! - `POST /dags/{dag_name}/trigger`: one run now, under the trigger rules of
 //!   `trigger_unified_dag`. It writes one audit row.
-//!
-//! `PATCH /dags/{dag_name}` and the retry of a run answer `501` and name
-//! their issues, because they need DAG schedule overrides (#2940) and reset
-//! (#2939).
+//! - `POST /dags/{dag_name}/runs/{run_exec_id}/retry`: a reset of a failed
+//!   run to the cut before the named nodes. See [`super::reset`].
+//! - `PATCH /dags/{dag_name}`: pause or resume the DAG schedule, and set or
+//!   clear its operator override. It writes one audit row on each outcome.
 
 use autumn_harvest::ExecutionId;
-use autumn_harvest::audit::{OP_DAG_TRIGGER, TARGET_DAG};
+use autumn_harvest::audit::{OP_DAG_PATCH, OP_DAG_TRIGGER, TARGET_DAG};
+use autumn_harvest::models::HarvestSchedule;
 use autumn_harvest_sqlite::{
     ExecutionFilter, HistoryFilter, PagedEvent, SqliteError, SqliteReader, Stored,
 };
@@ -25,24 +26,20 @@ use autumn_web::reexports::axum;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::api::{ApiState, map_error, parse_exec, summary_json};
 use super::ops::{Audit, audit, expr_of};
+use super::schedule_forecast::harvest_row;
 use super::{HarvestSqlite, HarvestSqliteError};
-
-/// The issue of DAG schedule overrides on SQLite.
-const OVERRIDE_ISSUE: u32 = 2940;
-
-/// The issue of reset, which a DAG run retry needs.
-const RESET_ISSUE: u32 = 2939;
 
 /// The DAG routes. The #1802 gate of the caller covers the trigger.
 ///
@@ -52,10 +49,7 @@ pub fn routes(flags: &crate::api::HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
         .route("/dags", get(list))
-        .route(
-            "/dags/{dag_name}",
-            any(|| async { not_ported_issue(OVERRIDE_ISSUE) }),
-        )
+        .route("/dags/{dag_name}", axum::routing::patch(patch_dag))
         .route("/dags/{dag_name}/runs", get(runs))
         .route(
             "/dags/{dag_name}/runs/{run_exec_id}",
@@ -63,22 +57,9 @@ pub fn routes(flags: &crate::api::HarvestApiState) -> Router<ApiState> {
         )
         .route(
             "/dags/{dag_name}/runs/{run_exec_id}/retry",
-            any(|| async { not_ported_issue(RESET_ISSUE) }),
+            post(super::reset::retry_dag_run),
         )
         .route("/dags/{dag_name}/trigger", post(trigger))
-}
-
-/// A `501` that names the issue of the missing port.
-fn not_ported_issue(issue: u32) -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "error": "not available on the SQLite backend yet",
-            "backend": "sqlite",
-            "issue": format!("https://github.com/autumn-foundation/autumn-harvest/issues/{issue}"),
-        })),
-    )
-        .into_response()
 }
 
 /// `{dag_name}`. A named field lets a tenant route add `{tenant}`.
@@ -153,8 +134,7 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError>
                     row.map_or(dag.max_active_runs, |row| row.max_active_runs),
                 )
                 .unwrap_or(i32::MAX),
-                // Catch-up is off on SQLite until #2940.
-                catchup: false,
+                catchup: row.map_or(dag.catchup, |row| row.catchup),
                 task_count: task_count(dag),
             }
         })
@@ -270,6 +250,149 @@ fn all_history(reader: &SqliteReader, exec: ExecutionId) -> Result<Vec<PagedEven
 struct TriggerBody {
     #[serde(default)]
     conf: Option<Value>,
+}
+
+/// The route template of the DAG patch route.
+// `{dag_name}` is an axum path in an audit label, not a format argument.
+#[allow(clippy::literal_string_with_formatting_args)]
+const PATCH_ROUTE: &str = "PATCH /dags/{dag_name}";
+
+/// A refused DAG patch: the summary of its audit row and its answer. The
+/// box keeps the error side of each `Result` small.
+type Refused = Box<(String, AutumnError)>;
+
+/// The refusal with the audit summary `summary` and the answer `error`.
+fn refusal(summary: impl Into<String>, error: AutumnError) -> Refused {
+    Box::new((summary.into(), error))
+}
+
+/// `PATCH /dags/{dag_name}`: pause or resume the DAG schedule, and set or
+/// clear its operator override, as `patch_dag` does on Postgres.
+///
+/// The steps and their answers are those of Postgres:
+///
+/// - A body that does not parse, or that changes nothing, is a `400`.
+/// - An override of a DAG that is not registered is a `404`.
+/// - An override value that the checks refuse is a `400`. It writes nothing.
+/// - A pause of a DAG with no schedule row is a `404`.
+///
+/// Each outcome writes one audit row. The answer is the schedule row in the
+/// Postgres `HarvestSchedule` shape. This backend keeps no row times, so
+/// `created_at` and `updated_at` hold the epoch.
+async fn patch_dag(
+    State(state): State<ApiState>,
+    Path(DagParams { dag_name }): Path<DagParams>,
+    headers: HeaderMap,
+    request: Result<Json<crate::api::DagPatchRequest>, JsonRejection>,
+) -> Result<Json<HarvestSchedule>, AutumnError> {
+    let handle = state.handle()?;
+    let (actor, _, _) = crate::api::audit_context(&headers, &state.flags);
+    let result = patch_inner(&handle, &dag_name, actor, request).await;
+    let row = Audit {
+        operation: OP_DAG_PATCH,
+        target_type: TARGET_DAG,
+        target_id: Some(&dag_name),
+        route: PATCH_ROUTE,
+    };
+    let summary = result.as_ref().err().map(|refused| refused.0.clone());
+    audit(&state, &headers, &row, summary).await;
+    result.map(Json).map_err(|refused| refused.1)
+}
+
+/// The steps of [`patch_dag`]. An error carries its audit summary.
+async fn patch_inner(
+    handle: &HarvestSqlite,
+    dag_name: &str,
+    actor: String,
+    request: Result<Json<crate::api::DagPatchRequest>, JsonRejection>,
+) -> Result<HarvestSchedule, Refused> {
+    let parsed = match request {
+        Ok(Json(request)) => request
+            .override_patch()
+            .map(|patch| (request, patch))
+            .map_err(|message| format!("invalid request body: {message}")),
+        Err(rejection) => Err(format!("invalid request body: {}", rejection.body_text())),
+    };
+    let (request, patch) = parsed.map_err(|summary| {
+        let error = AutumnError::bad_request_msg(summary.clone());
+        refusal(summary, error)
+    })?;
+    let overriding = request.clear_override || !patch.is_empty();
+    if !overriding && request.paused.is_none() {
+        let summary = "empty patch: set paused, an override field or clear_override";
+        return Err(refusal(summary, AutumnError::bad_request_msg(summary)));
+    }
+    let registered = handle.catalog().dags.iter().any(|dag| dag.name == dag_name);
+    if overriding {
+        // An override needs the code value to merge over and to check.
+        if !registered {
+            let error = AutumnError::not_found_msg(format!("dag '{dag_name}' is not registered"));
+            return Err(refusal("dag not registered", error));
+        }
+        let name = dag_name.to_owned();
+        let clear = request.clear_override;
+        let reason = request.reason.clone();
+        let outcome = handle
+            .run(move |runtime| {
+                if clear {
+                    runtime.clear_dag_override(&name).map(drop)
+                } else {
+                    runtime
+                        .set_dag_override(&name, &patch, &actor, reason.as_deref())
+                        .map(drop)
+                }
+            })
+            .await;
+        override_outcome(outcome)?;
+    }
+    if let Some(paused) = request.paused {
+        let name = dag_name.to_owned();
+        let outcome = handle
+            .run(move |runtime| runtime.set_dag_paused(&name, paused))
+            .await
+            .map_err(refused)?;
+        match outcome {
+            Err(SqliteError::ScheduleNotFound(_)) => {
+                let error = AutumnError::not_found_msg(format!("dag '{dag_name}'"));
+                return Err(refusal("dag not found", error));
+            }
+            other => other.map_err(|error| refused(error.into()))?,
+        }
+    }
+    handle
+        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+        .await
+        .map_err(refused)?
+        .iter()
+        .find(|row| row.workflow_name == dag_name)
+        .map(harvest_row)
+        .ok_or_else(|| {
+            let error = AutumnError::not_found_msg(format!("dag '{dag_name}'"));
+            refusal("dag not found", error)
+        })
+}
+
+/// The answer of an override write. A value that the checks refuse is a
+/// `400`, as a `Config` error is on Postgres.
+fn override_outcome(
+    outcome: Result<Result<(), SqliteError>, HarvestSqliteError>,
+) -> Result<(), Refused> {
+    match outcome.map_err(refused)? {
+        Ok(()) => Ok(()),
+        Err(SqliteError::InvalidSchedule(message)) => {
+            let summary = format!("invalid schedule override: {message}");
+            Err(refusal(
+                summary.clone(),
+                AutumnError::bad_request_msg(summary),
+            ))
+        }
+        Err(error) => Err(refused(error.into())),
+    }
+}
+
+/// A backend error as a refusal, with its text as the audit summary.
+fn refused(error: HarvestSqliteError) -> Refused {
+    refusal(error.to_string(), map_error(error))
 }
 
 /// The route template of the DAG trigger route.

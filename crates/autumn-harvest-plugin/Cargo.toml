@@ -95,8 +95,9 @@ oidc = ["autumn-web/oauth2"]
 # SQLite database, and serves the core management API from it. Only an end
 # application may enable it. Cargo unifies features across the graph, so a
 # library that turns it on flips `autumn-web` to SQLite for every crate in the
-# build. See `docs/sqlite-plugin.md`.
-sqlite = ["autumn-web/sqlite", "dep:autumn-harvest-sqlite"]
+# build. See `docs/sqlite-plugin.md`. The agent store of the sampling policy
+# routes then lives in the Harvest file too.
+sqlite = ["autumn-web/sqlite", "dep:autumn-harvest-sqlite", "autumn-harvest-agent/sqlite"]
 
 
 [dependencies]
@@ -228,6 +229,9 @@ testcontainers-modules = { workspace = true }
 tracing-subscriber = "0.3"
 # Issue #2762: the test binary makes two tracing keepers before `main`.
 ctor = "1"
+# The SQLite fork and rerun parity tests mark a stored input as erased, and
+# the ledger pump test writes ledger rows. Each writes a Harvest file.
+rusqlite = { workspace = true }
 # Issue #798: the export -> bundle -> drift-gate end-to-end test writes a real
 # bundle directory and feeds it to `WorkflowReplayer::replay_bundle`.
 tempfile = "3"
@@ -235,7 +239,7 @@ tempfile = "3"
 proptest = { workspace = true }
 # Issue #1978: the OIDC round-trip test signs ID tokens for a local mock
 # identity provider. All three crates are already in the lockfile.
-jsonwebtoken = { version = "11.1", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto"] }
 ed25519-dalek = "3.0"
 # The KMS binding tests also use `base64` for the fake wire formats (issue
 # #1981).

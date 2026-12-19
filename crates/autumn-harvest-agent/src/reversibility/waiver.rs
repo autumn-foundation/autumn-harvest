@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use super::Reversibility;
 use super::kernel::Gated;
 use crate::delivery::ReportSource;
-use crate::tool::ToolEffect;
+use crate::mcp_import::{self, McpTool};
+use crate::tool::{Tool, ToolEffect};
 
 /// One operator grant that lowers one cell of the policy table from Ask to
 /// Allow.
@@ -112,37 +113,34 @@ impl Waiver {
             }
     }
 
-    /// Whether the waiver matches a call of the registered tool `tool`
-    /// whose gated cell is `gated` (hub section 1.4).
+    /// Whether the waiver matches a call of the registered tool whose live
+    /// key is `key` and whose gated cell is `gated` (hub section 1.4).
     ///
-    /// - A `native` waiver matches the exact tool name and the exact gated
-    ///   cell. Its class must be known, so an `Unknown` class matches no row.
+    /// - The [`tool_key`](Self::tool_key) of the waiver must equal `key`.
+    ///   [`live_key`] gives the key of a registered tool.
+    /// - So a `native` waiver matches the exact name of a compiled-in tool,
+    ///   and never an imported tool, whatever name the harness shows.
+    /// - An `mcp` waiver matches the exact server, tool and live entry
+    ///   digest of an imported tool (issue #3058). A live digest that
+    ///   differs voids it, and a pair with no live digest has no key.
+    /// - The waiver must name the exact gated cell, and its class must be
+    ///   known. So an `Unknown` class matches no row.
     /// - [`Gated::Top`] matches no waiver, so a call of an `Unknown` class
     ///   never lowers.
-    /// - An `mcp` waiver matches nothing yet. No tool of this binary has an
-    ///   imported entry digest, and phase 4 of issue #2972 adds the match.
     ///
-    /// The caller checks that the tool is registered and that the waiver
-    /// is live.
+    /// The caller checks that the waiver is live.
     #[must_use]
-    pub fn matches(&self, tool: &str, gated: Gated) -> bool {
-        match (self, gated) {
-            (
-                Self::Native {
-                    tool: name,
-                    scope,
-                    class,
-                    ..
-                },
-                Gated::Known(cell),
-            ) => {
-                *class != Reversibility::Unknown
-                    && name == tool
-                    && cell.scope == *scope
-                    && cell.class == *class
-            }
-            (Self::Native { .. }, Gated::Top) | (Self::Mcp { .. } | Self::Unknown, _) => false,
-        }
+    pub fn matches(&self, key: &str, gated: Gated) -> bool {
+        let (Self::Native { scope, class, .. } | Self::Mcp { scope, class, .. }) = self else {
+            return false;
+        };
+        let Gated::Known(cell) = gated else {
+            return false;
+        };
+        *class != Reversibility::Unknown
+            && cell.scope == *scope
+            && cell.class == *class
+            && self.tool_key().is_some_and(|own| own == key)
     }
 
     /// The name of the tool that the waiver names, or `None` for
@@ -241,6 +239,23 @@ pub fn mandate_waivers(waivers: &[Waiver], allowed: Option<&BTreeSet<String>>) -
         .collect()
 }
 
+/// The tool key that a waiver must name to lower a call of `tool` (issue
+/// #3058, hub section 1.4).
+///
+/// - An imported tool ([`mcp_import::imported`]) has the [`mcp_key`] of its
+///   live entry digest. A stale or demoted pair, and a pair with no entry,
+///   have no key, so no waiver lowers them. A live digest that differs from
+///   the digest of a waiver voids the waiver.
+/// - Any other tool is compiled in. It has the [`native_key`] of its name.
+///   A wrapper that forwards an adapter is another type, so it is
+///   compiled-in code and keeps the key of its own name.
+///
+/// The model-turn activity reads the key once per call, beside the class.
+#[must_use]
+pub fn live_key(tool: &dyn Tool) -> Option<String> {
+    mcp_import::imported(tool).map_or_else(|| Some(native_key(tool.name())), McpTool::key)
+}
+
 /// The tool key of a native tool: `native:` and the name of the tool.
 ///
 /// The prefix keeps it apart from each [`mcp_key`]. The name is the rest of
@@ -315,6 +330,7 @@ mod tests {
     };
     use crate::delivery::ReportSource;
     use crate::reversibility::Reversibility;
+    use crate::reversibility::kernel::{Cell, Gated};
     use crate::tool::ToolEffect;
 
     fn decode(value: Value) -> Result<Waiver, serde_json::Error> {
@@ -531,6 +547,38 @@ mod tests {
         assert!(waiver_live(&expiring, before));
         assert!(!waiver_live(&expiring, now), "the expiry is exclusive");
         assert!(!waiver_live(&Waiver::Unknown, before));
+    }
+
+    /// Issue #3058. A waiver matches only the live key that its own tool
+    /// key equals, at its exact known cell. A native waiver never matches
+    /// an imported key, and an mcp waiver never matches another digest.
+    #[test]
+    fn a_waiver_matches_only_its_own_key_and_cell() {
+        let cell = Gated::Known(Cell {
+            scope: ToolEffect::External,
+            class: Reversibility::Irreversible,
+        });
+        let digest = "sha256:00ff";
+        let mail = decode(mcp()).expect("an mcp waiver decodes");
+        assert!(mail.matches(&mcp_key("mail", "send", digest), cell));
+        assert!(!mail.matches(&mcp_key("mail", "send", "sha256:00fe"), cell));
+        assert!(!mail.matches(&mcp_key("other", "send", digest), cell));
+        assert!(!mail.matches(&native_key("send"), cell));
+        assert!(!mail.matches(&mcp_key("mail", "send", digest), Gated::Top));
+        let write = Gated::Known(Cell {
+            scope: ToolEffect::Write,
+            class: Reversibility::Irreversible,
+        });
+        assert!(!mail.matches(&mcp_key("mail", "send", digest), write));
+
+        let native = decode(native()).expect("a native waiver decodes");
+        assert!(native.matches(&native_key("swarm_post"), write));
+        assert!(!native.matches(&mcp_key("mail", "swarm_post", digest), write));
+        assert!(
+            !native.matches("swarm_post", write),
+            "a bare name is no key"
+        );
+        assert!(!Waiver::Unknown.matches(&native_key("swarm_post"), write));
     }
 
     #[test]

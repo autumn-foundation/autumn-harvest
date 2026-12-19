@@ -1,0 +1,54 @@
+//! Read-path payload decode on the SQLite routes, as on Postgres.
+//!
+//! The gate is the Postgres gate: `decode_payloads_on_read` and an admin
+//! caller. A read decodes its response copies only. It never writes a
+//! decoded value back.
+//!
+//! The stored history holds codec envelopes. The run columns hold plain
+//! values on this backend, so a read decodes only the event payloads.
+
+use autumn_harvest::ExecutionId;
+use autumn_harvest::audit::{OP_PAYLOAD_DECODE_READ, STATUS_SUCCEEDED, TARGET_WORKFLOW};
+use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
+use autumn_web::reexports::axum;
+use autumn_web::session::Session;
+use axum::http::HeaderMap;
+
+use super::api::ApiState;
+use super::ops::{Audit, audit_row};
+
+/// The shard of every SQLite audit row.
+const SHARD: i32 = 0;
+
+/// The codecs of a read, or `None` when the caller must see the stored
+/// values.
+pub(super) async fn decoder(
+    state: &ApiState,
+    session: Option<axum::Extension<Session>>,
+) -> Option<PayloadCodecs> {
+    crate::api::read_path_decoder(&state.flags, crate::api::extension_session(session)).await
+}
+
+/// Write one `payload.decode_read` audit row for `exec`, best effort.
+///
+/// A read that met no envelope writes none, as on Postgres. The row holds
+/// counts only, never a payload.
+pub(super) async fn audit_decoded(
+    state: &ApiState,
+    headers: &HeaderMap,
+    exec: ExecutionId,
+    route: &'static str,
+    outcome: LossyDecodeOutcome,
+) {
+    if !outcome.touched() {
+        return;
+    }
+    let target = exec.to_string();
+    let row = Audit {
+        operation: OP_PAYLOAD_DECODE_READ,
+        target_type: TARGET_WORKFLOW,
+        target_id: Some(&target),
+        route,
+    };
+    audit_row(state, headers, &row, STATUS_SUCCEEDED, None, Some(SHARD)).await;
+}

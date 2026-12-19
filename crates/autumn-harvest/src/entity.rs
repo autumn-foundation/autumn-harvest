@@ -580,74 +580,92 @@ where
         let mut run = RunCounters::default();
         // The first snapshot moves the projection to this run (issue #2259).
         record_snapshot(ctx, &mut checkpoint, ENTITY_STATE_SIDE_EFFECT, &mut run)?;
-        let published = Arc::new(Mutex::new(Published::of(&checkpoint)));
-        register_queries(ctx, &published);
+        let mut view = View::of(&checkpoint);
+        register_queries(ctx, &view.shared);
         // A request stays until the checkpoint, also when a waiting op does
         // not fit and runs in this run first.
         let mut requested = false;
 
-        loop {
-            let message = match next_step(ctx, &mut waiting, wake(&checkpoint.state)).await? {
-                Step::Message(raw) => {
-                    run.op_bytes += json_len(&raw)?;
-                    serde_json::from_value::<EntityMessage<O>>(raw)
-                }
-                // A wake op is typed. It does not decode and adds no op bytes.
-                Step::Wake(op) => Ok(EntityMessage::op(op)),
-            };
-            match message {
-                // A handler future can be large. On the heap, it adds only a
-                // pointer to this frame in a debug build (issue #2752).
-                Ok(EntityMessage::Op { op }) => {
-                    match boxed(|| handler(checkpoint.state.clone(), op)).await {
-                        Ok(next) => {
-                            checkpoint.state = next;
-                            checkpoint.stats.applied += 1;
+        let outcome: HarvestResult<()> = async {
+            loop {
+                let step = next_step(ctx, &mut waiting, wake(&checkpoint.state));
+                let message = match publish_on_wait(step, &mut view, &mut checkpoint).await? {
+                    Step::Message(raw) => {
+                        run.op_bytes += json_len(&raw)?;
+                        serde_json::from_value::<EntityMessage<O>>(raw)
+                    }
+                    // A wake op is typed. It does not decode and adds no op bytes.
+                    Step::Wake(op) => Ok(EntityMessage::op(op)),
+                };
+                // The view source of the last op while this op changes the
+                // checkpoint. A failed snapshot publishes it.
+                let mut last = None;
+                match message {
+                    // A handler future can be large. On the heap, it adds only a
+                    // pointer to this frame in a debug build (issue #2752).
+                    Ok(EntityMessage::Op { op }) => {
+                        let op_future = boxed(|| handler(checkpoint.state.clone(), op));
+                        match publish_on_wait(op_future, &mut view, &mut checkpoint).await {
+                            Ok(next) => {
+                                let state = std::mem::replace(&mut checkpoint.state, next);
+                                last = view.stale.then(|| (state, checkpoint.stats.clone()));
+                                checkpoint.stats.applied += 1;
+                            }
+                            Err(error) => {
+                                view.flush(&checkpoint);
+                                record_failure(&mut checkpoint.stats, error);
+                            }
                         }
-                        Err(error) => record_failure(&mut checkpoint.stats, error),
+                    }
+                    Ok(EntityMessage::Delete) => {
+                        waiting.extend(ctx.drain_signals_raw(ENTITY_OP_SIGNAL)?);
+                        view.flush(&checkpoint);
+                        if waiting.is_empty() {
+                            return record_snapshot(
+                                ctx,
+                                &mut checkpoint,
+                                ENTITY_DELETED_SIDE_EFFECT,
+                                &mut run,
+                            );
+                        }
+                        checkpoint.state = S::default();
+                    }
+                    Err(error) => {
+                        view.flush(&checkpoint);
+                        record_failure(
+                            &mut checkpoint.stats,
+                            format!("entity message does not decode: {error}"),
+                        );
                     }
                 }
-                Ok(EntityMessage::Delete) => {
-                    waiting.extend(ctx.drain_signals_raw(ENTITY_OP_SIGNAL)?);
-                    if waiting.is_empty() {
-                        record_snapshot(
-                            ctx,
-                            &mut checkpoint,
-                            ENTITY_DELETED_SIDE_EFFECT,
-                            &mut run,
-                        )?;
-                        return Ok(checkpoint.state);
-                    }
-                    checkpoint.state = S::default();
-                }
-                Err(error) => record_failure(
-                    &mut checkpoint.stats,
-                    format!("entity message does not decode: {error}"),
-                ),
-            }
-            // Before the snapshot, so replay sees the same request.
-            requested |= take(&mut checkpoint.state);
-            run.ops += 1;
-            record_snapshot(ctx, &mut checkpoint, ENTITY_STATE_SIDE_EFFECT, &mut run)?;
-            *lock(&published) = Published::of(&checkpoint);
+                // Before the snapshot, so replay sees the same request.
+                requested |= take(&mut checkpoint.state);
+                run.ops += 1;
+                commit_op(ctx, &mut checkpoint, &mut run, &mut view, last)?;
 
-            if requested || checkpoint_due(ctx, &mut run, max_ops_per_run)? {
-                // Record the budget at each attempt. A cap that changes while a
-                // handler waits then applies to the next attempt.
-                let limit = ctx.side_effect(ENTITY_CHECKPOINT_BUDGET_SIDE_EFFECT, || {
-                    ctx.continue_as_new_input_budget()
-                })?;
-                if !claim_waiting_ops(ctx, &checkpoint, &mut waiting, limit)? {
-                    // An op does not fit. Run it in this run, then try again.
-                    continue;
+                if requested || checkpoint_due(ctx, &mut run, max_ops_per_run)? {
+                    // Record the budget at each attempt. A cap that changes while a
+                    // handler waits then applies to the next attempt.
+                    let limit = ctx.side_effect(ENTITY_CHECKPOINT_BUDGET_SIDE_EFFECT, || {
+                        ctx.continue_as_new_input_budget()
+                    })?;
+                    if !claim_waiting_ops(ctx, &checkpoint, &mut waiting, limit)? {
+                        // An op does not fit. Run it in this run, then try again.
+                        continue;
+                    }
+                    view.flush(&checkpoint);
+                    checkpoint.pending = std::mem::take(&mut waiting).into();
+                    checkpoint.stats.checkpoints += 1;
+                    ctx.continue_as_new(serde_json::to_value(&checkpoint)?)
+                        .await?;
+                    unreachable!("continue_as_new never resolves while the run is active");
                 }
-                checkpoint.pending = waiting.into();
-                checkpoint.stats.checkpoints += 1;
-                ctx.continue_as_new(serde_json::to_value(&checkpoint)?)
-                    .await?;
-                unreachable!("continue_as_new never resolves while the run is active");
             }
         }
+        .await;
+        // Each other exit leaves the checkpoint as it was at the last op.
+        view.flush(&checkpoint);
+        outcome.map(|()| checkpoint.state)
     }
 }
 
@@ -743,10 +761,12 @@ fn record_snapshot<S: Serialize + DeserializeOwned>(
     name: &str,
     run: &mut RunCounters,
 ) -> HarvestResult<()> {
-    let live = serde_json::to_value(SnapshotRef {
-        state: &checkpoint.state,
-        stats: &checkpoint.stats,
-    })?;
+    let live = || {
+        Ok(serde_json::to_value(SnapshotRef {
+            state: &checkpoint.state,
+            stats: &checkpoint.stats,
+        })?)
+    };
     let stats = &checkpoint.stats;
     let omitted = |reason: &'static str| serde_json::json!({ ENTITY_SNAPSHOT_OMITTED_KEY: reason, "stats": stats });
     match ctx.record_entity_snapshot(name, live, omitted)? {
@@ -771,6 +791,29 @@ fn record_snapshot<S: Serialize + DeserializeOwned>(
     Ok(())
 }
 
+/// Record the snapshot of an op, then mark the view stale.
+///
+/// `last` is the view source of the op before. The loop keeps it while this
+/// op changes the checkpoint. A failed snapshot publishes it, so a post-mortem
+/// query reads the view of the last op.
+fn commit_op<S: Serialize + DeserializeOwned>(
+    ctx: &WorkflowContext,
+    checkpoint: &mut EntityCheckpoint<S>,
+    run: &mut RunCounters,
+    view: &mut View,
+    last: Option<(S, EntityStats)>,
+) -> HarvestResult<()> {
+    if let Err(error) = record_snapshot(ctx, checkpoint, ENTITY_STATE_SIDE_EFFECT, run) {
+        if let Some((state, stats)) = last {
+            view.publish(&state, &stats);
+        }
+        return Err(error);
+    }
+    drop(last);
+    view.stale = true;
+    Ok(())
+}
+
 /// The committed view that the queries read.
 struct Published {
     state: Result<Value, String>,
@@ -778,12 +821,79 @@ struct Published {
 }
 
 impl Published {
-    fn of<S: Serialize>(checkpoint: &EntityCheckpoint<S>) -> Self {
+    fn of<S: Serialize>(value: &S, counters: &EntityStats) -> Self {
         Self {
-            state: serde_json::to_value(&checkpoint.state).map_err(|e| e.to_string()),
-            stats: checkpoint.stats.clone(),
+            state: serde_json::to_value(value).map_err(|e| e.to_string()),
+            stats: counters.clone(),
         }
     }
+}
+
+/// The query view of the loop.
+///
+/// A query runs only while the loop waits or after the loop ends. So the loop
+/// publishes the view at those points, not after each op. A replay of N ops
+/// then serializes the state once, not N times.
+struct View {
+    shared: Arc<Mutex<Published>>,
+    /// The view is older than the checkpoint of the last op.
+    stale: bool,
+}
+
+impl View {
+    fn of<S: Serialize>(checkpoint: &EntityCheckpoint<S>) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(Published::of(
+                &checkpoint.state,
+                &checkpoint.stats,
+            ))),
+            stale: false,
+        }
+    }
+
+    fn publish<S: Serialize>(&mut self, value: &S, counters: &EntityStats) {
+        *lock(&self.shared) = Published::of(value, counters);
+        self.stale = false;
+    }
+
+    /// Publish `checkpoint` if the view is older. Call it only while the
+    /// checkpoint is the one of the last op.
+    fn flush<S: Serialize>(&mut self, checkpoint: &EntityCheckpoint<S>) {
+        if self.stale {
+            self.publish(&checkpoint.state, &checkpoint.stats);
+        }
+    }
+}
+
+/// Await `future`. Publish the view of `checkpoint` each time it waits.
+///
+/// The borrow of `checkpoint` is unique, so the future is `Send` when `S` is
+/// `Send`. A shared borrow would ask for `S: Sync`, which `Entity` does not
+/// ask for.
+#[allow(
+    clippy::needless_pass_by_ref_mut,
+    reason = "a unique borrow keeps the future `Send` without `S: Sync`"
+)]
+async fn publish_on_wait<F, S>(
+    future: F,
+    view: &mut View,
+    checkpoint: &mut EntityCheckpoint<S>,
+) -> F::Output
+where
+    F: Future,
+    S: Serialize,
+{
+    let mut future = std::pin::pin!(future);
+    // A `move` closure owns the unique borrow. A plain closure would take a
+    // shared borrow of the checkpoint, and that asks for `S: Sync`.
+    std::future::poll_fn(move |cx| {
+        let poll = future.as_mut().poll(cx);
+        if poll.is_pending() {
+            view.flush(checkpoint);
+        }
+        poll
+    })
+    .await
 }
 
 /// Lock the view. A panic in a query cannot leave it half written, so a
@@ -2188,6 +2298,39 @@ mod tests {
         );
     }
 
+    /// A replayed snapshot builds no live value. The frontier builds one and
+    /// records it.
+    #[test]
+    fn a_replayed_snapshot_builds_no_live_value() {
+        let history = vec![
+            started(json!({})),
+            snapshot_record(ENTITY_STATE_SIDE_EFFECT, snapshot(7, 1)),
+        ];
+        let ctx = WorkflowContext::for_replay(ExecutionId::new(), history);
+        let built = std::cell::Cell::new(0_u32);
+        let live = || {
+            built.set(built.get() + 1);
+            Ok(snapshot(8, 2))
+        };
+        let replayed = ctx
+            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}))
+            .expect("replayed");
+        assert!(
+            matches!(&replayed, crate::context::EntitySnapshot::Recorded(v) if *v == snapshot(7, 1)),
+            "{replayed:?}"
+        );
+        assert_eq!(built.get(), 0, "a replay does not build the live value");
+
+        let frontier = ctx
+            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}))
+            .expect("frontier");
+        assert!(
+            matches!(&frontier, crate::context::EntitySnapshot::Live(v) if *v == snapshot(8, 2)),
+            "{frontier:?}"
+        );
+        assert_eq!(built.get(), 1, "the frontier builds the live value once");
+    }
+
     /// A history from before issue #2259 has no snapshot. It replays clean
     /// under the new loop.
     #[tokio::test]
@@ -2809,5 +2952,100 @@ mod tests {
             "never a negative wait"
         );
         assert_eq!(wait(crate::time::days(400)), ms(400 * 86_400_000));
+    }
+
+    thread_local! {
+        /// The serializations of [`Probe`] on this thread.
+        static PROBE_SERIALIZED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A count that counts its own serializations. The count 13 does not
+    /// serialize.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+    struct Probe(i64);
+
+    impl Serialize for Probe {
+        fn serialize<Z: serde::Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+            PROBE_SERIALIZED.with(|n| n.set(n.get() + 1));
+            if self.0 == 13 {
+                return Err(serde::ser::Error::custom("13 does not serialize"));
+            }
+            serializer.serialize_i64(self.0)
+        }
+    }
+
+    fn probe(ctx: &WorkflowContext, input: Value) -> BoxedRun<'_> {
+        Box::pin(async move {
+            let checkpoint: EntityCheckpoint<Probe> =
+                serde_json::from_value(input).map_err(|e| e.to_string())?;
+            let state = Entity::new(ctx, checkpoint)
+                .run(|count: Probe, op: CounterOp| async move { apply(count.0, &op).map(Probe) })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!(state))
+        })
+    }
+
+    /// Replay `events` of [`probe`] for a query. Returns the drive outcome,
+    /// the state that the query reads, and the serializations of the replay.
+    fn probe_replay(
+        events: Vec<WorkflowEvent>,
+    ) -> (crate::executor::QueryReplayOutcome, Value, u32) {
+        let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
+        PROBE_SERIALIZED.with(|n| n.set(0));
+        let drive = crate::executor::drive_query_replay(
+            &ctx,
+            probe,
+            json!({}),
+            std::time::Duration::from_secs(5),
+        );
+        let serialized = PROBE_SERIALIZED.with(std::cell::Cell::get);
+        let state = ctx.execute_query(ENTITY_STATE_QUERY).expect("state query");
+        (drive, state, serialized)
+    }
+
+    /// A replay publishes the query view when the loop waits, not after each
+    /// op. The replayed snapshots build no live value either.
+    #[tokio::test]
+    async fn a_replay_publishes_the_view_once_at_the_wait() {
+        let outcome = env_with(&[op(1), op(2), op(3), op(4)])
+            .run(probe, json!({}))
+            .await;
+        let waiting = outcome.result.clone().unwrap_err();
+        assert!(
+            waiting.contains("suspended with no resolvable commands"),
+            "{waiting}"
+        );
+
+        let (drive, state, serialized) = probe_replay(outcome.events().to_vec());
+        assert!(
+            matches!(drive, crate::executor::QueryReplayOutcome::Suspended),
+            "{drive:?}"
+        );
+        assert_eq!(state, json!(10));
+        assert_eq!(
+            serialized, 2,
+            "the view of the start and the view at the wait, not one per op"
+        );
+    }
+
+    /// A snapshot that fails after an op leaves the view of the last op, as a
+    /// view published after each op did.
+    #[tokio::test]
+    async fn a_failed_snapshot_keeps_the_view_of_the_last_op() {
+        let outcome = env_with(&[op(2), op(3), op(8)]).run(probe, json!({})).await;
+        let failed = outcome.result.clone().unwrap_err();
+        assert!(failed.contains("13 does not serialize"), "{failed}");
+
+        let (drive, state, _) = probe_replay(outcome.events().to_vec());
+        assert!(
+            matches!(drive, crate::executor::QueryReplayOutcome::ReachedTerminal),
+            "{drive:?}"
+        );
+        assert_eq!(
+            state,
+            json!(5),
+            "the view of the op before the failed snapshot"
+        );
     }
 }

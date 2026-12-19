@@ -145,17 +145,17 @@ pub(super) struct TerminateWorkflowResponse {
 /// Deliberately carries NO `input` field: the payload may be sensitive, and a
 /// re-run response has no reason to echo it back.
 #[derive(Debug, Serialize)]
-pub(super) struct RerunWorkflowResponse {
-    pub(super) ok: bool,
-    pub(super) execution_id: String,
-    pub(super) workflow_name: String,
-    pub(super) workflow_id: String,
-    pub(super) state: String,
+pub struct RerunWorkflowResponse {
+    pub ok: bool,
+    pub execution_id: String,
+    pub workflow_name: String,
+    pub workflow_id: String,
+    pub state: String,
     /// The source execution this run was re-run from.
-    pub(super) reran_from: String,
+    pub reran_from: String,
     /// The source's terminal state observed BEFORE any sealing — the only
     /// surviving record once the source is sealed to `CONTINUED_AS_NEW`.
-    pub(super) source_prior_state: String,
+    pub source_prior_state: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -267,7 +267,7 @@ pub(super) struct RedriveCompletionDeliveryResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct ResetWorkflowResponse {
+pub struct ResetWorkflowResponse {
     new_exec_id: String,
     reset_from_exec_id: String,
     reset_to_event_id: i64,
@@ -294,9 +294,9 @@ impl From<ResetResult> for ResetWorkflowResponse {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct ResetWorkflowQuery {
+pub struct ResetWorkflowQuery {
     #[serde(default)]
-    pub(super) dry_run: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,20 +306,20 @@ pub(super) struct ResetErrorResponse {
 
 /// Request body for `POST /dags/{dag_name}/runs/{run_exec_id}/retry`.
 #[derive(Debug, Deserialize)]
-pub(super) struct DagRetryRequest {
+pub struct DagRetryRequest {
     /// Non-empty list of declared DAG node names to retry from.
     #[serde(default)]
-    pub(super) from_nodes: Vec<String>,
+    pub from_nodes: Vec<String>,
     /// Operator-supplied recovery reason (recorded in the audit trail and the
     /// `WorkflowResetFork` event payload).
     #[serde(default)]
-    pub(super) reason: String,
+    pub reason: String,
     /// Operator identity for audit.
     #[serde(default)]
-    pub(super) operator_id: String,
+    pub operator_id: String,
     /// When `true`, compute and return the plan without performing any write.
     #[serde(default)]
-    pub(super) dry_run: bool,
+    pub dry_run: bool,
 }
 
 /// Response body for a committed or dry-run DAG retry.
@@ -844,29 +844,31 @@ pub(super) struct TerminateWorkflowRequest {
 /// `null`. Stock serde reads `null` as `None`, the same as absent. That would
 /// silently clone instead of overriding.
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct RerunWorkflowRequest {
+pub struct RerunWorkflowRequest {
     #[allow(clippy::option_option)] // deliberate serde tri-state: absent vs null vs value
     #[serde(default, deserialize_with = "deserialize_tristate")]
     input: Option<Option<serde_json::Value>>,
     #[serde(default)]
-    pub(super) workflow_id: Option<String>,
+    pub workflow_id: Option<String>,
 }
 
 impl RerunWorkflowRequest {
     /// Collapse the tri-state `input` into the core primitive's override:
     /// absent → `None` (clone the source), explicit `null` → `Some(Null)`,
     /// a value → `Some(value)`.
-    pub(super) fn input_override(&self) -> Option<serde_json::Value> {
+    pub fn input_override(&self) -> Option<serde_json::Value> {
         self.input
             .as_ref()
             .map(|inner| inner.clone().unwrap_or(serde_json::Value::Null))
     }
 }
 
+/// The optional body of `POST /workflows/{id}/pause`.
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct PauseWorkflowRequest {
+pub struct PauseWorkflowRequest {
+    /// The reason of the pause. A pause without one is valid.
     #[serde(default)]
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Optional body for `POST /workflows/{id}/activities/{activity_exec_id}/fail-now`.
@@ -893,8 +895,8 @@ pub(super) struct FailActivityNowRequest {
 )]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct DagPatchRequest {
-    pub(super) paused: Option<bool>,
+pub struct DagPatchRequest {
+    pub paused: Option<bool>,
     /// The cadence, in the create vocabulary: bare cron, `cron:<expr>`,
     /// `cron_tz:<tz>:<expr>`, `interval:<secs>` or `manual`.
     #[serde(default, deserialize_with = "deserialize_tristate")]
@@ -912,9 +914,9 @@ pub(super) struct DagPatchRequest {
     #[serde(default, deserialize_with = "deserialize_tristate")]
     buffer_all_max: Option<Option<u32>>,
     #[serde(default)]
-    pub(super) clear_override: bool,
+    pub clear_override: bool,
     /// The operator's reason, stored with the override.
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 impl DagPatchRequest {
@@ -924,7 +926,7 @@ impl DagPatchRequest {
     ///
     /// Returns a message for a 400 when a value does not parse, or when the
     /// request combines `clear_override` with an override field.
-    pub(super) fn override_patch(&self) -> Result<ScheduleOverridePatch, String> {
+    pub fn override_patch(&self) -> Result<ScheduleOverridePatch, String> {
         let schedule = match (&self.schedule_expr, &self.timezone) {
             (Some(Some(expr)), tz) => Some(Some(
                 parse_schedule_expr_with_tz(expr, tz.as_deref().unwrap_or("UTC"))

@@ -51,7 +51,7 @@ fn cancel_and_seal_prior(
     prior_state: &str,
     reason: &str,
 ) -> SqliteResult<()> {
-    let cancelled = (prior_state == "RUNNING").then(|| WorkflowEvent::WorkflowCancelled {
+    let cancelled = crate::pause::is_live(prior_state).then(|| WorkflowEvent::WorkflowCancelled {
         reason: reason.to_string(),
     });
     if let Some(event) = &cancelled {
@@ -63,7 +63,7 @@ fn cancel_and_seal_prior(
     // a prior that reached COMPLETED/FAILED on its own, not only a cancelled one.
     queue::delete_undelivered_signals_for_execution(conn, prior_exec)?;
     store::seal_execution(conn, prior_exec, SEALED_STATE)?;
-    // A RUNNING prior closes here, so settle its parent and its detached
+    // A live prior closes here, so settle its parent and its detached
     // children (issue #2026). A terminal prior settled them when it ended.
     if let Some(event) = &cancelled {
         composition::close_execution(conn, prior_exec, event, Timestamp::now().as_millisecond())?;
@@ -80,6 +80,10 @@ pub(super) enum StartMatrix {
     /// Signal-with-start replaces a terminal prior instead, so the signal can
     /// land.
     SignalWithStart,
+    /// Update-with-start replaces a terminal prior too, so the update can
+    /// land. A replace cancels with the reason of a plain start, as the
+    /// Postgres update-with-start does.
+    UpdateWithStart,
 }
 
 impl StartMatrix {
@@ -87,12 +91,14 @@ impl StartMatrix {
     /// cancels. Signal-with-start uses the Postgres text.
     const fn cancel_reason(self) -> &'static str {
         match self {
-            Self::Plain => "superseded by a TerminateIfRunning start (#1068)",
+            Self::Plain | Self::UpdateWithStart => {
+                "superseded by a TerminateIfRunning start (#1068)"
+            }
             Self::SignalWithStart => "terminated by signal-with-start",
         }
     }
 
-    /// Insert a fresh run of the key. Signal-with-start checks the input cap
+    /// Insert a fresh run of the key. A with-start call checks the input cap
     /// here, because an attach ignores the input. A plain start checks it
     /// before its transaction.
     fn insert_fresh(
@@ -103,7 +109,14 @@ impl StartMatrix {
         input: Value,
         fresh: FreshRun<'_>,
     ) -> SqliteResult<StartOutcome> {
-        if self == Self::SignalWithStart {
+        // An attach returns before this point, so only a new run meets the
+        // gate. A replace meets it after the seal of its prior. The caller
+        // then drops the transaction, so the prior stays live.
+        if fresh.gated {
+            let owner = fresh.admission.and_then(|policy| policy.owner);
+            super::admission::gate::check(conn, workflow_name, owner)?;
+        }
+        if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
                 || AdmissionPolicy::default().input_cap(),
                 AdmissionPolicy::input_cap,
@@ -149,40 +162,76 @@ pub(super) struct FreshRun<'a> {
     /// The admission options of the type. The new run gets its keys, its
     /// quota check and its input cap from them.
     pub(super) admission: Option<&'a AdmissionPolicy>,
+    /// `true` when an admission gate can refuse the run. A producer that
+    /// checks the gate itself, or that relays a start admitted before,
+    /// sets `false`.
+    pub(super) gated: bool,
 }
 
-/// Start the run of the slot of `due` inside the caller's fire transaction
-/// (issue #2031). Returns `true` when it creates the run, and `false` when
-/// the slot already has its run.
+/// The run of one schedule slot.
+pub(super) struct SlotStart {
+    /// The new run, or the run that the slot already has.
+    pub(super) exec_id: autumn_harvest::ExecutionId,
+    /// The state of that run.
+    pub(super) state: String,
+    /// `true` when the call created the run.
+    pub(super) created: bool,
+}
+
+/// Start the run of the slot `slot` of the schedule `workflow_name` inside
+/// the caller's fire transaction (issue #2031).
+///
+/// A slot that already has its run creates no second one. The call then
+/// returns that run with `created` false.
 pub(super) fn start_slot(
     conn: &Connection,
-    due: &schedule::Due,
+    workflow_name: &str,
+    slot: i64,
+    input: &Value,
     config: &store::RunConfig,
     admission: Option<&AdmissionPolicy>,
     now: i64,
-) -> SqliteResult<bool> {
-    let workflow_id = schedule::slot_workflow_id(&due.workflow_name, due.slot);
+) -> SqliteResult<SlotStart> {
+    let workflow_id = schedule::slot_workflow_id(workflow_name, slot);
     let fresh = FreshRun {
         config,
         started_at: now,
         fields: RunFields::default(),
         input_check: None,
         admission,
+        gated: false,
     };
     match start_in_tx(
         conn,
-        &due.workflow_name,
+        workflow_name,
         Some(&workflow_id),
-        due.input.clone(),
+        input.clone(),
         WorkflowIdReusePolicy::RejectDuplicate,
         StartMatrix::Plain,
         fresh,
     ) {
         Ok(outcome) => {
-            store::set_schedule_name(conn, outcome.exec_id, &due.workflow_name)?;
-            Ok(true)
+            store::set_schedule_run(
+                conn,
+                outcome.exec_id,
+                workflow_name,
+                schedule::ORIGIN_SCHEDULED,
+                Some(slot.saturating_mul(1000)),
+            )?;
+            Ok(SlotStart {
+                exec_id: outcome.exec_id,
+                state: "RUNNING".to_string(),
+                created: true,
+            })
         }
-        Err(SqliteError::AlreadyExists { .. }) => Ok(false),
+        Err(SqliteError::AlreadyExists {
+            existing_exec_id,
+            existing_state,
+        }) => Ok(SlotStart {
+            exec_id: existing_exec_id,
+            state: existing_state,
+            created: false,
+        }),
         Err(err) => Err(err),
     }
 }
@@ -206,6 +255,17 @@ pub(super) fn start_in_tx(
         // (issue #698).
         return matrix.insert_fresh(conn, workflow_name, None, input, fresh);
     };
+    // Issue #1977: a start with a tenant must not attach to, cancel, replace
+    // or seal a run of another tenant. The check runs before any write. A
+    // start with no tenant is trusted code, so it passes.
+    if let Some(tenant) = fresh.config.tenant.as_deref()
+        && store::other_tenant_holds_key(conn, workflow_name, id, tenant)?
+    {
+        return Err(SqliteError::TenantConflict {
+            workflow_name: workflow_name.to_string(),
+            workflow_id: id.to_string(),
+        });
+    }
     let Some((prior_exec, prior_state)) =
         store::find_active_execution_by_key(conn, workflow_name, id)?
     else {
@@ -221,7 +281,7 @@ pub(super) fn start_in_tx(
     // terminal too (issue #2021). The next drive ends it CANCELLED, so the
     // signal would never act. Postgres sets CANCELLED at once, so its matrix
     // replaces such a run.
-    let replace_terminal = matrix == StartMatrix::SignalWithStart
+    let replace_terminal = matrix != StartMatrix::Plain
         && (autumn_harvest::erase::is_terminal_state(&prior_state)
             || store::cancel_request(conn, prior_exec)?.is_some());
     match policy {

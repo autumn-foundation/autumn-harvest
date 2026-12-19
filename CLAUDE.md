@@ -67,6 +67,26 @@ may not *add* one to a file it touches. The corpus is at zero. There is no
 baseline file to regenerate, so fix the flagged line. See
 `docs/audits/README.md`.
 
+## Postgres and SQLite Parity
+
+Postgres and SQLite have full parity. A feature that works on one backend
+works on the other, with the same behaviour and the same tests. Users read a
+feature on one backend as a feature of both. DAGs and continue-as-new each
+confused a user who expected them on SQLite.
+
+- Build a feature on both backends in the same PR. A Postgres migration
+  gets its SQLite twin in `crates/autumn-harvest-sqlite/src/schema.rs`.
+- Put shared logic in one backend-neutral module. Backend code stores,
+  claims and reads. Two copies of one rule drift apart.
+- Give each Postgres test a SQLite twin.
+- `cargo xtask audit parity-gaps --base origin/trunk-dev` runs in CI. Each
+  gap list may only shrink. Do not add an entry to make a gap pass.
+- A design record that says "Postgres-only" is a gap, not a scope. Ask the
+  user before you build a feature on one backend only.
+- If the user agrees to a gap, file an issue for the port. State the gap in
+  the docs of both backends. Never write a doc that implies parity that the
+  code does not have.
+
 ## Database Migrations
 
 ### Name every migration with a second-precision UTC timestamp
@@ -202,8 +222,14 @@ A new sanctioned writer needs a new `EventRewrite` variant, a migration that
 adds its value to the trigger, and an entry in the list above.
 
 **The SQLite backend (issue #2031).** Its `harvest_events` has its own guard
-in `crates/autumn-harvest-sqlite/src/schema.rs`. It has no sanctioned writer, so it
-refuses every `UPDATE`, and an `INSERT OR REPLACE` over a stored event. A
+in `crates/autumn-harvest-sqlite/src/schema.rs`. Since issue #2945 it keeps
+the Postgres rules. It has the same two sanctioned writers: erasure and the
+codec rotation sweep. Each one sets its sanction through
+`autumn_harvest_sqlite::append_only::sanction`, as a row in
+`harvest_event_rewrite_sanction`, and clears it before the commit. Without a
+sanction the guard refuses a change of `event_json`. It always refuses a
+change of the `type` key or of another column, and an `INSERT OR REPLACE`
+over a stored event. Each open deletes a sanction row that a crash left. A
 test fixture calls `autumn_harvest_sqlite::append_only::with_guard_off`.
 
 ### Agent overlay versions are immutable (issue #2371)

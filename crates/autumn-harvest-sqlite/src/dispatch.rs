@@ -15,9 +15,12 @@
 //!    then times it out. So no gate holds a row past a deadline.
 //! 2. The labels of the worker must meet `required_capabilities`. Else the
 //!    claim parks the row. A parked row spends no attempt and is no wake.
-//! 3. The `RUNNING` rows of the concurrency key must be under its cap. Else
+//! 3. A cost hold must not cover the activity type while its signal is
+//!    high (autumn#1720). Else the claim skips the row. The row stays ready
+//!    and spends no attempt.
+//! 4. The `RUNNING` rows of the concurrency key must be under its cap. Else
 //!    the claim skips the row, and the row stays ready.
-//! 4. The bucket of the rate limit key must hold one token. Else the claim
+//! 5. The bucket of the rate limit key must hold one token. Else the claim
 //!    moves the row to its next token, but never past a deadline.
 //!
 //! The claim takes the token in its own transaction. So a claim that rolls
@@ -31,6 +34,8 @@ use std::time::Duration;
 
 use autumn_harvest::ActivityInfo;
 use autumn_harvest::eligibility::{matches_requirements, parse_requirements};
+use autumn_harvest::rate_pacing::BucketPacing;
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
@@ -293,7 +298,10 @@ impl TaskDispatch {
 /// Add the bucket of `key` with a full balance, if it is absent.
 ///
 /// The first schedule of a key adds it, as on Postgres. A later schedule
-/// keeps the balance.
+/// keeps the balance, the rates and any operator override. It only stamps
+/// `last_registered_at`. Postgres stamps it at most once in five minutes, so
+/// that the hot path takes no row lock. One writer holds the SQLite file, so
+/// each schedule stamps it.
 ///
 /// # Errors
 ///
@@ -302,8 +310,10 @@ impl TaskDispatch {
 pub fn ensure_bucket(conn: &Connection, key: &str, rate: &RateLimit, now: i64) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_rate_limit_buckets \
-         (bucket_key, tokens, refill_rate, burst, last_refilled_at) \
-         VALUES (?1, ?2, ?3, ?2, ?4) ON CONFLICT (bucket_key) DO NOTHING",
+         (bucket_key, tokens, refill_rate, burst, last_refilled_at, created_at, updated_at, \
+          last_registered_at) \
+         VALUES (?1, ?2, ?3, ?2, ?4, ?4, ?4, ?4) \
+         ON CONFLICT (bucket_key) DO UPDATE SET last_registered_at = excluded.last_registered_at",
     )?
     .execute(params![key, rate.burst, rate.rps, now])?;
     Ok(())
@@ -318,11 +328,108 @@ pub enum Token {
     NextAt(i64),
 }
 
+/// The float error that a token check forgives. A wait rounds the time of
+/// the next token up to a whole millisecond. The balance at that time can
+/// then be one ulp under a token, and the claim must still take it.
+const TOKEN_EPSILON: f64 = 1e-9;
+
+/// The stored state of one bucket, as [`BUCKET_COLUMNS`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredBucket {
+    /// The balance at `last_refilled_at`.
+    pub tokens: f64,
+    /// The epoch millisecond of the balance.
+    pub last_refilled_at: i64,
+    /// The declared pacing and the operator override.
+    pub pacing: BucketPacing,
+}
+
+/// The columns of a bucket row that [`stored_bucket_of`] reads.
+pub const BUCKET_COLUMNS: &str = "tokens, last_refilled_at, refill_rate, burst, \
+     override_refill_rate, override_burst, override_expires_at";
+
+/// The bucket of a row that selects [`BUCKET_COLUMNS`] from index 0.
+pub fn stored_bucket_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBucket> {
+    Ok(StoredBucket {
+        tokens: row.get(0)?,
+        last_refilled_at: row.get(1)?,
+        pacing: BucketPacing {
+            refill_rate: row.get(2)?,
+            burst: row.get(3)?,
+            override_refill_rate: row.get(4)?,
+            override_burst: row.get(5)?,
+            override_expires_at: row.get::<_, Option<i64>>(6)?.map(millis),
+        },
+    })
+}
+
+impl StoredBucket {
+    /// The balance at `now`. The accrual splits at the end of an override,
+    /// as on Postgres.
+    pub fn available(&self, now: i64) -> f64 {
+        self.pacing
+            .available(self.tokens, millis(self.last_refilled_at), millis(now))
+    }
+
+    /// The epoch millisecond at which a balance of `available` at `now`
+    /// holds one token.
+    ///
+    /// A live override refills at its own rate until it ends. The declared
+    /// rate refills after that.
+    fn next_token_at(&self, available: f64, now: i64) -> i64 {
+        let need = 1.0 - available;
+        let rate = self.pacing.refill_rate;
+        let wait_ms = match self
+            .pacing
+            .override_expires_at
+            .map(Timestamp::as_millisecond)
+        {
+            Some(end) if end > now => {
+                let fast = self.pacing.override_refill_rate.unwrap_or(rate);
+                #[allow(clippy::cast_precision_loss)] // a span of milliseconds
+                let span_ms = (end - now) as f64;
+                let gained = fast * span_ms / 1000.0;
+                if gained >= need {
+                    need * 1000.0 / fast
+                } else {
+                    span_ms + (need - gained) * 1000.0 / rate
+                }
+            }
+            _ => need * 1000.0 / rate,
+        };
+        // Round up, so the next claim finds a whole token.
+        let wait_ms = wait_ms.ceil();
+        #[allow(clippy::cast_possible_truncation)]
+        let wait_ms = if wait_ms.is_finite() && wait_ms < 9.0e15 {
+            wait_ms as i64
+        } else {
+            i64::MAX
+        };
+        now.saturating_add(wait_ms.max(1))
+    }
+}
+
+/// The stored bucket of `key`, or `None` when it does not exist.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+/// read fails.
+pub fn stored_bucket(conn: &Connection, key: &str) -> SqliteResult<Option<StoredBucket>> {
+    conn.prepare_cached(&format!(
+        "SELECT {BUCKET_COLUMNS} FROM harvest_rate_limit_buckets WHERE bucket_key = ?1"
+    ))?
+    .query_row(params![key], stored_bucket_of)
+    .optional()
+    .map_err(Into::into)
+}
+
 /// Take one token from the bucket of `key` at `now`.
 ///
-/// The balance refills at `refill_rate` tokens per second, up to `burst`.
-/// A missing bucket comes back full from `rate`, the declared limit, as a
-/// new schedule adds it. With no declared limit, the task runs unlimited.
+/// The balance refills at the rate in effect, up to the burst in effect. An
+/// operator override changes both until it ends. A missing bucket comes
+/// back full from `rate`, the declared limit, as a new schedule adds it.
+/// With no declared limit, the task runs unlimited.
 ///
 /// # Errors
 ///
@@ -334,16 +441,7 @@ pub fn take_token(
     rate: Option<&RateLimit>,
     now: i64,
 ) -> SqliteResult<Token> {
-    let bucket: Option<(f64, f64, f64, i64)> = conn
-        .prepare_cached(
-            "SELECT tokens, refill_rate, burst, last_refilled_at \
-             FROM harvest_rate_limit_buckets WHERE bucket_key = ?1",
-        )?
-        .query_row(params![key], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .optional()?;
-    let Some((tokens, rate, burst, last)) = bucket else {
+    let Some(bucket) = stored_bucket(conn, key)? else {
         return match rate {
             Some(declared) => {
                 ensure_bucket(conn, key, declared, now)?;
@@ -352,26 +450,50 @@ pub fn take_token(
             None => Ok(Token::Taken),
         };
     };
-    #[allow(clippy::cast_precision_loss)]
-    let elapsed_secs = (now.saturating_sub(last)).max(0) as f64 / 1000.0;
-    let available = elapsed_secs.mul_add(rate, tokens).min(burst);
-    if available >= 1.0 {
+    let available = bucket.available(now);
+    if available >= 1.0 - TOKEN_EPSILON {
         conn.prepare_cached(
             "UPDATE harvest_rate_limit_buckets SET tokens = ?2, last_refilled_at = ?3 \
              WHERE bucket_key = ?1",
         )?
-        .execute(params![key, available - 1.0, now])?;
+        .execute(params![key, (available - 1.0).max(0.0), now])?;
         return Ok(Token::Taken);
     }
-    // Round up, so the next claim finds a whole token.
-    let wait_ms = ((1.0 - available) * 1000.0 / rate).ceil();
-    #[allow(clippy::cast_possible_truncation)]
-    let wait_ms = if wait_ms.is_finite() && wait_ms < 9.0e15 {
-        wait_ms as i64
-    } else {
-        i64::MAX
+    Ok(Token::NextAt(bucket.next_token_at(available, now)))
+}
+
+/// Give one token back to the bucket of `key` at `now`.
+///
+/// A call that took a token and then did not start returns it here. The
+/// effective burst at `now` caps the balance, as on Postgres. A missing
+/// bucket stays missing.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when a read or
+/// a write fails.
+pub fn refund_token(conn: &Connection, key: &str, now: i64) -> SqliteResult<()> {
+    let Some(bucket) = stored_bucket(conn, key)? else {
+        return Ok(());
     };
-    Ok(Token::NextAt(now.saturating_add(wait_ms.max(1))))
+    let burst = bucket.pacing.effective(millis(now)).burst;
+    let tokens = (bucket.available(now) + 1.0).min(burst);
+    conn.prepare_cached(
+        "UPDATE harvest_rate_limit_buckets SET tokens = ?2, last_refilled_at = ?3 \
+         WHERE bucket_key = ?1",
+    )?
+    .execute(params![key, tokens, now])?;
+    Ok(())
+}
+
+/// The timestamp of the epoch millisecond `ms`. An out-of-range value
+/// saturates.
+pub fn millis(ms: i64) -> Timestamp {
+    Timestamp::from_millisecond(ms).unwrap_or(if ms < 0 {
+        Timestamp::MIN
+    } else {
+        Timestamp::MAX
+    })
 }
 
 /// The count of `RUNNING` rows of the concurrency key, across all runs.
@@ -432,6 +554,9 @@ pub fn gate<S: std::hash::BuildHasher>(
             return Ok(Verdict::Park);
         }
     }
+    if gates.cost_held {
+        return Ok(Verdict::Skip);
+    }
     if let (Some(key), Some(cap)) = (&dispatch.concurrency_key, dispatch.concurrency_cap)
         && running_with_key(conn, key)? >= i64::from(cap)
     {
@@ -474,6 +599,9 @@ pub struct Gates<'a, S> {
     /// token of an activity with a breaker only after the breaker allows the
     /// call.
     pub take_token: bool,
+    /// `true` when a cost hold covers the activity type of the row and its
+    /// signal is high. The claim then skips the row.
+    pub cost_held: bool,
 }
 
 /// The defer of a short-circuited task under a `Defer` breaker, as on
@@ -497,7 +625,9 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::schema::SCHEMA).unwrap();
         conn.execute(
-            "INSERT INTO harvest_rate_limit_buckets VALUES ('k', ?1, ?2, ?3, ?4)",
+            "INSERT INTO harvest_rate_limit_buckets \
+             (bucket_key, tokens, refill_rate, burst, last_refilled_at) \
+             VALUES ('k', ?1, ?2, ?3, ?4)",
             params![tokens, rate, burst, last],
         )
         .unwrap();
@@ -532,6 +662,27 @@ mod tests {
             take_token(&conn, "k", None, 60_000).unwrap(),
             Token::NextAt(60_100)
         );
+    }
+
+    // A refund adds the token back. The burst caps the balance, and a
+    // missing bucket stays missing.
+    #[test]
+    fn a_refund_gives_one_token_back_up_to_the_burst() {
+        let conn = bucket_conn(0.0, 4.0, 2.0, 1_000);
+        refund_token(&conn, "k", 1_000).unwrap();
+        assert_eq!(take_token(&conn, "k", None, 1_000).unwrap(), Token::Taken);
+        assert_eq!(
+            take_token(&conn, "k", None, 1_000).unwrap(),
+            Token::NextAt(1_250)
+        );
+
+        let full = bucket_conn(2.0, 4.0, 2.0, 1_000);
+        refund_token(&full, "k", 1_000).unwrap();
+        let tokens = stored_bucket(&full, "k").unwrap().unwrap().available(1_000);
+        assert!((tokens - 2.0).abs() < 1e-9, "{tokens}");
+
+        refund_token(&conn, "absent", 1_000).unwrap();
+        assert!(stored_bucket(&conn, "absent").unwrap().is_none());
     }
 
     #[test]
@@ -580,7 +731,11 @@ mod tests {
             session_worker_id: None,
             schedule_to_start_at: start_by,
             reclaims: 0,
+            start_credit_ms: 0,
+            close_credit_ms: 0,
             dispatch,
+            held: false,
+            result_writer: false,
         }
     }
 
@@ -590,6 +745,7 @@ mod tests {
             labels,
             rate: None,
             take_token: true,
+            cost_held: false,
         }
     }
 
@@ -678,6 +834,7 @@ mod tests {
             labels: &none,
             rate: None,
             take_token: false,
+            cost_held: false,
         };
         assert_eq!(gate(&conn, &task, &breaker, 0).unwrap(), Verdict::Take);
     }

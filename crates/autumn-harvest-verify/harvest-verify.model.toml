@@ -1868,6 +1868,18 @@ path = "llm_calls"
 receiver = "ActivityContext"
 reason = "Activity-side: context/activity/info.rs; a copy of the calls the attempt recorded so far (issue #1996). No workflow command."
 [[non_sink]]
+path = "write_ledger_enabled"
+receiver = "ActivityContext"
+reason = "Activity-side: context/activity/info.rs; reads the write ledger switch of the run (issue #3073). A read, no workflow command. Replay never runs an activity."
+[[non_sink]]
+path = "write_ledger_entry"
+receiver = "ActivityContext"
+reason = "Activity-side: context/activity/info.rs; builds a new ledger entry of this attempt in memory (issue #3073). It writes nothing and emits no workflow command."
+[[non_sink]]
+path = "record_write"
+receiver = "ActivityContext"
+reason = "Activity-side: context/activity/info.rs; stages one ledger entry in the attempt's slot (issue #3073). The completion transaction writes it to `harvest_write_ledger`, not to `harvest_events`. No workflow command."
+[[non_sink]]
 path = "run_tenant"
 receiver = "ActivityContext"
 reason = "Activity-side: context/activity/info.rs; reads the run's verified tenant column (issue #1998). A read, no workflow command, and history does not record it."

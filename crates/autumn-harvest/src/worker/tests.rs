@@ -3143,6 +3143,7 @@ fn payload_policy_holds_the_declarative_handlers() {
 fn payload_policy_holds_each_workflow_policy() {
     fn wf(max_input_bytes: Option<u64>) -> WorkflowInfo {
         WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -3213,6 +3214,7 @@ fn payload_policy_holds_each_workflow_policy() {
 #[test]
 fn handler_registry_indexes_by_name() {
     let wf = WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -6696,6 +6698,48 @@ fn a_dedicated_shape_discards_the_drop_release() {
     assert_eq!(names(ordinary), ["ScheduleActivity", "RunLocalActivity"]);
 }
 
+/// A `RunLocalActivity` command with `name`, for the extract tests.
+fn local_command(name: &str) -> WorkflowCommand {
+    WorkflowCommand::RunLocalActivity {
+        activity_id: crate::types::ActivityExecId::new(),
+        name: name.to_string(),
+        input: serde_json::Value::Null,
+        start_to_close: None,
+        retry_policy: None,
+        result_tx: oneshot::channel::<Result<serde_json::Value, String>>().0,
+        already_scheduled: false,
+        failed_attempts: 0,
+        last_error: None,
+    }
+}
+
+#[test]
+fn extract_run_local_activity_keeps_the_first_of_two_locals() {
+    let marker = |name: &str| WorkflowCommand::RecordMarker {
+        name: name.to_string(),
+        details: serde_json::Value::Null,
+    };
+    let commands = vec![
+        local_command("first"),
+        marker("between"),
+        local_command("second"),
+        marker("after"),
+    ];
+
+    let batch = extract_run_local_activity(commands);
+
+    // The first local runs. The body emits the second on its next cycle, so
+    // replay matches each result to its own call. An event after the second
+    // local waits for that cycle too. Otherwise it lands before the schedule
+    // event of the second local, and that match diverges on replay.
+    assert_eq!(batch.run.name, "first");
+    assert!(batch.pre_schedule_events.is_empty());
+    assert!(matches!(
+        batch.post_schedule_events.as_slice(),
+        [WorkflowEvent::MarkerRecorded { name, .. }] if name == "between"
+    ));
+}
+
 #[test]
 fn extract_run_local_activity_preserves_detached_after_local_command() {
     let child_id = ExecutionId::new();
@@ -9190,6 +9234,7 @@ fn capability_miss_kind_labels_are_bounded() {
 fn registry_knowing(workflow: &'static str, activity: &'static str) -> HandlerRegistry {
     HandlerRegistry::new(
         vec![WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,
@@ -11881,6 +11926,7 @@ fn local_retry_delay_ceiling_zero_clamps_a_positive_hint_to_an_immediate_retry()
 /// Minimal registered workflow type for the #803 target-resolution tests.
 fn can803_wf_info(name: &'static str) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: crate::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

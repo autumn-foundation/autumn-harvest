@@ -152,7 +152,8 @@ pub async fn reload_profiles(
     Ok(agents)
 }
 
-/// The running execution of the agent `id`, if it has one.
+/// The live execution of the agent `id`, if it has one. A `PAUSED` run is
+/// live, as on Postgres.
 ///
 /// # Errors
 ///
@@ -165,6 +166,7 @@ pub async fn current_run(
         .workflow_name(AGENT_WORKFLOW_NAME)
         .workflow_id(id.as_str())
         .state("RUNNING")
+        .state("PAUSED")
         .limit(1);
     let page = harvest.list(filter).await?;
     Ok(page

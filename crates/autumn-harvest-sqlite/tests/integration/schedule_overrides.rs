@@ -5,8 +5,8 @@
 //! upserts the code value, as an app does on every start. So a value that
 //! survives the step survives a restart.
 //!
-//! The other tests cover the fields that this backend cannot honor: each is
-//! refused by name, and nothing is written.
+//! The other tests cover the one field that this backend cannot honor,
+//! `queue_name`. It is refused by name, and nothing is written.
 
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -137,57 +137,20 @@ fn an_override_records_its_actor_and_reason() {
 }
 
 /// Issue #2390 AC3: each field that this backend cannot honor is refused by
-/// name, and the refusal writes nothing.
+/// name, and the refusal writes nothing. Only `queue_name` is left.
 #[test]
 fn an_unsupported_override_field_is_refused_by_name() {
     let mut rt = SqliteRuntime::open_in_memory().expect("open");
     rt.register_workflow(&override_parity_flow_info());
     rt.upsert_schedule(&code(3600, 1)).expect("upsert");
 
-    let refused = [
-        (
-            "jitter",
-            WorkflowSchedulePatch {
-                jitter: Some(Duration::from_secs(10)),
-                ..WorkflowSchedulePatch::default()
-            },
-        ),
-        (
-            "catchup",
-            WorkflowSchedulePatch {
-                catchup: Some(true),
-                ..WorkflowSchedulePatch::default()
-            },
-        ),
-        (
-            "overlap_policy",
-            WorkflowSchedulePatch {
-                overlap_policy: Some(OverlapPolicy::BufferAll),
-                ..WorkflowSchedulePatch::default()
-            },
-        ),
-        (
-            "queue_name",
-            WorkflowSchedulePatch {
-                queue_name: Some("other".to_string()),
-                ..WorkflowSchedulePatch::default()
-            },
-        ),
-        (
-            "input",
-            WorkflowSchedulePatch {
-                input: Some(serde_json::json!(1)),
-                ..WorkflowSchedulePatch::default()
-            },
-        ),
-        (
-            "max_runs",
-            WorkflowSchedulePatch {
-                max_runs: Some(Some(3)),
-                ..WorkflowSchedulePatch::default()
-            },
-        ),
-    ];
+    let refused = [(
+        "queue_name",
+        WorkflowSchedulePatch {
+            queue_name: Some("other".to_string()),
+            ..WorkflowSchedulePatch::default()
+        },
+    )];
     for (field, patch) in refused {
         let error = rt
             .set_schedule_override(SCHEDULED_WORKFLOW, &patch, "ops", None)
@@ -276,10 +239,11 @@ fn an_override_returns_the_stored_pause() {
     assert!(summary.paused, "the stored pause is unchanged");
 }
 
-/// This backend ignores jitter. So the default cron jitter never blocks a
-/// short interval override, at set time or at the next upsert.
+/// The default cron jitter limits an interval override, as on Postgres. A
+/// 5-second interval is not longer than the 10-second jitter, so it is
+/// refused.
 #[test]
-fn ignored_cron_jitter_does_not_block_a_short_interval() {
+fn the_cron_jitter_limits_a_short_interval() {
     let mut rt = SqliteRuntime::open_in_memory().expect("open");
     rt.register_workflow(&override_parity_flow_info());
     let cron = autumn_harvest::policy::WorkflowSchedule::new(
@@ -292,16 +256,15 @@ fn ignored_cron_jitter_does_not_block_a_short_interval() {
     );
     rt.upsert_schedule(&cron).expect("upsert");
 
-    let fields = WorkflowSchedulePatch {
+    let short = WorkflowSchedulePatch {
         schedule: Some(Schedule::Interval(Duration::from_secs(5))),
         ..WorkflowSchedulePatch::default()
     };
-    rt.set_schedule_override(SCHEDULED_WORKFLOW, &fields, "ops", None)
-        .expect("a 5s interval is a supported cadence");
-    rt.upsert_schedule(&cron)
-        .expect("a restart keeps the override");
-    let Expect::Effective { interval_secs, .. } = observed(&rt) else {
-        unreachable!("observed is always effective");
-    };
-    assert_eq!(interval_secs, 5);
+    let err = rt
+        .set_schedule_override(SCHEDULED_WORKFLOW, &short, "ops", None)
+        .expect_err("the jitter is not less than the period");
+    assert!(
+        matches!(&err, SqliteError::InvalidSchedule(m) if m.contains("jitter")),
+        "{err}"
+    );
 }

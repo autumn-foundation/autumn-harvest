@@ -1379,3 +1379,233 @@ async fn a_postgres_erasure_discards_the_remote_image() {
     assert_eq!(tool.deleted().len(), 3);
     drop(blind);
 }
+
+/// Start a worker of the agent workflows, with the write ledger switch set
+/// to `ledger` (issue #3073).
+fn run_ledger_worker(
+    url: &str,
+    queues: &[&str],
+    harness: AgentHarness,
+    ledger: Option<autumn_harvest::write_ledger::WriteLedgerConfig>,
+) -> Running {
+    let mut config = WorkerConfig::default()
+        .with_queues(queues.iter().copied())
+        .with_shard_assignments([ShardId::new(0)]);
+    config.max_concurrent_workflows = 8;
+    config.max_concurrent_activities = 8;
+    let mut builder = postgres::register(HarvestBuilder::new(), harness).worker(config);
+    if let Some(ledger) = ledger {
+        builder = builder.write_ledger(ledger);
+    }
+    let (registry, _dags, _schedules, config) = builder.build().into_worker_parts();
+    let mut runtime = WorkerRuntimeConfig::from(config);
+    runtime.poll_interval = Duration::from_millis(25);
+    let worker = Arc::new(Worker::new(runtime, Arc::new(registry)).expect("worker"));
+    let handle = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let pool = pool(url);
+        async move { worker.run(&pool).await }
+    });
+    Running { worker, handle }
+}
+
+/// Run an agent that calls `send` twice in one turn, under `Shadow`.
+/// Returns the run.
+async fn run_ledger_agent(
+    url: &str,
+    ledger: Option<autumn_harvest::write_ledger::WriteLedgerConfig>,
+) -> ExecutionId {
+    let queue = unique("rev-ledger");
+    let pg = PostgresAgents::single(pool(url)).with_queue(&queue);
+    let sends = Arc::new(Recorder::default());
+    let model = ScriptedModel::new(vec![
+        calls(
+            &[
+                ("c1", "send", json!({"to": "a"})),
+                ("c2", "send", json!({"to": "b"})),
+            ],
+            3,
+        ),
+        common::answer("done", 1),
+    ]);
+    let harness = AgentHarness::new(model)
+        .tool(recorded_tool("send", ToolEffect::Write, &sends))
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+        .reversibility_ceiling(RevMode::Shadow)
+        .expect("a Shadow ceiling");
+    let worker = run_ledger_worker(url, &[&queue, ACTIVITY_QUEUE], harness, ledger);
+    let mut task = AgentTask::new("Send both.");
+    task.reversibility = Some(RevMode::Shadow);
+    let exec = postgres::start(&pg, &task).await.unwrap();
+    complete_approving(&pg, exec).await;
+    worker.stop().await;
+    assert_eq!(sends.runs().len(), 2, "each call ran once");
+    exec
+}
+
+/// The write ledger config of these cases.
+fn ledger_config() -> autumn_harvest::write_ledger::WriteLedgerConfig {
+    use autumn_harvest::ledger_digest::LedgerRoot;
+    use autumn_harvest::write_ledger::LedgerCode;
+    let root = LedgerRoot::from_bytes(&[0x3c; 32]).unwrap();
+    autumn_harvest_agent::reversibility::ledger::write_ledger_config(
+        LedgerCode::new("root-1").unwrap(),
+        root,
+    )
+    .unwrap()
+}
+
+/// Issue #3073. An agent run on a Postgres worker that does not opt in
+/// writes no ledger row and no key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_opt_in_writes_no_ledger_row_on_postgres() {
+    use autumn_harvest::write_ledger::pg::{entries_of, load_key};
+    let (url, _container) = database().await;
+    let exec = run_ledger_agent(&url, None).await;
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    assert_eq!(entries_of(&mut conn, exec).await.unwrap().len(), 0);
+    assert_eq!(load_key(&mut conn, exec).await.unwrap(), None);
+}
+
+/// Issue #3073. With the switch on, each resolved call of the agent records
+/// one row on a Postgres worker, with the outcome, the class and keyed
+/// digests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_resolved_agent_call_records_one_row_on_postgres() {
+    use autumn_harvest::ledger_digest::{DigestRole, LedgerRoot};
+    use autumn_harvest::write_ledger::pg::{entries_of, load_key};
+    use autumn_harvest::write_ledger::{LedgerId, LedgerStep, ROLE_TOOL_ARGS, StoredLedgerKey};
+    let (url, _container) = database().await;
+    let exec = run_ledger_agent(&url, Some(ledger_config())).await;
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let rows = entries_of(&mut conn, exec).await.unwrap();
+    assert_eq!(rows.len(), 2, "one row per call: {rows:?}");
+    let Some(StoredLedgerKey::Live { sealed, .. }) = load_key(&mut conn, exec).await.unwrap()
+    else {
+        panic!("a run that digests a value has a live key");
+    };
+    let key = sealed.unseal(&LedgerRoot::from_bytes(&[0x3c; 32]).unwrap(), exec);
+    let args = DigestRole::new(ROLE_TOOL_ARGS).unwrap();
+    let mut ids = Vec::new();
+    for row in &rows {
+        let entry = &row.entry;
+        assert_eq!(entry.step, LedgerStep::Call);
+        assert_eq!(entry.tool.as_ref().map(LedgerId::as_str), Some("send"));
+        assert!(entry.outcome.is_some(), "{entry:?}");
+        assert!(entry.class.is_some(), "{entry:?}");
+        let call = entry.call.as_ref().expect("a call ref");
+        assert_eq!(call.execution_id, exec);
+        ids.push(call.call_id.as_str().to_owned());
+        let to = if call.call_id.as_str() == "c1" {
+            "a"
+        } else {
+            "b"
+        };
+        let input = serde_json::to_vec(&json!({"to": to})).unwrap();
+        let digest = entry.input_digest.as_ref().expect("an input digest");
+        assert!(key.matches(args, &input, digest));
+        assert!(entry.output_digest.is_some());
+    }
+    ids.sort();
+    assert_eq!(ids, ["c1", "c2"]);
+}
+
+/// Issue #3076: the end-to-end case of phase 5 on Postgres.
+///
+/// An opted-in agent calls a write tool twice on a real worker. The
+/// worker's own export resident streams both rows under the keyed chain.
+/// Erasure then destroys the key of the run. The export still verifies, and
+/// nobody can recompute an old digest. The `SQLite` twin is in
+/// `agent_reversibility.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opted_in_tool_call_exports_and_survives_erasure_end_to_end() {
+    use autumn_harvest::write_ledger::LEDGER_STREAM;
+    use autumn_harvest::write_ledger::pg::{entries_of, load_key, verify_export_chain};
+    use common::ledger::{
+        Keep, SECRET_A, SECRET_B, chain_key, check_after_erasure, check_export, config, unseal,
+    };
+
+    let (url, _container) = database().await;
+    let queue = unique("rev-ledger-e2e");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let sends = Arc::new(Recorder::default());
+    let model = ScriptedModel::new(vec![
+        calls(
+            &[
+                ("c1", "send", json!({"to": SECRET_A})),
+                ("c2", "send", json!({"to": SECRET_B})),
+            ],
+            3,
+        ),
+        common::answer("done", 1),
+    ]);
+    let harness = AgentHarness::new(model)
+        .tool(recorded_tool("send", ToolEffect::Write, &sends))
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+        .reversibility_ceiling(RevMode::Shadow)
+        .expect("a Shadow ceiling");
+    let sink = Arc::new(Keep::default());
+    let switch = config(&sink);
+    let worker = run_ledger_worker(
+        &url,
+        &[&queue, ACTIVITY_QUEUE],
+        harness,
+        Some(switch.clone()),
+    );
+
+    // Opt in and call.
+    let mut task = AgentTask::new("Send both.");
+    task.reversibility = Some(RevMode::Shadow);
+    let exec = postgres::start(&pg, &task).await.unwrap();
+    complete_approving(&pg, exec).await;
+    let RunState::Completed(output) = postgres::wait_run(&pg, exec, LIMIT).await.unwrap() else {
+        panic!("the run completed");
+    };
+    let report: autumn_harvest_agent::AgentReport = serde_json::from_value(output).unwrap();
+    let results = common::tool_results(&report);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(sends.runs().len(), 2, "each call ran once");
+
+    // Export: the resident of the worker streams both rows.
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    while sink.records_of(exec).len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the worker did not export the rows of the run"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    worker.stop().await;
+    let records = sink.records_of(exec);
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let stored = entries_of(&mut conn, exec).await.unwrap();
+    let key = unseal(load_key(&mut conn, exec).await.unwrap(), exec);
+    check_export(exec, &records, &stored, &key, "send", &results);
+    drop(key);
+
+    // Erase.
+    let outcome = autumn_harvest::erase::erase_workflow_payloads(&mut conn, exec, "gdpr")
+        .await
+        .expect("erase");
+    assert!(outcome.execution_row_scrubbed, "{outcome:?}");
+    assert_eq!(
+        entries_of(&mut conn, exec).await.unwrap(),
+        stored,
+        "erasure changes no ledger row"
+    );
+
+    // Verify: the stored chain, the delivered records and the digests. A
+    // reused database holds the rows of earlier runs on the same stream.
+    let keys = [chain_key().secret().clone()];
+    let chain = verify_export_chain(&mut conn, &LEDGER_STREAM, 0, &keys, None)
+        .await
+        .unwrap();
+    assert!(chain.is_intact(), "{chain:?}");
+    assert!(chain.checked >= 2, "{chain:?}");
+    let stored_key = load_key(&mut conn, exec).await.unwrap();
+    check_after_erasure(exec, &records, stored_key, &switch, &results);
+}

@@ -1,6 +1,6 @@
 //! External activity hand-offs.
 
-use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, nests_past_cap};
+use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, within_cap};
 use autumn_harvest::{
     ActivityExecId, ExecutionId, ExternalActivityToken, WorkflowEvent, WorkflowHistoryPolicy,
 };
@@ -41,11 +41,12 @@ impl SqliteRuntime {
         token: ExternalActivityToken,
         output: Value,
     ) -> SqliteResult<bool> {
-        if nests_past_cap(&output) {
+        // The refused output drops without recursion.
+        let Some(output) = within_cap(output) else {
             let message =
                 format!("external activity result nests more than {MAX_PAYLOAD_DEPTH} levels");
             return self.fail_external(token, message, false);
-        }
+        };
         self.settle_external(token, ExternalTaskState::Completed, |activity_id| {
             WorkflowEvent::ActivityCompletedExternally {
                 activity_id,
@@ -97,16 +98,15 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         // An overdue run ends first. Its terminal setter cancels the token.
         self.seal_if_overdue_at(task.exec, now)?;
-        if store::execution_state(&self.conn, task.exec)? != "RUNNING" {
+        // A paused run still takes the result, as on Postgres. Its next
+        // cycle after the resume reads it.
+        if !crate::pause::is_live(&store::execution_state(&self.conn, task.exec)?) {
             return Ok(false);
         }
+        let task = self.with_pause_shift(task, now)?;
         let event = event(task.activity_id);
-        let (policy, start_bytes, workflow_type) = self.external_caps(task.exec, &event)?;
-        let caps = CapCheck {
-            policy,
-            start_bytes,
-            workflow_type: &workflow_type,
-        };
+        let (policy, base, workflow_type) = self.external_caps(task.exec)?;
+        let caps = CapCheck::appending(policy, base, &workflow_type);
         let tx = self.conn.transaction()?;
         // A reply after the deadline loses to the timeout.
         if external_task::time_out_if_due(&tx, token, &task, now)? {
@@ -122,24 +122,39 @@ impl SqliteRuntime {
         Ok(settled)
     }
 
-    /// The caps of a write outside a drive that appends `event` to `exec`.
-    /// It returns the policy, the stored bytes with the event, and the
+    /// `task` with the deadline that a resume at `now` gives.
+    ///
+    /// Paused time does not count against the deadline, as on Postgres. So a
+    /// deadline check in a pause gives the answer that it gives after a
+    /// resume at the same time.
+    fn with_pause_shift(
+        &self,
+        mut task: external_task::Task,
+        now: i64,
+    ) -> SqliteResult<external_task::Task> {
+        let shift = self.pending_pause_shift_ms(task.exec, now)?;
+        task.deadline_at = task.deadline_at.saturating_add(shift);
+        Ok(task)
+    }
+
+    /// The caps of a write outside a drive that appends events to `exec`.
+    /// It returns the policy, the stored history before the write, and the
     /// workflow type.
     ///
     /// The caps bound history whether or not a drive follows, as for an
-    /// update. Under a pending cancel, the cleanup budget is one more cap.
+    /// update. The check reads the stored rows of the write, so it counts
+    /// the bytes that the codec wrote. Under a pending cancel, the cleanup
+    /// budget is one more cap.
     fn external_caps(
         &self,
         exec: ExecutionId,
-        event: &WorkflowEvent,
-    ) -> SqliteResult<(WorkflowHistoryPolicy, u64, String)> {
-        let (_, history_bytes) = store::load_history_sized(&self.conn, exec)?;
-        let added = serde_json::to_string(event)?.len() as u64;
+    ) -> SqliteResult<(WorkflowHistoryPolicy, store::StoredMark, String)> {
+        let base = store::stored_mark(&self.conn, exec)?;
         let budget_end = store::cancel_request(&self.conn, exec)?
             .map(|(_, from)| from.saturating_add(CANCEL_CLEANUP_EVENT_BUDGET));
         Ok((
             self.cancel_policy(budget_end),
-            history_bytes.saturating_add(added),
+            base,
             store::workflow_name_of(&self.conn, exec)?,
         ))
     }
@@ -187,14 +202,10 @@ impl SqliteRuntime {
         }
         let now = (self.now_fn)().as_millisecond();
         self.refuse_past_deadline(task.exec, now)?;
+        let task = self.with_pause_shift(task, now)?;
         let deadline_at = now.saturating_add(duration_to_millis_saturating(extend_by));
-        let (policy, start_bytes, workflow_type) =
-            self.external_caps(task.exec, &external_task::extended_event(token, &task))?;
-        let caps = CapCheck {
-            policy,
-            start_bytes,
-            workflow_type: &workflow_type,
-        };
+        let (policy, base, workflow_type) = self.external_caps(task.exec)?;
+        let caps = CapCheck::appending(policy, base, &workflow_type);
         let tx = self.conn.transaction()?;
         // An extension cannot revive a token whose deadline has passed.
         if external_task::time_out_if_due(&tx, token, &task, now)? {
@@ -211,6 +222,52 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The stored state of the handoff of `token`, or `None` for an unknown
+    /// token.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for a row
+    /// that does not decode.
+    pub fn external_task_state(
+        &self,
+        token: ExternalActivityToken,
+    ) -> SqliteResult<Option<ExternalTaskState>> {
+        Ok(external_task::find(&self.conn, token)?.map(|task| task.state))
+    }
+
+    /// The schedule-to-close window that the handoff of `token` recorded.
+    ///
+    /// The window is in the `ActivityAwaitingExternal` event of the run. A
+    /// heartbeat with no window extends the deadline by it, as on Postgres.
+    /// Each such heartbeat then moves the deadline by the same amount.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ExternalTaskNotFound`] for an unknown token,
+    /// and [`SqliteError::Corrupt`] when the history has no handoff event
+    /// for the token.
+    pub fn external_schedule_to_close(
+        &self,
+        token: ExternalActivityToken,
+    ) -> SqliteResult<std::time::Duration> {
+        let task = external_task::find(&self.conn, token)?
+            .ok_or(SqliteError::ExternalTaskNotFound(token))?;
+        store::load_history(&self.conn, task.exec)?
+            .into_iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ActivityAwaitingExternal {
+                    token: recorded,
+                    schedule_to_close_secs,
+                    ..
+                } if recorded == token => {
+                    Some(std::time::Duration::from_secs(schedule_to_close_secs))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| SqliteError::corrupt("ActivityAwaitingExternal"))
     }
 
     /// The external activity handoffs that `filter` selects.

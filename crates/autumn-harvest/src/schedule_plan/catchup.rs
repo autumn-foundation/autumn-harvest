@@ -1,13 +1,23 @@
 //! Due-run and catchup plans of a schedule.
+//!
+//! Nothing here needs a database, so the `SQLite` backend calls the same
+//! plans as the Postgres scheduler.
 
 use jiff::Timestamp;
 
 use crate::policy::Schedule;
 
-use super::cadence::next_run_after;
-use super::cadence::slot_walker;
+/// Prepare `schedule` for a walk of many slots. `None` never fires.
+fn slot_walker(schedule: Option<&Schedule>) -> Option<super::SlotWalker> {
+    schedule.map(super::SlotWalker::new)
+}
 
-pub(super) fn due_run_plan(
+/// The first slot of `schedule` after `reference`. `None` never fires.
+fn next_run_after(schedule: Option<&Schedule>, reference: Timestamp) -> Option<Timestamp> {
+    schedule.and_then(|schedule| super::next_fire_after(schedule, reference))
+}
+
+pub(crate) fn due_run_plan(
     schedule: Option<&Schedule>,
     first_due: Timestamp,
     now: Timestamp,
@@ -20,9 +30,8 @@ pub(super) fn due_run_plan(
         // fall back to next_run_after(now). That keeps the non-catchup
         // skip-overdue-slots semantics for very late dispatchers. The SQLite
         // backend shares this rule (issue #2031).
-        let next = schedule.and_then(|schedule| {
-            crate::schedule_plan::next_slot_after_fire(schedule, first_due, now)
-        });
+        let next =
+            schedule.and_then(|schedule| super::next_slot_after_fire(schedule, first_due, now));
         return (vec![first_due], next);
     }
 
@@ -76,6 +85,7 @@ pub struct CatchupPlan {
 /// high-frequency schedule down for a long period costs O(1), not O(n). Cron
 /// schedules walk but retain only the slots the policy keeps (issue #484 /
 /// #2859).
+#[must_use]
 pub fn catchup_run_plan(
     schedule: Option<&Schedule>,
     first_due: Timestamp,
@@ -140,7 +150,7 @@ pub fn catchup_run_plan(
 /// A window past the `chrono` range, `i64::MAX` milliseconds, gives `now`, as
 /// `chrono::Duration::from_std` failed for it. A cutoff before the jiff range
 /// gives `Timestamp::MIN`, so every missed slot is in the window, as in chrono.
-pub(super) fn catchup_window_cutoff(now: Timestamp, window: std::time::Duration) -> Timestamp {
+pub(crate) fn catchup_window_cutoff(now: Timestamp, window: std::time::Duration) -> Timestamp {
     crate::time::from_std_bounded(window).map_or(now, |window| {
         now.checked_sub(window).unwrap_or(Timestamp::MIN)
     })
@@ -150,18 +160,18 @@ pub(super) fn catchup_window_cutoff(now: Timestamp, window: std::time::Duration)
 ///
 /// "Eligible" = a slot `s` with `first_due <= s <= now` and, when `end_at` is
 /// set, `s < end_at`.
-pub(super) struct EligibleSummary {
+pub(crate) struct EligibleSummary {
     /// Total number of eligible missed slots.
-    pub(super) eligible_count: u64,
+    pub(crate) eligible_count: u64,
     /// The most recent eligible slot (`None` when there are none).
-    pub(super) last_eligible: Option<Timestamp>,
+    pub(crate) last_eligible: Option<Timestamp>,
     /// The first scheduled slot strictly after `now` (the natural next run).
     /// Independent of `end_at`; the dispatch/budget logic handles exhaustion.
-    pub(super) next_run_at: Option<Timestamp>,
+    pub(crate) next_run_at: Option<Timestamp>,
 }
 
 /// Extract a strictly-positive interval period as a `jiff::SignedDuration`.
-pub(super) fn interval_period(schedule: Option<&Schedule>) -> Option<jiff::SignedDuration> {
+pub(crate) fn interval_period(schedule: Option<&Schedule>) -> Option<jiff::SignedDuration> {
     match schedule {
         Some(Schedule::Interval(d)) => {
             let cd = jiff::SignedDuration::try_from(*d).ok()?;
@@ -173,7 +183,7 @@ pub(super) fn interval_period(schedule: Option<&Schedule>) -> Option<jiff::Signe
 
 /// Largest step index `k >= 0` such that `first_due + k*period` is eligible, i.e.
 /// `<= now` and (when set) `< end_at`. Returns `None` when no slot is eligible.
-pub(super) fn last_eligible_step(span_now: i64, period: i64, end_span: Option<i64>) -> Option<i64> {
+pub(crate) fn last_eligible_step(span_now: i64, period: i64, end_span: Option<i64>) -> Option<i64> {
     if span_now < 0 {
         return None;
     }
@@ -189,7 +199,7 @@ pub(super) fn last_eligible_step(span_now: i64, period: i64, end_span: Option<i6
 
 /// Compute the eligible-slot summary, using closed-form arithmetic for interval
 /// schedules and a bounded walk for cron schedules.
-pub(super) fn eligible_slot_summary(
+pub(crate) fn eligible_slot_summary(
     schedule: Option<&Schedule>,
     first_due: Timestamp,
     now: Timestamp,
@@ -267,7 +277,7 @@ pub(super) fn eligible_slot_summary(
 /// (and `< end_at`). The fired set is bounded by the operator-chosen window, so
 /// materializing it is intentional; the dropped count is derived separately by
 /// the caller from [`eligible_slot_summary`].
-pub(super) fn window_eligible_slots(
+pub(crate) fn window_eligible_slots(
     schedule: Option<&Schedule>,
     first_due: Timestamp,
     now: Timestamp,
@@ -328,5 +338,3 @@ pub(super) fn window_eligible_slots(
         cursor = next;
     }
 }
-
-// ── Overlap policy helpers ────────────────────────────────────────────────────

@@ -8,6 +8,10 @@
 //! activity releases the task by capability miss. It never runs the write
 //! unguarded (R12).
 //!
+//! A call to an imported MCP tool also goes there when its turn recorded an
+//! entry digest (issue #3061). Only that activity passes the digest to the
+//! adapter, which compares it with its live entry.
+//!
 //! This module holds the pure rules of that activity. It checks the
 //! request before the tool runs, and it checks the echo after it.
 
@@ -70,6 +74,41 @@ pub const UNKNOWN_UNDO_INTENT: &str =
 /// plain activity never runs such a write unguarded.
 pub const GUARD_ON_PLAIN_CALL: &str =
     "the call carries a precondition or an undo intent, which only the effect activity runs";
+
+/// The refusal of an entry digest on `agent_tool_call` (issue #3061). Only
+/// `agent_tool_effect` passes it to the tool.
+pub const ENTRY_DIGEST_ON_PLAIN_CALL: &str =
+    "the call carries an entry digest, which only the effect activity reads";
+
+/// The refusal of an entry digest that this worker cannot check (issue
+/// #3061). The digest has another shape, or the tool is not an imported MCP
+/// tool.
+pub const ENTRY_DIGEST_REFUSED: &str =
+    "the call carries an entry digest that this worker cannot check";
+
+/// The refusal of the entry digest of an effect request, or `None` when the
+/// request may run (issue #3061).
+///
+/// `imported` says that the live tool is the adapter of an imported MCP
+/// tool. A request is activity input, so a client can build it. The
+/// harness checks the digest before any code acts on it.
+///
+/// - A request with no digest passes.
+/// - A digest with another shape than `sha256:` and 64 lowercase hex digits
+///   is refused.
+/// - A digest for a tool that is not imported is refused. Only the adapter
+///   reads it, so a native tool would drop the check silently.
+///
+/// The adapter compares a digest that passes with its live entry.
+#[must_use]
+pub fn entry_digest_refusal(digest: Option<&str>, imported: bool) -> Option<&'static str> {
+    match digest {
+        Some(digest) if !imported || !crate::mcp_import::canonical::is_digest(digest) => {
+            Some(ENTRY_DIGEST_REFUSED)
+        }
+        Some(_) | None => None,
+    }
+}
 
 /// The refusal of a request on `agent_tool_call`, or `None` when the
 /// request may run there (issue #3037).
@@ -148,9 +187,9 @@ pub fn echo_holds(sent: Option<&Precondition>, echo: Option<&Precondition>) -> b
 #[cfg(test)]
 mod tests {
     use super::{
-        GUARD_ON_PLAIN_CALL, PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION,
-        UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds, effect_request_refusal,
-        routes_to_effect,
+        ENTRY_DIGEST_REFUSED, GUARD_ON_PLAIN_CALL, PRECONDITION_WITHOUT_CAPTURE,
+        UNKNOWN_PRECONDITION, UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds,
+        effect_request_refusal, entry_digest_refusal, routes_to_effect,
     };
     use crate::reversibility::{Precondition, UndoIntent};
     use serde_json::json;
@@ -158,6 +197,28 @@ mod tests {
     fn if_match(version: &str) -> Precondition {
         Precondition::IfMatch {
             version: version.to_owned(),
+        }
+    }
+
+    /// Issue #3061. Only a digest of the right shape for an imported tool
+    /// passes. A request with none always passes.
+    #[test]
+    fn the_effect_refuses_a_digest_that_it_cannot_check() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        assert_eq!(entry_digest_refusal(None, false), None);
+        assert_eq!(entry_digest_refusal(None, true), None);
+        assert_eq!(entry_digest_refusal(Some(&digest), true), None);
+        assert_eq!(
+            entry_digest_refusal(Some(&digest), false),
+            Some(ENTRY_DIGEST_REFUSED)
+        );
+        let upper = format!("sha256:{}", "C".repeat(64));
+        for bad in ["", "sha256:", "sha256:abc", upper.as_str()] {
+            assert_eq!(
+                entry_digest_refusal(Some(bad), true),
+                Some(ENTRY_DIGEST_REFUSED),
+                "{bad:?}"
+            );
         }
     }
 

@@ -231,6 +231,7 @@ fn progress_workflow<'a>(
 
 fn progress_info() -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,
@@ -810,6 +811,7 @@ async fn pause_resume_require_admin_and_do_not_leak_existence() {
         Some(exec_id.to_string().as_str())
     );
     assert_eq!(resp.body["state"], json!("PAUSED"));
+    wire_contract::pause_workflow_shape(&resp.body);
 
     let resp = send(
         &app,
@@ -817,6 +819,7 @@ async fn pause_resume_require_admin_and_do_not_leak_existence() {
     )
     .await;
     assert_eq!(resp.status, StatusCode::OK, "resume: {}", resp.body);
+    wire_contract::resume_workflow_shape(&resp.body);
     assert_eq!(
         resp.exec_id_header.as_deref(),
         Some(exec_id.to_string().as_str())

@@ -163,6 +163,17 @@ pub(super) struct FrontierAccounting<'a> {
     pub(super) reset_committed: &'a std::sync::atomic::AtomicBool,
 }
 
+/// The ledger rows that a `LocalActivityCompleted` event writes in its
+/// transaction.
+struct CompletionLedgers<'a> {
+    /// The registered name of the local activity.
+    activity_name: &'a str,
+    /// The LLM calls of the attempt (issue #1996).
+    llm_calls: &'a [crate::llm_ledger::LlmCall],
+    /// The write ledger entries that the attempt staged (issue #3073).
+    staged_writes: Option<crate::write_ledger::StagedWrites>,
+}
+
 /// Append a local activity's **frontier-resolving** events and clear the
 /// capability-miss accounting atomically (issue #804).
 ///
@@ -220,18 +231,28 @@ async fn append_frontier_resolution(
     // Issue #1243: the configured payload-codec registry, so this write
     // encodes under the same codecs replay decodes with.
     codecs: &crate::payload_codec::PayloadCodecs,
-    // Issue #1996: the activity name and the LLM calls that the first event,
-    // a `LocalActivityCompleted`, writes. `None` writes no ledger row.
-    ledger: Option<(&str, &[crate::llm_ledger::LlmCall])>,
+    // Issue #1996: the ledger rows that the first event, a
+    // `LocalActivityCompleted`, writes. `None` writes no ledger row.
+    ledger: Option<CompletionLedgers<'_>>,
 ) -> HarvestResult<()> {
     let owned: Vec<WorkflowEvent> = events.to_vec();
     Box::pin(conn.transaction::<(), HarvestError, _>(async |conn| {
         // Issue #2251: the owner fence comes first.
         crate::replication::assert_decision_fence(conn).await?;
         store::append_events_with_codecs(conn, exec_id, &owned, event_start, codecs).await?;
-        if let Some((activity_name, calls)) = ledger {
-            crate::llm_ledger::insert_ledger_rows(conn, exec_id, event_start, activity_name, calls)
-                .await?;
+        if let Some(ledger) = ledger.as_ref() {
+            crate::llm_ledger::insert_ledger_rows(
+                conn,
+                exec_id,
+                event_start,
+                ledger.activity_name,
+                ledger.llm_calls,
+            )
+            .await?;
+            // Issue #3073: the write ledger rows commit with the event too.
+            if let Some(staged) = ledger.staged_writes.clone() {
+                crate::write_ledger::pg::insert_staged(conn, staged).await?;
+            }
         }
         queue::reset_capability_misses_after_inline_progress(
             conn,
@@ -568,6 +589,7 @@ pub(super) async fn run_local_activity_inline(
         .with_deadline(attempt_deadline)
         .with_context_headers(std::sync::Arc::clone(&context_headers))
         .with_metrics(registry.telemetry().metrics.clone())
+        .with_write_ledger(registry.write_ledger())
         .with_idempotency_key(local_idempotency_key.clone())
         .with_attempt(attempt)
         .with_max_attempts(max_attempts)
@@ -649,7 +671,11 @@ pub(super) async fn run_local_activity_inline(
                     *next_event_id,
                     frontier,
                     registry.payload_codecs(),
-                    Some((run.name.as_str(), ctx.take_llm_calls().as_slice())),
+                    Some(CompletionLedgers {
+                        activity_name: run.name.as_str(),
+                        llm_calls: ctx.take_llm_calls().as_slice(),
+                        staged_writes: ctx.take_staged_writes(),
+                    }),
                 )
                 .await?;
                 *next_event_id += 1;

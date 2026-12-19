@@ -8,10 +8,11 @@ use crate::{composition, external_task, mutex, session, store, update, worker, w
 
 use super::SqliteRuntime;
 use super::commands::{
-    Applied, apply_mutex_command, apply_timer_command, check_batch_shape, check_external_order,
-    fire_at, persist_started_timer, schedule_local_activity,
+    Applied, apply_mutex_command, apply_timer_command, check_batch_shape, fire_at,
+    persist_started_timer, schedule_local_activity, waits_with_deferred_local,
 };
 use super::features::command_name;
+use super::fork::serve_recorded_activities;
 use super::schedule_activity::apply_schedule_activity;
 use super::start_tx::acquired_keys;
 use super::terminal::{CycleClock, apply_cancel_race_losers};
@@ -47,7 +48,6 @@ impl SqliteRuntime {
         let now = clock.now;
         let dedicated = session::is_dedicated_batch(commands);
         check_batch_shape(commands)?;
-        check_external_order(commands, history)?;
         let log_policy = self.log_policy;
         let tx = self.conn.transaction()?;
         // A body that no longer awaits a key gives up its queue place.
@@ -60,8 +60,20 @@ impl SqliteRuntime {
         // `StartTimer` for the same id in one cycle cannot double-append.
         let mut armed_this_batch: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // Set when a second local waits for the next cycle. Each later command
+        // that writes a positional event waits too. See `waits_with_deferred_local`.
+        let mut deferred = false;
+        // The activities that this batch schedules. A fork serves them from
+        // its record after the loop.
+        let mut scheduled = Vec::new();
+        // The durations of the timers that this batch arms. The recorder
+        // reads them after the commit, so a rolled-back cycle counts none.
+        let mut armed_secs = Vec::new();
         for cmd in commands {
             if dedicated && session::is_drop_release_command(cmd) {
+                continue;
+            }
+            if deferred && waits_with_deferred_local(cmd) {
                 continue;
             }
             match cmd {
@@ -79,6 +91,9 @@ impl SqliteRuntime {
                     // `self.conn` is sound.
                     if apply_schedule_activity(&tx, &self.activities, exec, history, cmd, now)? {
                         produced = true;
+                        if let WorkflowCommand::ScheduleActivity { activity_id, .. } = cmd {
+                            scheduled.push(*activity_id);
+                        }
                     }
                 }
                 WorkflowCommand::StartTimer {
@@ -112,6 +127,7 @@ impl SqliteRuntime {
                         // panicking or overflowing.
                         let fire_at = fire_at(now, *duration_secs);
                         persist_started_timer(&tx, exec, timer_id, *duration_secs, fire_at)?;
+                        armed_secs.push(*duration_secs);
                         produced = true;
                     }
                 }
@@ -265,9 +281,15 @@ impl SqliteRuntime {
                     }
                 }
                 // A local activity (issue #2029). Its body runs after the commit.
+                // The first one runs. The body emits the next one again on its
+                // next cycle, as on Postgres.
                 cmd @ WorkflowCommand::RunLocalActivity { .. } => {
-                    local = schedule_local_activity(&tx, &self.activities, exec, cmd)?;
-                    produced = true;
+                    if local.is_none() {
+                        local = schedule_local_activity(&tx, &self.activities, exec, cmd)?;
+                        produced = true;
+                    } else {
+                        deferred = true;
+                    }
                 }
                 // Reject every OTHER unsupported command BY NAME via
                 // `command_name`. No current variant is an
@@ -278,6 +300,14 @@ impl SqliteRuntime {
                 other => return Err(SqliteError::Unsupported(command_name(other).to_string())),
             }
         }
+        // A fork resolves each new activity from its record (issue #2000).
+        // It runs after the race-loser cancels, as on Postgres. A run with no
+        // fork marker reads nothing here.
+        if autumn_harvest::fork_plan::fork_marker(history).is_some()
+            && serve_recorded_activities(&tx, exec, &scheduled, now)?
+        {
+            produced = true;
+        }
         // The lines of this cycle share its transaction. A rolled-back cycle
         // stores none, and its re-drive offers the same seqs again.
         workflow_log::append_commands(&tx, exec, commands, log_policy);
@@ -285,6 +315,10 @@ impl SqliteRuntime {
             return Ok(Applied::CapReached(reason));
         }
         tx.commit()?;
+        for secs in armed_secs {
+            #[allow(clippy::cast_precision_loss)] // a timer of 2^53 seconds is not a real case
+            self.metrics.record_timer_started(secs as f64);
+        }
         Ok(Applied::Committed { produced, local })
     }
 }

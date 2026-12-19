@@ -63,38 +63,9 @@ pub const KIND_DAG: &str = "dag";
 /// The `kind` value of a workflow schedule override row (issue #2386).
 pub const KIND_WORKFLOW: &str = "workflow";
 
-/// The schedule fields that an override can set.
-///
-/// `None` means "inherit the code value". An override with every field
-/// `None` is not stored.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScheduleOverrideFields {
-    /// The schedule cadence. `Some(Schedule::Manual)` stops automatic fires.
-    pub schedule: Option<Schedule>,
-    /// The legacy catchup flag.
-    pub catchup: Option<bool>,
-    /// The maximum number of concurrent runs.
-    pub max_active_runs: Option<u32>,
-    /// The fire jitter window.
-    pub jitter: Option<Duration>,
-    /// The overlap policy.
-    pub overlap_policy: Option<OverlapPolicy>,
-    /// The buffer cap under [`OverlapPolicy::BufferAll`].
-    pub buffer_all_max: Option<u32>,
-}
+pub use crate::schedule_patch::{ScheduleOverrideFields, ScheduleOverridePatch};
 
 impl ScheduleOverrideFields {
-    /// Whether the override sets no field.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.schedule.is_none()
-            && self.catchup.is_none()
-            && self.max_active_runs.is_none()
-            && self.jitter.is_none()
-            && self.overlap_policy.is_none()
-            && self.buffer_all_max.is_none()
-    }
-
     /// Apply this override to one field set of a DAG, in place.
     ///
     /// The code value stays where the override sets nothing.
@@ -116,59 +87,6 @@ impl ScheduleOverrideFields {
         }
         if let Some(buffer_all_max) = self.buffer_all_max {
             dag.buffer_all_max = buffer_all_max;
-        }
-    }
-}
-
-/// A partial change to a stored override.
-///
-/// Each field is tri-state. The outer `None` keeps the stored value.
-/// `Some(None)` returns the field to the code value. `Some(Some(v))` sets
-/// `v`.
-#[derive(Debug, Clone, Default)]
-pub struct ScheduleOverridePatch {
-    /// The schedule cadence.
-    pub schedule: Option<Option<Schedule>>,
-    /// The legacy catchup flag.
-    pub catchup: Option<Option<bool>>,
-    /// The maximum number of concurrent runs.
-    pub max_active_runs: Option<Option<u32>>,
-    /// The fire jitter window.
-    pub jitter: Option<Option<Duration>>,
-    /// The overlap policy.
-    pub overlap_policy: Option<Option<OverlapPolicy>>,
-    /// The buffer cap under [`OverlapPolicy::BufferAll`].
-    pub buffer_all_max: Option<Option<u32>>,
-}
-
-impl ScheduleOverridePatch {
-    /// Whether the patch changes no field.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.schedule.is_none()
-            && self.catchup.is_none()
-            && self.max_active_runs.is_none()
-            && self.jitter.is_none()
-            && self.overlap_policy.is_none()
-            && self.buffer_all_max.is_none()
-    }
-
-    /// Merge this patch over the stored fields.
-    #[must_use]
-    pub fn merge(&self, stored: &ScheduleOverrideFields) -> ScheduleOverrideFields {
-        fn pick<T: Clone>(patch: Option<&Option<T>>, stored: Option<&T>) -> Option<T> {
-            patch.map_or_else(|| stored.cloned(), Clone::clone)
-        }
-        ScheduleOverrideFields {
-            schedule: pick(self.schedule.as_ref(), stored.schedule.as_ref()),
-            catchup: pick(self.catchup.as_ref(), stored.catchup.as_ref()),
-            max_active_runs: pick(
-                self.max_active_runs.as_ref(),
-                stored.max_active_runs.as_ref(),
-            ),
-            jitter: pick(self.jitter.as_ref(), stored.jitter.as_ref()),
-            overlap_policy: pick(self.overlap_policy.as_ref(), stored.overlap_policy.as_ref()),
-            buffer_all_max: pick(self.buffer_all_max.as_ref(), stored.buffer_all_max.as_ref()),
         }
     }
 }

@@ -127,6 +127,7 @@ fn wf_info(
     handler: fn(&WorkflowContext, Value) -> WfFuture<'_>,
 ) -> WorkflowInfo {
     WorkflowInfo {
+        mcp_hints: autumn_harvest::McpHints::DEFAULT,
         quota: None,
         declared_activities: None,
         declared_children: None,

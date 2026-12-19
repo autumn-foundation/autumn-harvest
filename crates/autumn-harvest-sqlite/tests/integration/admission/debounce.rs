@@ -293,6 +293,7 @@ async fn signal_with_start_refuses_a_fresh_debounced_run_but_attaches() {
             signal_name: "noop",
             signal_payload: json!(null),
             idempotency_key: None,
+            tenant: None,
         })
     };
     let err = sws(&mut rt, "fresh", json!({ "k": "a" })).unwrap_err();

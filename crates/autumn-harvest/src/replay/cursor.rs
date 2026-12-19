@@ -29,6 +29,10 @@ impl HistoryMatcher {
 
     /// The events that `drain_early_signals` moves to a stash: signals and
     /// the external signal, cancel and await events.
+    ///
+    /// Every forward scan that stashes these events reads its set from this
+    /// predicate. A new transparent family goes here and in
+    /// `stash_transparent_external_event`, and no scan keeps its own list.
     pub(super) const fn is_transparent_external_event(event: &WorkflowEvent) -> bool {
         matches!(
             event,
@@ -159,12 +163,52 @@ impl HistoryMatcher {
     ///
     /// It estimates the stored history size. The store can encode or offload
     /// a payload, so the stored size can differ (issue #1975).
+    ///
+    /// A lent matcher keeps the count of the events that it counted. A
+    /// resident decision appends its new events to them, so it counts only
+    /// the new events. Without this, each cycle of an entity serializes the
+    /// whole history again, and a run of N ops costs O(N²). See
+    /// `docs/performance-entity-history-bytes.md`.
     #[must_use]
-    pub(crate) fn loaded_bytes(&self) -> u64 {
-        self.events
-            .iter()
-            .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len() as u64))
-            .sum()
+    pub(crate) fn loaded_bytes(&mut self) -> u64 {
+        if self.lent_len.is_none() {
+            self.lent_prefix_bytes = None;
+            return json_bytes(&self.events);
+        }
+        let (counted, prefix) = self
+            .lent_prefix_bytes
+            .filter(|(count, _)| *count <= self.events.len())
+            .unwrap_or((0, 0));
+        let bytes = prefix + json_bytes(&self.events[counted..]);
+        self.lent_prefix_bytes = Some((self.events.len(), bytes));
+        bytes
+    }
+
+    /// The kept byte count of a history that this matcher gave back.
+    ///
+    /// Returns `(count, bytes)` only while the matcher holds none of its
+    /// events and `delta_start` events came back. A driver that resumes the
+    /// matcher lends the same first `delta_start` events again. So the count
+    /// stays true for each matcher of that history.
+    #[must_use]
+    pub(crate) fn released_prefix_bytes(&self, delta_start: usize) -> Option<(usize, u64)> {
+        if self.released_len != Some(delta_start) {
+            return None;
+        }
+        self.lent_prefix_bytes
+            .filter(|(count, _)| *count <= delta_start)
+    }
+
+    /// Take the byte count of the first events of a lent history.
+    ///
+    /// A driver passes the count that another matcher of the same history
+    /// kept (see [`Self::released_prefix_bytes`]). [`Self::loaded_bytes`]
+    /// then counts only the events after it. An owned matcher, or a count of
+    /// more events than the matcher holds, keeps no count.
+    pub(crate) const fn seed_prefix_bytes(&mut self, prefix: (usize, u64)) {
+        if self.lent_len.is_some() && prefix.0 <= self.events.len() {
+            self.lent_prefix_bytes = Some(prefix);
+        }
     }
 
     /// Returns `true` if unconsumed events other than terminal lifecycle events
@@ -193,11 +237,20 @@ impl HistoryMatcher {
         // consume them. Any other unconsumed signal still flags. That includes a
         // second same-name delivery when a later wait consumed the loser. The
         // exemption travels with the losing event, not the name.
+        //
+        // The start and heartbeats of an open activity are excused too. An
+        // activity in a retry backoff has a start and no terminal event. So
+        // does an activity that ran when the run ended. A settle consumes the
+        // progress events of its activity, so no settled activity leaves one
+        // here. The schedule of an activity comes before its progress events.
+        // So the walk below meets an unconsumed schedule first, and a drifted
+        // activity still flags.
         let mut cursor = self.cursor;
         while cursor < self.events.len() {
             if !self.is_consumed(cursor)
                 && !self.events[cursor].is_terminal_lifecycle()
                 && !Self::is_update_event(&self.events[cursor])
+                && !Self::is_activity_progress(&self.events[cursor])
                 && !self.late_race_signal_events.contains(&cursor)
             {
                 return true;
@@ -227,6 +280,14 @@ impl HistoryMatcher {
         // External awaits drained early that were never consumed by
         // await_external_workflow represent unconsumed history (issue #757).
         !self.external.awaits.is_empty()
+    }
+
+    /// Returns `true` for the start and heartbeat events of an activity.
+    const fn is_activity_progress(event: &WorkflowEvent) -> bool {
+        matches!(
+            event,
+            WorkflowEvent::ActivityStarted { .. } | WorkflowEvent::ActivityHeartbeat { .. }
+        )
     }
 
     /// Returns `true` for the command events that the end-of-cycle drift
@@ -483,4 +544,13 @@ impl HistoryMatcher {
             self.cursor += 1;
         }
     }
+}
+
+/// The sum of the serialized JSON bytes of `events`. An event that does not
+/// serialize counts as zero.
+fn json_bytes(events: &[WorkflowEvent]) -> u64 {
+    events
+        .iter()
+        .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len() as u64))
+        .sum()
 }

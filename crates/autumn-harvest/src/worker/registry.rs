@@ -177,6 +177,9 @@ pub struct HandlerRegistry {
     /// decodes with a different registry hands ciphertext envelopes to
     /// workflow code — which is precisely the bug #1243 records.
     payload_codecs: crate::payload_codec::PayloadCodecs,
+    /// The write ledger switch (issue #3073). `None`, the default, keeps the
+    /// ledger off, so no attempt stages an entry.
+    write_ledger: Option<Arc<crate::write_ledger::WriteLedgerConfig>>,
     /// Ordered activity execution interceptor chain (issue #680). Index 0 is
     /// the OUTERMOST wrapper. Empty (the default) = no interceptors, and the
     /// dispatch path takes a zero-overhead direct handler call.
@@ -437,6 +440,7 @@ impl HandlerRegistry {
             run_defaults,
             payload_offloader: None,
             payload_codecs: crate::payload_codec::PayloadCodecs::default(),
+            write_ledger: None,
             activity_interceptors: Vec::new(),
             #[cfg(feature = "wasm-activities")]
             wasm_activities: HashMap::new(),
@@ -785,6 +789,23 @@ impl HandlerRegistry {
     #[must_use]
     pub const fn payload_codecs(&self) -> &crate::payload_codec::PayloadCodecs {
         &self.payload_codecs
+    }
+
+    /// Turn the write ledger on with `config`, or keep it off with `None`
+    /// (issue #3073).
+    #[must_use]
+    pub fn with_write_ledger(
+        mut self,
+        config: Option<Arc<crate::write_ledger::WriteLedgerConfig>>,
+    ) -> Self {
+        self.write_ledger = config;
+        self
+    }
+
+    /// The write ledger switch, or `None` when it is off (issue #3073).
+    #[must_use]
+    pub fn write_ledger(&self) -> Option<Arc<crate::write_ledger::WriteLedgerConfig>> {
+        self.write_ledger.clone()
     }
 
     /// Install the ordered activity execution interceptor chain (issue #680).
@@ -1462,6 +1483,7 @@ impl std::fmt::Debug for HandlerRegistry {
             )
             .field("payload_offloader", &self.payload_offloader.is_some())
             .field("payload_codecs", &"configured")
+            .field("write_ledger", &self.write_ledger.is_some())
             .field(
                 "activity_interceptor_count",
                 &self.activity_interceptors.len(),
@@ -1518,6 +1540,7 @@ mod resolve_dispatch_deadline_tests {
         sla: Option<std::time::Duration>,
     ) -> WorkflowInfo {
         WorkflowInfo {
+            mcp_hints: crate::McpHints::DEFAULT,
             quota: None,
             declared_activities: None,
             declared_children: None,

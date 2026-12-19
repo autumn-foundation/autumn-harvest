@@ -66,6 +66,15 @@ async fn latest_continues(ctx: &WorkflowContext, input: Value) -> Result<Value, 
     Ok(input)
 }
 
+/// Declares no admission policy, then continues as `latest_one`.
+#[workflow]
+async fn into_latest_one(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.continue_as_new_as_type("latest_one", input)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Value::Null)
+}
+
 fn start(rt: &mut SqliteRuntime, name: &str, doc: &str) -> ExecutionId {
     rt.start_workflow(name, json!({ "doc": doc })).unwrap()
 }
@@ -239,6 +248,31 @@ async fn a_hundred_rapid_starts_leave_exactly_the_limit_running() {
         "the two newest survive"
     );
     assert_replays(&rt, runs[0], &[latest_two_info()]).await;
+}
+
+#[tokio::test]
+async fn a_cross_type_successor_takes_the_key_of_its_type() {
+    let (mut rt, _clock) = runtime(&[into_latest_one_info(), latest_one_info()]);
+    let first = start(&mut rt, "into_latest_one", "d1");
+    let RunState::ContinuedAsNew(next) = drive(&mut rt, first).await else {
+        panic!("the run continues as new");
+    };
+    drive(&mut rt, next).await;
+
+    // The predecessor had no key. The successor resolves `input.doc` with
+    // the policy of `latest_one`, so a newer start of that key supersedes it.
+    let newer = start(&mut rt, "latest_one", "d1");
+    let state = drive(&mut rt, next).await;
+    assert!(
+        matches!(state, RunState::Cancelled(ref reason) if reason == SUPERSEDE_CANCEL_REASON),
+        "the successor counts toward the key of its type: {state:?}"
+    );
+    assert!(matches!(
+        rt.outcome(newer).unwrap(),
+        ExecutionOutcome::Running
+    ));
+    assert_replays(&rt, first, &[into_latest_one_info()]).await;
+    assert_replays(&rt, next, &[latest_one_info()]).await;
 }
 
 #[tokio::test]
