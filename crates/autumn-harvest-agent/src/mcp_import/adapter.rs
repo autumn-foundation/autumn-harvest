@@ -55,7 +55,8 @@ use crate::tool::{Tool, ToolContext, ToolEffect};
 ///
 /// It is a guard against untrusted input, not a prompt budget (issue
 /// #3163). Without it, a hostile or careless server can fill each request
-/// of the run with its own text, and push out the task and the transcript.
+/// of the run with its own text. That text then pushes out the task and the
+/// transcript.
 /// An operator writes no such text, so no operator text meets this bound.
 pub const MAX_DESCRIPTION: usize = 4096;
 
