@@ -83,5 +83,11 @@ harness = false
 name = "entity_decision_profile"
 harness = false
 
+# A fan-out of `N` activities on `SqliteRuntime`. See
+# `benches/fan_out_drive_profile.rs`.
+[[bench]]
+name = "fan_out_drive_profile"
+harness = false
+
 [lints]
 workspace = true
