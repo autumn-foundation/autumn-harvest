@@ -3163,6 +3163,11 @@ standalone note rather than part of the claim-path attribution table above:
   the whole history again: 36.23% of all `Ir` at N=400. The cold cycle now
   takes the count of the declined resident: -34.23% `Ir` at N=400, -18.76%
   heap bytes at N=200.
+* [`docs/performance-resident-fan-out.md`](performance-resident-fan-out.md)
+  — a fan-out of N activities on `SqliteRuntime`. The resident resume runs
+  one step per result and parks every sibling again, so it is quadratic:
+  2.28x the cold replay at N=800. Two lists of waits grew one push at a
+  time: 59.3% of the heap bytes at N=400.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole
