@@ -1,4 +1,4 @@
-# ADR 0025: SQLite shards are fleet databases with one fenced driver each
+# ADR 0026: SQLite shards are fleet databases with one fenced driver each
 
 ## Status
 

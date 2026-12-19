@@ -2677,7 +2677,7 @@ next `open`. A single-process design has no heartbeat-timeout reclaimer for a
 A fleet host serves a Harvest file only while it owns the slot of the file
 at the epoch of its open. `SqliteRuntime::open_fenced(path, fence)` opens a
 file behind a [`WriteFence`](../crates/autumn-harvest-sqlite/src/fence.rs).
-[ADR 0025](adr/0025-sqlite-shards-on-the-fleet.md) records the design.
+[ADR 0026](adr/0026-sqlite-shards-on-the-fleet.md) records the design.
 
 ```rust,ignore
 struct Lease(AtomicBool);

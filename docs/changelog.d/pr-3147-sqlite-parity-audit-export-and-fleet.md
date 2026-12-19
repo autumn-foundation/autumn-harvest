@@ -63,7 +63,7 @@ reports. Tests: `cancelled_wait_replay_db_tests` on Postgres and its twins in
 the SQLite `cancel_terminate` suite. The tenant binding test of the SQLite
 plugin replays its cancelled run again.
 
-**A fleet Harvest file fences each commit (issue #2949).** ADR 0025 records
+**A fleet Harvest file fences each commit (issue #2949).** ADR 0026 records
 how SQLite shards run on the fleet. A host that lost the slot of a tenant
 could still commit to its Harvest file until the fleet closed the tenant.
 Now `SqliteRuntime::open_fenced` installs a commit hook before the first

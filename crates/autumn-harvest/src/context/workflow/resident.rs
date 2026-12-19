@@ -202,6 +202,12 @@ impl WorkflowContext {
             .store(!waits.is_empty(), std::sync::atomic::Ordering::SeqCst);
         self.speculation_read_position
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Reserve room for every wait, so the pushes do not regrow the
+        // buffer (issue #3166).
+        self.commands
+            .lock()
+            .expect("commands lock poisoned")
+            .reserve(waits.len());
         for wait in waits {
             self.push_command(wait);
         }
