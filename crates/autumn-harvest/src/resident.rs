@@ -943,8 +943,12 @@ impl ResidentWorkflow {
             ctx,
             ..
         } = self;
-        let mut waits = Vec::new();
-        let mut reparked = Vec::new();
+        // Each unresolved await waits again. A wide fan-out does this once per
+        // result for each sibling, so size both lists once (issue #3166). A
+        // step that resolves every await allocates nothing.
+        let unresolved = resolved.iter().filter(|at| at.is_none()).count();
+        let mut waits = Vec::with_capacity(unresolved);
+        let mut reparked = Vec::with_capacity(unresolved);
         for (parked, at) in parked.into_iter().zip(resolved) {
             if let Some(at) = at {
                 if let Err(declined) = parked.deliver(&delta.events()[at]) {
