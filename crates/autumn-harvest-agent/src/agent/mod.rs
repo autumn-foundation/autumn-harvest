@@ -2208,7 +2208,9 @@ impl AgentRun<'_> {
             return;
         }
         let at_ms = self.ctx.system_now().as_millisecond();
-        let max_text = usize::try_from(settings.max_text_bytes).unwrap_or(usize::MAX);
+        let max_text = settings.max_text_bytes.map_or(usize::MAX, |bytes| {
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        });
         let append = EpisodeAppend {
             scope: episode_scope(id),
             key: EditKey::new(format!("episode:{run_id}")),

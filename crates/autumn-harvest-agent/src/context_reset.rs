@@ -28,6 +28,7 @@
 //! so a reset clears no taint.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,9 +36,6 @@ use crate::message::{ChatMessage, ChatRole, ContentPart, ToolDefinition};
 
 /// The name of the notes tool.
 pub const SAVE_PROGRESS_TOOL: &str = "save_progress";
-
-/// The default bound on the notes, in bytes.
-pub const DEFAULT_MAX_NOTES_BYTES: u32 = 8_192;
 
 /// The call id of the restored notes in a window. A durable agent strips
 /// the messages with this id before it trims its transcript.
@@ -56,10 +54,6 @@ pub const RESET_NOTICE: &str = "[Context reset] Your context resets after this t
 you see only the task and your notes. Save all that you must keep with `save_progress` now. \
 No other tool runs in this turn.";
 
-const fn default_max_notes_bytes() -> u32 {
-    DEFAULT_MAX_NOTES_BYTES
-}
-
 /// The context reset setting of a run. It is off unless a task or a
 /// profile sets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,28 +64,49 @@ pub struct ContextReset {
     /// due. 0 counts as 1, and a value over 100 counts as 100. The loop
     /// first asks for a save turn, then resets before the next request.
     pub reset_at_percent: u8,
-    /// The bound on the notes, in bytes.
-    #[serde(default = "default_max_notes_bytes")]
-    pub max_notes_bytes: u32,
+    /// The bound on the notes, in bytes. `None` derives it from the request
+    /// cap (issue #3163). See [`ContextReset::notes_bound`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_notes_bytes: Option<u32>,
 }
 
 impl ContextReset {
     /// Up to `max_resets` resets, each at `reset_at_percent` of the request
-    /// cap, with the default bound on the notes.
+    /// cap. The notes bound follows the request cap.
     #[must_use]
     pub const fn new(max_resets: u32, reset_at_percent: u8) -> Self {
         Self {
             max_resets,
             reset_at_percent,
-            max_notes_bytes: DEFAULT_MAX_NOTES_BYTES,
+            max_notes_bytes: None,
         }
     }
 
     /// Set the bound on the notes, in bytes.
     #[must_use]
     pub const fn max_notes_bytes(mut self, bytes: u32) -> Self {
-        self.max_notes_bytes = bytes;
+        self.max_notes_bytes = Some(bytes);
         self
+    }
+
+    /// The bound on the notes under the request cap `cap`, in bytes. `None`
+    /// is no bound.
+    ///
+    /// A set `max_notes_bytes` wins. Else the notes take half the room that
+    /// [`reset_at_percent`](Self::reset_at_percent) leaves under the cap. A
+    /// save turn then fits above the threshold, and the notes fit the new
+    /// window. A threshold of 100 leaves no room, so the bound counts it as
+    /// 99. A `cap` of zero is no cap, so the notes have no bound either.
+    #[must_use]
+    pub fn notes_bound(&self, cap: u64) -> Option<u64> {
+        if let Some(bytes) = self.max_notes_bytes {
+            return Some(u64::from(bytes));
+        }
+        if cap == 0 {
+            return None;
+        }
+        let percent = u64::from(self.reset_at_percent.clamp(1, 99));
+        Some(cap.saturating_mul(100 - percent) / 200)
     }
 }
 
@@ -109,18 +124,20 @@ pub struct ProgressNotes {
     pub labels: BTreeSet<String>,
 }
 
-/// The definition the model sees.
+/// The definition the model sees under the request cap `cap`.
 #[must_use]
-pub fn definition(settings: &ContextReset) -> ToolDefinition {
+pub fn definition(settings: &ContextReset, cap: u64) -> ToolDefinition {
+    let mut description = "Save your progress notes. Your context resets when it grows \
+        large. After a reset you see only the task and the notes of your last save_progress \
+        call. Save confirmed findings and the next steps. Each call replaces the notes."
+        .to_owned();
+    if let Some(bound) = settings.notes_bound(cap) {
+        // A write to a `String` cannot fail.
+        let _ = write!(description, " The notes are at most {bound} bytes.");
+    }
     ToolDefinition {
         name: SAVE_PROGRESS_TOOL.to_owned(),
-        description: format!(
-            "Save your progress notes. Your context resets when it grows large. After a \
-             reset you see only the task and the notes of your last save_progress call. \
-             Save confirmed findings and the next steps. Each call replaces the notes. \
-             The notes are at most {} bytes.",
-            settings.max_notes_bytes
-        ),
+        description,
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
@@ -138,13 +155,16 @@ pub fn definition(settings: &ContextReset) -> ToolDefinition {
 pub(crate) fn notes_of(
     arguments: &serde_json::Value,
     settings: &ContextReset,
+    cap: u64,
 ) -> Result<String, String> {
     let notes = arguments
         .get("notes")
         .and_then(serde_json::Value::as_str)
         .filter(|notes| !notes.trim().is_empty())
         .ok_or("give your `notes` as text")?;
-    let bound = usize::try_from(settings.max_notes_bytes).unwrap_or(usize::MAX);
+    let bound = settings.notes_bound(cap).map_or(usize::MAX, |bound| {
+        usize::try_from(bound).unwrap_or(usize::MAX)
+    });
     if notes.len() > bound {
         return Err(format!(
             "the notes must be at most {bound} bytes, and these are {} bytes; \
@@ -211,11 +231,11 @@ mod tests {
     fn notes_within_the_bound_are_kept_as_written() {
         let settings = ContextReset::new(1, 50).max_notes_bytes(8);
         assert_eq!(
-            notes_of(&json!({"notes": " a b "}), &settings).unwrap(),
+            notes_of(&json!({"notes": " a b "}), &settings, 0).unwrap(),
             " a b "
         );
         assert_eq!(
-            notes_of(&json!({"notes": "12345678"}), &settings).unwrap(),
+            notes_of(&json!({"notes": "12345678"}), &settings, 0).unwrap(),
             "12345678"
         );
     }
@@ -223,12 +243,12 @@ mod tests {
     #[test]
     fn notes_over_the_bound_are_refused_with_the_sizes() {
         let settings = ContextReset::new(1, 50).max_notes_bytes(8);
-        let error = notes_of(&json!({"notes": "123456789"}), &settings).unwrap_err();
+        let error = notes_of(&json!({"notes": "123456789"}), &settings, 0).unwrap_err();
         assert!(error.contains("at most 8 bytes"), "{error}");
         assert!(error.contains("9 bytes"), "{error}");
         // The bound counts bytes, not characters.
         let wide = "é".repeat(5);
-        assert!(notes_of(&json!({"notes": wide}), &settings).is_err());
+        assert!(notes_of(&json!({"notes": wide}), &settings, 0).is_err());
     }
 
     #[test]
@@ -240,7 +260,7 @@ mod tests {
             json!({"notes": " \n "}),
             json!([]),
         ] {
-            let error = notes_of(&arguments, &settings).unwrap_err();
+            let error = notes_of(&arguments, &settings, 0).unwrap_err();
             assert!(error.contains("notes"), "{error}");
         }
     }
@@ -291,12 +311,43 @@ mod tests {
         let settings: ContextReset =
             serde_json::from_value(json!({"max_resets": 2, "reset_at_percent": 80})).unwrap();
         assert_eq!(settings, ContextReset::new(2, 80));
-        assert_eq!(settings.max_notes_bytes, DEFAULT_MAX_NOTES_BYTES);
+        assert_eq!(settings.max_notes_bytes, None);
+    }
+
+    /// Issue #3163: an unset bound follows the request cap and the reset
+    /// threshold. A set bound wins.
+    #[test]
+    fn an_unset_notes_bound_follows_the_request_cap() {
+        let settings = ContextReset::new(1, 80);
+        assert_eq!(settings.notes_bound(1_000_000), Some(100_000));
+        assert_eq!(settings.notes_bound(2_000_000), Some(200_000));
+        assert_eq!(settings.notes_bound(0), None);
+        assert_eq!(
+            ContextReset::new(1, 100).notes_bound(1_000_000),
+            Some(5_000)
+        );
+        assert_eq!(
+            settings.max_notes_bytes(99).notes_bound(1_000_000),
+            Some(99)
+        );
+        let wide = "n".repeat(50_000);
+        assert!(notes_of(&json!({"notes": wide}), &settings, 1_000_000).is_ok());
+        assert!(notes_of(&json!({"notes": wide}), &settings, 100_000).is_err());
+    }
+
+    /// A setting recorded before issue #3163 keeps its bound.
+    #[test]
+    fn a_recorded_notes_bound_decodes_as_set() {
+        let settings: ContextReset = serde_json::from_value(
+            json!({"max_resets": 2, "reset_at_percent": 80, "max_notes_bytes": 8192}),
+        )
+        .unwrap();
+        assert_eq!(settings.notes_bound(0), Some(8_192));
     }
 
     #[test]
     fn the_definition_names_the_tool_and_the_bound() {
-        let definition = definition(&ContextReset::new(1, 50).max_notes_bytes(99));
+        let definition = definition(&ContextReset::new(1, 50).max_notes_bytes(99), 0);
         assert_eq!(definition.name, SAVE_PROGRESS_TOOL);
         assert!(definition.description.contains("99 bytes"));
     }

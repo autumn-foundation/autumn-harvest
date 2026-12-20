@@ -43,10 +43,10 @@ Options for each open question. The chosen option is in bold.
 | A reset in a follow-up segment drops the `schedule_followup` call. The wake message then points at nothing. | The reset window keeps the last `schedule_followup` call with its result, and the wake message. |
 | An unattended segment, such as a heartbeat tick or a peer message, plants notes that a later attended op reads. | A durable agent keeps the notes of a segment only when the segment may write memory and keeps its transcript. |
 | The fixed result after the notes outranks a new message from a person. | The fixed result says that the user messages say what to do. |
-| A model fills the notes until the request is full again. | `max_notes_bytes` bounds the notes. A larger call gets an error result and leaves the notes unchanged. |
+| A model fills the notes until the request is full again. | `max_notes_bytes` bounds the notes. With no setting, the bound is half the room above `reset_at_percent` (issue #3163). A larger call gets an error result and leaves the notes unchanged. |
 | A window that is still over the threshold after a reset resets on every turn. | A reset runs only when its window falls under the threshold. `max_resets` bounds the run. |
 | A durable agent shows two copies of its notes. | The agent strips the restored pair before `trim_window`. Each op adds one fresh pair. |
-| The save round does not fit the cap, so the run ends with a reset left. | The save turn reserves `max_notes_bytes`. A save round that still does not fit resets with the earlier notes. |
+| The save round does not fit the cap, so the run ends with a reset left. | The save turn reserves the notes bound. A save round that still does not fit resets with the earlier notes. |
 | Another round does not fit the cap, so the run ends with a reset left. | That round makes a reset due, and the reset keeps it (issue #2461). |
 | The model answers the notice in text, and that reply becomes the answer. | A text reply to the notice ends no segment. The reset runs next. |
 | A read-only durable op resets, drops the history and keeps no summary. | Only a segment that may write memory gets the reset. |

@@ -202,6 +202,10 @@ const APPROVAL_NOTICE_FITS: &str = "agent.approval_notice.fits";
 /// run records no marker.
 const AUTHORIZATION_PATCH: &str = "agent_tool_authorization";
 
+/// The patch that fits the skill list to the request cap (issue #3163). A
+/// history from before it lists every skill in full.
+const SKILL_LISTING_FIT_PATCH: &str = "agent_skill_listing_fit";
+
 /// The signal probe of the connect wait. See [`APPROVAL_NOTICE_PROBE`].
 const AUTHORIZATION_PROBE: &str = "agent.authorization.probe";
 
@@ -642,7 +646,7 @@ impl Run<'_> {
                 self.task
                     .context_reset
                     .as_ref()
-                    .map(context_reset::definition),
+                    .map(|setting| context_reset::definition(setting, self.task.request_cap())),
             )
             .chain(self.task.sweep.as_deref().map(sweep_tool::definition))
             .collect()
@@ -1540,7 +1544,7 @@ fn plan_reset(
         extra_tools,
         noticed.clone(),
     ));
-    if noticed_len.saturating_add(u64::from(setting.max_notes_bytes)) > cap {
+    if noticed_len.saturating_add(setting.notes_bound(cap).unwrap_or(0)) > cap {
         return Some(reset_now(run.task, progress, input));
     }
     progress.reset.pending = true;
@@ -1857,6 +1861,24 @@ async fn root_member(ctx: &WorkflowContext, task: &AgentTask) -> Result<Option<M
 ///
 /// Returns the prompt and the flow labels of the memory entries that it
 /// holds (issue #2272).
+/// The skill list of `task`, fitted to its request cap (issue #3163).
+///
+/// A list inside its budget is the same text as before the fit. Only a list
+/// over the budget asks for [`SKILL_LISTING_FIT_PATCH`]. A history from
+/// before the fit holds no marker, so its replay keeps the whole list.
+fn skill_listing(ctx: &WorkflowContext, task: &AgentTask) -> Option<String> {
+    let budget = skill::listing_budget(task.request_cap());
+    let whole = skill::listing(&task.skills, None)?;
+    if budget.is_none_or(|budget| whole.len() <= budget) {
+        return Some(whole);
+    }
+    if ctx.patched(SKILL_LISTING_FIT_PATCH) {
+        skill::listing(&task.skills, budget)
+    } else {
+        Some(whole)
+    }
+}
+
 async fn system_prompt(
     ctx: &WorkflowContext,
     task: &AgentTask,
@@ -1870,7 +1892,8 @@ async fn system_prompt(
         ));
     }
     // The list holds names and summaries, never a body (issue #2373).
-    let system = match (task.system.as_deref(), skill::listing(&task.skills)) {
+    let list = skill_listing(ctx, task);
+    let system = match (task.system.as_deref(), list) {
         (Some(system), Some(list)) if !system.is_empty() => Some(format!("{system}\n\n{list}")),
         (_, Some(list)) => Some(list),
         (system, None) => system.map(str::to_owned),
@@ -3176,14 +3199,17 @@ async fn run_tool(
     let own = |outcome: ToolOutcome| (own_outcome(mode, outcome), Path::Own);
     let task = run.task;
     if let Some(settings) = task.followups.filter(|_| call.name == FOLLOWUP_TOOL) {
-        return Ok(own(book_followup(&settings, progress, tree, slot, &call)));
+        let cap = task.request_cap();
+        return Ok(own(book_followup(
+            &settings, cap, progress, tree, slot, &call,
+        )));
     }
     if let Some(settings) = task
         .context_reset
         .filter(|_| call.name == SAVE_PROGRESS_TOOL)
     {
         let before = progress.reset.notes.clone();
-        let outcome = save_notes(&settings, progress, tree, &call);
+        let outcome = save_notes(&settings, task.request_cap(), progress, tree, &call);
         if !outcome.is_error {
             note_held(tree, progress, slot, &call.id, Held::Notes(before));
         }
@@ -3357,6 +3383,7 @@ fn note_entry(
 /// booking keeps the earlier one as its before-image (issue #3044).
 fn book_followup(
     settings: &Followups,
+    cap: u64,
     progress: &mut Progress,
     tree: &mut Tree,
     slot: Slot<'_>,
@@ -3368,6 +3395,7 @@ fn book_followup(
         progress.chain,
         progress.followup.is_some(),
         progress.final_turn_rules,
+        cap,
     );
     match planned {
         Ok(planned) => {
@@ -4657,11 +4685,12 @@ fn skill_room(cap: u64, request: &ToolCallRequest) -> u64 {
 /// flow labels of the tree at the time of the save.
 fn save_notes(
     settings: &crate::ContextReset,
+    cap: u64,
     progress: &mut Progress,
     tree: &Tree,
     call: &ToolCall,
 ) -> ToolOutcome {
-    match context_reset::notes_of(&call.arguments, settings) {
+    match context_reset::notes_of(&call.arguments, settings, cap) {
         Ok(text) => {
             let outcome = ToolOutcome::ok(
                 serde_json::json!({"saved": true, "bytes": text.len()}).to_string(),

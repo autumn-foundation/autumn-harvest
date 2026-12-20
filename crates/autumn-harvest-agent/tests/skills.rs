@@ -749,3 +749,44 @@ async fn a_task_with_an_invalid_skill_fails_at_its_start() {
     assert!(error.contains("not valid"), "{error}");
     assert_eq!(model.calls(), 0);
 }
+
+// Issue #3163: a skill set past the old caps runs. Its listing cuts back to
+// a share of the request cap and says what it left out. Replay of the run
+// takes the same cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_skill_set_cuts_its_listing_to_the_request_cap() {
+    let (_dir, db) = fresh_db();
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new(vec![answer("ok", 1)]);
+    let mut rt = runtime(&db, harness(model.clone(), &recorder));
+    let cap = 16_384;
+    let mut task = AgentTask::new("hi").max_request_bytes(cap);
+    for n in 0..60 {
+        let summary = format!("Use for case {n}. {}", "s".repeat(300));
+        task = task.skill(format!("case-{n:02}"), SkillText::new(summary, "b"));
+    }
+
+    let (report, exec) = run(&mut rt, &task).await;
+
+    assert_eq!(report.stop, AgentStop::Completed, "{report:?}");
+    let system = system_text(&model.requests()[0]);
+    assert!(system.contains("- `case-00`: Use for case 0."), "{system}");
+    assert!(system.contains("skills show no summary"), "{system}");
+    assert!(
+        !system.contains("- `case-59`: "),
+        "the last skill has no summary"
+    );
+    let history = rt.load_history(exec).unwrap();
+    for input in inputs(&history, "agent_model_turn") {
+        assert!(json_len(&input) <= cap, "each request fits the cap");
+    }
+    let replay = WorkflowReplayer::new()
+        .register(vec![agent_loop_info()])
+        .with_execution_id(exec)
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(replay.status, ReplayStatus::ReplaySucceeded),
+        "{replay:?}"
+    );
+}

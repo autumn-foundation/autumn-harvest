@@ -154,7 +154,7 @@ How can this break its promise? Each attack has a guard.
 | A rollback lands on the active version. | An activation of the active version logs nothing. Verus proves that no logged move stays in place. |
 | A rollback after a narrowing deploy restores a widening version. | `rollback` calls `activate`, which validates again. |
 | A forged actor in the log. | The actor is the audit actor of the request, checked by `Provenance`. |
-| A huge or deep diff. | Each overlay is at most 64 KiB, and an overlay is at most three levels deep. |
+| A huge or deep diff. | An overlay is at most three levels deep. Issue #3163 removed the 64 KiB size cap. |
 | A kind name with a slash breaks the path. | The CLI encodes each path segment. |
 
 ## Six hats

@@ -502,13 +502,11 @@ async fn edited(
     }
     match store.put(kind, overlay, own).await {
         Ok(put) => Ok(Ok(put)),
-        Err(
-            err @ (OverlayStoreError::Overlay(_)
-            | OverlayStoreError::TooLarge { .. }
-            | OverlayStoreError::UnknownKind { .. }),
-        ) => Ok(Err(DecideOutcome::Refused {
-            reason: err.to_string(),
-        })),
+        Err(err @ (OverlayStoreError::Overlay(_) | OverlayStoreError::UnknownKind { .. })) => {
+            Ok(Err(DecideOutcome::Refused {
+                reason: err.to_string(),
+            }))
+        }
         Err(err) => Err(store_failure(&err)),
     }
 }

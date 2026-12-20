@@ -26,8 +26,10 @@ use crate::message::ToolDefinition;
 /// The name of the follow-up tool.
 pub const FOLLOWUP_TOOL: &str = "schedule_followup";
 
-/// The longest follow-up prompt, in characters.
-pub const MAX_PROMPT_CHARS: usize = 2_000;
+/// The follow-up prompt bound of a task recorded before issue #3163, in
+/// characters. A recorded setting has neither `max_prompt_chars` nor
+/// `prompt_follows_cap`, so its replay applies this bound.
+pub const LEGACY_MAX_PROMPT_CHARS: u32 = 2_000;
 
 /// The default cap on follow-ups in one chain.
 pub const DEFAULT_MAX_CHAIN: u32 = 10;
@@ -47,6 +49,21 @@ pub struct Followups {
     /// Let a follow-up segment run tools that write or act outside.
     #[serde(default)]
     pub allow_actions: bool,
+    /// The longest follow-up prompt, in characters. `None` leaves the
+    /// bound to `prompt_follows_cap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prompt_chars: Option<u32>,
+    /// With no `max_prompt_chars`, bound the prompt by a share of the
+    /// request cap, in bytes (issue #3163). The prompt stays in the
+    /// transcript, so it shares the request with the rest.
+    ///
+    /// A setting recorded before issue #3163 has neither field. It decodes
+    /// to `false`, so its replay keeps [`LEGACY_MAX_PROMPT_CHARS`]. Both
+    /// fields are left out when unset, so the setting encodes to its
+    /// recorded shape again. An activity input that carries it then
+    /// matches on replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_follows_cap: bool,
 }
 
 impl Followups {
@@ -60,6 +77,8 @@ impl Followups {
             max_delay_secs: max_delay.as_secs(),
             max_chain: DEFAULT_MAX_CHAIN,
             allow_actions: false,
+            max_prompt_chars: None,
+            prompt_follows_cap: true,
         }
     }
 
@@ -68,6 +87,13 @@ impl Followups {
     #[must_use]
     pub const fn allow_actions(mut self) -> Self {
         self.allow_actions = true;
+        self
+    }
+
+    /// Bound each follow-up prompt to `chars` characters.
+    #[must_use]
+    pub const fn max_prompt_chars(mut self, chars: u32) -> Self {
+        self.max_prompt_chars = Some(chars);
         self
     }
 
@@ -117,13 +143,16 @@ pub(crate) const WAKE_MESSAGE: &str = "[Scheduled follow-up] The follow-up you b
 /// `chain` counts the follow-ups that already ran. `pending` is `true` when
 /// this segment already booked one. `raw_length` measures the prompt as the
 /// model wrote it. A history recorded before that rule needs `false`, so
-/// replay gives the same answer.
+/// replay gives the same answer. `cap` is the request cap of the run. With
+/// no `max_prompt_chars`, a prompt takes at most a share of it, or
+/// [`LEGACY_MAX_PROMPT_CHARS`] for a setting recorded before issue #3163.
 pub(crate) fn plan(
     arguments: &serde_json::Value,
     settings: &Followups,
     chain: u32,
     pending: bool,
     raw_length: bool,
+    cap: u64,
 ) -> Result<Planned, String> {
     if pending {
         return Err("a follow-up is already scheduled in this turn".to_owned());
@@ -141,10 +170,28 @@ pub(crate) fn plan(
         .ok_or("give a `prompt` for the follow-up")?;
     // The untrimmed arguments stay in the transcript, so measure those.
     let measured = if raw_length { prompt } else { prompt.trim() };
-    if measured.chars().count() > MAX_PROMPT_CHARS {
-        return Err(format!(
-            "the follow-up prompt must be at most {MAX_PROMPT_CHARS} characters"
-        ));
+    let chars = settings
+        .max_prompt_chars
+        .or(if settings.prompt_follows_cap {
+            None
+        } else {
+            Some(LEGACY_MAX_PROMPT_CHARS)
+        });
+    match (chars, crate::bounds::prompt_part_budget(cap)) {
+        (Some(chars), _) => {
+            if measured.chars().count() > usize::try_from(chars).unwrap_or(usize::MAX) {
+                return Err(format!(
+                    "the follow-up prompt must be at most {chars} characters"
+                ));
+            }
+        }
+        (None, Some(bytes)) if measured.len() as u64 > bytes => {
+            return Err(format!(
+                "the follow-up prompt must be at most {bytes} bytes, and this one has {}",
+                measured.len()
+            ));
+        }
+        (None, _) => {}
     }
     let minutes = arguments
         .get("delay_minutes")
@@ -167,12 +214,64 @@ mod tests {
     use serde_json::json;
 
     fn settings() -> Followups {
-        Followups::new(Duration::from_secs(3_600)).max_chain(2)
+        Followups::new(Duration::from_secs(3_600))
+            .max_chain(2)
+            .max_prompt_chars(LEGACY_MAX_PROMPT_CHARS)
+    }
+
+    const MAX_PROMPT_CHARS: usize = LEGACY_MAX_PROMPT_CHARS as usize;
+
+    fn p(
+        arguments: &serde_json::Value,
+        settings: &Followups,
+        chain: u32,
+        pending: bool,
+        raw_length: bool,
+    ) -> Result<Planned, String> {
+        plan(arguments, settings, chain, pending, raw_length, 4_000)
+    }
+
+    /// Issue #3163: with no set bound, a prompt fits a share of the request
+    /// cap. A larger cap takes a longer prompt.
+    #[test]
+    fn an_unset_bound_follows_the_request_cap() {
+        let s = Followups::new(Duration::from_secs(3_600));
+        let call = json!({"prompt": "x".repeat(5_000), "delay_minutes": 1});
+        assert!(plan(&call, &s, 0, false, true, 1_000_000).is_ok());
+        let error = plan(&call, &s, 0, false, true, 4_000).unwrap_err();
+        assert!(error.contains("at most 1000 bytes"), "{error}");
+        assert!(
+            plan(&call, &s, 0, false, true, 0).is_ok(),
+            "a zero cap is no cap"
+        );
+    }
+
+    /// A task recorded before issue #3163 keeps the old bound on replay.
+    #[test]
+    fn a_recorded_setting_without_the_field_keeps_the_old_bound() {
+        let recorded = json!({"max_delay_secs": 60, "max_chain": 10, "allow_actions": false});
+        let old: Followups = serde_json::from_value(recorded.clone()).expect("decode");
+        assert_eq!(old.max_prompt_chars, None);
+        assert!(!old.prompt_follows_cap);
+        assert_eq!(
+            serde_json::to_value(old).expect("encode"),
+            recorded,
+            "a recorded setting encodes to its recorded shape"
+        );
+        let call = json!({"prompt": "x".repeat(2_001), "delay_minutes": 1});
+        let error = plan(&call, &old, 0, false, true, 0).unwrap_err();
+        assert!(error.contains("at most 2000 characters"), "{error}");
+
+        let new = serde_json::to_value(Followups::new(Duration::from_secs(60))).expect("encode");
+        let back: Followups = serde_json::from_value(new).expect("decode");
+        assert_eq!(back.max_prompt_chars, None);
+        assert!(back.prompt_follows_cap);
+        assert!(plan(&call, &back, 0, false, true, 0).is_ok());
     }
 
     #[test]
     fn a_valid_call_is_planned() {
-        let planned = plan(
+        let planned = p(
             &json!({"prompt": " check ", "delay_minutes": 5}),
             &settings(),
             0,
@@ -188,27 +287,23 @@ mod tests {
         let s = settings();
         let ok = json!({"prompt": "p", "delay_minutes": 5});
         assert!(
-            plan(&ok, &s, 0, true, true)
+            p(&ok, &s, 0, true, true)
                 .unwrap_err()
                 .contains("already scheduled")
         );
+        assert!(p(&ok, &s, 2, false, true).unwrap_err().contains("cap of 2"));
         assert!(
-            plan(&ok, &s, 2, false, true)
-                .unwrap_err()
-                .contains("cap of 2")
-        );
-        assert!(
-            plan(&json!({"delay_minutes": 5}), &s, 0, false, true)
+            p(&json!({"delay_minutes": 5}), &s, 0, false, true)
                 .unwrap_err()
                 .contains("prompt")
         );
         assert!(
-            plan(&json!({"prompt": "p"}), &s, 0, false, true)
+            p(&json!({"prompt": "p"}), &s, 0, false, true)
                 .unwrap_err()
                 .contains("delay_minutes")
         );
         assert!(
-            plan(
+            p(
                 &json!({"prompt": "p", "delay_minutes": 0}),
                 &s,
                 0,
@@ -218,7 +313,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            plan(
+            p(
                 &json!({"prompt": "p", "delay_minutes": 61}),
                 &s,
                 0,
@@ -230,7 +325,7 @@ mod tests {
         );
         let long = "x".repeat(MAX_PROMPT_CHARS + 1);
         assert!(
-            plan(
+            p(
                 &json!({"prompt": long, "delay_minutes": 1}),
                 &s,
                 0,
@@ -245,7 +340,7 @@ mod tests {
     fn padding_counts_toward_the_prompt_limit() {
         let padded = format!("p{}", " ".repeat(MAX_PROMPT_CHARS));
         let call = json!({"prompt": padded, "delay_minutes": 1});
-        let error = plan(&call, &settings(), 0, false, true).unwrap_err();
+        let error = p(&call, &settings(), 0, false, true).unwrap_err();
         assert!(error.contains("characters"), "{error}");
     }
 
@@ -253,20 +348,20 @@ mod tests {
     fn a_history_before_the_raw_rule_measures_the_trimmed_prompt() {
         let padded = format!("p{}", " ".repeat(MAX_PROMPT_CHARS));
         let call = json!({"prompt": padded, "delay_minutes": 1});
-        assert!(plan(&call, &settings(), 0, false, false).is_ok());
+        assert!(p(&call, &settings(), 0, false, false).is_ok());
     }
 
     #[test]
     fn padding_up_to_the_limit_is_accepted() {
         let at_limit = format!("p{}", " ".repeat(MAX_PROMPT_CHARS - 1));
         let call = json!({"prompt": at_limit, "delay_minutes": 1});
-        assert!(plan(&call, &settings(), 0, false, true).is_ok());
+        assert!(p(&call, &settings(), 0, false, true).is_ok());
     }
 
     #[test]
     fn a_blank_prompt_is_refused() {
         let call = json!({"prompt": " \n\t ", "delay_minutes": 1});
-        let error = plan(&call, &settings(), 0, false, true).unwrap_err();
+        let error = p(&call, &settings(), 0, false, true).unwrap_err();
         assert!(error.contains("prompt"), "{error}");
     }
 

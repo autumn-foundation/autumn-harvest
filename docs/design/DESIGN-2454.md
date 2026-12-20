@@ -90,11 +90,11 @@ Options for each open question. The chosen option is in bold.
 ```rust
 pub struct EpisodeSettings {
     pub max_episodes: u32,          // default 200
-    pub max_text_bytes: u32,        // default 1 000
+    pub max_text_bytes: Option<u32>, // default None since #3163, was 1 000
     pub trigger: ConsolidationTrigger,
     pub model: Option<String>,      // a harness model name
     pub facts_block: String,        // default "memory"
-    pub max_pass_episodes: u32,     // default 20
+    pub max_pass_episodes: Option<u32>, // default None since #3163, was 20
     pub max_output_tokens: Option<u32>, // default None, no cap
 }
 
