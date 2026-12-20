@@ -63,23 +63,44 @@ pub fn hygiene_base(base_ref: &str, before: &str) -> HygieneBase {
     }
 }
 
+/// The arguments of the ratchet run of `audit` against `base`. A branch
+/// base is fetched first, so the run compares against `FETCH_HEAD`.
+pub fn ratchet_args<'a>(audit: &'a str, base: &'a HygieneBase) -> Vec<&'a str> {
+    let mut args = vec!["audit", audit];
+    match base {
+        HygieneBase::Branch(_) => args.extend(["--base", "FETCH_HEAD"]),
+        HygieneBase::Before(sha) => args.extend(["--base", sha.as_str()]),
+        HygieneBase::None => {}
+    }
+    args
+}
+
+/// Runs the self-test of `audit`, then the audit against the base that
+/// `BASE_REF` and `BEFORE` give.
+fn ratchet(audit: &str) -> Result<ExitCode> {
+    xtask(&["audit", audit, "--self-test"])?;
+    let base_ref: String = env::var_or("BASE_REF", String::new())?;
+    let before: String = env::var_or("BEFORE", String::new())?;
+    let base = hygiene_base(&base_ref, &before);
+    if let HygieneBase::Branch(branch) = &base {
+        git(&["fetch", "--no-tags", "origin", branch])
+            .echo()
+            .run()?;
+    }
+    xtask(&ratchet_args(audit, &base))?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Runs the comment hygiene self-test, then the gate against the base that
 /// `BASE_REF` and `BEFORE` give.
 pub fn comment_hygiene() -> Result<ExitCode> {
-    xtask(&["audit", "comment-hygiene", "--self-test"])?;
-    let base_ref: String = env::var_or("BASE_REF", String::new())?;
-    let before: String = env::var_or("BEFORE", String::new())?;
-    match hygiene_base(&base_ref, &before) {
-        HygieneBase::Branch(branch) => {
-            git(&["fetch", "--no-tags", "origin", &branch])
-                .echo()
-                .run()?;
-            xtask(&["audit", "comment-hygiene", "--base", "FETCH_HEAD"])?;
-        }
-        HygieneBase::Before(sha) => xtask(&["audit", "comment-hygiene", "--base", &sha])?,
-        HygieneBase::None => xtask(&["audit", "comment-hygiene"])?,
-    }
-    Ok(ExitCode::SUCCESS)
+    ratchet("comment-hygiene")
+}
+
+/// Runs the parity gaps self-test, then the gate against the base that
+/// `BASE_REF` and `BEFORE` give. Each SQLite gap list only shrinks.
+pub fn parity_gaps() -> Result<ExitCode> {
+    ratchet("parity-gaps")
 }
 
 /// The checked-in workflow schema contract.
@@ -272,6 +293,24 @@ mod tests {
         assert_eq!(
             hygiene_base("", "abc123"),
             HygieneBase::Before("abc123".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_ratchet_runs_against_the_fetched_branch_or_the_commit_before() {
+        let branch = HygieneBase::Branch("trunk-dev".to_owned());
+        assert_eq!(
+            ratchet_args("parity-gaps", &branch),
+            ["audit", "parity-gaps", "--base", "FETCH_HEAD"]
+        );
+        let before = HygieneBase::Before("abc123".to_owned());
+        assert_eq!(
+            ratchet_args("comment-hygiene", &before),
+            ["audit", "comment-hygiene", "--base", "abc123"]
+        );
+        assert_eq!(
+            ratchet_args("parity-gaps", &HygieneBase::None),
+            ["audit", "parity-gaps"]
         );
     }
 
