@@ -56,6 +56,9 @@ pub enum Command {
     /// Run the comment hygiene self-test, then the gate against the base of
     /// this push or pull request.
     CommentHygiene,
+    /// Run the parity gaps self-test, then the gate against the base of this
+    /// push or pull request.
+    ParityGaps,
     /// Gate workflow payload schema changes (issue #794).
     SchemaGate,
     /// Fail when a job in `RESULTS` neither passed nor skipped.
@@ -95,6 +98,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::Smoke(smoke) => smoke::run(smoke),
         Command::Demo(demo) => demo::run(demo),
         Command::CommentHygiene => gates::comment_hygiene(),
+        Command::ParityGaps => gates::parity_gaps(),
         Command::SchemaGate => gates::schema_gate(),
         Command::JobsPassed => gates::jobs_passed(),
         Command::ExpectTests(args) => gates::expect_tests(&args),

@@ -100,6 +100,7 @@ below it.
 | `cargo xtask ci smoke openapi-client` | `xtask/src/ci/smoke.rs` | the typed client step of `ci.yml` |
 | `cargo xtask ci demo` | `xtask/src/ci/demo.rs` | the offline demo steps of `ci.yml` |
 | `cargo xtask ci comment-hygiene` | `xtask/src/ci/gates.rs` | the comment hygiene step of `ci.yml` |
+| `cargo xtask ci parity-gaps` | `xtask/src/ci/gates.rs` | the parity gaps step of `ci.yml` |
 | `cargo xtask ci schema-gate` | `xtask/src/ci/gates.rs` | the issue #794 schema gate step of `ci.yml` |
 | `cargo xtask ci jobs-passed` | `xtask/src/ci/gates.rs` | the `lint-compile` verdict step of `ci.yml` |
 | `cargo xtask ci expect-tests` | `xtask/src/ci/gates.rs` | the `tee`/`grep` doctest step of `ci.yml` |
