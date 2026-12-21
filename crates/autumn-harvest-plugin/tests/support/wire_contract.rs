@@ -1919,6 +1919,19 @@ pub fn progress_end_frame_shape(frame: &SseFrame, reason: &str) {
     assert!(is_end_reason(reason), "{reason}");
 }
 
+/// The last frame of a progress stream whose wake source closed: a dropped
+/// `LISTEN` connection on Postgres, a stopped driver on SQLite. It has no
+/// `id:`, and the client connects again.
+pub fn listen_closed_frame_shape(frame: &SseFrame) {
+    assert_eq!(frame.event.as_deref(), Some("error"), "{frame:?}");
+    assert_eq!(frame.id, None, "an error frame has no id: {frame:?}");
+    assert_eq!(
+        frame_json(frame),
+        serde_json::json!({"error": "listen_connection_closed"}),
+        "{frame:?}"
+    );
+}
+
 /// One event frame of `GET /executions/{exec_id}/events/stream`. Its `id:`
 /// is the `event_id`, its `event:` is the event type, and its data is the
 /// inner payload, never the stored envelope.

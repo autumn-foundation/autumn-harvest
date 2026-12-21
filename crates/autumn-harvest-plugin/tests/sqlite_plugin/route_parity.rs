@@ -45,8 +45,6 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /workflows/changes/stream", 2941),
     ("GET /workflows/{id}/completion-deliveries", 2941),
     ("GET /workflows/{id}/diagnose", 2941),
-    ("GET /workflows/{id}/stream", 2941),
-    ("GET /workflows/{id}/stream/durable", 2941),
     ("PATCH /tasks/{id}", 2948),
     ("POST /admin/build-routing/compat", 2948),
     ("POST /admin/build-routing/policies", 2948),

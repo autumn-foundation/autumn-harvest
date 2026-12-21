@@ -160,6 +160,9 @@ mod run_defaults_parity;
 #[path = "sqlite_plugin/activity_defaults_parity.rs"]
 mod activity_defaults_parity;
 
+#[path = "sqlite_plugin/stream_parity.rs"]
+mod stream_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

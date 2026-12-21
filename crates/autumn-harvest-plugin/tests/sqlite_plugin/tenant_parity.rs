@@ -5,8 +5,8 @@
 //! through the Harvest handle. A run that a test starts waits for a signal,
 //! so it stays `RUNNING` like a Postgres run with no worker.
 //!
-//! Two Postgres tests have no twin yet. The `Idempotency-Key` header and the
-//! durable stream route are refused on this backend by their own issues.
+//! One Postgres test has no twin yet. The `Idempotency-Key` header is
+//! refused on this backend by its own issue.
 
 // The `#[workflow]` macro reads the unused `_input` through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -425,6 +425,34 @@ async fn tenant_token_reaches_only_its_own_runs_without_an_authorizer() {
     for run in [own, other, untenanted] {
         fx.assert_replays(run).await;
     }
+}
+
+/// A tenant token reads the durable stream of its own run. The stream of a
+/// run of another tenant answers `404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn tenant_token_reads_the_durable_stream_of_its_own_run() {
+    let fx = boot(Mount::Standalone);
+    let acme = mint_for_tenant(&fx.app, "read", "acme").await;
+    let own = fx.start_run_for(&unique("acme"), Some("acme")).await;
+    let other = fx.start_run_for(&unique("globex"), Some("globex")).await;
+    // A finished run streams its stored chunks and ends, so the body is finite.
+    for run in [own, other] {
+        fx.assert_replays(run).await;
+    }
+
+    let (status, body) = send(
+        &fx.app,
+        Call::new("GET", &format!("/workflows/{own}/stream/durable")).bearer(&acme),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let (status, body) = send(
+        &fx.app,
+        Call::new("GET", &format!("/workflows/{other}/stream/durable")).bearer(&acme),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
 }
 
 /// A tenant token is refused, with an audit row, off the tenant-scoped
