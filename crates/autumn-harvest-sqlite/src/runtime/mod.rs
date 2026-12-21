@@ -14,6 +14,7 @@ mod cancel_seal;
 mod checks;
 mod codec_rotation;
 mod commands;
+mod completion;
 mod cycle;
 mod dags;
 mod dead_letters;

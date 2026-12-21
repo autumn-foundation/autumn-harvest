@@ -138,6 +138,21 @@ impl HarvestPlugin {
         self
     }
 
+    /// Add completion triggers in code.
+    ///
+    /// It calls `HarvestBuilder::completion_triggers`, so it works on both
+    /// backends. Each start syncs them as static rows: Postgres into each
+    /// shard, SQLite into each Harvest file. A trigger with an unknown
+    /// workflow fails the build on both backends.
+    #[must_use]
+    pub fn completion_triggers(
+        mut self,
+        triggers: Vec<autumn_harvest::completion_trigger::CompletionTrigger>,
+    ) -> Self {
+        self.builder = self.builder.completion_triggers(triggers);
+        self
+    }
+
     /// Turn on the opt-in write ledger of agent writes (issue #3073).
     ///
     /// It calls `HarvestBuilder::write_ledger`, so it works on both

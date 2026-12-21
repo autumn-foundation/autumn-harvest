@@ -1141,6 +1141,7 @@ async fn start(
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
+        completion_triggers: Vec::new(),
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let occupancy = files.occupancy();

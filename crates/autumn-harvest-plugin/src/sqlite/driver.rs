@@ -226,6 +226,9 @@ pub struct Registry {
     /// `HarvestPlugin::with_metrics_scrape`, or else one that drops every
     /// sample. Each driver records its runs, schedules and retention in it.
     pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    /// The completion triggers in code. Each open syncs them into its file
+    /// as static rows, as the Postgres runner syncs each shard.
+    pub completion_triggers: Vec<autumn_harvest::completion_trigger::CompletionTrigger>,
 }
 
 impl Registry {
@@ -260,6 +263,7 @@ impl Registry {
             payload_ref_scope: None,
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+            completion_triggers: Vec::new(),
         }
     }
 }
@@ -1083,6 +1087,9 @@ impl Driver {
         runtime.set_payload_offloader(registry.payload_offloader.clone());
         runtime.set_payload_ref_scope(registry.payload_ref_scope.clone());
         runtime.set_codec_rotation_batch_size(registry.codec_rotation_batch_size);
+        runtime
+            .sync_completion_triggers(&registry.completion_triggers)
+            .map_err(|error| format!("cannot sync the completion triggers: {error}"))?;
         Ok(runtime)
     }
 
@@ -2160,6 +2167,54 @@ mod tests {
             autumn_harvest_sqlite::RunCeilings::default(),
             "the default sets no ceiling"
         );
+    }
+
+    /// The open stores each code trigger as a static row. A later open
+    /// with no trigger in code drops the row.
+    #[test]
+    fn the_open_syncs_the_completion_triggers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let trigger = autumn_harvest::completion_trigger::CompletionTrigger::new("a", "b");
+        let registry = Registry {
+            completion_triggers: vec![trigger.clone()],
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let rows = runtime.completion_triggers().expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, trigger.id);
+        assert!(rows[0].is_static);
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert!(runtime.completion_triggers().expect("list").is_empty());
+    }
+
+    /// Mirrors `test_runner_startup_fails_on_sync_failure`: a failed sync
+    /// fails the open.
+    #[test]
+    fn a_failed_trigger_sync_fails_the_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        drop(Driver::open(&path, &Registry::empty()).expect("open"));
+        rusqlite::Connection::open(&path)
+            .expect("raw")
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON harvest_completion_triggers \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install the refusal");
+        let registry = Registry {
+            completion_triggers: vec![autumn_harvest::completion_trigger::CompletionTrigger::new(
+                "a", "b",
+            )],
+            ..Registry::empty()
+        };
+        let error = Driver::open(&path, &registry)
+            .err()
+            .expect("the open fails");
+        assert!(error.contains("completion triggers"), "{error}");
+        assert!(error.contains("refused"), "{error}");
     }
 
     /// A store that lists, with blobs of a fixed age.
