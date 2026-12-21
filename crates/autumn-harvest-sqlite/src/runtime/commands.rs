@@ -385,6 +385,9 @@ fn check_external_alone(commands: &[WorkflowCommand]) -> SqliteResult<()> {
 /// True for a command that the solo rule ignores. Each one records a fact,
 /// arms a timer or tears down a loser, and parks nothing. Postgres ignores
 /// the same commands.
+///
+/// `WorkflowCommand::is_batch_bookkeeping` in the core crate holds the same
+/// set. It is crate-private, so this copy stays. Change both together.
 const fn is_batch_bookkeeping(cmd: &WorkflowCommand) -> bool {
     matches!(
         cmd,
