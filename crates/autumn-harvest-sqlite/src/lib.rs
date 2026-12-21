@@ -1016,6 +1016,7 @@ pub mod audit_export;
 mod auth;
 mod batch;
 mod calendar;
+pub mod change_notes;
 mod codec;
 pub mod codec_rotation;
 mod composition;
@@ -1107,6 +1108,7 @@ pub use crate::history_export::{
 };
 pub use crate::history_page::{
     DEFAULT_HISTORY_PAGE, HistoryFilter, HistoryPage, MAX_HISTORY_PAGE, PagedEvent,
+    StreamedEventRow,
 };
 pub use crate::llm_ledger::LlmLedgerRow;
 pub use crate::lock::FileWriterLock;

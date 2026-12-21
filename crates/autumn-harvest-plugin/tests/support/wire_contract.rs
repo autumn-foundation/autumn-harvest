@@ -1984,6 +1984,26 @@ pub fn stream_end_frame_shape(frame: &SseFrame, exec: &str) -> String {
     reason
 }
 
+/// The `400` body of `GET /executions/{exec_id}/events/stream` for a
+/// `Last-Event-ID` that is not an `event_id`: not a number, out of the
+/// `i32` range or negative.
+pub fn invalid_last_event_id_body_shape(body: &Value) {
+    has_exactly(body, &["error", "message"]);
+    assert_eq!(body["error"], "invalid_last_event_id", "{body}");
+    assert!(body["message"].is_string(), "{body}");
+}
+
+/// The `409` body of `GET /executions/{exec_id}/events/stream` for a client
+/// more than the buffer depth behind. Returns `drop_after_event_id`, the
+/// last row that the backfill read.
+pub fn slow_consumer_body_shape(body: &Value) -> i64 {
+    has_exactly(body, &["error", "drop_after_event_id"]);
+    assert_eq!(body["error"], "slow_consumer", "{body}");
+    body["drop_after_event_id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("an event_id: {body}"))
+}
+
 /// A `changed` frame of `GET /workflows/changes/stream`. It has no `id:`,
 /// names no run and holds only the count of notifications.
 pub fn changed_frame_shape(frame: &SseFrame) -> u64 {

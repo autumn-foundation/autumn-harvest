@@ -27,7 +27,7 @@ use super::driver::{
     Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
     RoutedUpdate, SignalWithStartParams, Started, StopAck, UpdateWithStartParams,
 };
-use super::stream_hub::{DurableSubscription, ProgressSubscription, StreamHub};
+use super::stream_hub::{DurableSubscription, EventSubscription, ProgressSubscription, StreamHub};
 
 /// Why a [`HarvestSqlite`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -219,6 +219,17 @@ impl HarvestSqlite {
     #[must_use]
     pub fn subscribe_durable(&self, exec: ExecutionId) -> DurableSubscription {
         self.inner.hub.subscribe_durable(exec)
+    }
+
+    /// Follow the event wakes of `exec` in this process.
+    ///
+    /// A wake comes after a committed write appended events to the run, or
+    /// changed its triage tags or search attributes. Read the events again
+    /// when it comes. Wakes that come before a wait merge into one. The
+    /// Postgres equivalent is `LISTEN` on the events channel.
+    #[must_use]
+    pub fn subscribe_events(&self, exec: ExecutionId) -> EventSubscription {
+        self.inner.hub.subscribe_events(exec)
     }
 
     /// A copy that keeps its tenant database open while it lives.

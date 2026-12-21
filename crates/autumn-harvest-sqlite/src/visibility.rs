@@ -1078,6 +1078,40 @@ impl SqliteReader {
         crate::workflow_log::load(&self.conn, exec, filter)
     }
 
+    /// Up to `limit` stored events of `exec` after the event
+    /// `after_event_id`, oldest first. `None` reads from the first event.
+    ///
+    /// The execution event stream reads its backfill and its live rows with
+    /// it. The rows keep their codec envelopes. The caller checks that the
+    /// run exists, so an unknown run reads as an empty page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails,
+    /// [`SqliteError::Json`] for a stored event that does not parse, and
+    /// [`SqliteError::Corrupt`] for a stored event with no `type`.
+    pub fn events_after(
+        &self,
+        exec: ExecutionId,
+        after_event_id: Option<i64>,
+        limit: u32,
+    ) -> SqliteResult<Vec<crate::history_page::StreamedEventRow>> {
+        crate::history_page::events_after(&self.conn, exec, after_event_id, limit)
+    }
+
+    /// Whether `exec` has the event `event_id`.
+    ///
+    /// The execution event stream resumes after a `Last-Event-ID` that names
+    /// a stored event. It reads a cursor that names none from the start, as
+    /// on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn has_event(&self, exec: ExecutionId, event_id: i64) -> SqliteResult<bool> {
+        crate::history_page::has_event(&self.conn, exec, event_id)
+    }
+
     /// Up to `limit` durable stream chunks of `exec` above `after`, in
     /// offset order. `None` reads from the first chunk.
     ///

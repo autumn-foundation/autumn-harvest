@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::driver::{Command, Driver, Registry, Retention};
 use super::super::handle::{Catalog, HarvestSqlite};
 use super::*;
+use autumn_harvest_sqlite::change_notes::{ChangeKind, ChangeNote};
 
 /// The longest wait for a chunk or a wake that must come.
 const COMES: Duration = Duration::from_secs(10);
@@ -30,6 +31,18 @@ async fn gated(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
     ctx.publish_progress(json!("live"))
         .map_err(|error| error.to_string())?;
     ctx.publish_durable_progress(json!("stored"))
+        .map_err(|error| error.to_string())?;
+    ctx.wait_for_signal("end")
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+/// Waits for `go`, then for `end`. It publishes nothing.
+#[workflow]
+async fn quiet(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go")
+        .await
         .map_err(|error| error.to_string())?;
     ctx.wait_for_signal("end")
         .await
@@ -256,6 +269,44 @@ async fn durable_wakes_merge() {
     assert_eq!(woken_within(&mut other, NOTHING).await, None);
 }
 
+/// One appended event of `exec`.
+fn events_note(exec: ExecutionId) -> ChangeNote {
+    ChangeNote::new(exec, ChangeKind::Events, 1)
+}
+
+/// A change note wakes the event readers of its run only. Notes that come
+/// before the reader looks merge into one wake.
+#[tokio::test]
+async fn a_change_note_wakes_the_event_readers_of_its_run() {
+    let (hub, _sink) = hub();
+    let exec = ExecutionId::new();
+    let other = ExecutionId::new();
+    let mut sub = hub.subscribe_events(exec);
+    let mut other_sub = hub.subscribe_events(other);
+    let mut durable = hub.subscribe_durable(exec);
+
+    hub.changed(&[events_note(exec), events_note(exec)]);
+    assert_eq!(woken_within(&mut sub, COMES).await, Some(true));
+    assert_eq!(
+        woken_within(&mut sub, NOTHING).await,
+        None,
+        "the wakes merge"
+    );
+    assert_eq!(woken_within(&mut other_sub, NOTHING).await, None);
+    assert_eq!(
+        woken_within(&mut durable, NOTHING).await,
+        None,
+        "an event note is no durable wake"
+    );
+
+    drop((sub, other_sub));
+    assert_eq!(
+        hub.event_channels(),
+        0,
+        "the last reader removes its channel"
+    );
+}
+
 /// The drop of the runtime sink closes the hub. Each reader sees the end,
 /// and a later reader sees it at once.
 #[tokio::test]
@@ -447,6 +498,51 @@ async fn a_driver_sends_the_progress_of_its_runs_to_its_hub() {
         Some(ProgressRecv::Closed)
     );
     assert_eq!(woken_within(&mut durable, COMES).await, Some(false));
+}
+
+/// The driver drains the change notes of its runtime after each command
+/// and each pass. A signal appends an event, so it wakes the event readers
+/// of its run.
+#[tokio::test]
+async fn a_driver_sends_the_change_notes_of_its_runs_to_its_hub() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let registry = Registry {
+        workflows: vec![quiet_info()],
+        ..Registry::empty()
+    };
+    let path = dir.path().join("notes.harvest.db");
+    let runtime = Driver::open(&path, &registry).expect("open");
+    let retention = Arc::new(Retention::new(&registry.retention));
+    let driver = Driver::start(runtime, Duration::from_millis(20), Arc::clone(&retention));
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");
+    let harvest = HarvestSqlite::new(
+        driver.sender.clone(),
+        reader,
+        path,
+        Arc::new(Catalog::of(&registry)),
+        retention,
+        Arc::clone(&driver.hub),
+    );
+    let exec = harvest
+        .start("quiet", json!(0), StartOptions::new())
+        .await
+        .expect("start")
+        .exec_id;
+    let mut events = harvest.subscribe_events(exec);
+    let mut durable = harvest.subscribe_durable(exec);
+    harvest
+        .signal(exec, "go", Value::Null, None)
+        .await
+        .expect("signal");
+    assert_eq!(woken_within(&mut events, COMES).await, Some(true));
+    assert_eq!(
+        woken_within(&mut durable, NOTHING).await,
+        None,
+        "an appended event is no durable wake"
+    );
+
+    driver.shutdown().await;
+    assert_eq!(woken_within(&mut events, COMES).await, Some(false));
 }
 
 /// A tenant driver gives the progress of its runs to its own hub.

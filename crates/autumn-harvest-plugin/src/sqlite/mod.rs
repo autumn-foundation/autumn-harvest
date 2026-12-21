@@ -104,7 +104,8 @@ pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
 pub(crate) use run_tenants::RunTenants;
 pub use slots::{SLOT_FLEET_NAME, SlotCell, StartFiles};
 pub use stream_hub::{
-    DurableSubscription, PROGRESS_HUB_CAPACITY, ProgressRecv, ProgressSubscription,
+    DurableSubscription, EventSubscription, PROGRESS_HUB_CAPACITY, ProgressRecv,
+    ProgressSubscription,
 };
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 

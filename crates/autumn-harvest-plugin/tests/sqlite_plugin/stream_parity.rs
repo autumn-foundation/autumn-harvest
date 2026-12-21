@@ -1,9 +1,9 @@
-//! `GET /workflows/{id}/stream` and `GET /workflows/{id}/stream/durable` on
-//! the SQLite plugin.
+//! `GET /workflows/{id}/stream`, `GET /workflows/{id}/stream/durable` and
+//! `GET /executions/{exec_id}/events/stream` on the SQLite plugin.
 //!
-//! Each test mirrors a test of `progress_stream_integration.rs` or
-//! `sse_stream_tests.rs`. Both suites call the frame checks of
-//! `support/wire_contract.rs`.
+//! Each test mirrors a test of `progress_stream_integration.rs`,
+//! `sse_stream_tests.rs` or `read_path_decode_integration.rs`. Both suites
+//! call the frame checks of `support/wire_contract.rs`.
 //!
 //! The Postgres suite starts a run before its worker. The SQLite driver
 //! runs a run at its start. So a run here waits for the `go` signal first
@@ -117,6 +117,37 @@ async fn held_wf(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> 
     Ok(json!("released"))
 }
 
+/// Completes with its input.
+#[workflow]
+async fn echo_wf(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Records `n` side effects in one cycle, then completes.
+#[workflow]
+async fn effects_wf(ctx: &WorkflowContext, n: u32) -> Result<u32, String> {
+    for i in 0..n {
+        ctx.side_effect(&format!("effect-{i}"), || i)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(n)
+}
+
+/// Set once the run of [`redriven_wf`] may wait instead of failing. Only
+/// one test starts it.
+static REDRIVE_HEALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Fails until [`REDRIVE_HEALED`] is set. A redriven run then waits for
+/// `go` and completes.
+#[workflow]
+async fn redriven_wf(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    if !REDRIVE_HEALED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("connection refused".to_owned());
+    }
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(json!("redriven"))
+}
+
 const PREFIX: &str = "/harvest";
 
 /// One app on its own Harvest file.
@@ -135,6 +166,12 @@ fn config(dir: &Path) -> autumn_web::config::AutumnConfig {
 
 /// Boot an app with the stream workflows under `profile`.
 fn boot(profile: &str) -> Fixture {
+    boot_with(profile, false)
+}
+
+/// Boot an app with the stream workflows under `profile`. `decode` turns
+/// read-path payload decoding on.
+fn boot_with(profile: &str, decode: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let plugin = HarvestPlugin::new()
         .workflows(workflows![
@@ -143,10 +180,18 @@ fn boot(profile: &str) -> Fixture {
             progress_activity_wf,
             durable_stream_wf,
             durable_burst_wf,
-            held_wf
+            held_wf,
+            echo_wf,
+            effects_wf,
+            redriven_wf
         ])
         .activities(activities![speak])
         .api(PREFIX);
+    let plugin = if decode {
+        plugin.decode_payloads_on_read()
+    } else {
+        plugin
+    };
     let client = TestApp::new()
         .config(config(dir.path()))
         .profile(profile)
@@ -167,8 +212,12 @@ fn boot(profile: &str) -> Fixture {
 
 impl Fixture {
     async fn start(&self, workflow: &str) -> ExecutionId {
+        self.start_with(workflow, json!({"ok": true})).await
+    }
+
+    async fn start_with(&self, workflow: &str, input: Value) -> ExecutionId {
         self.handle
-            .start(workflow, json!({"ok": true}), StartOptions::new())
+            .start(workflow, input, StartOptions::new())
             .await
             .expect("start")
             .exec_id
@@ -229,6 +278,42 @@ impl Fixture {
             .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .expect("stream request")
+    }
+
+    async fn events(
+        &self,
+        exec: ExecutionId,
+        last_event_id: Option<&str>,
+    ) -> axum::response::Response {
+        self.get(&format!("/executions/{exec}/events/stream"), last_event_id)
+            .await
+    }
+
+    /// The audit rows of `operation` for `exec`, oldest first.
+    async fn audit_rows(&self, operation: &str, exec: ExecutionId) -> Vec<Value> {
+        let resp = self
+            .get(&format!("/admin/audit?operation={operation}"), None)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut rows: Vec<Value> = rows
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row["target_id"] == exec.to_string())
+            .collect();
+        rows.reverse();
+        rows
+    }
+
+    /// The `event_id` of the last stored event of `exec`.
+    async fn last_event_id(&self, exec: ExecutionId) -> i32 {
+        let events = self.handle.history(exec).await.expect("history");
+        i32::try_from(events.len()).unwrap() - 1
     }
 
     async fn progress(&self, exec: ExecutionId) -> axum::response::Response {
@@ -717,4 +802,436 @@ async fn durable_stream_rejects_a_bad_offset_and_an_unknown_execution() {
     fx.go(exec).await;
     fx.wait_for_state(exec, "COMPLETED").await;
     fx.assert_replays(exec, durable_stream_wf_info()).await;
+}
+
+// ── `GET /executions/{exec_id}/events/stream` ─────────────────────────────────
+
+/// Read event stream frames until `stream-end`, `stream-error` or `error`,
+/// the end of the body, or `deadline`.
+async fn read_events(resp: axum::response::Response, deadline: Duration) -> Vec<SseFrame> {
+    let mut stream = resp.into_body().into_data_stream();
+    let mut buf = String::new();
+    let mut frames = Vec::new();
+    let sleep = tokio::time::sleep(deadline);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return frames,
+            chunk = stream.next() => match chunk {
+                Some(Ok(bytes)) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(idx) = buf.find("\n\n") {
+                        let raw: String = buf[..idx].to_string();
+                        buf.drain(..idx + 2);
+                        let Some(frame) = wire_contract::parse_sse_frame(&raw) else {
+                            continue;
+                        };
+                        let last = matches!(
+                            frame.event.as_deref(),
+                            Some("stream-end" | "stream-error" | "error")
+                        );
+                        frames.push(frame);
+                        if last {
+                            return frames;
+                        }
+                    }
+                }
+                Some(Err(_)) | None => return frames,
+            }
+        }
+    }
+}
+
+/// The `(event_id, type)` of each event frame, after its shape check.
+fn event_frames(frames: &[SseFrame]) -> Vec<(i32, String)> {
+    frames
+        .iter()
+        .filter(|f| !matches!(f.event.as_deref(), Some("stream-end" | "stream-error")))
+        .map(wire_contract::event_frame_shape)
+        .collect()
+}
+
+/// The JSON body of a refused stream request.
+async fn json_body(resp: axum::response::Response) -> Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).expect("a JSON body")
+}
+
+/// A payload of the app that has the shape of a codec envelope. The
+/// identity codec stores it in an identity envelope.
+fn lookalike() -> Value {
+    json!({
+        "_harvest_codec_envelope": 1,
+        "codec_id": "plain-vendor",
+        "data": "cGxhaW4=",
+    })
+}
+
+/// The twin of `sse_stream_emits_decoded_frames_and_writes_decode_audit_at_open`.
+/// The frames carry the decoded payload, and the open writes one decode
+/// audit row, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_emits_decoded_frames_and_writes_decode_audit_at_open() {
+    let fx = boot_with("dev", true);
+    let exec = fx.start_with("echo_wf", lookalike()).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+
+    let resp = fx.events(exec, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let frames = read_events(resp, Duration::from_secs(10)).await;
+    let (last, events) = frames.split_last().expect("frames");
+    assert!(!events.is_empty(), "{frames:#?}");
+    for frame in events {
+        wire_contract::event_frame_shape(frame);
+    }
+    wire_contract::stream_end_frame_shape(last, &exec.to_string());
+    let started = events
+        .iter()
+        .find(|f| f.event.as_deref() == Some("WorkflowStarted"))
+        .expect("the start frame");
+    let data: Value = serde_json::from_str(&started.data).unwrap();
+    assert_eq!(data["input"], lookalike(), "a decoded frame: {data}");
+
+    let rows = fx.audit_rows("payload.decode_read", exec).await;
+    assert_eq!(rows.len(), 1, "one decode row at open: {rows:?}");
+    assert_eq!(
+        rows[0]["route_or_command"],
+        "GET /executions/{exec_id}/events/stream"
+    );
+    fx.assert_replays(exec, echo_wf_info()).await;
+}
+
+/// Without the decode flag the frames carry the stored envelope, and the
+/// open writes no decode row.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_sends_the_stored_envelopes_without_the_decode_flag() {
+    let fx = boot("dev");
+    let exec = fx.start_with("echo_wf", lookalike()).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+
+    let frames = read_events(fx.events(exec, None).await, Duration::from_secs(10)).await;
+    let started = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("WorkflowStarted"))
+        .expect("the start frame");
+    let data: Value = serde_json::from_str(&started.data).unwrap();
+    assert_eq!(
+        data["input"]["_harvest_codec_envelope"]["codec_id"], "identity",
+        "the stored envelope: {data}"
+    );
+    assert_eq!(
+        fx.audit_rows("payload.decode_read", exec).await,
+        Vec::<Value>::new()
+    );
+    fx.assert_replays(exec, echo_wf_info()).await;
+}
+
+/// The twin of `sse_stream_end_block_carries_id_execution_id_and_state`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_end_block_carries_id_execution_id_and_state() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    let last_event_id = fx.last_event_id(exec).await;
+
+    let frames = read_events(fx.events(exec, None).await, Duration::from_secs(10)).await;
+    let ids: Vec<i32> = event_frames(&frames).iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, (0..=last_event_id).collect::<Vec<_>>(), "{frames:#?}");
+    let end = frames.last().expect("frames");
+    assert_eq!(end.id.as_deref(), Some(last_event_id.to_string().as_str()));
+    assert_eq!(
+        wire_contract::stream_end_frame_shape(end, &exec.to_string()),
+        "completed"
+    );
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// The twin of `sse_stream_end_uses_last_event_id_header_when_backfill_is_empty`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_end_uses_last_event_id_header_when_backfill_is_empty() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    let last_event_id = fx.last_event_id(exec).await;
+
+    let resp = fx.events(exec, Some(&last_event_id.to_string())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let frames = read_events(resp, Duration::from_secs(10)).await;
+    assert_eq!(events(&frames), vec!["stream-end"], "{frames:#?}");
+    assert_eq!(
+        frames[0].id.as_deref(),
+        Some(last_event_id.to_string().as_str()),
+        "an empty backfill echoes the client cursor"
+    );
+    wire_contract::stream_end_frame_shape(&frames[0], &exec.to_string());
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// The twin of `sse_stream_rejects_a_non_numeric_last_event_id` and of
+/// `sse_stream_rejects_a_negative_last_event_id`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_rejects_a_non_numeric_or_negative_last_event_id() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    for cursor in ["not-a-number", "-1", "-2147483648", "2147483648"] {
+        let resp = fx.events(exec, Some(cursor)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{cursor}");
+        wire_contract::invalid_last_event_id_body_shape(&json_body(resp).await);
+    }
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// The twin of `sse_stream_resume_after_migration_uses_the_translated_event_id_cursor`,
+/// as a plain resume: one file holds a run, so no shard move happens. A
+/// resumed stream sends each event after the cursor once, then follows
+/// the live run on the hub.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_resumes_after_the_last_event_id_and_follows_the_live_run() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    fx.wait_for_state(exec, "RUNNING").await;
+    let parked = fx.last_event_id(exec).await;
+    assert!(parked >= 1, "the run parked after a few events");
+
+    let resp = fx.events(exec, Some("0")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reader = tokio::spawn(read_events(resp, LIVE_DEADLINE));
+    // Let the backfill go out and the producer wait on the hub.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    fx.go(exec).await;
+    let frames = reader.await.expect("reader");
+    // The default keepalive is 15 s, so the tick reads after 30 s.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the hub wake delivers the live events, not the tick"
+    );
+    let last_event_id = fx.last_event_id(exec).await;
+    let ids: Vec<i32> = event_frames(&frames).iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, (1..=last_event_id).collect::<Vec<_>>(), "{frames:#?}");
+    let end = frames.last().expect("frames");
+    assert_eq!(
+        wire_contract::stream_end_frame_shape(end, &exec.to_string()),
+        "completed"
+    );
+    assert_eq!(end.id.as_deref(), Some(last_event_id.to_string().as_str()));
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// A cursor that names no stored event reads from the first event, as the
+/// Postgres cursor that names no row does.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_reads_from_the_start_for_a_cursor_past_the_history() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    let last_event_id = fx.last_event_id(exec).await;
+
+    let frames = read_events(fx.events(exec, Some("1000")).await, Duration::from_secs(10)).await;
+    let ids: Vec<i32> = event_frames(&frames).iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, (0..=last_event_id).collect::<Vec<_>>(), "{frames:#?}");
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// A backfill over the buffer depth of 1024 answers `409`. The body names
+/// the row one past the depth.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backfill_over_the_buffer_depth_answers_409() {
+    let fx = boot("dev");
+    let exec = fx.start_with("effects_wf", json!(1100)).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+
+    let resp = fx.events(exec, None).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        wire_contract::slow_consumer_body_shape(&json_body(resp).await),
+        1024
+    );
+    // A cursor within the depth reads the tail.
+    let resp = fx.events(exec, Some("1000")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let frames = read_events(resp, Duration::from_secs(10)).await;
+    wire_contract::stream_end_frame_shape(frames.last().unwrap(), &exec.to_string());
+    fx.assert_replays(exec, effects_wf_info()).await;
+}
+
+/// A terminate writes `WorkflowCancelled`, but the stream ends with the
+/// state of the run row: `TERMINATED`, not `CANCELLED`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminated_run_ends_the_stream_with_state_terminated() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    fx.wait_for_state(exec, "RUNNING").await;
+    let resp = fx.events(exec, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reader = tokio::spawn(read_events(resp, LIVE_DEADLINE));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    fx.handle
+        .terminate(exec, "operator")
+        .await
+        .expect("terminate");
+    let frames = reader.await.expect("reader");
+    let end = frames.last().expect("frames");
+    assert_eq!(
+        wire_contract::stream_end_frame_shape(end, &exec.to_string()),
+        "terminated",
+        "{frames:#?}"
+    );
+
+    // A stream that opens on the terminated run ends the same way.
+    let frames = read_events(fx.events(exec, None).await, Duration::from_secs(10)).await;
+    assert_eq!(
+        wire_contract::stream_end_frame_shape(frames.last().unwrap(), &exec.to_string()),
+        "terminated"
+    );
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// A redrive appends `WorkflowRedriven` after `WorkflowFailed`. The backfill
+/// then holds a terminal event, but the run is live again, so the stream
+/// stays open until the run ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_redriven_clears_a_terminal_in_the_backfill() {
+    let fx = boot("dev");
+    let exec = fx.start("redriven_wf").await;
+    fx.wait_for_state(exec, "FAILED").await;
+    let conn = rusqlite::Connection::open(fx.dir.path().join("app.harvest.db")).unwrap();
+    conn.execute(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, quota_key) \
+         VALUES (?1, ?2, 'default', 'WORKFLOW', ?3, NULL, '{}', 'connection refused', 1, ?4, \
+                 NULL, NULL, 'redriven_wf', NULL)",
+        rusqlite::params![
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            exec.to_string(),
+            jiff::Timestamp::now().as_microsecond(),
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    REDRIVE_HEALED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let redrive = fx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{PREFIX}/dlq/redrive"))
+                .header("host", super::token_contract::HOST)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "error_contains": "connection" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("redrive");
+    assert_eq!(redrive.status(), StatusCode::OK);
+    assert_eq!(json_body(redrive).await["redriven"], 1);
+    fx.wait_for_state(exec, "RUNNING").await;
+
+    let resp = fx.events(exec, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reader = tokio::spawn(read_events(resp, LIVE_DEADLINE));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !reader.is_finished(),
+        "a redriven run keeps its stream open"
+    );
+    fx.go(exec).await;
+    let frames = reader.await.expect("reader");
+    let types: Vec<String> = event_frames(&frames).into_iter().map(|(_, t)| t).collect();
+    assert!(
+        types.iter().any(|t| t == "WorkflowFailed")
+            && types.iter().any(|t| t == "WorkflowRedriven"),
+        "{types:?}"
+    );
+    assert_eq!(
+        wire_contract::stream_end_frame_shape(frames.last().unwrap(), &exec.to_string()),
+        "completed"
+    );
+    fx.assert_replays(exec, redriven_wf_info()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_unknown_execution_returns_404() {
+    let fx = boot("dev");
+    let resp = fx.events(ExecutionId::new(), None).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = fx.get("/executions/not-a-uuid/events/stream", None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// The SQLite form of `sse_stream_returns_service_unavailable_when_not_configured`.
+/// The in-process hub stands in for `LISTEN`, so the stream of a live run
+/// needs no notification URL and never answers `503`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_serves_a_live_run_with_no_notification_url() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    let resp = fx.events(exec, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// The stream is admin-gated, as on Postgres. Outside `dev`, a request
+/// with no session is `401`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_is_admin_gated() {
+    let fx = boot("prod");
+    let exec = fx.start("held_wf").await;
+    let resp = fx.events(exec, None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    fx.assert_replays(exec, held_wf_info()).await;
+}
+
+/// The open and the close of a stream each write one audit row, as on
+/// Postgres. The close row comes when the producer ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_stream_audits_its_open_and_its_close() {
+    let fx = boot("dev");
+    let exec = fx.start("held_wf").await;
+    fx.go(exec).await;
+    fx.wait_for_state(exec, "COMPLETED").await;
+    let frames = read_events(fx.events(exec, None).await, Duration::from_secs(10)).await;
+    wire_contract::stream_end_frame_shape(frames.last().unwrap(), &exec.to_string());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let open = fx.audit_rows("execution.stream.open", exec).await;
+        let close = fx.audit_rows("execution.stream.close", exec).await;
+        if open.len() == 1 && close.len() == 1 {
+            for row in [&open[0], &close[0]] {
+                assert_eq!(
+                    row["route_or_command"],
+                    "GET /executions/{exec_id}/events/stream"
+                );
+                assert_eq!(row["status"], "succeeded");
+                assert_eq!(row["shard_id"], 0);
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "open {open:?}, close {close:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        fx.audit_rows("payload.decode_read", exec).await,
+        Vec::<Value>::new()
+    );
+    fx.assert_replays(exec, held_wf_info()).await;
 }

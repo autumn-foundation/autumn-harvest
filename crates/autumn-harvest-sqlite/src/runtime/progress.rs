@@ -79,3 +79,44 @@ impl SqliteRuntime {
         }
     }
 }
+
+impl SqliteRuntime {
+    /// Record the run changes of this connection, or stop to record them.
+    ///
+    /// Each append records the run of its events. A triage change and a
+    /// search attribute upsert record the run too. Drain the notes with
+    /// [`take_change_notes`](Self::take_change_notes) after each command
+    /// and each pass. The default records nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
+    /// `SQLite` refuses a statement.
+    pub fn record_change_notes(&mut self, on: bool) -> crate::SqliteResult<()> {
+        self.change_notes = if on {
+            crate::change_notes::install(&self.conn)?;
+            crate::change_notes::Recording::On
+        } else {
+            crate::change_notes::uninstall(&self.conn)?;
+            crate::change_notes::Recording::Off
+        };
+        Ok(())
+    }
+
+    /// Take the run changes that committed since the last call.
+    ///
+    /// A rolled-back write leaves no note. A run that changed many times
+    /// gives one note with the count. Without
+    /// [`record_change_notes`](Self::record_change_notes) the list is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+    /// read or the delete fails.
+    pub fn take_change_notes(&self) -> crate::SqliteResult<Vec<crate::change_notes::ChangeNote>> {
+        if self.change_notes == crate::change_notes::Recording::Off {
+            return Ok(Vec::new());
+        }
+        crate::change_notes::drain(&self.conn)
+    }
+}

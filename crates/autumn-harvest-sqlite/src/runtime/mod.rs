@@ -263,6 +263,9 @@ pub struct SqliteRuntime {
     /// Where the live progress chunks go. `None` drops them. See
     /// [`set_progress_sink`](Self::set_progress_sink).
     progress_sink: Option<std::sync::Arc<dyn ProgressSink>>,
+    /// Whether the connection records the run changes. See
+    /// [`record_change_notes`](Self::record_change_notes).
+    change_notes: crate::change_notes::Recording,
 }
 
 impl Drop for SqliteRuntime {

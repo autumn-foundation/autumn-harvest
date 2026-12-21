@@ -156,6 +156,36 @@ pub fn history_page(
     })
 }
 
+/// One stored event of the execution event stream.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct StreamedEventRow {
+    /// The 0-based `seq` of the event. The stream sends it as the
+    /// `event_id`, as on Postgres.
+    pub event_id: i64,
+    /// The event type, such as `"WorkflowCompleted"`.
+    pub event_type: String,
+    /// The stored event, with its codec envelopes.
+    pub event_json: serde_json::Value,
+}
+
+/// See [`SqliteReader::events_after`](crate::SqliteReader::events_after).
+#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
+pub fn events_after(
+    _conn: &Connection,
+    _exec_id: ExecutionId,
+    _after_event_id: Option<i64>,
+    _limit: u32,
+) -> SqliteResult<Vec<StreamedEventRow>> {
+    Ok(Vec::new())
+}
+
+/// See [`SqliteReader::has_event`](crate::SqliteReader::has_event).
+#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
+pub fn has_event(_conn: &Connection, _exec_id: ExecutionId, _event_id: i64) -> SqliteResult<bool> {
+    Ok(false)
+}
+
 /// The page query. A file without `recorded_at` reads it as NULL. A reader
 /// cannot add the column, so it asks the file.
 fn history_page_query(recorded_at: bool) -> String {

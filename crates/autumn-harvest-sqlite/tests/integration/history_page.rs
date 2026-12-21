@@ -46,9 +46,24 @@ async fn retries_later(_ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
     Err("broken".to_string())
 }
 
+/// Records `n` side effects in one cycle, then completes.
+#[workflow]
+async fn many_effects(ctx: &WorkflowContext, n: u32) -> Result<u32, String> {
+    for i in 0..n {
+        ctx.side_effect(&format!("effect-{i}"), || i)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(n)
+}
+
 fn runtime(db: &Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(db).unwrap();
-    for info in [two_signals_info(), hops_info(), retries_later_info()] {
+    for info in [
+        two_signals_info(),
+        hops_info(),
+        retries_later_info(),
+        many_effects_info(),
+    ] {
         rt.register_workflow(&info);
     }
     rt
@@ -244,4 +259,75 @@ async fn a_reader_pages_a_file_without_the_append_time() {
     let page = reader.history_page(exec, &HistoryFilter::new()).unwrap();
     assert_eq!(page.events.len(), 4);
     assert!(page.events.iter().all(|event| event.recorded_at.is_none()));
+}
+
+/// The execution event stream reads the events after a cursor with their
+/// `seq` as the `event_id`, their type and their stored JSON.
+#[tokio::test]
+async fn the_stream_read_returns_the_events_after_a_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("h.db");
+    let mut rt = runtime(&db);
+    let exec = completed_run(&mut rt).await;
+    let reader = SqliteReader::open(&db).unwrap();
+    let full = reader.load_history(exec).unwrap();
+
+    let all = reader.events_after(exec, None, 100).unwrap();
+    assert_eq!(all.len(), full.len());
+    for (n, (row, event)) in all.iter().zip(&full).enumerate() {
+        assert_eq!(row.event_id, i64::try_from(n).unwrap());
+        assert_eq!(row.event_type, event.type_name());
+        assert_eq!(row.event_json, serde_json::to_value(event).unwrap());
+    }
+
+    let tail = reader.events_after(exec, Some(1), 100).unwrap();
+    assert_eq!(
+        tail.iter().map(|row| row.event_id).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    let capped = reader.events_after(exec, None, 2).unwrap();
+    assert_eq!(
+        capped.iter().map(|row| row.event_id).collect::<Vec<_>>(),
+        vec![0, 1],
+        "the limit caps the read"
+    );
+    assert_eq!(reader.events_after(exec, Some(3), 100).unwrap(), Vec::new());
+    assert_eq!(
+        reader.events_after(ExecutionId::new(), None, 100).unwrap(),
+        Vec::new(),
+        "an unknown run reads as an empty page"
+    );
+
+    assert!(reader.has_event(exec, 0).unwrap());
+    assert!(reader.has_event(exec, 3).unwrap());
+    assert!(!reader.has_event(exec, 4).unwrap());
+    assert!(!reader.has_event(ExecutionId::new(), 0).unwrap());
+}
+
+/// The stream read has no page cap. The default buffer depth of the stream
+/// is above [`autumn_harvest_sqlite::MAX_HISTORY_PAGE`], and the backfill
+/// reads one row more than the depth.
+#[tokio::test]
+async fn the_stream_read_is_not_cut_to_the_history_page_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("h.db");
+    let mut rt = runtime(&db);
+    let cap = autumn_harvest_sqlite::MAX_HISTORY_PAGE;
+    let exec = rt.start_workflow("many_effects", json!(cap)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let reader = SqliteReader::open(&db).unwrap();
+    let rows = reader.events_after(exec, None, cap + 1).unwrap();
+    assert_eq!(rows.len(), usize::try_from(cap + 1).unwrap());
+
+    let report = autumn_harvest::testing::WorkflowReplayer::new()
+        .register(vec![many_effects_info()])
+        .replay_from_events(reader.load_history(exec).unwrap())
+        .await;
+    assert!(
+        matches!(
+            report.status,
+            autumn_harvest::testing::ReplayStatus::ReplaySucceeded
+        ),
+        "{report}"
+    );
 }

@@ -13,6 +13,7 @@ use autumn_harvest::activity_progress::{
 use autumn_harvest::progress::ProgressNotifyPayload;
 use autumn_harvest::types::ExecutionId;
 use autumn_harvest_sqlite::ProgressSink;
+use autumn_harvest_sqlite::change_notes::ChangeNote;
 use tokio::sync::{broadcast, watch};
 
 /// The live chunks that wait for one reader of a run. A reader that falls
@@ -107,6 +108,15 @@ impl StreamHub {
         }
     }
 
+    /// Follow the event wakes of `exec`.
+    pub(crate) fn subscribe_events(self: &Arc<Self>, exec: ExecutionId) -> EventSubscription {
+        self.subscribe_durable(exec)
+    }
+
+    /// Wake the event readers of each run in `notes`.
+    #[allow(clippy::unused_self, clippy::missing_const_for_fn, dead_code)]
+    pub(crate) fn changed(&self, _notes: &[ChangeNote]) {}
+
     /// Send `payload` to the readers of `exec`. It never blocks.
     ///
     /// A workflow chunk at or below the last sent `seq` drops. An activity
@@ -183,6 +193,13 @@ impl StreamHub {
     fn channels(&self) -> (usize, usize) {
         let state = self.lock();
         (state.progress.len(), state.durable.len())
+    }
+
+    /// The runs with an event wake channel.
+    #[cfg(test)]
+    #[allow(clippy::unused_self)]
+    const fn event_channels(&self) -> usize {
+        0
     }
 }
 
@@ -267,6 +284,10 @@ impl Drop for DurableSubscription {
         }
     }
 }
+
+/// The event wakes of one run, from
+/// [`HarvestSqlite::subscribe_events`](super::HarvestSqlite::subscribe_events).
+pub type EventSubscription = DurableSubscription;
 
 /// The progress sink of the runtime of one file.
 ///

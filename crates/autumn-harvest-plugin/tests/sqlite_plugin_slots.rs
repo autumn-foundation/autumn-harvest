@@ -498,6 +498,38 @@ async fn an_exec_id_routes_to_its_slot_file_without_a_scan() {
     host.close_all().await;
 }
 
+/// The execution event stream names an exec id, so it reads the slot file
+/// of the id, as each `/workflows/{exec_id}` route does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_stream_of_an_exec_id_reads_its_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let target = slot(8192);
+    let workflow_id = id_on(4, "slot_flow", target, "stream");
+    let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+
+    let response = host
+        .client
+        .get(&format!("/harvest/executions/{exec}/events/stream"))
+        .send()
+        .await;
+    response.assert_ok();
+    let text = String::from_utf8_lossy(&response.body).into_owned();
+    assert!(text.contains("event: WorkflowCompleted"), "{text}");
+    assert!(
+        text.contains("event: stream-end") && text.contains("\"state\":\"COMPLETED\""),
+        "{text}"
+    );
+    assert_replays(&slot_harvest(&host, target).await, &exec, slot_flow_info()).await;
+    host.close_all().await;
+}
+
 /// The by-id route fans out, so it finds a run that app code placed on
 /// another slot than its hash slot. Twin of the Postgres
 /// `fanout_finds_a_target_pinned_off_its_hash_shard`.
