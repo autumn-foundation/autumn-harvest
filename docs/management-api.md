@@ -193,6 +193,10 @@ A client that drops mid-stream and reconnects with the last `event_id` it saw wi
 
 **First connection** (no `Last-Event-ID`): the server starts from the beginning — all existing events are backfilled, then live-tail begins.
 
+A `Last-Event-ID` that is not a non-negative `i32` answers `400` with `{"error":"invalid_last_event_id","message":...}`. A cursor that names no stored event reads from the first event, as a first connection does.
+
+The SQLite backend serves the same route with the same frames and status codes. See [`sqlite-plugin.md`](sqlite-plugin.md#execution-event-stream).
+
 ---
 
 ### Sharding

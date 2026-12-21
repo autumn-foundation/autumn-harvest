@@ -624,7 +624,6 @@ pub fn slow_consumer_frame(drop_after_event_id: Option<i32>) -> Event {
 /// The `400` of a `Last-Event-ID` that is not an `event_id`. It names
 /// `invalid_last_event_id`, as the Postgres route always did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct InvalidLastEventId;
 
 impl axum::response::IntoResponse for InvalidLastEventId {
@@ -646,16 +645,20 @@ impl axum::response::IntoResponse for InvalidLastEventId {
 /// # Errors
 ///
 /// Returns [`InvalidLastEventId`] for a header that is not an `event_id`.
-#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps, dead_code)]
 pub fn event_stream_cursor(
-    _headers: &axum::http::HeaderMap,
+    headers: &axum::http::HeaderMap,
 ) -> Result<Option<i32>, InvalidLastEventId> {
-    Ok(None)
+    let Some(value) = headers.get("last-event-id") else {
+        return Ok(None);
+    };
+    match value.to_str().ok().and_then(|s| s.parse::<i32>().ok()) {
+        Some(event_id) if event_id >= 0 => Ok(Some(event_id)),
+        _ => Err(InvalidLastEventId),
+    }
 }
 
 /// The `409` of a client whose resume cursor is more than the buffer depth
 /// behind. `drop_after_event_id` is the last row that the backfill read.
-#[allow(dead_code)]
 pub fn slow_consumer_response(drop_after_event_id: Option<i32>) -> Response {
     (
         axum::http::StatusCode::CONFLICT,
@@ -823,8 +826,12 @@ pub async fn run_event_stream<S: EventSource>(
         return;
     }
 
+    // A shared wake channel carries the wakes of every run. A follow on each
+    // wake would cost one resolve per foreign append. So the loop follows the
+    // run at most once per keepalive, and each idle tick passes one interval.
+    let mut recheck = ShardRecheck::new(keepalive);
     loop {
-        if source.follow().await.is_err() {
+        if recheck.due() && source.follow().await.is_err() {
             let _ = tx.send(Ok(shard_fence_error_event())).await;
             return;
         }

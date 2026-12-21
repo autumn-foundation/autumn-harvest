@@ -2097,6 +2097,7 @@ Limits:
 | `pending_work` | the open tasks, the unfired timers and the undelivered signals |
 | `workflow_logs`, `count_workflow_logs`, `workflow_log_truncated` | the durable log lines |
 | `stream_chunks_after` | one page of the durable stream chunks |
+| `events_after`, `has_event` | the stored events after a cursor, for the execution event stream |
 | `replay_input` | the rows of a replay, with a context that matches the drive |
 
 These reads expect the current schema. Open the file with a runtime first,
@@ -2565,9 +2566,9 @@ This backend assumes **one writer process** against **one** SQLite file:
   task, and flips it to `RUNNING`. Under the single-writer assumption this is
   exactly-once by construction — no two claimers race.
 - **Polling replaces `LISTEN`/`NOTIFY`** (see [§7](#7-the-drive-model)).
-  The progress streams of the plugin use an in-process hub instead. It
-  reaches the readers of the writer process only (see
-  [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams)).
+  The progress streams and the execution event stream of the plugin use an
+  in-process hub instead. It reaches the readers of the writer process only
+  (see [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams)).
 - **Restart = drop the runtime + reopen the file** (see
   [§10](#10-durability-and-crash-recovery)).
 
@@ -2916,6 +2917,26 @@ The plugin installs a sink that feeds an in-process hub. The chunks and
 the wakes never leave the process. `GET /workflows/{id}/stream` and
 `GET /workflows/{id}/stream/durable` read the hub and the stored chunks.
 See [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams).
+
+Postgres also sends a `NOTIFY` on the events channel for each appended
+event, each triage change and each search attribute upsert. The execution
+event stream wakes on it. Here the runtime records a change note instead.
+Turn it on with `SqliteRuntime::record_change_notes(true)`, and take the
+notes with `take_change_notes`.
+
+- `TEMP` triggers of the writer connection record the notes in a `TEMP`
+  table. A write that rolls back records none.
+- A note names the run, the kind (`Events` or `Row`) and a count. The
+  notes of one kind of one run merge between two drains.
+- A triage update records a note only when a tag changes, as on Postgres.
+  A search attribute upsert always records one, as on Postgres.
+- The recording is off by default, so a runtime that never drains the
+  notes keeps no table. `record_change_notes(false)` drops the notes that
+  were not taken.
+
+The plugin driver turns it on, and gives the notes to its stream hub after
+each command, each pass and each retention step. See
+[`sqlite-plugin.md`](sqlite-plugin.md#execution-event-stream).
 
 `RecordLog` goes to `harvest_workflow_logs` when a log policy is set (issue
 #2468). Set it with `set_workflow_log_policy(Some(WorkflowLogPolicy::new()))`.

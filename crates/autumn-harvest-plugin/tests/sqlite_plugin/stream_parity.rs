@@ -996,9 +996,8 @@ async fn sse_stream_resumes_after_the_last_event_id_and_follows_the_live_run() {
     let fx = boot("dev");
     let exec = fx.start("held_wf").await;
     fx.wait_for_state(exec, "RUNNING").await;
-    let parked = fx.last_event_id(exec).await;
-    assert!(parked >= 1, "the run parked after a few events");
 
+    // The event 0 is `WorkflowStarted`, so the cursor names a stored event.
     let resp = fx.events(exec, Some("0")).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let reader = tokio::spawn(read_events(resp, LIVE_DEADLINE));

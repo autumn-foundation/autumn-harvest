@@ -1128,12 +1128,21 @@ impl Driver {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
         let hub = feed_hub(&mut runtime);
+        let notes_hub = Arc::clone(&hub);
         let stop = CancellationToken::new();
         let task = tokio::spawn(async move {
             let reply = DRIVER_TASK
                 .scope(
                     (),
-                    drive(runtime, receiver, tick, &stop, &retention, Role::Control),
+                    drive(
+                        runtime,
+                        receiver,
+                        tick,
+                        &stop,
+                        &retention,
+                        Role::Control,
+                        notes_hub,
+                    ),
                 )
                 .await;
             // `drive` owned the runtime, so the lock is released by now.
@@ -1172,6 +1181,7 @@ impl Driver {
     ) {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
         let hub = feed_hub(&mut runtime);
+        let notes_hub = Arc::clone(&hub);
         let task = tokio::spawn(super::fleet::scoped(key, async move {
             // Declared first, so it runs last: after the runtime drops, on a
             // return and on an abort alike.
@@ -1186,6 +1196,7 @@ impl Driver {
                         &stop,
                         &retention,
                         Role::Tenant(wake),
+                        notes_hub,
                     ),
                 )
                 .await;
@@ -1216,10 +1227,31 @@ impl Driver {
 ///
 /// The runtime holds the only sink. So the hub closes when the runtime
 /// drops, which is when its driver stops.
+///
+/// The runtime also records the change notes of its writes. The drive loop
+/// gives them to the hub. A runtime that cannot record them still drives
+/// its runs, and the event stream then wakes on its idle tick only.
 fn feed_hub(runtime: &mut SqliteRuntime) -> Arc<StreamHub> {
     let hub = Arc::new(StreamHub::default());
     runtime.set_progress_sink(Some(Arc::new(HubSink(Arc::clone(&hub)))));
+    if let Err(error) = runtime.record_change_notes(true) {
+        tracing::warn!(error = %error, "harvest-sqlite cannot record its change notes");
+    }
     hub
+}
+
+/// Give the change notes of the last writes to the hub.
+///
+/// A failed drain logs a warning. The event stream then catches the change
+/// on its idle tick, as a Postgres reader does after a lost `NOTIFY`.
+fn publish_notes(runtime: &SqliteRuntime, hub: &StreamHub) {
+    match runtime.take_change_notes() {
+        Ok(notes) if notes.is_empty() => {}
+        Ok(notes) => hub.changed(&notes),
+        Err(error) => {
+            tracing::warn!(error = %error, "harvest-sqlite cannot drain its change notes");
+        }
+    }
 }
 
 /// Runs its closure when dropped.
@@ -1314,6 +1346,7 @@ async fn drive(
     stop: &CancellationToken,
     retention: &Retention,
     role: Role,
+    hub: Arc<StreamHub>,
 ) -> Option<oneshot::Sender<()>> {
     let control = matches!(role, Role::Control);
     let mut wake = match role {
@@ -1328,6 +1361,7 @@ async fn drive(
         retention,
         wake.as_mut(),
         control,
+        &hub,
     )
     .await;
     if let Some(wake) = &wake {
@@ -1337,7 +1371,10 @@ async fn drive(
     reply
 }
 
-/// The body of [`drive`]. `control` reloads the run-default cache.
+/// The body of [`drive`]. `control` reloads the run-default cache. `hub`
+/// gets the change notes after each command, each pass and each retention
+/// step.
+#[allow(clippy::too_many_arguments)]
 async fn drive_loop(
     runtime: &mut SqliteRuntime,
     mut receiver: mpsc::Receiver<Command>,
@@ -1346,6 +1383,7 @@ async fn drive_loop(
     retention: &Retention,
     mut wake: Option<&mut WakeReport>,
     control: bool,
+    hub: &StreamHub,
 ) -> Option<oneshot::Sender<()>> {
     let mut settles: Vec<oneshot::Sender<()>> = Vec::new();
     let mut pass_errors = ChangeLog::default();
@@ -1365,6 +1403,7 @@ async fn drive_loop(
             || retention.take_request()
         {
             let left = retention.step(runtime, stop).await;
+            publish_notes(runtime, hub);
             purging = left == Step::More;
             archiving = left == Step::Archiving;
             if archiving {
@@ -1388,7 +1427,7 @@ async fn drive_loop(
                 Ok(Command::Settle { reply }) => settles.push(reply),
                 Ok(command) => {
                     touch(wake.as_deref_mut());
-                    handle(runtime, command).await;
+                    run_command(runtime, command, hub).await;
                     if runtime.is_fenced() {
                         return fenced_stop();
                     }
@@ -1408,6 +1447,7 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
+        publish_notes(runtime, hub);
         if runtime.is_fenced() {
             return fenced_stop();
         }
@@ -1447,7 +1487,7 @@ async fn drive_loop(
                 Some(Command::Settle { reply }) => settles.push(reply),
                 Some(command) => {
                     touch(wake.as_deref_mut());
-                    handle(runtime, command).await;
+                    run_command(runtime, command, hub).await;
                     if runtime.is_fenced() {
                         return fenced_stop();
                     }
@@ -1487,6 +1527,12 @@ fn touch(wake: Option<&mut WakeReport>) {
     if let Some(wake) = wake {
         wake.touch();
     }
+}
+
+/// Run one command, then give its change notes to the hub.
+async fn run_command(runtime: &mut SqliteRuntime, command: Command, hub: &StreamHub) {
+    handle(runtime, command).await;
+    publish_notes(runtime, hub);
 }
 
 /// Run one command. A dropped reply means the caller left; the write stays.

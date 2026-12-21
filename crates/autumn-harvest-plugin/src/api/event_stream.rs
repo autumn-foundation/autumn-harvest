@@ -24,10 +24,9 @@ use autumn_harvest::types::{ExecutionId, ShardId};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
+use axum::Extension;
 use axum::extract::Path;
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::{Extension, Json};
 
 // ── SSE execution event stream ──────────────────────────────────
 
@@ -243,23 +242,11 @@ pub(super) async fn stream_execution_events(
     // `harvest_events.id`, a shard-local BIGSERIAL. A migration deliberately does not copy that
     // column. An absent header means "start from the beginning". A present but non-parseable value
     // is a client error → 400.
-    let last_event_id: Option<i32> =
-        match headers.get("last-event-id").and_then(|v| v.to_str().ok()) {
-            None => None,
-            Some(s) => match s.parse::<i32>() {
-                Ok(n) => Some(n),
-                Err(_) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": "invalid_last_event_id",
-                            "message": "Last-Event-ID must be a valid i32"
-                        })),
-                    )
-                        .into_response();
-                }
-            },
-        };
+    // A negative cursor names no event. It is a client error too.
+    let last_event_id = match crate::stream_core::event_stream_cursor(&headers) {
+        Ok(cursor) => cursor,
+        Err(error) => return error.into_response(),
+    };
 
     // Get a pooled connection and verify the execution exists BEFORE resolving the LISTEN/NOTIFY
     // URL. `execution.shard_id` is this row's actual residence, not its id's origin shard. Reusing
@@ -328,14 +315,7 @@ pub(super) async fn stream_execution_events(
     // Slow-consumer check: if reconnecting client is too far behind, return 409
     if backfill.len() > buffer_depth {
         let drop_id = backfill.last().map_or(last_event_id, |r| Some(r.event_id));
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "slow_consumer",
-                "drop_after_event_id": drop_id,
-            })),
-        )
-            .into_response();
+        return crate::stream_core::slow_consumer_response(drop_id);
     }
 
     let terminal_at_open =

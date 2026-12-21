@@ -310,7 +310,7 @@ pub fn route_of(method: &axum::http::Method, path: &str) -> SlotRoute {
         {
             SlotRoute::WithStart(decode(name))
         }
-        ["workflows", id, ..] | ["dags", _, "runs", id, ..] => id
+        ["workflows" | "executions", id, ..] | ["dags", _, "runs", id, ..] => id
             .parse::<ExecutionId>()
             .map_or(SlotRoute::Control, SlotRoute::Exec),
         ["dags", name, "trigger"] if method == axum::http::Method::POST => {

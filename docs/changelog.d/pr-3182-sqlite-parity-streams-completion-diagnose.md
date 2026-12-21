@@ -32,3 +32,17 @@ A stopped driver ends each open stream with `listen_connection_closed`. A
 negative `Last-Event-ID` answers `400` on both backends. Tests:
 `stream_parity` and `tenant_parity` in the SQLite plugin suite, and
 `progress_stream_integration` on Postgres.
+
+**The SQLite plugin serves the execution event stream.** `GET
+/executions/{exec_id}/events/stream` answered `501` on SQLite before. It
+now sends the Postgres frames, status codes and audit rows, through the
+`run_event_stream` loop that both backends share. The runtime records a
+change note for each committed event, triage change and search attribute
+upsert, and `SqliteRuntime::take_change_notes` drains them. The driver
+gives them to the stream hub, which stands in for the events channel.
+`SqliteReader::events_after` reads the backfill with no page cap. On both
+backends a negative `Last-Event-ID` now answers `400`, and a wake for
+another run no longer resolves the shard of the stream. Tests:
+`stream_parity` in the SQLite plugin suite, `change_notes` in the SQLite
+integration suite, `stream_core`, and `read_path_decode_integration` on
+Postgres.

@@ -914,6 +914,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}/history/export` | `payload_policy`, `max_bytes` |
 | `GET /workflows/{id}/stream` | live progress chunks, not admin-gated. See [Progress streams](#progress-streams) |
 | `GET /workflows/{id}/stream/durable` | `after` or `Last-Event-ID`. Stored chunks, not admin-gated. See [Progress streams](#progress-streams) |
+| `GET /executions/{exec_id}/events/stream` | admin only. `Last-Event-ID`. See [Execution event stream](#execution-event-stream) |
 | `GET /admin/history/exports` | `workflow_name`, `state`, `state_group`, `updated_after`, `updated_before`, `shard_id`, `limit`, `payload_policy`, `max_bytes`. See [Batch history export](#batch-history-export) |
 | `GET /admin/history/export-sample` | admin only. `workflow_name`, `states`, `per_workflow`, `order`, `shard_id`, `payload_policy`, `max_bytes`. See [Replay sample export](#replay-sample-export) |
 | `GET /ui/workflows`, `/ui/workflows/{id}` | [Vantage](#vantage) |
@@ -1006,8 +1007,8 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the completion triggers and deliveries, the diagnosis, the execution
-  event stream and the change stream (#2941).
+- the completion triggers and deliveries, the diagnosis and the change
+  stream (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1035,6 +1036,38 @@ producer loops of `stream_core`. See
   of the tenant, so the tenant file stays open while the stream lives.
 - The hub reaches the readers of its own process only. See
   [How it runs](#how-it-runs).
+
+### Execution event stream
+
+`GET /executions/{exec_id}/events/stream` sends the Postgres frames with
+the Postgres status codes. Both backends run `run_event_stream` of
+`stream_core`. See
+[`management-api.md`](management-api.md#sse-execution-event-stream).
+
+- The route is admin-gated, as on Postgres. It writes the
+  `execution.stream.open` and `execution.stream.close` audit rows with
+  shard `0`. A decoder adds one `payload.decode_read` row at the open.
+- A frame `id` is the 0-based `seq` of the event, which is the Postgres
+  `event_id`. `Last-Event-ID: n` resumes after the event `n`.
+- A `Last-Event-ID` that is not a non-negative `i32` answers `400` with
+  `invalid_last_event_id`, as on Postgres. A cursor that names no stored
+  event reads from the first event, as on Postgres.
+- A backfill over `sse_buffer_depth` answers `409` with `slow_consumer`.
+  A full live buffer ends the stream with the `slow_consumer` frame.
+- The runtime records a change note for each appended event, each triage
+  change and each search attribute upsert. The writes record them in a
+  `TEMP` table of the writer connection, so a rolled-back write records
+  none. The driver gives the notes to the stream hub after each command,
+  each pass and each retention step. They stand in for the `NOTIFY` on the
+  events channel of Postgres.
+- The route follows the wakes of the run before it reads the run, as
+  Postgres opens `LISTEN` first. Each idle tick reads the events again, so
+  a write of another process reaches the stream within two keepalives.
+- A stopped driver closes the hub, and each open stream then ends with no
+  frame, as a failed `LISTEN` reconnect does on Postgres.
+- In slot mode, an exec id routes the stream to the file of its slot.
+- The shard cutover tests of `authz_integration.rs` have no SQLite twin
+  yet. They wait for the shard moves of #2949.
 
 ### Admin reads
 

@@ -103,6 +103,17 @@ impl ApiState {
     }
 }
 
+/// Run `body` with `handle` as the Harvest of the request.
+///
+/// A task that a handler spawns loses the task-local tenant. A stream
+/// producer runs on after its handler, so it takes the tenant with it.
+pub(super) fn in_request_tenant<F: std::future::Future>(
+    handle: HarvestSqlite,
+    body: F,
+) -> impl std::future::Future<Output = F::Output> {
+    TENANT.scope(handle, body)
+}
+
 /// The SQLite management router, gated like the Postgres one.
 ///
 /// `auth` wraps a router in the admin-auth layer stack. It wraps the control
@@ -459,7 +470,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
         .merge(super::archived_history::routes(flags))
-        .merge(super::streams::routes())
+        .merge(super::streams::routes(flags))
         .merge(super::ops::routes(flags))
         .merge(super::queue_metrics::routes())
         .merge(super::admission::routes(flags))

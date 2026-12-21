@@ -1,5 +1,21 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/history_page.rs`. See `docs/ledger/README.md`.
 
+["events_after"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/history_page.md"
+
+["has_event"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/history_page.md"
+
 ["has_recorded_at"]
 driver = "per_request"
 backend = ["sqlite"]

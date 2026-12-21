@@ -10,7 +10,45 @@
 use autumn_harvest::ExecutionId;
 use rusqlite::Connection;
 
-use crate::error::SqliteResult;
+use crate::error::{SqliteError, SqliteResult};
+
+/// The table and the triggers that record each change.
+///
+/// The table is `TEMP`, so only the writer connection sees it. A note
+/// rolls back with the write that made it, so a reader never wakes on a
+/// change that did not commit. A triage trigger fires only on a real
+/// change, as the Postgres triage does. An upsert of search attributes
+/// always notifies, as on Postgres.
+const INSTALL: &str = "
+CREATE TEMP TABLE IF NOT EXISTS harvest_change_notes (
+    exec_id TEXT NOT NULL,
+    kind TEXT NOT NULL
+);
+CREATE TEMP TRIGGER IF NOT EXISTS harvest_change_notes_events_trg
+AFTER INSERT ON harvest_events
+BEGIN
+    INSERT INTO harvest_change_notes (exec_id, kind) VALUES (NEW.exec_id, 'events');
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS harvest_change_notes_triage_trg
+AFTER UPDATE OF owner, severity, triage_note ON harvest_executions
+WHEN OLD.owner IS NOT NEW.owner
+    OR OLD.severity IS NOT NEW.severity
+    OR OLD.triage_note IS NOT NEW.triage_note
+BEGIN
+    INSERT INTO harvest_change_notes (exec_id, kind) VALUES (NEW.exec_id, 'row');
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS harvest_change_notes_attrs_trg
+AFTER UPDATE OF search_attrs ON harvest_executions
+BEGIN
+    INSERT INTO harvest_change_notes (exec_id, kind) VALUES (NEW.exec_id, 'row');
+END;";
+
+/// Drop the triggers first, then the table that they write.
+const UNINSTALL: &str = "
+DROP TRIGGER IF EXISTS temp.harvest_change_notes_events_trg;
+DROP TRIGGER IF EXISTS temp.harvest_change_notes_triage_trg;
+DROP TRIGGER IF EXISTS temp.harvest_change_notes_attrs_trg;
+DROP TABLE IF EXISTS temp.harvest_change_notes;";
 
 /// Whether a runtime records the change notes. A struct with many `bool`
 /// fields reads badly, so the runtime keeps this enum.
@@ -59,8 +97,8 @@ impl ChangeNote {
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
 /// `SQLite` refuses a statement.
-#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
-pub(crate) fn install(_conn: &Connection) -> SqliteResult<()> {
+pub(crate) fn install(conn: &Connection) -> SqliteResult<()> {
+    conn.execute_batch(INSTALL)?;
     Ok(())
 }
 
@@ -69,18 +107,48 @@ pub(crate) fn install(_conn: &Connection) -> SqliteResult<()> {
 /// # Errors
 ///
 /// As [`install`].
-#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
-pub(crate) fn uninstall(_conn: &Connection) -> SqliteResult<()> {
+pub(crate) fn uninstall(conn: &Connection) -> SqliteResult<()> {
+    conn.execute_batch(UNINSTALL)?;
     Ok(())
 }
 
 /// Take the notes recorded since the last drain, oldest run first.
 ///
+/// Most calls find the table empty. A `DELETE` opens a write transaction on
+/// the `TEMP` database even then. So the drain reads first, and deletes only
+/// when it read a row.
+///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
 /// read or the delete fails.
-#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
-pub(crate) fn drain(_conn: &Connection) -> SqliteResult<Vec<ChangeNote>> {
-    Ok(Vec::new())
+pub(crate) fn drain(conn: &Connection) -> SqliteResult<Vec<ChangeNote>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT exec_id, kind, count(*) FROM temp.harvest_change_notes \
+         GROUP BY exec_id, kind ORDER BY min(rowid)",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (exec, kind, count) = r?;
+        let exec = exec.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
+        let kind = match kind.as_str() {
+            "events" => ChangeKind::Events,
+            "row" => ChangeKind::Row,
+            _ => return Err(SqliteError::corrupt("kind")),
+        };
+        let count = u64::try_from(count).map_err(|_| SqliteError::corrupt("count"))?;
+        out.push(ChangeNote::new(exec, kind, count));
+    }
+    if !out.is_empty() {
+        conn.prepare_cached("DELETE FROM temp.harvest_change_notes")?
+            .execute([])?;
+    }
+    Ok(out)
 }

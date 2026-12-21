@@ -170,20 +170,44 @@ pub struct StreamedEventRow {
 }
 
 /// See [`SqliteReader::events_after`](crate::SqliteReader::events_after).
-#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
 pub fn events_after(
-    _conn: &Connection,
-    _exec_id: ExecutionId,
-    _after_event_id: Option<i64>,
-    _limit: u32,
+    conn: &Connection,
+    exec_id: ExecutionId,
+    after_event_id: Option<i64>,
+    limit: u32,
 ) -> SqliteResult<Vec<StreamedEventRow>> {
-    Ok(Vec::new())
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, event_json FROM harvest_events \
+         WHERE exec_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![exec_id.to_string(), after_event_id.unwrap_or(-1), limit],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (event_id, json) = r?;
+        let event_json: serde_json::Value = serde_json::from_str(&json)?;
+        let event_type = event_json
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| SqliteError::corrupt("event_json.type"))?
+            .to_owned();
+        out.push(StreamedEventRow {
+            event_id,
+            event_type,
+            event_json,
+        });
+    }
+    Ok(out)
 }
 
 /// See [`SqliteReader::has_event`](crate::SqliteReader::has_event).
-#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
-pub fn has_event(_conn: &Connection, _exec_id: ExecutionId, _event_id: i64) -> SqliteResult<bool> {
-    Ok(false)
+pub fn has_event(conn: &Connection, exec_id: ExecutionId, event_id: i64) -> SqliteResult<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM harvest_events WHERE exec_id = ?1 AND seq = ?2)",
+    )?;
+    Ok(stmt.query_row(params![exec_id.to_string(), event_id], |row| row.get(0))?)
 }
 
 /// The page query. A file without `recorded_at` reads it as NULL. A reader

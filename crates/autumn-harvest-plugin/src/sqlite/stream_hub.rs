@@ -3,6 +3,11 @@
 //! Postgres sends live progress and durable stream wakes with `NOTIFY`.
 //! `SQLite` has no `NOTIFY`. So the runtime gives them to the hub of its
 //! file, and the hub gives them to the readers of the same process.
+//!
+//! Postgres also sends a `NOTIFY` for each appended event. The driver
+//! drains the change notes of its runtime after each write, and gives them
+//! to [`StreamHub::changed`]. A reader of the execution event stream wakes
+//! on them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -42,6 +47,39 @@ struct HubState {
     /// The wake count of each run. A reader waits for a change, so the
     /// wakes before a wait merge into one.
     durable: HashMap<ExecutionId, watch::Sender<u64>>,
+    /// The event wake count of each run, merged as the durable wakes are.
+    events: HashMap<ExecutionId, watch::Sender<u64>>,
+}
+
+/// The wakes that a [`DurableSubscription`] follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeLane {
+    /// The durable stream wakes.
+    Durable,
+    /// The appended events and the row changes of the run.
+    Events,
+}
+
+impl HubState {
+    /// Wake the readers of `exec` on `lane`. A channel with no reader goes.
+    fn wake(&mut self, exec: ExecutionId, lane: WakeLane) {
+        let map = self.lane(lane);
+        let Some(sender) = map.get(&exec) else {
+            return;
+        };
+        if sender.receiver_count() == 0 {
+            map.remove(&exec);
+        } else {
+            sender.send_modify(|count| *count = count.wrapping_add(1));
+        }
+    }
+
+    const fn lane(&mut self, lane: WakeLane) -> &mut HashMap<ExecutionId, watch::Sender<u64>> {
+        match lane {
+            WakeLane::Durable => &mut self.durable,
+            WakeLane::Events => &mut self.events,
+        }
+    }
 }
 
 /// The live channel of one run.
@@ -91,12 +129,22 @@ impl StreamHub {
 
     /// Follow the durable stream wakes of `exec`.
     pub(crate) fn subscribe_durable(self: &Arc<Self>, exec: ExecutionId) -> DurableSubscription {
+        self.subscribe_lane(exec, WakeLane::Durable)
+    }
+
+    /// Follow the event wakes of `exec`: its appended events and the
+    /// changes of its row.
+    pub(crate) fn subscribe_events(self: &Arc<Self>, exec: ExecutionId) -> EventSubscription {
+        self.subscribe_lane(exec, WakeLane::Events)
+    }
+
+    fn subscribe_lane(self: &Arc<Self>, exec: ExecutionId, lane: WakeLane) -> DurableSubscription {
         let mut state = self.lock();
         let rx = if state.closed {
             watch::channel(0).1
         } else {
             state
-                .durable
+                .lane(lane)
                 .entry(exec)
                 .or_insert_with(|| watch::channel(0).0)
                 .subscribe()
@@ -104,18 +152,22 @@ impl StreamHub {
         DurableSubscription {
             hub: Arc::downgrade(self),
             exec,
+            lane,
             rx: Some(rx),
         }
     }
 
-    /// Follow the event wakes of `exec`.
-    pub(crate) fn subscribe_events(self: &Arc<Self>, exec: ExecutionId) -> EventSubscription {
-        self.subscribe_durable(exec)
-    }
-
     /// Wake the event readers of each run in `notes`.
-    #[allow(clippy::unused_self, clippy::missing_const_for_fn, dead_code)]
-    pub(crate) fn changed(&self, _notes: &[ChangeNote]) {}
+    ///
+    /// Postgres sends one `NOTIFY` on the events channel for an append and
+    /// for a row change. So each note kind wakes the same readers.
+    pub(crate) fn changed(&self, notes: &[ChangeNote]) {
+        let mut state = self.lock();
+        for note in notes {
+            state.wake(note.exec, WakeLane::Events);
+        }
+        drop(state);
+    }
 
     /// Send `payload` to the readers of `exec`. It never blocks.
     ///
@@ -143,15 +195,12 @@ impl StreamHub {
 
     /// Wake the durable readers of `exec`.
     fn wake(&self, exec: ExecutionId) {
+        self.wake_lane(exec, WakeLane::Durable);
+    }
+
+    fn wake_lane(&self, exec: ExecutionId, lane: WakeLane) {
         let mut state = self.lock();
-        let Some(sender) = state.durable.get(&exec) else {
-            return;
-        };
-        if sender.receiver_count() == 0 {
-            state.durable.remove(&exec);
-        } else {
-            sender.send_modify(|count| *count = count.wrapping_add(1));
-        }
+        state.wake(exec, lane);
         drop(state);
     }
 
@@ -162,6 +211,7 @@ impl StreamHub {
         state.closed = true;
         state.progress.clear();
         state.durable.clear();
+        state.events.clear();
     }
 
     /// Remove the live channel of `exec` when no reader follows it.
@@ -176,16 +226,17 @@ impl StreamHub {
         }
     }
 
-    /// Remove the durable channel of `exec` when no reader follows it.
-    fn forget_durable(&self, exec: ExecutionId) {
+    /// Remove the wake channel of `exec` when no reader follows it.
+    fn forget_lane(&self, exec: ExecutionId, lane: WakeLane) {
         let mut state = self.lock();
-        if state
-            .durable
+        let map = state.lane(lane);
+        if map
             .get(&exec)
             .is_some_and(|sender| sender.receiver_count() == 0)
         {
-            state.durable.remove(&exec);
+            map.remove(&exec);
         }
+        drop(state);
     }
 
     /// The runs with a live channel and with a durable channel.
@@ -197,9 +248,8 @@ impl StreamHub {
 
     /// The runs with an event wake channel.
     #[cfg(test)]
-    #[allow(clippy::unused_self)]
-    const fn event_channels(&self) -> usize {
-        0
+    fn event_channels(&self) -> usize {
+        self.lock().events.len()
     }
 }
 
@@ -252,13 +302,16 @@ impl Drop for ProgressSubscription {
 }
 
 /// The durable stream wakes of one run, from
-/// [`HarvestSqlite::subscribe_durable`](super::HarvestSqlite::subscribe_durable).
+/// [`HarvestSqlite::subscribe_durable`](super::HarvestSqlite::subscribe_durable),
+/// or its event wakes, from
+/// [`HarvestSqlite::subscribe_events`](super::HarvestSqlite::subscribe_events).
 ///
 /// The hub keeps the channel of the run while a subscription lives. The
 /// subscription does not keep the hub. A dropped hub closes it.
 pub struct DurableSubscription {
     hub: Weak<StreamHub>,
     exec: ExecutionId,
+    lane: WakeLane,
     rx: Option<watch::Receiver<u64>>,
 }
 
@@ -280,13 +333,12 @@ impl Drop for DurableSubscription {
         // The receiver goes first, so the count below no longer holds it.
         drop(self.rx.take());
         if let Some(hub) = self.hub.upgrade() {
-            hub.forget_durable(self.exec);
+            hub.forget_lane(self.exec, self.lane);
         }
     }
 }
 
-/// The event wakes of one run, from
-/// [`HarvestSqlite::subscribe_events`](super::HarvestSqlite::subscribe_events).
+/// The event wakes of one run. It waits as a [`DurableSubscription`] does.
 pub type EventSubscription = DurableSubscription;
 
 /// The progress sink of the runtime of one file.
