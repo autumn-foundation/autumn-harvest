@@ -664,6 +664,10 @@ pub struct RunOwner<'a> {
     /// counts once on it, as each Postgres dispatch counts on its shard. An
     /// unclaimed file counts on 0, the label of the Postgres default shard.
     pub shard_label: u16,
+    /// Where the live chunks of each activity attempt go. `None` drops
+    /// them. A local activity gets no sink, as on Postgres.
+    pub progress:
+        Option<std::sync::Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>>,
 }
 
 /// The payload store and the codecs of the fan-out result writer.
@@ -732,6 +736,10 @@ fn activity_context(
     } else {
         None
     });
+    let ctx = match &owner.progress {
+        Some(sink) => ctx.with_progress_sink(std::sync::Arc::clone(sink)),
+        None => ctx,
+    };
     // The timeout lets the body start an auto heartbeat, as on Postgres.
     let ctx = match task.dispatch.heartbeat_timeout() {
         Some(timeout) => ctx.with_heartbeat_timeout(timeout),
@@ -3004,6 +3012,7 @@ mod tests {
             activity_defaults: &TEST_RUN_DEFAULTS,
             shard_label: 0,
             write_ledger: None,
+            progress: None,
         }
     }
 

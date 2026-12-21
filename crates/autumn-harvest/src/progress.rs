@@ -52,9 +52,12 @@ pub struct CycleProgressChunks<'a> {
 /// Collect the live progress chunks of one cycle, in emission order.
 ///
 /// The first [`PROGRESS_MAX_CHUNKS_PER_CYCLE`] chunks are sent. The caller
-/// logs the dropped count once, not once per chunk.
+/// logs the dropped count once, not once per chunk. A backend can pass a
+/// slice of commands or a filtered iterator over one.
 #[must_use]
-pub fn collect_progress_chunks(commands: &[WorkflowCommand]) -> CycleProgressChunks<'_> {
+pub fn collect_progress_chunks<'a>(
+    commands: impl IntoIterator<Item = &'a WorkflowCommand>,
+) -> CycleProgressChunks<'a> {
     let mut send = Vec::new();
     let mut dropped = 0usize;
     for cmd in commands {

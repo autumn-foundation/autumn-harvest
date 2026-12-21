@@ -174,9 +174,8 @@ impl SqliteRuntime {
                 // `SetCurrentDetails` is an operator status breadcrumb (issue #593)
                 // the core actively encourages. Hard-erroring it would wedge an
                 // otherwise fully in-subset workflow. `PublishProgress` (issue #791)
-                // is an ephemeral live-output side channel over Postgres
-                // LISTEN/NOTIFY. This backend has no equivalent, so it is a benign
-                // NO-OP here (streaming is Postgres-only).
+                // is an ephemeral live-output side channel. It writes nothing.
+                // The progress sink gets each chunk after the commit.
                 // `WaitForSignal` writes nothing here. The cycle-start ingest
                 // already consumed every staged signal (issue #2020).
                 // `classify_block` still reads it to name the wait.
@@ -331,6 +330,7 @@ impl SqliteRuntime {
             return Ok(Applied::CapReached(reason));
         }
         tx.commit()?;
+        self.deliver_progress(exec, commands);
         for secs in armed_secs {
             #[allow(clippy::cast_precision_loss)] // a timer of 2^53 seconds is not a real case
             self.metrics.record_timer_started(secs as f64);

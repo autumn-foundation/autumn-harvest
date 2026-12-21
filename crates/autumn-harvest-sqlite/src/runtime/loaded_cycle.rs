@@ -614,6 +614,7 @@ impl SqliteRuntime {
                 store::set_completed(&tx, exec, &output)?;
                 composition::close_execution(&tx, exec, &terminal, decided_at)?;
                 tx.commit()?;
+                self.deliver_progress(exec, &pending);
                 Ok(RunState::Completed(output))
             }
             // Engine-detected replay non-determinism is NON-TERMINAL (issue
@@ -767,6 +768,7 @@ impl SqliteRuntime {
                 let write_ledger = self.write_ledger.clone();
                 // A clone of the `Arc`, so the drive can borrow `self` mutably.
                 let activity_defaults = std::sync::Arc::clone(self.run_defaults());
+                let progress = self.activity_progress_sink();
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -795,6 +797,7 @@ impl SqliteRuntime {
                         .and_then(|identity| u16::try_from(identity.slot.as_i32()).ok())
                         .unwrap_or(0),
                     write_ledger: write_ledger.as_ref(),
+                    progress,
                 };
                 let mut kept = None;
                 let parking = Parking {

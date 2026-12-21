@@ -148,6 +148,7 @@ impl SqliteRuntime {
             composition::close_execution(&tx, exec, &failure.terminal, clock.decided_at)?;
         }
         tx.commit()?;
+        self.deliver_progress(exec, pending.iter().copied());
         Ok(RunState::Failed(failure.message.clone()))
     }
 
@@ -492,6 +493,7 @@ impl SqliteRuntime {
         }
         queue::move_undelivered_signals(&tx, exec, successor)?;
         tx.commit()?;
+        self.deliver_progress(exec, pending);
         Ok(RunState::ContinuedAsNew(successor))
     }
 }

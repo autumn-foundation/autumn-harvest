@@ -220,8 +220,8 @@ pub(super) fn persist_terminal_pending_commands<'c>(
                 apply_cancel_race_losers(conn, exec, *reason, activities, children, timers, drain.now)?;
             }
             // Benign bookkeeping: appends no event, gates no control flow.
-            // `PublishProgress` (issue #791) is an ephemeral Postgres-only
-            // LISTEN/NOTIFY side channel — a benign NO-OP on this backend.
+            // `PublishProgress` (issue #791) writes nothing. The caller gives
+            // each chunk to the progress sink after the commit.
             // The cycle never ran an outbound signal, cancel or await, so it
             // records none of them (issue #2026). Postgres does the same.
             WorkflowCommand::SignalExternalWorkflow { .. }

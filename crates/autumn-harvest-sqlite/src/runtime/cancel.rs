@@ -208,6 +208,7 @@ impl SqliteRuntime {
                 if caps.reached_with(&tx, exec, cascade)?.is_none() {
                     seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now)?;
                     tx.commit()?;
+                    self.deliver_progress(exec, batch.pending);
                     return Ok(RunState::Cancelled(reason.to_string()));
                 }
             }
