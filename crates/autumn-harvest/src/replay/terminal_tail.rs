@@ -253,6 +253,57 @@ impl HistoryMatcher {
         self.has_terminal_failure_tail() && !self.is_replaying()
     }
 
+    /// Index of the `WorkflowCancelled` seal that ends `events`, if any.
+    ///
+    /// A cancel seals a run while its body waits on a signal, a timer or an
+    /// activity. Postgres seals the run at once, and SQLite seals a body that
+    /// does not check for the cancel. Neither records an event for the wait.
+    /// So no command follows the last recorded command.
+    ///
+    /// Only command-free bookkeeping may follow the seal. A seal at index 0 is
+    /// a truncated export, not a cancelled run, so it keeps strict treatment.
+    #[must_use]
+    pub fn cancel_seal_start(events: &[WorkflowEvent]) -> Option<usize> {
+        let seal = events
+            .iter()
+            .rposition(|event| !Self::is_command_free_bookkeeping(event))?;
+        (seal > 0 && matches!(events[seal], WorkflowEvent::WorkflowCancelled { .. }))
+            .then_some(seal)
+    }
+
+    /// Hides the `WorkflowCancelled` seal of this history from command
+    /// matching.
+    ///
+    /// Only a replay probe calls it. The seal and the bookkeeping after it
+    /// become transparent, as the tail of a failed run does. So a body that
+    /// waits at the seal meets the end of history, as it did when the run
+    /// stopped. Every event before the seal still matches positionally.
+    pub fn hide_cancel_seal(&mut self) {
+        if let Some(seal) = Self::cancel_seal_start(&self.events) {
+            for index in seal..self.events.len() {
+                self.transparent_events.insert(index);
+            }
+            self.cancel_seal_hidden = true;
+        }
+    }
+
+    /// Whether this matcher hides a `WorkflowCancelled` seal.
+    #[must_use]
+    pub const fn has_hidden_cancel_seal(&self) -> bool {
+        self.cancel_seal_hidden
+    }
+
+    /// Whether the cursor has consumed every event before a hidden
+    /// `WorkflowCancelled` seal.
+    ///
+    /// The body then sits where the cancel stopped the run. A park or a new
+    /// command there is not a divergence, because no recorded event is left
+    /// to compare it against.
+    #[must_use]
+    pub fn at_cancel_seal_frontier(&self) -> bool {
+        self.cancel_seal_hidden && !self.is_replaying()
+    }
+
     /// Returns whether the most recent cancellable-timer forward scan STOPPED at
     /// an unconsumed command-bearing event (issue #768).
     ///

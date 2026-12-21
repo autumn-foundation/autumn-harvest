@@ -39,6 +39,7 @@ mod read;
 mod register;
 mod rerun;
 mod reset;
+mod run_default_cache;
 mod run_rows;
 mod schedule_activity;
 mod schedule_backfill;
@@ -87,9 +88,10 @@ pub use pause::{
     AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
 pub use rerun::SqliteRerunRequest;
+pub use spec::child_run_config;
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
-    WorkflowPolicy, fresh_run_config,
+    RunCeilings, WorkflowPolicies, WorkflowPolicy,
 };
 pub use support::duration_to_millis_saturating;
 
@@ -126,8 +128,9 @@ pub struct SqliteRuntime {
     conn: Connection,
     workflows: HashMap<String, WorkflowHandlerFn>,
     /// The `execution_timeout` and retry policy of each workflow (issue
-    /// #2029). A start freezes them on the run row.
-    workflow_policies: HashMap<String, WorkflowPolicy>,
+    /// #2029). A start freezes them on the run row. The run-default
+    /// overrides of an operator apply to each read.
+    workflow_policies: WorkflowPolicies,
     activities: HashMap<String, ActivitySpec>,
     /// Declarative `#[update]` handlers, keyed by workflow name (issue #2025).
     update_handlers: HashMap<String, Vec<UpdateHandlerInfo>>,
@@ -157,6 +160,8 @@ pub struct SqliteRuntime {
     /// The single-writer lock (issue #1834). It is released when the runtime
     /// drops.
     writer_lock: Option<WriterLock>,
+    /// The write fence of a fenced open. `None` for an unfenced open.
+    fence: Option<crate::fence::FenceState>,
     /// The history caps and the soft continue-as-new threshold (issue #2023).
     /// The defaults match the Postgres worker.
     history_policy: WorkflowHistoryPolicy,
@@ -223,6 +228,8 @@ pub struct SqliteRuntime {
     /// The longest pause. A drive resumes a run paused for longer, as the
     /// Postgres auto-resume scanner does.
     max_workflow_pause_duration: std::time::Duration,
+    /// The fleet ceilings of the run timeouts. The default sets none.
+    run_ceilings: RunCeilings,
     /// The payload store of the fan-out result writer.
     /// `None` has no store, as a Postgres worker without one.
     payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
@@ -241,6 +248,16 @@ pub struct SqliteRuntime {
     /// The rows of one batch of the re-encryption sweep. `0` or less turns
     /// the sweep off.
     codec_rotation_batch_size: i64,
+    /// The slot identity of the file. The open reads it, and
+    /// [`claim_shard`](Self::claim_shard) sets it. `None` mints `UNENCODED`
+    /// ids. See [`shard_identity`](crate::shard_identity).
+    shard_identity: Option<crate::shard_identity::ShardIdentity>,
+    /// The router that plans the workflow id of a start with no business
+    /// id. A drive never gives it to the workflow context.
+    shard_router: Option<autumn_harvest::shard::ShardRouter>,
+    /// Reads the other files of a slot fleet for a cross-type
+    /// continue-as-new. See [`fleet_occupancy`](crate::fleet_occupancy).
+    fleet_occupancy: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
 }
 
 impl Drop for SqliteRuntime {

@@ -108,9 +108,11 @@ impl ShardPlacement {
 
 /// Why an explicit [`ShardPlacement`] could not be honoured.
 ///
-/// Every variant is a caller error that must surface as a `400`-class failure.
-/// Placement never falls back to the default shard: a silent fallback is
-/// exactly the failure mode explicit pinning exists to remove.
+/// Every variant but [`Self::MintExhausted`] is a caller error that must
+/// surface as a `400`-class failure. [`Self::is_retryable`] marks the one
+/// server fault, which surfaces as a `503`. Placement never falls back to
+/// the default shard: a silent fallback is exactly the failure mode explicit
+/// pinning exists to remove.
 ///
 /// # Disclosure
 ///
@@ -164,6 +166,18 @@ pub enum ShardPlacementError {
     /// The residency key was empty or whitespace-only.
     #[error("residency key must not be blank")]
     EmptyResidencyKey,
+    /// The mint of a new workflow id found no id on the target shard.
+    ///
+    /// The mint cap grows with the shard count, so this has odds below
+    /// `e^-64`. A retry of the start mints new ids.
+    #[error("no minted workflow id landed on shard {shard} after {attempts} attempts")]
+    #[non_exhaustive]
+    MintExhausted {
+        /// The shard that the start targets.
+        shard: ShardId,
+        /// The ids that the mint tried.
+        attempts: u32,
+    },
 }
 
 impl ShardPlacementError {
@@ -190,7 +204,19 @@ impl ShardPlacementError {
                 format!("residency key '{key}' is not declared for this deployment")
             }
             Self::EmptyResidencyKey => "residency key must not be blank".to_string(),
+            Self::MintExhausted { shard, .. } => {
+                format!("could not place a new workflow id on shard {shard}; retry the start")
+            }
         }
+    }
+
+    /// Whether a retry of the same request can succeed.
+    ///
+    /// Only [`Self::MintExhausted`] is a server fault. Each other variant
+    /// names a value that the caller must change.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::MintExhausted { .. })
     }
 }
 
@@ -835,6 +861,29 @@ impl ShardRouter {
             .collect()
     }
 
+    /// A check of whether [`Self::pick_for_new_workflow`] picks `target`.
+    ///
+    /// A mint calls it once for each candidate id. See [`NewWorkflowTarget`].
+    #[must_use]
+    pub fn new_workflow_target(&self, target: ShardId) -> NewWorkflowTarget<'_> {
+        // With no reserved shard and no drained shard, each initial pick
+        // takes unpinned work. The pick is then a plain rendezvous over the
+        // readable shards.
+        let plain = self.reserved_shards.is_empty() && self.readable_shards == self.writable_shards;
+        let at = if plain {
+            self.readable_shards
+                .iter()
+                .position(|shard| *shard == target)
+        } else {
+            None
+        };
+        NewWorkflowTarget {
+            router: self,
+            target,
+            at,
+        }
+    }
+
     /// Pick a shard for a brand new workflow using rendezvous hashing.
     ///
     /// The input is `(workflow_name, workflow_id)`. It identifies the logical
@@ -997,22 +1046,57 @@ impl ShardRouter {
 #[cfg(feature = "db")]
 #[must_use]
 pub fn external_target_owning_shard(target: &ExternalTarget) -> Option<ShardId> {
-    match target {
-        ExternalTarget::ExecutionId(id) => Some(id.shard()),
-        ExternalTarget::WorkflowId {
-            workflow_name,
-            workflow_id,
-        } => GLOBAL_SHARD_ROUTER
+    let router = match target {
+        ExternalTarget::ExecutionId(_) => None,
+        ExternalTarget::WorkflowId { .. } => GLOBAL_SHARD_ROUTER
             .read()
             .ok()
-            .and_then(|guard| guard.as_ref().cloned())
-            .map(|router| router.pick_for_new_workflow(workflow_name, workflow_id)),
-    }
+            .and_then(|guard| guard.as_ref().cloned()),
+    };
+    crate::shard_rules::external_target_owning_shard(target, router.as_ref())
 }
 
 impl Default for ShardRouter {
     fn default() -> Self {
         Self::single()
+    }
+}
+
+/// A precomputed check of whether [`ShardRouter::pick_for_new_workflow`]
+/// picks one target shard.
+///
+/// A plain pick is a rendezvous over the readable shards. For that pick,
+/// the check hashes the target first. Then it stops at the first shard that
+/// outranks the target. So a losing id costs a few hashes, not one hash for
+/// each shard. A mint over `n` shards then costs about `n log n` hashes, not
+/// `n^2`. Any other router takes the full pick.
+#[derive(Debug, Clone, Copy)]
+pub struct NewWorkflowTarget<'a> {
+    router: &'a ShardRouter,
+    target: ShardId,
+    /// The position of the target in the readable shards, for a plain pick.
+    at: Option<usize>,
+}
+
+impl NewWorkflowTarget<'_> {
+    /// Whether the pick of `(workflow_name, workflow_id)` is the target.
+    ///
+    /// It gives the same answer as a comparison with
+    /// [`ShardRouter::pick_for_new_workflow`].
+    #[must_use]
+    pub fn is_picked(&self, workflow_name: &str, workflow_id: &str) -> bool {
+        let Some(at) = self.at else {
+            return self
+                .router
+                .pick_for_new_workflow(workflow_name, workflow_id)
+                == self.target;
+        };
+        let shards = &self.router.readable_shards;
+        let own = rendezvous_hash(self.target, workflow_name, workflow_id);
+        let hash = |shard: &ShardId| rendezvous_hash(*shard, workflow_name, workflow_id);
+        // `rendezvous_pick` keeps the first of two equal hashes.
+        shards[..at].iter().all(|shard| hash(shard) < own)
+            && shards[at + 1..].iter().all(|shard| hash(shard) <= own)
     }
 }
 

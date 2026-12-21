@@ -21,7 +21,6 @@ const OPTION_GAPS: &[(&str, u32)] = &[
     ("#[webhook(queue = ..)]", 2948),
     ("SourceBinding::queue", 2948),
     ("a Starts connector binding in BrokerCoordinates mode", 2948),
-    ("HarvestPlugin::synthetic_canary", 2946),
 ];
 
 /// Each check of the SQLite build, by key and issue.

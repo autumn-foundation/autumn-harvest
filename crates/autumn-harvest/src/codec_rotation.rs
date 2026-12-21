@@ -3730,11 +3730,11 @@ mod tests {
             text.matches("load_history(").count()
         }
 
-        // The replay canary still needs a `PayloadCodecs` threaded through a
-        // public signature (`run_canary`), which is issue #1243's remaining
-        // scope rather than rotation's. It is not on the task-processing path.
+        // `WorkflowReplayer::snapshot_from_db` still reads with the identity
+        // loader. It is a test helper, not on the task-processing path. The
+        // replay canary reads with the codec registry of its fleet.
         // Retention archival reads the stored form since issue #1983.
-        const KNOWN_IDENTITY_READS: &[(&str, usize)] = &[("testing.rs", 2)];
+        const KNOWN_IDENTITY_READS: &[(&str, usize)] = &[("testing.rs", 1)];
 
         // `store.rs` is excluded: it *defines* the loaders, and its own
         // delegation between them is the thing every other file must not do.

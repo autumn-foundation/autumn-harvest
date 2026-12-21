@@ -312,35 +312,65 @@ pub fn check_history_caps(
 /// as for an auto-generated id on a pinned start (issue #697).
 ///
 /// Unpinned placement never picks a drained or reserved shard, so no draw
-/// can reach one. The loop then keeps the first id. The cap is a backstop
-/// only: with `N` shards, a draw succeeds after about `N` tries.
-#[must_use]
+/// can reach one. The loop then keeps the first id. With `N` shards, a draw
+/// succeeds after about `N` tries. The cap is
+/// [`crate::shard_rules::mint_cap`], so the loop fails with odds below
+/// `e^-64`.
+///
+/// # Errors
+///
+/// [`WorkflowForkError::ShardRefused`] when no draw within the cap hashes to
+/// the source shard. The fork never keeps an id of another shard.
 pub fn derived_workflow_id(
     workflow_name: &str,
     source_id: &str,
     source_shard: ShardId,
     router: Option<&crate::shard::ShardRouter>,
-) -> String {
-    const MINT_CAP: u32 = 10_000;
+) -> Result<String, WorkflowForkError> {
     let draw = || format!("{source_id}-fork-{}", Uuid::new_v4().simple());
     let mut workflow_id = draw();
     let Some(router) = router.filter(|router| router.accepts_unpinned(source_shard)) else {
-        return workflow_id;
+        return Ok(workflow_id);
     };
+    let target = router.new_workflow_target(source_shard);
+    let cap = crate::shard_rules::mint_cap(router);
     let mut attempts = 0u32;
-    while router.pick_for_new_workflow(workflow_name, &workflow_id) != source_shard {
+    while !target.is_picked(workflow_name, &workflow_id) {
         attempts += 1;
-        if attempts > MINT_CAP {
+        if attempts > cap {
             tracing::warn!(
                 workflow_name,
                 shard = %source_shard,
-                "could not derive a fork workflow id on the source shard; using the last draw"
+                "could not derive a fork workflow id on the source shard after {cap} draws"
             );
-            break;
+            return Err(WorkflowForkError::ShardRefused {
+                message: format!(
+                    "could not derive a fork workflow id on shard {source_shard}; retry the fork"
+                ),
+            });
         }
         workflow_id = draw();
     }
-    workflow_id
+    Ok(workflow_id)
+}
+
+/// The refusal of a caller-chosen fork key that the fan-out could not
+/// check on each shard.
+///
+/// The key routes to `expected`. `shards` names the shards or files that
+/// the fan-out could not read. A fork must not risk two runs of one key.
+#[must_use]
+pub fn unchecked_key_refusal(
+    workflow_id: &str,
+    expected: ShardId,
+    shards: &str,
+) -> WorkflowForkError {
+    WorkflowForkError::ShardRefused {
+        message: format!(
+            "workflow id '{workflow_id}' routes to shard {expected}, but these shards \
+             could not be checked for a run of the key: {shards}"
+        ),
+    }
 }
 
 /// Refuse an explicit blank workflow id.
@@ -796,7 +826,8 @@ mod tests {
         for shard in 0..4 {
             for _ in 0..8 {
                 let id =
-                    derived_workflow_id("orders", "order-7", ShardId::new(shard), Some(&router));
+                    derived_workflow_id("orders", "order-7", ShardId::new(shard), Some(&router))
+                        .expect("a draw lands on the shard");
                 assert!(id.starts_with("order-7-fork-"), "{id}");
                 assert_eq!(
                     router.pick_for_new_workflow("orders", &id),
@@ -806,8 +837,24 @@ mod tests {
             }
         }
         // With no router, the id is derived once, as before.
-        let id = derived_workflow_id("orders", "order-7", ShardId::new(0), None);
+        let id = derived_workflow_id("orders", "order-7", ShardId::new(0), None)
+            .expect("no router needs no draw");
         assert!(id.starts_with("order-7-fork-"), "{id}");
+    }
+
+    /// A fixed cap of 10000 draws failed for about half of the forks on a
+    /// full slot set. The cap now grows with the shard count.
+    #[test]
+    fn a_derived_workflow_id_lands_on_a_slot_of_the_full_slot_set() {
+        let slots = crate::shard_rules::fleet_slot_shards(crate::shard_rules::FLEET_SLOT_COUNT)
+            .expect("the full slot set");
+        let router = crate::shard::ShardRouter::new(slots.clone(), slots, ShardId::new(0));
+        for slot in [0, 1, 2, 3, 4_097, 8_191, 12_000, 16_383] {
+            let target = ShardId::new(slot);
+            let id = derived_workflow_id("orders", "order-7", target, Some(&router))
+                .expect("a draw lands on the slot");
+            assert_eq!(router.pick_for_new_workflow("orders", &id), target, "{id}");
+        }
     }
 
     #[test]

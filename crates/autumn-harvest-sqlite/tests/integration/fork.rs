@@ -410,23 +410,9 @@ async fn recorded_fork_refusal_completes_a_deferred_cancel() {
 
     assert_eq!(calls.lookups(), 0, "the refused local activity never runs");
     assert_eq!(error_of(&path, forked), "operator abort");
-    // The refused cycle stores none of its commands, as on Postgres. So a
-    // strict replay finds the dropped local activity at the cancel event.
-    // The replayer hides the tail of a failed run only, not of a cancelled
-    // run.
-    let report = WorkflowReplayer::new()
-        .register_fn("fork_pay_wf", fork_pay_wf_info().handler)
-        .replay_from_events(rt.load_history(forked).unwrap())
-        .await;
-    assert!(
-        matches!(
-            &report.status,
-            ReplayStatus::NonDeterminismDetected { expected, actual, .. }
-                if expected == "LocalActivityScheduled(fork_lookup)"
-                    && actual == "WorkflowCancelled"
-        ),
-        "{report}"
-    );
+    // The refused cycle stores none of its commands, as on Postgres. The
+    // cancel seals the run at the refused command, so the replay stops there.
+    assert_replays(rt.load_history(forked).unwrap()).await;
 }
 
 /// Mirrors `override_replaces_a_recorded_result`.
@@ -544,6 +530,50 @@ async fn a_fork_of_an_unregistered_workflow_is_refused() {
         matches!(&error, WorkflowForkError::WorkflowNotRegistered { workflow_name } if workflow_name == "retired_wf"),
         "unexpected error: {error}"
     );
+}
+
+/// A refusal from the other files of a fleet binds a caller-chosen key only.
+#[tokio::test]
+async fn a_fleet_refusal_binds_a_caller_key_only() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = rt
+        .start_workflow("fork_pay_wf", json!({ "tag": "fleet", "amount": 1 }))
+        .unwrap();
+    let refusal = || WorkflowForkError::WorkflowIdInUse {
+        workflow_id: "elsewhere".to_string(),
+    };
+
+    // A key that this file refuses gets the local refusal first.
+    let mut own_key = request(ForkEffects::Recorded);
+    own_key.workflow_id = column(&path, source, "workflow_id");
+    let error = fork_error(
+        rt.fork_in_fleet(source, own_key, Some(refusal()))
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(error, WorkflowForkError::InvalidOverride { .. }),
+        "unexpected error: {error}"
+    );
+
+    let mut free_key = request(ForkEffects::Recorded);
+    free_key.workflow_id = Some("elsewhere".to_string());
+    let error = fork_error(
+        rt.fork_in_fleet(source, free_key, Some(refusal()))
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(&error, WorkflowForkError::WorkflowIdInUse { workflow_id } if workflow_id == "elsewhere"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(execution_count(&path), 1, "a refused fork writes no row");
+
+    // A derived key cannot be held in another file, so the fork ignores it.
+    let derived = rt
+        .fork_in_fleet(source, request(ForkEffects::Recorded), Some(refusal()))
+        .unwrap();
+    assert_ne!(derived.new_exec_id, source);
+    assert_eq!(execution_count(&path), 2);
 }
 
 /// Mirrors `fork_refuses_a_workflow_id_in_use`.
@@ -892,6 +922,11 @@ async fn retention_keeps_the_source_of_a_running_recorded_fork() {
     // No drive runs the fork, so it stays `RUNNING`.
     let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
 
+    // The gate runs before the archive, so a kept source is not archived.
+    let archiver = ForkRaceArchiver::default();
+    let report = archive_two_hours_on(&mut rt, &archiver).await;
+    assert_eq!(report.removed, 0, "the fork reads the source");
+    assert!(archiver.ids().is_empty(), "a kept source is not archived");
     assert_eq!(purge_two_hours_on(&mut rt), 0, "the fork reads the source");
     assert!(column(&path, source, "state").is_some());
 
@@ -900,6 +935,134 @@ async fn retention_keeps_the_source_of_a_running_recorded_fork() {
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     assert_eq!(purge_two_hours_on(&mut rt), 2, "no open fork reads it");
     assert_eq!(execution_count(&path), 0);
+}
+
+/// An archiver that records the id of each archived run.
+#[derive(Default)]
+struct ForkRaceArchiver {
+    archived: std::sync::Mutex<Vec<ExecutionId>>,
+}
+
+impl ForkRaceArchiver {
+    fn ids(&self) -> Vec<ExecutionId> {
+        self.archived.lock().unwrap().clone()
+    }
+}
+
+impl autumn_harvest::HistoryArchiver for ForkRaceArchiver {
+    fn archive(
+        &self,
+        doc: &autumn_harvest::history_export::HistoryExportDocument,
+    ) -> autumn_harvest::ArchiverFuture<'_> {
+        self.archived.lock().unwrap().push(doc.execution_id);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The policy of [`purge_two_hours_on`].
+fn one_hour() -> PurgePolicy {
+    PurgePolicy::new().max_age(std::time::Duration::from_secs(3600))
+}
+
+fn two_hours_on() -> Timestamp {
+    Timestamp::now() + jiff::SignedDuration::from_hours(2)
+}
+
+/// One archive pass of [`one_hour`], two hours on.
+async fn archive_two_hours_on(
+    rt: &mut SqliteRuntime,
+    archiver: &ForkRaceArchiver,
+) -> autumn_harvest_sqlite::PurgeReport {
+    autumn_harvest_sqlite::purge_with_archiver_as_of(
+        rt,
+        two_hours_on(),
+        &one_hour(),
+        archiver,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap()
+}
+
+/// Mirrors `a_fork_committed_after_the_scan_keeps_the_source`. The fork
+/// commits after the read and before the commit of the archive. The commit
+/// checks the fork pin again.
+#[tokio::test]
+async fn a_fork_committed_after_the_scan_keeps_the_source() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "race", "amount": 1 })).await;
+    let archiver = ForkRaceArchiver::default();
+
+    let mut batch = rt
+        .select_archive_batch_as_of(two_hours_on(), &one_hour())
+        .unwrap()
+        .expect("the source is a candidate");
+    batch
+        .archive(None, &archiver, std::time::Duration::from_secs(30))
+        .await;
+    assert_eq!(archiver.ids(), vec![source], "the gate passed the source");
+    let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
+    let report = rt.commit_archive_batch(batch).unwrap();
+    assert_eq!(report.removed, 0, "the commit saw the new fork");
+    assert!(column(&path, source, "state").is_some());
+
+    rt.terminate(forked, "done").unwrap();
+    assert_eq!(purge_two_hours_on(&mut rt), 2, "no open fork reads it");
+}
+
+/// Mirrors `a_fork_in_flight_at_the_delete_keeps_the_source`. A second
+/// connection holds the write lock while it adds a recorded fork. The
+/// commit waits for that lock, then sees the fork.
+#[tokio::test]
+async fn a_fork_in_flight_at_the_delete_keeps_the_source() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "in-flight", "amount": 1 })).await;
+    let archiver = ForkRaceArchiver::default();
+    let mut batch = rt
+        .select_archive_batch_as_of(two_hours_on(), &one_hour())
+        .unwrap()
+        .expect("the source is a candidate");
+    batch
+        .archive(None, &archiver, std::time::Duration::from_secs(30))
+        .await;
+
+    let fork_id = ExecutionId::new();
+    let (locked, held) = std::sync::mpsc::channel();
+    let writer = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let mut raw = rusqlite::Connection::open(&path).unwrap();
+            let tx = raw
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            // A fork with no marker reads its source, as a recorded fork does.
+            tx.execute(
+                "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, \
+                 input_json, state, start_source, start_source_ref) \
+                 VALUES (?1, 'fork_pay_wf', ?1, '{}', 'RUNNING', 'fork', ?2)",
+                rusqlite::params![fork_id.to_string(), source.to_string()],
+            )
+            .unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tx.commit().unwrap();
+        })
+    };
+    held.recv().unwrap();
+    let report = rt.commit_archive_batch(batch).unwrap();
+    writer.join().unwrap();
+    assert_eq!(report.removed, 0, "the commit saw the held fork");
+    assert!(column(&path, source, "state").is_some());
+
+    execute(
+        &path,
+        "UPDATE harvest_executions SET state = 'COMPLETED', \
+         closed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000000 WHERE exec_id = ?1",
+        fork_id,
+    );
+    assert_eq!(purge_two_hours_on(&mut rt), 2, "no open fork reads it");
 }
 
 /// Mirrors `retention_deletes_the_source_once_its_recorded_forks_end`, with
@@ -1008,4 +1171,98 @@ async fn retention_moves_past_more_pinned_sources_than_one_call_reads() {
         assert!(calls < 3, "the pass ends past the pinned runs");
         cursor = report.next_cursor;
     }
+}
+
+/// Moves the close time of `exec` three hours back, so a purge with a
+/// one-hour window counted from now takes it.
+fn age(path: &std::path::Path, exec: ExecutionId) {
+    execute(
+        path,
+        "UPDATE harvest_executions SET closed_at = closed_at - 10800000000 \
+         WHERE exec_id = ?1",
+        exec,
+    );
+}
+
+/// Seals `exec` `FAILED` now and stores one dead letter of `task_type` for
+/// it, as a quarantine does.
+fn dead_letter_the_fork(path: &std::path::Path, exec: ExecutionId, task_type: &str) {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let now = Timestamp::now().as_microsecond();
+    raw.execute(
+        "UPDATE harvest_executions SET state = 'FAILED', closed_at = ?2 WHERE exec_id = ?1",
+        rusqlite::params![exec.to_string(), now],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+            quota_key) \
+         VALUES (?1, ?2, 'default', ?3, ?4, NULL, '{}', 'poison', 3, ?5, NULL, NULL, \
+                 'fork_pay_wf', NULL)",
+        rusqlite::params![
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            task_type,
+            exec.to_string(),
+            now,
+        ],
+    )
+    .unwrap();
+}
+
+/// Purges each run closed over one hour ago.
+fn purge_aged(rt: &mut SqliteRuntime) -> u64 {
+    rt.purge_terminal_as_of(Timestamp::now(), std::time::Duration::from_secs(3600))
+        .unwrap()
+}
+
+/// Mirrors `retention_keeps_the_source_of_a_dead_lettered_recorded_fork`.
+///
+/// A dead-lettered recorded fork is `FAILED`, but a redrive can reopen it.
+/// So it keeps its source until the dead letter goes.
+#[tokio::test]
+async fn retention_keeps_the_source_of_a_dead_lettered_recorded_fork() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "dlq", "amount": 1 })).await;
+    let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
+    age(&path, source);
+    dead_letter_the_fork(&path, forked, "workflow");
+
+    assert_eq!(purge_aged(&mut rt), 0, "a redrive can reopen the fork");
+    assert!(column(&path, source, "state").is_some());
+
+    execute(
+        &path,
+        "DELETE FROM harvest_dead_letters WHERE exec_id = ?1",
+        forked,
+    );
+    assert_eq!(purge_aged(&mut rt), 1, "nothing can reopen the fork");
+    assert!(matches!(
+        rt.describe(source),
+        Err(SqliteError::ExecutionNotFound(_))
+    ));
+    assert_eq!(column(&path, forked, "state").as_deref(), Some("FAILED"));
+}
+
+/// Mirrors `retention_ignores_a_callback_dead_letter_of_a_fork`.
+///
+/// A callback dead letter redrives only a delivery, so it never reopens the
+/// fork. The pin matches its type in any case, as a redrive does.
+#[tokio::test]
+async fn retention_ignores_a_callback_dead_letter_of_a_fork() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _) = runtime(&path);
+    let source = completed_source(&mut rt, json!({ "tag": "dlq-cb", "amount": 1 })).await;
+    let forked = fork(&mut rt, source, request(ForkEffects::Recorded));
+    age(&path, source);
+    dead_letter_the_fork(&path, forked, "callback");
+
+    assert_eq!(purge_aged(&mut rt), 1, "a delivery cannot reopen the fork");
+    assert!(matches!(
+        rt.describe(source),
+        Err(SqliteError::ExecutionNotFound(_))
+    ));
 }

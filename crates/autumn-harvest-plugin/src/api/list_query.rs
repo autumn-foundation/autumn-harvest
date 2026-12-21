@@ -155,12 +155,9 @@ pub(super) fn apply_search_attr_filters<'a>(
 
 /// Whether the default `GET /workflows` list should hide synthetic liveness canary runs.
 ///
-/// Canary rows are excluded by default. A caller that explicitly filters to a
-/// canary `workflow_name` opts back in and sees them. Such a name is one that
-/// [`autumn_harvest::canary::is_canary_workflow`] matches.
-pub(super) fn exclude_canary_from_list(workflow_name: Option<&str>) -> bool {
-    !workflow_name.is_some_and(autumn_harvest::canary::is_canary_workflow)
-}
+/// The rule is [`autumn_harvest::canary::exclude_canary_from_list`]. The
+/// SQLite list calls the same rule.
+pub(super) use autumn_harvest::canary::exclude_canary_from_list;
 
 /// Apply the synthetic liveness canary list exclusion to a workflow-list query.
 ///

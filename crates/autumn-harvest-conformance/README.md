@@ -32,9 +32,8 @@ For a scenario that SQLite supports, the test asserts:
 2. The same history for each execution, after the comparison rules below.
 3. The same outcome and the same update results.
 4. Rule R1: each history replays with `ReplaySucceeded` on the core
-   `WorkflowReplayer`. Rule R2: a history that an operator cancelled or
-   terminated gets the same verdict on both backends. The core replayer
-   does not model an operator end.
+   `WorkflowReplayer`. A history that an operator cancelled or terminated
+   replays up to its `WorkflowCancelled` seal, so the rule covers it too.
 5. Rule C1: the workflow code emits each command that the scenario covers.
    The replay debugger shows the commands on each backend. A kind in
    `NOT_SEEN_IN_REPLAY` needs its event instead, if it has one.

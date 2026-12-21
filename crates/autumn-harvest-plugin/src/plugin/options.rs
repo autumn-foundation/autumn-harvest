@@ -52,6 +52,8 @@ impl HarvestPlugin {
             sqlite_per_tenant: false,
             #[cfg(feature = "sqlite")]
             sqlite_tenant_replica: None,
+            #[cfg(feature = "sqlite")]
+            sqlite_slots: None,
         }
     }
 
@@ -147,10 +149,37 @@ impl HarvestPlugin {
         self
     }
 
+    /// Export the audit rows to a sink (issue #953).
+    ///
+    /// It calls `HarvestBuilder::audit_export`, so it works on both
+    /// backends. The fields are the `audit_export_*` options of the
+    /// builder. A bad webhook, a webhook with no secret or a short chain key
+    /// fails the start. See `docs/audit-export.md`.
+    #[must_use]
+    pub fn audit_export(
+        mut self,
+        config: autumn_harvest::audit_export::AuditExportBuilderConfig,
+    ) -> Self {
+        self.builder = self.builder.audit_export(config);
+        self
+    }
+
     /// Configure the background retention job (history/audit pruning).
     #[must_use]
     pub fn retention(mut self, config: autumn_harvest::retention::RetentionConfig) -> Self {
         self.builder = self.builder.retention(config);
+        self
+    }
+
+    /// Ship the history of each run to `archiver` before retention removes
+    /// the run.
+    ///
+    /// It calls `HarvestBuilder::history_archiver`, so it works on both
+    /// backends. A failed or a timed-out archive keeps the run until the next
+    /// pass. `RetentionConfig::archival_timeout_secs` bounds each archive.
+    #[must_use]
+    pub fn history_archiver(mut self, archiver: impl autumn_harvest::HistoryArchiver) -> Self {
+        self.builder = self.builder.history_archiver(archiver);
         self
     }
 
@@ -334,6 +363,20 @@ impl HarvestPlugin {
     #[must_use]
     pub const fn sqlite_per_tenant(mut self) -> Self {
         self.sqlite_per_tenant = true;
+        self
+    }
+
+    /// Spread the runs over `shard_count` Harvest files, one for each slot of
+    /// a named SQLite fleet.
+    ///
+    /// The count is a power of two from 1 to 16384. Each run lands on the
+    /// slot that the shard router picks, as a Postgres run lands on its
+    /// shard. `[harvest.sqlite.slots]` sets the same mode, and its values
+    /// win. It refuses [`Self::sqlite_per_tenant`].
+    #[cfg(feature = "sqlite")]
+    #[must_use]
+    pub const fn sqlite_slots(mut self, shard_count: u32) -> Self {
+        self.sqlite_slots = Some(shard_count);
         self
     }
 

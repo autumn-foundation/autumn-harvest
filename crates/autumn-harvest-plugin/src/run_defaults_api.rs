@@ -9,6 +9,9 @@
 //! shard. See [`autumn_harvest::run_defaults`] for the precedence and the
 //! cache.
 //!
+//! Each change and its success audit row commit in one transaction. A
+//! failed audit insert rolls the change back, and the route answers 500.
+//!
 //! A change reaches new starts in this process at once, through a write
 //! through to the cache. Other processes see it within their refresh period.
 //! `recompute_in_flight` also moves the SLA deadline of the runs that are in
@@ -21,6 +24,11 @@
 //! a stored cap. It refuses a limit for a type with no concurrency policy. It
 //! also refuses a limit for a latest-wins type, because a later drop of that
 //! limit cancels runs in flight.
+//!
+//! The SQLite twin of the routes is in `sqlite/type_defaults.rs`. A SQLite
+//! file stores no cap on a task row. It defers one workflow task at a time
+//! and reads the limit at each claim. So its raise report has the same
+//! shape, with no raised task.
 //!
 //! A change to a quota cap applies to the next admission, in every process
 //! within its refresh period. Each admission reads the caps again, so no row
@@ -40,6 +48,7 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::concurrency::ConcurrencyPolicy;
 use autumn_harvest::error::HarvestError;
+use autumn_harvest::info::WorkflowInfo;
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::quota::{QuotaLimits, QuotaLimitsPatch, QuotaPolicy};
@@ -55,14 +64,11 @@ use axum::extract::{Extension, Json, Path};
 use diesel_async::AsyncPgConnection;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{
-    HarvestApiRuntime, HarvestApiState, acquire_conn, audit_context, deserialize_tristate,
-    map_error,
-};
+use crate::api::{HarvestApiState, acquire_conn, audit_context, deserialize_tristate, map_error};
 use crate::shard_fanout::UnavailableShard;
 use crate::state::HarvestDbPool;
 
-const ROUTE: &str = "PATCH /admin/workflow-types/{workflow_name}/run-defaults";
+pub const ROUTE: &str = "PATCH /admin/workflow-types/{workflow_name}/run-defaults";
 
 /// The run-default fields, in whole seconds. `None` sets no value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -253,6 +259,22 @@ pub struct RunDefaultsPatchRequest {
 }
 
 impl RunDefaultsPatchRequest {
+    /// The change that the request asks for.
+    pub fn change<'a>(&'a self, workflow_name: &'a str, actor: &'a str) -> RunDefaultChange<'a> {
+        RunDefaultChange {
+            workflow_name,
+            patch: self.patch(),
+            clear: self.clear_override,
+            actor,
+            reason: self.reason.as_deref(),
+        }
+    }
+
+    /// Whether the request asks to move the SLA of the runs in flight.
+    pub const fn recompute_in_flight(&self) -> bool {
+        self.recompute_in_flight
+    }
+
     fn patch(&self) -> RunDefaultPatch {
         let to_duration = |value: Option<Option<u64>>| value.map(|v| v.map(Duration::from_secs));
         RunDefaultPatch {
@@ -311,16 +333,18 @@ impl RunDefaultsPatchRequest {
     }
 
     /// Whether the request can change the effective concurrency limit.
-    const fn touches_concurrency_limit(&self) -> bool {
+    pub const fn touches_concurrency_limit(&self) -> bool {
         self.concurrency_limit.is_some() || self.clear_override
     }
 }
 
 /// The code values of a type, or `None` when this process does not register it.
 ///
-/// A unified DAG counts, because its runs take the values of its shadow type.
-fn code_fields(runtime: &HarvestApiRuntime, workflow_name: &str) -> Option<RunDefaultFields> {
-    match runtime.registry().workflows.get(workflow_name) {
+/// `info` is the registered workflow of the name. `is_dag` says whether a
+/// unified DAG has the name. A unified DAG counts, because its runs take the
+/// values of its shadow type.
+pub fn code_fields(info: Option<&WorkflowInfo>, is_dag: bool) -> Option<RunDefaultFields> {
+    match info {
         Some(info) => Some(RunDefaultFields {
             execution_timeout: info.execution_timeout,
             sla: info.sla,
@@ -336,52 +360,26 @@ fn code_fields(runtime: &HarvestApiRuntime, workflow_name: &str) -> Option<RunDe
                 .map(RetryLimits::of)
                 .unwrap_or_default(),
         }),
-        None if runtime.is_registered_dag(workflow_name) => Some(RunDefaultFields::default()),
+        None if is_dag => Some(RunDefaultFields::default()),
         None => None,
     }
 }
 
-/// The code concurrency policy of a type. A DAG declares none.
-fn code_policy(runtime: &HarvestApiRuntime, workflow_name: &str) -> Option<ConcurrencyPolicy> {
-    runtime
-        .registry()
-        .workflows
-        .get(workflow_name)
-        .and_then(|info| info.concurrency)
-}
-
-/// The code quota policy of a type (issue #2408). A DAG declares none.
-fn code_quota(runtime: &HarvestApiRuntime, workflow_name: &str) -> Option<QuotaPolicy> {
-    runtime
-        .registry()
-        .workflows
-        .get(workflow_name)
-        .and_then(|info| info.quota)
-}
-
-/// The code retry policy of a type (issue #2409). A DAG declares none.
-fn code_retry(runtime: &HarvestApiRuntime, workflow_name: &str) -> Option<RetryPolicy> {
-    runtime
-        .registry()
-        .workflows
-        .get(workflow_name)
-        .and_then(|info| info.retry_policy.clone())
-}
-
-/// The code policies that an override applies to.
+/// The code policies that an override applies to. A DAG declares none.
 #[derive(Debug, Clone)]
-struct CodePolicies {
+pub struct CodePolicies {
     concurrency: Option<ConcurrencyPolicy>,
     quota: Option<QuotaPolicy>,
     retry: Option<RetryPolicy>,
 }
 
 impl CodePolicies {
-    fn of(runtime: &HarvestApiRuntime, workflow_name: &str) -> Self {
+    /// The policies of the registered workflow `info`, if any.
+    pub fn of(info: Option<&WorkflowInfo>) -> Self {
         Self {
-            concurrency: code_policy(runtime, workflow_name),
-            quota: code_quota(runtime, workflow_name),
-            retry: code_retry(runtime, workflow_name),
+            concurrency: info.and_then(|info| info.concurrency),
+            quota: info.and_then(|info| info.quota),
+            retry: info.and_then(|info| info.retry_policy.clone()),
         }
     }
 }
@@ -392,7 +390,7 @@ impl CodePolicies {
 /// quota policy with no admission cap keeps its code caps, as at admission.
 /// The retry fields are those of the next failure of a run that stores the
 /// code policy, before the fleet ceiling.
-fn effective_fields(
+pub fn effective_fields(
     code: RunDefaultFields,
     policies: &CodePolicies,
     stored: Option<&RunDefaultOverride>,
@@ -430,12 +428,15 @@ fn effective_fields(
 
 /// The reports that a `PATCH` adds to the view.
 #[derive(Default)]
-struct Reports {
-    recompute: Option<RecomputeReport>,
-    concurrency_raise: Option<ConcurrencyRaiseReport>,
+pub struct Reports {
+    /// The in-flight recompute, when the request asked for one.
+    pub recompute: Option<RecomputeReport>,
+    /// The raise of the waiting starts, when the request can change the limit.
+    pub concurrency_raise: Option<ConcurrencyRaiseReport>,
 }
 
-fn view(
+/// The view of the run defaults of `workflow_name`.
+pub fn view(
     workflow_name: &str,
     code: RunDefaultFields,
     policies: &CodePolicies,
@@ -453,7 +454,8 @@ fn view(
     }
 }
 
-fn not_registered(workflow_name: &str) -> AutumnError {
+/// The 404 of a type that this process does not register.
+pub fn not_registered(workflow_name: &str) -> AutumnError {
     AutumnError::not_found_msg(format!("workflow type '{workflow_name}' is not registered"))
 }
 
@@ -463,14 +465,15 @@ pub async fn get_run_defaults(
     Path(workflow_name): Path<String>,
 ) -> Result<Json<RunDefaultsView>, AutumnError> {
     let runtime = api_state.runtime().map_err(map_error)?;
-    let code =
-        code_fields(&runtime, &workflow_name).ok_or_else(|| not_registered(&workflow_name))?;
+    let info = runtime.registry().workflows.get(&workflow_name);
+    let code = code_fields(info, runtime.is_registered_dag(&workflow_name))
+        .ok_or_else(|| not_registered(&workflow_name))?;
     let pool = api_state.storage_pool().map_err(map_error)?;
     let mut conn = acquire_conn(pool.default_pool()).await?;
     let stored = get_run_default_override(&mut conn, &workflow_name)
         .await
         .map_err(map_error)?;
-    let policies = CodePolicies::of(&runtime, &workflow_name);
+    let policies = CodePolicies::of(info);
     Ok(Json(view(
         &workflow_name,
         code,
@@ -480,19 +483,15 @@ pub async fn get_run_defaults(
     )))
 }
 
-/// Insert one `workflow_type.run_defaults` audit row.
-///
-/// A failed request logs its audit error and keeps its own error. A
-/// succeeded request returns the audit error, because an unaudited change
-/// must not report success.
-async fn audit_patch(
-    conn: &mut AsyncPgConnection,
-    ctx: (&str, &str, Option<&str>),
-    workflow_name: &str,
-    error_summary: Option<&str>,
-) -> Result<(), AutumnError> {
+/// One `workflow_type.run_defaults` audit row. `error_summary` is `None`
+/// for a succeeded change.
+const fn audit_record<'a>(
+    ctx: (&'a str, &'a str, Option<&'a str>),
+    workflow_name: &'a str,
+    error_summary: Option<&'a str>,
+) -> NewAuditRecord<'a> {
     let (actor, source, request_id) = ctx;
-    let record = NewAuditRecord {
+    NewAuditRecord {
         actor,
         operation: OP_WORKFLOW_TYPE_RUN_DEFAULTS,
         target_type: TARGET_WORKFLOW_TYPE,
@@ -508,14 +507,22 @@ async fn audit_patch(
         error_summary,
         shard_id: None,
         source,
-    };
-    match audit::insert_audit(conn, &record).await {
-        Ok(_) => Ok(()),
-        Err(error) if error_summary.is_some() => {
-            tracing::warn!(error = %error, workflow_name, "audit insert failed for run defaults");
-            Ok(())
-        }
-        Err(error) => Err(map_error(error)),
+    }
+}
+
+/// Insert one failed `workflow_type.run_defaults` audit row.
+///
+/// The insert is best effort. A failed insert logs its error, and the
+/// request keeps its own error.
+async fn audit_patch(
+    conn: &mut AsyncPgConnection,
+    ctx: (&str, &str, Option<&str>),
+    workflow_name: &str,
+    error_summary: &str,
+) {
+    let record = audit_record(ctx, workflow_name, Some(error_summary));
+    if let Err(error) = audit::insert_audit(conn, &record).await {
+        tracing::warn!(error = %error, workflow_name, "audit insert failed for run defaults");
     }
 }
 
@@ -653,7 +660,7 @@ pub const CONCURRENCY_RAISE_SETTLE_DELAY: Duration =
 ///
 /// A later raise lifts a row that an earlier one missed. For example, a
 /// caller transaction can hold an uncommitted start through the first one.
-const SETTLE_MULTIPLES: [u32; 3] = [1, 6, 30];
+pub const SETTLE_MULTIPLES: [u32; 3] = [1, 6, 30];
 
 /// Raise the stored cap of the live rows of a type on every shard, now and
 /// again at each settle wait (issue #2407).
@@ -790,38 +797,92 @@ fn refuse_retry_fields(
 /// The fleet ceiling on `max_attempts` of this process (issue #2409).
 ///
 /// The API start path and the registry each hold one. The lower one wins.
-fn attempts_ceiling(api_state: &HarvestApiState, runtime: &HarvestApiRuntime) -> Option<u32> {
-    match (
-        api_state.max_workflow_attempts(),
-        runtime.registry().max_workflow_attempts_ceiling,
-    ) {
+pub fn attempts_ceiling(api: Option<u32>, registry: Option<u32>) -> Option<u32> {
+    match (api, registry) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
 }
 
 /// The reason to refuse a request for a registered type, if any.
-fn refusal(
+///
+/// `is_dag` says whether a unified DAG has the name. `ceiling` is the fleet
+/// ceiling on `max_attempts`.
+pub fn refusal(
     request: &RunDefaultsPatchRequest,
-    api_state: &HarvestApiState,
-    runtime: &HarvestApiRuntime,
-    workflow_name: &str,
+    is_dag: bool,
+    ceiling: Option<u32>,
     policies: &CodePolicies,
 ) -> Option<String> {
-    if request.sets_chain_cap() && runtime.is_registered_dag(workflow_name) {
+    if request.sets_chain_cap() && is_dag {
         return Some(
             "a DAG declares no chain cap, so chain_execution_timeout_secs is refused".to_string(),
         );
     }
     refuse_concurrency_limit(request, policies.concurrency)
         .or_else(|| refuse_quota_caps(request, policies.quota))
-        .or_else(|| {
-            refuse_retry_fields(
-                request,
-                policies.retry.as_ref(),
-                attempts_ceiling(api_state, runtime),
-            )
-        })
+        .or_else(|| refuse_retry_fields(request, policies.retry.as_ref(), ceiling))
+}
+
+/// The request of a `PATCH`, or the summary of its 400.
+///
+/// The handler unwraps the body, so a bad body is the 400 of the route with
+/// an audit row, not the plain-text 422 of axum.
+pub fn parse_request(
+    request: Result<Json<RunDefaultsPatchRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<RunDefaultsPatchRequest, String> {
+    match request {
+        Ok(Json(request)) if request.is_empty() => Err(String::from(
+            "empty patch: set sla_secs, execution_timeout_secs, \
+             chain_execution_timeout_secs, concurrency_limit, \
+             quota_max_active_executions, quota_max_history_bytes, \
+             quota_max_dead_letters, retry_max_attempts, \
+             retry_initial_interval_ms, retry_max_interval_ms, clear_override \
+             or recompute_in_flight",
+        )),
+        Ok(Json(request)) => Ok(request),
+        Err(rejection) => Err(format!("invalid request body: {}", rejection.body_text())),
+    }
+}
+
+/// The error of a failed override write.
+///
+/// A bad override is a 400. Any other failure maps as `map_error` does.
+pub fn write_error(error: HarvestError) -> AutumnError {
+    match error {
+        HarvestError::Config(message) => {
+            AutumnError::bad_request_msg(format!("invalid run-default override: {message}"))
+        }
+        other => map_error(other),
+    }
+}
+
+/// The report of the concurrency raise of a backend that stores no cap.
+///
+/// The SQLite backend defers one workflow task at a time and reads the
+/// limit at each claim. So a waiting start needs no raise. The report keeps
+/// the shape of the Postgres raise.
+#[cfg(feature = "sqlite")]
+pub const fn no_raise() -> ConcurrencyRaiseReport {
+    ConcurrencyRaiseReport {
+        raised_tasks: 0,
+        unavailable_shards: Vec::new(),
+        superseded: false,
+    }
+}
+
+/// Whether a `PATCH` reports a concurrency raise.
+///
+/// It does when the request can change the limit of a type with a policy.
+pub const fn raises_concurrency(
+    request: &RunDefaultsPatchRequest,
+    policies: &CodePolicies,
+    effective: RunDefaultFields,
+) -> Option<(ConcurrencyPolicy, u32)> {
+    match (policies.concurrency, effective.concurrency_limit) {
+        (Some(policy), Some(limit)) if request.touches_concurrency_limit() => Some((policy, limit)),
+        _ => None,
+    }
 }
 
 /// `PATCH /admin/workflow-types/{workflow_name}/run-defaults`.
@@ -837,70 +898,54 @@ pub async fn patch_run_defaults(
     let (actor, source, request_id) = audit_context(&headers, &api_state);
     let ctx = (actor.as_str(), source.as_str(), request_id.as_deref());
 
-    // Unwrapped in the handler, so a bad body is this route's 400 with an
-    // audit row, not the plain-text 422 of axum.
-    let request = match request {
-        Ok(Json(request)) if request.is_empty() => Err(String::from(
-            "empty patch: set sla_secs, execution_timeout_secs, \
-             chain_execution_timeout_secs, concurrency_limit, \
-             quota_max_active_executions, quota_max_history_bytes, \
-             quota_max_dead_letters, retry_max_attempts, \
-             retry_initial_interval_ms, retry_max_interval_ms, clear_override \
-             or recompute_in_flight",
-        )),
-        Ok(Json(request)) => Ok(request),
-        Err(rejection) => Err(format!("invalid request body: {}", rejection.body_text())),
-    };
-    let request = match request {
+    let request = match parse_request(request) {
         Ok(request) => request,
         Err(summary) => {
-            audit_patch(&mut conn, ctx, &workflow_name, Some(&summary)).await?;
+            audit_patch(&mut conn, ctx, &workflow_name, &summary).await;
             return Err(AutumnError::bad_request_msg(summary));
         }
     };
-    let Some(code) = code_fields(&runtime, &workflow_name) else {
+    let info = runtime.registry().workflows.get(&workflow_name);
+    let is_dag = runtime.is_registered_dag(&workflow_name);
+    let Some(code) = code_fields(info, is_dag) else {
         audit_patch(
             &mut conn,
             ctx,
             &workflow_name,
-            Some("workflow type not registered"),
+            "workflow type not registered",
         )
-        .await?;
+        .await;
         return Err(not_registered(&workflow_name));
     };
-    let policies = CodePolicies::of(&runtime, &workflow_name);
-    if let Some(summary) = refusal(&request, &api_state, &runtime, &workflow_name, &policies) {
-        audit_patch(&mut conn, ctx, &workflow_name, Some(&summary)).await?;
+    let policies = CodePolicies::of(info);
+    let ceiling = attempts_ceiling(
+        api_state.max_workflow_attempts(),
+        runtime.registry().max_workflow_attempts_ceiling,
+    );
+    if let Some(summary) = refusal(&request, is_dag, ceiling, &policies) {
+        audit_patch(&mut conn, ctx, &workflow_name, &summary).await;
         return Err(AutumnError::bad_request_msg(summary));
     }
 
-    let change = RunDefaultChange {
-        workflow_name: &workflow_name,
-        patch: request.patch(),
-        clear: request.clear_override,
-        actor: &actor,
-        reason: request.reason.as_deref(),
-    };
-    let stored = match update_run_default_override(&mut conn, &change).await {
+    let change = request.change(&workflow_name, &actor);
+    let stored = match commit_change(&mut conn, ctx, &change).await {
         Ok(stored) => stored,
-        Err(error) => {
+        Err(failure) => {
+            let error = match failure {
+                ChangeFailure::Write(error) | ChangeFailure::Audit(error) => error,
+            };
             let summary = error.to_string();
-            audit_patch(&mut conn, ctx, &workflow_name, Some(&summary)).await?;
-            return Err(match error {
-                HarvestError::Config(message) => {
-                    AutumnError::bad_request_msg(format!("invalid run-default override: {message}"))
-                }
-                other => map_error(other),
-            });
+            audit_patch(&mut conn, ctx, &workflow_name, &summary).await;
+            return Err(write_error(error));
         }
     };
-    // Write through, so this process applies the change to its next start.
+    // Write through after the commit, so this process applies the change to
+    // its next start. A change that rolled back never reaches the cache.
     let cache = runtime.registry().run_defaults();
     cache.write_through(
         &workflow_name,
         stored.as_ref().map(|s| s.fields).unwrap_or_default(),
     );
-    audit_patch(&mut conn, ctx, &workflow_name, None).await?;
     // The recompute takes its own connections, the default shard among them.
     // Holding this one would starve a small pool.
     drop(conn);
@@ -915,6 +960,44 @@ pub async fn patch_run_defaults(
     .run(code, &policies, effective)
     .await?;
     Ok(Json(view(&workflow_name, code, &policies, stored, reports)))
+}
+
+/// Why a change did not commit.
+enum ChangeFailure {
+    /// The store refused or failed the write.
+    Write(HarvestError),
+    /// The audit insert failed, so the write rolled back.
+    Audit(HarvestError),
+}
+
+impl From<diesel::result::Error> for ChangeFailure {
+    fn from(error: diesel::result::Error) -> Self {
+        Self::Write(error.into())
+    }
+}
+
+/// Write the change and its succeeded audit row in one transaction.
+///
+/// So a change never applies without its audit row. A failed audit insert
+/// rolls the change back, and the route answers 500.
+async fn commit_change(
+    conn: &mut AsyncPgConnection,
+    ctx: (&str, &str, Option<&str>),
+    change: &RunDefaultChange<'_>,
+) -> Result<Option<RunDefaultOverride>, ChangeFailure> {
+    use diesel_async::AsyncConnection;
+
+    let record = audit_record(ctx, change.workflow_name, None);
+    Box::pin(conn.transaction(async |conn| {
+        let stored = update_run_default_override(conn, change)
+            .await
+            .map_err(ChangeFailure::Write)?;
+        audit::insert_audit(conn, &record)
+            .await
+            .map_err(ChangeFailure::Audit)?;
+        Ok(stored)
+    }))
+    .await
 }
 
 /// What the shard passes of a `PATCH` read.
@@ -938,7 +1021,7 @@ impl PassInput<'_> {
         policies: &CodePolicies,
         effective: RunDefaultFields,
     ) -> Result<Reports, AutumnError> {
-        let recompute = if self.request.recompute_in_flight {
+        let recompute = if self.request.recompute_in_flight() {
             let job = ShardJob::Recompute {
                 code_sla: code.sla,
                 sla: effective.sla,
@@ -952,16 +1035,68 @@ impl PassInput<'_> {
         } else {
             None
         };
-        let concurrency_raise = match (policies.concurrency, effective.concurrency_limit) {
-            (Some(policy), Some(limit)) if self.request.touches_concurrency_limit() => Some(
+        let concurrency_raise = match raises_concurrency(self.request, policies, effective) {
+            Some((policy, limit)) => Some(
                 raise_on_every_shard(self.api_state, self.pool, self.workflow_name, policy, limit)
                     .await?,
             ),
-            _ => None,
+            None => None,
         };
         Ok(Reports {
             recompute,
             concurrency_raise,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodePolicies, RunDefaultsPatchRequest, attempts_ceiling, refusal};
+    use autumn_harvest::policy::RetryPolicy;
+
+    fn request(body: serde_json::Value) -> RunDefaultsPatchRequest {
+        serde_json::from_value(body).expect("a valid body")
+    }
+
+    fn retrying() -> CodePolicies {
+        CodePolicies {
+            concurrency: None,
+            quota: None,
+            retry: Some(RetryPolicy::default()),
+        }
+    }
+
+    /// The lower of the two ceilings wins, and one ceiling alone applies.
+    #[test]
+    fn the_lower_attempts_ceiling_wins() {
+        assert_eq!(attempts_ceiling(Some(5), Some(3)), Some(3));
+        assert_eq!(attempts_ceiling(Some(2), None), Some(2));
+        assert_eq!(attempts_ceiling(None, Some(4)), Some(4));
+        assert_eq!(attempts_ceiling(None, None), None);
+    }
+
+    /// Both backends refuse a `retry_max_attempts` above the ceiling with
+    /// the same text, and accept one at the ceiling.
+    #[test]
+    fn a_retry_max_attempts_above_the_ceiling_is_refused() {
+        let over = request(serde_json::json!({ "retry_max_attempts": 4 }));
+        assert_eq!(
+            refusal(&over, false, Some(3), &retrying()).as_deref(),
+            Some("retry_max_attempts must be at most the fleet ceiling (3)")
+        );
+        let at = request(serde_json::json!({ "retry_max_attempts": 3 }));
+        assert_eq!(refusal(&at, false, Some(3), &retrying()), None);
+        assert_eq!(refusal(&over, false, None, &retrying()), None);
+    }
+
+    /// A DAG refuses a chain cap, and a `null` sets none.
+    #[test]
+    fn a_dag_refuses_a_chain_cap() {
+        let none = CodePolicies::of(None);
+        let set = request(serde_json::json!({ "chain_execution_timeout_secs": 60 }));
+        assert!(refusal(&set, true, None, &none).is_some());
+        assert_eq!(refusal(&set, false, None, &none), None);
+        let clear = request(serde_json::json!({ "chain_execution_timeout_secs": null }));
+        assert_eq!(refusal(&clear, true, None, &none), None);
     }
 }

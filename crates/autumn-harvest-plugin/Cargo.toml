@@ -362,6 +362,12 @@ required-features = ["sqlite"]
 name = "sqlite_plugin_fleet_wake"
 required-features = ["sqlite"]
 
+# Slot mode: the runs of one app spread over the slot files of a named
+# SQLite fleet. It needs no Docker.
+[[test]]
+name = "sqlite_plugin_slots"
+required-features = ["sqlite"]
+
 # The durable agent under `HarvestPlugin` on SQLite. It needs no Docker.
 [[test]]
 name = "sqlite_plugin_agent"

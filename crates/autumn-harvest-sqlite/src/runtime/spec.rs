@@ -1,11 +1,16 @@
 //! Activity bodies, activity specs and workflow policies.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use autumn_harvest::ActivityHandlerFn;
 use autumn_harvest::context::ActivityContext;
 use autumn_harvest::llm_ledger::LlmCall;
+use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::run_defaults::{RunDefaultFields, RunDefaultsCache};
+use autumn_harvest::workflow_retry::{self, RetryPolicySource};
 use jiff::Timestamp;
 use serde_json::Value;
 
@@ -149,19 +154,77 @@ impl ActivitySpec {
             dispatch: crate::dispatch::DispatchSpec::default(),
         }
     }
+
+    /// The values of a new schedule of `name`: the code values, with the
+    /// operator override of `cache` applied.
+    ///
+    /// The Postgres worker resolves them in the same way when it stores the
+    /// task row. An engine activity takes no override. A command override
+    /// still wins over the result, so each caller tries it first.
+    ///
+    /// The cap comes from the shared resolver
+    /// [`RunDefaultsCache::effective_activity_cap`]. `activities` holds each
+    /// registered spec. An activity that shares its key with another one
+    /// keeps its code cap.
+    pub(crate) fn schedule_defaults(
+        &self,
+        name: &str,
+        cache: &RunDefaultsCache,
+        activities: &HashMap<String, Self>,
+    ) -> autumn_harvest::activity_defaults::ActivityDefaults {
+        let code = autumn_harvest::activity_defaults::ActivityDefaults {
+            retry_policy: self.default_retry_policy.clone(),
+            start_to_close: self.start_to_close,
+            heartbeat_timeout: self.dispatch.heartbeat_timeout,
+            schedule_to_start: self.dispatch.schedule_to_start,
+            schedule_to_close: self.schedule_to_close,
+            max_concurrent: self.dispatch.concurrency.as_ref().map(|(_, cap)| *cap),
+        };
+        let declared_cap = code.max_concurrent;
+        let mut defaults = if autumn_harvest::activity_defaults::is_reserved_activity(name) {
+            code
+        } else {
+            cache.apply_activity(name, code)
+        };
+        defaults.max_concurrent = cache.effective_activity_cap(name, declared_cap, || {
+            autumn_harvest::activity_defaults::key_sharer_by_key(
+                activities
+                    .iter()
+                    .map(|(other, spec)| (other.as_str(), spec.dispatch.task_key())),
+                name,
+            )
+            .is_some()
+        });
+        defaults
+    }
+
+    /// The attempt cap of a task whose resolved default policy is `policy`.
+    ///
+    /// A policy sets the cap, with at least one attempt, as the registration
+    /// derives it. With no policy, the cap of the spec applies.
+    pub(crate) fn attempts_under(&self, policy: Option<&RetryPolicy>) -> u32 {
+        policy.map_or(self.max_attempts, |policy| policy.max_attempts.max(1))
+    }
 }
 
 /// The run and admission declarations of a registered workflow (issue
 /// #2029).
+///
+/// Each field stays private to this file. A start reads a policy through
+/// [`WorkflowPolicies::get`], which applies the run-default overrides of an
+/// operator. A guard test keeps the fields private.
+#[derive(Clone)]
 pub struct WorkflowPolicy {
     /// `#[workflow(execution_timeout = ..)]`.
-    pub(super) execution_timeout: Option<std::time::Duration>,
+    execution_timeout: Option<std::time::Duration>,
+    /// `#[workflow(chain_execution_timeout = ..)]`.
+    chain_execution_timeout: Option<std::time::Duration>,
     /// `#[workflow(retry = ..)]`.
-    pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
+    retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
     /// `#[workflow(sla = ..)]`.
-    pub(super) sla: Option<std::time::Duration>,
+    sla: Option<std::time::Duration>,
     /// The admission options of the type.
-    pub(super) admission: super::admission::AdmissionPolicy,
+    admission: super::admission::AdmissionPolicy,
 }
 
 impl WorkflowPolicy {
@@ -169,28 +232,193 @@ impl WorkflowPolicy {
     pub(super) fn of(info: &autumn_harvest::WorkflowInfo) -> Self {
         Self {
             execution_timeout: info.execution_timeout,
+            chain_execution_timeout: info.chain_execution_timeout,
             retry_policy: info.retry_policy.clone(),
             sla: info.sla,
             admission: super::admission::AdmissionPolicy::of(info),
         }
     }
+
+    /// This policy with the override `fields` of its type.
+    ///
+    /// The rules are those of `RunDefaultFields`, which the Postgres
+    /// registry applies. An unset field keeps the declared value. A
+    /// latest-wins concurrency policy keeps its declared limit. A type with
+    /// no quota policy gets none.
+    fn with_overrides(&self, fields: &RunDefaultFields) -> Self {
+        let (execution_timeout, sla) = fields.apply(self.execution_timeout, self.sla);
+        let mut admission = self.admission.clone();
+        admission.concurrency = fields.apply_concurrency(admission.concurrency);
+        admission.quota = fields.apply_quota(admission.quota);
+        Self {
+            execution_timeout,
+            chain_execution_timeout: fields.apply_chain(self.chain_execution_timeout),
+            retry_policy: self.retry_policy.clone(),
+            sla,
+            admission,
+        }
+    }
+
+    /// The execution timeout of a new run.
+    pub(super) const fn execution_timeout(&self) -> Option<std::time::Duration> {
+        self.execution_timeout
+    }
+
+    /// The chain cap of a new chain, before the fleet ceiling.
+    pub(super) const fn chain_execution_timeout(&self) -> Option<std::time::Duration> {
+        self.chain_execution_timeout
+    }
+
+    /// The SLA of a new run, before the clamp to its timeout.
+    pub(super) const fn sla(&self) -> Option<std::time::Duration> {
+        self.sla
+    }
+
+    /// The declared workflow retry policy.
+    pub(super) const fn retry_policy(&self) -> Option<&autumn_harvest::policy::RetryPolicy> {
+        self.retry_policy.as_ref()
+    }
+
+    /// The admission options of a new run: concurrency, quota and the rest.
+    pub(super) const fn admission(&self) -> &super::admission::AdmissionPolicy {
+        &self.admission
+    }
+}
+
+/// The policy of each registered type, and the run-default overrides that
+/// apply to it.
+///
+/// A standalone runtime owns its cache and reloads it from its own file.
+/// An app can install one shared cache on many runtimes instead. Its owner
+/// then reloads it, as the plugin does from the control file.
+pub struct WorkflowPolicies {
+    /// The declared policy of each type, by name.
+    declared: HashMap<String, WorkflowPolicy>,
+    /// The overrides of an operator. A cache that never loaded applies none.
+    run_defaults: Arc<RunDefaultsCache>,
+    /// Whether this runtime reloads `run_defaults` from its own file.
+    owns_cache: bool,
+}
+
+impl Default for WorkflowPolicies {
+    fn default() -> Self {
+        Self {
+            declared: HashMap::new(),
+            run_defaults: Arc::default(),
+            owns_cache: true,
+        }
+    }
+}
+
+impl WorkflowPolicies {
+    /// Register the declared policy of `name`.
+    pub(super) fn insert(&mut self, name: String, policy: WorkflowPolicy) {
+        self.declared.insert(name, policy);
+    }
+
+    /// The effective policy of `name`: its declarations, with the
+    /// overrides of the cache. `None` for an unregistered type.
+    ///
+    /// The call reads memory only. A start applies the fleet ceilings and
+    /// its clamps to the result, as on Postgres.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<WorkflowPolicy> {
+        let declared = self.declared.get(name)?;
+        Some(self.run_defaults.get(name).map_or_else(
+            || declared.clone(),
+            |fields| declared.with_overrides(&fields),
+        ))
+    }
+
+    /// The run-default cache.
+    pub(super) const fn run_defaults(&self) -> &Arc<RunDefaultsCache> {
+        &self.run_defaults
+    }
+
+    /// Install a shared cache. Its owner reloads it from then on.
+    pub(super) fn install(&mut self, cache: Arc<RunDefaultsCache>) {
+        self.run_defaults = cache;
+        self.owns_cache = false;
+    }
+
+    /// Whether the runtime reloads the cache from its own file.
+    pub(super) const fn owns_cache(&self) -> bool {
+        self.owns_cache
+    }
+}
+
+/// The fleet ceilings of the run timeouts and of the retry attempts, as
+/// `HarvestBuilder` sets them.
+///
+/// `max_workflow_execution_timeout` caps a declared `execution_timeout`. It
+/// is never a default. `max_workflow_chain_timeout` caps a declared
+/// `chain_execution_timeout` of a start, and it is also the chain cap of a
+/// start whose type declares none. `max_workflow_attempts` caps the
+/// `max_attempts` of the retry policy that a start stores. It also caps the
+/// attempts of an override at each failure. The default sets no ceiling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunCeilings {
+    /// `HarvestBuilder::max_workflow_execution_timeout`.
+    pub max_workflow_execution_timeout: Option<std::time::Duration>,
+    /// `HarvestBuilder::max_workflow_chain_timeout`.
+    pub max_workflow_chain_timeout: Option<std::time::Duration>,
+    /// `HarvestBuilder::max_workflow_attempts`.
+    pub max_workflow_attempts: Option<u32>,
+}
+
+/// The stored JSON of the retry policy of a new run, as Postgres stores it.
+///
+/// The fleet ceiling clamps `max_attempts`. A schedule policy carries its
+/// source, so an override does not apply to it at a failure. A type policy
+/// stores the plain JSON, which a file from an older build holds too.
+pub(super) fn stored_retry_json(
+    policy: &RetryPolicy,
+    source: RetryPolicySource,
+    ceilings: RunCeilings,
+) -> SqliteResult<String> {
+    let policy = workflow_retry::clamp_attempts(policy.clone(), ceilings.max_workflow_attempts);
+    Ok(match source {
+        RetryPolicySource::Type => serde_json::to_string(&policy)?,
+        RetryPolicySource::Schedule => workflow_retry::encode_stored(&policy, source).to_string(),
+    })
 }
 
 /// The [`store::RunConfig`] of a fresh run that starts at `now`, from its
-/// type's `policy` (issue #2029). A start and a child start share it.
+/// type's `policy` and the fleet `ceilings` (issue #2029).
+///
+/// The execution ceiling caps a declared timeout, and the SLA clamps to the
+/// capped timeout. The chain cap and the chain ceiling resolve with the
+/// shared [`effective_chain_timeout`] rule, so the ceiling is also the
+/// default. Each start path shares this function.
+///
+/// [`effective_chain_timeout`]: autumn_harvest::timeout_rules::effective_chain_timeout
 pub fn fresh_run_config(
     policy: Option<&WorkflowPolicy>,
+    ceilings: RunCeilings,
     now: i64,
 ) -> SqliteResult<store::RunConfig> {
     // Round up, so a sub-millisecond timeout never fires at once.
     let timeout_ms = policy
-        .and_then(|p| p.execution_timeout)
+        .and_then(WorkflowPolicy::execution_timeout)
+        .map(|timeout| {
+            ceilings
+                .max_workflow_execution_timeout
+                .map_or(timeout, |ceiling| timeout.min(ceiling))
+        })
         .map(duration_to_millis_ceil);
     let retry_policy_json = policy
-        .and_then(|p| p.retry_policy.as_ref())
-        .map(serde_json::to_string)
+        .and_then(WorkflowPolicy::retry_policy)
+        .map(|retry| stored_retry_json(retry, RetryPolicySource::Type, ceilings))
         .transpose()?;
-    let sla_ms = sla_budget_ms(policy.and_then(|p| p.sla), timeout_ms);
+    let sla_ms = sla_budget_ms(policy.and_then(WorkflowPolicy::sla), timeout_ms);
+    let chain_ms = signed_millis_ceil(autumn_harvest::timeout_rules::effective_chain_timeout(
+        policy
+            .and_then(WorkflowPolicy::chain_execution_timeout)
+            .and_then(autumn_harvest::time::from_std_bounded),
+        ceilings
+            .max_workflow_chain_timeout
+            .and_then(autumn_harvest::time::from_std_bounded),
+    ));
     Ok(store::RunConfig {
         execution_timeout_ms: timeout_ms,
         deadline_at: timeout_ms.map(|ms| now.saturating_add(ms)),
@@ -202,7 +430,79 @@ pub fn fresh_run_config(
         sla_ms,
         sla_deadline_at: sla_ms.map(|ms| now.saturating_add(ms)),
         tenant: None,
+        chain_execution_timeout_ms: chain_ms,
+        chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
     })
+}
+
+/// The [`store::RunConfig`] of a child of `policy` that starts at `now`.
+///
+/// The rules are those of the Postgres child path. An awaited child keeps
+/// the declared run timeout of its type, with no execution ceiling. The
+/// chain ceiling caps its declared chain cap, but it is no default. A
+/// detached child gets no run timeout and no chain cap, so its SLA has no
+/// timeout to clamp it. The attempts ceiling clamps the retry policy of a
+/// detached child, as the Postgres detached spawn does.
+pub fn child_run_config(
+    policy: Option<&WorkflowPolicy>,
+    ceilings: RunCeilings,
+    detached: bool,
+    now: i64,
+) -> SqliteResult<store::RunConfig> {
+    // Only the attempts ceiling applies to the fresh values. The child
+    // rules below decide the timeouts.
+    let attempts_only = RunCeilings {
+        max_workflow_attempts: ceilings.max_workflow_attempts,
+        ..RunCeilings::default()
+    };
+    let config = fresh_run_config(policy, attempts_only, now)?;
+    if detached {
+        let sla_ms = sla_budget_ms(policy.and_then(WorkflowPolicy::sla), None);
+        return Ok(store::RunConfig {
+            execution_timeout_ms: None,
+            deadline_at: None,
+            sla_ms,
+            sla_deadline_at: sla_ms.map(|ms| now.saturating_add(ms)),
+            chain_execution_timeout_ms: None,
+            chain_deadline_at: None,
+            ..config
+        });
+    }
+    let chain_ms = signed_millis_ceil(autumn_harvest::timeout_rules::child_chain_timeout(
+        policy
+            .and_then(WorkflowPolicy::chain_execution_timeout)
+            .and_then(autumn_harvest::time::from_std_bounded),
+        ceilings
+            .max_workflow_chain_timeout
+            .and_then(autumn_harvest::time::from_std_bounded),
+    ));
+    Ok(store::RunConfig {
+        chain_execution_timeout_ms: chain_ms,
+        chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
+        ..config
+    })
+}
+
+/// The chain deadline `timeout_ms` after `anchor`, both in epoch
+/// milliseconds, as Postgres stores it.
+///
+/// A deadline past the jiff range but inside the range of a Postgres
+/// timestamp saturates to [`Timestamp::MAX`]. A deadline past that range is
+/// `None`, so the run has no chain deadline. It is never `i64::MAX`.
+pub(super) fn chain_deadline_at(anchor: i64, timeout_ms: i64) -> Option<i64> {
+    autumn_harvest::time::checked_add_chrono_range(
+        autumn_harvest::time::from_millisecond_clamped(anchor),
+        jiff::SignedDuration::from_millis(timeout_ms),
+    )
+    .map(Timestamp::as_millisecond)
+}
+
+/// A chain cap in whole milliseconds, rounded up. A negative cap is no
+/// cap.
+fn signed_millis_ceil(duration: Option<jiff::SignedDuration>) -> Option<i64> {
+    duration
+        .and_then(|d| std::time::Duration::try_from(d).ok())
+        .map(duration_to_millis_ceil)
 }
 
 /// The stored SLA budget of a run, as the Postgres start resolves it.

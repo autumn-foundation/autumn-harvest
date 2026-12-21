@@ -462,12 +462,16 @@ pub enum ContinueAsNewMatch {
 }
 
 /// The replayed state of a keyed-entity snapshot (issue #2259).
+///
+/// `V` is what the caller read from the recorded value. The public
+/// [`HistoryMatcher::match_entity_snapshot`](super::HistoryMatcher::match_entity_snapshot)
+/// reads a copy of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntitySnapshotMatch {
+pub enum EntitySnapshotMatch<V = Value> {
     /// The cursor held a snapshot of the expected name. It was consumed.
     Matched {
-        /// The recorded snapshot value.
-        value: Value,
+        /// What the caller read from the recorded snapshot value.
+        value: V,
     },
     /// The cursor held another event. The history predates issue #2259, so
     /// this position records no snapshot. The cursor is left in place.

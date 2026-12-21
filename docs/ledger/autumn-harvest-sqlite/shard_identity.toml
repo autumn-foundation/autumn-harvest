@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/shard_identity.rs`. See `docs/ledger/README.md`.
+
+["claim"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["write", "read"]
+tables = ["harvest_shard_identity"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/shard_identity.md"
+
+["read"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_shard_identity"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/shard_identity.md"

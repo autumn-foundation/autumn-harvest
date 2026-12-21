@@ -39,6 +39,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 /// A deferring type: `concurrency(key = "input.tenant", limit = 2)`.
 const DEFER_WF: &str = "tenant_sync";
 /// A latest-wins type: `concurrency(key = "input.doc", limit = 3,
@@ -307,6 +310,7 @@ async fn audit_statuses(url: &str) -> Vec<String> {
 async fn concurrency_entry(app: &axum::Router, key: &str, workflow_name: &str) -> Value {
     let (status, body) = request_json(app, "GET", "/admin/concurrency", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wire_contract::concurrency_shape(&body);
     let group = body
         .as_array()
         .expect("array")

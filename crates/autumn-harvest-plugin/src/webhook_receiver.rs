@@ -638,8 +638,8 @@ async fn sqlite_dispatch(
     delivery_id: Option<&str>,
     payload: &serde_json::Value,
 ) -> Option<axum::response::Response> {
-    let handle = match api_state.sqlite_handle()? {
-        Ok(handle) => handle,
+    let files = match api_state.sqlite_files()? {
+        Ok(files) => files,
         Err(error) => {
             return Some(error_response(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -651,7 +651,7 @@ async fn sqlite_dispatch(
     let workflow_id = workflow_id.as_str().to_string();
     Some(match target {
         WebhookTarget::Starts { workflow } => {
-            crate::sqlite::triggers::start(&handle, workflow, Some(workflow_id), payload.clone())
+            crate::sqlite::triggers::start(&files, workflow, Some(workflow_id), payload.clone())
                 .await
         }
         WebhookTarget::SignalsWithStart {
@@ -659,7 +659,7 @@ async fn sqlite_dispatch(
             signal_name,
         } => {
             crate::sqlite::triggers::signal_with_start(
-                &handle,
+                &files,
                 workflow,
                 workflow_id,
                 signal_name.to_string(),

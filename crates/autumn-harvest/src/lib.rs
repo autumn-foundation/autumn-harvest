@@ -575,6 +575,10 @@ pub mod shard_fence;
 /// Shard rebalancing: migrating quiescent workflow executions across shards
 /// (issue #964).
 pub mod shard_rebalance;
+/// Backend-neutral shard rules: placement, schedules, fan-out and slot sets.
+///
+/// Ungated, so a backend without the `db` feature places a run as Postgres does.
+pub mod shard_rules;
 /// Shared, immutable JSON payload for the workflow start path (issue #1733).
 pub mod shared_json;
 // The signal stash of the matcher (issue #2349).
@@ -633,6 +637,14 @@ pub mod throttle_forecast;
 pub mod time;
 /// Per-execution timeline read model (issue #739).
 pub mod timeline;
+/// Backend-neutral workflow timeout rules: the chain cap of a start or a
+/// child, and the deadline that fired.
+///
+/// Ungated, so a backend without the `db` feature resolves a chain cap as
+/// Postgres does.
+pub mod timeout_rules;
+/// The rules of a stored TLS key exchange policy. Shared by both backends.
+pub mod tls_policy_rules;
 #[cfg(any(test, feature = "testing"))]
 pub mod trace_export;
 /// The triage patch and its merge rule (issue #759). Shared by both backends.
@@ -674,6 +686,8 @@ pub mod notify;
 /// A background loop that its caller spawns or runs.
 #[cfg(feature = "db")]
 pub mod prepared_loop;
+/// Progress chunks and durable stream rules that both backends share.
+pub mod progress;
 #[cfg(feature = "db")]
 #[doc(hidden)]
 pub mod queue;
@@ -682,6 +696,8 @@ pub mod ramp_guard;
 /// Keep a by-id task row statement on the primary key.
 #[doc(hidden)]
 pub mod row_guard;
+/// The rules of a run-default override. Shared by both backends.
+pub mod run_default_rules;
 /// Operator overrides for per-type `sla` and `execution_timeout` (issue #2387).
 pub mod run_defaults;
 #[cfg(feature = "sandbox-activities")]
@@ -957,7 +973,7 @@ pub use testing::{
     ReplayBlocked, ReplayDrift, ReplayDriftReport, ReplayVerifier, ReportFormat, TestRunOutcome,
     TestRunStatus, WorkflowTestEnv, WorkflowTestRun,
 };
-#[cfg(all(feature = "db", any(test, feature = "testing")))]
+#[cfg(any(test, feature = "testing"))]
 pub use testing::{
     CanaryFailureDetail, CanaryTypeSummary, CanaryVerdict, ReplayCanaryOptions, ReplayCanaryReport,
 };

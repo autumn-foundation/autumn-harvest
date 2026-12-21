@@ -158,20 +158,25 @@ fn millis(value: i64) -> Timestamp {
     autumn_harvest::time::from_millisecond_clamped(value)
 }
 
+/// The count query of [`count`].
+const COUNT_SQL: &str = "SELECT state, workflow_name, count(*) FROM harvest_executions \
+     WHERE substr(workflow_name, 1, 22) <> '__harvest_canary_probe' \
+       AND (?1 IS NULL OR cast(workflow_name as blob) = cast(?1 as blob)) \
+       AND (json_array_length(?2) = 0 \
+            OR cast(state as blob) IN (SELECT cast(value as blob) FROM json_each(?2))) \
+       AND (?3 IS NULL OR (typeof(started_at) = 'integer' AND started_at >= ?3)) \
+       AND (?4 IS NULL OR (typeof(started_at) = 'integer' AND started_at <= ?4)) \
+     GROUP BY state, workflow_name";
+
 /// See [`SqliteReader::count_executions`](crate::SqliteReader::count_executions).
 ///
 /// The filters compare as the listing does: by bytes, and a time bound
 /// matches only an integer time. A damaged row then counts as it lists.
+///
+/// The count never holds a canary run, as on Postgres. The last term names
+/// the literal prefix, and a test holds it equal to the core constant.
 pub fn count(conn: &Connection, filter: &CountFilter) -> SqliteResult<Vec<ExecutionCount>> {
-    let mut statement = conn.prepare_cached(
-        "SELECT state, workflow_name, count(*) FROM harvest_executions \
-         WHERE (?1 IS NULL OR cast(workflow_name as blob) = cast(?1 as blob)) \
-           AND (json_array_length(?2) = 0 \
-                OR cast(state as blob) IN (SELECT cast(value as blob) FROM json_each(?2))) \
-           AND (?3 IS NULL OR (typeof(started_at) = 'integer' AND started_at >= ?3)) \
-           AND (?4 IS NULL OR (typeof(started_at) = 'integer' AND started_at <= ?4)) \
-         GROUP BY state, workflow_name",
-    )?;
+    let mut statement = conn.prepare_cached(COUNT_SQL)?;
     let rows = statement.query_map(
         params![
             filter.workflow_name,
@@ -443,7 +448,7 @@ mod tests {
     use jiff::Timestamp;
     use rusqlite::Connection;
 
-    use super::{QUEUE_TASK_COUNTS_SQL, QueueTaskCounts, queue_task_counts};
+    use super::{COUNT_SQL, QUEUE_TASK_COUNTS_SQL, QueueTaskCounts, queue_task_counts};
     use crate::schema::SCHEMA;
 
     /// Add one task of `queue` in `state`, due at `run_at`.
@@ -456,6 +461,16 @@ mod tests {
             rusqlite::params![id, queue, state, run_at],
         )
         .unwrap();
+    }
+
+    /// The count names the core canary prefix as a literal, so a renamed
+    /// prefix fails here and not on a count that holds probe runs.
+    #[test]
+    fn the_count_names_the_core_canary_prefix() {
+        let prefix = autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX;
+        let term = format!("substr(workflow_name, 1, {}) <> '{prefix}'", prefix.len());
+        assert!(COUNT_SQL.contains(&term), "{COUNT_SQL}");
+        assert_eq!(crate::visibility::NOT_A_CANARY, term);
     }
 
     /// The counts split the live tasks of each queue as Postgres does. A

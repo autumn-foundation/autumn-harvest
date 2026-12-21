@@ -1,11 +1,13 @@
 //! One decision cycle and its failure seals.
 
 use autumn_harvest::frame::boxed;
+use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHistoryPolicy};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::HistoryCapReason;
+use crate::shard_identity::IdMint;
 use crate::{composition, dead_letter, queue, store, worker};
 
 use super::SqliteRuntime;
@@ -13,7 +15,9 @@ use super::admission;
 use super::cancel_seal::TIMED_OUT_STATE;
 use super::commands::is_dispatch;
 use super::outcome::{RunState, UNSUPPORTED_FEATURE_ERROR_TYPE};
-use super::run_rows::{RunFields, delete_open_rows, insert_run, start_retry, successor_config};
+use super::run_rows::{
+    ChainMode, RunFields, delete_open_rows, insert_run, start_retry, successor_config,
+};
 use super::start_tx::{FreshRun, SEALED_STATE};
 use super::successor::Successor;
 use super::terminal::{
@@ -112,6 +116,7 @@ impl SqliteRuntime {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
+                ceilings: self.run_ceilings,
             },
             history: failure.history,
             cycle: TerminalCycle::Failing,
@@ -137,6 +142,7 @@ impl SqliteRuntime {
                 retry.workflow_name,
                 retry.config.clone(),
                 &retry.plan,
+                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )?;
         } else {
             composition::close_execution(&tx, exec, &failure.terminal, clock.decided_at)?;
@@ -230,23 +236,30 @@ impl SqliteRuntime {
         self.seal_failed(exec, &event, &message, now, closed_at)
     }
 
-    /// End `exec` `TIMED_OUT` at its `deadline` (issue #2029).
+    /// End `exec` `TIMED_OUT` at its `deadline` of `kind` (issue #2029).
     ///
     /// One transaction appends `WorkflowExecutionTimedOut`, sets the state and
     /// the Postgres error text, and deletes the open rows. A `RUNNING` task
     /// is one of them. The terminal setter
     /// also releases the run's mutex locks. The event is the Postgres one, so
     /// the history replays on any backend.
+    ///
+    /// A chain timeout and a run timeout write the same event. The error text
+    /// and the timeout counter name the kind, as in the Postgres scan.
     pub(super) fn seal_timed_out(
         &mut self,
         exec: ExecutionId,
-        deadline: i64,
+        (deadline, kind): (i64, TimeoutKind),
         now: i64,
     ) -> SqliteResult<RunState> {
         let workflow_name = store::workflow_name_of(&self.conn, exec)?;
+        let timeout_type = match kind {
+            TimeoutKind::Chain => autumn_harvest::TimeoutType::WorkflowChain,
+            TimeoutKind::Run => autumn_harvest::TimeoutType::WorkflowExecution,
+        };
         let error = autumn_harvest::HarvestError::Timeout {
-            timeout_type: autumn_harvest::TimeoutType::WorkflowExecution,
-            task_name: workflow_name,
+            timeout_type,
+            task_name: workflow_name.clone(),
         }
         .to_string();
         let at = autumn_harvest::time::from_millisecond_clamped;
@@ -266,7 +279,8 @@ impl SqliteRuntime {
         composition::close_execution(&tx, exec, &event, now)?;
         tx.commit()?;
         self.forget_sealed_strikes()?;
-        tracing::warn!(%exec, %error, "workflow passed its execution_timeout");
+        self.record_timeout(&workflow_name, kind);
+        tracing::warn!(%exec, %error, "workflow passed its deadline");
         Ok(RunState::TimedOut(error))
     }
 
@@ -401,7 +415,9 @@ impl SqliteRuntime {
                 "continue-as-new dropped dispatched work; the old run never resumes"
             );
         }
-        let successor = ExecutionId::new();
+        // The successor keeps the slot of the file, as a Postgres successor
+        // keeps the shard of its row.
+        let successor = self.id_mint().exec_id();
         // A cross-type successor starts with the settings of its own type.
         let type_config = successor_run
             .keys
@@ -415,6 +431,7 @@ impl SqliteRuntime {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
+                ceilings: self.run_ceilings,
             },
             history: &history,
             cycle: TerminalCycle::Completing,
@@ -438,13 +455,18 @@ impl SqliteRuntime {
         )?;
         queue::delete_pending_tasks_for_execution(&tx, exec)?;
         queue::delete_unfired_timers_for_execution(&tx, exec)?;
+        let prior = store::run_config(&tx, exec)?;
         let config = match type_config {
             // A cross-type successor keeps the tenant of its run (issue #1977).
+            // The chain cap belongs to the chain, not to a type. So it keeps
+            // both chain values verbatim, as on Postgres.
             Some(config) => store::RunConfig {
-                tenant: store::run_tenant(&tx, exec)?,
+                tenant: prior.tenant,
+                chain_execution_timeout_ms: prior.chain_execution_timeout_ms,
+                chain_deadline_at: prior.chain_deadline_at,
                 ..config
             },
-            None => successor_config(store::run_config(&tx, exec)?, now, None, 1, None),
+            None => successor_config(prior, now, None, 1, None, ChainMode::Continue),
         };
         store::seal_execution(&tx, exec, SEALED_STATE)?;
         insert_run(
@@ -460,6 +482,7 @@ impl SqliteRuntime {
                 input_check: None,
                 admission: None,
                 gated: false,
+                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             },
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.

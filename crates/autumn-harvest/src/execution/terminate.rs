@@ -25,6 +25,7 @@ use crate::event::WorkflowEvent;
 use crate::models::WorkflowExecution;
 use crate::queue;
 use crate::schema::harvest_workflow_executions;
+pub use crate::shard_rules::workflow_id_slot_is_released;
 use crate::store;
 use crate::types::ExecutionId;
 
@@ -295,22 +296,4 @@ pub async fn terminate_workflow_execution(
     }
 
     Ok(cancel_result)
-}
-
-/// Whether `state` releases the `(workflow_name, workflow_id)` uniqueness
-/// slot (issue #1308).
-///
-/// Exactly `CONTINUED_AS_NEW` and `TERMINATED` — the two states the partial
-/// unique index `harvest_we_workflow_name_workflow_id_active_key` excludes.
-/// An ordinary terminal run (`COMPLETED`, `FAILED`, `CANCELLED`,
-/// `TIMED_OUT`) still occupies the key: `worker::resolve_successor_slot` and
-/// the re-run `RejectDuplicate` check both reject on it.
-///
-/// This is narrower than [`crate::erase::is_terminal_state`], which governs
-/// replay and delivery semantics, not uniqueness. A cross-shard occupancy
-/// check must use this definition, not that one. Otherwise it disagrees with
-/// the same-shard checks it stands in for.
-#[must_use]
-pub fn workflow_id_slot_is_released(state: &str) -> bool {
-    matches!(state, "CONTINUED_AS_NEW" | "TERMINATED")
 }

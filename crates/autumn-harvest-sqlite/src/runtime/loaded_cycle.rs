@@ -31,7 +31,7 @@ use super::cancel_seal::{
 use super::commands::{Applied, is_dispatch};
 use super::fork::recorded_fork_refusal;
 use super::outcome::RunState;
-use super::run_rows::retry_plan;
+use super::run_rows::{FailedRun, retry_plan};
 use super::start_tx::SEALED_STATE;
 use super::support::drive_span_meta;
 use super::terminal::{
@@ -122,9 +122,15 @@ impl SqliteRuntime {
             };
         }
         let workflow_name = row.workflow_name.clone();
+        let started_at = row.started_at;
         let began = std::time::Instant::now();
         let result = self.drive_open_cycle(exec, now, failure_now, row).await;
-        self.record_cycle_end(&workflow_name, began.elapsed(), &result);
+        let end = super::engine_metrics::CycleEnd {
+            elapsed: began.elapsed(),
+            started_at,
+            ended_at_ms: failure_now(),
+        };
+        self.record_cycle_end(&workflow_name, &end, &result);
         result
     }
 
@@ -144,12 +150,21 @@ impl SqliteRuntime {
         // then deletes it as a pending task.
         queue::reclaim_running_for_execution(&self.conn, exec)?;
 
-        // Issue #2029: a retry waits for its backoff, and a run past its
-        // deadline ends `TIMED_OUT` before it runs again.
+        // Issue #2029: a run past its deadline ends `TIMED_OUT` before it
+        // runs again, and a retry waits for its backoff.
         // A seal below can end a run that no cycle drove. The caller then
         // records its terminal, so the seal records its start first. A run
         // that only waits for its backoff records no start yet.
+        //
+        // The deadline check comes first. A retry carries the chain deadline
+        // of its chain, so that deadline can pass in the backoff. The
+        // Postgres scan ends such a retry at once. A run deadline counts
+        // from the end of the backoff, so it never fires in the backoff.
         let config = &row.config;
+        if let Some(fired) = config.fired_timeout(now) {
+            self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
+            return self.seal_timed_out(exec, fired, now);
+        }
         if config.start_at.is_some_and(|at| now < at) {
             // A retry that has not started yet has no work to clean up, so a
             // pending cancel ends it at once.
@@ -158,10 +173,6 @@ impl SqliteRuntime {
                 return self.seal_cancelled(exec, reason, None, now);
             }
             return Ok(RunState::WaitingTimer);
-        }
-        if let Some(deadline) = config.deadline_at.filter(|at| now >= *at) {
-            self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
-            return self.seal_timed_out(exec, deadline, now);
         }
         // A local activity waits for its retry backoff here. A pending cancel
         // skips the wait: the next attempt runs now, so the activity resolves
@@ -303,6 +314,7 @@ impl SqliteRuntime {
             cancel_reason.clone(),
             parent,
             now,
+            self.id_mint().context_shard(),
         );
         // Issue #2029: `ctx.deadline()` reports the stored deadline.
         (span_meta.execution_timeout, span_meta.deadline_at) = config.context_deadline();
@@ -415,6 +427,14 @@ impl SqliteRuntime {
                     None,
                     None,
                     keep,
+                    // The context gets no router. A non-default child
+                    // placement then keeps the `Config` refusal, and never
+                    // reads the Postgres process router. A `ParentShard`
+                    // child takes the slot of the file from `span_meta`.
+                    None,
+                    // A typed call resolves the operator override here, as on
+                    // a Postgres worker.
+                    Some(std::sync::Arc::clone(self.run_defaults())),
                     counted,
                 )
             })
@@ -441,14 +461,12 @@ impl SqliteRuntime {
         // to another run gets it as its arrival time. Postgres uses `NOW()`.
         let decided_at = failure_now();
 
-        // Issue #2029: the body can run past the deadline. Its outcome then
+        // Issue #2029: the body can run past a deadline. Its outcome then
         // does not commit, and the run ends `TIMED_OUT`. The as-of drive keeps
         // `failure_now() == now`, so this check changes nothing there.
-        if let Some(deadline) = config.deadline_at {
-            let after = failure_now();
-            if after >= deadline {
-                return self.seal_timed_out(exec, deadline, after);
-            }
+        let after = failure_now();
+        if let Some(fired) = config.fired_timeout(after) {
+            return self.seal_timed_out(exec, fired, after);
         }
 
         // Issue #2023: the #1804 caps. Each arm that writes checks them inside
@@ -576,6 +594,7 @@ impl SqliteRuntime {
                     registry: composition::Registry {
                         workflows: &self.workflows,
                         policies: &self.workflow_policies,
+                        ceilings: self.run_ceilings,
                     },
                     history,
                     cycle: TerminalCycle::Completing,
@@ -640,7 +659,18 @@ impl SqliteRuntime {
                 // `None`, so its stored form is unchanged.
                 let decoded = autumn_harvest::failure::decode_workflow_failure(&error);
                 // The delay counts from the failure, after the body ran.
-                let retry = retry_plan(&config, &decoded, exec, failure_now())?;
+                let failed = FailedRun {
+                    config: &config,
+                    workflow_name: &workflow_name,
+                    exec,
+                };
+                let retry = retry_plan(
+                    &failed,
+                    &decoded,
+                    self.run_defaults(),
+                    self.run_ceilings.max_workflow_attempts,
+                    failure_now(),
+                )?;
                 let failure = CycleFailure {
                     ingest: &ingest,
                     history,
@@ -735,6 +765,8 @@ impl SqliteRuntime {
                 let metrics = std::sync::Arc::clone(&self.metrics);
                 // A clone of the `Arc`, so the drive can borrow `self` mutably.
                 let write_ledger = self.write_ledger.clone();
+                // A clone of the `Arc`, so the drive can borrow `self` mutably.
+                let activity_defaults = std::sync::Arc::clone(self.run_defaults());
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -747,7 +779,7 @@ impl SqliteRuntime {
                     quota: self
                         .workflow_policies
                         .get(&workflow_name)
-                        .and_then(|p| p.admission.quota),
+                        .and_then(|p| p.admission().quota),
                     labels: &labels,
                     breakers: &breakers,
                     cost_hold: cost_hold.as_ref(),
@@ -756,6 +788,12 @@ impl SqliteRuntime {
                         codecs: &codecs,
                     }),
                     metrics: metrics.as_ref(),
+                    activity_defaults: &activity_defaults,
+                    shard_label: self
+                        .shard_identity
+                        .as_ref()
+                        .and_then(|identity| u16::try_from(identity.slot.as_i32()).ok())
+                        .unwrap_or(0),
                     write_ledger: write_ledger.as_ref(),
                 };
                 let mut kept = None;
@@ -868,7 +906,8 @@ impl SqliteRuntime {
             return Ok(RunState::InProgress);
         }
         let settle_after_first_terminal = worker::activity_race_in_flight(history, commands);
-        let deadline = store::run_config(&self.conn, exec)?.deadline_at;
+        let config = store::run_config(&self.conn, exec)?;
+        let deadline = config.earliest_deadline();
         let drain = boxed(|| {
             worker::drain_ready(
                 &mut self.conn,
@@ -881,18 +920,23 @@ impl SqliteRuntime {
                 self.claim_sync,
             )
         });
-        // Issue #2029: the workflow deadline bounds the drain. A body past it
-        // is dropped, as a dropped drive drops it (issue #2024). The seal then
-        // removes its `RUNNING` task.
+        // Issue #2029: the first deadline of the run bounds the drain. That is
+        // the run deadline or the chain deadline. The drive awaits the drain
+        // serially, so no later pass can end the run while a body runs.
+        // A body past the bound is dropped, as a dropped drive drops it (issue
+        // #2024). The seal then removes its `RUNNING` task.
         let drained = match deadline {
-            Some(at) => {
-                let left = at.saturating_sub(failure_now()).unsigned_abs();
+            Some((at, kind)) => {
+                // A deadline that passed in the apply leaves no budget.
+                let left = at.saturating_sub(failure_now()).max(0).unsigned_abs();
                 let finished =
                     worker::within_budget(drain, std::time::Duration::from_millis(left)).await;
-                match finished {
-                    Some(drained) => drained?,
-                    None => return self.seal_timed_out(exec, at, failure_now().max(at)),
-                }
+                let Some(drained) = finished else {
+                    let now = failure_now().max(at);
+                    let fired = config.fired_timeout(now).unwrap_or((at, kind));
+                    return self.seal_timed_out(exec, fired, now);
+                };
+                drained?
             }
             None => drain.await?,
         };

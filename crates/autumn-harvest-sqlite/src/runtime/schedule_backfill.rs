@@ -2,6 +2,7 @@
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::OverlapPolicy;
+use autumn_harvest::workflow_retry::RetryPolicySource;
 use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -11,12 +12,14 @@ use crate::schedule::{self, ScheduleSummary};
 use crate::schedule_backfill::{
     self, BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL,
 };
+use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
 use super::admission::{self, AdmissionPolicy, SlotGate};
 use super::checks::check_input_cap;
 use super::run_rows::RunFields;
+use super::spec::stored_retry_json;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 /// The Postgres skip reason of a slot that already has a run.
@@ -39,6 +42,8 @@ struct Dispatch<'a> {
     admission: Option<&'a AdmissionPolicy>,
     cap: u64,
     now: i64,
+    /// How each run mints its exec id.
+    mint: IdMint<'a>,
 }
 
 /// What one slot start did.
@@ -81,6 +86,7 @@ impl SqliteRuntime {
         let started_at = (self.now_fn)();
         let now = started_at.as_millisecond();
         let mut config = self.start_config(workflow_name, now)?;
+        let policy = self.workflow_policies.get(workflow_name);
         let cap = self.input_cap(workflow_name);
         let mut tx = self.conn.transaction()?;
         let row = schedule::list(&tx)?
@@ -88,7 +94,11 @@ impl SqliteRuntime {
             .find(|row| row.workflow_name == workflow_name)
             .ok_or_else(|| SqliteError::ScheduleNotFound(workflow_name.to_string()))?;
         if let Some(retry) = &row.retry_policy {
-            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+            config.retry_policy_json = Some(stored_retry_json(
+                retry,
+                RetryPolicySource::Schedule,
+                self.run_ceilings,
+            )?);
         }
         let dag = row.dag_name.is_some();
         let dispatch = Dispatch {
@@ -100,12 +110,12 @@ impl SqliteRuntime {
             },
             dag,
             config: &config,
-            admission: self
-                .workflow_policies
-                .get(workflow_name)
-                .map(|p| &p.admission),
+            admission: policy
+                .as_ref()
+                .map(crate::runtime::WorkflowPolicy::admission),
             cap,
             now,
+            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         };
         if !request.dry_run && !self.workflows.contains_key(workflow_name) {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
@@ -304,6 +314,7 @@ fn start_one(
         input_check: None,
         admission: dispatch.admission,
         gated: false,
+        mint: dispatch.mint,
     };
     let outcome = start_in_tx(
         conn,

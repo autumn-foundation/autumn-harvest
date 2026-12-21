@@ -41,8 +41,10 @@ A short path such as `audit_chain.rs` is relative to
   digests (`migrations/20260506000000_harvest_audit_log/up.sql`).
 - In the keyed chain, a missing row shows as a sequence gap, and a changed
   row shows as a hash break (`audit_chain.rs:24-27`).
-- Today SQLite has no audit export. The SQLite plugin does not read the
-  audit export options. The audit-export routes are `ROUTE_GAPS` of #2947.
+- When this record was written, SQLite had no audit export. The SQLite
+  plugin did not read the audit export options. The audit-export routes
+  were `ROUTE_GAPS` of #2947. The SQLite plugin now runs the audit export.
+  See the SQLite backend guide.
 - `harvest_audit_log` is a hot table (online-migrations.md section 1).
 - On SQLite a trigger refuses each `UPDATE` of `harvest_audit_log`
   (`autumn-harvest-sqlite/src/auth.rs:76-80`).

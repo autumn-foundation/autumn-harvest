@@ -39,7 +39,6 @@ use super::diagnose::{
     resolve_required_capabilities, task_has_eligible_worker,
 };
 use super::dlq::validate_bulk_min_attempts;
-use super::durable_stream::durable_stream_cursor;
 use super::eligibility::sort_reason_codes;
 use super::external_handoffs::parse_external_handoff_filters;
 use super::fairness::merge_paused_queue_rows;
@@ -49,16 +48,13 @@ use super::history_export::{
     parse_history_sample_export_query, terminal_workflow_states,
 };
 use super::history_export_load::{
-    HistorySampleExportWork, SampleByteBudget, build_sample_manifest, export_history_candidate,
-    history_export_candidates_sql, history_sample_candidates_sql, shard_population,
-    sort_history_export_candidates, stratify_sample_rows,
+    export_history_candidate, history_export_candidates_sql, history_sample_candidates_sql,
 };
 use super::lifecycle::{conflict_from, rerun_workflow};
 use super::list_filters::{
-    CmpOp, DEFAULT_WORKFLOW_LIMIT, HistoryBatchExportWork, HistoryExportCandidate,
-    HistoryExportFailure, HistoryExportQuery, HistorySampleCandidate, HistorySampleExportQuery,
-    MAX_EXTERNAL_HANDOFF_LIMIT, MAX_WORKFLOW_CHILDREN_LIMIT, MAX_WORKFLOW_LIMIT,
-    SearchAttrPredicate, WorkflowSortOrder,
+    CmpOp, DEFAULT_WORKFLOW_LIMIT, HistoryExportCandidate, HistoryExportQuery,
+    HistorySampleCandidate, HistorySampleExportQuery, MAX_EXTERNAL_HANDOFF_LIMIT,
+    MAX_WORKFLOW_CHILDREN_LIMIT, MAX_WORKFLOW_LIMIT, SearchAttrPredicate, WorkflowSortOrder,
 };
 use super::list_query::{
     build_workflow_fanout_page, exclude_canary_from_list, resolve_expected_shard_pools,
@@ -111,6 +107,10 @@ use super::workflow_read::{
     get_workflow_result, last_known_on_not_found, respond_with_workflow_result,
     workflow_result_pending_response, workflow_result_response,
 };
+use crate::history_bundle::{
+    HistoryBatchExportWork, HistoryExportFailure, HistorySampleExportWork, SampleByteBudget,
+    SampleCandidate, build_sample_manifest, shard_population, stratify_sample_rows,
+};
 use crate::schedule_runs;
 use crate::shard_fanout::{self, FanoutStatus, ShardObservation, collect_fanout_rows};
 use crate::state::HarvestDbPool;
@@ -144,47 +144,6 @@ use jiff_diesel::ToDiesel;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-// ── Durable stream resume cursor ──────────────────────────
-
-fn last_event_id(value: &str) -> axum::http::HeaderMap {
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        "last-event-id",
-        axum::http::HeaderValue::from_str(value).expect("header value"),
-    );
-    headers
-}
-
-#[test]
-fn durable_stream_cursor_reads_the_query_then_the_header() {
-    let none = axum::http::HeaderMap::new();
-    assert_eq!(durable_stream_cursor(None, &none).ok(), Some(None));
-    assert_eq!(
-        durable_stream_cursor(None, &last_event_id(" 41 ")).ok(),
-        Some(Some(41))
-    );
-    assert_eq!(
-        durable_stream_cursor(Some(7), &last_event_id("41")).ok(),
-        Some(Some(7)),
-        "the query parameter wins over the header"
-    );
-    assert_eq!(
-        durable_stream_cursor(Some(u64::MAX), &none).ok(),
-        Some(Some(i64::MAX)),
-        "an offset above i64::MAX clamps, so the reader gets nothing more"
-    );
-}
-
-#[test]
-fn durable_stream_cursor_rejects_a_malformed_header() {
-    for bad in ["abc", "-1", "1.5", ""] {
-        assert!(
-            durable_stream_cursor(None, &last_event_id(bad)).is_err(),
-            "{bad:?} must be a 400"
-        );
-    }
-}
 
 // ── One ramp id per keyed build-routing fan-out ────────────
 
@@ -4014,17 +3973,19 @@ fn sort_history_export_candidates_orders_globally_before_limit() {
         uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").expect("valid uuid");
     let newest_shard1 =
         uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000003").expect("valid uuid");
-    let mut candidates = vec![
+    let candidates = vec![
         test_history_export_candidate(older_shard0, 0, base),
         test_history_export_candidate(newer_shard0, 0, base + jiff::SignedDuration::from_mins(1)),
         test_history_export_candidate(newest_shard1, 1, base + jiff::SignedDuration::from_mins(2)),
     ];
 
-    sort_history_export_candidates(&mut candidates);
+    let mut candidates: Vec<crate::history_bundle::ExportCandidate> =
+        candidates.into_iter().map(Into::into).collect();
+    crate::history_bundle::sort_candidates(&mut candidates);
     let selected = candidates
         .into_iter()
         .take(2)
-        .map(|candidate| candidate.id)
+        .map(|candidate| candidate.run.execution_id.as_uuid())
         .collect::<Vec<_>>();
 
     assert_eq!(selected, vec![newest_shard1, newer_shard0]);
@@ -4049,7 +4010,7 @@ fn sample_row(
     seq: u128,
     started_at: jiff::Timestamp,
     in_flight_total: i64,
-) -> HistorySampleCandidate {
+) -> SampleCandidate {
     HistorySampleCandidate {
         id: uuid::Uuid::from_u128(seq),
         workflow_name: workflow_name.to_string(),
@@ -4066,6 +4027,7 @@ fn sample_row(
         queue_name: "default".to_string(),
         in_flight_total,
     }
+    .into()
 }
 
 fn sample_base() -> jiff::Timestamp {
@@ -4104,13 +4066,13 @@ fn stratify_sample_rows_caps_each_workflow_type_independently() {
     assert_eq!(rows.len(), 3, "2 noisy + 1 quiet");
     assert_eq!(
         rows.iter()
-            .filter(|row| row.workflow_name == "noisy")
+            .filter(|row| row.run.workflow_name == "noisy")
             .count(),
         2
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| row.workflow_name == "quiet")
+            .filter(|row| row.run.workflow_name == "quiet")
             .count(),
         1,
         "the quiet type must survive the noisy type's volume"
@@ -4142,7 +4104,9 @@ fn stratify_sample_rows_reapplies_the_cap_across_the_shard_union() {
     assert_eq!(rows.len(), 3, "the union must be re-truncated to the cap");
     // Oldest-first across the union, not shard-0-first.
     assert_eq!(
-        rows.iter().map(|row| row.id.as_u128()).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|row| row.run.execution_id.as_uuid().as_u128())
+            .collect::<Vec<_>>(),
         vec![1, 4, 2]
     );
 }
@@ -4163,7 +4127,9 @@ fn stratify_sample_rows_honours_newest_order() {
     );
 
     assert_eq!(
-        rows.iter().map(|row| row.id.as_u128()).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|row| row.run.execution_id.as_uuid().as_u128())
+            .collect::<Vec<_>>(),
         vec![3, 2]
     );
 }
@@ -4208,7 +4174,7 @@ fn stratify_sample_rows_spreads_the_global_cap_across_every_type() {
         std::collections::BTreeMap::new();
     for row in &rows {
         *sampled_per_type
-            .entry(row.workflow_name.clone())
+            .entry(row.run.workflow_name.clone())
             .or_insert(0) += 1;
     }
 
@@ -4585,6 +4551,26 @@ fn sample_max_bytes_above_the_response_budget_is_rejected() {
     assert_eq!(at_cap.max_bytes, cap);
 }
 
+/// The rejection names the single export route that exists. No route
+/// `GET /admin/history/export` exists, so an operator who follows the old
+/// text gets a `404`.
+#[test]
+fn the_sample_max_bytes_rejection_names_the_single_export_route() {
+    let cap = autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES;
+    let err =
+        parse_history_sample_export_query(&[("max_bytes".to_string(), (cap + 1).to_string())])
+            .expect_err("over the response budget");
+    let rendered = format!("{err:?}");
+    assert!(
+        rendered.contains("GET /workflows/{id}/history/export"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("GET /admin/history/export "),
+        "{rendered}"
+    );
+}
+
 /// The bound the ceiling buys, as an invariant, not one example. Every
 /// query this parser accepts caps one document at or below the aggregate
 /// budget. So peak retained bytes stay under `budget + one document`, 2x the
@@ -4824,6 +4810,7 @@ fn sample_export_document(workflow_name: &str, seq: u128) -> HistoryExportDocume
         deadline_at: None,
         start_provenance: None,
         parent_execution_id: None,
+        tenant: None,
     }
 }
 

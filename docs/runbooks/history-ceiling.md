@@ -26,9 +26,7 @@ scanner ceiling only below it.
 
 The SQLite backend enforces the two hard caps with the same defaults (issue
 #2023). The run fails with the reason in its `WorkflowFailed` event, and
-the same transaction writes its dead letter, as on Postgres. The runtime
-lists, replays, discards and redrives the dead letters. The plugin dead
-letter routes still answer `501` (#2949). Set its caps with
+the cap writes one dead letter, as on Postgres. Set its caps with
 `SqliteRuntime::set_history_event_hard_cap` and `set_history_byte_hard_cap`.
 
 ---

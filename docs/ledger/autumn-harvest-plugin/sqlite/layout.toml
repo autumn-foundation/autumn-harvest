@@ -1,0 +1,10 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/layout.rs`. See `docs/ledger/README.md`.
+# Each query is diesel on the SQLite control database. The scan reads diesel
+# as Postgres, so `backend` lists both.
+
+["check_layout"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_fleet_layout"]
+measured = "unmeasured"

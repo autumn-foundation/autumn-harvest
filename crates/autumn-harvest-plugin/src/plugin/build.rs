@@ -51,11 +51,6 @@ impl HarvestPlugin {
                 2948,
                 self.connector_coordinates_starts(),
             ),
-            Check::new(
-                "HarvestPlugin::synthetic_canary",
-                2946,
-                self.canary_config.is_some(),
-            ),
         ];
         checks.extend(crate::sqlite::builder_checks(&self.builder));
         checks
@@ -128,8 +123,7 @@ impl HarvestPlugin {
             durable_route_max_chain_steps: _,
             durable_route_max_streams: _,
             require_embedded_harvest_mode: _,
-            // `sqlite_option_checks` refuses it when set.
-            canary_config: _,
+            canary_config,
             agent_overlay_store,
             cost_deferral,
             #[cfg(feature = "metrics")]
@@ -141,6 +135,7 @@ impl HarvestPlugin {
             sqlite_path,
             sqlite_per_tenant,
             sqlite_tenant_replica,
+            sqlite_slots,
         } = self;
         #[cfg(not(feature = "mcp"))]
         let _ = (
@@ -163,6 +158,7 @@ impl HarvestPlugin {
                 path: sqlite_path,
                 per_tenant: sqlite_per_tenant,
                 tenant_replica: sqlite_tenant_replica,
+                slots: sqlite_slots,
                 auth: crate::api::AdminAuthLayers {
                     api_tokens: api_tokens_enabled,
                     read_only_role: role_auth_enabled,
@@ -193,6 +189,7 @@ impl HarvestPlugin {
                 metrics_scrape: metrics_scrape_enabled,
                 cost_deferral,
                 agent_overlay_store,
+                canary: canary_config,
                 refused,
             },
         )
@@ -213,12 +210,15 @@ impl HarvestPlugin {
         app: AppBuilder,
         mode: HarvestMode,
     ) -> AppBuilder {
-        let configured = crate::config::HarvestSqliteConfig::load()
-            .unwrap_or_else(|error| panic!("cannot load the Harvest SQLite configuration: {error}"))
-            .path;
-        if let Some(message) =
-            crate::sqlite::split_refusal(mode, self.sqlite_per_tenant, configured.as_deref())
-        {
+        let configured = crate::config::HarvestSqliteConfig::load().unwrap_or_else(|error| {
+            panic!("cannot load the Harvest SQLite configuration: {error}")
+        });
+        let set = crate::sqlite::SplitSettings {
+            per_tenant: self.sqlite_per_tenant,
+            slots: self.sqlite_slots.is_some() || configured.slots.shard_count.is_some(),
+            configured_path: configured.path.as_deref(),
+        };
+        if let Some(message) = crate::sqlite::split_refusal(mode, &set) {
             panic!("{message}");
         }
         if let Some(path) = self.sqlite_path.take() {
@@ -284,6 +284,8 @@ impl HarvestPlugin {
                 sqlite_per_tenant: _,
             #[cfg(feature = "sqlite")]
                 sqlite_tenant_replica: _,
+            #[cfg(feature = "sqlite")]
+                sqlite_slots: _,
         } = self;
         crate::mcp_unserved::warn_for_builder(
             "postgres",

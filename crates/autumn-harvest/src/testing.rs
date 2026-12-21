@@ -58,7 +58,14 @@ use crate::executor::{
 use crate::info::{WorkflowHandlerFn, WorkflowInfo};
 use crate::types::{ActivityExecId, ExecutionId, ParentClosePolicy, WorkerId};
 
+pub mod canary;
 pub mod sim;
+
+pub use canary::{
+    CanaryFailureDetail, CanaryTypeSummary, CanaryVerdict, REPLAY_CANARY_MAX_SAMPLE,
+    ReplayCanaryOptions, ReplayCanaryReport, canary_loading_failure, canary_skipped_names,
+    fold_canary_reports, select_canary_sample,
+};
 
 use sim::MockCall;
 
@@ -567,6 +574,12 @@ pub struct WorkflowReplayer {
     /// with a non-default placement resolves its shard through it. `None`
     /// leaves the replay on the process-global router.
     shard_router: Option<crate::shard::ShardRouter>,
+    /// The codecs that decode a history and its headers in
+    /// [`run_canary`](Self::run_canary). `None` reads with the default codecs.
+    canary_codecs: Option<crate::payload_codec::PayloadCodecs>,
+    /// The workflow names that [`run_canary`](Self::run_canary) leaves out of
+    /// its sample when no handler here has the name.
+    canary_skipped: HashSet<String>,
 }
 
 /// Owned borrows of a replayer's declarative handlers.
@@ -653,6 +666,8 @@ impl WorkflowReplayer {
             declarative_updates: Vec::new(),
             workflow_input_caps: HashMap::new(),
             shard_router: None,
+            canary_codecs: None,
+            canary_skipped: HashSet::new(),
         }
     }
 
@@ -1111,6 +1126,25 @@ impl WorkflowReplayer {
         self
     }
 
+    /// Decode the histories and the context headers of
+    /// [`run_canary`](Self::run_canary) with `codecs`.
+    #[must_use]
+    pub fn with_payload_codecs(mut self, codecs: crate::payload_codec::PayloadCodecs) -> Self {
+        self.canary_codecs = Some(codecs);
+        self
+    }
+
+    /// [`run_canary`](Self::run_canary) samples no run of a name in `names`
+    /// that has no handler here.
+    ///
+    /// A classic DAG run has no workflow handler, so no replay can match it.
+    /// Its name goes here, so the run is not read as a divergence.
+    #[must_use]
+    pub fn skip_canary_workflows(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.canary_skipped.extend(names);
+        self
+    }
+
     /// Inflate offloaded payloads in `events` if an offloader is configured.
     async fn maybe_inflate(
         &self,
@@ -1273,6 +1307,7 @@ impl WorkflowReplayer {
         let total_events = events.len();
         // Issue #952: computed before `events` is moved into the runner.
         let failing_tail = history_ends_in_terminal_failure(&events);
+        let cancel_seal = crate::replay::HistoryMatcher::cancel_seal_start(&events).is_some();
         let input = extract_input(&events);
 
         let headers = snapshot
@@ -1351,7 +1386,14 @@ impl WorkflowReplayer {
             )
             .await
         };
-        outcome_to_report(exec_id, total_events, outcome, false, failing_tail)
+        outcome_to_report(
+            exec_id,
+            total_events,
+            outcome,
+            false,
+            failing_tail,
+            cancel_seal,
+        )
     }
 
     /// Replay a snapshot in canary mode (used for deploy-time verify).
@@ -1432,6 +1474,8 @@ impl WorkflowReplayer {
         let total_events = snapshot.events.len();
         // Issue #952: computed before `snapshot.events` is moved into the runner.
         let failing_tail = history_ends_in_terminal_failure(&snapshot.events);
+        let cancel_seal =
+            crate::replay::HistoryMatcher::cancel_seal_start(&snapshot.events).is_some();
         let input = extract_input(&snapshot.events);
 
         let headers = snapshot
@@ -1471,7 +1515,14 @@ impl WorkflowReplayer {
             declarative.as_params(),
         )
         .await;
-        outcome_to_report(exec_id, total_events, outcome, true, failing_tail)
+        outcome_to_report(
+            exec_id,
+            total_events,
+            outcome,
+            true,
+            failing_tail,
+            cancel_seal,
+        )
     }
 
     /// Replay a raw event list against the **single** registered handler.
@@ -1589,6 +1640,7 @@ impl WorkflowReplayer {
         let total_events = events.len();
         // Issue #952: computed before `events` is moved into the runner.
         let failing_tail = history_ends_in_terminal_failure(&events);
+        let cancel_seal = crate::replay::HistoryMatcher::cancel_seal_start(&events).is_some();
         let input = extract_input(&events);
 
         let outcome = if self.use_advancing_clock {
@@ -1667,7 +1719,14 @@ impl WorkflowReplayer {
             )
             .await
         };
-        outcome_to_report(exec_id, total_events, outcome, false, failing_tail)
+        outcome_to_report(
+            exec_id,
+            total_events,
+            outcome,
+            false,
+            failing_tail,
+            cancel_seal,
+        )
     }
 
     /// Replay as if the workflow history were reset at `reset_to_event_id`.
@@ -1895,19 +1954,34 @@ impl WorkflowReplayer {
         pool: &crate::shard::ShardedDbPool,
         options: ReplayCanaryOptions,
     ) -> crate::error::HarvestResult<ReplayCanaryReport> {
-        let mut options = options;
-        options.sample_size = options.sample_size.min(1000);
+        let sample_size = options.effective_sample_size();
+        let skipped = canary_skipped_names(self.canary_skipped.iter().cloned(), |name| {
+            self.handlers.contains_key(name)
+        });
+        let codecs = self
+            .canary_codecs
+            .as_ref()
+            .unwrap_or(&*crate::store::DEFAULT_PAYLOAD_CODECS);
 
         let mut query_futures = Vec::new();
         for (shard_id, shard_pool) in pool.iter_shards() {
             let shard_pool = shard_pool.clone();
-            let options_ref = options.clone();
+            let options_ref = &options;
+            let skipped_ref = &skipped;
             query_futures.push(async move {
                 let mut conn = shard_pool
                     .get()
                     .await
                     .map_err(|e| crate::error::HarvestError::Database(e.to_string()))?;
-                let executions = query_running_executions(&mut conn, &options_ref).await?;
+                // Each shard reads one row more than the sample. So the flag
+                // is set when one shard alone holds more running runs.
+                let executions = query_running_executions(
+                    &mut conn,
+                    options_ref,
+                    sample_size.saturating_add(1),
+                    skipped_ref,
+                )
+                .await?;
                 Ok::<_, crate::error::HarvestError>((shard_id, executions))
             });
         }
@@ -1954,17 +2028,10 @@ impl WorkflowReplayer {
             }
         }
 
-        all_executions.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.execution_id.as_uuid().cmp(&a.execution_id.as_uuid()))
-        });
-
-        let total_available = all_executions.len();
-        let truncated = total_available > options.sample_size;
-        if truncated {
-            all_executions.truncate(options.sample_size);
-        }
+        let (all_executions, truncated) =
+            select_canary_sample(all_executions, sample_size, |exec| {
+                (exec.created_at, exec.execution_id.as_uuid())
+            });
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(20));
         let mut replay_futures = Vec::new();
@@ -1981,16 +2048,19 @@ impl WorkflowReplayer {
                                     crate::error::HarvestError::Database(e.to_string())
                                 })?;
 
-                                let history =
-                                    crate::store::load_history(&mut conn, exec.execution_id)
-                                        .await?;
+                                let history = crate::store::load_history_with_codecs(
+                                    &mut conn,
+                                    exec.execution_id,
+                                    codecs,
+                                )
+                                .await?;
                                 // Decode with the registry that loaded the history. A cell
                                 // this registry cannot read fails the replay. It never runs
                                 // without its headers (issue #2043).
                                 let headers = exec
                                     .context_headers
                                     .as_ref()
-                                    .map(|v| crate::store::DEFAULT_PAYLOAD_CODECS.decode_headers(v))
+                                    .map(|v| codecs.decode_headers(v))
                                     .transpose()?;
                                 HistorySnapshot {
                                     workflow_name: exec.workflow_name.clone(),
@@ -2033,16 +2103,7 @@ impl WorkflowReplayer {
 
                         match load_and_replay.await {
                             Ok(r) => r,
-                            Err(e) => ReplayReport {
-                                execution_id: exec.execution_id,
-                                events_replayed: 0,
-                                status: ReplayStatus::WorkflowFailed {
-                                    error: format!("canary loading failure: {e}"),
-                                    event_index: 0,
-                                },
-                                mismatched_command_summary: None,
-                                reproduced_failure: None,
-                            },
+                            Err(e) => canary_loading_failure(exec.execution_id, e),
                         }
                     }
                     Err(e) => ReplayReport {
@@ -2062,83 +2123,7 @@ impl WorkflowReplayer {
         }
 
         let replay_results = futures::future::join_all(replay_futures).await;
-
-        let mut sampled = 0;
-        let mut replay_succeeded = 0;
-        let mut replay_failed = 0;
-        let mut details = Vec::new();
-        let mut summary_by_type = std::collections::HashMap::new();
-
-        for (wf_name, exec_id, report) in replay_results {
-            sampled += 1;
-            let type_summary =
-                summary_by_type
-                    .entry(wf_name.clone())
-                    .or_insert_with(|| CanaryTypeSummary {
-                        sampled: 0,
-                        replay_succeeded: 0,
-                        replay_failed: 0,
-                    });
-            type_summary.sampled += 1;
-
-            match report.status {
-                ReplayStatus::ReplaySucceeded => {
-                    replay_succeeded += 1;
-                    type_summary.replay_succeeded += 1;
-                }
-                ReplayStatus::NonDeterminismDetected {
-                    kind,
-                    expected,
-                    actual,
-                    event_index,
-                } => {
-                    replay_failed += 1;
-                    type_summary.replay_failed += 1;
-                    let error = report
-                        .mismatched_command_summary
-                        .clone()
-                        .unwrap_or_else(|| format!("Non-determinism detected: {kind:?}"));
-                    details.push(CanaryFailureDetail {
-                        execution_id: exec_id,
-                        workflow_name: wf_name,
-                        kind: Some(kind),
-                        expected: Some(expected),
-                        actual: Some(actual),
-                        event_index: Some(event_index),
-                        error,
-                    });
-                }
-                ReplayStatus::WorkflowFailed { error, event_index } => {
-                    replay_failed += 1;
-                    type_summary.replay_failed += 1;
-                    details.push(CanaryFailureDetail {
-                        execution_id: exec_id,
-                        workflow_name: wf_name,
-                        kind: None,
-                        expected: None,
-                        actual: None,
-                        event_index: Some(event_index),
-                        error,
-                    });
-                }
-            }
-        }
-
-        let verdict = if replay_failed > 0 {
-            CanaryVerdict::Fail
-        } else {
-            CanaryVerdict::Pass
-        };
-
-        Ok(ReplayCanaryReport {
-            verdict,
-            sampled,
-            replay_succeeded,
-            replay_failed,
-            details,
-            summary_by_type,
-            truncated,
-        })
+        Ok(fold_canary_reports(replay_results, truncated))
     }
 }
 
@@ -2146,6 +2131,8 @@ impl WorkflowReplayer {
 async fn query_running_executions(
     conn: &mut diesel_async::AsyncPgConnection,
     options: &ReplayCanaryOptions,
+    limit: usize,
+    skipped: &[String],
 ) -> crate::error::HarvestResult<
     Vec<(
         uuid::Uuid,
@@ -2179,6 +2166,9 @@ async fn query_running_executions(
     if let Some(ref q_name) = options.queue_name {
         query = query.filter(queue_name.eq(q_name.clone()));
     }
+    if !skipped.is_empty() {
+        query = query.filter(workflow_name.ne_all(skipped.to_vec()));
+    }
 
     let rows = query
         .select((
@@ -2201,7 +2191,7 @@ async fn query_running_executions(
             continued_from_exec_id,
         ))
         .order((created_at.desc(), id.desc()))
-        .limit(i64::try_from(options.sample_size).unwrap_or(i64::MAX))
+        .limit(i64::try_from(limit).unwrap_or(i64::MAX))
         .load::<(
             uuid::Uuid,
             String,
@@ -2250,97 +2240,6 @@ async fn query_running_executions(
             },
         )
         .collect())
-}
-
-// ---------------------------------------------------------------------------
-// ReplayCanary (db feature only)
-// ---------------------------------------------------------------------------
-
-/// Options for running the pre-deploy replay canary.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct ReplayCanaryOptions {
-    /// Maximum number of running workflow executions to sample.
-    pub sample_size: usize,
-    /// Optional filter to limit samples to a specific workflow type.
-    pub workflow_name: Option<String>,
-    /// Optional filter to limit samples to a specific task queue.
-    pub queue_name: Option<String>,
-}
-
-#[cfg(feature = "db")]
-impl Default for ReplayCanaryOptions {
-    fn default() -> Self {
-        Self {
-            sample_size: 500,
-            workflow_name: None,
-            queue_name: None,
-        }
-    }
-}
-
-/// The overall pass/fail verdict of the replay canary.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CanaryVerdict {
-    /// All sampled executions successfully replayed without non-determinism.
-    Pass,
-    /// One or more executions failed to replay.
-    Fail,
-}
-
-/// Detailed information about a failed replay canary execution.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CanaryFailureDetail {
-    /// The ID of the failed execution.
-    pub execution_id: ExecutionId,
-    /// The workflow type name.
-    pub workflow_name: String,
-    /// The kind of non-determinism detected (or None if it was a general execution failure).
-    pub kind: Option<NonDeterminismKind>,
-    /// Expected command string.
-    pub expected: Option<String>,
-    /// Actual command string.
-    pub actual: Option<String>,
-    /// Index of the event where the failure occurred.
-    pub event_index: Option<usize>,
-    /// The error message.
-    pub error: String,
-}
-
-/// Aggregated counts by workflow type.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CanaryTypeSummary {
-    /// Number of runs sampled of this type.
-    pub sampled: usize,
-    /// Number of runs of this type that replayed successfully.
-    pub replay_succeeded: usize,
-    /// Number of runs of this type that failed to replay.
-    pub replay_failed: usize,
-}
-
-/// Complete report returned by the replay canary.
-#[cfg(feature = "db")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ReplayCanaryReport {
-    /// Overall verdict (pass if 100% of samples succeed).
-    pub verdict: CanaryVerdict,
-    /// Total number of executions sampled across shards.
-    pub sampled: usize,
-    /// Number of executions that replayed successfully.
-    pub replay_succeeded: usize,
-    /// Number of executions that failed to replay.
-    pub replay_failed: usize,
-    /// Failure details (empty on Pass).
-    pub details: Vec<CanaryFailureDetail>,
-    /// Aggregated summary by workflow type.
-    pub summary_by_type: std::collections::HashMap<String, CanaryTypeSummary>,
-    /// Whether more running executions were available than the sample size.
-    pub truncated: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2542,6 +2441,8 @@ fn outcome_to_report(
     canary_mode: bool,
     // Issue #952: the replayed history ends in a terminal `WorkflowFailed`.
     failing_tail: bool,
+    // The replayed history ends in a `WorkflowCancelled` seal.
+    cancel_seal: bool,
 ) -> ReplayReport {
     match outcome {
         WorkflowOutcome::Completed { .. } | WorkflowOutcome::ContinuedAsNew { .. } => {
@@ -2567,7 +2468,11 @@ fn outcome_to_report(
             // `history_has_unconsumed_events` turns a suspension that skipped a
             // recorded event into an ND `Failed` outcome. The arm below
             // classifies it, so it never reaches here.
-            if canary_mode || failing_tail {
+            //
+            // A cancel seals a run while its body waits, and records nothing
+            // for the wait. So a park at the seal reproduces the recorded run
+            // too. The same unconsumed-event check guards it.
+            if canary_mode || failing_tail || cancel_seal {
                 ReplayReport {
                     execution_id: exec_id,
                     events_replayed: total_events,
@@ -5038,6 +4943,9 @@ fn fixture_replayer(
         // The bundle verifier has no router to pass. A fixture replay keeps
         // the process-global one.
         shard_router: None,
+        // A fixture replays no sample of a database.
+        canary_codecs: None,
+        canary_skipped: HashSet::new(),
     }
 }
 
@@ -8335,6 +8243,104 @@ mod tests {
         );
     }
 
+    fn signal_wait_workflow<'a>(
+        ctx: &'a crate::context::WorkflowContext,
+        _input: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move { ctx.wait_for_signal("go").await.map_err(|e| e.to_string()) })
+    }
+
+    fn cancelled(events: &mut Vec<WorkflowEvent>) {
+        events.push(WorkflowEvent::WorkflowCancelled {
+            reason: "stop".into(),
+        });
+    }
+
+    // A cancel seals a run while its body waits for a signal. The body
+    // records nothing for the wait, so the seal follows the start.
+    #[tokio::test]
+    async fn a_run_cancelled_while_it_waits_for_a_signal_replays() {
+        let (_exec_id, mut events) = activity_events();
+        events.truncate(1);
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // A cancel seals a run while its body waits on an activity.
+    #[tokio::test]
+    async fn a_run_cancelled_while_it_waits_on_an_activity_replays() {
+        let (_exec_id, mut events) = activity_events();
+        events.pop();
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("activity", activity_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // The snapshot path applies the same rule.
+    #[tokio::test]
+    async fn a_cancelled_snapshot_replays() {
+        let (exec_id, mut events) = activity_events();
+        events.truncate(1);
+        cancelled(&mut events);
+        let snapshot = HistorySnapshot {
+            workflow_name: "signal".into(),
+            execution_id: exec_id,
+            events,
+            context_headers: None,
+            execution_timeout: None,
+            deadline_at: None,
+            start_provenance: None,
+            parent_execution_id: None,
+            workflow_id: None,
+            queue_name: None,
+        };
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_snapshot(snapshot).await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    // A divergence before the cancel seal still reports.
+    #[tokio::test]
+    async fn a_cancelled_run_that_diverged_still_reports() {
+        let (_exec_id, mut events) = activity_events();
+        events.pop();
+        if let WorkflowEvent::ActivityScheduled { name, .. } = &mut events[1] {
+            *name = "renamed".into();
+        }
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("activity", activity_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::NonDeterminismDetected { .. }),
+            "{report}"
+        );
+    }
+
+    // A body that parks before a recorded event still reports.
+    #[tokio::test]
+    async fn a_cancelled_run_that_skips_a_recorded_event_still_reports() {
+        let (_exec_id, mut events) = activity_events();
+        cancelled(&mut events);
+        let replayer = WorkflowReplayer::new().register_fn("signal", signal_wait_workflow);
+        let report = replayer.replay_from_events(events).await;
+        assert!(
+            matches!(report.status, ReplayStatus::NonDeterminismDetected { .. }),
+            "{report}"
+        );
+    }
+
     #[test]
     fn timed_out_seal_start_needs_a_run_before_the_seal() {
         let (_exec_id, mut events) = activity_events();
@@ -8504,6 +8510,7 @@ mod tests {
             failed_outcome("budget exceeded"),
             false,
             true,
+            false,
         );
         assert!(matches!(report.status, ReplayStatus::ReplaySucceeded));
         assert_eq!(
@@ -8519,6 +8526,7 @@ mod tests {
             ExecutionId::new(),
             4,
             failed_outcome("budget exceeded"),
+            false,
             false,
             false,
         );
@@ -8543,7 +8551,7 @@ mod tests {
             handler_panic: false,
             unhandled_signals: std::collections::BTreeMap::new(),
         };
-        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true);
+        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true, false);
         assert!(matches!(
             report.status,
             ReplayStatus::NonDeterminismDetected { .. }
@@ -8560,7 +8568,7 @@ mod tests {
             handler_panic: true,
             unhandled_signals: std::collections::BTreeMap::new(),
         };
-        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true);
+        let report = outcome_to_report(ExecutionId::new(), 4, outcome, false, true, false);
         assert!(matches!(report.status, ReplayStatus::WorkflowFailed { .. }));
     }
 
@@ -8574,6 +8582,7 @@ mod tests {
             },
             false,
             true,
+            false,
         );
         assert!(matches!(report.status, ReplayStatus::ReplaySucceeded));
         assert_eq!(report.reproduced_failure, None);
@@ -8587,6 +8596,7 @@ mod tests {
             WorkflowOutcome::Suspended {
                 commands: Vec::new(),
             },
+            false,
             false,
             false,
         );

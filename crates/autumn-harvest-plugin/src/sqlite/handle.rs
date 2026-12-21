@@ -116,6 +116,8 @@ struct Inner {
     tenant: Option<FleetDbKey>,
     /// The retention of this file, which its driver runs (issue #2471).
     retention: Arc<Retention>,
+    /// The write fence of a tenant file. `None` for the control Harvest.
+    fence: Option<Arc<super::fence::FleetWriteFence>>,
 }
 
 impl std::fmt::Debug for HarvestSqlite {
@@ -157,6 +159,7 @@ impl HarvestSqlite {
                 catalog,
                 tenant: None,
                 retention,
+                fence: None,
             }),
             lease: None,
         }
@@ -168,6 +171,27 @@ impl HarvestSqlite {
             inner.tenant = Some(key);
         }
         self
+    }
+
+    /// Mark a new handle as served behind `fence`. A call that the stopped
+    /// driver of a tripped fence leaves unanswered returns
+    /// [`SqliteError::Fenced`].
+    pub(crate) fn fenced_by(mut self, fence: Arc<super::fence::FleetWriteFence>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.fence = Some(fence);
+        }
+        self
+    }
+
+    /// The error of a call that the driver left unanswered: `Fenced` behind
+    /// a tripped fence, else `Stopped`.
+    fn unanswered(&self) -> HarvestSqliteError {
+        match &self.inner.fence {
+            Some(fence) if fence.tripped() => super::fence::fenced(
+                "this host no longer holds the slot of the tenant; the driver stopped",
+            ),
+            _ => HarvestSqliteError::Stopped,
+        }
     }
 
     /// A copy that keeps its tenant database open while it lives.
@@ -228,8 +252,8 @@ impl HarvestSqlite {
             .sender
             .send(command(reply))
             .await
-            .map_err(|_| HarvestSqliteError::Stopped)?;
-        response.await.map_err(|_| HarvestSqliteError::Stopped)
+            .map_err(|_| self.unanswered())?;
+        response.await.map_err(|_| self.unanswered())
     }
 
     /// A runtime reply, with a schema refusal lifted to its own variant.
@@ -1014,6 +1038,68 @@ impl HarvestSqlite {
         .await
     }
 
+    /// The run that holds the key `(workflow_name, workflow_id)` in this
+    /// file, and its state. See `SqliteReader::key_holder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub(crate) async fn key_holder(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> Result<Option<(ExecutionId, String)>, HarvestSqliteError> {
+        let (workflow_name, workflow_id) = (workflow_name.to_owned(), workflow_id.to_owned());
+        self.read(move |reader| reader.key_holder(&workflow_name, &workflow_id))
+            .await
+    }
+
+    /// The run of a by-id route in this file, as a candidate of a fan-out
+    /// over many files. `None` when the file holds no run of the key.
+    ///
+    /// It picks the run as [`resolve_by_id`](Self::resolve_by_id) does. The
+    /// fan-out then ranks the candidates of every file with
+    /// `select_resolved_run`, as the Postgres fan-out ranks its shards.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub(crate) async fn resolved_run(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> Result<Option<autumn_harvest::shard_rules::ResolvedRun>, HarvestSqliteError> {
+        let (workflow_name, workflow_id) = (workflow_name.to_owned(), workflow_id.to_owned());
+        self.read(move |reader| {
+            let key = ExecutionFilter::new()
+                .workflow_name(workflow_name)
+                .workflow_id(workflow_id)
+                .limit(1);
+            for filter in [key.clone().state("RUNNING").state("PAUSED"), key] {
+                let page = reader.list_executions(&filter)?;
+                let Some(run) = page.executions.into_iter().next() else {
+                    continue;
+                };
+                let (Some(exec_id), Some(state), Some(started_at)) = (
+                    run.execution_id(),
+                    run.state.into_value(),
+                    run.started_at.into_value(),
+                ) else {
+                    return Err(SqliteError::Corrupt(
+                        "a run row of the by-id key is unreadable".to_owned(),
+                    ));
+                };
+                return Ok(Some(autumn_harvest::shard_rules::ResolvedRun {
+                    exec_id,
+                    state,
+                    started_at,
+                }));
+            }
+            Ok(None)
+        })
+        .await
+    }
+
     /// Check that the Harvest file answers a read.
     ///
     /// The check opens its own read-only connection. A busy shared reader,
@@ -1048,6 +1134,9 @@ pub struct Catalog {
     /// Each `#[activity]` by name: its default queue and whether it is
     /// local. The activity pause route refuses a local activity.
     pub activities: std::collections::BTreeMap<String, crate::api::ActivityCatalogEntry>,
+    /// The code defaults of each `#[activity]`, by name. The activity
+    /// defaults routes read them.
+    pub activity_defaults: std::collections::BTreeMap<String, ActivityCode>,
     /// The declared rate limit of each `#[activity]` that has one, by name.
     /// The pacing override routes read it.
     pub rate_limits: std::collections::BTreeMap<String, DeclaredRateLimit>,
@@ -1060,6 +1149,11 @@ pub struct Catalog {
     /// The workflow names of the code schedules (issue #2471). A `PATCH`
     /// of one sets an override. A `PATCH` of another schedule edits it.
     pub code_schedules: std::collections::BTreeSet<String>,
+    /// The run-default cache of every start of this app. The run-defaults
+    /// route writes a committed change through to it.
+    pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
+    /// The fleet ceiling on the workflow `max_attempts` of a new run.
+    pub max_workflow_attempts: Option<u32>,
     /// The configuration that `GET /admin/config` reports.
     pub effective_config:
         Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
@@ -1071,7 +1165,41 @@ pub struct Catalog {
     state: std::sync::Weak<autumn_harvest::context::SharedStateMap>,
 }
 
+/// The code defaults of one `#[activity]`.
+#[derive(Debug, Clone)]
+pub struct ActivityCode {
+    /// The values that the definition declares.
+    pub defaults: autumn_harvest::activity_defaults::ActivityDefaults,
+    /// Whether the activity runs local, inline on the workflow task.
+    pub local: bool,
+    /// The concurrency key that its task rows store, if it has a code cap.
+    pub key: Option<String>,
+}
+
+impl ActivityCode {
+    fn of(info: &autumn_harvest::info::ActivityInfo) -> Self {
+        let (defaults, local) = crate::activity_defaults_api::code_values_of(info);
+        Self {
+            defaults,
+            local,
+            key: autumn_harvest::activity_defaults::concurrency_key(info).map(str::to_owned),
+        }
+    }
+}
+
 impl Catalog {
+    /// Another activity that shares the concurrency key of `activity_name`,
+    /// as [`key_sharer`](autumn_harvest::activity_defaults::key_sharer)
+    /// finds it on Postgres.
+    pub fn key_sharer(&self, activity_name: &str) -> Option<&str> {
+        autumn_harvest::activity_defaults::key_sharer_by_key(
+            self.activity_defaults
+                .iter()
+                .map(|(name, code)| (name.as_str(), code.key.as_deref())),
+            activity_name,
+        )
+    }
+
     /// The catalog of the definitions in `registry`.
     pub fn of(registry: &super::driver::Registry) -> Self {
         Self {
@@ -1099,6 +1227,11 @@ impl Catalog {
                     (info.name.to_owned(), entry)
                 })
                 .collect(),
+            activity_defaults: registry
+                .activities
+                .iter()
+                .map(|info| (info.name.to_owned(), ActivityCode::of(info)))
+                .collect(),
             rate_limits: registry
                 .activities
                 .iter()
@@ -1121,6 +1254,8 @@ impl Catalog {
                 .iter()
                 .map(|schedule| schedule.workflow_name.clone())
                 .collect(),
+            run_defaults: Arc::clone(&registry.run_defaults),
+            max_workflow_attempts: registry.run_ceilings.max_workflow_attempts,
             effective_config: registry.effective_config.clone(),
             state: Arc::downgrade(&registry.state),
         }

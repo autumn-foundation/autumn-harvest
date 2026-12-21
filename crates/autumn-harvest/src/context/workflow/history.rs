@@ -153,6 +153,9 @@ impl WorkflowContext {
     /// drops. A history from before issue #2259 has no snapshot at this
     /// position, so the call records nothing.
     ///
+    /// `recorded` reads a recorded snapshot in place, under the matcher lock.
+    /// So a replay that decodes the snapshot does not copy it first.
+    ///
     /// A live value past the depth cap or the side-effect cap is not stored.
     /// The call records `omitted(reason)` in its place, so the history stays
     /// loadable. A cancelled scope replays the value it captured.
@@ -161,16 +164,25 @@ impl WorkflowContext {
     ///
     /// A non-determinism error when a cancelled scope captured another record
     /// here.
-    pub(crate) fn record_entity_snapshot(
+    pub(crate) fn record_entity_snapshot<R>(
         &self,
         name: &str,
         live: impl FnOnce() -> HarvestResult<Value>,
         omitted: impl FnOnce(&'static str) -> Value,
-    ) -> HarvestResult<EntitySnapshot> {
-        match self.match_history(|m| m.match_entity_snapshot(name)) {
-            crate::replay::EntitySnapshotMatch::Matched { value } => {
-                Ok(EntitySnapshot::Recorded(value))
-            }
+        recorded: impl Fn(&Value) -> R,
+    ) -> HarvestResult<EntitySnapshot<R>> {
+        // `recorded` runs user decode code under the matcher lock. A panic
+        // there must not poison the lock, because the executor reclaims the
+        // history after a handler panic. So the panic is caught inside the
+        // lock and resumed after the guard drops.
+        let read = |value: &Value| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recorded(value)))
+        };
+        match self.match_history(|m| m.read_entity_snapshot(name, read)) {
+            crate::replay::EntitySnapshotMatch::Matched { value } => match value {
+                Ok(value) => Ok(EntitySnapshot::Recorded(value)),
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
             // These arms record nothing. They still build the live value, so a
             // state that does not serialize fails here as it did before.
             crate::replay::EntitySnapshotMatch::NotRecorded => {
@@ -203,7 +215,8 @@ impl WorkflowContext {
                     }
                     // A captured value replays as recorded, as a recorded one does.
                     crate::cancellation_scope::Captured::Value(value) => {
-                        (value.clone(), EntitySnapshot::Recorded(value))
+                        let snapshot = EntitySnapshot::Recorded(recorded(&value));
+                        (value, snapshot)
                     }
                     crate::cancellation_scope::Captured::Drift(drift) => {
                         return Err(self.scope_nd_error(
@@ -470,7 +483,9 @@ impl WorkflowContext {
             return true;
         }
         let matcher = self.matcher.lock().expect("matcher lock poisoned");
-        matcher.is_replaying() || matcher.has_terminal_failure_tail()
+        matcher.is_replaying()
+            || matcher.has_terminal_failure_tail()
+            || matcher.has_hidden_cancel_seal()
     }
 
     /// Whether a scope body re-runs the cycle of a recorded cancel (issue
@@ -509,7 +524,9 @@ impl WorkflowContext {
             return true;
         }
         let matcher = self.matcher.lock().expect("matcher lock poisoned");
-        matcher.would_replay_after_prepare() || matcher.has_terminal_failure_tail()
+        matcher.would_replay_after_prepare()
+            || matcher.has_terminal_failure_tail()
+            || matcher.has_hidden_cancel_seal()
     }
 
     /// Cursor-only "is there recorded history left to consume?" — the

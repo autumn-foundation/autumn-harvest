@@ -24,8 +24,9 @@ use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{OP_WORKFLOW_FORK, OP_WORKFLOW_RERUN, TARGET_WORKFLOW};
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::fork_plan::request::WorkflowForkRequest;
-use autumn_harvest::fork_plan::{ForkResult, WorkflowForkError};
-use autumn_harvest::rerun_plan::RerunOutcome;
+use autumn_harvest::fork_plan::{ForkResult, WorkflowForkError, unchecked_key_refusal};
+use autumn_harvest::rerun_plan::{RerunOutcome, override_held_refusal, override_unchecked_refusal};
+use autumn_harvest::types::ShardId;
 use autumn_harvest_sqlite::{SqliteError, SqliteRerunRequest};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -42,7 +43,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::api::{ApiState, map_error, parse_exec, write_error};
+use super::fleet::HarvestFleet;
 use super::ops::{Audit, AuditOutcome, audit_outcome};
+use super::slots::OtherHolder;
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
     HarvestApiState, RESERVED_WORKFLOW_TYPE, RerunWorkflowRequest, RerunWorkflowResponse,
@@ -141,6 +144,42 @@ fn fork_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Respon
     (refusal.to_string(), fork_error_response(refusal))
 }
 
+/// What the other slot files hold for the caller-chosen key `key` of a new
+/// run from the source `exec`, of `workflow_name` under `source_id`.
+///
+/// The new run lands on the file of its source, whose runtime checks the
+/// key itself. So this checks only the other files, as the Postgres fork
+/// and rerun fan out over the other shards. The source key, a blank key and
+/// an app with no slot mode check nothing here. The runtime answers them.
+async fn other_slot_holder(
+    state: &ApiState,
+    exec: ExecutionId,
+    workflow_name: &str,
+    source_id: &str,
+    key: &str,
+) -> OtherHolder {
+    if key == source_id || key.trim().is_empty() {
+        return OtherHolder::Free;
+    }
+    let (Some(fleet), Some(control)) = (state.fleet.get(), state.handle.get()) else {
+        return OtherHolder::Free;
+    };
+    super::slots::other_holder(fleet, control, exec, workflow_name, key).await
+}
+
+/// The hash slot of the key `key`, as Postgres names the hash shard of the
+/// key in its refusal. The slot of `exec` without slot mode.
+fn hash_slot(state: &ApiState, exec: ExecutionId, workflow_name: &str, key: &str) -> ShardId {
+    state
+        .fleet
+        .get()
+        .and_then(HarvestFleet::slot_placement)
+        .map_or_else(
+            || exec.shard(),
+            |(router, _)| router.pick_for_new_workflow(workflow_name, key),
+        )
+}
+
 /// `POST /workflows/{id}/fork`.
 ///
 /// The fork defaults to recorded effects, so it never runs an effect again
@@ -185,6 +224,9 @@ async fn fork_workflow(
     };
     // A fork starts a new run of the source type. So a reserved source type
     // gets `403`. A missing source is left to the fork, which answers `404`.
+    // A caller-chosen key is checked in the other slot files. The fork raises
+    // that refusal after its own checks, in the Postgres order.
+    let mut other_files = None;
     match handle.describe(exec).await {
         Ok(description) => {
             let name = description.summary.workflow_name.value().cloned();
@@ -194,6 +236,22 @@ async fn fork_workflow(
                     .refuse(&target, RESERVED_WORKFLOW_TYPE, response)
                     .await;
             }
+            let source_id = description.summary.workflow_id.value().cloned();
+            if let (Some(name), Some(source_id), Some(key)) =
+                (name, source_id, request.workflow_id.as_deref())
+            {
+                other_files = match other_slot_holder(&state, exec, &name, &source_id, key).await {
+                    OtherHolder::Free => None,
+                    OtherHolder::Held(_) => Some(WorkflowForkError::WorkflowIdInUse {
+                        workflow_id: key.to_owned(),
+                    }),
+                    OtherHolder::Unchecked(files) => Some(unchecked_key_refusal(
+                        key,
+                        hash_slot(&state, exec, &name, key),
+                        &files,
+                    )),
+                };
+            }
         }
         Err(HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_))) => {}
         Err(error) => {
@@ -202,7 +260,11 @@ async fn fork_workflow(
             return trail.refuse(&target, &summary, response).await;
         }
     }
-    match on_driver(&handle, move |rt| rt.fork(exec, request)).await {
+    match on_driver(&handle, move |rt| {
+        rt.fork_in_fleet(exec, request, other_files)
+    })
+    .await
+    {
         Ok(result) => {
             let outcome = AuditOutcome {
                 status: autumn_harvest::audit::STATUS_SUCCEEDED,
@@ -390,9 +452,28 @@ async fn rerun_workflow(
     if let Some((summary, response)) = refusal {
         return trail.refuse(&target, summary, response).await;
     }
+    let source_id = description.summary.workflow_id.value().cloned();
+    let other_files_refusal = if let (Some(name), Some(source_id), Some(key)) = (
+        workflow_name.as_deref(),
+        source_id,
+        request.workflow_id.as_deref(),
+    ) {
+        match other_slot_holder(&state, exec, name, &source_id, key).await {
+            OtherHolder::Free => None,
+            OtherHolder::Held(holder) => Some(override_held_refusal(key, holder.shard())),
+            OtherHolder::Unchecked(files) => Some(override_unchecked_refusal(
+                key,
+                hash_slot(&state, exec, name, key),
+                &files,
+            )),
+        }
+    } else {
+        None
+    };
     let rerun = SqliteRerunRequest {
         input_override,
         workflow_id_override: request.workflow_id,
+        other_files_refusal,
     };
     match on_driver(&handle, move |rt| rt.rerun(exec, rerun)).await {
         Ok(outcome) => {

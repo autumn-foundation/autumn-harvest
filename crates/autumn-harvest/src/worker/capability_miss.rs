@@ -6,6 +6,7 @@ use crate::context::WorkflowCommand;
 use crate::executor::WorkflowOutcome;
 use crate::models::TaskQueueItem;
 use crate::queue;
+pub use crate::shard_rules::worker_stale_secs;
 use diesel_async::AsyncPgConnection;
 use std::time::Duration;
 
@@ -87,28 +88,6 @@ pub enum CapabilityMissAction {
 /// capability-less fleet still terminates in bounded time, at the 30 s backoff
 /// cap, and does not bounce forever.
 pub const CAPABILITY_MISS_TOTAL_BUDGET_MULTIPLIER: i32 = 10;
-
-/// How long a worker may go without a heartbeat before the fleet treats it as
-/// dead.
-///
-/// `2 × heartbeat_interval`, with a 1 s floor for sub-second intervals and a
-/// one-year cap so an absurd configured interval cannot overflow the
-/// `jiff::SignedDuration` arithmetic downstream. The doubling happens *before*
-/// rounding to whole seconds so a fractional interval (e.g. 1500 ms → 3 s, not
-/// 2 s) keeps the documented window.
-///
-/// Extracted so the three subsystems that ask "is this worker alive?" cannot
-/// drift apart on the answer. They are the poison-pill orphan reclaimer (#367),
-/// the broken-worker-session scanner (#606), and the capability-miss fleet
-/// lookup (#804).
-#[must_use]
-pub fn worker_stale_secs(heartbeat_interval: Duration) -> i64 {
-    let doubled = heartbeat_interval.saturating_mul(2);
-    i64::try_from(doubled.as_secs())
-        .unwrap_or(crate::poison_pill::MAX_WORKER_STALE_SECS)
-        .saturating_add(i64::from(doubled.subsec_nanos() > 0))
-        .clamp(1, crate::poison_pill::MAX_WORKER_STALE_SECS)
-}
 
 /// The slowest `worker_heartbeat_interval` a peer may be configured with and
 /// still be seen as alive by another worker's capability-miss fleet lookup

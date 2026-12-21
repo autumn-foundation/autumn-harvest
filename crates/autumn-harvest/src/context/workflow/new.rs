@@ -60,6 +60,7 @@ impl WorkflowContext {
             child_timeout_seq: Mutex::new(0),
             child_placement_seq: Mutex::new(0),
             shard_router: None,
+            global_router_fallback: true,
             race_seq: Mutex::new(0),
             scope_seq: Mutex::new(0),
             shield_seq: Mutex::new(0),
@@ -221,6 +222,7 @@ impl WorkflowContext {
     pub fn for_replay_strict(exec_id: ExecutionId, events: Vec<WorkflowEvent>) -> Self {
         let mut ctx = Self::for_replay(exec_id, events);
         ctx.strict_replay = true;
+        ctx.hide_cancel_seal();
         ctx
     }
 
@@ -234,6 +236,7 @@ impl WorkflowContext {
     ) -> Self {
         let mut ctx = Self::for_replay_with_state(exec_id, events, state);
         ctx.strict_replay = true;
+        ctx.hide_cancel_seal();
         ctx
     }
 
@@ -247,7 +250,20 @@ impl WorkflowContext {
         let mut ctx = Self::for_replay_with_state(exec_id, events, state);
         ctx.strict_replay = true;
         ctx.canary_mode = true;
+        ctx.hide_cancel_seal();
         ctx
+    }
+
+    /// Hides the `WorkflowCancelled` seal of the history from command
+    /// matching (see [`HistoryMatcher::hide_cancel_seal`]).
+    ///
+    /// Only the replay probe constructors call it. The engine never drives a
+    /// sealed run, so its own contexts keep the seal.
+    fn hide_cancel_seal(&mut self) {
+        self.matcher
+            .get_mut()
+            .expect("matcher lock poisoned")
+            .hide_cancel_seal();
     }
 
     /// Create a minimal handler context for declarative `#[update]` dispatch.
@@ -318,6 +334,7 @@ mod constructor_tests {
             child_timeout_seq,
             child_placement_seq,
             shard_router,
+            global_router_fallback,
             current_shard_id,
             race_seq,
             scope_seq,
@@ -404,6 +421,7 @@ mod constructor_tests {
             assert_eq!(*seq.lock().unwrap(), 0);
         }
         assert!(shard_router.is_none());
+        assert!(*global_router_fallback);
         assert!(current_shard_id.is_none());
         assert!(scope_stack.lock().unwrap().is_empty());
         assert!(live_scopes.lock().unwrap().is_empty());

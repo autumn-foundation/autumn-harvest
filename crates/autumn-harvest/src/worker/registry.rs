@@ -722,20 +722,13 @@ impl HandlerRegistry {
             .concurrency_key
             .or_else(|| info.max_concurrent.map(|_| info.name))
             .map(str::to_string);
-        let cap = info.max_concurrent.map(|declared| {
-            if crate::activity_defaults::is_reserved_activity(activity_name) {
-                return declared;
-            }
-            // The sharer scan runs only when an override exists.
+        // The sharer scan runs only when an override exists.
+        let cap =
             self.run_defaults
-                .activity(activity_name)
-                .and_then(|fields| fields.max_concurrent)
-                .filter(|_| {
+                .effective_activity_cap(activity_name, info.max_concurrent, || {
                     crate::activity_defaults::key_sharer(self.activities.values(), activity_name)
-                        .is_none()
-                })
-                .unwrap_or(declared)
-        });
+                        .is_some()
+                });
         (key, cap)
     }
 

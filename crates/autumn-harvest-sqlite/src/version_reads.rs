@@ -77,6 +77,68 @@ pub struct OpenRunCount {
     pub sample_exec_ids: Vec<String>,
 }
 
+/// One running run of the replay canary sample.
+pub struct CanarySample {
+    /// The run.
+    pub exec_id: autumn_harvest::ExecutionId,
+    /// The workflow name of the run.
+    pub workflow_name: String,
+    /// When the run started. A run from before the start time column reads
+    /// as the Unix epoch.
+    pub started_at: Timestamp,
+    /// The rows that a replay of the run reads, or the error of their read.
+    /// One run that cannot load fails its own sample only, as on Postgres.
+    pub replay: SqliteResult<crate::ReplayInput>,
+}
+
+/// See [`SqliteReader::canary_sample`](crate::SqliteReader::canary_sample).
+///
+/// The order is that of the Postgres sample: newest first, then by id. The
+/// replay input of each run decodes with the codec function of `conn`.
+///
+/// The read takes the running runs through the state index. The index holds
+/// `cast(state as blob)`, so the filter uses the same form.
+pub fn canary_sample(
+    conn: &Connection,
+    workflow_name: Option<&str>,
+    skipped: &[String],
+    limit: usize,
+) -> SqliteResult<Vec<CanarySample>> {
+    let skipped = serde_json::Value::from(skipped.to_vec()).to_string();
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(
+        "SELECT exec_id, workflow_name, COALESCE(started_at, 0) \
+           FROM harvest_executions \
+          WHERE cast(state as blob) = cast('RUNNING' as blob) \
+            AND (?1 IS NULL OR workflow_name = ?1) \
+            AND workflow_name NOT IN (SELECT value FROM json_each(?2)) \
+          ORDER BY COALESCE(started_at, 0) DESC, exec_id DESC \
+          LIMIT ?3",
+    )?;
+    let rows = statement
+        .query_map(params![workflow_name, skipped, limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(exec_id, workflow_name, started_at)| {
+            let exec_id = exec_id
+                .parse::<autumn_harvest::ExecutionId>()
+                .map_err(|_| crate::error::SqliteError::corrupt("exec_id"))?;
+            Ok(CanarySample {
+                exec_id,
+                workflow_name,
+                started_at: autumn_harvest::time::from_microsecond_clamped(started_at),
+                replay: crate::query::ReplayInput::load_installed(conn, exec_id),
+            })
+        })
+        .collect()
+}
+
 /// See [`SqliteReader::version_markers`](crate::SqliteReader::version_markers).
 pub fn version_markers(
     conn: &Connection,

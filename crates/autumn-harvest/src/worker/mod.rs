@@ -122,6 +122,7 @@ pub use escalation::{
     MissingHandler, TerminalWriteOutcome, commit_terminal_failure_if_still_claimed,
     refund_capability_miss_rate_limit_token,
 };
+pub use external_activity::read_external_task_for_park;
 pub use extract::suspension_batch_is_persistable;
 pub use finalize::{
     PreloadedFailureHistory, fail_task_and_execution_with_history, finalize_activity_completion,

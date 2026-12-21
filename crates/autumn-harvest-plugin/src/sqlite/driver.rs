@@ -41,9 +41,9 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, PurgeCursor, PurgePolicy, SignalDelivery, SignalWithStart,
-    SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
-    UpdateWithStart, UpdateWithStartOutcome,
+    Admission, AdmittedUpdate, ArchiveBatch, PurgeCursor, PurgePolicy, PurgeReport, SignalDelivery,
+    SignalWithStart, SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime,
+    StartOptions, StartOutcome, UpdateWithStart, UpdateWithStartOutcome,
 };
 use autumn_web::fleet_layout::FleetDbKey;
 use serde_json::Value;
@@ -188,6 +188,14 @@ pub struct Registry {
     /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
     /// itself, as on Postgres.
     pub max_workflow_pause_duration: Duration,
+    /// `HarvestBuilder::max_workflow_execution_timeout` and
+    /// `max_workflow_chain_timeout`. Each runtime applies them to its
+    /// starts, as the Postgres registry does.
+    pub run_ceilings: autumn_harvest_sqlite::RunCeilings,
+    /// The run-default overrides of an operator. Each runtime applies them
+    /// at each start. The control driver reloads them from the control file,
+    /// so one change reaches each tenant within one TTL.
+    pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -204,6 +212,9 @@ pub struct Registry {
     /// The payload store of the builder, behind its offloader. The fan-out
     /// result writer stores each result in it, as on Postgres.
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// `HarvestBuilder::history_archiver`. Retention ships each run to it
+    /// before the run goes, as on Postgres.
+    pub history_archiver: Option<Arc<dyn autumn_harvest::HistoryArchiver>>,
     /// The Harvest files that share the payload store. A fleet app sets it,
     /// because each file of the fleet gets the same store.
     pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
@@ -237,11 +248,14 @@ impl Registry {
             cost_hold: None,
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
+            run_defaults: Arc::default(),
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
             effective_config: None,
             codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             payload_offloader: None,
+            history_archiver: None,
             payload_ref_scope: None,
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
@@ -280,11 +294,83 @@ pub struct Retention {
     orphans: Mutex<OrphanSweepState>,
     /// Whether this file runs the orphan sweep of the payload store.
     sweeps_orphans: bool,
+    /// The history archiver, when the builder sets one.
+    archive: Option<Archive>,
+}
+
+/// The history archiver of a retention, and its batch in flight.
+///
+/// The archive runs on a task of its own, off the driver task. A slow
+/// archiver then delays no drive. The driver reads a batch, and commits it
+/// once the archive ends. The commit checks each run again.
+struct Archive {
+    archiver: Arc<dyn autumn_harvest::HistoryArchiver>,
+    /// The payload store, so each offloaded payload is inflated first.
+    offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// `RetentionConfig::archival_timeout_secs`. It bounds each archive and
+    /// each archived-history read.
+    timeout: Duration,
+    /// The tenant of a per-tenant file. Each archive of a run with no
+    /// tenant keeps it, so a tenant route can scope its archive.
+    file_tenant: Option<String>,
+    /// The batch in flight, if any.
+    in_flight: Mutex<Option<tokio::task::JoinHandle<ArchiveBatch>>>,
+    /// Woken when the batch in flight ends.
+    done: Arc<tokio::sync::Notify>,
+}
+
+/// What a retention step leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// More of the pass remains. The next step runs after a yield.
+    More,
+    /// An archive is in flight. The next step runs when it ends.
+    Archiving,
+    /// The pass is over.
+    Done,
 }
 
 impl Retention {
     pub fn new(config: &RetentionConfig) -> Self {
         Self::with_sweep(config, true)
+    }
+
+    /// Ship each run to the history archiver of `registry` before it goes.
+    ///
+    /// The archive inflates each offloaded payload from the store of
+    /// `registry`. `RetentionConfig::archival_timeout_secs` bounds each
+    /// archive, as on Postgres.
+    #[must_use]
+    pub fn with_archiver(mut self, registry: &Registry) -> Self {
+        self.archive = registry.history_archiver.clone().map(|archiver| Archive {
+            archiver,
+            offloader: registry.payload_offloader.clone(),
+            timeout: self.config.archival_timeout(),
+            file_tenant: None,
+            in_flight: Mutex::new(None),
+            done: Arc::new(tokio::sync::Notify::new()),
+        });
+        self
+    }
+
+    /// Stamp `tenant` on each archive of a run with no tenant.
+    ///
+    /// The per-tenant file of `tenant` calls it. A slot file holds runs of
+    /// many tenants, so it never does.
+    #[must_use]
+    pub fn in_tenant_file(mut self, tenant: Option<String>) -> Self {
+        if let Some(archive) = &mut self.archive {
+            archive.file_tenant = tenant;
+        }
+        self
+    }
+
+    /// The history archiver and its timeout, for the archived-history read.
+    pub(crate) fn archiver(&self) -> (Option<Arc<dyn autumn_harvest::HistoryArchiver>>, Duration) {
+        self.archive.as_ref().map_or_else(
+            || (None, self.config.archival_timeout()),
+            |archive| (Some(Arc::clone(&archive.archiver)), archive.timeout),
+        )
     }
 
     /// The retention of a tenant file of a fleet app.
@@ -313,6 +399,7 @@ impl Retention {
             requested: AtomicBool::new(false),
             orphans: Mutex::new(OrphanSweepState::default()),
             sweeps_orphans,
+            archive: None,
         }
     }
 
@@ -371,7 +458,7 @@ impl Retention {
         }
     }
 
-    /// Run one step of the pass. Returns `true` while more remains.
+    /// Run one step of the pass. Returns [`Step::More`] while more remains.
     ///
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
@@ -386,7 +473,11 @@ impl Retention {
     /// Each step deletes the blobs that its purge released, as the Postgres
     /// pass does after each delete. The last step of a pass then runs the
     /// orphan sweep. `stop` ends the sweep between pages.
-    async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> bool {
+    ///
+    /// With a history archiver, a step either sends a batch to the archive
+    /// and returns [`Step::Archiving`], or commits the batch whose archive
+    /// ended. A dry run archives nothing, as on Postgres.
+    pub async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> Step {
         let (started, mut tick) = self
             .pass
             .lock()
@@ -401,46 +492,159 @@ impl Retention {
                     },
                 )
             });
-        let more = match &self.policy {
-            None => false,
-            Some(policy) => match runtime.purge_with(&self.resumed(policy)) {
-                Ok(mut report) => {
-                    // A failed step keeps the cursor, as a failed Postgres
-                    // tick does.
-                    *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
-                        report.next_cursor.take();
-                    release(runtime, &report.released_blobs).await;
-                    let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
-                    tick.candidate_count = tick.candidate_count.saturating_add(removed);
-                    tick.deleted_count = tick.deleted_count.saturating_add(removed);
-                    let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
-                    tick.summarized_count = tick.summarized_count.saturating_add(summarized);
-                    for (workflow, count) in report.by_workflow {
-                        *tick.deleted_by_workflow.entry(workflow).or_default() += count;
-                    }
-                    !report.complete && !report.dry_run
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "harvest-sqlite retention pass failed");
-                    tick.last_error = Some(error.to_string());
-                    false
-                }
-            },
+        let left = match (&self.policy, &self.archive) {
+            (None, _) => Step::Done,
+            (Some(policy), Some(archive)) if !policy.dry_run => {
+                self.archive_step(archive, runtime, policy, &mut tick).await
+            }
+            (Some(policy), _) => {
+                let report = runtime.purge_with(&self.resumed(policy));
+                self.apply(runtime, report, &mut tick).await
+            }
         };
-        if !more {
+        if left == Step::Done {
             self.collect_summaries(runtime);
             self.sweep_orphans(runtime, stop).await;
         }
         tick.duration_ms = started.elapsed().as_millis();
-        if more {
-            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
-        } else {
+        if left == Step::Done {
             *self.status.lock().unwrap_or_else(PoisonError::into_inner) = RetentionStatus {
                 config: self.config.clone(),
                 per_shard: vec![tick],
             };
+        } else {
+            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
         }
-        more
+        left
+    }
+
+    /// Add the report of one purge step to `tick`, and move the cursor.
+    async fn apply(
+        &self,
+        runtime: &mut SqliteRuntime,
+        report: SqliteResult<PurgeReport>,
+        tick: &mut RetentionTickResult,
+    ) -> Step {
+        match report {
+            Ok(mut report) => {
+                // A failed step keeps the cursor, as a failed Postgres
+                // tick does.
+                *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) =
+                    report.next_cursor.take();
+                release(runtime, &report.released_blobs).await;
+                let removed = usize::try_from(report.removed).unwrap_or(usize::MAX);
+                tick.candidate_count = tick.candidate_count.saturating_add(removed);
+                tick.deleted_count = tick.deleted_count.saturating_add(removed);
+                let summarized = usize::try_from(report.summarized).unwrap_or(usize::MAX);
+                tick.summarized_count = tick.summarized_count.saturating_add(summarized);
+                for (workflow, count) in report.by_workflow {
+                    *tick.deleted_by_workflow.entry(workflow).or_default() += count;
+                }
+                // A failed archive ends the pass, as it ends the Postgres
+                // tick. The next pass tries the run again.
+                if !report.complete && !report.dry_run && !report.archive_failed {
+                    Step::More
+                } else {
+                    Step::Done
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite retention pass failed");
+                tick.last_error = Some(error.to_string());
+                Step::Done
+            }
+        }
+    }
+
+    /// One step of a pass with a history archiver.
+    ///
+    /// With no batch in flight, the step reads the next batch and sends it
+    /// to the archive task. When that task has ended, the step commits its
+    /// batch. The archive holds no connection, so the driver drives other
+    /// runs meanwhile.
+    async fn archive_step(
+        &self,
+        archive: &Archive,
+        runtime: &mut SqliteRuntime,
+        policy: &PurgePolicy,
+        tick: &mut RetentionTickResult,
+    ) -> Step {
+        let finished = {
+            let mut in_flight = archive
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match in_flight.as_ref() {
+                Some(task) if !task.is_finished() => return Step::Archiving,
+                Some(_) => in_flight.take(),
+                None => None,
+            }
+        };
+        if let Some(task) = finished {
+            let report = match task.await {
+                Ok(batch) => runtime.commit_archive_batch(batch),
+                // A panic in the archiver removes nothing. The next pass
+                // reads the batch again.
+                Err(error) => {
+                    tracing::error!(%error, "harvest-sqlite history archiver task failed");
+                    return Step::Done;
+                }
+            };
+            // A commit never sets `complete`, so the next read decides.
+            return self.apply(runtime, report, tick).await;
+        }
+        match runtime.select_archive_batch(&self.resumed(policy)) {
+            Ok(None) => {
+                *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                Step::Done
+            }
+            Ok(Some(mut batch)) => {
+                if let Some(tenant) = &archive.file_tenant {
+                    batch.set_file_tenant(tenant);
+                }
+                let archiver = Arc::clone(&archive.archiver);
+                let offloader = archive.offloader.clone();
+                let timeout = archive.timeout;
+                let done = Arc::clone(&archive.done);
+                let task = tokio::spawn(async move {
+                    batch
+                        .archive(offloader.as_deref(), archiver.as_ref(), timeout)
+                        .await;
+                    done.notify_one();
+                    batch
+                });
+                *archive
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(task);
+                Step::Archiving
+            }
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite retention pass failed");
+                tick.last_error = Some(error.to_string());
+                Step::Done
+            }
+        }
+    }
+
+    /// Whether the batch in flight has ended, so the next step commits it.
+    fn archive_ended(&self) -> bool {
+        self.archive.as_ref().is_some_and(|archive| {
+            archive
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+        })
+    }
+
+    /// Wait for the batch in flight to end. With no archiver it never ends.
+    async fn archive_done(&self) {
+        match &self.archive {
+            Some(archive) => archive.done.notified().await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -811,6 +1015,40 @@ impl Driver {
         } else {
             SqliteRuntime::open(path)
         };
+        Self::prepare(path, registry, opened)
+    }
+
+    /// As [`open_with`](Self::open_with), behind the write fence of a fleet
+    /// tenant. The open records the epoch of the fence in the file.
+    ///
+    /// # Errors
+    ///
+    /// A closed fence, or a file that records a newer epoch, refuses the
+    /// open with [`SqliteError::Fenced`]. Any other refusal is
+    /// [`HarvestSqliteError::Tenant`](super::HarvestSqliteError::Tenant).
+    pub(crate) fn open_fenced(
+        path: &Path,
+        registry: &Registry,
+        replicated: bool,
+        fence: Arc<dyn autumn_harvest_sqlite::fence::WriteFence>,
+    ) -> Result<SqliteRuntime, super::HarvestSqliteError> {
+        let opened = if replicated {
+            SqliteRuntime::open_replicated_fenced(path, fence)
+        } else {
+            SqliteRuntime::open_fenced(path, fence)
+        };
+        if let Err(error @ SqliteError::Fenced { .. }) = opened {
+            return Err(super::HarvestSqliteError::Sqlite(error));
+        }
+        Self::prepare(path, registry, opened).map_err(super::HarvestSqliteError::Tenant)
+    }
+
+    /// Register every definition of `registry` on an opened runtime.
+    fn prepare(
+        path: &Path,
+        registry: &Registry,
+        opened: SqliteResult<SqliteRuntime>,
+    ) -> Result<SqliteRuntime, String> {
         let mut runtime = opened.map_err(|error| {
             format!(
                 "cannot open the Harvest SQLite database {}: {error}",
@@ -833,6 +1071,8 @@ impl Driver {
         runtime.set_worker_id(registry.worker_id.clone());
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
+        runtime.set_run_ceilings(registry.run_ceilings);
+        runtime.set_run_defaults(Arc::clone(&registry.run_defaults));
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
@@ -873,12 +1113,19 @@ impl Driver {
     ///
     /// An activity then runs where the rest of the app runs. A task that it
     /// spawns, such as a fleet open, lives on the app's runtime too.
+    ///
+    /// This loop reloads the shared run-default cache from its file. A
+    /// tenant loop never does, so each tenant reads the overrides of the
+    /// control file.
     pub(crate) fn start(runtime: SqliteRuntime, tick: Duration, retention: Arc<Retention>) -> Self {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
         let stop = CancellationToken::new();
         let task = tokio::spawn(async move {
             let reply = DRIVER_TASK
-                .scope((), drive(runtime, receiver, tick, &stop, &retention, None))
+                .scope(
+                    (),
+                    drive(runtime, receiver, tick, &stop, &retention, Role::Control),
+                )
                 .await;
             // `drive` owned the runtime, so the lock is released by now.
             if let Some(reply) = reply {
@@ -915,7 +1162,17 @@ impl Driver {
             // return and on an abort alike.
             let _exit = OnExit(Some(on_exit));
             let reply = DRIVER_TASK
-                .scope((), drive(runtime, receiver, tick, &stop, &retention, wake))
+                .scope(
+                    (),
+                    drive(
+                        runtime,
+                        receiver,
+                        tick,
+                        &stop,
+                        &retention,
+                        Role::Tenant(wake),
+                    ),
+                )
                 .await;
             if let Some(reply) = reply {
                 let _ = reply.send(());
@@ -978,6 +1235,45 @@ fn register(runtime: &mut SqliteRuntime, registry: &Registry) {
     runtime.set_shared_state(Arc::clone(&registry.state));
 }
 
+/// What a drive loop serves.
+enum Role {
+    /// The control file. Its loop reloads the shared run-default cache.
+    Control,
+    /// A fleet tenant, with the report of its next wake time.
+    Tenant(Option<WakeReport>),
+}
+
+/// The last error text of a repeated step, so a loop logs each error once
+/// per change.
+#[derive(Default)]
+struct ChangeLog(Option<String>);
+
+impl ChangeLog {
+    /// Record the outcome of one try. `warn` logs an error text that differs
+    /// from the last one. A success clears the last text.
+    fn record(&mut self, error: Option<String>, warn: impl FnOnce(&str)) {
+        let Some(text) = error else {
+            self.0 = None;
+            return;
+        };
+        if self.0.as_deref() != Some(text.as_str()) {
+            warn(&text);
+            self.0 = Some(text);
+        }
+    }
+}
+
+/// Reload the shared run-default cache when it is stale.
+///
+/// A failed reload keeps the last snapshot, as on Postgres. The loop logs
+/// it once per change, so a broken file does not flood the log.
+fn refresh_run_defaults(runtime: &SqliteRuntime, errors: &mut ChangeLog) {
+    let error = runtime.refresh_run_defaults().err();
+    errors.record(error.map(|error| error.to_string()), |text| {
+        tracing::warn!(error = %text, "cannot reload the run-default overrides; the last snapshot stays");
+    });
+}
+
 /// The drive loop. It returns on [`Command::Shutdown`], with its reply, when
 /// every sender is gone, or when `stop` fires. It drops the runtime as it
 /// returns.
@@ -991,9 +1287,23 @@ async fn drive(
     tick: Duration,
     stop: &CancellationToken,
     retention: &Retention,
-    mut wake: Option<WakeReport>,
+    role: Role,
 ) -> Option<oneshot::Sender<()>> {
-    let reply = drive_loop(&mut runtime, receiver, tick, stop, retention, wake.as_mut()).await;
+    let control = matches!(role, Role::Control);
+    let mut wake = match role {
+        Role::Control => None,
+        Role::Tenant(wake) => wake,
+    };
+    let reply = drive_loop(
+        &mut runtime,
+        receiver,
+        tick,
+        stop,
+        retention,
+        wake.as_mut(),
+        control,
+    )
+    .await;
     if let Some(wake) = &wake {
         wake.exit(&runtime);
     }
@@ -1001,7 +1311,7 @@ async fn drive(
     reply
 }
 
-/// The body of [`drive`].
+/// The body of [`drive`]. `control` reloads the run-default cache.
 async fn drive_loop(
     runtime: &mut SqliteRuntime,
     mut receiver: mpsc::Receiver<Command>,
@@ -1009,17 +1319,33 @@ async fn drive_loop(
     stop: &CancellationToken,
     retention: &Retention,
     mut wake: Option<&mut WakeReport>,
+    control: bool,
 ) -> Option<oneshot::Sender<()>> {
     let mut settles: Vec<oneshot::Sender<()>> = Vec::new();
-    let mut last_error: Option<String> = None;
+    let mut pass_errors = ChangeLog::default();
+    let mut defaults_errors = ChangeLog::default();
     let mut next_purge = retention.periodic().then(Instant::now);
     let mut purging = false;
+    // An archive is in flight. Its end wakes the loop for the next step.
+    let mut archiving = false;
     let mut next_rotation = Instant::now();
     loop {
-        if purging || next_purge.is_some_and(|at| Instant::now() >= at) || retention.take_request()
+        if control {
+            refresh_run_defaults(runtime, &mut defaults_errors);
+        }
+        if purging
+            || (archiving && retention.archive_ended())
+            || next_purge.is_some_and(|at| Instant::now() >= at)
+            || retention.take_request()
         {
-            purging = retention.step(runtime, stop).await;
-            if !purging {
+            let left = retention.step(runtime, stop).await;
+            purging = left == Step::More;
+            archiving = left == Step::Archiving;
+            if archiving {
+                // The pass waits for the archive, not for the interval.
+                next_purge = None;
+            }
+            if left == Step::Done {
                 retention.record(runtime);
                 next_purge = retention
                     .periodic()
@@ -1037,6 +1363,9 @@ async fn drive_loop(
                 Ok(command) => {
                     touch(wake.as_deref_mut());
                     handle(runtime, command).await;
+                    if runtime.is_fenced() {
+                        return fenced_stop();
+                    }
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
             }
@@ -1053,20 +1382,15 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
-        let failed = error.is_some();
-        match error {
-            None => last_error = None,
-            Some(error) => {
-                // A broken run fails every pass. Log it once per change. A
-                // failed pass waits one tick, so a broken run cannot spin the
-                // task.
-                let text = error.to_string();
-                if last_error.as_deref() != Some(text.as_str()) {
-                    tracing::warn!(error = %text, "harvest-sqlite drive pass failed");
-                    last_error = Some(text);
-                }
-            }
+        if runtime.is_fenced() {
+            return fenced_stop();
         }
+        let failed = error.is_some();
+        // A broken run fails every pass. Log it once per change. A failed
+        // pass waits one tick, so a broken run cannot spin the task.
+        pass_errors.record(error.map(|error| error.to_string()), |text| {
+            tracing::warn!(error = %text, "harvest-sqlite drive pass failed");
+        });
         if progressed {
             touch(wake.as_deref_mut());
         }
@@ -1098,11 +1422,26 @@ async fn drive_loop(
                 Some(command) => {
                     touch(wake.as_deref_mut());
                     handle(runtime, command).await;
+                    if runtime.is_fenced() {
+                        return fenced_stop();
+                    }
                 }
             },
+            () = retention.archive_done(), if archiving => {}
             () = tokio::time::sleep(wait) => {}
         }
     }
+}
+
+/// The exit of a driver whose write fence refused a commit.
+///
+/// The driver never retries at the stale epoch. It returns, so the runtime
+/// and its warm history drop. The queued commands drop with the receiver,
+/// and each caller reads the tripped fence as `Fenced`. Only a new open
+/// under a held epoch drives the file again.
+fn fenced_stop() -> Option<oneshot::Sender<()>> {
+    tracing::warn!("the write fence refused a commit: the Harvest driver stops");
+    None
 }
 
 /// Run one batch of the codec re-encryption sweep, as the Postgres timeout
@@ -1726,6 +2065,31 @@ mod tests {
         );
     }
 
+    /// The open passes the run ceilings of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_run_ceilings() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let ceilings = autumn_harvest_sqlite::RunCeilings {
+            max_workflow_execution_timeout: Some(Duration::from_secs(60)),
+            max_workflow_chain_timeout: Some(Duration::from_secs(3600)),
+            max_workflow_attempts: Some(3),
+        };
+        let registry = Registry {
+            run_ceilings: ceilings,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(runtime.run_ceilings(), ceilings);
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.run_ceilings(),
+            autumn_harvest_sqlite::RunCeilings::default(),
+            "the default sets no ceiling"
+        );
+    }
+
     /// A store that lists, with blobs of a fixed age.
     #[derive(Default)]
     struct AgedStore {
@@ -1846,9 +2210,10 @@ mod tests {
         let retention = Retention::new(&registry.retention);
         assert!(retention.periodic(), "the sweep runs on the interval");
         assert!(
-            !retention
+            retention
                 .step(&mut runtime, &CancellationToken::new())
-                .await,
+                .await
+                == Step::Done,
             "one step ends the pass"
         );
         assert_eq!(store.keys(), ["young"]);
@@ -1879,7 +2244,7 @@ mod tests {
     /// Runs steps until a pass ends. Returns the number of steps.
     async fn steps_of_one_pass(retention: &Retention, runtime: &mut SqliteRuntime) -> u32 {
         let mut steps = 1;
-        while retention.step(runtime, &CancellationToken::new()).await {
+        while retention.step(runtime, &CancellationToken::new()).await == Step::More {
             steps += 1;
             assert!(steps <= 4, "the pass ends past the pinned runs");
         }
@@ -1942,9 +2307,10 @@ mod tests {
         let retention = Retention::for_tenant(&registry.retention);
         assert!(!retention.periodic(), "a grace alone starts no tenant pass");
         assert!(
-            !retention
+            retention
                 .step(&mut runtime, &CancellationToken::new())
                 .await
+                == Step::Done
         );
         assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
     }

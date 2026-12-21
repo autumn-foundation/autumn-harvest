@@ -1,140 +1,171 @@
 //! History export and history sample loads.
 
+use std::collections::BTreeMap;
+
 use super::db_access::acquire_conn;
 use super::errors::map_error;
 use super::list_filters::{
-    HistoryBatchExportFiltersResponse, HistoryBatchExportQuery, HistoryBatchExportResponse,
-    HistoryBatchExportWork, HistoryExportCandidate, HistoryExportFailure, HistoryExportQuery,
-    HistorySampleCandidate, HistorySampleExportFiltersResponse, HistorySampleExportQuery,
-    HistorySampleExportResponse,
+    HistoryBatchExportQuery, HistoryExportCandidate, HistorySampleCandidate,
+    HistorySampleExportQuery, HistorySampleExportResponse,
 };
 use super::state::HarvestApiState;
-use super::workflow_detail::ExternalHandoffShardCoverage;
-use crate::state::HarvestDbPool;
-use autumn_harvest::error::{HarvestError, HarvestResult, database_error};
-use autumn_harvest::history_export::{
-    HistoryExportDocument, HistoryExportError, HistoryExportRequest, HistoryPayloadPolicy,
-    export_history_decoded,
+use crate::history_bundle::{
+    self, CandidateHistory, ExportCandidate, HistoryBatchExportResponse, HistoryBundleSource,
+    NO_POOL_REASON, SampleCandidate, VANISHED_REASON,
 };
+use crate::state::HarvestDbPool;
+use autumn_harvest::error::{HarvestResult, database_error};
+use autumn_harvest::history_export::HistoryExportRun;
 use autumn_harvest::models::WorkflowExecution;
 use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
+use autumn_harvest::store;
 use autumn_harvest::types::{ExecutionId, ShardId};
-use autumn_harvest::{WorkflowEvent, store};
+use autumn_harvest::worker::DbPool;
 use autumn_web::error::AutumnError;
-use autumn_web::reexports::axum;
-use axum::Json;
-use axum::response::IntoResponse;
 use diesel::{OptionalExtension, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff_diesel::ToDiesel;
 
-// `decoder`/`outcome`: read-path payload decoding is applied *inside* the export, before the
-// `max_bytes` measurement. So `size_limit.actual_bytes` and the size rejection always reflect the
-// decoded bytes the caller receives, never a stale pre-decode measurement. The decoder is ignored
-// under the Redacted policy.
-pub(super) fn export_history_for_execution(
-    execution: &WorkflowExecution,
-    events: Vec<WorkflowEvent>,
-    query: &HistoryExportQuery,
-    decoder: Option<&PayloadCodecs>,
-    outcome: &mut LossyDecodeOutcome,
-) -> Result<HistoryExportDocument, HistoryExportError> {
-    // A cell the caller may not decode stays out of the export. The Redacted policy drops the
-    // headers, so it decodes nothing.
-    let context_headers = autumn_harvest::history_export::export_headers(
-        execution.context_headers.as_ref(),
-        decoder.filter(|_| query.payload_policy != HistoryPayloadPolicy::Redacted),
-        outcome,
-    );
-    export_history_decoded(
-        HistoryExportRequest {
-            workflow_name: execution.workflow_name.clone(),
-            // Carry the business `workflow_id`, so an exported history round-trips
-            // `ctx.info().workflow_id` into the JSON / `harvest-replay` replay path. Like
-            // `parent_execution_id`, the column lives in no `WorkflowEvent`.
-            workflow_id: Some(execution.workflow_id.clone()),
-            // Carry the execution's task queue. A workflow that branches on `ctx.queue_name()` then
-            // replays against the queue it ran on, not "". The live worker sets it from the task
-            // row, so it lives in no `WorkflowEvent`.
-            queue_name: Some(execution.queue_name.clone()),
-            execution_id: ExecutionId::from_uuid(execution.id),
-            shard_id: execution.shard_id,
-            state: execution.state.clone(),
-            events,
-            exported_at: jiff::Timestamp::now(),
-            payload_policy: query.payload_policy,
-            max_bytes: Some(query.max_bytes),
-            context_headers,
-            // Carry the deadline-aware replay metadata so an exported history round-trips the
-            // continue-as-new budget into the JSON / `harvest-replay` replay path.
-            execution_timeout: execution.execution_timeout,
-            deadline_at: execution.deadline_at,
-            // Carry the row's start source and predecessor.
-            start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
-                execution.start_source.as_deref(),
-                execution.continued_from_exec_id,
-            )),
-            // Carry the spawning parent's execution id, so an exported child history round-trips
-            // its parent into the JSON / `harvest-replay` replay path. Like `execution_timeout` and
-            // `deadline_at`, `parent_id` lives in no `WorkflowEvent`. `None` for a top-level run.
-            parent_execution_id: execution.parent_id.map(ExecutionId::from_uuid),
-        },
-        decoder,
-        outcome,
-    )
+/// The export fields of `execution`, for the single export.
+///
+/// The batch export reads the same fields from its candidate rows.
+pub(super) fn execution_export_run(execution: &WorkflowExecution) -> HistoryExportRun {
+    HistoryExportRun {
+        workflow_name: execution.workflow_name.clone(),
+        // Carry the business `workflow_id`, so an exported history round-trips
+        // `ctx.info().workflow_id` into the JSON / `harvest-replay` replay path. Like
+        // `parent_execution_id`, the column lives in no `WorkflowEvent`.
+        workflow_id: Some(execution.workflow_id.clone()),
+        // Carry the execution's task queue. A workflow that branches on `ctx.queue_name()` then
+        // replays against the queue it ran on, not "". The live worker sets it from the task
+        // row, so it lives in no `WorkflowEvent`.
+        queue_name: Some(execution.queue_name.clone()),
+        execution_id: ExecutionId::from_uuid(execution.id),
+        shard_id: execution.shard_id,
+        state: execution.state.clone(),
+        context_headers: execution.context_headers.clone(),
+        // Carry the deadline-aware replay metadata so an exported history round-trips the
+        // continue-as-new budget into the JSON / `harvest-replay` replay path.
+        execution_timeout: execution.execution_timeout,
+        deadline_at: execution.deadline_at,
+        // Carry the spawning parent's execution id, so an exported child history round-trips
+        // its parent into the JSON / `harvest-replay` replay path. Like `execution_timeout` and
+        // `deadline_at`, `parent_id` lives in no `WorkflowEvent`. `None` for a top-level run.
+        parent_execution_id: execution.parent_id.map(ExecutionId::from_uuid),
+        // Carry the row's start source and predecessor.
+        start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
+            execution.start_source.as_deref(),
+            execution.continued_from_exec_id,
+        )),
+    }
 }
 
-fn export_history_for_candidate(
-    candidate: &HistoryExportCandidate,
-    events: Vec<WorkflowEvent>,
-    query: &HistoryExportQuery,
-    decoder: Option<&PayloadCodecs>,
-    outcome: &mut LossyDecodeOutcome,
-) -> Result<HistoryExportDocument, HistoryExportError> {
-    export_history_decoded(
-        HistoryExportRequest {
-            workflow_name: candidate.workflow_name.clone(),
-            // Carry the business `workflow_id`, which the batch candidate query SELECTs. A
-            // batch-exported history then round-trips `ctx.info().workflow_id` into the replay
-            // path, as the single-execution export does.
-            workflow_id: Some(candidate.workflow_id.clone()),
-            // Carry the execution's task queue — parity with the single-execution export.
-            queue_name: Some(candidate.queue_name.clone()),
-            execution_id: ExecutionId::from_uuid(candidate.id),
-            shard_id: candidate.shard_id,
-            state: candidate.state.clone(),
-            events,
-            exported_at: jiff::Timestamp::now(),
-            payload_policy: query.payload_policy,
-            max_bytes: Some(query.max_bytes),
-            // Carry the execution's own ambient headers. A header-branching workflow then replays
-            // against what the live run saw. An empty map would be a FALSE divergence.
-            context_headers: autumn_harvest::history_export::export_headers(
-                candidate.context_headers.as_ref(),
-                decoder.filter(|_| query.payload_policy != HistoryPayloadPolicy::Redacted),
-                outcome,
-            ),
-            // Carry the deadline-aware replay metadata, which the batch candidate query SELECTs
-            // (`execution_timeout`/`deadline_at`). A batch-exported deadline-aware history then
-            // round-trips its continue-as-new budget into the JSON / `harvest-replay` replay path,
-            // as `export_history_for_execution` does.
-            execution_timeout: candidate.execution_timeout,
-            deadline_at: candidate.deadline_at,
-            // Carry the spawning parent's execution id, which the batch candidate query SELECTs
-            // (`parent_id`). A batch-exported child history then round-trips its parent into the
-            // JSON / `harvest-replay` replay path, as the single-execution export does.
-            parent_execution_id: candidate.parent_id.map(ExecutionId::from_uuid),
-            // Carry the start source and predecessor — parity with the single-execution export.
-            start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
-                candidate.start_source.as_deref(),
-                candidate.continued_from_exec_id,
-            )),
-        },
-        decoder,
-        outcome,
-    )
+/// The candidate reads and history loads of the Postgres shards.
+///
+/// `shards` are the shards to inspect, and `pools` their pools. A shard
+/// with no pool is unavailable. A load reads the shard of its candidate from
+/// `pool`.
+struct PgHistorySource<'a> {
+    pool: &'a HarvestDbPool,
+    pools: BTreeMap<i32, DbPool>,
+    shards: Vec<i32>,
 }
 
+impl HistoryBundleSource for PgHistorySource<'_> {
+    fn shards(&self) -> Vec<i32> {
+        self.shards.clone()
+    }
+
+    async fn candidates(
+        &self,
+        shard_id: i32,
+        query: &HistoryBatchExportQuery,
+    ) -> Result<Vec<ExportCandidate>, String> {
+        // A router-known shard this process has no pool for is unavailable,
+        // not absent. Reported rather than skipped so the status can never
+        // read `complete` over a shard that was never queried.
+        let shard_pool = self
+            .pools
+            .get(&shard_id)
+            .ok_or_else(|| NO_POOL_REASON.to_string())?;
+        let mut conn = acquire_conn(shard_pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = load_history_export_candidates(&mut conn, query, shard_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(rows.into_iter().map(ExportCandidate::from).collect())
+    }
+
+    async fn load(&self, candidate: &ExportCandidate) -> CandidateHistory {
+        let exec_id = candidate.run.execution_id;
+        let shard = ShardId::new(candidate.run.shard_id);
+        let mut conn = match acquire_conn(self.pool.pool_for(shard)).await {
+            Ok(conn) => conn,
+            // This candidate was already *selected*, so an unhealthy-shard note
+            // alone would leave `export_failures = 0` and let a bundle holding a
+            // silently biased subset exit 0.
+            Err(error) => return CandidateHistory::Dropped(error.to_string()),
+        };
+        // Raw (codec-untransformed) load, mirroring the single-execution export handler. The batch
+        // export applies the same downstream payload policy. So an encrypted history must not fail
+        // the whole entry with `UnknownPayloadCodec` before that policy runs.
+        let history = match store::load_history_undecoded(&mut conn, exec_id).await {
+            Ok(history) => history,
+            Err(error) => return CandidateHistory::Failed(error.to_string()),
+        };
+        // Read *after* the history (see `reload_execution_deadline`). A newer
+        // history paired with the discovery-time deadline makes the gate falsely
+        // red. Reading last flips the residual race the safe way.
+        match reload_execution_deadline(&mut conn, exec_id).await {
+            Ok(Some((execution_timeout, deadline_at))) => CandidateHistory::Loaded {
+                events: history.events,
+                execution_timeout,
+                deadline_at,
+            },
+            // The row vanished between the two reads. Retention collected the
+            // execution *and* its events in one transaction, so the history in
+            // hand describes something that no longer exists. Fail the candidate
+            // rather than ship a fixture for it. `export_failures` then blocks the
+            // gate at rung 2, instead of letting a silently biased bundle exit 0.
+            Ok(None) => CandidateHistory::Dropped(VANISHED_REASON.to_string()),
+            // Same treatment as the history-load error immediately above: a selected candidate that
+            // cannot be exported soundly is a failure, not a silent omission.
+            Err(error) => {
+                CandidateHistory::Failed(format!("failed to refresh execution deadline: {error}"))
+            }
+        }
+    }
+
+    async fn sample_candidates(
+        &self,
+        shard_id: i32,
+        query: &HistorySampleExportQuery,
+    ) -> Result<Vec<SampleCandidate>, String> {
+        // A router-known shard this process has no pool for is unavailable, not
+        // absent. Reported rather than skipped so the status can never read
+        // `complete` over a shard that was never queried.
+        let shard_pool = self
+            .pools
+            .get(&shard_id)
+            .ok_or_else(|| NO_POOL_REASON.to_string())?;
+        let mut conn = acquire_conn(shard_pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = load_history_sample_candidates(&mut conn, query, shard_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(rows.into_iter().map(SampleCandidate::from).collect())
+    }
+}
+
+/// Run the batch export over every shard the deployment is **expected** to
+/// have, not merely every shard this process holds a pool for.
+///
+/// The set is `shard_fanout::expected_shards`: the pools and the shards the
+/// router knows. During a shard-add rollout the router knows a shard before
+/// this process has its pool. That shard then reads as unavailable, and the
+/// status reads `partial`, as on the sample export.
 pub(super) async fn load_history_exports_from_shards(
     api_state: &HarvestApiState,
     query: &HistoryBatchExportQuery,
@@ -142,73 +173,16 @@ pub(super) async fn load_history_exports_from_shards(
     outcome: &mut LossyDecodeOutcome,
 ) -> Result<HistoryBatchExportResponse, AutumnError> {
     let pool = api_state.storage_pool().map_err(map_error)?;
-    let mut work = HistoryBatchExportWork::default();
-
-    collect_history_export_candidates_from_shards(&pool, query, &mut work).await;
-    export_selected_history_candidates(&pool, query, &mut work, decoder, outcome).await;
-    if let Some(shard_id) = query.shard_id
-        && !work.saw_requested_shard
-    {
-        work.note_unavailable(shard_id, "shard pool is not configured".to_string());
-    }
-    work.normalize_coverage();
-    Ok(history_batch_export_response(query, work))
-}
-
-async fn collect_history_export_candidates_from_shards(
-    pool: &HarvestDbPool,
-    query: &HistoryBatchExportQuery,
-    work: &mut HistoryBatchExportWork,
-) {
-    for (shard, shard_pool) in pool.iter_shards() {
-        let shard_id = shard.as_i32();
-        if query.shard_id.is_some_and(|target| target != shard_id) {
-            continue;
-        }
-        work.saw_requested_shard = true;
-
-        let mut conn = match acquire_conn(shard_pool).await {
-            Ok(conn) => conn,
-            Err(error) => {
-                work.note_unavailable(shard_id, error.to_string());
-                continue;
-            }
-        };
-        work.inspected_shards.push(shard_id);
-
-        let rows = match load_history_export_candidates(&mut conn, query).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                work.note_unavailable(shard_id, error.to_string());
-                continue;
-            }
-        };
-        if !rows.is_empty() {
-            work.matched_shards.push(shard_id);
-        }
-        work.candidates.extend(rows);
-    }
-}
-
-async fn export_selected_history_candidates(
-    pool: &HarvestDbPool,
-    query: &HistoryBatchExportQuery,
-    work: &mut HistoryBatchExportWork,
-    decoder: Option<&PayloadCodecs>,
-    outcome: &mut LossyDecodeOutcome,
-) {
-    sort_history_export_candidates(&mut work.candidates);
-    let single_query = HistoryExportQuery {
-        payload_policy: query.payload_policy,
-        max_bytes: query.max_bytes,
+    let pools = crate::shard_fanout::pools_by_shard(api_state);
+    let shards = crate::shard_fanout::expected_shards(api_state, &pools)
+        .into_iter()
+        .collect();
+    let source = PgHistorySource {
+        pool: &pool,
+        pools,
+        shards,
     };
-    let candidates = std::mem::take(&mut work.candidates);
-    for candidate in candidates {
-        if work.exports.len() >= query.limit {
-            break;
-        }
-        export_history_candidate(pool, &candidate, &single_query, work, decoder, outcome).await;
-    }
+    Ok(history_bundle::export_batch(&source, query, decoder, outcome).await)
 }
 
 /// Re-read the execution's **mutable** deadline metadata, so a fixture pairs a
@@ -255,127 +229,42 @@ async fn reload_execution_deadline(
         .map(|row| row.map(|(timeout, deadline)| (timeout.into(), deadline.into())))
 }
 
+/// Export one selected Postgres candidate into `work`.
+///
+/// It runs the whole batch pipeline: payload policy, decoding, `max_bytes`
+/// and failures. The deadline refresh test exports one candidate through it.
+#[cfg(test)]
 pub(super) async fn export_history_candidate(
     pool: &HarvestDbPool,
     candidate: &HistoryExportCandidate,
-    query: &HistoryExportQuery,
-    work: &mut HistoryBatchExportWork,
+    query: &super::list_filters::HistoryExportQuery,
+    work: &mut history_bundle::HistoryBatchExportWork,
     decoder: Option<&PayloadCodecs>,
     outcome: &mut LossyDecodeOutcome,
 ) {
-    let shard_id = candidate.shard_id;
-    let exec_id = ExecutionId::from_uuid(candidate.id);
-    let mut conn = match acquire_conn(pool.pool_for(ShardId::new(shard_id))).await {
-        Ok(conn) => conn,
-        Err(error) => {
-            // This candidate was already *selected*, so an unhealthy-shard note
-            // alone would leave `export_failures = 0` and let a bundle holding a
-            // silently biased subset exit 0.
-            work.note_dropped_candidate(shard_id, &exec_id, &error.to_string());
-            return;
-        }
+    let source = PgHistorySource {
+        pool,
+        pools: BTreeMap::new(),
+        shards: Vec::new(),
     };
-    // Raw (codec-untransformed) load, mirroring the single-execution export handler. The batch
-    // export applies the same downstream payload policy. So an encrypted history must not fail the
-    // whole entry with `UnknownPayloadCodec` before that policy runs.
-    let history = match store::load_history_undecoded(&mut conn, exec_id).await {
-        Ok(history) => history,
-        Err(error) => {
-            work.failures.push(HistoryExportFailure {
-                execution_id: Some(exec_id.to_string()),
-                shard_id,
-                reason: error.to_string(),
-                actual_bytes: None,
-                max_bytes: None,
-            });
-            return;
-        }
-    };
-    // Read *after* the history (see `reload_execution_deadline`). A newer
-    // history paired with the discovery-time deadline makes the gate falsely
-    // red. Reading last flips the residual race the safe way.
-    let refreshed = match reload_execution_deadline(&mut conn, exec_id).await {
-        Ok(Some((execution_timeout, deadline_at))) => {
-            let mut refreshed = candidate.clone();
-            refreshed.execution_timeout = execution_timeout;
-            refreshed.deadline_at = deadline_at;
-            refreshed
-        }
-        // The row vanished between the two reads. Retention collected the
-        // execution *and* its events in one transaction, so the history in
-        // hand describes something that no longer exists. Fail the candidate
-        // rather than ship a fixture for it. `export_failures` then blocks the
-        // gate at rung 2, instead of letting a silently biased bundle exit 0.
-        Ok(None) => {
-            work.note_dropped_candidate(
-                shard_id,
-                &exec_id,
-                "execution row disappeared between its history load and deadline refresh",
-            );
-            return;
-        }
-        // Same treatment as the history-load error immediately above: a selected candidate that
-        // cannot be exported soundly is a failure, not a silent omission.
-        Err(error) => {
-            work.failures.push(HistoryExportFailure {
-                execution_id: Some(exec_id.to_string()),
-                shard_id,
-                reason: format!("failed to refresh execution deadline: {error}"),
-                actual_bytes: None,
-                max_bytes: None,
-            });
-            return;
-        }
-    };
-    match export_history_for_candidate(&refreshed, history.events, query, decoder, outcome) {
-        Ok(document) => work.exports.push(document),
-        Err(HistoryExportError::SizeLimitExceeded {
-            actual_bytes,
-            max_bytes,
-        }) => work.failures.push(HistoryExportFailure {
-            execution_id: Some(exec_id.to_string()),
-            shard_id,
-            reason: "history export exceeds max_bytes".to_string(),
-            actual_bytes: Some(actual_bytes),
-            max_bytes: Some(max_bytes),
-        }),
-        Err(error) => work.failures.push(HistoryExportFailure {
-            execution_id: Some(exec_id.to_string()),
-            shard_id,
-            reason: error.to_string(),
-            actual_bytes: None,
-            max_bytes: None,
-        }),
-    }
+    history_bundle::export_candidate(
+        &source,
+        ExportCandidate::from(candidate.clone()),
+        query.payload_policy,
+        query.max_bytes,
+        work,
+        decoder,
+        outcome,
+    )
+    .await;
 }
 
-fn history_batch_export_response(
-    query: &HistoryBatchExportQuery,
-    work: HistoryBatchExportWork,
-) -> HistoryBatchExportResponse {
-    HistoryBatchExportResponse {
-        status: work.status(),
-        observed_at: jiff::Timestamp::now(),
-        payload_policy: query.payload_policy,
-        filters: HistoryBatchExportFiltersResponse {
-            workflow_name: query.workflow_name.clone(),
-            states: query.states.clone(),
-            updated_after: query.updated_after,
-            updated_before: query.updated_before,
-            shard_id: query.shard_id,
-            limit: query.limit,
-            max_bytes: query.max_bytes,
-        },
-        exports: work.exports,
-        failures: work.failures,
-        shard_coverage: ExternalHandoffShardCoverage {
-            inspected: work.inspected_shards,
-            matched: work.matched_shards,
-            unavailable: work.unavailable_shards,
-        },
-    }
-}
-
+/// The candidates of one **logical** shard, newest history first.
+///
+/// `w.shard_id = $6::INT4` is load-bearing. Two logical shards may share one
+/// physical database. A fan-out without it runs this statement twice over
+/// the same rows, so each run is exported twice. It mirrors the same
+/// predicate on the sample statements.
 const HISTORY_EXPORT_CANDIDATES_SQL: &str = r"
 SELECT
     w.id AS id,
@@ -394,7 +283,8 @@ SELECT
 FROM harvest_workflow_executions w
 LEFT JOIN harvest_events e
     ON e.workflow_exec_id = w.id
-WHERE ($1::TEXT IS NULL OR w.workflow_name = $1::TEXT)
+WHERE w.shard_id = $6::INT4
+  AND ($1::TEXT IS NULL OR w.workflow_name = $1::TEXT)
   AND (cardinality($2::TEXT[]) = 0 OR w.state = ANY($2::TEXT[]))
 GROUP BY w.id, w.workflow_name, w.workflow_id, w.shard_id, w.state, w.completed_at, w.started_at,
          w.created_at, w.execution_timeout, w.deadline_at, w.parent_id, w.context_headers,
@@ -412,6 +302,7 @@ pub(super) const fn history_export_candidates_sql() -> &'static str {
 async fn load_history_export_candidates(
     conn: &mut AsyncPgConnection,
     filters: &HistoryBatchExportQuery,
+    shard_id: i32,
 ) -> HarvestResult<Vec<HistoryExportCandidate>> {
     let limit = i64::try_from(filters.limit).unwrap_or(i64::MAX);
     diesel::sql_query(history_export_candidates_sql())
@@ -426,6 +317,7 @@ async fn load_history_export_candidates(
             filters.updated_before.to_diesel(),
         )
         .bind::<diesel::sql_types::BigInt, _>(limit)
+        .bind::<diesel::sql_types::Integer, _>(shard_id)
         .load(conn)
         .await
         .map_err(database_error)
@@ -624,152 +516,8 @@ async fn load_history_sample_candidates(
         .map_err(database_error)
 }
 
-#[derive(Debug, Default)]
-pub(super) struct HistorySampleExportWork {
-    /// Reused wholesale so the sample export shares one export pipeline with the batch export
-    /// (payload policy, decoding, `max_bytes`, failures).
-    pub(super) batch: HistoryBatchExportWork,
-    /// One entry per shard: the in-flight population per workflow type on that
-    /// shard. Summed into the manifest denominator after the fan-out.
-    pub(super) per_shard_population:
-        Vec<Vec<autumn_harvest::replay_sample::SampleWorkflowCoverage>>,
-    /// Sample rows from every shard, globally re-stratified before export.
-    pub(super) sample_rows: Vec<HistorySampleCandidate>,
-    /// Set when the export stopped early on
-    /// [`autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES`].
-    ///
-    /// The manifest then reports the cut, rather than presenting a
-    /// quietly-trimmed bundle as the sample that was asked for.
-    pub(super) truncated_by_size: bool,
-}
-
-/// Extract the per-workflow-type in-flight population from one shard's rows.
-///
-/// The window `COUNT(*)` is constant within a workflow-name partition. So the
-/// first row per name carries the whole population for that shard, including
-/// the part beyond `per_workflow` that this shard did not return.
-pub(super) fn shard_population(
-    rows: &[HistorySampleCandidate],
-) -> Vec<autumn_harvest::replay_sample::SampleWorkflowCoverage> {
-    let mut seen: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
-    for row in rows {
-        seen.entry(row.workflow_name.as_str())
-            .or_insert_with(|| u64::try_from(row.in_flight_total).unwrap_or(0));
-    }
-    seen.into_iter()
-        .map(|(workflow_name, in_flight_total)| {
-            autumn_harvest::replay_sample::SampleWorkflowCoverage {
-                workflow_name: workflow_name.to_string(),
-                // Both filled in after export from the documents actually
-                // written, so a size-limit failure is never counted as a
-                // sample.
-                sampled: 0,
-                in_flight_total,
-                sampled_execution_ids: Vec::new(),
-            }
-        })
-        .collect()
-}
-
-/// Re-apply the per-type cap **globally** after the cross-shard union.
-///
-/// Each shard already returned its own top-`per_workflow`. So the union is a superset of the global
-/// top-`per_workflow`: an execution in the global top-N is necessarily in its own shard's top-N.
-/// Re-sorting by the same key and truncating therefore yields exactly the global stratified sample.
-/// The per-type cap is then a fleet-wide cap, not a per-shard one.
-///
-/// `MAX_SAMPLE_TOTAL` additionally bounds the whole response; the resulting shortfall is visible in
-/// the manifest as `sampled < in_flight_total`.
-pub(super) fn stratify_sample_rows(
-    rows: &mut Vec<HistorySampleCandidate>,
-    per_workflow: usize,
-    order: autumn_harvest::replay_sample::SampleOrder,
-) {
-    let newest = order == autumn_harvest::replay_sample::SampleOrder::Newest;
-    rows.sort_by(|left, right| {
-        left.workflow_name.cmp(&right.workflow_name).then_with(|| {
-            let by_time = left
-                .started_at
-                .cmp(&right.started_at)
-                .then_with(|| left.id.cmp(&right.id));
-            if newest { by_time.reverse() } else { by_time }
-        })
-    });
-
-    // Spread the global budget across types instead of letting the
-    // alphabetically-earliest ones drink it dry.
-    //
-    // Rows are sorted by `workflow_name` first. A naive running `total` guard
-    // hands the whole `MAX_SAMPLE_TOTAL` budget to the types that sort first,
-    // and leaves the rest with ZERO fixtures. The manifest still reports
-    // `complete` (its status is shard-derived, not coverage-derived), and the
-    // gate exits 0. That is a silent false pass: a release certified against
-    // workflow types the gate never looked at. It is the same "noisy type
-    // crowds out the quiet ones" failure the per-type cap exists to prevent,
-    // reintroduced on the alphabetical axis. It triggers at
-    // `types * per_workflow > MAX_SAMPLE_TOTAL`, i.e. 41 types at the default
-    // `per_workflow = 50`.
-    //
-    // Giving every type an equal floor is a no-op whenever the global budget
-    // does not bind (`MAX_SAMPLE_TOTAL / types >= per_workflow`), so the common
-    // case is unchanged.
-    let type_count = rows
-        .iter()
-        .map(|row| row.workflow_name.as_str())
-        .dedup_count_sorted();
-    // `checked_div` rather than a `type_count == 0` guard around `/`: an empty
-    // row set means no type binds the global budget, so the caller's
-    // `per_workflow` stands unchanged.
-    let effective_per_workflow = autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL
-        .checked_div(type_count)
-        .map_or(per_workflow, |share| per_workflow.min(share.max(1)));
-
-    let mut taken_for_name = 0usize;
-    let mut total = 0usize;
-    let mut current: Option<&str> = None;
-    let mut keep = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
-        if current != Some(row.workflow_name.as_str()) {
-            current = Some(row.workflow_name.as_str());
-            taken_for_name = 0;
-        }
-        keep.push(
-            taken_for_name < effective_per_workflow
-                && total < autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
-        );
-        if *keep.last().unwrap_or(&false) {
-            taken_for_name += 1;
-            total += 1;
-        }
-    }
-    let mut iter = keep.into_iter();
-    rows.retain(|_| iter.next().unwrap_or(false));
-}
-
-/// Count distinct adjacent values in an already-sorted iterator.
-///
-/// A tiny local helper so `stratify_sample_rows` can size the per-type budget
-/// without allocating a set over every candidate row.
-trait DedupCountSorted<'a> {
-    fn dedup_count_sorted(self) -> usize;
-}
-
-impl<'a, I: Iterator<Item = &'a str>> DedupCountSorted<'a> for I {
-    fn dedup_count_sorted(self) -> usize {
-        let mut count = 0usize;
-        let mut previous: Option<&'a str> = None;
-        for value in self {
-            if previous != Some(value) {
-                count += 1;
-                previous = Some(value);
-            }
-        }
-        count
-    }
-}
-
-/// Discover sample candidates across every shard the deployment is **expected**
-/// to have, not merely every shard this process holds a pool for.
+/// Run the sample export over every shard the deployment is **expected** to
+/// have, not merely every shard this process holds a pool for.
 ///
 /// The distinction is load-bearing for the gate. `pool.iter_shards()` yields
 /// only shards wired up in *this* process. But during a shard-add rollout the
@@ -786,211 +534,6 @@ impl<'a, I: Iterator<Item = &'a str>> DedupCountSorted<'a> for I {
 /// So this iterates `shard_fanout::expected_shards` (pools ∪ router-known). It
 /// records a shard with no resolvable pool as `unavailable`, the same treatment
 /// every other cross-shard read in the repo gives it.
-async fn collect_history_sample_candidates_from_shards(
-    api_state: &HarvestApiState,
-    query: &HistorySampleExportQuery,
-    work: &mut HistorySampleExportWork,
-) {
-    let pools = crate::shard_fanout::pools_by_shard(api_state);
-    for shard_id in crate::shard_fanout::expected_shards(api_state, &pools) {
-        if query.shard_id.is_some_and(|target| target != shard_id) {
-            continue;
-        }
-        work.batch.saw_requested_shard = true;
-
-        // A router-known shard this process has no pool for is unavailable, not
-        // absent. Reported rather than skipped so the status can never read
-        // `complete` over a shard that was never queried.
-        let Some(shard_pool) = pools.get(&shard_id) else {
-            work.batch
-                .note_unavailable(shard_id, "shard pool is not configured".to_string());
-            continue;
-        };
-
-        let mut conn = match acquire_conn(shard_pool).await {
-            Ok(conn) => conn,
-            Err(error) => {
-                work.batch.note_unavailable(shard_id, error.to_string());
-                continue;
-            }
-        };
-        let rows = match load_history_sample_candidates(&mut conn, query, shard_id).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                work.batch.note_unavailable(shard_id, error.to_string());
-                continue;
-            }
-        };
-        // Recorded only once the query succeeded. Counting a shard as inspected
-        // when its connection was acquired puts a failed shard in *both* lists.
-        // `SampleStatus::from_counts` reads `inspected == 0` as its
-        // "unavailable" signal. So on a single-shard deployment a failing query
-        // would report `partial` (one shard supposedly inspected), not
-        // `unavailable`. That understates the outage in the record the gate uses
-        // to decide whether coverage was proven.
-        work.batch.inspected_shards.push(shard_id);
-        if !rows.is_empty() {
-            work.batch.matched_shards.push(shard_id);
-        }
-        work.per_shard_population.push(shard_population(&rows));
-        work.sample_rows.extend(rows);
-    }
-}
-
-async fn export_sampled_history_candidates(
-    pool: &HarvestDbPool,
-    query: &HistorySampleExportQuery,
-    work: &mut HistorySampleExportWork,
-    decoder: Option<&PayloadCodecs>,
-    outcome: &mut LossyDecodeOutcome,
-) {
-    stratify_sample_rows(&mut work.sample_rows, query.per_workflow, query.order);
-    let single_query = HistoryExportQuery {
-        payload_policy: query.payload_policy,
-        max_bytes: query.max_bytes,
-    };
-    let rows = std::mem::take(&mut work.sample_rows);
-    let mut budget = SampleByteBudget::default();
-    for row in rows {
-        if budget.exhausted() {
-            work.truncated_by_size = true;
-            break;
-        }
-        let before = work.batch.exports.len();
-        let candidate = row.into_export_candidate();
-        export_history_candidate(
-            pool,
-            &candidate,
-            &single_query,
-            &mut work.batch,
-            decoder,
-            outcome,
-        )
-        .await;
-        // A candidate that failed (size limit, unreadable shard) records a
-        // failure instead of an export. So charge the budget from what was
-        // retained, rather than assuming every row costs something.
-        let retained = (work.batch.exports.len() > before)
-            .then(|| {
-                work.batch
-                    .exports
-                    .last()
-                    .map(|document| document.size_limit.actual_bytes)
-            })
-            .flatten();
-        budget.charge_attempt(retained);
-    }
-}
-
-/// Running total of the bytes one sample export has accumulated in memory.
-///
-/// [`autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL`] bounds the fixture
-/// *count*, but `max_bytes` is per-document and caller-raisable. So the count
-/// cap alone leaves the aggregate unbounded: ~20 GiB at the defaults, on a
-/// shared management API. This is the aggregate bound.
-///
-/// Split out as a value rather than inlined, so the two rules that matter are
-/// unit-testable without a database. The budget must actually *stop* the loop.
-/// A candidate that produced no document must not be charged for one.
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct SampleByteBudget {
-    used: usize,
-}
-
-impl SampleByteBudget {
-    /// Whether no further history should be fetched.
-    ///
-    /// Checked *before* a fetch. A document's size is not knowable until it is
-    /// loaded, so peak retained bytes are the budget plus at most one document.
-    pub(super) const fn exhausted(self) -> bool {
-        self.used >= autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES
-    }
-
-    /// Charge one export attempt.
-    ///
-    /// `retained` is `None` when the attempt produced a *failure* rather than a
-    /// document (over `max_bytes`, unreadable shard). Such an attempt holds no
-    /// bytes. Charging it would shrink the budget for histories never retained,
-    /// and cut the sample short for free. So the "did this attempt retain
-    /// anything?" rule lives here, where it is testable, not in the loop.
-    ///
-    /// Saturating, so a pathological `max_bytes` cannot wrap the running total
-    /// back under the budget and reopen an exhausted export.
-    pub(super) const fn charge_attempt(&mut self, retained: Option<usize>) {
-        if let Some(bytes) = retained {
-            self.used = self.used.saturating_add(bytes);
-        }
-    }
-}
-
-/// Merge the per-shard populations and count what was actually exported.
-///
-/// A workflow type whose entire sample failed the size limit still appears with `sampled: 0` and
-/// its real `in_flight_total`. So an operator never mistakes "nothing was exported for this type"
-/// for "this type has nothing in flight".
-pub(super) fn build_sample_manifest(
-    query: &HistorySampleExportQuery,
-    work: &HistorySampleExportWork,
-) -> autumn_harvest::replay_sample::SampleManifest {
-    let mut per_workflow =
-        autumn_harvest::replay_sample::merge_coverage(&work.per_shard_population);
-
-    // Identities, not just a tally. `sampled` alone accepts any substitution
-    // that preserves the count. Swap one execution of a type for a duplicate of
-    // another, and the number still matches. The gate then cannot tell the
-    // bundle it got from a bundle of the right shape. Recording what was
-    // written lets it (see `ReplayDriftReport::bundle_inventory_mismatches`).
-    let mut exported: std::collections::BTreeMap<&str, Vec<autumn_harvest::ExecutionId>> =
-        std::collections::BTreeMap::new();
-    for document in &work.batch.exports {
-        exported
-            .entry(document.workflow_name.as_str())
-            .or_default()
-            .push(document.execution_id);
-    }
-    for entry in &mut per_workflow {
-        let mut ids = exported
-            .get(entry.workflow_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        // Sorted so two exports of the same sample produce a byte-identical
-        // manifest rather than one that differs by export iteration order.
-        ids.sort_unstable_by_key(autumn_harvest::ExecutionId::as_uuid);
-        // Derived from the same list rather than counted separately, so the
-        // count and the identities can never disagree with each other.
-        entry.sampled = u64::try_from(ids.len()).unwrap_or(u64::MAX);
-        entry.sampled_execution_ids = ids;
-    }
-
-    let sampled_total = per_workflow.iter().map(|entry| entry.sampled).sum();
-    let in_flight_total = per_workflow.iter().map(|entry| entry.in_flight_total).sum();
-
-    autumn_harvest::replay_sample::SampleManifest {
-        generated_at: jiff::Timestamp::now(),
-        status: autumn_harvest::replay_sample::SampleStatus::from_counts(
-            work.batch.inspected_shards.len(),
-            work.batch.unavailable_shards.len(),
-        ),
-        states: query.states.clone(),
-        per_workflow,
-        sampled_total,
-        in_flight_total,
-        unavailable_shards: work
-            .batch
-            .unavailable_shards
-            .iter()
-            .map(|shard| format!("shard {}: {}", shard.shard_id, shard.reason))
-            .collect(),
-        inspected_shards: work.batch.inspected_shards.clone(),
-        truncated_by_size: work.truncated_by_size,
-        // A selected candidate that failed to export produces a failure, not a
-        // document. So `sampled_total` above counts only the survivors and
-        // agrees exactly with the bundle. Only this count tells the gate that
-        // the sample it replayed is a subset of the sample that was chosen.
-        export_failures: work.batch.failures.len() as u64,
-    }
-}
-
 pub(super) async fn load_history_sample_from_shards(
     api_state: &HarvestApiState,
     query: &HistorySampleExportQuery,
@@ -998,71 +541,14 @@ pub(super) async fn load_history_sample_from_shards(
     outcome: &mut LossyDecodeOutcome,
 ) -> Result<HistorySampleExportResponse, AutumnError> {
     let pool = api_state.storage_pool().map_err(map_error)?;
-    let mut work = HistorySampleExportWork::default();
-
-    collect_history_sample_candidates_from_shards(api_state, query, &mut work).await;
-    export_sampled_history_candidates(&pool, query, &mut work, decoder, outcome).await;
-    // Only reachable when an explicit `shard_id` names a shard that is neither
-    // pooled nor router-known. The discovery loop already records a
-    // router-known-but-poolless shard as unavailable.
-    if let Some(shard_id) = query.shard_id
-        && !work.batch.saw_requested_shard
-    {
-        work.batch
-            .note_unavailable(shard_id, "shard pool is not configured".to_string());
-    }
-    work.batch.normalize_coverage();
-
-    let manifest = build_sample_manifest(query, &work);
-    Ok(HistorySampleExportResponse {
-        status: work.batch.status(),
-        observed_at: jiff::Timestamp::now(),
-        payload_policy: query.payload_policy,
-        filters: HistorySampleExportFiltersResponse {
-            workflow_name: query.workflow_name.clone(),
-            states: query.states.clone(),
-            per_workflow: query.per_workflow,
-            order: query.order.as_str(),
-            shard_id: query.shard_id,
-            max_bytes: query.max_bytes,
-        },
-        manifest,
-        exports: work.batch.exports,
-        failures: work.batch.failures,
-        shard_coverage: ExternalHandoffShardCoverage {
-            inspected: work.batch.inspected_shards,
-            matched: work.batch.matched_shards,
-            unavailable: work.batch.unavailable_shards,
-        },
-    })
-}
-
-pub(super) fn sort_history_export_candidates(candidates: &mut [HistoryExportCandidate]) {
-    candidates.sort_by(|left, right| {
-        right
-            .last_history_event_at
-            .cmp(&left.last_history_event_at)
-            .then_with(|| right.id.cmp(&left.id))
-    });
-}
-
-pub fn history_export_error_response(error: HistoryExportError) -> axum::response::Response {
-    match error {
-        HistoryExportError::SizeLimitExceeded {
-            actual_bytes,
-            max_bytes,
-        } => (
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({
-                "message": "history export exceeds max_bytes",
-                "actual_bytes": actual_bytes,
-                "max_bytes": max_bytes,
-                "truncation_behavior": "fail"
-            })),
-        )
-            .into_response(),
-        HistoryExportError::Serialization(error) => {
-            map_error(HarvestError::from(error)).into_response()
-        }
-    }
+    let pools = crate::shard_fanout::pools_by_shard(api_state);
+    let shards = crate::shard_fanout::expected_shards(api_state, &pools)
+        .into_iter()
+        .collect();
+    let source = PgHistorySource {
+        pool: &pool,
+        pools,
+        shards,
+    };
+    Ok(history_bundle::export_sample(&source, query, decoder, outcome).await)
 }

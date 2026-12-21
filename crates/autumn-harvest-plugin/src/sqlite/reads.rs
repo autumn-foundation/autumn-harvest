@@ -13,7 +13,9 @@
 //! | `run-chain` | `reconstruct_legacy_chain_order`, `assemble_run_chain` |
 //! | `timeline` | `derive_timeline` |
 //! | `awaitables` | `drive_query_replay_async`, `classify_replayed_wait_set` |
-//! | `history/export` | `export_history_decoded` |
+//! | `history/export` | `HistoryExportRun::export` |
+//! | `admin/history/exports` | `history_bundle::export_batch` |
+//! | `admin/history/export-sample` | `history_bundle::export_sample` |
 //!
 //! So a change to one of these shapes changes both backends.
 //!
@@ -23,12 +25,14 @@
 use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::history_export::HistoryExportRun;
 use autumn_harvest::history_export::HistoryPayloadPolicy;
 use autumn_harvest::models::ExecutionSummary;
 use autumn_harvest::retention::SummaryQuery;
 use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
 use autumn_harvest_sqlite::{
-    ChildRun, CountFilter, ExecutionDescription, LogFilter, SqliteReader, SummaryRow,
+    ChildRun, CountFilter, ExecutionDescription, HistoryExportFilter, HistorySampleFilter,
+    LogFilter, SqliteError, SqliteReader, SummaryRow,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -43,6 +47,10 @@ use serde::Deserialize;
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error, parse_exec, resolve_key};
 use crate::api;
+use crate::history_bundle::{
+    self, CandidateHistory, ExportCandidate, HistoryBundleSource, SampleCandidate, VANISHED_REASON,
+    history_export_error_response,
+};
 use crate::lineage::{LineageWalk, lineage_root_node};
 use crate::shard_fanout::{FanoutStatus, ShardObservation};
 
@@ -1098,26 +1106,21 @@ pub(super) async fn history_export(
         None
     };
     let (execution_timeout, deadline_at) = replay.deadline();
-    let request = autumn_harvest::history_export::HistoryExportRequest {
+    let export_run = HistoryExportRun {
         workflow_name: run.workflow_name,
         workflow_id: Some(run.workflow_id),
-        queue_name: None,
         execution_id: exec,
-        shard_id: SHARD,
         state: run.state,
         parent_execution_id: replay.parent(),
-        events: replay.into_history(),
-        exported_at: Timestamp::now(),
-        payload_policy: query.payload_policy,
-        max_bytes: Some(query.max_bytes),
-        context_headers: None,
         execution_timeout,
         deadline_at,
-        start_provenance: None,
+        ..export_run_defaults(exec)
     };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
-    let result = autumn_harvest::history_export::export_history_decoded(
-        request,
+    let result = export_run.export(
+        replay.into_history(),
+        query.payload_policy,
+        query.max_bytes,
         decoder.as_ref(),
         &mut outcome,
     );
@@ -1126,6 +1129,265 @@ pub(super) async fn history_export(
     super::decode::audit_decoded(&state, &headers, exec, EXPORT_ROUTE, outcome).await;
     Ok(match result {
         Ok(document) => Json(document).into_response(),
-        Err(error) => api::history_export_error_response(error),
+        Err(error) => history_export_error_response(error),
     })
+}
+
+/// The export fields that this backend never stores.
+///
+/// The drive of a run feeds no queue name, no context headers and no start
+/// provenance to the workflow context. An export that carried one would
+/// make a replay diverge from the run, so each one stays `None`.
+const fn export_run_defaults(exec: ExecutionId) -> HistoryExportRun {
+    HistoryExportRun {
+        workflow_name: String::new(),
+        workflow_id: None,
+        queue_name: None,
+        execution_id: exec,
+        shard_id: SHARD,
+        state: String::new(),
+        context_headers: None,
+        execution_timeout: None,
+        deadline_at: None,
+        parent_execution_id: None,
+        start_provenance: None,
+    }
+}
+
+/// The route template of the batch export, for its decode audit row.
+const BATCH_EXPORT_ROUTE: &str = "GET /admin/history/exports";
+
+/// `GET /admin/history/exports`.
+///
+/// The query, the order, the limit, the documents and the response are those
+/// of Postgres. The file is shard 0. A request for another shard reads it as
+/// unavailable, so the status reads `partial`. The `full` policy decodes under
+/// the read-path gate and writes one audit row for the whole request.
+pub(super) async fn history_exports(
+    State(state): State<ApiState>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
+) -> Result<Response, AutumnError> {
+    let pairs = decode(raw.as_deref())?;
+    let query = api::parse_history_batch_export_query(&pairs)?;
+    let source = SqliteHistorySource {
+        handle: state.handle()?,
+    };
+    // A decode only to redact would expose plaintext for nothing.
+    let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
+        super::decode::decoder(&state, session).await
+    } else {
+        None
+    };
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let response =
+        history_bundle::export_batch(&source, &query, decoder.as_ref(), &mut outcome).await;
+    super::decode::audit_decoded_request(&state, &headers, BATCH_EXPORT_ROUTE, outcome).await;
+    Ok(Json(response).into_response())
+}
+
+/// The route template of the sample export, for its decode audit row.
+const SAMPLE_EXPORT_ROUTE: &str = "GET /admin/history/export-sample";
+
+/// `GET /admin/history/export-sample`.
+///
+/// The query, the stratification, the byte budget, the manifest and the
+/// response are those of Postgres. The file is shard 0. A request for
+/// another shard reads it as unavailable, so the status reads `partial`. The
+/// `full` policy decodes under the read-path gate and writes one audit row
+/// for the whole request.
+pub(super) async fn history_sample(
+    State(state): State<ApiState>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
+) -> Result<Response, AutumnError> {
+    let pairs = decode(raw.as_deref())?;
+    let query = api::parse_history_sample_export_query(&pairs)?;
+    let source = SqliteHistorySource {
+        handle: state.handle()?,
+    };
+    // A decode only to redact would expose plaintext for nothing.
+    let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
+        super::decode::decoder(&state, session).await
+    } else {
+        None
+    };
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let response =
+        history_bundle::export_sample(&source, &query, decoder.as_ref(), &mut outcome).await;
+    super::decode::audit_decoded_request(&state, &headers, SAMPLE_EXPORT_ROUTE, outcome).await;
+    Ok(Json(response).into_response())
+}
+
+/// The candidate reads and history loads of the Harvest file.
+struct SqliteHistorySource {
+    handle: super::HarvestSqlite,
+}
+
+impl HistoryBundleSource for SqliteHistorySource {
+    fn shards(&self) -> Vec<i32> {
+        vec![SHARD]
+    }
+
+    async fn candidates(
+        &self,
+        _shard_id: i32,
+        query: &history_bundle::HistoryBatchExportQuery,
+    ) -> Result<Vec<ExportCandidate>, String> {
+        let filter = HistoryExportFilter {
+            workflow_name: query.workflow_name.clone(),
+            states: query.states.clone(),
+            updated_after: query.updated_after,
+            updated_before: query.updated_before,
+            limit: query.limit,
+        };
+        let rows = self
+            .handle
+            .read(move |reader| reader.history_export_rows(&filter))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ExportCandidate {
+                run: HistoryExportRun {
+                    workflow_name: row.workflow_name,
+                    workflow_id: Some(row.workflow_id),
+                    state: row.state,
+                    parent_execution_id: row.parent,
+                    ..export_run_defaults(row.exec_id)
+                },
+                last_history_event_at: row.last_history_event_at,
+            })
+            .collect())
+    }
+
+    async fn load(&self, candidate: &ExportCandidate) -> CandidateHistory {
+        let exec = candidate.run.execution_id;
+        self.handle
+            .read(move |reader| Ok(load_export_candidate(reader, exec)))
+            .await
+            .unwrap_or_else(|error| CandidateHistory::Failed(error.to_string()))
+    }
+
+    async fn sample_candidates(
+        &self,
+        _shard_id: i32,
+        query: &history_bundle::HistorySampleExportQuery,
+    ) -> Result<Vec<SampleCandidate>, String> {
+        let filter = HistorySampleFilter {
+            states: query.states.clone(),
+            workflow_name: query.workflow_name.clone(),
+            per_workflow: query.per_workflow,
+            order: query.order,
+            max_total: autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
+        };
+        let rows = self
+            .handle
+            .read(move |reader| reader.history_sample_rows(&filter))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SampleCandidate {
+                run: HistoryExportRun {
+                    workflow_name: row.workflow_name,
+                    workflow_id: Some(row.workflow_id),
+                    state: row.state,
+                    parent_execution_id: row.parent,
+                    ..export_run_defaults(row.exec_id)
+                },
+                started_at: row.started_at,
+                in_flight_total: row.in_flight_total,
+            })
+            .collect())
+    }
+}
+
+/// Load the history of the batch export candidate `exec`.
+///
+/// The read takes the stored history first and the deadline fields last, the
+/// safe order of the Postgres load. A run that retention purged after the
+/// candidate read is dropped with the Postgres reason.
+fn load_export_candidate(reader: &SqliteReader, exec: ExecutionId) -> CandidateHistory {
+    match reader.stored_replay_input(exec) {
+        Ok(replay) => {
+            let (execution_timeout, deadline_at) = replay.deadline();
+            CandidateHistory::Loaded {
+                events: replay.into_history(),
+                execution_timeout,
+                deadline_at,
+            }
+        }
+        Err(SqliteError::ExecutionNotFound(_)) => {
+            CandidateHistory::Dropped(VANISHED_REASON.to_owned())
+        }
+        Err(error) => CandidateHistory::Failed(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The `#[workflow]` macro needs an `async fn`.
+    #![allow(clippy::unused_async)]
+
+    use super::*;
+    use autumn_harvest::prelude::*;
+    use autumn_harvest_sqlite::{HistoryExportFilter, RunState, SqliteRuntime};
+
+    /// Returns its input.
+    #[workflow]
+    async fn echo(
+        _ctx: &WorkflowContext,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Ok(input)
+    }
+
+    /// A run that retention purges between the candidate read and the load
+    /// is dropped with the Postgres reason. A live run loads its history.
+    #[tokio::test]
+    async fn a_run_purged_after_the_candidate_read_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let mut runtime = SqliteRuntime::open(&path).unwrap();
+        runtime.register_workflow(&echo_info());
+        let kept = runtime
+            .start_workflow("echo", serde_json::json!(1))
+            .unwrap();
+        let purged = runtime
+            .start_workflow("echo", serde_json::json!(2))
+            .unwrap();
+        for exec in [kept, purged] {
+            let state = runtime.run_until_blocked(exec).await.unwrap();
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        }
+        let reader = SqliteReader::open(&path).unwrap();
+        let rows = reader
+            .history_export_rows(&HistoryExportFilter {
+                limit: 10,
+                ..HistoryExportFilter::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for table in ["harvest_events", "harvest_executions"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE exec_id = ?1"),
+                [purged.to_string()],
+            )
+            .unwrap();
+        }
+
+        match load_export_candidate(&reader, purged) {
+            CandidateHistory::Dropped(reason) => assert_eq!(reason, VANISHED_REASON),
+            other => panic!("{other:?}"),
+        }
+        match load_export_candidate(&reader, kept) {
+            CandidateHistory::Loaded { events, .. } => assert!(!events.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
 }

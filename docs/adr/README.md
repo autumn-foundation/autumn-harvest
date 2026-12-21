@@ -43,3 +43,4 @@ them.
 | [0023](0023-write-reversibility.md) | A tool call carries a reversibility class, and a unit of work allows one pivot |
 | [0024](0024-wasm-sandbox-crate.md) | The wasmtime sandbox is its own crate |
 | [0025](0025-cross-platform-sandbox-backends.md) | Sandboxed code runs on every host, behind one isolation ladder |
+| [0026](0026-sqlite-shards-on-the-fleet.md) | SQLite shards are fleet databases with one fenced driver each |

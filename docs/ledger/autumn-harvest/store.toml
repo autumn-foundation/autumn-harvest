@@ -8,14 +8,6 @@ tables = ["harvest_events", "harvest_workflow_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
-["admitted_count"]
-driver = "per_task"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_stream_chunks"]
-measured = "docs/performance-stream-append-count.md"
-plan = "docs/ledger/plans/autumn-harvest/store.md"
-
 ["append_new_execution_started_events_batch"]
 driver = "per_request"
 backend = ["postgres"]
@@ -331,6 +323,14 @@ backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/store.md"
+
+["stream_chunk_count"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_stream_chunks"]
+measured = "docs/performance-stream-append-count.md"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
 ["sum_history_bytes_between"]

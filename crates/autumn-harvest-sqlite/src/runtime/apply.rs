@@ -86,10 +86,19 @@ impl SqliteRuntime {
                     // life. A late registration (`self.activities.get(name)` is
                     // `None`) enqueues the row UNFROZEN. Then [`worker::drain_ready`]
                     // resolves and freezes the defaults from the spec at first CLAIM.
-                    // `self.conn` and `self.activities` are disjoint fields, so
-                    // borrowing the registry while the cycle transaction holds
+                    // `self.conn`, `self.activities` and `self.workflow_policies`
+                    // are disjoint fields. So borrowing the registry and the
+                    // override cache while the cycle transaction holds
                     // `self.conn` is sound.
-                    if apply_schedule_activity(&tx, &self.activities, exec, history, cmd, now)? {
+                    if apply_schedule_activity(
+                        &tx,
+                        &self.activities,
+                        self.workflow_policies.run_defaults(),
+                        exec,
+                        history,
+                        cmd,
+                        now,
+                    )? {
                         produced = true;
                         if let WorkflowCommand::ScheduleActivity { activity_id, .. } = cmd {
                             scheduled.push(*activity_id);
@@ -257,6 +266,7 @@ impl SqliteRuntime {
                     let registry = composition::Registry {
                         workflows: &self.workflows,
                         policies: &self.workflow_policies,
+                        ceilings: self.run_ceilings,
                     };
                     if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
                         produced = true;

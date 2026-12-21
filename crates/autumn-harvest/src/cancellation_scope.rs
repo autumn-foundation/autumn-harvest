@@ -2168,6 +2168,7 @@ mod tests {
                     "harvest.entity.state",
                     || Ok(json!({"state": state})),
                     |_| json!({}),
+                    Value::clone,
                 )
                 .expect("snapshot");
             let next = ctx.side_effect("after", || 1_i32).expect("side effect");

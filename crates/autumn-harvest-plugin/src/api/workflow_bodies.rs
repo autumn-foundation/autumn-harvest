@@ -112,10 +112,10 @@ pub(super) struct ShardHealthQuery {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct ReplayDeadLetterResponse {
-    pub(super) ok: bool,
-    pub(super) dead_letter_id: String,
-    pub(super) task_id: String,
+pub struct ReplayDeadLetterResponse {
+    pub ok: bool,
+    pub dead_letter_id: String,
+    pub task_id: String,
 }
 
 #[derive(Debug, Serialize)]

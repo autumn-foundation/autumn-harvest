@@ -76,6 +76,8 @@ mod calendars_docs;
 mod canary_tests;
 mod cancellation_scope_tests;
 mod cancellation_tests;
+#[cfg(all(feature = "db", feature = "testing"))]
+mod cancelled_wait_replay_db_tests;
 #[cfg(feature = "db")]
 mod capability_miss_tests;
 mod capacity_bench_support;
@@ -221,6 +223,7 @@ mod fanout_result_writer_db_tests;
 mod fanout_tests;
 mod fanout_tolerance_tests;
 mod force_fail_tests;
+mod fork_start_metric_tests;
 mod fork_tests;
 mod formal_models_coverage;
 mod formal_trace_coverage;

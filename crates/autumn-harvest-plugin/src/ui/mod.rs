@@ -6,6 +6,7 @@
 //! works in network-restricted environments.
 #![allow(clippy::literal_string_with_formatting_args)]
 
+mod archived_history;
 mod build_routing;
 mod common;
 mod dag;
@@ -34,6 +35,7 @@ mod workflow_list_render;
 
 use crate::api::KNOWN_WORKFLOW_STATES;
 
+pub(crate) use archived_history::{archived_history_hint_card, render_archived_history_body};
 #[cfg(feature = "sqlite")]
 pub(crate) use common::{format_timestamp, json_card, kv, short_id, state_badge, url_encode};
 pub use router::harvest_ui_router;

@@ -932,6 +932,19 @@ struct PartialHarvestRetentionConfig {
 struct PartialHarvestSqliteConfig {
     path: Option<String>,
     tick_ms: Option<u64>,
+    #[serde(default)]
+    slots: Option<PartialHarvestSqliteSlotsConfig>,
+}
+
+/// `[harvest.sqlite.slots]` is a new section, so it refuses an unknown key.
+/// A typo must stop the boot. It must not leave the deployment on one file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialHarvestSqliteSlotsConfig {
+    shard_count: Option<u32>,
+    root: Option<String>,
+    max_open: Option<usize>,
+    idle_close_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1023,6 +1036,9 @@ pub struct HarvestSqliteConfig {
     /// driver wakes at its next deadline instead (ADR 0021). A command drives
     /// at once.
     pub tick_ms: u64,
+    /// `[harvest.sqlite.slots]`: slot mode, one Harvest file for each slot
+    /// of a named fleet.
+    pub slots: HarvestSqliteSlotsConfig,
 }
 
 impl Default for HarvestSqliteConfig {
@@ -1030,6 +1046,42 @@ impl Default for HarvestSqliteConfig {
         Self {
             path: None,
             tick_ms: DEFAULT_SQLITE_TICK_MS,
+            slots: HarvestSqliteSlotsConfig::default(),
+        }
+    }
+}
+
+/// The default `harvest.sqlite.slots.max_open`.
+pub const DEFAULT_SLOTS_MAX_OPEN: usize = 64;
+
+/// The default `harvest.sqlite.slots.idle_close_secs`.
+pub const DEFAULT_SLOTS_IDLE_CLOSE_SECS: u64 = 300;
+
+/// The `[harvest.sqlite.slots]` section.
+///
+/// A shard count turns slot mode on. `HarvestPlugin::sqlite_slots` sets the
+/// same count in code, and this section wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarvestSqliteSlotsConfig {
+    /// The slot count, a power of two from 1 to 16384. `None` leaves the
+    /// count to the code.
+    pub shard_count: Option<u32>,
+    /// The root directory of the slot fleet. `None` puts it beside the
+    /// control Harvest file: `app.harvest.db` gives `app.harvest-slots`.
+    pub root: Option<String>,
+    /// The most slot files open at one time.
+    pub max_open: usize,
+    /// How long an unused slot file stays open. Zero keeps it open.
+    pub idle_close_secs: u64,
+}
+
+impl Default for HarvestSqliteSlotsConfig {
+    fn default() -> Self {
+        Self {
+            shard_count: None,
+            root: None,
+            max_open: DEFAULT_SLOTS_MAX_OPEN,
+            idle_close_secs: DEFAULT_SLOTS_IDLE_CLOSE_SECS,
         }
     }
 }
@@ -1065,6 +1117,9 @@ impl HarvestSqliteConfig {
             if let Some(tick_ms) = partial.tick_ms {
                 config.tick_ms = tick_ms;
             }
+            if let Some(slots) = partial.slots {
+                config.slots.merge(slots);
+            }
         }
         if let Ok(path) = env.var("AUTUMN_HARVEST_SQLITE__PATH") {
             config.path = (!path.is_empty()).then_some(path);
@@ -1091,6 +1146,46 @@ impl HarvestSqliteConfig {
                 "harvest.sqlite.path must not be blank".to_owned(),
             ));
         }
+        self.slots.validate()
+    }
+}
+
+impl HarvestSqliteSlotsConfig {
+    fn merge(&mut self, partial: PartialHarvestSqliteSlotsConfig) {
+        if let Some(count) = partial.shard_count {
+            self.shard_count = Some(count);
+        }
+        if let Some(root) = partial.root {
+            self.root = Some(root);
+        }
+        if let Some(max_open) = partial.max_open {
+            self.max_open = max_open;
+        }
+        if let Some(secs) = partial.idle_close_secs {
+            self.idle_close_secs = secs;
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(count) = self.shard_count {
+            autumn_harvest::shard_rules::fleet_slot_shards(count).map_err(|error| {
+                ConfigError::Validation(format!("harvest.sqlite.slots.{error}"))
+            })?;
+        }
+        if self
+            .root
+            .as_deref()
+            .is_some_and(|root| root.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "harvest.sqlite.slots.root must not be blank".to_owned(),
+            ));
+        }
+        if self.max_open == 0 {
+            return Err(ConfigError::Validation(
+                "harvest.sqlite.slots.max_open must be at least 1".to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1102,7 +1197,9 @@ impl HarvestSqliteConfig {
 fn reject_sqlite_section_without_feature(
     section: &PartialHarvestSqliteConfig,
 ) -> Result<(), ConfigError> {
-    if cfg!(feature = "sqlite") || (section.path.is_none() && section.tick_ms.is_none()) {
+    if cfg!(feature = "sqlite")
+        || (section.path.is_none() && section.tick_ms.is_none() && section.slots.is_none())
+    {
         return Ok(());
     }
     Err(ConfigError::Validation(

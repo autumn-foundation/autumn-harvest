@@ -2,15 +2,18 @@
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
+use autumn_harvest::workflow_retry::RetryPolicySource;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::{ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+use crate::shard_identity::IdMint;
 use crate::{schedule, store};
 
 use super::SqliteRuntime;
 use super::admission::{self, SlotGate};
 use super::checks::{check_depth, check_input_cap};
 use super::run_rows::RunFields;
+use super::spec::stored_retry_json;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 impl SqliteRuntime {
@@ -308,16 +311,20 @@ impl SqliteRuntime {
         // The retry policy of the schedule wins over the type policy, as on
         // a slot.
         if let Some(retry) = &manual.retry_policy {
-            config.retry_policy_json = Some(serde_json::to_string(retry)?);
+            config.retry_policy_json = Some(stored_retry_json(
+                retry,
+                RetryPolicySource::Schedule,
+                self.run_ceilings,
+            )?);
         }
         // A trigger spends a slot of the run budget before its start. A held
         // trigger keeps the slot, as on Postgres. Otherwise repeated holds
         // pass the budget.
         schedule::reserve_manual_run(&tx, workflow_name)?;
-        let admission = self
-            .workflow_policies
-            .get(workflow_name)
-            .map(|p| &p.admission);
+        let policy = self.workflow_policies.get(workflow_name);
+        let admission = policy
+            .as_ref()
+            .map(crate::runtime::WorkflowPolicy::admission);
         // The start throttle paces a trigger as it paces a slot. Without it,
         // a repeated trigger bypasses the declared rate. A failed start rolls
         // back the transaction, and with it the token.
@@ -345,6 +352,7 @@ impl SqliteRuntime {
             input_check: None,
             admission,
             gated: false,
+            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         };
         let outcome = start_in_tx(
             &tx,

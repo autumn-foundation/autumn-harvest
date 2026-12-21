@@ -26,8 +26,8 @@ use autumn_harvest_agent::{
 };
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::{
-    ExecutionFilter, ExecutionSummary, HarvestFleet, HarvestSqlite, HarvestTenant, StartOptions,
-    agent,
+    ExecutionFilter, ExecutionSummary, HarvestFleet, HarvestSqlite, HarvestSqliteError,
+    HarvestTenant, SqliteError, StartOptions, agent,
 };
 use autumn_web::config::{AutumnConfig, DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet::DatabaseFleet;
@@ -454,6 +454,103 @@ async fn tenant_read_routes_and_vantage_read_only_the_tenant_file() {
     fx.fleet.close_all().await;
 }
 
+/// Store one dead letter of the run `exec` in the Harvest file `file`.
+/// Return its id.
+fn dead_letter(file: &Path, exec: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+                input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+                quota_key) \
+             VALUES (?1, ?2, 'default', 'workflow', ?3, NULL, '{}', 'boom', 1, 0, \
+                     NULL, NULL, 'tenant_flow', NULL)",
+            rusqlite::params![id, uuid::Uuid::new_v4().to_string(), exec],
+        )
+        .unwrap();
+    id
+}
+
+/// The ids of the dead letters that `path` lists.
+async fn dead_letter_ids(client: &TestClient, path: &str) -> Vec<String> {
+    let response = client.get(path).send().await;
+    response.assert_ok();
+    let body: Value = response.json();
+    body.as_array()
+        .expect("a plain array")
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The dead-letter routes of a tenant read and change only the file of the
+/// tenant. The control routes read the control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dead_letter_routes_serve_each_tenant_file() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let acme = start(&fx.client, "acme", true).await;
+    let bee = start(&fx.client, "bee", true).await;
+    let acme_row = dead_letter(&harvest_file(&fx.fleet, "acme"), &acme);
+    let bee_row = dead_letter(&harvest_file(&fx.fleet, "bee"), &bee);
+
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/acme/dead-letters").await,
+        std::slice::from_ref(&acme_row)
+    );
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/bee/dead-letters").await,
+        std::slice::from_ref(&bee_row)
+    );
+    assert!(
+        dead_letter_ids(&fx.client, "/harvest/dead-letters")
+            .await
+            .is_empty(),
+        "the control file holds no tenant row"
+    );
+    let aggregate: Value = fx
+        .client
+        .get("/harvest/tenants/acme/dead-letters/aggregate?group_by=workflow_name")
+        .send()
+        .await
+        .json();
+    assert_eq!(aggregate["total"], 1, "{aggregate}");
+
+    let other = fx
+        .client
+        .post("/harvest/tenants/bee/dead-letters/discard")
+        .json(&json!({ "dead_letter_id": acme_row }))
+        .send()
+        .await;
+    other.assert_ok();
+    assert_eq!(other.json::<Value>()["matched"], 0, "bee cannot see acme");
+    fx.client
+        .post(&format!(
+            "/harvest/tenants/bee/dead-letters/{acme_row}/replay"
+        ))
+        .send()
+        .await
+        .assert_status(404);
+    fx.client
+        .post(&format!(
+            "/harvest/tenants/acme/dead-letters/{acme_row}/replay"
+        ))
+        .send()
+        .await
+        .assert_status(202);
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/acme/dead-letters").await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        dead_letter_ids(&fx.client, "/harvest/tenants/bee/dead-letters").await,
+        [bee_row]
+    );
+    fx.fleet.close_all().await;
+}
+
 /// The circuit and rate-limit routes serve each tenant from its own file. A
 /// baseline set on one tenant is absent from the list of another.
 #[tokio::test(flavor = "multi_thread")]
@@ -667,6 +764,64 @@ async fn a_bad_tenant_key_is_a_bad_request() {
         .await
         .assert_status(400);
     fx.fleet.close_all().await;
+}
+
+/// A tenant file claims the routing slot of its tenant. So each id that
+/// the file mints encodes that slot, and a fan-out row has a real shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_run_mints_its_tenant_routing_slot() {
+    let fx = boot_with("dev", "tenant", &["acme"]);
+    let exec = start(&fx.client, "acme", false).await;
+    let acme = key(&fx.fleet, "acme");
+    let parsed: autumn_harvest::types::ExecutionId = exec.parse().unwrap();
+    assert_eq!(
+        parsed.shard(),
+        autumn_harvest::types::ShardId::new(i32::from(acme.routing_slot()))
+    );
+    completed(&fx.client, "acme", &exec).await;
+    assert_replays(&fx.client, "acme", &exec).await;
+    fx.fleet.close_all().await;
+}
+
+/// A tenant that cannot name a file is a `400`. Harvest never normalises
+/// it, so two tenants never share one file, and the refusal writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_tenant_is_refused_and_writes_nothing() {
+    let fx = boot("dev");
+    for tenant in ["Acme", "-acme", "ac%20me"] {
+        fx.client
+            .post(&format!(
+                "/harvest/tenants/{tenant}/workflows/tenant_flow/start"
+            ))
+            .json(&json!({ "input": false }))
+            .send()
+            .await
+            .assert_status(400);
+    }
+    let root = fx.dir.path().join("fleet");
+    let written: Vec<_> = walk(&root)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .collect();
+    assert!(written.is_empty(), "{written:?}");
+    fx.fleet.close_all().await;
+}
+
+/// Every file under `root`, depth first.
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
 }
 
 /// Per-tenant Harvest needs a fleet. The boot refuses an app without one.
@@ -1602,4 +1757,606 @@ async fn the_handle_destroys_the_write_ledger_key_of_a_run() {
         !control.destroy_write_ledger_key(exec).await.unwrap(),
         "a second destroy finds only the marker"
     );
+}
+
+/// A fleet app whose fleet owns every slot through a slot ownership store,
+/// with no replication.
+struct Owned {
+    fx: Fixture,
+    ownership: Arc<autumn_web::db::fleet_ownership::FleetOwnership>,
+}
+
+impl Owned {
+    fn harvest(&self) -> HarvestFleet {
+        (*self
+            .fx
+            .client
+            .state()
+            .extension::<HarvestFleet>()
+            .expect("the plugin installs HarvestFleet"))
+        .clone()
+    }
+
+    fn slot(&self) -> u16 {
+        key(&self.fx.fleet, "acme").routing_slot()
+    }
+
+    /// The epoch that this host holds the slot of `acme` under.
+    fn held(&self) -> Option<u64> {
+        self.ownership
+            .epoch_for(self.slot())
+            .map(autumn_web::lock::FencingToken::get)
+    }
+
+    /// A replicator saw a newer epoch of the slot of `acme`. The host drops
+    /// the range at once, as it does after a takeover.
+    fn lose_slot(&self) -> u64 {
+        let held = self.held().expect("the slot is held");
+        let newer = autumn_web::lock::FencingToken::try_from(i64::try_from(held + 1).unwrap())
+            .expect("a token");
+        assert!(self.ownership.lose(self.slot(), newer), "the range drops");
+        assert_eq!(self.held(), None);
+        held
+    }
+
+    fn stamp(&self) -> u64 {
+        autumn_harvest_sqlite::fleet_epoch::read(&harvest_file(&self.fx.fleet, "acme"))
+            .expect("read the epoch")
+    }
+}
+
+/// Boot an app on a tenant fleet that owns every slot. The ownership store
+/// is a SQLite file beside the control database.
+async fn boot_owned() -> Owned {
+    use autumn_web::db::fleet_ownership::{FleetOwnership, OwnerId, SlotRange, SqlSlotOwnership};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = |name: &str| {
+        autumn_web::db::create_pool(&DatabaseConfig {
+            url: Some(format!("sqlite://{}", dir.path().join(name).display())),
+            ..DatabaseConfig::default()
+        })
+        .expect("pool")
+        .expect("a url gives a pool")
+    };
+    let fleet = fleet(&dir.path().join("fleet"), "tenant");
+    let store = SqlSlotOwnership::new(
+        pool("ownership.db"),
+        Arc::new(autumn_web::time::SystemClock),
+    );
+    store.ensure_schema().await.expect("ownership schema");
+    let ownership = Arc::new(
+        FleetOwnership::new(
+            Arc::new(store),
+            OwnerId::new("host-a").expect("owner"),
+            vec![SlotRange::ALL],
+            Duration::from_secs(30),
+        )
+        .expect("ownership"),
+    );
+    fleet
+        .start_ownership(Arc::clone(&ownership))
+        .await
+        .expect("start ownership");
+    provision(&fleet, &["acme"]).await;
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!(
+        "sqlite://{}",
+        dir.path().join("control.db").display()
+    ));
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(pool("control.db"))
+        .with_fleet(fleet.clone())
+        .plugin(plugin())
+        .build();
+    Owned {
+        fx: Fixture { dir, fleet, client },
+        ownership,
+    }
+}
+
+/// Wait until the run waits on its signal.
+async fn waiting_on_go(client: &TestClient, exec: &str) {
+    wait_for(
+        client,
+        &format!("/harvest/tenants/acme/workflows/{exec}/history"),
+        |body| {
+            body["events"]
+                .as_array()
+                .is_some_and(|events| events.iter().any(|e| e["type"] == "ActivityCompleted"))
+        },
+    )
+    .await;
+}
+
+/// The stored events of `exec` in the Harvest file of `acme`, by type.
+fn stored_events(fleet: &DatabaseFleet, exec: &str) -> Vec<String> {
+    let raw = rusqlite::Connection::open_with_flags(
+        harvest_file(fleet, "acme"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("read the file");
+    let mut statement = raw
+        .prepare("SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq")
+        .expect("prepare");
+    statement
+        .query_map([exec], |row| row.get::<_, String>(0))
+        .expect("query")
+        .map(|row| {
+            let event: Value = serde_json::from_str(&row.expect("row")).expect("json");
+            event["type"].as_str().unwrap_or_default().to_owned()
+        })
+        .collect()
+}
+
+/// Wait until the plugin has no driver of `acme` and the fleet closed it.
+async fn fenced_out(owned: &Owned) {
+    let key = key(&owned.fx.fleet, "acme");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while owned.harvest().open_tenants().contains(&key) || owned.fx.fleet.get_open(&key).is_some() {
+        assert!(Instant::now() < deadline, "the fenced driver did not leave");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn signal_go(client: &TestClient, exec: &str) -> u16 {
+    client
+        .post(&format!("/harvest/tenants/acme/workflows/{exec}/signal/go"))
+        .json(&json!({}))
+        .send()
+        .await
+        .status
+        .as_u16()
+}
+
+/// A host that lost the slot of a tenant commits nothing more to its
+/// Harvest file. The next write of the driver meets the commit hook. It
+/// answers `421`, as the fleet does for a slot that another host owns, and
+/// the driver exits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_slot_fences_the_tenant_driver_before_its_next_commit() {
+    let owned = boot_owned().await;
+    let client = &owned.fx.client;
+    let exec = start(client, "acme", true).await;
+    waiting_on_go(client, &exec).await;
+    let before = stored_events(&owned.fx.fleet, &exec);
+    // A caller that holds the tenant handle reaches the driver after the
+    // loss. The fleet cannot refuse that call, so only the hook stops it.
+    let harvest = owned
+        .harvest()
+        .open(&key(&owned.fx.fleet, "acme"))
+        .await
+        .expect("open the tenant");
+
+    owned.lose_slot();
+    let refused = harvest
+        .signal(exec.parse().expect("an id"), "go", json!({}), None)
+        .await
+        .expect_err("the fence refuses the signal");
+    assert!(
+        matches!(
+            refused,
+            HarvestSqliteError::Sqlite(SqliteError::Fenced { .. })
+        ),
+        "{refused}"
+    );
+    let again = harvest
+        .signal(exec.parse().expect("an id"), "go", json!({}), None)
+        .await
+        .expect_err("a fenced driver serves no call");
+    assert!(
+        matches!(
+            again,
+            HarvestSqliteError::Sqlite(SqliteError::Fenced { .. })
+        ),
+        "{again}"
+    );
+    assert_eq!(signal_go(client, &exec).await, 421);
+    assert_eq!(
+        stored_events(&owned.fx.fleet, &exec),
+        before,
+        "the signal never lands"
+    );
+    drop(harvest);
+    fenced_out(&owned).await;
+}
+
+/// Each open under an epoch records it in the Harvest file, with no
+/// replication too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_epoch_is_stamped_without_replication() {
+    let owned = boot_owned().await;
+    assert!(!owned.harvest().replicates());
+    let exec = start(&owned.fx.client, "acme", false).await;
+    completed(&owned.fx.client, "acme", &exec).await;
+    let held = owned.held().expect("the slot is held");
+    assert_eq!(owned.stamp(), held);
+}
+
+/// A fenced driver clears its registry slot, and the plugin closes the
+/// tenant. No driver serves it again until this host holds the slot at a
+/// new epoch. That open records the new epoch, and the run finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_driver_leaves_the_registry_and_the_next_open_needs_a_held_epoch() {
+    let owned = boot_owned().await;
+    let client = &owned.fx.client;
+    let exec = start(client, "acme", true).await;
+    waiting_on_go(client, &exec).await;
+    let harvest = owned
+        .harvest()
+        .open(&key(&owned.fx.fleet, "acme"))
+        .await
+        .expect("open the tenant");
+    let old = owned.lose_slot();
+    harvest
+        .signal(exec.parse().expect("an id"), "go", json!({}), None)
+        .await
+        .expect_err("the fence refuses the signal");
+    drop(harvest);
+    // Nothing else closes the tenant: this app runs no ownership loop.
+    fenced_out(&owned).await;
+
+    // The slot is not held, so neither a read nor a write opens it.
+    client
+        .get(&format!("/harvest/tenants/acme/workflows/{exec}"))
+        .send()
+        .await
+        .assert_status(421);
+    assert_eq!(signal_go(client, &exec).await, 421);
+    assert_eq!(owned.harvest().open_tenants(), Vec::<FleetDbKey>::new());
+
+    // The host claims the slot again, at a newer epoch.
+    let _ = owned.ownership.refresh().await;
+    let new = owned.held().expect("the slot is held again");
+    assert!(new > old, "{new} > {old}");
+    assert_eq!(signal_go(client, &exec).await, 202);
+    let output = completed(client, "acme", &exec).await;
+    assert_eq!(output["who"], json!(key(&owned.fx.fleet, "acme").name()));
+    assert_eq!(owned.stamp(), new, "the new open records its epoch");
+    assert_replays(client, "acme", &exec).await;
+}
+
+/// An archiver that records each document and serves it back.
+#[derive(Clone, Default)]
+struct ServingArchiver(
+    Arc<std::sync::Mutex<Vec<autumn_harvest::history_export::HistoryExportDocument>>>,
+);
+
+impl autumn_harvest::HistoryArchiver for ServingArchiver {
+    fn archive(
+        &self,
+        doc: &autumn_harvest::history_export::HistoryExportDocument,
+    ) -> autumn_harvest::ArchiverFuture<'_> {
+        self.0.lock().unwrap().push(doc.clone());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch(
+        &self,
+        execution_id: &autumn_harvest::ExecutionId,
+    ) -> autumn_harvest::ArchiveFetchFuture<'_> {
+        let found = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|doc| doc.execution_id == *execution_id)
+            .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+}
+
+/// Retention of a tenant file stamps the tenant on each archive. A tenant
+/// route then serves only the archives of its own tenant, as a live run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_route_serves_only_the_archives_of_its_tenant() {
+    let archiver = ServingArchiver::default();
+    let plugin = plugin()
+        .retention(autumn_harvest::RetentionConfig {
+            max_age_secs: Some(1),
+            tick_interval_secs: 3600,
+            ..autumn_harvest::RetentionConfig::default()
+        })
+        .history_archiver(archiver.clone());
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let exec = start(&fx.client, "acme", false).await;
+    completed(&fx.client, "acme", &exec).await;
+    // The age counts on the real clock, from the close of the run.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    fx.client
+        .post("/harvest/tenants/acme/admin/retention/run-now")
+        .send()
+        .await
+        .assert_ok();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while archiver.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "retention archived no run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let docs = archiver.0.lock().unwrap().clone();
+    assert_eq!(docs[0].tenant.as_deref(), Some("acme"), "{docs:?}");
+
+    let own = fx
+        .client
+        .get(&format!(
+            "/harvest/tenants/acme/workflows/{exec}/archived-history"
+        ))
+        .send()
+        .await;
+    own.assert_ok();
+    let body: Value = own.json();
+    assert_eq!(body["execution_id"], exec.as_str());
+    assert_eq!(body["tenant"], "acme");
+    let other = fx
+        .client
+        .get(&format!(
+            "/harvest/tenants/bee/workflows/{exec}/archived-history"
+        ))
+        .send()
+        .await;
+    other.assert_status(404);
+    let page = fx
+        .client
+        .get(&format!(
+            "/harvest/tenants/bee/ui/workflows/{exec}/archived-history"
+        ))
+        .send()
+        .await;
+    page.assert_status(404);
+    // A caller with no tenant binding reads every archive on the control
+    // route, as on Postgres.
+    let control = fx
+        .client
+        .get(&format!("/harvest/workflows/{exec}/archived-history"))
+        .send()
+        .await;
+    control.assert_ok();
+}
+
+/// Waits for `go`, under a three-hour SLA.
+#[workflow(sla = "3h")]
+async fn sla_flow(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go")
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The stored SLA budget of one run of a Harvest file.
+fn sla_ms(file: &Path, exec: &str) -> Option<i64> {
+    rusqlite::Connection::open(file)
+        .expect("open the Harvest file")
+        .query_row(
+            "SELECT sla_ms FROM harvest_executions WHERE exec_id = ?1",
+            rusqlite::params![exec],
+            |row| row.get(0),
+        )
+        .expect("the run row")
+}
+
+/// Start one `sla_flow` run on `prefix`, such as a tenant route.
+async fn start_sla(client: &TestClient, prefix: &str) -> String {
+    let response = client
+        .post(&format!("{prefix}/workflows/sla_flow/start"))
+        .json(&json!({ "input": {} }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    body["execution_id"].as_str().unwrap().to_owned()
+}
+
+/// The plugin installs one run-default cache on the control runtime and on
+/// each tenant runtime. The control driver reloads it from the control file.
+/// So an override in the control file reaches a tenant start within one TTL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_file_override_reaches_each_tenant_within_one_ttl() {
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![tenant_flow, sla_flow])
+        .activities(activities![whoami])
+        .sqlite_per_tenant()
+        .api("/harvest");
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    provision(&fx.fleet, &["acme"]).await;
+    let tenant_file = harvest_file(&fx.fleet, "acme");
+    let control_file = fx.dir.path().join("control.harvest.db");
+    let three_hours = Some(3 * 3_600_000);
+
+    let before = start_sla(&fx.client, "/harvest/tenants/acme").await;
+    assert_eq!(sla_ms(&tenant_file, &before), three_hours);
+
+    let conn = rusqlite::Connection::open(&control_file).expect("open the control file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    autumn_harvest_sqlite::run_defaults::write(
+        &conn,
+        &autumn_harvest::run_default_rules::RunDefaultChange {
+            workflow_name: "sla_flow",
+            patch: autumn_harvest::run_defaults::RunDefaultPatch {
+                sla: Some(Some(Duration::from_secs(300))),
+                ..autumn_harvest::run_defaults::RunDefaultPatch::default()
+            },
+            clear: false,
+            actor: "ops",
+            reason: None,
+        },
+    )
+    .expect("store the override in the control file");
+    let written = Instant::now();
+    let bound = autumn_harvest::run_defaults::RUN_DEFAULTS_TTL + Duration::from_secs(5);
+    loop {
+        let exec = start_sla(&fx.client, "/harvest/tenants/acme").await;
+        if sla_ms(&tenant_file, &exec) == Some(300_000) {
+            break;
+        }
+        assert!(
+            written.elapsed() < bound,
+            "the override must reach the tenant within one TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let control = start_sla(&fx.client, "/harvest").await;
+    assert_eq!(
+        sla_ms(&control_file, &control),
+        Some(300_000),
+        "the control runtime shares the cache"
+    );
+    assert_eq!(
+        sla_ms(&tenant_file, &before),
+        three_hours,
+        "a run in flight keeps its deadline"
+    );
+}
+
+fn sla_plugin() -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![sla_flow])
+        .sqlite_per_tenant()
+        .api("/harvest")
+}
+
+/// PATCH the SLA of `sla_flow` with a recompute. Returns the recompute
+/// report.
+async fn recompute_sla(fx: &Fixture, sla_secs: u64) -> Value {
+    let response = fx
+        .client
+        .patch("/harvest/admin/workflow-types/sla_flow/run-defaults")
+        .json(&json!({ "sla_secs": sla_secs, "recompute_in_flight": true }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    body["recompute"].clone()
+}
+
+/// The recompute of the run-defaults route moves the in-flight runs of the
+/// control file and of each tenant file. Each tenant file reads the
+/// override from the control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_recompute_moves_the_runs_of_each_tenant() {
+    let fx = boot_plugin("dev", "tenant", &[], sla_plugin());
+    provision(&fx.fleet, &["acme", "globex"]).await;
+    let control_file = fx.dir.path().join("control.harvest.db");
+    let control = start_sla(&fx.client, "/harvest").await;
+    let acme = start_sla(&fx.client, "/harvest/tenants/acme").await;
+    let globex = start_sla(&fx.client, "/harvest/tenants/globex").await;
+
+    let report = recompute_sla(&fx, 60).await;
+    assert_eq!(report["moved_runs"], 3, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    assert_eq!(sla_ms(&control_file, &control), Some(60_000));
+    for (tenant, exec) in [("acme", &acme), ("globex", &globex)] {
+        assert_eq!(
+            sla_ms(&harvest_file(&fx.fleet, tenant), exec),
+            Some(60_000),
+            "{tenant}"
+        );
+    }
+    assert_eq!(recompute_sla(&fx, 60).await["moved_runs"], 0);
+    fx.fleet.close_all().await;
+}
+
+/// A per-tenant fleet with slot keys keeps one file per slot. The recompute
+/// moves the runs of each slot file, and names the slot as its shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_recompute_moves_the_runs_of_each_slot_file() {
+    let fx = boot_plugin("dev", "slot", &["acme"], sla_plugin());
+    let exec = start_sla(&fx.client, "/harvest/tenants/acme").await;
+
+    let report = recompute_sla(&fx, 60).await;
+    assert_eq!(report["moved_runs"], 1, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    assert_eq!(
+        sla_ms(&harvest_file(&fx.fleet, "acme"), &exec),
+        Some(60_000)
+    );
+    fx.fleet.close_all().await;
+}
+
+/// Capped at 3 under its own key.
+#[activity(max_concurrent = 3)]
+async fn capped_call(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+fn cap_plugin() -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![sla_flow])
+        .activities(activities![capped_call])
+        .sqlite_per_tenant()
+        .api("/harvest")
+}
+
+/// Insert a pending task row of `capped_call` under the code cap, on a
+/// queue that no worker polls. Returns its id.
+fn parked_capped_task(file: &Path) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let conn = rusqlite::Connection::open(file).expect("open the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn.execute(
+        "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+         state, attempt, run_at, seq, scheduled_at, concurrency_key, concurrency_cap) \
+         VALUES (?1, ?2, ?3, 'capped_call', 'null', 'parked', 'PENDING', 0, 0, \
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM harvest_tasks), 0, 'capped_call', 3)",
+        rusqlite::params![
+            id,
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string()
+        ],
+    )
+    .expect("insert a task row");
+    id
+}
+
+/// The stored cap of the task row `id` of a Harvest file.
+fn task_cap(file: &Path, id: &str) -> Option<i64> {
+    rusqlite::Connection::open(file)
+        .expect("open the Harvest file")
+        .query_row(
+            "SELECT concurrency_cap FROM harvest_tasks WHERE task_id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .expect("the task row")
+}
+
+/// A change of the activity cap rewrites the live rows of the control file
+/// and of each tenant file. Each tenant file reads the override from the
+/// control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_activity_cap_rewrite_reaches_each_tenant_file() {
+    let fx = boot_plugin("dev", "tenant", &[], cap_plugin());
+    provision(&fx.fleet, &["acme", "globex"]).await;
+    let control_file = fx.dir.path().join("control.harvest.db");
+    // A run opens the file of each tenant.
+    start_sla(&fx.client, "/harvest").await;
+    start_sla(&fx.client, "/harvest/tenants/acme").await;
+    start_sla(&fx.client, "/harvest/tenants/globex").await;
+    let control = parked_capped_task(&control_file);
+    let acme = parked_capped_task(&harvest_file(&fx.fleet, "acme"));
+    let globex = parked_capped_task(&harvest_file(&fx.fleet, "globex"));
+
+    let response = fx
+        .client
+        .patch("/harvest/admin/activity-types/capped_call/defaults")
+        .json(&json!({ "max_concurrent": 1 }))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let report = &body["cap_rewrite"];
+    assert_eq!(report["rewritten_tasks"], 3, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    assert_eq!(report["superseded"], false, "{report}");
+    assert_eq!(task_cap(&control_file, &control), Some(1));
+    assert_eq!(task_cap(&harvest_file(&fx.fleet, "acme"), &acme), Some(1));
+    assert_eq!(
+        task_cap(&harvest_file(&fx.fleet, "globex"), &globex),
+        Some(1)
+    );
+    fx.fleet.close_all().await;
 }

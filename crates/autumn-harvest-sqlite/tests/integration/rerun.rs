@@ -438,6 +438,34 @@ async fn rerun_rejects_a_source_that_has_not_finished() {
     }
 }
 
+/// A refusal from the other files of a fleet comes after the source checks.
+/// It binds a new key only.
+#[tokio::test]
+async fn a_fleet_refusal_binds_a_new_key_after_the_source_checks() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let elsewhere = |key: &str| SqliteRerunRequest {
+        workflow_id_override: Some(key.to_string()),
+        other_files_refusal: Some("held in another file".to_string()),
+        ..SqliteRerunRequest::default()
+    };
+
+    let running = rt
+        .start_workflow_with_id("rerun_wf", "rr-fleet-running", json!(1))
+        .unwrap();
+    let refused = refusal(rt.rerun(running, elsewhere("rr-fleet-new")).unwrap_err());
+    assert_eq!(Some(refused), rerun_plan::state_refusal(running, "RUNNING"));
+
+    let source = finished(&mut rt, "rr-fleet-src", json!(1)).await;
+    let refused = refusal(rt.rerun(source, elsewhere("rr-fleet-new")).unwrap_err());
+    assert_eq!(refused, "held in another file");
+    assert_eq!(runs_of(&path, "rr-fleet-new"), 0, "no new run");
+
+    // The source key is checked in this file only.
+    let outcome = rt.rerun(source, elsewhere("rr-fleet-src")).unwrap();
+    assert_eq!(outcome.workflow_id, "rr-fleet-src");
+}
+
 /// A value of `depth` nested one-element arrays, built without recursion.
 fn nested_arrays(depth: usize) -> Value {
     let mut value = Value::Null;
@@ -456,6 +484,7 @@ async fn a_rerun_refuses_an_input_nested_past_the_depth_cap() {
     let deep = |workflow_id_override: Option<&str>| SqliteRerunRequest {
         input_override: Some(nested_arrays(100_000)),
         workflow_id_override: workflow_id_override.map(str::to_string),
+        other_files_refusal: None,
     };
 
     let error = rt.rerun(source, deep(None)).unwrap_err();

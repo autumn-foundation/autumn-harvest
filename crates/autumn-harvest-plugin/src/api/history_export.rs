@@ -4,8 +4,7 @@ use super::db_access::{db_conn_for_execution, load_execution};
 use super::decode::{audit_decoded_read, extension_session, read_path_decoder};
 use super::errors::map_error;
 use super::history_export_load::{
-    export_history_for_execution, history_export_error_response, load_history_exports_from_shards,
-    load_history_sample_from_shards,
+    execution_export_run, load_history_exports_from_shards, load_history_sample_from_shards,
 };
 use super::list_filters::{
     DEFAULT_HISTORY_BATCH_EXPORT_LIMIT, HistoryBatchExportQuery, HistoryExportQuery,
@@ -14,6 +13,7 @@ use super::list_filters::{
 use super::parsing::parse_execution_id;
 use super::state::HarvestApiState;
 use super::workflow_detail::is_terminal_state;
+use crate::history_bundle::history_export_error_response;
 use autumn_harvest::audit::TARGET_WORKFLOW;
 use autumn_harvest::history_export::{DEFAULT_HISTORY_EXPORT_MAX_BYTES, HistoryPayloadPolicy};
 use autumn_harvest::payload_codec::LossyDecodeOutcome;
@@ -50,7 +50,7 @@ pub fn parse_history_export_query(
     })
 }
 
-pub(super) fn parse_history_batch_export_query(
+pub fn parse_history_batch_export_query(
     pairs: &[(String, String)],
 ) -> Result<HistoryBatchExportQuery, AutumnError> {
     let mut query = HistoryBatchExportQuery {
@@ -126,7 +126,7 @@ pub(super) fn parse_history_batch_export_query(
 ///
 /// Every rejection is a `400` with a reason — never a silently-dropped filter
 /// that would produce a smaller-than-requested sample and a falsely-green gate.
-pub(super) fn parse_history_sample_export_query(
+pub fn parse_history_sample_export_query(
     pairs: &[(String, String)],
 ) -> Result<HistorySampleExportQuery, AutumnError> {
     use autumn_harvest::replay_sample::{SampleOrder, clamp_per_workflow, normalize_sample_states};
@@ -218,7 +218,7 @@ fn parse_sample_max_bytes(value: &str) -> Result<usize, AutumnError> {
         return Err(AutumnError::bad_request_msg(format!(
             "max_bytes {parsed} exceeds the sample response budget of {ceiling} bytes; \
              a single history larger than the whole response cannot be sampled — \
-             export it individually with GET /admin/history/export instead"
+             export it individually with GET /workflows/{{id}}/history/export instead"
         )));
     }
     Ok(parsed)
@@ -313,10 +313,10 @@ pub(super) async fn export_workflow_history(
         None
     };
     let mut outcome = LossyDecodeOutcome::default();
-    let result = export_history_for_execution(
-        &execution,
+    let result = execution_export_run(&execution).export(
         history.events,
-        &query,
+        query.payload_policy,
+        query.max_bytes,
         decoder.as_ref(),
         &mut outcome,
     );

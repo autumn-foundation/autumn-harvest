@@ -43,6 +43,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 const CANARY_WORKFLOW: &str = "__harvest_canary_probe__default";
 
 fn init_sql() -> Vec<u8> {
@@ -151,6 +154,9 @@ async fn get_json(app: &HarvestApiApp, uri: &str) -> (StatusCode, Value) {
         .await
         .expect("body");
     let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if status == StatusCode::OK && uri == "/admin/canary" {
+        wire_contract::canary_report_shape(&json);
+    }
     (status, json)
 }
 

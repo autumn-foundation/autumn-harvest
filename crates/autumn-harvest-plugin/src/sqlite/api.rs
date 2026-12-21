@@ -118,11 +118,18 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
         crate::api::require_mutation_auth_by_method,
     );
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
-    // The token and audit routes use the Harvest file of the control
-    // Harvest, so no tenant route serves them (issue #2469). The agent
-    // profile and sampling policy stores are global to the app, so their
+    // The token, audit, audit export and TLS policy routes use the Harvest
+    // file of the control Harvest, so no tenant route serves them (issue
+    // #2469). The canary probes run on the control file only, so its route
+    // is on the control router too. The run-default overrides live in the
+    // control file, so their routes are on the control router as well. The
+    // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.
     let admin = crate::api::auth_admin_routes(state.flags.clone())
+        .merge(super::audit_export::routes(&state.flags))
+        .merge(super::tls_policy::routes(&state.flags))
+        .merge(super::canary::routes(&state))
+        .merge(super::type_defaults::routes(&state))
         .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
@@ -194,7 +201,12 @@ async fn tenant_scope(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
-    let Some(fleet) = state.fleet.get() else {
+    // Slot mode keeps no file per tenant, so it has no tenant route.
+    let Some(fleet) = state
+        .fleet
+        .get()
+        .filter(|fleet| fleet.slot_placement().is_none())
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -220,11 +232,21 @@ async fn tenant_scope(
 /// verified tenant keep the control file. The binding layer runs first, so a
 /// verified tenant here has passed it. A tenant with no file is a `404`,
 /// because the API never creates a tenant.
+///
+/// In slot mode the layer routes each request to its slot file instead. See
+/// [`slot_scope`].
 async fn verified_tenant_scope(
     State(state): State<ApiState>,
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
+    if let Some(fleet) = state
+        .fleet
+        .get()
+        .filter(|fleet| fleet.slot_placement().is_some())
+    {
+        return slot_scope(&state, fleet, request, next).await;
+    }
     let tenant = request
         .extensions()
         .get::<crate::tenant::VerifiedTenant>()
@@ -239,6 +261,130 @@ async fn verified_tenant_scope(
     match fleet.open_existing_for(&tenant).await {
         Ok(handle) => TENANT.scope(handle, next.run(request)).await,
         Err(error) => map_error(error).into_response(),
+    }
+}
+
+/// The largest start body that the slot route reads to find the workflow
+/// id. The start handler then applies its own body limit.
+const SLOT_START_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The fields of a start body that pick its slot: the workflow id, and the
+/// input that resolves the key of a deferred start.
+#[derive(Deserialize)]
+struct SqliteSlotStartProbe {
+    workflow_id: Option<String>,
+    input: Option<Value>,
+}
+
+/// The body of `request`, read once, with the probe of its slot fields.
+///
+/// # Errors
+///
+/// Returns the `413` of a body over [`SLOT_START_BODY_LIMIT`].
+async fn probe_start(
+    request: axum::extract::Request,
+) -> Result<(axum::extract::Request, SqliteSlotStartProbe), Box<Response>> {
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, SLOT_START_BODY_LIMIT).await else {
+        return Err(Box::new(
+            AutumnError::bad_request_msg("the start body is too large")
+                .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                .into_response(),
+        ));
+    };
+    // A body that does not parse goes to the control file, whose handler
+    // answers its `400`.
+    let probe =
+        serde_json::from_slice::<SqliteSlotStartProbe>(&bytes).unwrap_or(SqliteSlotStartProbe {
+            workflow_id: None,
+            input: None,
+        });
+    Ok((
+        axum::extract::Request::from_parts(parts, bytes.into()),
+        probe,
+    ))
+}
+
+/// Serve one request of slot mode on the file that holds its run. See
+/// [`super::slots`].
+///
+/// A route that names an exec id opens only the slot of that id, with a
+/// background open, so a read never creates a file. A start opens its
+/// router slot with a request open, which creates the file. A by-id route
+/// fans out over the files. Every other route reads the control file.
+async fn slot_scope(
+    state: &ApiState,
+    fleet: &HarvestFleet,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    use super::slots::{ByIdTarget, SlotRoute};
+    let route = super::slots::route_of(request.method(), request.uri().path());
+    if route == SlotRoute::Control {
+        return next.run(request).await;
+    }
+    let control = match state.handle() {
+        Ok(control) => control,
+        Err(error) => return error.into_response(),
+    };
+    let (request, handle) = match route {
+        SlotRoute::Control => return next.run(request).await,
+        SlotRoute::Exec(exec) => {
+            let handle = super::slots::exec_file(fleet, &control, exec).await;
+            (request, handle)
+        }
+        SlotRoute::Start(workflow_name) => {
+            // An unknown type or a DAG gets its refusal from the control
+            // file, so a refused start creates no slot file.
+            if !fleet.has_workflow(&workflow_name) {
+                return next.run(request).await;
+            }
+            let (request, probe) = match probe_start(request).await {
+                Ok(probed) => probed,
+                Err(response) => return *response,
+            };
+            let handle = super::slots::start_file(
+                fleet,
+                &control,
+                &workflow_name,
+                probe.workflow_id.as_deref(),
+                Some(&probe.input.unwrap_or(Value::Null)),
+            )
+            .await
+            .map_err(map_error);
+            (request, handle)
+        }
+        SlotRoute::WithStart(workflow_name) => {
+            let (request, probe) = match probe_start(request).await {
+                Ok(probed) => probed,
+                Err(response) => return *response,
+            };
+            // The handler answers a missing id with `400`.
+            let Some(workflow_id) = probe.workflow_id else {
+                return next.run(request).await;
+            };
+            let handle =
+                super::slots::with_start_file(fleet, &control, &workflow_name, &workflow_id).await;
+            (request, handle)
+        }
+        SlotRoute::DagStart(dag_name) => {
+            let handle = super::slots::dag_file(fleet, &control, &dag_name)
+                .await
+                .map_err(map_error);
+            (request, handle)
+        }
+        SlotRoute::ById {
+            workflow_name,
+            workflow_id,
+        } => match super::slots::locate(fleet, &control, &workflow_name, &workflow_id).await {
+            Ok(ByIdTarget::Found(handle)) => (request, Ok(handle)),
+            Ok(ByIdTarget::Absent) => return next.run(request).await,
+            Err(error) => return error.into_response(),
+        },
+    };
+    match handle {
+        Ok(handle) => TENANT.scope(handle, next.run(request)).await,
+        Err(error) => error.into_response(),
     }
 }
 
@@ -312,12 +458,14 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
+        .merge(super::archived_history::routes(flags))
         .merge(super::ops::routes(flags))
         .merge(super::queue_metrics::routes())
         .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
         .merge(super::pause::routes(flags))
         .merge(super::triage::routes(flags))
+        .merge(super::dead_letters::routes(flags))
         .merge(super::activities::routes(flags))
         .merge(super::reset::routes())
         .merge(super::fork_rerun::routes(flags))
@@ -329,7 +477,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::schedule_history::routes(flags))
         .merge(super::schedule_forecast::routes())
         .merge(super::schedule_backfill::routes())
-        .merge(super::ui::routes())
+        .merge(super::ui::routes(flags))
         .merge(super::handlers::routes(flags))
         .merge(super::admin_reads::routes(flags))
         .merge(super::version_reads::routes(flags))
@@ -383,7 +531,7 @@ fn read_routes(flags: &HarvestApiState) -> Router<ApiState> {
             "/workflows/{id}/awaitables",
             get(reads::awaitables)
                 .route_layer(no_query.clone())
-                .route_layer(admin),
+                .route_layer(admin.clone()),
         )
         .route(
             "/workflows/{id}/stack",
@@ -394,6 +542,11 @@ fn read_routes(flags: &HarvestApiState) -> Router<ApiState> {
             get(reads::stack_by_id).route_layer(no_query),
         )
         .route("/workflows/{id}/history/export", get(reads::history_export))
+        .route("/admin/history/exports", get(reads::history_exports))
+        .route(
+            "/admin/history/export-sample",
+            get(reads::history_sample).route_layer(admin),
+        )
 }
 
 // ── Path segments ────────────────────────────────────────────────────────────
@@ -461,6 +614,10 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
     };
     let message = error.to_string();
     match error {
+        // Another host may own the slot of the file now. The fleet answers
+        // its own fence with this status.
+        SqliteError::Fenced { .. } => AutumnError::service_unavailable_msg(message)
+            .with_status(StatusCode::MISDIRECTED_REQUEST),
         SqliteError::ExecutionNotFound(_)
         | SqliteError::WorkflowIdNotFound { .. }
         | SqliteError::UnknownWorkflow(_)
@@ -549,8 +706,10 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         // A panicked query handler is an engine fault, and a storage error
         // is safe to retry. Postgres answers both with `503`. An admission
         // gate refusal is the Postgres `503` of the manual and the DAG
-        // trigger, with the text of the core error.
+        // trigger, with the text of the core error. A mint with no id of its
+        // slot is the Postgres `503` of a start: a retry mints new ids.
         SqliteError::QueryPanicked { .. }
+        | SqliteError::MintExhausted { .. }
         | SqliteError::AdmissionBlocked { .. }
         | SqliteError::DatabaseLocked { .. }
         | SqliteError::Sqlite(_)
@@ -891,6 +1050,10 @@ impl ListQuery {
     fn into_filter(self) -> ExecutionFilter {
         let mut filter = ExecutionFilter::new();
         filter.limit = Some(self.page_size());
+        // The list hides the canary runs unless the filter names a probe,
+        // as on Postgres.
+        filter.exclude_canaries =
+            autumn_harvest::canary::exclude_canary_from_list(self.workflow_name.as_deref());
         filter.workflow_name = self.workflow_name;
         filter.workflow_id = self.workflow_id;
         filter.workflow_id_prefix = self.workflow_id_prefix;

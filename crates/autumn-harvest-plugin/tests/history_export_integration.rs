@@ -1,3 +1,9 @@
+//! The history export routes on Postgres.
+//!
+//! `tests/sqlite_plugin/history_export_parity.rs` holds the SQLite twins of
+//! the batch tests. Both call the shared shape checks of
+//! `support/wire_contract.rs`.
+
 use autumn_harvest::time::sql::ToPgInterval;
 use jiff_diesel::ToDiesel;
 use std::collections::BTreeMap;
@@ -58,7 +64,15 @@ fn build_test_pool(database_url: &str) -> DbPool {
         .expect("failed to build test pool")
 }
 
-async fn setup_database_url_with_migrations() -> Option<(String, ContainerAsync<Postgres>)> {
+/// The admin URL of the test cluster, and the container that serves it.
+///
+/// Dual-mode DB: set `HARVEST_TEST_DATABASE_URL` to a Postgres admin URL to
+/// run each test in fresh databases on that cluster. Otherwise each test
+/// starts a testcontainers Postgres 16.
+async fn admin_url() -> Option<(String, Option<ContainerAsync<Postgres>>)> {
+    if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        return Some((url, None));
+    }
     let container = match Postgres::default().with_tag("16").start().await {
         Ok(container) => container,
         Err(error) => {
@@ -77,53 +91,51 @@ async fn setup_database_url_with_migrations() -> Option<(String, ContainerAsync<
         .await
         .expect("failed to get container port");
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    autumn_web::migrate::run_pending(&url, autumn_harvest::MIGRATIONS)
-        .expect("failed to run Harvest migrations");
-    Some((url, container))
+    Some((url, Some(container)))
 }
 
-async fn setup_two_shards_with_migrations() -> Option<((String, String), ContainerAsync<Postgres>)>
-{
-    let container = match Postgres::default().with_tag("16").start().await {
-        Ok(container) => container,
-        Err(error) => {
-            eprintln!(
-                "skipping history export integration test; Postgres container unavailable: {error}"
-            );
-            return None;
-        }
-    };
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let shard0_db = format!("harvest_history_export_0_{}", uuid::Uuid::new_v4().simple());
-    let shard1_db = format!("harvest_history_export_1_{}", uuid::Uuid::new_v4().simple());
+/// `base` with its database segment replaced by `db`.
+fn with_db(base: &str, db: &str) -> String {
+    let (before, _after) = base.rsplit_once('/').expect("url has a database segment");
+    format!("{before}/{db}")
+}
 
+/// Create `count` migrated databases on one cluster.
+async fn setup_databases(count: usize) -> Option<(Vec<String>, Option<ContainerAsync<Postgres>>)> {
+    let (admin_url, container) = admin_url().await?;
     let mut admin_conn = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
         .await
         .expect("failed to connect to admin database");
-    diesel::sql_query(format!("CREATE DATABASE {shard0_db}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create shard 0 database");
-    diesel::sql_query(format!("CREATE DATABASE {shard1_db}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create shard 1 database");
+    let mut urls = Vec::with_capacity(count);
+    for index in 0..count {
+        let db = format!(
+            "harvest_history_export_{index}_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        diesel::sql_query(format!("CREATE DATABASE {db}"))
+            .execute(&mut admin_conn)
+            .await
+            .expect("failed to create test database");
+        let url = with_db(&admin_url, &db);
+        autumn_web::migrate::run_pending(&url, autumn_harvest::MIGRATIONS)
+            .expect("failed to run Harvest migrations");
+        urls.push(url);
+    }
+    Some((urls, container))
+}
 
-    let shard0_url = format!("postgres://postgres:postgres@{host}:{port}/{shard0_db}");
-    let shard1_url = format!("postgres://postgres:postgres@{host}:{port}/{shard1_db}");
-    autumn_web::migrate::run_pending(&shard0_url, autumn_harvest::MIGRATIONS)
-        .expect("failed to migrate shard 0");
-    autumn_web::migrate::run_pending(&shard1_url, autumn_harvest::MIGRATIONS)
-        .expect("failed to migrate shard 1");
-    Some(((shard0_url, shard1_url), container))
+async fn setup_database_url_with_migrations() -> Option<(String, Option<ContainerAsync<Postgres>>)>
+{
+    let (mut urls, container) = setup_databases(1).await?;
+    Some((urls.remove(0), container))
+}
+
+async fn setup_two_shards_with_migrations()
+-> Option<((String, String), Option<ContainerAsync<Postgres>>)> {
+    let (mut urls, container) = setup_databases(2).await?;
+    let shard1 = urls.remove(1);
+    let shard0 = urls.remove(0);
+    Some(((shard0, shard1), container))
 }
 
 fn build_api_app(pool: HarvestDbPool, router: ShardRouter) -> HarvestApiApp {
@@ -459,6 +471,7 @@ async fn batch_redacted_history_export_filters_and_reports_shard_coverage() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
+    wire_contract::history_batch_export_shape(&json);
     assert_eq!(json["status"], "complete");
     assert_eq!(json["payload_policy"], "redacted");
     assert_eq!(json["exports"].as_array().expect("exports array").len(), 1);
@@ -555,6 +568,7 @@ async fn batch_limit_is_applied_after_global_history_timestamp_ordering() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
+    wire_contract::history_batch_export_shape(&json);
     let exported_ids = json["exports"]
         .as_array()
         .expect("exports array")
@@ -649,6 +663,7 @@ async fn batch_export_carries_deadline_metadata_for_replay() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
+    wire_contract::history_batch_export_shape(&json);
     let export = &json["exports"][0];
     assert_eq!(export["workflow_name"], "deadline_branch_probe");
     // The batch export must carry the deadline metadata at the top level.
@@ -764,6 +779,7 @@ async fn batch_updated_window_uses_latest_history_event_timestamp() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
+    wire_contract::history_batch_export_shape(&json);
     let exported_ids = json["exports"]
         .as_array()
         .expect("exports array")
@@ -777,4 +793,126 @@ async fn batch_updated_window_uses_latest_history_event_timestamp() {
         .collect::<Vec<_>>();
 
     assert_eq!(exported_ids, vec![exec_id.to_string()]);
+}
+
+/// Two logical shards that share one database export each run once.
+///
+/// The candidate query reads every row of the database. Without a shard
+/// predicate, each logical shard reads the rows of the other one too. Each
+/// run then appears twice in the bundle.
+#[tokio::test]
+async fn two_logical_shards_sharing_one_database_do_not_double_count_in_the_batch_export() {
+    let Some((database_url, _container)) = setup_database_url_with_migrations().await else {
+        return;
+    };
+    let on_shard0 = insert_execution(
+        &database_url,
+        ShardId::new(0),
+        "billing_checkout",
+        "shared-0",
+        "COMPLETED",
+        vec![started_event("shared-0")],
+    )
+    .await;
+    let on_shard1 = insert_execution(
+        &database_url,
+        ShardId::new(1),
+        "billing_checkout",
+        "shared-1",
+        "COMPLETED",
+        vec![started_event("shared-1")],
+    )
+    .await;
+
+    // Both logical shards point at the same physical database.
+    let app = build_api_app(
+        build_two_shard_pool(&database_url, &database_url),
+        two_shard_router(),
+    );
+    let (status, json) = get_json(&app, "/admin/history/exports?limit=1000").await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    wire_contract::history_batch_export_shape(&json);
+    let mut ids = exported_ids(&json);
+    ids.sort();
+    let mut want = vec![on_shard0.to_string(), on_shard1.to_string()];
+    want.sort();
+    assert_eq!(
+        ids, want,
+        "each run once, not once per logical shard: {json}"
+    );
+    assert_eq!(json["shard_coverage"]["inspected_shards"], json!([0, 1]));
+    assert_eq!(json["shard_coverage"]["matched_shards"], json!([0, 1]));
+    for export in json["exports"].as_array().expect("exports") {
+        let id: ExecutionId = export["execution_id"]
+            .as_str()
+            .expect("execution id")
+            .parse()
+            .expect("an execution id");
+        let shard = i32::from(id != on_shard0);
+        assert_eq!(export["shard_id"], json!(shard), "{export}");
+    }
+}
+
+/// A shard that the router knows but that has no pool reads as unavailable.
+///
+/// A shard-add rollout widens the router before each process has the pool of
+/// the new shard. A fan-out over the pools alone leaves that shard out, and
+/// the status then reads `complete` over a shard it never read.
+#[tokio::test]
+async fn a_router_known_shard_with_no_pool_makes_the_batch_export_partial() {
+    let Some((database_url, _container)) = setup_database_url_with_migrations().await else {
+        return;
+    };
+    let exec_id = insert_execution(
+        &database_url,
+        ShardId::new(0),
+        "billing_checkout",
+        "pooled",
+        "COMPLETED",
+        vec![started_event("pooled")],
+    )
+    .await;
+
+    // The pool holds shard 0 only. The router also knows shard 1.
+    let app = build_api_app(
+        HarvestDbPool::from(build_test_pool(&database_url)),
+        two_shard_router(),
+    );
+    let (status, json) = get_json(&app, "/admin/history/exports?limit=1000").await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    wire_contract::history_batch_export_shape(&json);
+    assert_eq!(exported_ids(&json), vec![exec_id.to_string()]);
+    assert_eq!(json["status"], "partial", "{json}");
+    assert_eq!(json["shard_coverage"]["inspected_shards"], json!([0]));
+    assert_eq!(
+        json["shard_coverage"]["unavailable_shards"],
+        json!([{ "shard_id": 1, "reason": "shard pool is not configured" }]),
+        "{json}"
+    );
+}
+
+fn started_event(case: &str) -> WorkflowEvent {
+    WorkflowEvent::WorkflowStarted {
+        input: json!({ "case": case }),
+        timestamp: Timestamp::now(),
+        last_completion_result: None,
+        last_error: None,
+        scheduled_time: None,
+    }
+}
+
+fn exported_ids(json: &Value) -> Vec<String> {
+    json["exports"]
+        .as_array()
+        .expect("exports array")
+        .iter()
+        .map(|export| {
+            export["execution_id"]
+                .as_str()
+                .expect("execution id")
+                .to_string()
+        })
+        .collect()
 }

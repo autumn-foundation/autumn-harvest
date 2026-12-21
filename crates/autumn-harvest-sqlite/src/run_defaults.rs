@@ -1,0 +1,709 @@
+//! The run-default overrides that an operator stored.
+//!
+//! The control file holds `harvest_run_default_overrides`, as the default
+//! shard does on Postgres. A row overrides the code defaults of one workflow
+//! type. A `NULL` column inherits the code value. The table refuses each
+//! value that the engine cannot read, with the Postgres bounds.
+//!
+//! The rules of a change are in `autumn_harvest::run_default_rules`, so both
+//! backends refuse the same change and store the same row. This module only
+//! reads and writes. Each function takes a [`Connection`]. So a route runs a
+//! change and its audit row in one
+//! [`SqliteAuthStore::write_tx`](crate::SqliteAuthStore::write_tx).
+//!
+//! The control file also holds `harvest_activity_default_overrides`. A row
+//! overrides the code defaults of one activity. The rules of a change are in
+//! `autumn_harvest::activity_defaults`, as Postgres uses them.
+//!
+//! [`refresh_if_stale`] reloads a [`RunDefaultsCache`] when it is older than
+//! [`RUN_DEFAULTS_TTL`]. It loads both tables. Each start of a runtime applies
+//! the snapshot of its cache, as the Postgres registry does. Each schedule of
+//! an activity applies the activity map.
+//!
+//! [`recompute_in_flight_sla`] moves the SLA of the in-flight runs of a type
+//! on one file, as its Postgres twin does on one shard.
+
+use autumn_harvest::activity_defaults::{
+    self as activity_rules, ActivityDefaultChange, ActivityDefaultColumns, ActivityDefaultOverride,
+    ActivityDefaultRow,
+};
+use autumn_harvest::error::HarvestError;
+use autumn_harvest::run_default_rules::{
+    RunDefaultChange, RunDefaultColumns, RunDefaultRow, check_patch, plan_change,
+};
+use std::time::Duration;
+
+use autumn_harvest::run_defaults::{
+    RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, Recompute, RunDefaultOverride, RunDefaultsCache,
+    recompute_sla,
+};
+use jiff::Timestamp;
+use rusqlite::{
+    Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, named_params,
+};
+
+use crate::error::{SqliteError, SqliteResult};
+
+/// One row as the table stores it.
+struct StoredRow {
+    workflow_name: String,
+    columns: RunDefaultColumns,
+    reason: Option<String>,
+    updated_by: String,
+    created_at_us: i64,
+    updated_at_us: i64,
+}
+
+impl StoredRow {
+    /// The columns that [`Self::read`] reads, in order.
+    const WORKFLOW_QUERY: &str = "SELECT workflow_name, sla_secs, execution_timeout_secs, \
+         chain_execution_timeout_secs, concurrency_limit, quota_max_active_executions, \
+         quota_max_history_bytes, quota_max_dead_letters, retry_max_attempts, \
+         retry_initial_interval_ms, retry_max_interval_ms, reason, updated_by, \
+         created_at_us, updated_at_us FROM harvest_run_default_overrides";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            workflow_name: row.get(0)?,
+            columns: RunDefaultColumns {
+                sla_secs: row.get(1)?,
+                execution_timeout_secs: row.get(2)?,
+                chain_execution_timeout_secs: row.get(3)?,
+                concurrency_limit: row.get(4)?,
+                quota_max_active_executions: row.get(5)?,
+                quota_max_history_bytes: row.get(6)?,
+                quota_max_dead_letters: row.get(7)?,
+                retry_max_attempts: row.get(8)?,
+                retry_initial_interval_ms: row.get(9)?,
+                retry_max_interval_ms: row.get(10)?,
+            },
+            reason: row.get(11)?,
+            updated_by: row.get(12)?,
+            created_at_us: row.get(13)?,
+            updated_at_us: row.get(14)?,
+        })
+    }
+
+    /// Decode the row with the shared rules.
+    fn decode(self) -> SqliteResult<RunDefaultOverride> {
+        let time = |column: &str, micros: i64| {
+            Timestamp::from_microsecond(micros).map_err(|error| {
+                SqliteError::Corrupt(format!(
+                    "run-default override for '{}' holds an unreadable {column}: {error}",
+                    self.workflow_name
+                ))
+            })
+        };
+        let created_at = time("created_at_us", self.created_at_us)?;
+        let updated_at = time("updated_at_us", self.updated_at_us)?;
+        RunDefaultRow {
+            workflow_name: self.workflow_name,
+            columns: self.columns,
+            reason: self.reason,
+            updated_by: self.updated_by,
+            created_at,
+            updated_at,
+        }
+        .decode()
+        .map_err(|error| SqliteError::Corrupt(rule_text(error)))
+    }
+}
+
+/// The text of a rule error, as Postgres words it.
+fn rule_text(error: HarvestError) -> String {
+    match error {
+        HarvestError::Config(text) => text,
+        other => other.to_string(),
+    }
+}
+
+/// Load every stored override.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when the read fails, for example on a file with
+/// no table. [`SqliteError::Corrupt`] for a row that does not decode.
+pub fn load_rows(conn: &Connection) -> SqliteResult<Vec<RunDefaultOverride>> {
+    let rows = conn
+        .prepare_cached(&format!(
+            "{} ORDER BY workflow_name",
+            StoredRow::WORKFLOW_QUERY
+        ))?
+        .query_map([], StoredRow::read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(StoredRow::decode).collect()
+}
+
+/// Load the override of one type, if any.
+///
+/// # Errors
+///
+/// As [`load_rows`].
+pub fn get_row(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<RunDefaultOverride>> {
+    conn.prepare_cached(&format!(
+        "{} WHERE workflow_name = ?1",
+        StoredRow::WORKFLOW_QUERY
+    ))?
+    .query_row([workflow_name], StoredRow::read)
+    .optional()?
+    .map(StoredRow::decode)
+    .transpose()
+}
+
+/// Apply one change to the override of its type.
+///
+/// A merge that sets no field deletes the row. Returns the stored override
+/// after the change. The rules refuse a change before any read, as on
+/// Postgres.
+///
+/// Inside a write transaction, such as
+/// [`SqliteAuthStore::write_tx`](crate::SqliteAuthStore::write_tx), the
+/// change joins it. The caller then adds its audit row to the same turn.
+/// With no open transaction, the write opens a `BEGIN IMMEDIATE` turn of its
+/// own. Either turn holds the write lock of the file from its start. So two
+/// changes of one type never merge over the same read, as the type lock does
+/// on Postgres.
+///
+/// # Errors
+///
+/// - [`SqliteError::InvalidRunDefault`] for a zero or out-of-range value,
+///   with the Postgres text.
+/// - [`SqliteError::Corrupt`] for a stored row that does not decode.
+/// - [`SqliteError::Sqlite`] when a read or write fails.
+pub fn write(
+    conn: &Connection,
+    change: &RunDefaultChange<'_>,
+) -> SqliteResult<Option<RunDefaultOverride>> {
+    check_patch(&change.patch).map_err(|e| SqliteError::InvalidRunDefault(rule_text(e)))?;
+    if !conn.is_autocommit() {
+        return write_in(conn, change);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let stored = write_in(&tx, change)?;
+    tx.commit()?;
+    Ok(stored)
+}
+
+/// The body of [`write`], inside its write transaction.
+fn write_in(
+    conn: &Connection,
+    change: &RunDefaultChange<'_>,
+) -> SqliteResult<Option<RunDefaultOverride>> {
+    let stored = get_row(conn, change.workflow_name)?.map(|value| value.fields);
+    let planned =
+        plan_change(stored, change).map_err(|e| SqliteError::InvalidRunDefault(rule_text(e)))?;
+    let Some(fields) = planned else {
+        conn.prepare_cached("DELETE FROM harvest_run_default_overrides WHERE workflow_name = ?1")?
+            .execute([change.workflow_name])?;
+        return Ok(None);
+    };
+    let columns = RunDefaultColumns::encode(fields);
+    conn.prepare_cached(
+        "INSERT INTO harvest_run_default_overrides (workflow_name, sla_secs, \
+         execution_timeout_secs, chain_execution_timeout_secs, concurrency_limit, \
+         quota_max_active_executions, quota_max_history_bytes, quota_max_dead_letters, \
+         retry_max_attempts, retry_initial_interval_ms, retry_max_interval_ms, reason, \
+         updated_by, created_at_us, updated_at_us) \
+         VALUES (:workflow_name, :sla_secs, :execution_timeout_secs, \
+         :chain_execution_timeout_secs, :concurrency_limit, :quota_max_active_executions, \
+         :quota_max_history_bytes, :quota_max_dead_letters, :retry_max_attempts, \
+         :retry_initial_interval_ms, :retry_max_interval_ms, :reason, :updated_by, :now, :now) \
+         ON CONFLICT (workflow_name) DO UPDATE SET \
+         sla_secs = excluded.sla_secs, \
+         execution_timeout_secs = excluded.execution_timeout_secs, \
+         chain_execution_timeout_secs = excluded.chain_execution_timeout_secs, \
+         concurrency_limit = excluded.concurrency_limit, \
+         quota_max_active_executions = excluded.quota_max_active_executions, \
+         quota_max_history_bytes = excluded.quota_max_history_bytes, \
+         quota_max_dead_letters = excluded.quota_max_dead_letters, \
+         retry_max_attempts = excluded.retry_max_attempts, \
+         retry_initial_interval_ms = excluded.retry_initial_interval_ms, \
+         retry_max_interval_ms = excluded.retry_max_interval_ms, \
+         reason = excluded.reason, updated_by = excluded.updated_by, \
+         updated_at_us = excluded.updated_at_us",
+    )?
+    .execute(named_params! {
+        ":workflow_name": change.workflow_name,
+        ":sla_secs": columns.sla_secs,
+        ":execution_timeout_secs": columns.execution_timeout_secs,
+        ":chain_execution_timeout_secs": columns.chain_execution_timeout_secs,
+        ":concurrency_limit": columns.concurrency_limit,
+        ":quota_max_active_executions": columns.quota_max_active_executions,
+        ":quota_max_history_bytes": columns.quota_max_history_bytes,
+        ":quota_max_dead_letters": columns.quota_max_dead_letters,
+        ":retry_max_attempts": columns.retry_max_attempts,
+        ":retry_initial_interval_ms": columns.retry_initial_interval_ms,
+        ":retry_max_interval_ms": columns.retry_max_interval_ms,
+        ":reason": change.reason,
+        ":updated_by": change.actor,
+        ":now": Timestamp::now().as_microsecond(),
+    })?;
+    get_row(conn, change.workflow_name)
+}
+
+/// Reload the workflow and the activity overrides of `cache` from `conn`.
+///
+/// Each load takes a ticket first. A write-through after that ticket is
+/// newer than the load, so the cache keeps it, as the Postgres refresh does.
+/// Each failed load keeps its own map, so one bad table never blocks the
+/// other.
+///
+/// # Errors
+///
+/// As [`load_rows`] and [`load_activity_rows`]. A failure of the workflow
+/// load wins.
+pub fn refresh(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<()> {
+    let ticket = cache.load_ticket();
+    let activity_ticket = cache.activity_load_ticket();
+    let workflows = load_rows(conn);
+    let activities = load_activity_rows(conn);
+    let workflows = workflows.map(|overrides| cache.replace_loaded(ticket, overrides));
+    let activities =
+        activities.map(|overrides| cache.replace_activities_loaded(activity_ticket, overrides));
+    workflows.and(activities)
+}
+
+/// Reload the overrides of `cache` from `conn` when they are older
+/// than [`RUN_DEFAULTS_TTL`], or never loaded.
+///
+/// Returns whether it sent a query. A fresh snapshot sends none, as on
+/// Postgres.
+///
+/// # Errors
+///
+/// As [`refresh`].
+pub fn refresh_if_stale(cache: &RunDefaultsCache, conn: &Connection) -> SqliteResult<bool> {
+    if !cache.is_stale(RUN_DEFAULTS_TTL) {
+        return Ok(false);
+    }
+    refresh(cache, conn)?;
+    Ok(true)
+}
+
+/// The batch of [`recompute_batch`]. `:sla` is the new SLA in
+/// milliseconds, or `NULL` to remove it.
+///
+/// The target of a run is `:sla`, clamped to the execution timeout of the
+/// run, as at start. Only an open run that has not breached moves. The
+/// `IS NOT` filter skips a run that already holds its target, so a loop of
+/// batches ends. The run keeps its anchor: the new deadline is the old
+/// deadline minus the old SLA, plus the target. A run with no SLA so far
+/// anchors at its start. The hard `deadline_at` never changes. `SQLite`
+/// reads the old row in each `SET` term, so both terms see the old SLA.
+const RECOMPUTE_SQL: &str = "\
+    UPDATE harvest_executions \
+    SET sla_ms = CASE WHEN :sla IS NULL THEN NULL \
+            ELSE MIN(:sla, COALESCE(execution_timeout_ms, :sla)) END, \
+        sla_deadline_at = CASE WHEN :sla IS NULL THEN NULL \
+            ELSE COALESCE(sla_deadline_at - sla_ms, started_at / 1000) \
+                 + MIN(:sla, COALESCE(execution_timeout_ms, :sla)) END \
+    WHERE exec_id IN ( \
+        SELECT exec_id FROM harvest_executions \
+        WHERE workflow_name = :workflow_name \
+          AND state IN ('RUNNING', 'PAUSED') \
+          AND sla_breached = 0 \
+          AND sla_ms IS NOT (CASE WHEN :sla IS NULL THEN NULL \
+              ELSE MIN(:sla, COALESCE(execution_timeout_ms, :sla)) END) \
+        ORDER BY exec_id \
+        LIMIT :batch)";
+
+/// A duration in whole milliseconds, as the run columns store it.
+fn millis(value: Duration) -> i64 {
+    i64::try_from(value.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Move one batch of the in-flight runs of one type to `sla`.
+///
+/// The batch is one `BEGIN IMMEDIATE` turn on `conn`, or joins the open
+/// transaction of `conn`. Inside it, the batch reads the stored override
+/// from `store`, the control file. `None` means that `conn` is the control
+/// file. When the shared rule
+/// [`recompute_sla`](autumn_harvest::run_defaults::recompute_sla) no longer
+/// gives `sla`, a newer change replaced it. The batch then moves nothing
+/// and returns `None`. Otherwise it returns the count of runs that moved, at
+/// most [`RECOMPUTE_BATCH`].
+///
+/// The write lock of the file holds from the start of the turn. So a newer
+/// recompute of the same file runs after this batch. Or it sees the newer
+/// change and stops, as the type lock does on a Postgres shard.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when a read or the update fails, and
+/// [`SqliteError::Corrupt`] for a stored override that does not decode.
+pub fn recompute_batch(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code_sla: Option<Duration>,
+    sla: Option<Duration>,
+) -> SqliteResult<Option<u64>> {
+    if !conn.is_autocommit() {
+        return recompute_batch_in(conn, store, workflow_name, code_sla, sla);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let moved = recompute_batch_in(&tx, store, workflow_name, code_sla, sla)?;
+    tx.commit()?;
+    Ok(moved)
+}
+
+/// The body of [`recompute_batch`], inside its write transaction.
+fn recompute_batch_in(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code_sla: Option<Duration>,
+    sla: Option<Duration>,
+) -> SqliteResult<Option<u64>> {
+    let stored = get_row(store.unwrap_or(conn), workflow_name)?;
+    if recompute_sla(stored.as_ref(), code_sla) != sla {
+        return Ok(None);
+    }
+    let moved = conn.prepare_cached(RECOMPUTE_SQL)?.execute(named_params! {
+        ":sla": sla.map(millis),
+        ":workflow_name": workflow_name,
+        ":batch": RECOMPUTE_BATCH,
+    })?;
+    Ok(Some(u64::try_from(moved).unwrap_or(u64::MAX)))
+}
+
+/// Move the SLA of the in-flight runs of one type to `sla`, in batches.
+///
+/// Each batch is one [`recompute_batch`]. The loop ends at a short batch,
+/// or when a newer change replaced `sla`. Call it on the control file and
+/// on each tenant file, as Postgres calls its twin on every shard.
+///
+/// # Errors
+///
+/// As [`recompute_batch`].
+pub fn recompute_in_flight_sla(
+    conn: &Connection,
+    store: Option<&Connection>,
+    workflow_name: &str,
+    code_sla: Option<Duration>,
+    sla: Option<Duration>,
+) -> SqliteResult<Recompute> {
+    let mut moved = 0_u64;
+    loop {
+        let Some(batch) = recompute_batch(conn, store, workflow_name, code_sla, sla)? else {
+            return Ok(Recompute {
+                moved,
+                superseded: true,
+            });
+        };
+        moved += batch;
+        if i64::try_from(batch).unwrap_or(i64::MAX) < RECOMPUTE_BATCH {
+            return Ok(Recompute {
+                moved,
+                superseded: false,
+            });
+        }
+    }
+}
+
+/// One activity row as the table stores it.
+struct StoredActivityRow {
+    activity_name: String,
+    columns: ActivityDefaultColumns,
+    reason: Option<String>,
+    updated_by: String,
+    created_at_us: i64,
+    updated_at_us: i64,
+}
+
+impl StoredActivityRow {
+    /// The columns that [`Self::read`] reads, in order.
+    const ACTIVITY_QUERY: &str = "SELECT activity_name, retry_max_attempts, \
+         retry_initial_interval_ms, retry_max_interval_ms, start_to_close_ms, \
+         heartbeat_timeout_ms, schedule_to_start_ms, schedule_to_close_ms, max_concurrent, \
+         reason, updated_by, created_at_us, updated_at_us \
+         FROM harvest_activity_default_overrides";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            activity_name: row.get(0)?,
+            columns: ActivityDefaultColumns {
+                retry_max_attempts: row.get(1)?,
+                retry_initial_interval_ms: row.get(2)?,
+                retry_max_interval_ms: row.get(3)?,
+                start_to_close_ms: row.get(4)?,
+                heartbeat_timeout_ms: row.get(5)?,
+                schedule_to_start_ms: row.get(6)?,
+                schedule_to_close_ms: row.get(7)?,
+                max_concurrent: row.get(8)?,
+            },
+            reason: row.get(9)?,
+            updated_by: row.get(10)?,
+            created_at_us: row.get(11)?,
+            updated_at_us: row.get(12)?,
+        })
+    }
+
+    /// Decode the row with the shared rules.
+    fn decode(self) -> SqliteResult<ActivityDefaultOverride> {
+        let time = |column: &str, micros: i64| {
+            Timestamp::from_microsecond(micros).map_err(|error| {
+                SqliteError::Corrupt(format!(
+                    "activity default override for '{}' holds an unreadable {column}: {error}",
+                    self.activity_name
+                ))
+            })
+        };
+        let created_at = time("created_at_us", self.created_at_us)?;
+        let updated_at = time("updated_at_us", self.updated_at_us)?;
+        ActivityDefaultRow {
+            activity_name: self.activity_name,
+            columns: self.columns,
+            reason: self.reason,
+            updated_by: self.updated_by,
+            created_at,
+            updated_at,
+        }
+        .decode()
+        .map_err(|error| SqliteError::Corrupt(rule_text(error)))
+    }
+}
+
+/// Load every stored activity override.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when the read fails, for example on a file with
+/// no table. [`SqliteError::Corrupt`] for a row that does not decode.
+pub fn load_activity_rows(conn: &Connection) -> SqliteResult<Vec<ActivityDefaultOverride>> {
+    let rows = conn
+        .prepare_cached(&format!(
+            "{} ORDER BY activity_name",
+            StoredActivityRow::ACTIVITY_QUERY
+        ))?
+        .query_map([], StoredActivityRow::read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(StoredActivityRow::decode).collect()
+}
+
+/// Load the override of one activity, if any.
+///
+/// # Errors
+///
+/// As [`load_activity_rows`].
+pub fn get_activity_row(
+    conn: &Connection,
+    activity_name: &str,
+) -> SqliteResult<Option<ActivityDefaultOverride>> {
+    conn.prepare_cached(&format!(
+        "{} WHERE activity_name = ?1",
+        StoredActivityRow::ACTIVITY_QUERY
+    ))?
+    .query_row([activity_name], StoredActivityRow::read)
+    .optional()?
+    .map(StoredActivityRow::decode)
+    .transpose()
+}
+
+/// Apply one change to the override of its activity.
+///
+/// A merge that sets no field deletes the row. Returns the stored override
+/// after the change. The rules refuse a change before any read, as on
+/// Postgres.
+///
+/// The write joins an open write transaction, or opens a `BEGIN IMMEDIATE`
+/// turn of its own, as [`write`] does. Either turn holds the write lock of
+/// the file from its start. So two changes of one activity never merge over
+/// the same read, as the activity lock does on Postgres.
+///
+/// # Errors
+///
+/// - [`SqliteError::InvalidActivityDefault`] for a value that no schedule
+///   can use, with the Postgres text.
+/// - [`SqliteError::Corrupt`] for a stored row that does not decode.
+/// - [`SqliteError::Sqlite`] when a read or write fails.
+pub fn write_activity(
+    conn: &Connection,
+    change: &ActivityDefaultChange<'_>,
+) -> SqliteResult<Option<ActivityDefaultOverride>> {
+    activity_rules::check_patch(&change.patch)
+        .map_err(|e| SqliteError::InvalidActivityDefault(rule_text(e)))?;
+    if !conn.is_autocommit() {
+        return write_activity_in(conn, change);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let stored = write_activity_in(&tx, change)?;
+    tx.commit()?;
+    Ok(stored)
+}
+
+/// The body of [`write_activity`], inside its write transaction.
+fn write_activity_in(
+    conn: &Connection,
+    change: &ActivityDefaultChange<'_>,
+) -> SqliteResult<Option<ActivityDefaultOverride>> {
+    let stored = get_activity_row(conn, change.activity_name)?.map(|value| value.fields);
+    let planned = activity_rules::plan_change(stored, change)
+        .map_err(|e| SqliteError::InvalidActivityDefault(rule_text(e)))?;
+    let Some(fields) = planned else {
+        conn.prepare_cached(
+            "DELETE FROM harvest_activity_default_overrides WHERE activity_name = ?1",
+        )?
+        .execute([change.activity_name])?;
+        return Ok(None);
+    };
+    let columns = ActivityDefaultColumns::encode(fields);
+    conn.prepare_cached(
+        "INSERT INTO harvest_activity_default_overrides (activity_name, retry_max_attempts, \
+         retry_initial_interval_ms, retry_max_interval_ms, start_to_close_ms, \
+         heartbeat_timeout_ms, schedule_to_start_ms, schedule_to_close_ms, max_concurrent, \
+         reason, updated_by, created_at_us, updated_at_us) \
+         VALUES (:activity_name, :retry_max_attempts, :retry_initial_interval_ms, \
+         :retry_max_interval_ms, :start_to_close_ms, :heartbeat_timeout_ms, \
+         :schedule_to_start_ms, :schedule_to_close_ms, :max_concurrent, :reason, \
+         :updated_by, :now, :now) \
+         ON CONFLICT (activity_name) DO UPDATE SET \
+         retry_max_attempts = excluded.retry_max_attempts, \
+         retry_initial_interval_ms = excluded.retry_initial_interval_ms, \
+         retry_max_interval_ms = excluded.retry_max_interval_ms, \
+         start_to_close_ms = excluded.start_to_close_ms, \
+         heartbeat_timeout_ms = excluded.heartbeat_timeout_ms, \
+         schedule_to_start_ms = excluded.schedule_to_start_ms, \
+         schedule_to_close_ms = excluded.schedule_to_close_ms, \
+         max_concurrent = excluded.max_concurrent, \
+         reason = excluded.reason, updated_by = excluded.updated_by, \
+         updated_at_us = excluded.updated_at_us",
+    )?
+    .execute(named_params! {
+        ":activity_name": change.activity_name,
+        ":retry_max_attempts": columns.retry_max_attempts,
+        ":retry_initial_interval_ms": columns.retry_initial_interval_ms,
+        ":retry_max_interval_ms": columns.retry_max_interval_ms,
+        ":start_to_close_ms": columns.start_to_close_ms,
+        ":heartbeat_timeout_ms": columns.heartbeat_timeout_ms,
+        ":schedule_to_start_ms": columns.schedule_to_start_ms,
+        ":schedule_to_close_ms": columns.schedule_to_close_ms,
+        ":max_concurrent": columns.max_concurrent,
+        ":reason": change.reason,
+        ":updated_by": change.actor,
+        ":now": Timestamp::now().as_microsecond(),
+    })?;
+    get_activity_row(conn, change.activity_name)
+}
+
+/// The update of one batch of [`cap_rewrite_batch`]. `:cap` is the new cap.
+///
+/// A row with no key takes no cap at claim, so the filter skips it. A row
+/// that holds `:cap` already is not counted, so a loop of batches ends.
+///
+/// The partial index `idx_harvest_tasks_live_queue` holds only the live
+/// rows. The task table keeps its finished rows until retention. So the
+/// select names that index, and it never reads a finished row. The batch
+/// takes no row lock, so it needs no order.
+const CAP_REWRITE_SQL: &str = "\
+    UPDATE harvest_tasks SET concurrency_cap = :cap \
+    WHERE task_id IN ( \
+        SELECT task_id FROM harvest_tasks INDEXED BY idx_harvest_tasks_live_queue \
+        WHERE state IN ('PENDING', 'RUNNING') \
+          AND name = :activity_name \
+          AND concurrency_key IS NOT NULL \
+          AND concurrency_cap IS NOT :cap \
+        LIMIT :batch)";
+
+/// Set the cap of one batch of the live task rows of one activity to `cap`.
+///
+/// The batch is one `BEGIN IMMEDIATE` turn on `conn`, or joins the open
+/// transaction of `conn`. Inside it, the batch reads the stored override
+/// from `store`, the control file. `None` means that `conn` is the control
+/// file. When the shared rule [`live_cap`](activity_rules::live_cap) with
+/// `code_cap` no longer gives `cap`, a newer change replaced it. The batch
+/// then changes nothing and returns `None`. Otherwise it returns the count
+/// of rows that changed, at most
+/// [`CAP_REWRITE_BATCH`](activity_rules::CAP_REWRITE_BATCH).
+///
+/// The turn holds the write lock of `conn` from its start, so no claim or
+/// retry runs between the check and the update. On a tenant file, a change
+/// that commits on the control file after the read does not stop the batch.
+/// The pass of that change then waits for the write lock of the tenant
+/// file, so it runs after this batch and its cap wins.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when a read or the update fails, and
+/// [`SqliteError::Corrupt`] for a stored override that does not decode.
+pub fn cap_rewrite_batch(
+    conn: &Connection,
+    store: Option<&Connection>,
+    activity_name: &str,
+    code_cap: u32,
+    cap: u32,
+) -> SqliteResult<Option<u64>> {
+    if !conn.is_autocommit() {
+        return cap_rewrite_batch_in(conn, store, activity_name, code_cap, cap);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let rewritten = cap_rewrite_batch_in(&tx, store, activity_name, code_cap, cap)?;
+    tx.commit()?;
+    Ok(rewritten)
+}
+
+/// The body of [`cap_rewrite_batch`], inside its write transaction.
+fn cap_rewrite_batch_in(
+    conn: &Connection,
+    store: Option<&Connection>,
+    activity_name: &str,
+    code_cap: u32,
+    cap: u32,
+) -> SqliteResult<Option<u64>> {
+    let stored = get_activity_row(store.unwrap_or(conn), activity_name)?;
+    if activity_rules::live_cap(stored.as_ref(), code_cap) != cap {
+        return Ok(None);
+    }
+    let rewritten = conn
+        .prepare_cached(CAP_REWRITE_SQL)?
+        .execute(named_params! {
+            ":cap": cap,
+            ":activity_name": activity_name,
+            ":batch": activity_rules::CAP_REWRITE_BATCH,
+        })?;
+    Ok(Some(u64::try_from(rewritten).unwrap_or(u64::MAX)))
+}
+
+/// Set the stored cap of the live task rows of one activity to `cap`, in
+/// batches, as its Postgres twin does on one shard.
+///
+/// The claim compares the running count of a key to the cap that each row
+/// stores. So the pass sets the cap of each `PENDING` and `RUNNING` row of
+/// the activity. A pending task then waits under `cap`. A retry sets its row
+/// back to `PENDING` with its stored cap, so the pass covers a running row
+/// too. A running task keeps its state and its attempt.
+///
+/// Each batch is one [`cap_rewrite_batch`]. The loop ends at a short batch,
+/// or when a newer change replaced `cap`. One writer holds each row of the
+/// file during a batch, so no row is ever skipped: `unresolved` is always
+/// 0. Call it on the control file and on each tenant file.
+///
+/// # Errors
+///
+/// As [`cap_rewrite_batch`].
+pub fn set_live_activity_caps(
+    conn: &Connection,
+    store: Option<&Connection>,
+    activity_name: &str,
+    code_cap: u32,
+    cap: u32,
+) -> SqliteResult<activity_rules::CapRewrite> {
+    let mut rewritten = 0_u64;
+    loop {
+        let Some(batch) = cap_rewrite_batch(conn, store, activity_name, code_cap, cap)? else {
+            return Ok(activity_rules::CapRewrite {
+                rewritten,
+                unresolved: 0,
+                superseded: true,
+            });
+        };
+        rewritten += batch;
+        if i64::try_from(batch).unwrap_or(i64::MAX) < activity_rules::CAP_REWRITE_BATCH {
+            return Ok(activity_rules::CapRewrite {
+                rewritten,
+                unresolved: 0,
+                superseded: false,
+            });
+        }
+    }
+}

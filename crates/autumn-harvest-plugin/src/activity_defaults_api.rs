@@ -42,6 +42,7 @@ use autumn_harvest::audit::{
     self, OP_ACTIVITY_TYPE_DEFAULTS, STATUS_FAILED, STATUS_SUCCEEDED, TARGET_ACTIVITY_TYPE,
 };
 use autumn_harvest::error::HarvestError;
+use autumn_harvest::info::ActivityInfo;
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::workflow_retry::RetryLimitsPatch;
 use autumn_web::AutumnError;
@@ -57,7 +58,8 @@ use crate::api::{
 use crate::run_defaults_api::{ShardJob, settle_on_every_shard};
 use crate::shard_fanout::UnavailableShard;
 
-const ROUTE: &str = "PATCH /admin/activity-types/{activity_name}/defaults";
+/// The route of a change, as its audit row names it.
+pub const ROUTE: &str = "PATCH /admin/activity-types/{activity_name}/defaults";
 
 /// A duration in whole milliseconds.
 fn millis(value: Duration) -> u64 {
@@ -222,6 +224,22 @@ const fn sets<T: Copy>(value: Option<Option<T>>) -> bool {
 }
 
 impl ActivityDefaultsPatchRequest {
+    /// The change of this request to the override of `activity_name`.
+    #[must_use]
+    pub fn change<'a>(
+        &'a self,
+        activity_name: &'a str,
+        actor: &'a str,
+    ) -> ActivityDefaultChange<'a> {
+        ActivityDefaultChange {
+            activity_name,
+            patch: self.patch(),
+            clear: self.clear_override,
+            actor,
+            reason: self.reason.as_deref(),
+        }
+    }
+
     fn patch(&self) -> ActivityDefaultPatch {
         let ms = |value: Option<Option<u64>>| value.map(|v| v.map(Duration::from_millis));
         ActivityDefaultPatch {
@@ -239,7 +257,8 @@ impl ActivityDefaultsPatchRequest {
     }
 
     /// Whether this request can change the effective cap.
-    const fn touches_cap(&self) -> bool {
+    #[must_use]
+    pub const fn touches_cap(&self) -> bool {
         self.max_concurrent.is_some() || self.clear_override
     }
 
@@ -251,7 +270,8 @@ impl ActivityDefaultsPatchRequest {
     ///
     /// `sharer` names another registered activity with the same concurrency
     /// key, if any.
-    fn refusal(
+    #[must_use]
+    pub fn refusal(
         &self,
         code: &ActivityDefaults,
         local: bool,
@@ -307,6 +327,14 @@ impl ActivityDefaultsPatchRequest {
     }
 }
 
+/// The code values of an activity and whether it is local.
+///
+/// Both backends read the definition with this step.
+#[must_use]
+pub fn code_values_of(info: &ActivityInfo) -> (ActivityDefaults, bool) {
+    (ActivityDefaults::of(info), info.is_local)
+}
+
 /// The code values of an activity and whether it is local, or `None` when
 /// this process does not register it.
 fn code_values(
@@ -317,10 +345,13 @@ fn code_values(
         .registry()
         .activities
         .get(activity_name)
-        .map(|info| (ActivityDefaults::of(info), info.is_local))
+        .map(code_values_of)
 }
 
-fn view(
+/// The view of one activity: its code values, the stored override and the
+/// values that a new schedule takes.
+#[must_use]
+pub fn view(
     activity_name: &str,
     code: &ActivityDefaults,
     local: bool,
@@ -340,7 +371,9 @@ fn view(
     }
 }
 
-fn not_registered(activity_name: &str) -> AutumnError {
+/// The `404` of an activity that this process does not register.
+#[must_use]
+pub fn not_registered(activity_name: &str) -> AutumnError {
     AutumnError::not_found_msg(format!("activity type '{activity_name}' is not registered"))
 }
 
@@ -358,6 +391,50 @@ pub async fn get_activity_defaults(
         .await
         .map_err(map_error)?;
     Ok(Json(view(&activity_name, &code, local, stored, None)))
+}
+
+/// Parse the body of a change of `activity_name`.
+///
+/// The handler unwraps the body, so a bad body gets this route's 400 with an
+/// audit row, not the plain-text 422 of axum. A reserved engine activity is
+/// refused here too, before the registry lookup.
+///
+/// # Errors
+///
+/// The summary of the `400` for a bad or empty body, or for a reserved
+/// activity.
+pub fn parse_request(
+    request: Result<Json<ActivityDefaultsPatchRequest>, axum::extract::rejection::JsonRejection>,
+    activity_name: &str,
+) -> Result<ActivityDefaultsPatchRequest, String> {
+    let request = match request {
+        Ok(Json(request)) if request.is_empty() => Err(String::from(
+            "empty patch: set retry_max_attempts, retry_initial_interval_ms, \
+             retry_max_interval_ms, start_to_close_ms, heartbeat_timeout_ms, \
+             schedule_to_start_ms, schedule_to_close_ms, max_concurrent or clear_override",
+        )),
+        Ok(Json(request)) => Ok(request),
+        Err(rejection) => Err(format!("invalid request body: {}", rejection.body_text())),
+    }?;
+    if autumn_harvest::activity_defaults::is_reserved_activity(activity_name) {
+        return Err(
+            "the activity is a reserved engine activity, so its defaults are refused".to_string(),
+        );
+    }
+    Ok(request)
+}
+
+/// The answer to a write that the store refused or failed.
+///
+/// A rule refusal is a `400`. Each other error keeps its own status.
+#[must_use]
+pub fn write_error(error: HarvestError) -> AutumnError {
+    match error {
+        HarvestError::Config(message) => {
+            AutumnError::bad_request_msg(format!("invalid activity default override: {message}"))
+        }
+        other => map_error(other),
+    }
 }
 
 /// One `activity_type.defaults` audit row. `error_summary` marks a failed
@@ -451,29 +528,13 @@ pub async fn patch_activity_defaults(
     let (actor, source, request_id) = audit_context(&headers, &api_state);
     let ctx = (actor.as_str(), source.as_str(), request_id.as_deref());
 
-    // The handler unwraps the body, so a bad body gets this route's 400 with
-    // an audit row, not the plain-text 422 of axum.
-    let request = match request {
-        Ok(Json(request)) if request.is_empty() => Err(String::from(
-            "empty patch: set retry_max_attempts, retry_initial_interval_ms, \
-             retry_max_interval_ms, start_to_close_ms, heartbeat_timeout_ms, \
-             schedule_to_start_ms, schedule_to_close_ms, max_concurrent or clear_override",
-        )),
-        Ok(Json(request)) => Ok(request),
-        Err(rejection) => Err(format!("invalid request body: {}", rejection.body_text())),
-    };
-    let request = match request {
+    let request = match parse_request(request, &activity_name) {
         Ok(request) => request,
         Err(summary) => {
             audit_refusal(&mut conn, ctx, &activity_name, &summary).await;
             return Err(AutumnError::bad_request_msg(summary));
         }
     };
-    if autumn_harvest::activity_defaults::is_reserved_activity(&activity_name) {
-        let summary = "the activity is a reserved engine activity, so its defaults are refused";
-        audit_refusal(&mut conn, ctx, &activity_name, summary).await;
-        return Err(AutumnError::bad_request_msg(summary));
-    }
     let Some((code, local)) = code_values(&runtime, &activity_name) else {
         audit_refusal(
             &mut conn,
@@ -491,25 +552,14 @@ pub async fn patch_activity_defaults(
         return Err(AutumnError::bad_request_msg(summary));
     }
 
-    let change = ActivityDefaultChange {
-        activity_name: &activity_name,
-        patch: request.patch(),
-        clear: request.clear_override,
-        actor: &actor,
-        reason: request.reason.as_deref(),
-    };
+    let change = request.change(&activity_name, &actor);
     let record = audit_record(ctx, &activity_name, None);
     let stored = match commit_change(&mut conn, &change, &record).await {
         Ok(stored) => stored,
         Err(ChangeFailure::Write(error)) => {
             let summary = error.to_string();
             audit_refusal(&mut conn, ctx, &activity_name, &summary).await;
-            return Err(match error {
-                HarvestError::Config(message) => AutumnError::bad_request_msg(format!(
-                    "invalid activity default override: {message}"
-                )),
-                other => map_error(other),
-            });
+            return Err(write_error(error));
         }
         Err(ChangeFailure::Audit(error)) => return Err(map_error(error)),
     };
@@ -549,7 +599,6 @@ pub async fn patch_activity_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use autumn_harvest::info::ActivityInfo;
 
     fn request(body: serde_json::Value) -> ActivityDefaultsPatchRequest {
         serde_json::from_value(body).expect("body")

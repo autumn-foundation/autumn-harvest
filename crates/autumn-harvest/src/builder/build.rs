@@ -86,6 +86,62 @@ impl HarvestBuilder {
         (ledger.sink().endpoint() == Some(audit)).then_some(audit)
     }
 
+    /// The audit export options of this builder.
+    #[must_use]
+    pub const fn audit_export_config(&self) -> &crate::audit_export::AuditExportBuilderConfig {
+        &self.audit_export_config
+    }
+
+    /// Check the duration fields of each workflow, as [`Self::try_build`]
+    /// does.
+    ///
+    /// A backend that never calls `try_build` calls this instead, so a
+    /// duration past [`super::MAX_WORKFLOW_DURATION`] fails its start too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestBuilderError::UnrepresentableWorkflowDuration`] for
+    /// the first field past the ceiling.
+    pub fn validate_workflow_durations(&self) -> Result<(), HarvestBuilderError> {
+        validate_workflow_duration_fields(&self.workflows)
+    }
+
+    /// Check the `audit_export_*` options, as [`Self::try_build`] does.
+    ///
+    /// A backend that never calls `try_build` calls this instead, so a bad
+    /// sink fails its start too.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`HarvestBuilderError`] that `try_build` returns for the
+    /// same options.
+    pub fn validate_audit_export(&self) -> Result<(), HarvestBuilderError> {
+        if let Err((url, rejection)) = self.audit_export_config.validate_webhook_url() {
+            return Err(HarvestBuilderError::AuditSinkRejected { url, rejection });
+        }
+        if self.audit_export_config.webhook_is_missing_a_secret() {
+            return Err(HarvestBuilderError::AuditSinkSecretMissing);
+        }
+        if let Some(key) = self
+            .audit_export_config
+            .chain_key
+            .iter()
+            .chain(&self.audit_export_config.chain_accept_keys)
+            .find(|key| key.as_bytes().len() < crate::audit_chain::MIN_CHAIN_KEY_BYTES)
+        {
+            return Err(HarvestBuilderError::AuditChainKeyTooShort {
+                len: key.as_bytes().len(),
+                min: crate::audit_chain::MIN_CHAIN_KEY_BYTES,
+            });
+        }
+        if let Some(url) = self.ledger_sink_shares_the_audit_webhook() {
+            return Err(HarvestBuilderError::LedgerSinkSharesAuditWebhook {
+                url: crate::audit_export::redact_webhook_url(url),
+            });
+        }
+        Ok(())
+    }
+
     /// Finalize the builder into a reusable harvest registration set.
     ///
     /// # Panics
@@ -191,29 +247,7 @@ impl HarvestBuilder {
         if let Err((url, rejection)) = self.completion_callback_config.validate_default_targets() {
             return Err(HarvestBuilderError::CallbackTargetRejected { url, rejection });
         }
-        if let Err((url, rejection)) = self.audit_export_config.validate_webhook_url() {
-            return Err(HarvestBuilderError::AuditSinkRejected { url, rejection });
-        }
-        if self.audit_export_config.webhook_is_missing_a_secret() {
-            return Err(HarvestBuilderError::AuditSinkSecretMissing);
-        }
-        if let Some(key) = self
-            .audit_export_config
-            .chain_key
-            .iter()
-            .chain(&self.audit_export_config.chain_accept_keys)
-            .find(|key| key.as_bytes().len() < crate::audit_chain::MIN_CHAIN_KEY_BYTES)
-        {
-            return Err(HarvestBuilderError::AuditChainKeyTooShort {
-                len: key.as_bytes().len(),
-                min: crate::audit_chain::MIN_CHAIN_KEY_BYTES,
-            });
-        }
-        if let Some(url) = self.ledger_sink_shares_the_audit_webhook() {
-            return Err(HarvestBuilderError::LedgerSinkSharesAuditWebhook {
-                url: crate::audit_export::redact_webhook_url(url),
-            });
-        }
+        self.validate_audit_export()?;
 
         warn_if_history_cap_preempts_continue_as_new(self.history_policy);
 

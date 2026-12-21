@@ -222,6 +222,9 @@ pub struct HarvestPlugin {
     /// [`Self::sqlite_tenant_replica`].
     #[cfg(feature = "sqlite")]
     sqlite_tenant_replica: Option<crate::sqlite::TenantReplica>,
+    /// The shard count of slot mode. Set via [`Self::sqlite_slots`].
+    #[cfg(feature = "sqlite")]
+    sqlite_slots: Option<u32>,
 }
 
 impl Default for HarvestPlugin {

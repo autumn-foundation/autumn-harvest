@@ -16,6 +16,8 @@ use autumn_harvest::batch_start::{BatchStartItem, BatchStartItemResult, BatchSta
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::schema::harvest_workflow_executions;
+use autumn_harvest::shard::ShardPlacement;
+use autumn_harvest::shard_rules::{StartPlacementInput, plan_start_shard};
 use autumn_harvest::telemetry::{ATTR_EXECUTION_ID, ATTR_QUEUE, ATTR_SHARD_ID, ATTR_WORKFLOW_ID};
 use autumn_harvest::types::{ExecutionId, Priority, ShardId, WorkflowIdReusePolicy};
 use autumn_harvest_agent::is_reserved_workflow_type;
@@ -327,13 +329,23 @@ pub(super) async fn batch_start_workflows(
         if pre_rejected_idxs.contains(&idx) {
             continue;
         }
-        let workflow_id = item
-            .workflow_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let shard = runtime
-            .router
-            .pick_for_new_workflow(&item.workflow_name, &workflow_id);
+        // The shared start rule chooses the shard and mints an omitted id. A batch item is
+        // unpinned. Its `idempotency_key` dedups the `(name, workflow_id, key)` triple and is not a
+        // route key, so the rule routes the item by `(workflow_name, workflow_id)`.
+        let plan = match plan_start_shard(
+            &runtime.router,
+            &StartPlacementInput {
+                workflow_name: &item.workflow_name,
+                workflow_id: item.workflow_id.as_deref(),
+                idempotency_key: None,
+                placement: &ShardPlacement::Auto,
+            },
+        ) {
+            Ok(plan) => plan,
+            Err(e) => return AutumnError::bad_request_msg(e.client_message()).into_response(),
+        };
+        let shard = plan.shard;
+        let workflow_id = plan.workflow_id;
 
         // Gate check with the actual target shard.
         let item_owner = runtime

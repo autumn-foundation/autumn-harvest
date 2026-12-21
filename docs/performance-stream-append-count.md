@@ -53,7 +53,9 @@ the admitted count is the new chunk count, whatever the stored count is.
 
 `append_stream_chunks_in_tx` reads `min` and `max` of the real offsets in one
 statement. `admitted_count` returns the new chunk count when the span plus the
-new chunks fits the cap. Otherwise it runs the count as before. No migration,
+new chunks fits the cap. Otherwise it runs the count as before. The rule now
+lives in `progress::plan_stream_append`, and `store::stream_chunk_count` runs
+the count. No migration,
 no index and no schema change. The advisory lock, the terminal-run check and the
 marker rule are unchanged.
 

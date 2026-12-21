@@ -8,6 +8,15 @@ use jiff::Timestamp;
 #[cfg(feature = "db")]
 use jiff_diesel::ToDiesel;
 
+/// Audit operation: Rewound a shard's audit-export cursor so already-delivered
+/// audit records are re-exported to the SIEM sink (issue #953).
+///
+/// The redrive is itself a privileged action, so it produces an audit record.
+/// It re-ships records, and an auditor will ask about a cursor an operator can
+/// move. A rewind only moves a cursor BACKWARDS. The route refuses a forward
+/// request rather than recording one.
+pub const OP_AUDIT_EXPORT_REDRIVE: &str = "audit_export.redrive";
+
 /// What an operator asked the cursor to be rewound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewindRequest {
