@@ -11,8 +11,8 @@
 //!   (this also exercises the `TriggerCondition` serde round-trip);
 //! - `gate_stored_condition(None, _)` is always `Pass` (legacy unconditional).
 //! - `plan_trigger_fire` is total on arbitrary stored columns and output.
-//! - For a valid guard, the fire plan agrees with the gate: a pass starts the
-//!   target with the passthrough input, and an unmet guard records a row.
+//! - For a valid guard, the fire plan agrees with the gate. A pass starts
+//!   the target with the passthrough input. An unmet guard records a row.
 
 use autumn_harvest::completion_trigger::{
     CompletionTriggerView, ConditionGate, FirePlan, FireSource, InputMapping,
