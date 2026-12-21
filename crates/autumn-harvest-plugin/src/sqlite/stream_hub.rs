@@ -9,7 +9,7 @@
 //! to [`StreamHub::changed`]. A reader of the execution event stream wakes
 //! on them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use autumn_harvest::activity_progress::{
@@ -52,8 +52,18 @@ struct HubState {
     /// The event wake count of each run, merged as the durable wakes are.
     events: HashMap<ExecutionId, watch::Sender<u64>>,
     /// The signal of each change stream reader, by its subscription id.
-    #[allow(dead_code)]
     changes: HashMap<u64, Arc<WorkflowChangeSignal>>,
+    /// The id of the next change stream reader.
+    next_change: u64,
+}
+
+impl HubState {
+    /// Close the signal of each change stream reader, and forget them.
+    fn close_changes(&mut self) {
+        for (_, signal) in self.changes.drain() {
+            signal.close();
+        }
+    }
 }
 
 /// The wakes that a [`DurableSubscription`] follows.
@@ -163,23 +173,46 @@ impl StreamHub {
     }
 
     /// Follow the changes of every run of the file.
-    #[allow(dead_code)]
+    ///
+    /// A closed hub gives a closed signal, so the stream ends at once.
     pub(crate) fn subscribe_changes(self: &Arc<Self>) -> ChangeSubscription {
+        let signal = Arc::new(WorkflowChangeSignal::default());
+        let mut state = self.lock();
+        let id = state.next_change;
+        state.next_change = id.wrapping_add(1);
+        if state.closed {
+            signal.close();
+        } else {
+            state.changes.insert(id, Arc::clone(&signal));
+        }
+        drop(state);
         ChangeSubscription {
             hub: Arc::downgrade(self),
-            id: 0,
-            signal: Arc::default(),
+            id,
+            signal,
         }
     }
 
-    /// Wake the event readers of each run in `notes`.
+    /// Wake the event readers of each run in `notes`, and count the
+    /// changes for each change stream reader.
     ///
     /// Postgres sends one `NOTIFY` on the events channel for an append and
     /// for a row change. So each note kind wakes the same readers.
+    ///
+    /// Postgres merges the notes of one transaction into one `NOTIFY` for
+    /// each run. The driver drains the notes after each write. So a drain
+    /// counts one notification for each run that it names.
     pub(crate) fn changed(&self, notes: &[ChangeNote]) {
         let mut state = self.lock();
         for note in notes {
             state.wake(note.exec, WakeLane::Events);
+        }
+        if !state.changes.is_empty() {
+            let runs = notes.iter().map(|note| note.exec).collect::<HashSet<_>>();
+            let runs = u64::try_from(runs.len()).unwrap_or(u64::MAX);
+            for signal in state.changes.values() {
+                signal.note_changes(runs);
+            }
         }
         drop(state);
     }
@@ -227,6 +260,14 @@ impl StreamHub {
         state.progress.clear();
         state.durable.clear();
         state.events.clear();
+        state.close_changes();
+    }
+
+    /// Forget the change stream reader `id`.
+    fn forget_changes(&self, id: u64) {
+        let mut state = self.lock();
+        state.changes.remove(&id);
+        drop(state);
     }
 
     /// Remove the live channel of `exec` when no reader follows it.
@@ -366,18 +407,35 @@ pub type EventSubscription = DurableSubscription;
 ///
 /// The hub notes each change on the signal while the subscription lives.
 /// The subscription does not keep the hub. A dropped hub closes the signal.
-#[allow(dead_code)]
 pub struct ChangeSubscription {
     hub: Weak<StreamHub>,
     id: u64,
     signal: Arc<WorkflowChangeSignal>,
 }
 
-#[allow(dead_code)]
 impl ChangeSubscription {
     /// The signal that the producer of the change stream reads.
     pub(crate) fn signal(&self) -> Arc<WorkflowChangeSignal> {
         Arc::clone(&self.signal)
+    }
+}
+
+impl Drop for ChangeSubscription {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.forget_changes(self.id);
+        }
+    }
+}
+
+impl Drop for StreamHub {
+    /// A dropped hub closes each change stream reader, as a dropped hub
+    /// closes the channels of the other readers.
+    fn drop(&mut self) {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close_changes();
     }
 }
 

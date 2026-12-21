@@ -238,7 +238,6 @@ impl HarvestSqlite {
     ///
     /// The Postgres equivalent is `LISTEN` on the events channel of each
     /// shard, as the change stream does.
-    #[allow(dead_code)]
     pub(crate) fn subscribe_changes(&self) -> ChangeSubscription {
         self.inner.hub.subscribe_changes()
     }

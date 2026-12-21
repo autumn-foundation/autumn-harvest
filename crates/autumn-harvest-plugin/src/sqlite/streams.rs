@@ -1,5 +1,6 @@
-//! `GET /workflows/{id}/stream`, `GET /workflows/{id}/stream/durable` and
-//! `GET /executions/{exec_id}/events/stream` on the SQLite backend.
+//! `GET /workflows/{id}/stream`, `GET /workflows/{id}/stream/durable`,
+//! `GET /executions/{exec_id}/events/stream` and
+//! `GET /workflows/changes/stream` on the SQLite backend.
 //!
 //! Each route keeps the Postgres path, frames and status codes, and each
 //! runs a producer loop of [`crate::stream_core`]. The stream hub of the
@@ -7,8 +8,8 @@
 //! no route answers the Postgres `503` for a missing one.
 //!
 //! The two progress routes are not admin-gated, as on Postgres. The event
-//! stream is admin-gated, as on Postgres. The tenant binding layer checks
-//! the tenant of the run before each handler runs.
+//! stream and the change stream are admin-gated, as on Postgres. The tenant
+//! binding layer checks the tenant of the run before each handler runs.
 //!
 //! The hub sees the writes of its own process only. A run that another
 //! process drives sends no live chunk and no durable wake here. The
@@ -46,10 +47,10 @@ use crate::api::{HarvestApiState, is_terminal_state};
 use crate::stream_core::{
     DurableRead, DurableSource, DurableStart, DurableWake, EventRead, EventSource,
     EventStreamStart, EventWake, LeftFence, PROGRESS_STREAM_CHANNEL_CAPACITY, ProgressPoll,
-    ProgressSource, ProgressWake, StreamedEvent, durable_stream_cursor, end_frame,
-    end_reason_of_state, event_stream_cursor, poll_of_state, progress_stream_tick,
-    run_durable_stream, run_event_stream, run_progress_stream, slow_consumer_response,
-    sse_response,
+    ProgressSource, ProgressWake, StreamedEvent, WORKFLOW_CHANGES_CHANNEL_CAPACITY,
+    durable_stream_cursor, end_frame, end_reason_of_state, event_stream_cursor, poll_of_state,
+    progress_stream_tick, run_change_stream, run_durable_stream, run_event_stream,
+    run_progress_stream, slow_consumer_response, sse_response,
 };
 
 /// The route template of the execution event stream, for its audit rows.
@@ -58,7 +59,8 @@ const EVENT_STREAM_ROUTE: &str = "GET /executions/{exec_id}/events/stream";
 /// The shard of every SQLite audit row.
 const SHARD: i32 = 0;
 
-/// The stream routes. Only the execution event stream is admin-gated.
+/// The stream routes. The execution event stream and the change stream are
+/// admin-gated.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
@@ -66,11 +68,13 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route("/workflows/{id}/stream/durable", get(stream_durable))
         .route(
             "/executions/{exec_id}/events/stream",
-            get(stream_events).route_layer(admin),
+            get(stream_events).route_layer(admin.clone()),
         )
-        // The change stream would match `{id}` above. A static route wins,
-        // so this one keeps the `501` of a route with no port yet.
-        .route("/workflows/changes/stream", get(super::api::not_ported))
+        // The change stream would match `{id}` above. A static route wins.
+        .route(
+            "/workflows/changes/stream",
+            get(stream_changes).route_layer(admin),
+        )
 }
 
 #[derive(Deserialize)]
@@ -481,5 +485,46 @@ async fn stream_events(
         run_event_stream(&mut source, start, &mut tx).await;
         audit_event_stream(&state, &headers, exec, OP_EXECUTION_STREAM_CLOSE).await;
     }));
+    sse_response(rx, keepalive)
+}
+
+/// `GET /workflows/changes/stream`: a live signal for list views.
+///
+/// The stream follows the changes of the file of the request. It sends
+/// `event: changed` with the count of notifications since the last frame,
+/// at most once each second, as on Postgres. A frame holds no run id and
+/// no payload.
+///
+/// The handler follows the hub before it answers, as Postgres opens its
+/// `LISTEN` connections first. A closed hub ends the stream with
+/// `event: stream-error`, as a closed Postgres listener does.
+///
+/// In slot mode the route reads the control file, as each route with no
+/// exec id does.
+async fn stream_changes(
+    State(state): State<ApiState>,
+    session: Option<Extension<Session>>,
+) -> Response {
+    let session = crate::api::extension_session(session);
+    if !crate::api::has_harvest_admin_access(&state.flags, session).await {
+        return AutumnError::unauthorized_msg("authentication required").into_response();
+    }
+    // A tenant handle is task-local, so the request task takes it.
+    let handle = match state.handle() {
+        Ok(handle) => handle,
+        Err(error) => return error.into_response(),
+    };
+    let changes = handle.subscribe_changes();
+    let signal = changes.signal();
+    let keepalive = state.flags.sse_keepalive_interval();
+    let (tx, rx) = futures::channel::mpsc::channel::<Result<Event, Infallible>>(
+        WORKFLOW_CHANGES_CHANNEL_CAPACITY,
+    );
+    tokio::spawn(async move {
+        // The producer holds the handle, so a tenant file stays open while
+        // the stream lives. The subscription leaves the hub at the end.
+        let _held = (handle, changes);
+        run_change_stream(signal, keepalive, tx).await;
+    });
     sse_response(rx, keepalive)
 }

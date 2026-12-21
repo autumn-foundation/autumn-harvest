@@ -895,7 +895,16 @@ pub struct WorkflowChangeSignal {
 impl WorkflowChangeSignal {
     /// Count one change and wake the producer.
     pub fn note(&self) {
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.note_changes(1);
+    }
+
+    /// Count `count` changes and wake the producer. A count of zero does
+    /// nothing.
+    pub fn note_changes(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.count.fetch_add(count, Ordering::Relaxed);
         self.notify.notify_one();
     }
 
