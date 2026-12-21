@@ -153,6 +153,9 @@ impl WorkflowContext {
     /// drops. A history from before issue #2259 has no snapshot at this
     /// position, so the call records nothing.
     ///
+    /// `recorded` reads a recorded snapshot in place, under the matcher lock.
+    /// So a replay that decodes the snapshot does not copy it first.
+    ///
     /// A live value past the depth cap or the side-effect cap is not stored.
     /// The call records `omitted(reason)` in its place, so the history stays
     /// loadable. A cancelled scope replays the value it captured.
@@ -161,13 +164,14 @@ impl WorkflowContext {
     ///
     /// A non-determinism error when a cancelled scope captured another record
     /// here.
-    pub(crate) fn record_entity_snapshot(
+    pub(crate) fn record_entity_snapshot<R>(
         &self,
         name: &str,
         live: impl FnOnce() -> HarvestResult<Value>,
         omitted: impl FnOnce(&'static str) -> Value,
-    ) -> HarvestResult<EntitySnapshot> {
-        match self.match_history(|m| m.match_entity_snapshot(name)) {
+        recorded: impl Fn(&Value) -> R,
+    ) -> HarvestResult<EntitySnapshot<R>> {
+        match self.match_history(|m| m.read_entity_snapshot(name, &recorded)) {
             crate::replay::EntitySnapshotMatch::Matched { value } => {
                 Ok(EntitySnapshot::Recorded(value))
             }
@@ -203,7 +207,8 @@ impl WorkflowContext {
                     }
                     // A captured value replays as recorded, as a recorded one does.
                     crate::cancellation_scope::Captured::Value(value) => {
-                        (value.clone(), EntitySnapshot::Recorded(value))
+                        let snapshot = EntitySnapshot::Recorded(recorded(&value));
+                        (value, snapshot)
                     }
                     crate::cancellation_scope::Captured::Drift(drift) => {
                         return Err(self.scope_nd_error(

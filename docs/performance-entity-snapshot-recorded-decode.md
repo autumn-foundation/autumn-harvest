@@ -91,3 +91,55 @@ nodes and its drop go away. The decode from a reference copies each string
 that the state keeps, which the owned decode moved. So the saving is the
 map structure, the strings that the state does not keep, and the free of
 the copy. It is bounded above by the clone, 24.70% of the cart replay.
+
+## Change
+
+`HistoryMatcher::read_entity_snapshot` takes a `read` closure and runs it
+on the recorded value in place, inside the matcher lock. The public
+`match_entity_snapshot` keeps its signature and calls it with
+`Value::clone`. `EntitySnapshotMatch` gains a type parameter that defaults
+to `Value`, so existing callers do not change.
+`WorkflowContext::record_entity_snapshot` takes the same closure.
+`record_snapshot` passes a decode of `EntitySnapshot<S>` from `&Value`.
+An omitted snapshot reads as `None` and keeps the state, as before. A
+snapshot that does not decode still records the same drift error. A
+captured scope value is now moved into its command, not cloned.
+
+## Result
+
+Same harness, same machine, same session. The history files are the ones
+the baseline read.
+
+| Shape | N | Before `Ir` | After `Ir` | Delta |
+|---|---:|---:|---:|---:|
+| cart | 200 | 172,382,236 | 117,819,731 | -31.65% |
+| cart | 800 | 1,175,133,343 | 795,781,462 | -32.28% |
+| counter | 200 | 4,372,133 | 3,921,848 | -10.30% |
+| counter | 800 | 16,443,618 | 14,651,612 | -10.90% |
+
+At cart N=800, `commit_op` fell from 583,584,273 to 221,800,128 `Ir`
+(-62.0%). The saving is larger than the clone. The owned decode also freed
+the map nodes of the copy, and the allocator spent less in
+`malloc_consolidate`.
+
+`dhat`, whole program, N=800:
+
+| Shape | Counter | Before | After | Delta |
+|---|---|---:|---:|---:|
+| cart | total bytes | 463,508,107 | 366,112,951 | -21.01% |
+| cart | total blocks | 3,312,060 | 2,601,949 | -21.44% |
+| counter | total bytes | 9,384,899 | 8,337,191 | -11.16% |
+| counter | total blocks | 45,786 | 39,378 | -14.00% |
+
+Peak heap did not move by more than 0.02%.
+
+## What is left
+
+Inclusive shares of the cart N=800 replay after the change:
+
+- The drop of the context and its history: 31.95%. Inside it, the drop of a
+  `BTreeMap<String, RegisteredCalendar>` costs 32,946,677 `Ir` of
+  `dying_next` self cost, 4.14% of the replay. That map is not measured
+  here yet.
+- `loaded_history_bytes`: 25.66% (idea 3, count the loaded bytes at load).
+- `commit_op`: 27.87%, now mostly the borrowed decode of the snapshot.
