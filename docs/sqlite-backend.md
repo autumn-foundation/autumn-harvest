@@ -2566,8 +2566,8 @@ This backend assumes **one writer process** against **one** SQLite file:
   task, and flips it to `RUNNING`. Under the single-writer assumption this is
   exactly-once by construction — no two claimers race.
 - **Polling replaces `LISTEN`/`NOTIFY`** (see [§7](#7-the-drive-model)).
-  The progress streams and the execution event stream of the plugin use an
-  in-process hub instead. It reaches the readers of the writer process only
+  The progress streams, the execution event stream and the change stream
+  of the plugin use an in-process hub instead. It reaches the readers of the writer process only
   (see [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams)).
 - **Restart = drop the runtime + reopen the file** (see
   [§10](#10-durability-and-crash-recovery)).
@@ -2920,7 +2920,8 @@ See [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams).
 
 Postgres also sends a `NOTIFY` on the events channel for each appended
 event, each triage change and each search attribute upsert. The execution
-event stream wakes on it. Here the runtime records a change note instead.
+event stream and the change stream wake on it. Here the runtime records a
+change note instead.
 Turn it on with `SqliteRuntime::record_change_notes(true)`, and take the
 notes with `take_change_notes`.
 
@@ -2936,7 +2937,8 @@ notes with `take_change_notes`.
 
 The plugin driver turns it on, and gives the notes to its stream hub after
 each command, each pass and each retention step. See
-[`sqlite-plugin.md`](sqlite-plugin.md#execution-event-stream).
+[`sqlite-plugin.md`](sqlite-plugin.md#execution-event-stream) and
+[`sqlite-plugin.md`](sqlite-plugin.md#workflow-change-stream).
 
 `RecordLog` goes to `harvest_workflow_logs` when a log policy is set (issue
 #2468). Set it with `set_workflow_log_policy(Some(WorkflowLogPolicy::new()))`.

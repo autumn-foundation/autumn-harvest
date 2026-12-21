@@ -337,6 +337,10 @@ Each open stream holds one `LISTEN` connection for each shard. The stream
 waits at most 5 s for each shard connection. The
 [proxy notes](#reverse-proxy-and-cdn-notes) above apply.
 
+The SQLite backend serves the same route with the same frames. An
+in-process hub stands in for `LISTEN`, so that backend never answers
+`503`. See [`sqlite-plugin.md`](sqlite-plugin.md#workflow-change-stream).
+
 ---
 
 ## Addressing workflows by business id (`/workflows/by-id/...`)

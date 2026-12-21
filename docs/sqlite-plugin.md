@@ -1007,8 +1007,7 @@ links the epic. These are the routes of these groups:
 - the queue, worker, build routing and task eligibility routes, and
   `PATCH /tasks/{id}` (#2948);
 - `GET /admin/status` and `GET /admin/shards/health` (#2949);
-- the completion triggers and deliveries, the diagnosis and the change
-  stream (#2941).
+- the completion triggers and deliveries, and the diagnosis (#2941).
 
 The test `route_parity` in the SQLite plugin suite holds this list. It fails
 when a listed route is served, or when a route answers `501` and is not
@@ -1068,6 +1067,33 @@ the Postgres status codes. Both backends run `run_event_stream` of
 - In slot mode, an exec id routes the stream to the file of its slot.
 - The shard cutover tests of `authz_integration.rs` have no SQLite twin
   yet. They wait for the shard moves of #2949.
+
+### Workflow change stream
+
+`GET /workflows/changes/stream` sends the Postgres frames with the Postgres
+status codes. Both backends run `run_change_stream` of `stream_core`. See
+[`management-api.md`](management-api.md#workflow-change-stream).
+
+- The route is admin-gated, as on Postgres. It writes no audit row, as on
+  Postgres.
+- The stream hub of the file stands in for the `LISTEN` connections. So
+  the route needs no notification URL, and never answers the Postgres
+  `503`.
+- The hub counts the change notes of the runtime, as the execution event
+  stream reads them. One drain counts one notification for each run that
+  it names. Postgres sends one `NOTIFY` for each run that a transaction
+  changed.
+- A frame comes at most once each second. The changes during that gap
+  join into the next frame.
+- A stopped driver closes the hub. Each open stream then ends with
+  `{"error":"listener_closed","retry":true}`, as on Postgres.
+- A tenant stream follows the file of its tenant, and holds the lease of
+  the tenant while it lives.
+- In slot mode, the route reads the control file, as each route with no
+  exec id does. A change on a slot file sends no frame there until the
+  slot fan-out of #2949.
+- The hub reaches the readers of its own process only. See
+  [How it runs](#how-it-runs).
 
 ### Admin reads
 
@@ -1792,7 +1818,7 @@ ones.
 - **MCP tools.** `start_`, `{wf}_status`, `signal_`, `{wf}_update_` and
   `{wf}_watch` call the SQLite management handlers. `status` and `watch`
   follow the retry and continue-as-new chain. `watch` polls the file every
-  100 ms, because SQLite has no `LISTEN`. It sends a progress frame on each
+  100 ms. It does not read the stream hub of the change stream. It sends a progress frame on each
   change of state. This backend stores no `current_details`, so a frame
   names the state, and `status` reads `current_details: null`.
   The plugin needs its `mcp` feature and `.mcp_tools()`. Without them, the

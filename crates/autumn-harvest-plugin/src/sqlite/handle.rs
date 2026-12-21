@@ -27,7 +27,9 @@ use super::driver::{
     Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
     RoutedUpdate, SignalWithStartParams, Started, StopAck, UpdateWithStartParams,
 };
-use super::stream_hub::{DurableSubscription, EventSubscription, ProgressSubscription, StreamHub};
+use super::stream_hub::{
+    ChangeSubscription, DurableSubscription, EventSubscription, ProgressSubscription, StreamHub,
+};
 
 /// Why a [`HarvestSqlite`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -230,6 +232,14 @@ impl HarvestSqlite {
     #[must_use]
     pub fn subscribe_events(&self, exec: ExecutionId) -> EventSubscription {
         self.inner.hub.subscribe_events(exec)
+    }
+
+    /// Follow the changes of every run of this file in this process.
+    ///
+    /// The Postgres equivalent is `LISTEN` on the events channel of each
+    /// shard, as the change stream does.
+    pub(crate) fn subscribe_changes(&self) -> ChangeSubscription {
+        self.inner.hub.subscribe_changes()
     }
 
     /// A copy that keeps its tenant database open while it lives.
