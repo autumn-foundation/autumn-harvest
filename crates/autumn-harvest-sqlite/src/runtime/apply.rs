@@ -4,7 +4,9 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
-use crate::{composition, external_task, mutex, session, store, update, worker, workflow_log};
+use crate::{
+    composition, external_task, mutex, session, store, stream_chunks, update, worker, workflow_log,
+};
 
 use super::SqliteRuntime;
 use super::commands::{
@@ -182,9 +184,9 @@ impl SqliteRuntime {
                 | WorkflowCommand::WaitForSignal { .. }
                 | WorkflowCommand::SetCurrentDetails { .. }
                 | WorkflowCommand::PublishProgress { .. }
-                // Durable streams (issue #1974) need the Postgres-only
-                // `harvest_stream_chunks` table. A benign NO-OP here, as for
-                // `PublishProgress`.
+                // A durable stream chunk (issue #1974) goes to
+                // `harvest_stream_chunks` after this loop, in the same
+                // transaction. It appends no event, so it cannot affect replay.
                 | WorkflowCommand::PublishDurableProgress { .. }
                 // `RecordLog` (issue #790) goes to `harvest_workflow_logs`
                 // after this loop, in the same transaction (issue #2468). It
@@ -318,6 +320,10 @@ impl SqliteRuntime {
         {
             produced = true;
         }
+        // The durable chunks of this cycle share its transaction. A failed
+        // write fails the cycle, as on Postgres. A rolled-back cycle stores
+        // none, and its re-drive offers the same offsets again.
+        stream_chunks::append_commands(&tx, exec, commands)?;
         // The lines of this cycle share its transaction. A rolled-back cycle
         // stores none, and its re-drive offers the same seqs again.
         workflow_log::append_commands(&tx, exec, commands, log_policy);

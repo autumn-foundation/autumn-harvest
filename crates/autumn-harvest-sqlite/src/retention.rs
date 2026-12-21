@@ -34,7 +34,7 @@ pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 14] = [
+const RUN_TABLES: [&str; 15] = [
     "harvest_events",
     // The dead letters of a run go with it, as the Postgres purge deletes
     // them.
@@ -51,6 +51,9 @@ const RUN_TABLES: [&str; 14] = [
     // (issue #3075). Each ledger row stays: the keyed chain covers it.
     "harvest_write_ledger_keys",
     "harvest_workflow_logs",
+    // The durable stream chunks of a run go with it, as the Postgres foreign
+    // key removes them.
+    "harvest_stream_chunks",
     "harvest_external_tasks",
     "harvest_sessions",
     // The blob references of a run go with it, as the Postgres foreign key

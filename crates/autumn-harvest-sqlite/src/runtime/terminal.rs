@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
-use crate::{composition, queue, session, store, update, worker, workflow_log};
+use crate::{composition, queue, session, store, stream_chunks, update, worker, workflow_log};
 
 use super::commands::apply_timer_command;
 use super::outcome::UPDATE_TIMEOUT;
@@ -230,7 +230,7 @@ pub(super) fn persist_terminal_pending_commands<'c>(
             | WorkflowCommand::WaitForActivity { .. }
             | WorkflowCommand::SetCurrentDetails { .. }
             | WorkflowCommand::PublishProgress { .. }
-            // Durable streams (issue #1974): Postgres-only, a NO-OP here.
+            // Durable stream chunks (issue #1974) go in after this loop.
             | WorkflowCommand::PublishDurableProgress { .. }
             // Durable workflow logs (issue #790). The lines go in after this
             // loop (issue #2468).
@@ -268,6 +268,10 @@ pub(super) fn persist_terminal_pending_commands<'c>(
             }
         }
     }
+    // The terminal cycle's chunks share the terminal transaction. Each caller
+    // writes the outcome after this drain, so the run is still open and the
+    // store keeps them. A failed write fails the cycle, as on Postgres.
+    stream_chunks::append_commands(conn, exec, pending.iter().copied())?;
     // The terminal cycle's lines share the terminal transaction (issue #2468).
     workflow_log::append_commands(conn, exec, pending, drain.log_policy);
     Ok(())

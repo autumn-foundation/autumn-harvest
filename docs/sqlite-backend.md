@@ -2096,6 +2096,7 @@ Limits:
 | `timed_history` | the history with the append time of each event |
 | `pending_work` | the open tasks, the unfired timers and the undelivered signals |
 | `workflow_logs`, `count_workflow_logs`, `workflow_log_truncated` | the durable log lines |
+| `stream_chunks_after` | one page of the durable stream chunks |
 | `replay_input` | the rows of a replay, with a context that matches the drive |
 
 These reads expect the current schema. Open the file with a runtime first,
@@ -2863,7 +2864,28 @@ Six commands append no event: `SetCurrentDetails`
 (`ctx.set_current_details`), `PublishProgress`, `PublishDurableProgress`,
 `RecordLog`, a re-park `WaitForActivity` and `WaitForSignal`. Postgres
 appends no event for them either. `WaitForSignal` only names the wait. This
-backend does not keep the current details or the durable progress chunks.
+backend does not keep the current details.
+
+`PublishDurableProgress` goes to `harvest_stream_chunks`, as on Postgres
+(issue #1974). The core `progress` module holds the append rules of both
+backends:
+
+- `stream_offset` is the call ordinal of a chunk. A cycle that runs again
+  offers the same offsets, and the first stored copy stays.
+- Only an offset above the highest stored offset is new. A hole below it
+  stays empty, so a reader never misses a chunk behind its cursor.
+- A run keeps at most `DURABLE_STREAM_MAX_CHUNKS` chunks. One marker row at
+  `i64::MAX` records the loss, and later chunks drop.
+- The chunks share the cycle transaction. A failed write fails the cycle,
+  so a committed cycle holds each of its chunks.
+- A terminal or erased run takes no chunk. The terminal cycle writes its
+  chunks before its outcome, so it keeps them.
+- A purge removes the chunks with the run. An erasure deletes them and
+  reports `stream_chunks_deleted`. A fork, a reset and a rerun do not copy
+  them. They are plain JSON: the payload codecs do not encode them.
+
+Read them with `SqliteRuntime::stream_chunks_after` or
+`SqliteReader::stream_chunks_after`.
 
 `RecordLog` goes to `harvest_workflow_logs` when a log policy is set (issue
 #2468). Set it with `set_workflow_log_policy(Some(WorkflowLogPolicy::new()))`.

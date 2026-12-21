@@ -1016,6 +1016,20 @@ CREATE TABLE IF NOT EXISTS harvest_workflow_logs (
     PRIMARY KEY (exec_id, seq)
 );
 
+-- The durable workflow output stream chunks, as on Postgres (issue #1974).
+-- `stream_offset` is the call ordinal of a chunk. It orders the chunks, it is
+-- the resume cursor, and it is the dedup key of a re-driven cycle.
+-- `stream_offset = i64::MAX` is the truncation marker. A chunk is not an
+-- event, so replay never reads it. The table is new, so `CREATE TABLE IF NOT
+-- EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_stream_chunks (
+    exec_id       TEXT    NOT NULL,
+    stream_offset INTEGER NOT NULL,
+    chunk_json    TEXT    NOT NULL,
+    created_at    INTEGER NOT NULL,        -- epoch microseconds
+    PRIMARY KEY (exec_id, stream_offset)
+);
+
 -- The pending debounced starts. One row per (workflow_name, debounce_key).
 -- A new admission moves the fire time and keeps the last input. The fire
 -- starts the run and deletes the row in one transaction. Times are epoch

@@ -90,6 +90,7 @@ fn scrub_node(
     stored::scrub_external_inputs(conn, exec)?;
     let dead_letters_scrubbed = stored::scrub_dead_letters(conn, exec)?;
     let logs_deleted = stored::delete_logs(conn, exec)?;
+    let stream_chunks_deleted = crate::stream_chunks::delete(conn, exec)?;
     let ledger_rows_deleted = stored::delete_ledger(conn, exec)?;
     // Destroy the write ledger digest key of the run, and leave a marker. No
     // ledger row changes, so the keyed chain still verifies.
@@ -107,8 +108,7 @@ fn scrub_node(
         summary_scrubbed,
         signals_scrubbed,
         logs_deleted,
-        // This backend keeps no durable stream chunk.
-        stream_chunks_deleted: 0,
+        stream_chunks_deleted,
         ledger_rows_deleted,
         entity_states_scrubbed,
         // This backend keeps no completion delivery.
@@ -149,8 +149,8 @@ fn summary_only_node(
         execution_row_scrubbed: false,
         summary_scrubbed,
         signals_scrubbed: 0,
-        // The purge removed the log lines, the ledger rows, the dead letters
-        // and the entity state of the run.
+        // The purge removed the log lines, the stream chunks, the ledger
+        // rows, the dead letters and the entity state of the run.
         logs_deleted: 0,
         stream_chunks_deleted: 0,
         ledger_rows_deleted: 0,
