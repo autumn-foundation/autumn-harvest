@@ -198,10 +198,7 @@ pub async fn reset_workflow_execution(
                 &override_rows,
             )
             .await?;
-            if fork_mode.is_some() {
-                reject_capped_fork_reset(conn, registry, &source.workflow_name, new_exec_id)
-                    .await?;
-            }
+            reject_capped_reset(conn, registry, &source.workflow_name, new_exec_id).await?;
 
             let source_tasks_cancelled = queue::cancel_open_tasks_for_execution(
                 conn,
@@ -339,17 +336,22 @@ fn validate_source_execution(
     Ok(())
 }
 
-/// Refuse a reset of a fork whose stored history reaches a worker cap.
+/// Refuse a reset whose stored history reaches a worker cap.
 ///
-/// The reset copies the overrides of the fork again, after its own markers.
-/// So the new history can reach a cap that the fork stayed under. The check
-/// runs before commit, so a refusal rolls back the seal of the source.
-async fn reject_capped_fork_reset(
+/// Each reset adds a `WorkflowResetFork` marker. A reset of a fork also copies
+/// the overrides of the fork again, after its own markers. So the new history
+/// can reach a cap that the source stayed under. The check runs before commit,
+/// so a refusal rolls back the seal of the source. Without a registry the caps
+/// are unknown, so the check sends no query.
+async fn reject_capped_reset(
     conn: &mut AsyncPgConnection,
     registry: Option<&HandlerRegistry>,
     workflow_name: &str,
     new_exec_id: ExecutionId,
 ) -> Result<(), WorkflowResetError> {
+    if registry.is_none() {
+        return Ok(());
+    }
     match crate::fork::check_stored_history(conn, registry, workflow_name, new_exec_id, None).await
     {
         Ok(()) => Ok(()),

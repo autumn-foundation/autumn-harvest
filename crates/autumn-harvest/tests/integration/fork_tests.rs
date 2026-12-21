@@ -2314,6 +2314,52 @@ async fn a_reset_of_a_fork_that_reaches_a_history_cap_is_refused() {
     );
 }
 
+/// A plain reset adds its marker after the copied prefix. So a reset history
+/// can reach a worker cap that the source stayed under. The reset is then
+/// refused before commit, and the source is not sealed. One more event of
+/// room admits the same reset.
+#[tokio::test]
+async fn a_reset_that_reaches_a_history_cap_is_refused() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let queue = unique("plain-reset-cap");
+    let mut conn = connect(&url).await;
+    let source = seed_run(&mut conn, &queue, &json!({ "tag": queue, "amount": 1 })).await;
+    let capped = |cap: u64| {
+        HandlerRegistry::new(
+            vec![fork_pay_wf_info()],
+            activities![fork_charge, fork_receipt],
+        )
+        .with_history_policy(
+            autumn_harvest::WorkflowHistoryPolicy::default().with_event_hard_cap(cap),
+        )
+    };
+
+    let result =
+        reset_workflow_execution(&mut conn, source, reset_request(), Some(&capped(2))).await;
+    assert!(
+        matches!(
+            result,
+            Err(WorkflowResetError::HistoryCapReached {
+                measure: "events",
+                observed: 2,
+                cap: 2,
+            })
+        ),
+        "a reset that reaches the cap is refused: {result:?}"
+    );
+    assert_eq!(
+        snapshot(&url, source).await.0.state,
+        "RUNNING",
+        "the refused reset leaves the source running"
+    );
+
+    let reset = reset_workflow_execution(&mut conn, source, reset_request(), Some(&capped(3)))
+        .await
+        .expect("one event under the cap is admitted");
+    assert_eq!(snapshot(&url, reset.new_exec_id).await.1.len(), 2);
+    assert_eq!(snapshot(&url, source).await.0.state, "TERMINATED");
+}
+
 /// A fork whose history reaches a worker history cap could never run. Its
 /// first workflow task would dead-letter it. So the fork is refused, and no
 /// row is written.

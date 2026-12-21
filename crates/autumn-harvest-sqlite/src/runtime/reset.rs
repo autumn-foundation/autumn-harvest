@@ -259,16 +259,19 @@ impl SqliteRuntime {
         )?;
         if fork {
             append_fork_tail(&tx, exec, new_exec, &request, &rows, &events)?;
-            let mark = store::stored_mark(&tx, new_exec)?;
-            let count = u64::try_from(mark.next_seq).unwrap_or(u64::MAX);
-            if let Some(refusal) = cap_refusal(
-                self.history_policy,
-                count,
-                mark.bytes,
-                &source.workflow_name,
-            ) {
-                return Err(SqliteError::Reset(refusal));
-            }
+        }
+        // Each reset adds a marker, and a reset of a fork copies its overrides
+        // again. So the new run can reach a cap that the source stayed under.
+        // The refusal drops the transaction, so the source stays unsealed.
+        let mark = store::stored_mark(&tx, new_exec)?;
+        let count = u64::try_from(mark.next_seq).unwrap_or(u64::MAX);
+        if let Some(refusal) = cap_refusal(
+            self.history_policy,
+            count,
+            mark.bytes,
+            &source.workflow_name,
+        ) {
+            return Err(SqliteError::Reset(refusal));
         }
 
         let tasks = stored::cancel_open_tasks(&tx, exec)?;
