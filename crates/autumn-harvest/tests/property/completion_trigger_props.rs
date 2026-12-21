@@ -10,8 +10,16 @@
 //!   v)` agrees with `evaluate`: `Pass` iff `evaluate` is `true`, else `Unmet`
 //!   (this also exercises the `TriggerCondition` serde round-trip);
 //! - `gate_stored_condition(None, _)` is always `Pass` (legacy unconditional).
+//! - `plan_trigger_fire` is total on arbitrary stored columns and output.
+//! - For a valid guard, the fire plan agrees with the gate: a pass starts the
+//!   target with the passthrough input, and an unmet guard records a row.
 
-use autumn_harvest::completion_trigger::{ConditionGate, TriggerCondition, gate_stored_condition};
+use autumn_harvest::completion_trigger::{
+    CompletionTriggerView, ConditionGate, FirePlan, FireSource, InputMapping,
+    OUTCOME_CONDITION_UNMET, TerminalState, TriggerCondition, gate_stored_condition,
+    plan_trigger_fire,
+};
+use autumn_harvest::types::ExecutionId;
 use proptest::prelude::*;
 use serde_json::Value;
 
@@ -112,5 +120,97 @@ proptest! {
     #[test]
     fn gate_none_is_always_pass(value in json_value()) {
         prop_assert_eq!(gate_stored_condition(None, &value), ConditionGate::Pass);
+    }
+}
+
+/// A stored trigger with the given JSON columns.
+fn view(states: Value, mapping: Value, condition: Option<Value>) -> CompletionTriggerView {
+    CompletionTriggerView {
+        id: uuid::Uuid::from_u128(1),
+        source_workflow_name: "source".to_string(),
+        terminal_states: states,
+        target_workflow_name: "target".to_string(),
+        input_mapping: mapping,
+        queue_name: None,
+        is_static: false,
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+        updated_at: jiff::Timestamp::UNIX_EPOCH,
+        condition,
+    }
+}
+
+/// Each terminal state.
+fn terminal_state() -> impl Strategy<Value = TerminalState> {
+    prop_oneof![
+        Just(TerminalState::Completed),
+        Just(TerminalState::Failed),
+        Just(TerminalState::Cancelled),
+        Just(TerminalState::TimedOut),
+        Just(TerminalState::Terminated),
+    ]
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// The fire plan never panics on arbitrary stored columns and output.
+    #[test]
+    fn plan_trigger_fire_is_total(
+        states in json_value(),
+        mapping in json_value(),
+        stored in proptest::option::of(json_value()),
+        output in proptest::option::of(json_value()),
+        state in terminal_state(),
+        schema in proptest::option::of(json_value()),
+    ) {
+        let source = FireSource {
+            exec_id: ExecutionId::new(),
+            workflow_id: "w",
+            workflow_name: "source",
+            error: None,
+        };
+        let _ = plan_trigger_fire(
+            &view(states, mapping, stored),
+            state,
+            output.as_ref(),
+            &source,
+            || schema,
+        );
+    }
+
+    /// For a valid guard, the fire plan follows the gate.
+    #[test]
+    fn plan_trigger_fire_agrees_with_the_gate(cond in condition(), output in json_value()) {
+        prop_assume!(cond.validate().is_ok());
+        let stored = serde_json::to_value(&cond).unwrap();
+        let gate = gate_stored_condition(Some(&stored), &output);
+        let source = FireSource {
+            exec_id: ExecutionId::new(),
+            workflow_id: "w",
+            workflow_name: "source",
+            error: None,
+        };
+        let plan = plan_trigger_fire(
+            &view(
+                serde_json::json!(["Completed"]),
+                serde_json::to_value(InputMapping::Passthrough).unwrap(),
+                Some(stored),
+            ),
+            TerminalState::Completed,
+            Some(&output),
+            &source,
+            || None,
+        );
+        match gate {
+            ConditionGate::Pass => match plan {
+                FirePlan::Start { input, .. } => prop_assert_eq!(input, output),
+                other => prop_assert!(false, "a passed guard starts the target: {:?}", other),
+            },
+            ConditionGate::Unmet => prop_assert_eq!(
+                plan,
+                FirePlan::Record { outcome: OUTCOME_CONDITION_UNMET }
+            ),
+            ConditionGate::Invalid => prop_assert!(false, "a valid guard is never invalid"),
+        }
     }
 }

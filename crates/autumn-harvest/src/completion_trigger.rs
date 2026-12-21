@@ -458,10 +458,8 @@ pub fn project_json_path(value: &Value, path: &str) -> Value {
 /// and the cancel reason on `CANCELLED`, when one was recorded. The caller
 /// forwards `execution.error`, which is `None` on `COMPLETED`.
 /// `terminal_state` is the state's canonical string (e.g. `"FAILED"`).
-// The sole non-test caller (`evaluate_triggers_for_execution`) is `db`-gated,
-// so this is unused in a `--no-default-features` lib build.
-#[cfg_attr(not(feature = "db"), allow(dead_code))]
-pub(crate) fn build_outcome_envelope(
+#[must_use]
+pub fn build_outcome_envelope(
     exec_id: crate::types::ExecutionId,
     state: TerminalState,
     workflow_id: &str,
@@ -495,6 +493,637 @@ fn project_json_path_opt<'a>(value: &'a Value, path: &str) -> Option<&'a Value> 
         current = current.get(part)?;
     }
     Some(current)
+}
+
+/// The `outcome` of a fires row whose output guard evaluated `false`.
+pub const OUTCOME_CONDITION_UNMET: &str = "condition_unmet";
+
+/// The `outcome` of a fires row whose start an admission gate blocked.
+pub const OUTCOME_ADMISSION_BLOCKED: &str = "admission_blocked";
+
+/// The `outcome` of a fires row whose target input is over the size cap.
+pub const OUTCOME_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+
+/// Decode the raw `condition` JSON of a trigger request, then validate it.
+///
+/// `Ok(None)` means no guard. The error text names the reason: an unknown
+/// operator, a tree over a cap, or a malformed path.
+///
+/// # Errors
+///
+/// Returns the reason when the JSON does not decode or the tree is invalid.
+pub fn decode_trigger_condition(raw: Option<Value>) -> Result<Option<TriggerCondition>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let condition: TriggerCondition = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    condition.validate()?;
+    Ok(Some(condition))
+}
+
+/// The body of a request that creates or replaces a completion trigger.
+///
+/// Each backend decodes it with [`CompletionTriggerRequest::decode`], so
+/// both apply the same defaults and the same checks.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CompletionTriggerRequest {
+    /// The id to create or replace. `None` mints a new id.
+    pub id: Option<Uuid>,
+    /// The workflow type whose terminal state fires the trigger.
+    pub source_workflow_name: String,
+    /// The terminal states that fire the trigger. `None` means `[Completed]`.
+    pub terminal_states: Option<Vec<TerminalState>>,
+    /// The workflow type that the trigger starts.
+    pub target_workflow_name: String,
+    /// The input of the target run. `None` means `Passthrough`.
+    pub input_mapping: Option<InputMapping>,
+    /// The queue of the target run. `None` resolves it at fire time.
+    pub queue_name: Option<String>,
+    /// The output guard as raw JSON. The decode checks it.
+    #[serde(default)]
+    pub condition: Option<Value>,
+}
+
+/// A refusal of a [`CompletionTriggerRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TriggerRequestError {
+    /// The target type is reserved, so no generic route may start it.
+    #[error("workflow type '{0}' is reserved")]
+    ReservedTarget(String),
+    /// No workflow of the source type is registered.
+    #[error("source workflow '{0}' is not registered")]
+    SourceNotRegistered(String),
+    /// No workflow of the target type is registered.
+    #[error("target workflow '{0}' is not registered")]
+    TargetNotRegistered(String),
+    /// The output guard does not decode, or it breaks a bound.
+    #[error("invalid trigger condition: {0}")]
+    InvalidCondition(String),
+}
+
+/// A [`CompletionTriggerRequest`] after its defaults and checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerRegistration {
+    /// The trigger id.
+    pub id: Uuid,
+    /// The source workflow type.
+    pub source_workflow_name: String,
+    /// The terminal states that fire the trigger.
+    pub terminal_states: Vec<TerminalState>,
+    /// The target workflow type.
+    pub target_workflow_name: String,
+    /// The input of the target run.
+    pub input_mapping: InputMapping,
+    /// The queue of the target run.
+    pub queue_name: Option<String>,
+    /// The output guard. `None` means that the trigger always fires.
+    pub condition: Option<TriggerCondition>,
+}
+
+/// The stored JSON columns of a [`TriggerRegistration`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerColumns {
+    /// The `terminal_states` column.
+    pub terminal_states: Value,
+    /// The `input_mapping` column.
+    pub input_mapping: Value,
+    /// The `condition` column.
+    pub condition: Option<Value>,
+}
+
+impl CompletionTriggerRequest {
+    /// Apply the defaults and the checks of a trigger request.
+    ///
+    /// The checks run in a fixed order, so each backend refuses one request
+    /// with the same reason:
+    ///
+    /// 1. `reserved` refuses a target type.
+    /// 2. `registered` must hold for the source type, then the target type.
+    /// 3. The output guard must decode and keep its bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first check that fails.
+    pub fn decode(
+        self,
+        reserved: impl Fn(&str) -> bool,
+        registered: impl Fn(&str) -> bool,
+    ) -> Result<TriggerRegistration, TriggerRequestError> {
+        let _ = (self, reserved, registered);
+        Err(TriggerRequestError::InvalidCondition(
+            "not built".to_string(),
+        ))
+    }
+}
+
+impl TriggerRegistration {
+    /// The stored JSON columns of this registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns the column and the reason when a value does not serialize.
+    pub fn columns(&self) -> Result<TriggerColumns, (&'static str, serde_json::Error)> {
+        Ok(TriggerColumns {
+            terminal_states: serde_json::to_value(&self.terminal_states)
+                .map_err(|e| ("terminal states", e))?,
+            input_mapping: serde_json::to_value(&self.input_mapping)
+                .map_err(|e| ("input mapping", e))?,
+            condition: self
+                .condition
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| ("trigger condition", e))?,
+        })
+    }
+}
+
+/// A stored completion trigger, with the JSON shape of the Postgres row.
+///
+/// The JSON columns stay raw. A row that a newer binary wrote then still
+/// lists, and the fire plan decides what to do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionTriggerView {
+    /// The trigger id.
+    pub id: Uuid,
+    /// The source workflow type.
+    pub source_workflow_name: String,
+    /// The terminal states, as a JSON array of state names.
+    pub terminal_states: Value,
+    /// The target workflow type.
+    pub target_workflow_name: String,
+    /// The input mapping as JSON.
+    pub input_mapping: Value,
+    /// The queue of the target run.
+    pub queue_name: Option<String>,
+    /// True when the builder declared the trigger.
+    pub is_static: bool,
+    /// The time of the first write.
+    pub created_at: jiff::Timestamp,
+    /// The time of the last write.
+    pub updated_at: jiff::Timestamp,
+    /// The output guard as JSON. `None` means that the trigger always fires.
+    pub condition: Option<Value>,
+}
+
+#[cfg(feature = "db")]
+impl From<crate::models::CompletionTriggerDb> for CompletionTriggerView {
+    fn from(row: crate::models::CompletionTriggerDb) -> Self {
+        Self {
+            id: row.id,
+            source_workflow_name: row.source_workflow_name,
+            terminal_states: row.terminal_states,
+            target_workflow_name: row.target_workflow_name,
+            input_mapping: row.input_mapping,
+            queue_name: row.queue_name,
+            is_static: row.is_static,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            condition: row.condition,
+        }
+    }
+}
+
+/// The facts of a source run that [`plan_trigger_fire`] reads.
+#[derive(Debug, Clone, Copy)]
+pub struct FireSource<'a> {
+    /// The source run.
+    pub exec_id: crate::types::ExecutionId,
+    /// The business workflow id of the source run.
+    pub workflow_id: &'a str,
+    /// The workflow type of the source run.
+    pub workflow_name: &'a str,
+    /// The error or cancel reason of the source run, if any.
+    pub error: Option<&'a str>,
+}
+
+/// Why a fire plan skips a trigger and writes no fires row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FireSkipReason {
+    /// The terminal state is not in the states of the trigger.
+    StateMismatch,
+    /// The stored output guard does not decode, or it breaks a bound.
+    ConditionInvalid,
+    /// The target input breaks the input schema of the target type.
+    ValidationFailed,
+}
+
+impl FireSkipReason {
+    /// Record the metric of this skip. A state mismatch records none.
+    pub fn record(
+        self,
+        metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync),
+        trigger_name: &str,
+    ) {
+        match self {
+            Self::StateMismatch => {}
+            Self::ConditionInvalid => {
+                metrics.record_completion_trigger_skipped(trigger_name, "condition_invalid");
+            }
+            Self::ValidationFailed => {
+                metrics.record_completion_trigger_fired(trigger_name, "validation_failed");
+            }
+        }
+    }
+}
+
+/// What a backend does with one trigger at the terminal of its source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirePlan {
+    /// Write no fires row. The pair stays unresolved.
+    Skip {
+        /// The reason, which also selects the metric.
+        reason: FireSkipReason,
+    },
+    /// Write a fires row with this outcome, and start nothing.
+    Record {
+        /// The `outcome` column of the fires row.
+        outcome: &'static str,
+    },
+    /// Go on to the admission gate and the start of the target.
+    Start {
+        /// The business workflow id of the target run.
+        target_workflow_id: String,
+        /// The input of the target run.
+        input: Value,
+    },
+}
+
+/// Plan the fire of one trigger at the terminal of its source run.
+///
+/// The steps run in the order of the Postgres terminal commit:
+///
+/// 1. The terminal state must be in the states of the trigger. Stored
+///    states that do not decode match no state.
+/// 2. The output guard reads the decoded source output. A guard that does
+///    not decode skips with no fires row. An unmet guard records a row.
+/// 3. The input mapping builds the target input. A mapping that does not
+///    decode falls back to `Passthrough`.
+/// 4. The input must meet the schema that `target_schema` returns. A
+///    violation skips with no fires row.
+///
+/// `output` is the decoded source output. `None` reads as `Null`.
+/// `target_schema` runs only when step 4 is reached.
+#[must_use]
+pub fn plan_trigger_fire(
+    trigger: &CompletionTriggerView,
+    state: TerminalState,
+    output: Option<&Value>,
+    source: &FireSource<'_>,
+    target_schema: impl FnOnce() -> Option<Value>,
+) -> FirePlan {
+    let _ = (trigger, state, output, source, target_schema);
+    FirePlan::Skip {
+        reason: FireSkipReason::StateMismatch,
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn view(states: Value, mapping: Value, condition: Option<Value>) -> CompletionTriggerView {
+        CompletionTriggerView {
+            id: Uuid::from_u128(7),
+            source_workflow_name: "source".to_string(),
+            terminal_states: states,
+            target_workflow_name: "target".to_string(),
+            input_mapping: mapping,
+            queue_name: None,
+            is_static: false,
+            created_at: jiff::Timestamp::UNIX_EPOCH,
+            updated_at: jiff::Timestamp::UNIX_EPOCH,
+            condition,
+        }
+    }
+
+    fn passthrough() -> Value {
+        serde_json::to_value(InputMapping::Passthrough).unwrap()
+    }
+
+    fn completed() -> Value {
+        json!(["Completed"])
+    }
+
+    fn source(exec_id: crate::types::ExecutionId) -> FireSource<'static> {
+        FireSource {
+            exec_id,
+            workflow_id: "order-1",
+            workflow_name: "source",
+            error: Some("payment declined"),
+        }
+    }
+
+    fn no_schema() -> Option<Value> {
+        None
+    }
+
+    #[test]
+    fn a_state_mismatch_skips_with_no_row_and_no_metric() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), None),
+            TerminalState::Failed,
+            Some(&json!({"ok": true})),
+            &source(exec),
+            || panic!("a state mismatch reads no schema"),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::StateMismatch
+            }
+        );
+    }
+
+    #[test]
+    fn stored_states_that_do_not_decode_match_no_state() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(json!("not a list"), passthrough(), None),
+            TerminalState::Completed,
+            None,
+            &source(exec),
+            no_schema,
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::StateMismatch
+            }
+        );
+    }
+
+    #[test]
+    fn an_invalid_stored_condition_skips_with_no_row() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(
+                completed(),
+                passthrough(),
+                Some(json!({"type": "NoSuchOperator", "data": {}})),
+            ),
+            TerminalState::Completed,
+            Some(&json!({"ok": true})),
+            &source(exec),
+            || panic!("an invalid guard reads no schema"),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::ConditionInvalid
+            }
+        );
+    }
+
+    #[test]
+    fn an_unmet_condition_records_a_row() {
+        let exec = crate::types::ExecutionId::new();
+        let guard = serde_json::to_value(TriggerCondition::Eq {
+            path: "ok".to_string(),
+            value: json!(true),
+        })
+        .unwrap();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), Some(guard)),
+            TerminalState::Completed,
+            Some(&json!({"ok": false})),
+            &source(exec),
+            || panic!("an unmet guard reads no schema"),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Record {
+                outcome: OUTCOME_CONDITION_UNMET
+            }
+        );
+    }
+
+    #[test]
+    fn a_met_condition_starts_the_target_with_the_passthrough_input() {
+        let exec = crate::types::ExecutionId::new();
+        let guard = serde_json::to_value(TriggerCondition::Eq {
+            path: "ok".to_string(),
+            value: json!(true),
+        })
+        .unwrap();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), Some(guard)),
+            TerminalState::Completed,
+            Some(&json!({"ok": true})),
+            &source(exec),
+            no_schema,
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Start {
+                target_workflow_id: format!("completion-trigger-{}-{exec}", Uuid::from_u128(7)),
+                input: json!({"ok": true}),
+            }
+        );
+    }
+
+    #[test]
+    fn a_schema_violation_skips_with_no_row() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), None),
+            TerminalState::Completed,
+            Some(&json!("a string")),
+            &source(exec),
+            || Some(json!({"type": "object"})),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::ValidationFailed
+            }
+        );
+    }
+
+    #[test]
+    fn the_outcome_mapping_of_a_failed_source_carries_the_error_and_no_output() {
+        let exec = crate::types::ExecutionId::new();
+        let mapping = serde_json::to_value(InputMapping::Outcome { projection: None }).unwrap();
+        let plan = plan_trigger_fire(
+            &view(json!(["Failed"]), mapping, None),
+            TerminalState::Failed,
+            Some(&json!({"partial": 1})),
+            &source(exec),
+            no_schema,
+        );
+        let FirePlan::Start { input, .. } = plan else {
+            panic!("a failed source starts the target: {plan:?}");
+        };
+        assert_eq!(
+            input,
+            json!({
+                "terminal_state": "FAILED",
+                "source_exec_id": exec.to_string(),
+                "source_workflow_id": "order-1",
+                "source_workflow_name": "source",
+                "output": null,
+                "error": "payment declined",
+            })
+        );
+    }
+
+    #[test]
+    fn the_outcome_projection_plucks_one_field() {
+        let exec = crate::types::ExecutionId::new();
+        let mapping = serde_json::to_value(InputMapping::Outcome {
+            projection: Some("error".to_string()),
+        })
+        .unwrap();
+        let plan = plan_trigger_fire(
+            &view(json!(["Failed"]), mapping, None),
+            TerminalState::Failed,
+            None,
+            &source(exec),
+            no_schema,
+        );
+        let FirePlan::Start { input, .. } = plan else {
+            panic!("a failed source starts the target: {plan:?}");
+        };
+        assert_eq!(input, json!("payment declined"));
+    }
+
+    #[test]
+    fn a_mapping_that_does_not_decode_falls_back_to_passthrough() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(completed(), json!({"type": "Unknown"}), None),
+            TerminalState::Completed,
+            Some(&json!({"v": 1})),
+            &source(exec),
+            no_schema,
+        );
+        let FirePlan::Start { input, .. } = plan else {
+            panic!("the trigger starts its target: {plan:?}");
+        };
+        assert_eq!(input, json!({"v": 1}));
+    }
+
+    #[test]
+    fn a_projection_and_a_static_mapping_build_the_input() {
+        let exec = crate::types::ExecutionId::new();
+        let projection = serde_json::to_value(InputMapping::Projection("a.b".to_string())).unwrap();
+        let fixed = serde_json::to_value(InputMapping::Static(json!(5))).unwrap();
+        for (mapping, expected) in [(projection, json!(2)), (fixed, json!(5))] {
+            let plan = plan_trigger_fire(
+                &view(completed(), mapping, None),
+                TerminalState::Completed,
+                Some(&json!({"a": {"b": 2}})),
+                &source(exec),
+                no_schema,
+            );
+            let FirePlan::Start { input, .. } = plan else {
+                panic!("the trigger starts its target: {plan:?}");
+            };
+            assert_eq!(input, expected);
+        }
+    }
+
+    fn request() -> CompletionTriggerRequest {
+        CompletionTriggerRequest {
+            source_workflow_name: "source".to_string(),
+            target_workflow_name: "target".to_string(),
+            ..CompletionTriggerRequest::default()
+        }
+    }
+
+    #[test]
+    fn a_request_takes_the_postgres_defaults() {
+        let registration = request().decode(|_| false, |_| true).unwrap();
+        assert_eq!(registration.terminal_states, vec![TerminalState::Completed]);
+        assert_eq!(registration.input_mapping, InputMapping::Passthrough);
+        assert_eq!(registration.condition, None);
+        assert_eq!(registration.queue_name, None);
+        let id = Uuid::from_u128(3);
+        let fixed = CompletionTriggerRequest {
+            id: Some(id),
+            ..request()
+        };
+        assert_eq!(fixed.decode(|_| false, |_| true).unwrap().id, id);
+    }
+
+    #[test]
+    fn a_request_checks_in_the_postgres_order() {
+        let bad_condition = || CompletionTriggerRequest {
+            condition: Some(json!({"type": "Nope", "data": {}})),
+            ..request()
+        };
+        assert_eq!(
+            bad_condition().decode(|name| name == "target", |_| false),
+            Err(TriggerRequestError::ReservedTarget("target".to_string()))
+        );
+        assert_eq!(
+            bad_condition().decode(|_| false, |_| false),
+            Err(TriggerRequestError::SourceNotRegistered(
+                "source".to_string()
+            ))
+        );
+        assert_eq!(
+            bad_condition().decode(|_| false, |name| name == "source"),
+            Err(TriggerRequestError::TargetNotRegistered(
+                "target".to_string()
+            ))
+        );
+        let refused = bad_condition().decode(|_| false, |_| true).unwrap_err();
+        assert!(
+            matches!(refused, TriggerRequestError::InvalidCondition(_)),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .starts_with("invalid trigger condition: ")
+        );
+    }
+
+    #[test]
+    fn a_registration_stores_the_postgres_columns() {
+        let guard = TriggerCondition::Exists {
+            path: "ok".to_string(),
+        };
+        let registration = CompletionTriggerRequest {
+            condition: Some(serde_json::to_value(&guard).unwrap()),
+            ..request()
+        }
+        .decode(|_| false, |_| true)
+        .unwrap();
+        let columns = registration.columns().unwrap();
+        assert_eq!(columns.terminal_states, json!(["Completed"]));
+        assert_eq!(columns.input_mapping, json!({"type": "Passthrough"}));
+        assert_eq!(
+            columns.condition,
+            Some(serde_json::to_value(guard).unwrap())
+        );
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_view_has_the_json_shape_of_the_postgres_row() {
+        let row = crate::models::CompletionTriggerDb {
+            id: Uuid::from_u128(9),
+            source_workflow_name: "source".to_string(),
+            terminal_states: json!(["Completed", "Failed"]),
+            target_workflow_name: "target".to_string(),
+            input_mapping: json!({"type": "Passthrough"}),
+            queue_name: Some("q".to_string()),
+            is_static: true,
+            created_at: "2026-12-21T10:00:00.123456Z".parse().unwrap(),
+            updated_at: "2026-12-21T11:00:00Z".parse().unwrap(),
+            condition: None,
+        };
+        let expected = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            serde_json::to_value(CompletionTriggerView::from(row)).unwrap(),
+            expected
+        );
+        assert_eq!(expected["created_at"], json!("2026-12-21T10:00:00.123456Z"));
+    }
 }
 
 /// Synchronizes completion triggers with the database.

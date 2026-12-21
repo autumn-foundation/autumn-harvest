@@ -1908,12 +1908,8 @@ pub enum OutcomeAction {
 /// same way for a given attempt number. So `JitterPolicy::Full`/`Equal`/
 /// `Decorrelated` spread retries across deliveries instead of backing off in
 /// lockstep.
-// The only non-test caller (`fire_due_on_conn`) is `db`-gated. Without `db`
-// (e.g. `--no-default-features --features testing`, which the CLI's clippy
-// job builds), this helper is dead code.
-#[cfg_attr(not(feature = "db"), allow(dead_code))]
 #[must_use]
-fn delivery_stream_seed(delivery_id: Uuid) -> u64 {
+pub fn delivery_stream_seed(delivery_id: Uuid) -> u64 {
     let mut seed = 0xcbf2_9ce4_8422_2325_u64;
     let raw = delivery_id.as_u128().to_le_bytes();
     seed ^= u64::from_le_bytes(raw[..8].try_into().unwrap_or([0_u8; 8]));
@@ -2495,7 +2491,6 @@ mod builder_config_tests {
 /// inert. [`enqueue_completion_deliveries`] is a no-op and writes no
 /// `harvest_completion_deliveries` row. So an embedder who never touches the
 /// completion-callback builder API sees no behavior change.
-#[cfg(feature = "db")]
 #[derive(Clone)]
 pub struct CallbackRuntimeConfig {
     pub deliverer: std::sync::Arc<dyn CompletionCallbackDeliverer>,
@@ -2503,6 +2498,116 @@ pub struct CallbackRuntimeConfig {
     pub ssrf_policy: SsrfPolicy,
     pub default_targets: Vec<CallbackTarget>,
     pub retry_policy: crate::policy::RetryPolicy,
+}
+
+/// Resolve the runtime config of a backend from the builder config.
+///
+/// A deliverer from the builder wins. Else `fallback_deliverer` runs once.
+/// With no deliverer the runtime is callback-inert, so this returns `None`.
+///
+/// A missing secret signs with an empty key. Such a signature proves
+/// nothing, so the resolution warns each time.
+#[must_use]
+pub fn resolve_callback_runtime_config(
+    config: &CompletionCallbackBuilderConfig,
+    fallback_deliverer: impl FnOnce() -> Option<std::sync::Arc<dyn CompletionCallbackDeliverer>>,
+) -> Option<CallbackRuntimeConfig> {
+    let _ = (config, fallback_deliverer);
+    None
+}
+
+/// A refusal of the per-run callback targets of a start request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CallbackTargetsError {
+    /// The JSON does not decode as a list of targets.
+    #[error("malformed completion_callbacks: {0}")]
+    Malformed(String),
+    /// A target fails the SSRF policy.
+    #[error("completion callback target rejected: {rejection}")]
+    Rejected {
+        /// The URL of the first refused target.
+        url: String,
+        /// The reason of the refusal.
+        rejection: SsrfRejection,
+    },
+}
+
+/// Decode the per-run callback targets of a start request, then check each
+/// one against `policy`.
+///
+/// # Errors
+///
+/// Returns [`CallbackTargetsError::Malformed`] when the JSON does not
+/// decode. Returns [`CallbackTargetsError::Rejected`] for the first target
+/// that the policy refuses.
+pub fn parse_and_validate_callback_targets(
+    value: serde_json::Value,
+    policy: &SsrfPolicy,
+) -> Result<Vec<CallbackTarget>, CallbackTargetsError> {
+    let _ = (value, policy);
+    Ok(Vec::new())
+}
+
+/// The facts of a terminal run that [`plan_deliveries`] reads.
+#[derive(Debug, Clone, Copy)]
+pub struct DeliveryFacts<'a> {
+    /// The terminal run.
+    pub exec_id: Uuid,
+    /// The workflow type of the run.
+    pub workflow_name: &'a str,
+    /// The business workflow id of the run.
+    pub workflow_id: &'a str,
+    /// The terminal state of the run.
+    pub state: TerminalState,
+    /// The error or cancel reason of the run, if any.
+    pub error: Option<&'a str>,
+    /// The close time of the run, if the row holds one.
+    pub completed_at: Option<Timestamp>,
+}
+
+/// One delivery row that a backend writes at the terminal of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedDelivery {
+    /// The delivery id. A redelivery keeps it.
+    pub id: Uuid,
+    /// The stable index of the target in the full target union.
+    pub callback_index: i32,
+    /// The URL of the target.
+    pub target_url: String,
+    /// The event filter of the target as JSON.
+    pub event_filter: serde_json::Value,
+    /// The terminal state of the run.
+    pub terminal_state: &'static str,
+    /// The plain envelope. The backend encodes it for the column.
+    pub payload: serde_json::Value,
+    /// The attempt cap, frozen from the retry policy.
+    pub max_attempts: i32,
+    /// The retry policy as JSON, frozen at the terminal.
+    pub retry_policy: serde_json::Value,
+}
+
+/// Plan the delivery rows of a terminal run.
+///
+/// The union of the per-run targets and the defaults of `config` gives each
+/// target its stable `callback_index`. Only a target whose filter matches
+/// the state gets a row. Each target is checked again against the live
+/// SSRF policy, so a tightened policy wins over a looser one at the start.
+/// A refused target is skipped, and the terminal goes on.
+///
+/// `decode_output` runs once, and only when a target matches.
+///
+/// # Errors
+///
+/// Returns the error of `decode_output`, or a `Config` error when a JSON
+/// value does not serialize.
+pub fn plan_deliveries(
+    config: &CallbackRuntimeConfig,
+    per_exec_targets: &[CallbackTarget],
+    facts: &DeliveryFacts<'_>,
+    decode_output: impl FnOnce() -> crate::error::HarvestResult<Option<serde_json::Value>>,
+) -> crate::error::HarvestResult<Vec<PlannedDelivery>> {
+    let _ = (config, per_exec_targets, facts, decode_output);
+    Ok(Vec::new())
 }
 
 // `Arc`-wrapped (issue #605). Every read clones the value out of the lock
@@ -3635,6 +3740,385 @@ pub enum DeliveryRedriveOutcome {
     /// The delivery exists but is not currently `FAILED` — nothing to
     /// redrive (it already delivered, or is still pending/in-flight).
     NotFailed { current_state: String },
+}
+
+/// The `queue_name` of a callback dead letter.
+pub const CALLBACK_DEAD_LETTER_QUEUE: &str = "completion-callback";
+
+/// The `task_type` of a callback dead letter.
+pub const CALLBACK_DEAD_LETTER_TASK_TYPE: &str = "CALLBACK";
+
+/// A dead letter of a delivery that used all of its attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackDeadLetter {
+    /// The delivery id. A redrive deletes the dead letter by it.
+    pub original_task_id: Uuid,
+    /// Always [`CALLBACK_DEAD_LETTER_QUEUE`].
+    pub queue_name: &'static str,
+    /// Always [`CALLBACK_DEAD_LETTER_TASK_TYPE`].
+    pub task_type: &'static str,
+    /// The run of the delivery.
+    pub workflow_exec_id: Uuid,
+    /// The stored payload of the delivery.
+    pub input: serde_json::Value,
+    /// The JSON of the dead-letter reason.
+    pub error: String,
+    /// The attempts that the delivery made.
+    pub attempts: i32,
+}
+
+/// Build the dead letter of an exhausted delivery.
+///
+/// `payload` is the payload that the delivery row holds now. An erasure can
+/// change it after the claim, and the dead letter must not restore it.
+#[must_use]
+pub fn callback_dead_letter(
+    delivery_id: Uuid,
+    workflow_exec_id: Uuid,
+    attempts: i32,
+    last_status: Option<u16>,
+    target_url: &str,
+    payload: serde_json::Value,
+) -> CallbackDeadLetter {
+    let reason = crate::dlq_model::DeadLetterReason::CallbackDeliveryExhausted {
+        delivery_id,
+        attempts,
+        last_status,
+        target: target_url.to_string(),
+    };
+    CallbackDeadLetter {
+        original_task_id: delivery_id,
+        queue_name: CALLBACK_DEAD_LETTER_QUEUE,
+        task_type: CALLBACK_DEAD_LETTER_TASK_TYPE,
+        workflow_exec_id,
+        input: payload,
+        error: reason.to_string(),
+        attempts,
+    }
+}
+
+/// The decision of a manual redrive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryRedrivePlan {
+    /// The outcome that the caller reports.
+    pub outcome: DeliveryRedriveOutcome,
+    /// The new attempt cap. `Some` only for a redrive.
+    pub max_attempts: Option<i32>,
+}
+
+/// Decide a manual redrive from the state and the attempt cap of a row.
+///
+/// `current` is `None` when no row of the run has the delivery id. Only a
+/// `FAILED` row is redriven. The plan raises the cap by its own value, at
+/// least by one. It never resets `attempt`: [`redrive_delivery`] explains
+/// why an attempt number must never repeat.
+#[must_use]
+pub fn redrive_plan(current: Option<(String, i32)>) -> DeliveryRedrivePlan {
+    drop(current);
+    DeliveryRedrivePlan {
+        outcome: DeliveryRedriveOutcome::NotFound,
+        max_attempts: None,
+    }
+}
+
+/// A stored delivery, with the fields that the list route reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryView {
+    /// The delivery id.
+    pub id: Uuid,
+    /// The stable index of the target.
+    pub callback_index: i32,
+    /// The URL of the target.
+    pub target_url: String,
+    /// The terminal state of the run.
+    pub terminal_state: String,
+    /// `PENDING`, `INFLIGHT`, `DELIVERED` or `FAILED`.
+    pub state: String,
+    /// The attempts made so far.
+    pub attempt: i32,
+    /// The attempt cap.
+    pub max_attempts: i32,
+    /// The time of the next attempt.
+    pub next_attempt_at: Timestamp,
+    /// The HTTP status of the last attempt, if any.
+    pub last_status: Option<i32>,
+    /// The error of the last attempt, if any.
+    pub last_error: Option<String>,
+    /// The time of the enqueue.
+    pub created_at: Timestamp,
+    /// The time of the delivery, if any.
+    pub delivered_at: Option<Timestamp>,
+}
+
+#[cfg(feature = "db")]
+impl From<crate::models::CompletionDelivery> for DeliveryView {
+    fn from(d: crate::models::CompletionDelivery) -> Self {
+        Self {
+            id: d.id,
+            callback_index: d.callback_index,
+            target_url: d.target_url,
+            terminal_state: d.terminal_state,
+            state: d.state,
+            attempt: d.attempt,
+            max_attempts: d.max_attempts,
+            next_attempt_at: d.next_attempt_at,
+            last_status: d.last_status,
+            last_error: d.last_error,
+            created_at: d.created_at,
+            delivered_at: d.delivered_at,
+        }
+    }
+}
+
+#[cfg(test)]
+mod neutral_plan_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct NoopDeliverer;
+
+    impl CompletionCallbackDeliverer for NoopDeliverer {
+        fn deliver<'a>(
+            &'a self,
+            _target_url: &'a str,
+            _body: &'a [u8],
+            _headers: &'a [(&'static str, String)],
+        ) -> DeliverFuture<'a> {
+            Box::pin(async { DeliveryAttempt::transport_error("unused".to_string()) })
+        }
+    }
+
+    fn policy() -> SsrfPolicy {
+        SsrfPolicy {
+            allowlist: HostAllowlist::new().with_pattern("*.example.com"),
+            allow_http: false,
+            allow_ip_literals: false,
+        }
+    }
+
+    fn config(defaults: Vec<CallbackTarget>) -> CallbackRuntimeConfig {
+        CallbackRuntimeConfig {
+            deliverer: std::sync::Arc::new(NoopDeliverer),
+            secret: CallbackSecret::new(b"k".to_vec()),
+            ssrf_policy: policy(),
+            default_targets: defaults,
+            retry_policy: default_delivery_retry_policy(),
+        }
+    }
+
+    fn facts(state: TerminalState) -> DeliveryFacts<'static> {
+        DeliveryFacts {
+            exec_id: Uuid::from_u128(1),
+            workflow_name: "wf",
+            workflow_id: "wf-1",
+            state,
+            error: Some("boom"),
+            completed_at: Some(Timestamp::UNIX_EPOCH),
+        }
+    }
+
+    fn target(url: &str, filter: EventFilter) -> CallbackTarget {
+        CallbackTarget::new(url, filter)
+    }
+
+    #[test]
+    fn a_filter_miss_and_an_ssrf_refusal_are_skipped() {
+        let per_exec = vec![
+            target("https://a.example.com/hook", EventFilter::CompletedOnly),
+            target("https://evil.test/hook", EventFilter::AnyTerminal),
+            target("https://b.example.com/hook", EventFilter::AnyTerminal),
+        ];
+        let planned = plan_deliveries(
+            &config(Vec::new()),
+            &per_exec,
+            &facts(TerminalState::Failed),
+            || Ok(Some(json!({"r": 1}))),
+        )
+        .unwrap();
+        assert_eq!(planned.len(), 1, "{planned:?}");
+        let row = &planned[0];
+        assert_eq!(row.callback_index, 2);
+        assert_eq!(row.target_url, "https://b.example.com/hook");
+        assert_eq!(row.terminal_state, "FAILED");
+        assert_eq!(row.event_filter, json!({"type": "AnyTerminal"}));
+        assert_eq!(row.max_attempts, 10);
+        assert_eq!(
+            row.retry_policy,
+            serde_json::to_value(default_delivery_retry_policy()).unwrap()
+        );
+        assert_eq!(row.payload["delivery_id"], json!(row.id.to_string()));
+        assert_eq!(row.payload["state"], json!("FAILED"));
+        assert_eq!(row.payload["error"], json!("boom"));
+        assert!(
+            row.payload.get("result").is_none(),
+            "a failed run has no result"
+        );
+    }
+
+    #[test]
+    fn the_callback_index_is_stable_across_re_evaluation() {
+        let per_exec = vec![target(
+            "https://a.example.com/hook",
+            EventFilter::AnyTerminal,
+        )];
+        let defaults = vec![
+            target("https://a.example.com/hook", EventFilter::AnyTerminal),
+            target("https://c.example.com/hook", EventFilter::CompletedOnly),
+        ];
+        let plan = || {
+            plan_deliveries(
+                &config(defaults.clone()),
+                &per_exec,
+                &facts(TerminalState::Completed),
+                || Ok(Some(json!(7))),
+            )
+            .unwrap()
+        };
+        let first = plan();
+        let second = plan();
+        let indexes = |rows: &[PlannedDelivery]| -> Vec<i32> {
+            rows.iter().map(|row| row.callback_index).collect()
+        };
+        assert_eq!(indexes(&first), vec![0, 1]);
+        assert_eq!(indexes(&first), indexes(&second));
+        assert_ne!(first[0].id, second[0].id, "each plan mints new ids");
+        assert_eq!(first[0].payload["result"], json!(7));
+    }
+
+    #[test]
+    fn no_match_decodes_no_output() {
+        let per_exec = vec![target(
+            "https://a.example.com/hook",
+            EventFilter::CompletedOnly,
+        )];
+        let planned = plan_deliveries(
+            &config(Vec::new()),
+            &per_exec,
+            &facts(TerminalState::Cancelled),
+            || panic!("no target matches, so the output is not decoded"),
+        )
+        .unwrap();
+        assert_eq!(planned, Vec::new());
+    }
+
+    #[test]
+    fn redrive_plan_raises_max_attempts_and_never_resets_attempt() {
+        let plan = redrive_plan(Some(("FAILED".to_string(), 10)));
+        assert_eq!(plan.outcome, DeliveryRedriveOutcome::Redriven);
+        // The row used all 10 attempts. The next attempt is 11, and the
+        // new cap leaves it room, so no attempt number repeats.
+        assert_eq!(plan.max_attempts, Some(20));
+        assert_eq!(
+            redrive_plan(Some(("FAILED".to_string(), 0))).max_attempts,
+            Some(1)
+        );
+        assert_eq!(
+            redrive_plan(Some(("FAILED".to_string(), i32::MAX))).max_attempts,
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            redrive_plan(Some(("DELIVERED".to_string(), 10))),
+            DeliveryRedrivePlan {
+                outcome: DeliveryRedriveOutcome::NotFailed {
+                    current_state: "DELIVERED".to_string()
+                },
+                max_attempts: None,
+            }
+        );
+        assert_eq!(
+            redrive_plan(None),
+            DeliveryRedrivePlan {
+                outcome: DeliveryRedriveOutcome::NotFound,
+                max_attempts: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_and_validate_tells_malformed_from_rejected() {
+        let malformed = parse_and_validate_callback_targets(json!({"url": 1}), &policy());
+        assert!(
+            matches!(malformed, Err(CallbackTargetsError::Malformed(_))),
+            "{malformed:?}"
+        );
+        let rejected = parse_and_validate_callback_targets(
+            json!([
+                {"url": "https://a.example.com/x", "filter": {"type": "AnyTerminal"}},
+                {"url": "http://a.example.com/y", "filter": {"type": "AnyTerminal"}},
+            ]),
+            &policy(),
+        );
+        assert_eq!(
+            rejected,
+            Err(CallbackTargetsError::Rejected {
+                url: "http://a.example.com/y".to_string(),
+                rejection: SsrfRejection::SchemeNotAllowed {
+                    scheme: "http".to_string()
+                },
+            })
+        );
+        let accepted = parse_and_validate_callback_targets(
+            json!([{"url": "https://a.example.com/x", "filter": {"type": "CompletedOnly"}}]),
+            &policy(),
+        )
+        .unwrap();
+        assert_eq!(
+            accepted,
+            vec![target(
+                "https://a.example.com/x",
+                EventFilter::CompletedOnly
+            )]
+        );
+    }
+
+    #[test]
+    fn the_runtime_config_takes_the_builder_deliverer_first() {
+        let builder = CompletionCallbackBuilderConfig::default();
+        assert!(
+            resolve_callback_runtime_config(&builder, || None).is_none(),
+            "no deliverer means a callback-inert runtime"
+        );
+        let resolved =
+            resolve_callback_runtime_config(&builder, || Some(std::sync::Arc::new(NoopDeliverer)))
+                .expect("the fallback deliverer resolves a config");
+        assert_eq!(resolved.secret.as_bytes(), b"");
+        let with_own = CompletionCallbackBuilderConfig {
+            deliverer: Some(std::sync::Arc::new(NoopDeliverer)),
+            secret: Some(CallbackSecret::new(b"s".to_vec())),
+            default_targets: vec![target("https://a.example.com/x", EventFilter::AnyTerminal)],
+            ..CompletionCallbackBuilderConfig::default()
+        };
+        let resolved = resolve_callback_runtime_config(&with_own, || {
+            panic!("a builder deliverer needs no fallback")
+        })
+        .unwrap();
+        assert_eq!(resolved.secret.as_bytes(), b"s");
+        assert_eq!(resolved.default_targets, with_own.default_targets);
+    }
+
+    #[test]
+    fn the_dead_letter_names_the_callback_queue_and_the_reason() {
+        let delivery = Uuid::from_u128(5);
+        let entry = callback_dead_letter(
+            delivery,
+            Uuid::from_u128(6),
+            10,
+            Some(503),
+            "https://a.example.com/x",
+            json!({"p": 1}),
+        );
+        assert_eq!(entry.original_task_id, delivery);
+        assert_eq!(entry.queue_name, "completion-callback");
+        assert_eq!(entry.task_type, "CALLBACK");
+        assert_eq!(entry.attempts, 10);
+        assert_eq!(entry.input, json!({"p": 1}));
+        assert!(
+            entry.error.contains("CallbackDeliveryExhausted"),
+            "{}",
+            entry.error
+        );
+        assert!(entry.error.contains("503"), "{}", entry.error);
+    }
 }
 
 /// Manually redrive a dead-lettered completion-callback delivery.
