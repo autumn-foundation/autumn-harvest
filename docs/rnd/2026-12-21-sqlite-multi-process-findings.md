@@ -198,7 +198,7 @@ grep -rniE 'single[- ]server|single[- ]writer|one writer|sole writer|only writer
   crates/autumn-harvest-sqlite/src crates/autumn-harvest-plugin/src/sqlite --include=*.rs | wc -l
 ```
 
-Lead times come from `gh api repos/autumn-foundation/autumn-harvest/pulls/<n>`
+Lead times come from the pull request record of the GitHub app connector
 (`created_at`, `merged_at`, `commits`, `additions`) for each `(#n)` in the
 first-parent log. Gap counts are the string entries of each `const` that
 `xtask/src/audit/parity_gaps.rs` lists, read at each commit with
