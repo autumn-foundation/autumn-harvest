@@ -21,7 +21,7 @@ use super::children::{
     encode_workflow_list_cursor_raw, parse_workflow_children_cursor,
     parse_workflow_children_filters, parse_workflow_cursor, workflow_child_status_label,
 };
-use super::completion_triggers::{CreateCompletionTriggerRequest, decode_trigger_condition};
+use super::completion_triggers::CreateCompletionTriggerRequest;
 use super::concurrency::{admin_concurrency_limits, effective_admin_on_conflict};
 use super::contract::{
     management_api_request_fields, management_api_response_fields, management_api_routes,
@@ -119,6 +119,7 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::batch::BatchTargetSample;
 use autumn_harvest::completion_trigger::TriggerCondition;
+use autumn_harvest::completion_trigger::decode_trigger_condition;
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::history_export::{HistoryExportDocument, HistoryPayloadPolicy};
 use autumn_harvest::models::{DeadLetter, HarvestSchedule, WorkflowExecution};

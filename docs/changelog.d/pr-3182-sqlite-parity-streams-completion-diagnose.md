@@ -58,3 +58,19 @@ A stopped driver ends each open stream with `listener_closed`. In slot
 mode the route reads the control file until the slot fan-out. Tests:
 `stream_parity` and `route_parity` in the SQLite plugin suite, and
 `sqlite::stream_hub` in the plugin.
+
+**Core shares the completion trigger and callback rules.** The trigger
+request decode, the fire plan of one trigger, the delivery plan of a
+terminal run, the redrive plan, the callback dead letter and the per-run
+target check are now pure functions in `completion_trigger` and
+`completion_callback`. Postgres calls them, and its behaviour does not
+change. `CallbackRuntimeConfig` builds without the `db` feature, and
+`resolve_callback_runtime_config` resolves it from the builder config.
+`HarvestBuilder::registered_completion_triggers` and
+`HarvestBuilder::completion_callback_config` read the settings before the
+build. The SQLite schema gains the four completion tables and
+`harvest_executions.completion_callbacks`, which an open adds to an older
+file. Nothing writes them yet, so SQLite still ignores completion triggers
+and callbacks. Tests: `plan_tests` and `neutral_plan_tests` in core, the
+completion property tests, and `schema_checks` in the SQLite integration
+suite.

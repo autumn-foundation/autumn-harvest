@@ -89,6 +89,18 @@ impl HarvestBuilder {
         self
     }
 
+    /// The completion-callback config collected so far.
+    ///
+    /// A backend that starts from the builder resolves its runtime config
+    /// from it with
+    /// [`resolve_callback_runtime_config`](crate::completion_callback::resolve_callback_runtime_config).
+    #[must_use]
+    pub const fn completion_callback_config(
+        &self,
+    ) -> &crate::completion_callback::CompletionCallbackBuilderConfig {
+        &self.completion_callback_config
+    }
+
     // ── Audit export to an external sink (issue #953) ────────────────────
 
     /// Ship every management-API audit record to an operator-run

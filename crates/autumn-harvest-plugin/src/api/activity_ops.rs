@@ -306,7 +306,11 @@ pub(super) async fn list_completion_deliveries(
             .await
             .map_err(map_error)?;
 
-    Ok(Json(rows.into_iter().map(Into::into).collect()))
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| autumn_harvest::completion_callback::DeliveryView::from(row).into())
+            .collect(),
+    ))
 }
 
 /// `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive` — manually redrive a

@@ -4,7 +4,10 @@ use super::db_access::acquire_conn;
 use super::errors::map_error;
 use super::reserved_names::ReservedWorkflowType;
 use super::state::HarvestApiState;
-use autumn_harvest::completion_trigger::{InputMapping, TerminalState, TriggerCondition};
+use autumn_harvest::completion_trigger::{
+    CompletionTriggerRequest, CompletionTriggerView, InputMapping, TerminalState,
+    TriggerRequestError,
+};
 use autumn_harvest::error::database_error;
 use autumn_harvest::models::{CompletionTriggerDb, NewCompletionTriggerDb};
 use autumn_web::error::AutumnError;
@@ -33,23 +36,23 @@ pub struct CreateCompletionTriggerRequest {
     pub condition: Option<serde_json::Value>,
 }
 
-/// Decode + validate the raw `condition` JSON from a [`CreateCompletionTriggerRequest`]. `Ok(None)`
-/// = no guard; `Err` carries the human-readable reason (unknown operator, over-cap tree, malformed
-/// path) the handler maps to a `400` JSON error.
-pub(super) fn decode_trigger_condition(
-    raw: Option<serde_json::Value>,
-) -> Result<Option<TriggerCondition>, String> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let condition: TriggerCondition = serde_json::from_value(raw).map_err(|e| e.to_string())?;
-    condition.validate()?;
-    Ok(Some(condition))
+impl From<CreateCompletionTriggerRequest> for CompletionTriggerRequest {
+    fn from(request: CreateCompletionTriggerRequest) -> Self {
+        Self {
+            id: request.id,
+            source_workflow_name: request.source_workflow_name,
+            terminal_states: request.terminal_states,
+            target_workflow_name: request.target_workflow_name,
+            input_mapping: request.input_mapping,
+            queue_name: request.queue_name,
+            condition: request.condition,
+        }
+    }
 }
 
 pub(super) async fn list_completion_triggers(
     Extension(api_state): Extension<HarvestApiState>,
-) -> Result<Json<Vec<CompletionTriggerDb>>, AutumnError> {
+) -> Result<Json<Vec<CompletionTriggerView>>, AutumnError> {
     use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
 
     let pool = api_state.storage_pool().map_err(map_error)?;
@@ -64,7 +67,9 @@ pub(super) async fn list_completion_triggers(
         .map_err(database_error)
         .map_err(map_error)?;
 
-    Ok(Json(rows))
+    Ok(Json(
+        rows.into_iter().map(CompletionTriggerView::from).collect(),
+    ))
 }
 
 /// `POST /admin/completion-triggers` — create or replace a completion trigger.
@@ -87,59 +92,41 @@ pub(super) async fn create_completion_trigger(
     }
 
     let runtime = api_state.runtime().map_err(map_error)?;
-    if !runtime
-        .registry
-        .workflows
-        .contains_key(&request.source_workflow_name)
-    {
-        return Err(AutumnError::not_found_msg(format!(
-            "source workflow '{}' is not registered",
-            request.source_workflow_name
-        )));
-    }
-    if !runtime
-        .registry
-        .workflows
-        .contains_key(&request.target_workflow_name)
-    {
-        return Err(AutumnError::not_found_msg(format!(
-            "target workflow '{}' is not registered",
-            request.target_workflow_name
-        )));
-    }
-
-    let trigger_id = request.id.unwrap_or_else(uuid::Uuid::new_v4);
-    let states = request
-        .terminal_states
-        .unwrap_or_else(|| vec![TerminalState::Completed]);
-    let mapping = request.input_mapping.unwrap_or(InputMapping::Passthrough);
-
-    // Output-guard decode + boundedness validation: reject at registration with a 400 JSON error,
-    // never silently drop. Decoding happens here (not in the Json extractor) so an unknown operator
-    // gets the documented 400 rather than axum's 422 plain-text rejection.
-    let condition = decode_trigger_condition(request.condition).map_err(|message| {
-        AutumnError::bad_request_msg(format!("invalid trigger condition: {message}"))
-    })?;
-
-    let states_val = serde_json::to_value(&states)
-        .map_err(|e| AutumnError::bad_request_msg(format!("invalid terminal states: {e}")))?;
-    let mapping_val = serde_json::to_value(&mapping)
-        .map_err(|e| AutumnError::bad_request_msg(format!("invalid input mapping: {e}")))?;
-    let condition_val = condition
-        .as_ref()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|e| AutumnError::bad_request_msg(format!("invalid trigger condition: {e}")))?;
+    // Core holds the defaults and the checks, so the SQLite route refuses a
+    // request with the same reason. Output-guard decode + boundedness validation: reject at
+    // registration with a 400 JSON error, never silently drop. Decoding
+    // happens here (not in the Json extractor) so an unknown operator gets
+    // the documented 400 rather than axum's 422 plain-text rejection.
+    let registration = match CompletionTriggerRequest::from(request).decode(
+        |name| ReservedWorkflowType::check(name).is_some(),
+        |name| runtime.registry.workflows.contains_key(name),
+    ) {
+        Ok(registration) => registration,
+        Err(TriggerRequestError::ReservedTarget(workflow_name)) => {
+            return Ok(ReservedWorkflowType { workflow_name }.response());
+        }
+        Err(
+            e @ (TriggerRequestError::SourceNotRegistered(_)
+            | TriggerRequestError::TargetNotRegistered(_)),
+        ) => return Err(AutumnError::not_found_msg(e.to_string())),
+        Err(e @ TriggerRequestError::InvalidCondition(_)) => {
+            return Err(AutumnError::bad_request_msg(e.to_string()));
+        }
+    };
+    let trigger_id = registration.id;
+    let columns = registration
+        .columns()
+        .map_err(|(column, e)| AutumnError::bad_request_msg(format!("invalid {column}: {e}")))?;
 
     let new_row = NewCompletionTriggerDb {
         id: trigger_id,
-        source_workflow_name: request.source_workflow_name.clone(),
-        terminal_states: states_val,
-        target_workflow_name: request.target_workflow_name.clone(),
-        input_mapping: mapping_val,
-        queue_name: request.queue_name.clone(),
+        source_workflow_name: registration.source_workflow_name,
+        terminal_states: columns.terminal_states,
+        target_workflow_name: registration.target_workflow_name,
+        input_mapping: columns.input_mapping,
+        queue_name: registration.queue_name,
         is_static: false,
-        condition: condition_val,
+        condition: columns.condition,
     };
 
     let pool = api_state.storage_pool().map_err(map_error)?;
@@ -266,5 +253,9 @@ pub(super) async fn create_completion_trigger(
     let inserted_row = inserted_row
         .ok_or_else(|| AutumnError::internal_server_error_msg("no database shards configured"))?;
 
-    Ok((StatusCode::CREATED, Json(inserted_row)).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(CompletionTriggerView::from(inserted_row)),
+    )
+        .into_response())
 }

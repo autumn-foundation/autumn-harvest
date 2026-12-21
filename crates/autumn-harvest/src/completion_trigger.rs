@@ -609,10 +609,34 @@ impl CompletionTriggerRequest {
         reserved: impl Fn(&str) -> bool,
         registered: impl Fn(&str) -> bool,
     ) -> Result<TriggerRegistration, TriggerRequestError> {
-        let _ = (self, reserved, registered);
-        Err(TriggerRequestError::InvalidCondition(
-            "not built".to_string(),
-        ))
+        if reserved(&self.target_workflow_name) {
+            return Err(TriggerRequestError::ReservedTarget(
+                self.target_workflow_name,
+            ));
+        }
+        if !registered(&self.source_workflow_name) {
+            return Err(TriggerRequestError::SourceNotRegistered(
+                self.source_workflow_name,
+            ));
+        }
+        if !registered(&self.target_workflow_name) {
+            return Err(TriggerRequestError::TargetNotRegistered(
+                self.target_workflow_name,
+            ));
+        }
+        let condition = decode_trigger_condition(self.condition)
+            .map_err(TriggerRequestError::InvalidCondition)?;
+        Ok(TriggerRegistration {
+            id: self.id.unwrap_or_else(Uuid::new_v4),
+            source_workflow_name: self.source_workflow_name,
+            terminal_states: self
+                .terminal_states
+                .unwrap_or_else(|| vec![TerminalState::Completed]),
+            target_workflow_name: self.target_workflow_name,
+            input_mapping: self.input_mapping.unwrap_or(InputMapping::Passthrough),
+            queue_name: self.queue_name,
+            condition,
+        })
     }
 }
 
@@ -749,6 +773,47 @@ pub enum FirePlan {
     },
 }
 
+/// The input of a target run under `mapping`.
+///
+/// `source_output` is the decoded output of the source, or `Null`. The
+/// outcome envelope holds the output only on a `COMPLETED` source.
+fn map_target_input(
+    mapping: InputMapping,
+    state: TerminalState,
+    source_output: Value,
+    source: &FireSource<'_>,
+) -> Value {
+    match mapping {
+        InputMapping::Passthrough => source_output,
+        InputMapping::Static(v) => v,
+        InputMapping::Projection(ref path) => project_json_path(&source_output, path),
+        InputMapping::Outcome { ref projection } => {
+            // Reuse the owned `source_output` clone from the guard on a
+            // COMPLETED source. That avoids cloning the output again inside
+            // the builder. This arm does not otherwise use `source_output`,
+            // so the move is free. `error` carries the failure or cancel
+            // reason.
+            let output_for_env = if matches!(state, TerminalState::Completed) {
+                Some(source_output)
+            } else {
+                None
+            };
+            let envelope = build_outcome_envelope(
+                source.exec_id,
+                state,
+                source.workflow_id,
+                source.workflow_name,
+                output_for_env,
+                source.error,
+            );
+            match projection {
+                Some(path) => project_json_path(&envelope, path),
+                None => envelope,
+            }
+        }
+    }
+}
+
 /// Plan the fire of one trigger at the terminal of its source run.
 ///
 /// The steps run in the order of the Postgres terminal commit:
@@ -772,357 +837,62 @@ pub fn plan_trigger_fire(
     source: &FireSource<'_>,
     target_schema: impl FnOnce() -> Option<Value>,
 ) -> FirePlan {
-    let _ = (trigger, state, output, source, target_schema);
-    FirePlan::Skip {
-        reason: FireSkipReason::StateMismatch,
-    }
-}
-
-#[cfg(test)]
-mod plan_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn view(states: Value, mapping: Value, condition: Option<Value>) -> CompletionTriggerView {
-        CompletionTriggerView {
-            id: Uuid::from_u128(7),
-            source_workflow_name: "source".to_string(),
-            terminal_states: states,
-            target_workflow_name: "target".to_string(),
-            input_mapping: mapping,
-            queue_name: None,
-            is_static: false,
-            created_at: jiff::Timestamp::UNIX_EPOCH,
-            updated_at: jiff::Timestamp::UNIX_EPOCH,
-            condition,
-        }
-    }
-
-    fn passthrough() -> Value {
-        serde_json::to_value(InputMapping::Passthrough).unwrap()
-    }
-
-    fn completed() -> Value {
-        json!(["Completed"])
-    }
-
-    fn source(exec_id: crate::types::ExecutionId) -> FireSource<'static> {
-        FireSource {
-            exec_id,
-            workflow_id: "order-1",
-            workflow_name: "source",
-            error: Some("payment declined"),
-        }
-    }
-
-    fn no_schema() -> Option<Value> {
-        None
-    }
-
-    #[test]
-    fn a_state_mismatch_skips_with_no_row_and_no_metric() {
-        let exec = crate::types::ExecutionId::new();
-        let plan = plan_trigger_fire(
-            &view(completed(), passthrough(), None),
-            TerminalState::Failed,
-            Some(&json!({"ok": true})),
-            &source(exec),
-            || panic!("a state mismatch reads no schema"),
-        );
-        assert_eq!(
-            plan,
-            FirePlan::Skip {
-                reason: FireSkipReason::StateMismatch
-            }
-        );
-    }
-
-    #[test]
-    fn stored_states_that_do_not_decode_match_no_state() {
-        let exec = crate::types::ExecutionId::new();
-        let plan = plan_trigger_fire(
-            &view(json!("not a list"), passthrough(), None),
-            TerminalState::Completed,
-            None,
-            &source(exec),
-            no_schema,
-        );
-        assert_eq!(
-            plan,
-            FirePlan::Skip {
-                reason: FireSkipReason::StateMismatch
-            }
-        );
-    }
-
-    #[test]
-    fn an_invalid_stored_condition_skips_with_no_row() {
-        let exec = crate::types::ExecutionId::new();
-        let plan = plan_trigger_fire(
-            &view(
-                completed(),
-                passthrough(),
-                Some(json!({"type": "NoSuchOperator", "data": {}})),
-            ),
-            TerminalState::Completed,
-            Some(&json!({"ok": true})),
-            &source(exec),
-            || panic!("an invalid guard reads no schema"),
-        );
-        assert_eq!(
-            plan,
-            FirePlan::Skip {
-                reason: FireSkipReason::ConditionInvalid
-            }
-        );
-    }
-
-    #[test]
-    fn an_unmet_condition_records_a_row() {
-        let exec = crate::types::ExecutionId::new();
-        let guard = serde_json::to_value(TriggerCondition::Eq {
-            path: "ok".to_string(),
-            value: json!(true),
-        })
-        .unwrap();
-        let plan = plan_trigger_fire(
-            &view(completed(), passthrough(), Some(guard)),
-            TerminalState::Completed,
-            Some(&json!({"ok": false})),
-            &source(exec),
-            || panic!("an unmet guard reads no schema"),
-        );
-        assert_eq!(
-            plan,
-            FirePlan::Record {
-                outcome: OUTCOME_CONDITION_UNMET
-            }
-        );
-    }
-
-    #[test]
-    fn a_met_condition_starts_the_target_with_the_passthrough_input() {
-        let exec = crate::types::ExecutionId::new();
-        let guard = serde_json::to_value(TriggerCondition::Eq {
-            path: "ok".to_string(),
-            value: json!(true),
-        })
-        .unwrap();
-        let plan = plan_trigger_fire(
-            &view(completed(), passthrough(), Some(guard)),
-            TerminalState::Completed,
-            Some(&json!({"ok": true})),
-            &source(exec),
-            no_schema,
-        );
-        assert_eq!(
-            plan,
-            FirePlan::Start {
-                target_workflow_id: format!("completion-trigger-{}-{exec}", Uuid::from_u128(7)),
-                input: json!({"ok": true}),
-            }
-        );
-    }
-
-    #[test]
-    fn a_schema_violation_skips_with_no_row() {
-        let exec = crate::types::ExecutionId::new();
-        let plan = plan_trigger_fire(
-            &view(completed(), passthrough(), None),
-            TerminalState::Completed,
-            Some(&json!("a string")),
-            &source(exec),
-            || Some(json!({"type": "object"})),
-        );
-        assert_eq!(
-            plan,
-            FirePlan::Skip {
-                reason: FireSkipReason::ValidationFailed
-            }
-        );
-    }
-
-    #[test]
-    fn the_outcome_mapping_of_a_failed_source_carries_the_error_and_no_output() {
-        let exec = crate::types::ExecutionId::new();
-        let mapping = serde_json::to_value(InputMapping::Outcome { projection: None }).unwrap();
-        let plan = plan_trigger_fire(
-            &view(json!(["Failed"]), mapping, None),
-            TerminalState::Failed,
-            Some(&json!({"partial": 1})),
-            &source(exec),
-            no_schema,
-        );
-        let FirePlan::Start { input, .. } = plan else {
-            panic!("a failed source starts the target: {plan:?}");
+    let terminal_states: Vec<TerminalState> =
+        serde_json::from_value(trigger.terminal_states.clone()).unwrap_or_default();
+    if !terminal_states.contains(&state) {
+        return FirePlan::Skip {
+            reason: FireSkipReason::StateMismatch,
         };
-        assert_eq!(
-            input,
-            json!({
-                "terminal_state": "FAILED",
-                "source_exec_id": exec.to_string(),
-                "source_workflow_id": "order-1",
-                "source_workflow_name": "source",
-                "output": null,
-                "error": "payment declined",
-            })
-        );
     }
+    let source_output = output.cloned().unwrap_or(Value::Null);
 
-    #[test]
-    fn the_outcome_projection_plucks_one_field() {
-        let exec = crate::types::ExecutionId::new();
-        let mapping = serde_json::to_value(InputMapping::Outcome {
-            projection: Some("error".to_string()),
-        })
-        .unwrap();
-        let plan = plan_trigger_fire(
-            &view(json!(["Failed"]), mapping, None),
-            TerminalState::Failed,
-            None,
-            &source(exec),
-            no_schema,
-        );
-        let FirePlan::Start { input, .. } = plan else {
-            panic!("a failed source starts the target: {plan:?}");
-        };
-        assert_eq!(input, json!("payment declined"));
-    }
-
-    #[test]
-    fn a_mapping_that_does_not_decode_falls_back_to_passthrough() {
-        let exec = crate::types::ExecutionId::new();
-        let plan = plan_trigger_fire(
-            &view(completed(), json!({"type": "Unknown"}), None),
-            TerminalState::Completed,
-            Some(&json!({"v": 1})),
-            &source(exec),
-            no_schema,
-        );
-        let FirePlan::Start { input, .. } = plan else {
-            panic!("the trigger starts its target: {plan:?}");
-        };
-        assert_eq!(input, json!({"v": 1}));
-    }
-
-    #[test]
-    fn a_projection_and_a_static_mapping_build_the_input() {
-        let exec = crate::types::ExecutionId::new();
-        let projection = serde_json::to_value(InputMapping::Projection("a.b".to_string())).unwrap();
-        let fixed = serde_json::to_value(InputMapping::Static(json!(5))).unwrap();
-        for (mapping, expected) in [(projection, json!(2)), (fixed, json!(5))] {
-            let plan = plan_trigger_fire(
-                &view(completed(), mapping, None),
-                TerminalState::Completed,
-                Some(&json!({"a": {"b": 2}})),
-                &source(exec),
-                no_schema,
+    // An unmet guard is a final decision over recorded output, so it
+    // resolves the pair. A guard that this binary cannot read must never
+    // resolve the pair. A later re-entry then evaluates it again. See
+    // `ConditionGate::Invalid` for the limits of that recovery.
+    match gate_stored_condition(trigger.condition.as_ref(), &source_output) {
+        ConditionGate::Pass => {}
+        ConditionGate::Invalid => {
+            tracing::warn!(
+                trigger_id = %trigger.id,
+                source_exec_id = %source.exec_id,
+                "Completion trigger has an unparseable/invalid stored condition; \
+                 failing closed (no fires row — the fire is lost for this terminal \
+                 unless evaluation re-enters; re-trigger the target by hand)."
             );
-            let FirePlan::Start { input, .. } = plan else {
-                panic!("the trigger starts its target: {plan:?}");
+            return FirePlan::Skip {
+                reason: FireSkipReason::ConditionInvalid,
             };
-            assert_eq!(input, expected);
+        }
+        ConditionGate::Unmet => {
+            return FirePlan::Record {
+                outcome: OUTCOME_CONDITION_UNMET,
+            };
         }
     }
 
-    fn request() -> CompletionTriggerRequest {
-        CompletionTriggerRequest {
-            source_workflow_name: "source".to_string(),
-            target_workflow_name: "target".to_string(),
-            ..CompletionTriggerRequest::default()
-        }
+    let mapping: InputMapping =
+        serde_json::from_value(trigger.input_mapping.clone()).unwrap_or(InputMapping::Passthrough);
+    let input = map_target_input(mapping, state, source_output, source);
+    let target_workflow_id = format!("completion-trigger-{}-{}", trigger.id, source.exec_id);
+
+    if let Some(schema) = target_schema()
+        && let Err(violations) = crate::info::validate_against_schema(&schema, &input)
+    {
+        tracing::warn!(
+            trigger_id = %trigger.id,
+            target_workflow_name = %trigger.target_workflow_name,
+            violations = ?violations,
+            "Completion trigger input validation failed; skipping trigger execution."
+        );
+        return FirePlan::Skip {
+            reason: FireSkipReason::ValidationFailed,
+        };
     }
 
-    #[test]
-    fn a_request_takes_the_postgres_defaults() {
-        let registration = request().decode(|_| false, |_| true).unwrap();
-        assert_eq!(registration.terminal_states, vec![TerminalState::Completed]);
-        assert_eq!(registration.input_mapping, InputMapping::Passthrough);
-        assert_eq!(registration.condition, None);
-        assert_eq!(registration.queue_name, None);
-        let id = Uuid::from_u128(3);
-        let fixed = CompletionTriggerRequest {
-            id: Some(id),
-            ..request()
-        };
-        assert_eq!(fixed.decode(|_| false, |_| true).unwrap().id, id);
-    }
-
-    #[test]
-    fn a_request_checks_in_the_postgres_order() {
-        let bad_condition = || CompletionTriggerRequest {
-            condition: Some(json!({"type": "Nope", "data": {}})),
-            ..request()
-        };
-        assert_eq!(
-            bad_condition().decode(|name| name == "target", |_| false),
-            Err(TriggerRequestError::ReservedTarget("target".to_string()))
-        );
-        assert_eq!(
-            bad_condition().decode(|_| false, |_| false),
-            Err(TriggerRequestError::SourceNotRegistered(
-                "source".to_string()
-            ))
-        );
-        assert_eq!(
-            bad_condition().decode(|_| false, |name| name == "source"),
-            Err(TriggerRequestError::TargetNotRegistered(
-                "target".to_string()
-            ))
-        );
-        let refused = bad_condition().decode(|_| false, |_| true).unwrap_err();
-        assert!(
-            matches!(refused, TriggerRequestError::InvalidCondition(_)),
-            "{refused:?}"
-        );
-        assert!(
-            refused
-                .to_string()
-                .starts_with("invalid trigger condition: ")
-        );
-    }
-
-    #[test]
-    fn a_registration_stores_the_postgres_columns() {
-        let guard = TriggerCondition::Exists {
-            path: "ok".to_string(),
-        };
-        let registration = CompletionTriggerRequest {
-            condition: Some(serde_json::to_value(&guard).unwrap()),
-            ..request()
-        }
-        .decode(|_| false, |_| true)
-        .unwrap();
-        let columns = registration.columns().unwrap();
-        assert_eq!(columns.terminal_states, json!(["Completed"]));
-        assert_eq!(columns.input_mapping, json!({"type": "Passthrough"}));
-        assert_eq!(
-            columns.condition,
-            Some(serde_json::to_value(guard).unwrap())
-        );
-    }
-
-    #[cfg(feature = "db")]
-    #[test]
-    fn the_view_has_the_json_shape_of_the_postgres_row() {
-        let row = crate::models::CompletionTriggerDb {
-            id: Uuid::from_u128(9),
-            source_workflow_name: "source".to_string(),
-            terminal_states: json!(["Completed", "Failed"]),
-            target_workflow_name: "target".to_string(),
-            input_mapping: json!({"type": "Passthrough"}),
-            queue_name: Some("q".to_string()),
-            is_static: true,
-            created_at: "2026-12-21T10:00:00.123456Z".parse().unwrap(),
-            updated_at: "2026-12-21T11:00:00Z".parse().unwrap(),
-            condition: None,
-        };
-        let expected = serde_json::to_value(&row).unwrap();
-        assert_eq!(
-            serde_json::to_value(CompletionTriggerView::from(row)).unwrap(),
-            expected
-        );
-        assert_eq!(expected["created_at"], json!("2026-12-21T10:00:00.123456Z"));
+    FirePlan::Start {
+        target_workflow_id,
+        input,
     }
 }
 
@@ -1884,7 +1654,7 @@ async fn relay_gate_checked_start(
                             .filter(fires_dsl::source_exec_id.eq(source_exec_id))
                             .filter(fires_dsl::trigger_id.eq(trigger_id)),
                     )
-                    .set(fires_dsl::outcome.eq(Some("admission_blocked")))
+                    .set(fires_dsl::outcome.eq(Some(OUTCOME_ADMISSION_BLOCKED)))
                     .execute(source_tx)
                     .await
                     .map_err(crate::error::database_error)?;
@@ -2292,6 +2062,19 @@ pub fn evaluate_triggers_for_execution_with_codecs<'a>(
     .boxed()
 }
 
+/// The input schema of `workflow_name`, if its registration declares one.
+#[cfg(feature = "db")]
+fn target_input_schema(workflow_name: &str) -> Option<Value> {
+    let schema_fn = {
+        let lock = GLOBAL_WORKFLOW_METADATA.read().ok();
+        lock.as_ref()
+            .and_then(|guard| guard.as_ref())
+            .and_then(|meta_map| meta_map.get(workflow_name))
+            .and_then(|meta| meta.input_schema)
+    };
+    schema_fn.map(|schema| schema())
+}
+
 /// Evaluate completion triggers for a just-sealed terminal execution.
 ///
 /// Identical to [`evaluate_triggers_for_execution`] except for one thing. A
@@ -2423,15 +2206,14 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
         };
 
         for trigger_db in triggers {
-            let terminal_states: Vec<TerminalState> = serde_json::from_value(trigger_db.terminal_states)
-                .unwrap_or_default();
-
-            if !terminal_states.contains(&state) {
-                continue;
-            }
-
-            let trigger_name = trigger_db.id.to_string();
-            let source_output = decoded_output.clone().unwrap_or(Value::Null);
+            let trigger = CompletionTriggerView::from(trigger_db);
+            let fire_source = FireSource {
+                exec_id,
+                workflow_id: &execution.workflow_id,
+                workflow_name: &execution.workflow_name,
+                error: execution.error.as_deref(),
+            };
+            let trigger_name = trigger.id.to_string();
 
             // Output guard (issue #810), evaluated against the RAW source output.
             // It runs before, and independent of, input mapping. So issue #748 can
@@ -2454,27 +2236,36 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
             // Without one, the fire is lost for this terminal. The warn and counter
             // below are the operator's detection signal (see ConditionGate::Invalid).
             // Neither case fires or errors the terminal commit.
-            match gate_stored_condition(trigger_db.condition.as_ref(), &source_output) {
-                ConditionGate::Pass => {}
-                ConditionGate::Invalid => {
-                    tracing::warn!(
-                        trigger_id = %trigger_db.id,
-                        source_exec_id = %exec_id,
-                        "Completion trigger has an unparseable/invalid stored condition; \
-                         failing closed (no fires row — the fire is lost for this terminal \
-                         unless evaluation re-enters; re-trigger the target by hand)."
-                    );
+            //
+            // Issue #748: an `Outcome` mapping assembles the terminal-outcome
+            // envelope from the execution row loaded above. This one
+            // `target_input` flows to BOTH the same-shard start and the
+            // cross-shard outbox row below. So inline/outbox parity (AC5) holds by
+            // construction.
+            //
+            // The shared fire plan holds the state check, the guard, the input
+            // mapping and the target schema check. The SQLite backend runs the
+            // same plan, so both backends decide each trigger the same way.
+            let plan = plan_trigger_fire(
+                &trigger,
+                state,
+                decoded_output.as_ref(),
+                &fire_source,
+                || target_input_schema(&trigger.target_workflow_name),
+            );
+            let (target_workflow_id, target_input) = match plan {
+                FirePlan::Skip { reason } => {
                     if let Some(m) = metrics {
-                        m.record_completion_trigger_skipped(&trigger_name, "condition_invalid");
+                        reason.record(m, &trigger_name);
                     }
                     continue;
                 }
-                ConditionGate::Unmet => {
+                FirePlan::Record { outcome } => {
                     let inserted = diesel::insert_into(fires_dsl::harvest_completion_trigger_fires)
                         .values(&NewCompletionTriggerFireDb {
                             source_exec_id: exec_id.as_uuid(),
-                            trigger_id: trigger_db.id,
-                            outcome: Some("condition_unmet".to_string()),
+                            trigger_id: trigger.id,
+                            outcome: Some(outcome.to_string()),
                             // A resolved-skip never picks a target (issue #1401).
                             target_shard: None,
                             target_workflow_name: None,
@@ -2485,7 +2276,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         .map_err(crate::error::database_error)?;
                     if let Some(m) = metrics {
                         if inserted > 0 {
-                            m.record_completion_trigger_skipped(&trigger_name, "condition_unmet");
+                            m.record_completion_trigger_skipped(&trigger_name, outcome);
                         } else {
                             // Redelivery of an already-resolved (fired or
                             // skipped) pair — same dedupe signal as today.
@@ -2494,70 +2285,11 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                     }
                     continue;
                 }
-            }
-
-            let input_mapping: InputMapping = serde_json::from_value(trigger_db.input_mapping)
-                .unwrap_or(InputMapping::Passthrough);
-
-            let target_input = match input_mapping {
-                InputMapping::Passthrough => source_output,
-                InputMapping::Static(v) => v,
-                InputMapping::Projection(ref path) => project_json_path(&source_output, path),
-                // Issue #748: assemble the terminal-outcome envelope from the execution
-                // row loaded above. `output` is threaded only on a COMPLETED source
-                // (else NULL). `error` carries the failure or cancel reason. This one
-                // `target_input` flows to BOTH the same-shard start and the cross-shard
-                // outbox row below. So inline/outbox parity (AC5) holds by construction.
-                InputMapping::Outcome { ref projection } => {
-                    // Reuse the owned `source_output` clone from the guard above on
-                    // a COMPLETED source. That avoids re-borrowing
-                    // `execution.output` and cloning it again inside the builder.
-                    // This arm does not otherwise use `source_output`, so the
-                    // move is free.
-                    let output_for_env = if matches!(state, TerminalState::Completed) {
-                        Some(source_output)
-                    } else {
-                        None
-                    };
-                    let envelope = build_outcome_envelope(
-                        exec_id,
-                        state,
-                        &execution.workflow_id,
-                        &execution.workflow_name,
-                        output_for_env,
-                        execution.error.as_deref(),
-                    );
-                    match projection {
-                        Some(path) => project_json_path(&envelope, path),
-                        None => envelope,
-                    }
-                }
+                FirePlan::Start {
+                    target_workflow_id,
+                    input,
+                } => (target_workflow_id, input),
             };
-
-            let target_workflow_id = format!("completion-trigger-{}-{}", trigger_db.id, exec_id);
-
-            // Validate mapped inputs against the target schema
-            if let Some(ref target_schema_fn) = {
-                let lock = GLOBAL_WORKFLOW_METADATA.read().ok();
-                lock.as_ref()
-                    .and_then(|guard| guard.as_ref())
-                    .and_then(|meta_map| meta_map.get(&trigger_db.target_workflow_name))
-                    .and_then(|meta| meta.input_schema)
-            } {
-                let schema = target_schema_fn();
-                if let Err(violations) = crate::info::validate_against_schema(&schema, &target_input) {
-                    tracing::warn!(
-                        trigger_id = %trigger_db.id,
-                        target_workflow_name = %trigger_db.target_workflow_name,
-                        violations = ?violations,
-                        "Completion trigger input validation failed; skipping trigger execution."
-                    );
-                    if let Some(m) = metrics {
-                        m.record_completion_trigger_fired(&trigger_db.id.to_string(), "validation_failed");
-                    }
-                    continue;
-                }
-            }
 
             // Resolve routing and target metadata BEFORE the fires-row insert. Then
             // the admission-gate check (issue #618) can evaluate every scope
@@ -2571,7 +2303,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                     tracing::error!("[completion_trigger] GLOBAL_SHARD_ROUTER is not initialized.");
                     crate::error::database_error(diesel::result::Error::RollbackTransaction)
                 })?;
-            let target_shard = router.pick_for_new_workflow(&trigger_db.target_workflow_name, &target_workflow_id);
+            let target_shard = router.pick_for_new_workflow(&trigger.target_workflow_name, &target_workflow_id);
             // The row's own residence, not the id's origin (issue #1317).
             // `execution` was loaded from THIS connection above, so
             // `execution.shard_id` is exactly where it lives. This is
@@ -2584,7 +2316,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                 let lock = GLOBAL_WORKFLOW_METADATA.read().ok();
                 lock.as_ref()
                     .and_then(|guard| guard.as_ref())
-                    .and_then(|meta_map| meta_map.get(&trigger_db.target_workflow_name))
+                    .and_then(|meta_map| meta_map.get(&trigger.target_workflow_name))
                     .map_or((None, None, None, None), |meta| {
                         (
                             meta.owner.clone(),
@@ -2596,7 +2328,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
             };
             // Issues #2387, #2406 and #2511: the target takes its declared
             // run defaults, any operator override and the fleet ceilings.
-            let run_defaults = target_run_defaults(&trigger_db.target_workflow_name);
+            let run_defaults = target_run_defaults(&trigger.target_workflow_name);
             let target_sla = run_defaults.sla.and_then(|d| std::time::Duration::try_from(d).ok());
 
             // Issue #618: completion triggers are an in-process start producer and
@@ -2637,14 +2369,14 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
             // same-shard branch resolves it lazily as before).
             let mut resolved_queue: Option<String> = None;
             if let Some(cache) = crate::admission_gate::global_admission_gate_cache() {
-                let gate_queue = if let Some(ref q) = trigger_db.queue_name {
+                let gate_queue = if let Some(ref q) = trigger.queue_name {
                     q.clone()
                 } else if target_shard == source_shard {
                     // Same-shard target: the source transaction connection IS the
                     // target shard's connection, so resolve directly, with no extra DB
                     // round trip. That keeps the no-gate/same-shard common case cheap.
                     // The single-resolution reuse (F9) below still applies.
-                    resolve_target_queue(conn, &trigger_db.target_workflow_name, target_shard).await
+                    resolve_target_queue(conn, &trigger.target_workflow_name, target_shard).await
                 } else {
                     // Cross-shard target (issue #618): the outbox relay resolves the
                     // ACTUAL start queue on the TARGET connection at fire time (see
@@ -2659,20 +2391,20 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                     // shard-independent default queue, never the source connection.
                     // Fleet/name gates still match. Only a schedule-override Queue gate
                     // could be missed in that double-fault edge.
-                    resolve_cross_shard_target_queue(&trigger_db.target_workflow_name, target_shard)
+                    resolve_cross_shard_target_queue(&trigger.target_workflow_name, target_shard)
                         .await
                 };
                 resolved_queue = Some(gate_queue.clone());
                 if let Some((_gate_id, reason, scope_kind)) = cache.check_cached(
-                    &trigger_db.target_workflow_name,
+                    &trigger.target_workflow_name,
                     &gate_queue,
                     target_shard.as_i32(),
                     target_owner.as_deref(),
                 ) {
                     tracing::info!(
-                        trigger_id = %trigger_db.id,
+                        trigger_id = %trigger.id,
                         source_exec_id = %exec_id,
-                        target_workflow_name = %trigger_db.target_workflow_name,
+                        target_workflow_name = %trigger.target_workflow_name,
                         scope_kind = %scope_kind,
                         reason = %reason,
                         "Completion trigger start blocked by a cached admission gate; \
@@ -2682,13 +2414,13 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         diesel::insert_into(fires_dsl::harvest_completion_trigger_fires)
                             .values(&NewCompletionTriggerFireDb {
                                 source_exec_id: exec_id.as_uuid(),
-                                trigger_id: trigger_db.id,
-                                outcome: Some("admission_blocked".to_string()),
+                                trigger_id: trigger.id,
+                                outcome: Some(OUTCOME_ADMISSION_BLOCKED.to_string()),
                                 // The target was resolved before the gate
                                 // blocked it (issue #1401).
                                 target_shard: Some(target_shard.as_i32()),
                                 target_workflow_name: Some(
-                                    trigger_db.target_workflow_name.clone(),
+                                    trigger.target_workflow_name.clone(),
                                 ),
                             })
                             .on_conflict_do_nothing()
@@ -2724,7 +2456,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
             let inserted = diesel::insert_into(fires_dsl::harvest_completion_trigger_fires)
                 .values(&NewCompletionTriggerFireDb {
                     source_exec_id: exec_id.as_uuid(),
-                    trigger_id: trigger_db.id,
+                    trigger_id: trigger.id,
                     // NULL outcome = fired (issue #810 reserves the column
                     // for resolved-skip reasons).
                     outcome: None,
@@ -2736,7 +2468,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                     // `sync_completion_triggers` can update in place (issue
                     // #1401).
                     target_shard: Some(target_shard.as_i32()),
-                    target_workflow_name: Some(trigger_db.target_workflow_name.clone()),
+                    target_workflow_name: Some(trigger.target_workflow_name.clone()),
                 })
                 .on_conflict_do_nothing()
                 .execute(conn)
@@ -2752,7 +2484,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
 
             // Issue #2407: an operator override wins over the declared limit.
             let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
-                target_concurrency(&trigger_db.target_workflow_name)
+                target_concurrency(&trigger.target_workflow_name)
                     .map_or((None, None, crate::concurrency::ConcurrencyOnConflict::Defer), |policy| {
                         let key = crate::concurrency::resolve_concurrency_key(policy.key_expr, &target_input);
                         (key, Some(policy.limit), policy.on_conflict)
@@ -2763,7 +2495,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                 let lock = GLOBAL_WORKFLOW_METADATA.read().ok();
                 lock.as_ref()
                     .and_then(|guard| guard.as_ref())
-                    .and_then(|meta_map| meta_map.get(&trigger_db.target_workflow_name))
+                    .and_then(|meta_map| meta_map.get(&trigger.target_workflow_name))
                     .and_then(|meta| meta.max_input_bytes)
                     .map_or(global_default, |per_wf| per_wf.max(global_default))
             };
@@ -2776,10 +2508,10 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                 // F9); only resolve here when no gate cache was installed.
                 let queue_name = if let Some(q) = resolved_queue.take() {
                     q
-                } else if let Some(ref q) = trigger_db.queue_name {
+                } else if let Some(ref q) = trigger.queue_name {
                     q.clone()
                 } else {
-                    resolve_target_queue(conn, &trigger_db.target_workflow_name, target_shard).await
+                    resolve_target_queue(conn, &trigger.target_workflow_name, target_shard).await
                 };
 
                 let target_exec_id = crate::types::ExecutionId::new_for_shard(target_shard);
@@ -2826,7 +2558,7 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         // A completion-trigger start is not a schedule fire (issue #534).
                         // Only builder-wide callback targets apply (issue #605).
                         ..StartWorkflowParams::new(
-                            &trigger_db.target_workflow_name,
+                            &trigger.target_workflow_name,
                             &target_workflow_id,
                             target_exec_id,
                             target_input.clone(),
@@ -2858,8 +2590,8 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         ..
                     }) => {
                         tracing::warn!(
-                            trigger_id = %trigger_db.id,
-                            target_workflow_name = %trigger_db.target_workflow_name,
+                            trigger_id = %trigger.id,
+                            target_workflow_name = %trigger.target_workflow_name,
                             kind = %kind,
                             observed_bytes = observed_bytes,
                             cap_bytes = cap_bytes,
@@ -2875,9 +2607,9 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         diesel::update(
                             fires_dsl::harvest_completion_trigger_fires
                                 .filter(fires_dsl::source_exec_id.eq(exec_id.as_uuid()))
-                                .filter(fires_dsl::trigger_id.eq(trigger_db.id)),
+                                .filter(fires_dsl::trigger_id.eq(trigger.id)),
                         )
-                        .set(fires_dsl::outcome.eq(Some("payload_too_large")))
+                        .set(fires_dsl::outcome.eq(Some(OUTCOME_PAYLOAD_TOO_LARGE)))
                         .execute(conn)
                         .await
                         .map_err(crate::error::database_error)?;
@@ -2927,8 +2659,8 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         ..
                     }) => {
                         tracing::info!(
-                            trigger_id = %trigger_db.id,
-                            target_workflow_name = %trigger_db.target_workflow_name,
+                            trigger_id = %trigger.id,
+                            target_workflow_name = %trigger.target_workflow_name,
                             quota_key = %key,
                             resource = %resource,
                             limit,
@@ -2947,14 +2679,14 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         )
                         .values(&NewCompletionTriggerOutboxDb {
                             source_exec_id: exec_id.as_uuid(),
-                            trigger_id: trigger_db.id,
+                            trigger_id: trigger.id,
                             target_shard: source_shard.as_i32(),
-                            target_workflow_name: trigger_db.target_workflow_name.clone(),
+                            target_workflow_name: trigger.target_workflow_name.clone(),
                             target_workflow_id: target_workflow_id.clone(),
                             // The row stores the input in the column form
                             // (issue #2043). The relay decodes it.
                             target_input: codecs.encode_column(&target_input)?,
-                            queue_name: trigger_db.queue_name.clone(),
+                            queue_name: trigger.queue_name.clone(),
                             concurrency_key: concurrency_key.clone(),
                             concurrency_limit: concurrency_limit
                                 .map(|l| i32::try_from(l).unwrap_or(i32::MAX)),
@@ -2971,13 +2703,13 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                         deferred_starts.push(DeferredTriggerStart {
                             outbox_id: outbox_row.id,
                             source_exec_id: exec_id.as_uuid(),
-                            trigger_id: trigger_db.id,
+                            trigger_id: trigger.id,
                             source_shard,
                             target_shard: source_shard,
-                            target_workflow_name: trigger_db.target_workflow_name.clone(),
+                            target_workflow_name: trigger.target_workflow_name.clone(),
                             target_workflow_id,
                             target_input,
-                            queue_name: trigger_db.queue_name.clone(),
+                            queue_name: trigger.queue_name.clone(),
                             concurrency_key,
                             concurrency_limit,
                             concurrency_on_conflict,
@@ -3041,14 +2773,14 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                 let outbox_row = diesel::insert_into(crate::schema::harvest_completion_trigger_outbox::table)
                     .values(&NewCompletionTriggerOutboxDb {
                         source_exec_id: exec_id.as_uuid(),
-                        trigger_id: trigger_db.id,
+                        trigger_id: trigger.id,
                         target_shard: target_shard.as_i32(),
-                        target_workflow_name: trigger_db.target_workflow_name.clone(),
+                        target_workflow_name: trigger.target_workflow_name.clone(),
                         target_workflow_id: target_workflow_id.clone(),
                         // The row stores the input in the column form
                         // (issue #2043). The relay decodes it.
                         target_input: codecs.encode_column(&target_input)?,
-                        queue_name: trigger_db.queue_name.clone(),
+                        queue_name: trigger.queue_name.clone(),
                         concurrency_key: concurrency_key.clone(),
                         concurrency_limit: concurrency_limit.map(|l| i32::try_from(l).unwrap_or(i32::MAX)),
                         priority: serde_json::to_value(Priority::default()).unwrap_or(Value::Null),
@@ -3062,13 +2794,13 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
                 deferred_starts.push(DeferredTriggerStart {
                     outbox_id: outbox_row.id,
                     source_exec_id: exec_id.as_uuid(),
-                    trigger_id: trigger_db.id,
+                    trigger_id: trigger.id,
                     source_shard,
                     target_shard,
-                    target_workflow_name: trigger_db.target_workflow_name.clone(),
+                    target_workflow_name: trigger.target_workflow_name.clone(),
                     target_workflow_id,
                     target_input,
-                    queue_name: trigger_db.queue_name.clone(),
+                    queue_name: trigger.queue_name.clone(),
                     concurrency_key,
                     concurrency_limit,
                     concurrency_on_conflict,
@@ -3611,7 +3343,7 @@ pub async fn enforce_completion_triggers_outbox_with_codecs(
                                 .filter(fires_dsl::source_exec_id.eq(task.source_exec_id))
                                 .filter(fires_dsl::trigger_id.eq(task.trigger_id)),
                         )
-                        .set(fires_dsl::outcome.eq(Some("payload_too_large")))
+                        .set(fires_dsl::outcome.eq(Some(OUTCOME_PAYLOAD_TOO_LARGE)))
                         .execute(tx)
                         .await
                         .map_err(crate::error::database_error)?;
@@ -4824,5 +4556,353 @@ mod tests {
             Ceilings::default(),
         );
         assert_eq!(got.chain_execution_timeout, None);
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn view(states: Value, mapping: Value, condition: Option<Value>) -> CompletionTriggerView {
+        CompletionTriggerView {
+            id: Uuid::from_u128(7),
+            source_workflow_name: "source".to_string(),
+            terminal_states: states,
+            target_workflow_name: "target".to_string(),
+            input_mapping: mapping,
+            queue_name: None,
+            is_static: false,
+            created_at: jiff::Timestamp::UNIX_EPOCH,
+            updated_at: jiff::Timestamp::UNIX_EPOCH,
+            condition,
+        }
+    }
+
+    fn passthrough() -> Value {
+        serde_json::to_value(InputMapping::Passthrough).unwrap()
+    }
+
+    fn completed() -> Value {
+        json!(["Completed"])
+    }
+
+    fn source(exec_id: crate::types::ExecutionId) -> FireSource<'static> {
+        FireSource {
+            exec_id,
+            workflow_id: "order-1",
+            workflow_name: "source",
+            error: Some("payment declined"),
+        }
+    }
+
+    fn no_schema() -> Option<Value> {
+        None
+    }
+
+    #[test]
+    fn a_state_mismatch_skips_with_no_row_and_no_metric() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), None),
+            TerminalState::Failed,
+            Some(&json!({"ok": true})),
+            &source(exec),
+            || panic!("a state mismatch reads no schema"),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::StateMismatch
+            }
+        );
+    }
+
+    #[test]
+    fn stored_states_that_do_not_decode_match_no_state() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(json!("not a list"), passthrough(), None),
+            TerminalState::Completed,
+            None,
+            &source(exec),
+            no_schema,
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::StateMismatch
+            }
+        );
+    }
+
+    #[test]
+    fn an_invalid_stored_condition_skips_with_no_row() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(
+                completed(),
+                passthrough(),
+                Some(json!({"type": "NoSuchOperator", "data": {}})),
+            ),
+            TerminalState::Completed,
+            Some(&json!({"ok": true})),
+            &source(exec),
+            || panic!("an invalid guard reads no schema"),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::ConditionInvalid
+            }
+        );
+    }
+
+    #[test]
+    fn an_unmet_condition_records_a_row() {
+        let exec = crate::types::ExecutionId::new();
+        let guard = serde_json::to_value(TriggerCondition::Eq {
+            path: "ok".to_string(),
+            value: json!(true),
+        })
+        .unwrap();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), Some(guard)),
+            TerminalState::Completed,
+            Some(&json!({"ok": false})),
+            &source(exec),
+            || panic!("an unmet guard reads no schema"),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Record {
+                outcome: OUTCOME_CONDITION_UNMET
+            }
+        );
+    }
+
+    #[test]
+    fn a_met_condition_starts_the_target_with_the_passthrough_input() {
+        let exec = crate::types::ExecutionId::new();
+        let guard = serde_json::to_value(TriggerCondition::Eq {
+            path: "ok".to_string(),
+            value: json!(true),
+        })
+        .unwrap();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), Some(guard)),
+            TerminalState::Completed,
+            Some(&json!({"ok": true})),
+            &source(exec),
+            no_schema,
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Start {
+                target_workflow_id: format!("completion-trigger-{}-{exec}", Uuid::from_u128(7)),
+                input: json!({"ok": true}),
+            }
+        );
+    }
+
+    #[test]
+    fn a_schema_violation_skips_with_no_row() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(completed(), passthrough(), None),
+            TerminalState::Completed,
+            Some(&json!("a string")),
+            &source(exec),
+            || Some(json!({"type": "object"})),
+        );
+        assert_eq!(
+            plan,
+            FirePlan::Skip {
+                reason: FireSkipReason::ValidationFailed
+            }
+        );
+    }
+
+    #[test]
+    fn the_outcome_mapping_of_a_failed_source_carries_the_error_and_no_output() {
+        let exec = crate::types::ExecutionId::new();
+        let mapping = serde_json::to_value(InputMapping::Outcome { projection: None }).unwrap();
+        let plan = plan_trigger_fire(
+            &view(json!(["Failed"]), mapping, None),
+            TerminalState::Failed,
+            Some(&json!({"partial": 1})),
+            &source(exec),
+            no_schema,
+        );
+        let FirePlan::Start { input, .. } = plan else {
+            panic!("a failed source starts the target: {plan:?}");
+        };
+        assert_eq!(
+            input,
+            json!({
+                "terminal_state": "FAILED",
+                "source_exec_id": exec.to_string(),
+                "source_workflow_id": "order-1",
+                "source_workflow_name": "source",
+                "output": null,
+                "error": "payment declined",
+            })
+        );
+    }
+
+    #[test]
+    fn the_outcome_projection_plucks_one_field() {
+        let exec = crate::types::ExecutionId::new();
+        let mapping = serde_json::to_value(InputMapping::Outcome {
+            projection: Some("error".to_string()),
+        })
+        .unwrap();
+        let plan = plan_trigger_fire(
+            &view(json!(["Failed"]), mapping, None),
+            TerminalState::Failed,
+            None,
+            &source(exec),
+            no_schema,
+        );
+        let FirePlan::Start { input, .. } = plan else {
+            panic!("a failed source starts the target: {plan:?}");
+        };
+        assert_eq!(input, json!("payment declined"));
+    }
+
+    #[test]
+    fn a_mapping_that_does_not_decode_falls_back_to_passthrough() {
+        let exec = crate::types::ExecutionId::new();
+        let plan = plan_trigger_fire(
+            &view(completed(), json!({"type": "Unknown"}), None),
+            TerminalState::Completed,
+            Some(&json!({"v": 1})),
+            &source(exec),
+            no_schema,
+        );
+        let FirePlan::Start { input, .. } = plan else {
+            panic!("the trigger starts its target: {plan:?}");
+        };
+        assert_eq!(input, json!({"v": 1}));
+    }
+
+    #[test]
+    fn a_projection_and_a_static_mapping_build_the_input() {
+        let exec = crate::types::ExecutionId::new();
+        let projection = serde_json::to_value(InputMapping::Projection("a.b".to_string())).unwrap();
+        let fixed = serde_json::to_value(InputMapping::Static(json!(5))).unwrap();
+        for (mapping, expected) in [(projection, json!(2)), (fixed, json!(5))] {
+            let plan = plan_trigger_fire(
+                &view(completed(), mapping, None),
+                TerminalState::Completed,
+                Some(&json!({"a": {"b": 2}})),
+                &source(exec),
+                no_schema,
+            );
+            let FirePlan::Start { input, .. } = plan else {
+                panic!("the trigger starts its target: {plan:?}");
+            };
+            assert_eq!(input, expected);
+        }
+    }
+
+    fn request() -> CompletionTriggerRequest {
+        CompletionTriggerRequest {
+            source_workflow_name: "source".to_string(),
+            target_workflow_name: "target".to_string(),
+            ..CompletionTriggerRequest::default()
+        }
+    }
+
+    #[test]
+    fn a_request_takes_the_postgres_defaults() {
+        let registration = request().decode(|_| false, |_| true).unwrap();
+        assert_eq!(registration.terminal_states, vec![TerminalState::Completed]);
+        assert_eq!(registration.input_mapping, InputMapping::Passthrough);
+        assert_eq!(registration.condition, None);
+        assert_eq!(registration.queue_name, None);
+        let id = Uuid::from_u128(3);
+        let fixed = CompletionTriggerRequest {
+            id: Some(id),
+            ..request()
+        };
+        assert_eq!(fixed.decode(|_| false, |_| true).unwrap().id, id);
+    }
+
+    #[test]
+    fn a_request_checks_in_the_postgres_order() {
+        let bad_condition = || CompletionTriggerRequest {
+            condition: Some(json!({"type": "Nope", "data": {}})),
+            ..request()
+        };
+        assert_eq!(
+            bad_condition().decode(|name| name == "target", |_| false),
+            Err(TriggerRequestError::ReservedTarget("target".to_string()))
+        );
+        assert_eq!(
+            bad_condition().decode(|_| false, |_| false),
+            Err(TriggerRequestError::SourceNotRegistered(
+                "source".to_string()
+            ))
+        );
+        assert_eq!(
+            bad_condition().decode(|_| false, |name| name == "source"),
+            Err(TriggerRequestError::TargetNotRegistered(
+                "target".to_string()
+            ))
+        );
+        let refused = bad_condition().decode(|_| false, |_| true).unwrap_err();
+        assert!(
+            matches!(refused, TriggerRequestError::InvalidCondition(_)),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .starts_with("invalid trigger condition: ")
+        );
+    }
+
+    #[test]
+    fn a_registration_stores_the_postgres_columns() {
+        let guard = TriggerCondition::Exists {
+            path: "ok".to_string(),
+        };
+        let registration = CompletionTriggerRequest {
+            condition: Some(serde_json::to_value(&guard).unwrap()),
+            ..request()
+        }
+        .decode(|_| false, |_| true)
+        .unwrap();
+        let columns = registration.columns().unwrap();
+        assert_eq!(columns.terminal_states, json!(["Completed"]));
+        assert_eq!(columns.input_mapping, json!({"type": "Passthrough"}));
+        assert_eq!(
+            columns.condition,
+            Some(serde_json::to_value(guard).unwrap())
+        );
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_view_has_the_json_shape_of_the_postgres_row() {
+        let row = crate::models::CompletionTriggerDb {
+            id: Uuid::from_u128(9),
+            source_workflow_name: "source".to_string(),
+            terminal_states: json!(["Completed", "Failed"]),
+            target_workflow_name: "target".to_string(),
+            input_mapping: json!({"type": "Passthrough"}),
+            queue_name: Some("q".to_string()),
+            is_static: true,
+            created_at: "2026-12-21T10:00:00.123456Z".parse().unwrap(),
+            updated_at: "2026-12-21T11:00:00Z".parse().unwrap(),
+            condition: None,
+        };
+        let expected = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            serde_json::to_value(CompletionTriggerView::from(row)).unwrap(),
+            expected
+        );
+        assert_eq!(expected["created_at"], json!("2026-12-21T10:00:00.123456Z"));
     }
 }

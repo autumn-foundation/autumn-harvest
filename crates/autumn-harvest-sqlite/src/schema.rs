@@ -553,10 +553,13 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     chain_execution_timeout_ms INTEGER,    -- the chain lifetime cap in milliseconds.
                                            -- NULL = no chain cap. A retry and a
                                            -- continue-as-new copy it.
-    chain_deadline_at INTEGER              -- the epoch-millisecond chain deadline,
+    chain_deadline_at INTEGER,             -- the epoch-millisecond chain deadline,
                                            -- anchored at the first run of the chain.
                                            -- NULL = no chain deadline. A pause never
                                            -- moves it.
+    completion_callbacks TEXT              -- the per-run callback targets as a JSON
+                                           -- list, as the start request gave them.
+                                           -- NULL = only the builder defaults apply.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -1421,6 +1424,103 @@ CREATE TABLE IF NOT EXISTS harvest_activity_default_overrides (
         OR max_concurrent IS NOT NULL
     )
 );
+
+-- The completion triggers of this file, as on Postgres. A row starts a run of
+-- its target type when a run of its source type ends in one of its states.
+-- The JSON columns keep the Postgres JSON, so the fire plan of core reads
+-- both backends the same way. The `_us` columns hold epoch microseconds.
+-- The tables of this block are new, so `CREATE TABLE IF NOT EXISTS` adds
+-- them to an older file. An older file holds no row, so nothing fires.
+CREATE TABLE IF NOT EXISTS harvest_completion_triggers (
+    id                   TEXT    PRIMARY KEY,
+    source_workflow_name TEXT    NOT NULL,
+    terminal_states      TEXT    NOT NULL,   -- a JSON list of state names.
+    target_workflow_name TEXT    NOT NULL,
+    input_mapping        TEXT    NOT NULL,   -- the JSON of an `InputMapping`.
+    queue_name           TEXT,
+    is_static            INTEGER NOT NULL DEFAULT 0 CHECK (is_static IN (0, 1)),
+    created_at_us        INTEGER NOT NULL,
+    updated_at_us        INTEGER NOT NULL,
+    condition            TEXT                -- the JSON of the output guard. NULL =
+                                             -- the trigger always fires.
+);
+-- The terminal hook reads the triggers of one source type.
+CREATE INDEX IF NOT EXISTS idx_harvest_completion_triggers_source
+    ON harvest_completion_triggers (source_workflow_name);
+
+-- One row for each (source run, trigger) pair that a terminal resolved. The
+-- key makes each fire happen once. A NULL `outcome` is a fire. Another value
+-- names a resolved skip. The target columns record the target at fire time.
+CREATE TABLE IF NOT EXISTS harvest_completion_trigger_fires (
+    source_exec_id       TEXT    NOT NULL,
+    trigger_id           TEXT    NOT NULL,
+    fired_at_us          INTEGER NOT NULL,
+    outcome              TEXT,
+    target_shard         INTEGER,
+    target_workflow_name TEXT,
+    PRIMARY KEY (source_exec_id, trigger_id)
+);
+-- Retention reads the fires rows by age.
+CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_fires_fired_at
+    ON harvest_completion_trigger_fires (fired_at_us);
+
+-- The target starts that wait for a retry, as on Postgres. A full quota at
+-- the target puts a start here. `target_input` holds the column form of the
+-- input. `next_attempt_at` holds epoch milliseconds, as the wake reads
+-- them. NULL means that the row is due at once. `tenant` is the tenant of
+-- the source run, and the target run gets it.
+CREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (
+    id                       TEXT    PRIMARY KEY,
+    source_exec_id           TEXT    NOT NULL,
+    trigger_id               TEXT    NOT NULL,
+    target_shard             INTEGER NOT NULL,
+    target_workflow_name     TEXT    NOT NULL,
+    target_workflow_id       TEXT    NOT NULL,
+    target_input             TEXT    NOT NULL,
+    queue_name               TEXT,
+    concurrency_key          TEXT,
+    concurrency_limit        INTEGER,
+    priority                 TEXT    NOT NULL,
+    max_workflow_input_bytes INTEGER NOT NULL,
+    created_at_us            INTEGER NOT NULL,
+    next_attempt_at          INTEGER,
+    tenant                   TEXT
+);
+-- The relay reads the due rows, the oldest first.
+CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_outbox_next_attempt
+    ON harvest_completion_trigger_outbox (next_attempt_at, created_at_us);
+
+-- The completion callback deliveries of this file, as on Postgres. A
+-- terminal writes one row for each matching target. The unique key keeps
+-- one row for each (run, target) pair, so a second terminal pass adds none.
+-- `payload` holds the column form of the envelope. `next_attempt_at` holds
+-- epoch milliseconds, as the wake reads them.
+CREATE TABLE IF NOT EXISTS harvest_completion_deliveries (
+    id              TEXT    PRIMARY KEY,
+    exec_id         TEXT    NOT NULL,
+    callback_index  INTEGER NOT NULL,
+    workflow_name   TEXT    NOT NULL,
+    workflow_id     TEXT    NOT NULL,
+    target_url      TEXT    NOT NULL,
+    event_filter    TEXT    NOT NULL,
+    terminal_state  TEXT    NOT NULL,
+    payload         TEXT    NOT NULL,
+    state           TEXT    NOT NULL DEFAULT 'PENDING', -- PENDING | INFLIGHT |
+                                                        -- DELIVERED | FAILED
+    attempt         INTEGER NOT NULL DEFAULT 0,
+    max_attempts    INTEGER NOT NULL,
+    retry_policy    TEXT    NOT NULL,
+    next_attempt_at INTEGER NOT NULL,
+    last_status     INTEGER,
+    last_error      TEXT,
+    created_at_us   INTEGER NOT NULL,
+    updated_at_us   INTEGER NOT NULL,
+    delivered_at_us INTEGER,
+    UNIQUE (exec_id, callback_index)
+);
+-- The delivery pump reads the due rows of one state.
+CREATE INDEX IF NOT EXISTS idx_harvest_completion_deliveries_due
+    ON harvest_completion_deliveries (state, next_attempt_at);
 "
 );
 
@@ -1607,6 +1707,10 @@ use crate::error::SqliteResult;
 /// - **chain lifetime cap** — `harvest_executions.chain_execution_timeout_ms`
 ///   and `chain_deadline_at`. Each is nullable, so an old row has no chain
 ///   cap and no chain deadline.
+/// - **completion triggers and callbacks** — `harvest_executions.completion_callbacks`,
+///   the per-run callback targets. It is nullable, so an old run has only the
+///   builder defaults. The four completion tables are new, so the base
+///   [`SCHEMA`] adds them.
 ///
 /// # Errors
 ///
@@ -1718,7 +1822,20 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT",
     )?;
     add_chain_columns(conn)?;
+    add_completion_callbacks(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the per-run callback targets to an older file. An old run has only
+/// the builder defaults.
+fn add_completion_callbacks(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "completion_callbacks",
+        "ALTER TABLE harvest_executions ADD COLUMN completion_callbacks TEXT",
+    )?;
+    Ok(())
 }
 
 /// Add the chain lifetime cap of a run to an older file. An old row has no
