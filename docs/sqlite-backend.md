@@ -2887,6 +2887,32 @@ backends:
 Read them with `SqliteRuntime::stream_chunks_after` or
 `SqliteReader::stream_chunks_after`.
 
+`PublishProgress` and an activity's `publish_progress` are ephemeral, as
+on Postgres. They write nothing. SQLite has no `NOTIFY`, so a
+`ProgressSink` takes the place of `pg_notify`. Install one with
+`SqliteRuntime::set_progress_sink`. Without a sink, each chunk drops.
+
+- The runtime gives the chunks of a cycle to the sink after its commit.
+  A cycle that rolls back delivers none, as a rolled-back `pg_notify`
+  sends none.
+- The core `collect_progress_chunks` applies the cap of 10,000 chunks per
+  cycle on both backends. The runtime logs one `WARN` with the count of
+  the dropped chunks.
+- A workflow chunk carries the epoch-prefixed `seq` of Postgres. A run
+  that is driven again at the same position sends the same `seq` again,
+  so a reader keeps the first copy.
+- A terminal cycle delivers the chunks that it published before its
+  outcome.
+- Each committed cycle with a durable chunk calls `wake_durable` once.
+  That is the wake of the durable stream.
+- An activity attempt gets the sink as its `ActivityProgressSink`. Its
+  chunks carry the attempt number and an index from 0. A local activity
+  gets no sink, as on Postgres, so its chunks drop.
+
+The plugin installs a sink that feeds an in-process hub. The chunks and
+the wakes never leave the process. See
+[`sqlite-plugin.md`](sqlite-plugin.md#how-it-runs).
+
 `RecordLog` goes to `harvest_workflow_logs` when a log policy is set (issue
 #2468). Set it with `set_workflow_log_policy(Some(WorkflowLogPolicy::new()))`.
 The rules are those of Postgres (issue #790):

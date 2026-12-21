@@ -103,7 +103,8 @@ A complete, runnable version is in
 - **Polling drive model.** SQLite has no push notification, so instead of
   `LISTEN`/`NOTIFY` you *drive* the runtime: `poll_once` / `run_until_blocked` /
   `run_until_idle` drain all ready work and re-run the workflow until every run
-  is terminal or blocked on external input.
+  is terminal or blocked on external input. Live progress goes to a
+  `ProgressSink` after each commit, in the same process only.
 - **Queries (issue #2022).** `rt.query(exec, "name", args).await` calls a
   handler that `ctx.register_query` registered. It replays the stored history
   to the run's frontier and writes nothing. A terminal run answers with the

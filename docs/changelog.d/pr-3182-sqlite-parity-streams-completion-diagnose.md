@@ -12,3 +12,13 @@ removes the chunks with the run, and an erasure deletes them and reports
 in a later change. Tests: `durable_stream` in the SQLite integration
 suite, and the `bookkeeping` conformance scenario, which now compares the
 stored chunks of each run.
+
+**The SQLite runtime delivers ephemeral progress.** It dropped each
+`ctx.publish_progress` chunk and each activity chunk before. The runtime
+now gives the chunks of a committed cycle to a `ProgressSink`, under the
+Postgres cap per cycle, and wakes the durable stream once per cycle with
+a durable chunk. A rolled-back cycle delivers nothing. The plugin feeds an
+in-process stream hub from each driver. `HarvestSqlite::subscribe_progress`
+and `subscribe_durable` read it. The streams never leave the process.
+Tests: `publish_progress` in the SQLite integration suite and
+`sqlite::stream_hub` in the plugin.

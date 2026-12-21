@@ -503,6 +503,11 @@
 //! records the signal. The cross-backend conformance suite (issue #2030)
 //! checks each one against Postgres.
 //!
+//! `PublishProgress` and the activity `publish_progress` are ephemeral, as on
+//! Postgres. SQLite has no `NOTIFY`, so a [`ProgressSink`] takes the place of
+//! `pg_notify`. The runtime gives it the chunks of a cycle after the commit.
+//! Without a sink, each chunk drops.
+//!
 //! **No `ScheduleActivity` field is silently dropped** (issue #1069). Each
 //! author-declared field on the core `ScheduleActivity` command is either
 //! HONORED or REJECTED LOUDLY. So a declared setting never takes silently-wrong

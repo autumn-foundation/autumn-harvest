@@ -585,6 +585,18 @@ flowchart LR
   schedule slot, a retry backoff, a run backoff or a run deadline. So a due
   item fires at its time, and an idle driver runs no pass between two
   deadlines.
+- **Progress goes to an in-process hub.** Each driver installs a
+  `ProgressSink` on its runtime. The hub sends the live chunks of a run on
+  a broadcast channel of `PROGRESS_HUB_CAPACITY` chunks. A full channel
+  drops its oldest chunk, and a slow reader gets `ProgressRecv::Lagged`.
+  So a publish never blocks the driver. A durable chunk wakes the
+  durable readers after its commit, and wakes that wait merge.
+  `HarvestSqlite::subscribe_progress` and `subscribe_durable` read the hub.
+- **Streams are in-process only.** A Postgres `NOTIFY` reaches each
+  listener of the database. The hub reaches the readers in the driver's
+  process only. Another process sees no chunk and no wake. A chunk with no reader drops, as a `NOTIFY` with no
+  listener does. A channel goes when its last reader goes. The driver
+  closes every channel when it stops.
 - **The wait has a ceiling.** Each wait ends after 5 seconds, or after the
   tick when the tick is longer. The sleep runs on the monotonic clock, so a
   jump of the wall clock delays a deadline by at most the ceiling. The next
