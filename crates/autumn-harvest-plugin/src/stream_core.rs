@@ -915,7 +915,7 @@ impl WorkflowChangeSignal {
     }
 
     /// The changes that no frame counted yet, and whether a source closed.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(crate) fn pending(&self) -> (u64, bool) {
         (
             self.count.load(Ordering::Relaxed),
