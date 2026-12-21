@@ -53,15 +53,18 @@ async fn step(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// Publishes a durable chunk, then schedules a step in the same cycle.
+/// Publishes a durable chunk, then schedules two steps in the same cycle.
 #[workflow]
-async fn durable_then_step(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
+async fn durable_then_steps(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
     ctx.publish_durable_progress(json!("rolled back"))
         .map_err(|error| error.to_string())?;
-    let _: Value = ctx
-        .execute_activity(&step_info(), Value::Null)
-        .await
-        .map_err(|error| error.to_string())?;
+    let (first, second) = futures::future::join(
+        ctx.execute_activity::<Value, Value>(&step_info(), json!(1)),
+        ctx.execute_activity::<Value, Value>(&step_info(), json!(2)),
+    )
+    .await;
+    first.map_err(|error| error.to_string())?;
+    second.map_err(|error| error.to_string())?;
     Ok(0)
 }
 
@@ -128,6 +131,38 @@ async fn a_subscriber_before_the_publish_receives_the_chunk() {
         None,
         "a chunk reaches the readers of its own run only"
     );
+}
+
+/// A workflow chunk at a `seq` that the channel already sent drops. The
+/// reader keeps the first chunk of a `seq`. Activity chunks always go.
+#[tokio::test]
+async fn a_repeated_workflow_seq_drops() {
+    let (hub, sink) = hub();
+    let exec = ExecutionId::new();
+    let mut sub = hub.subscribe_progress(exec);
+    sink.publish_workflow(exec, 5, json!("first"));
+    sink.publish_workflow(exec, 5, json!("repeat"));
+    sink.publish_workflow(exec, 4, json!("older"));
+    sink.publish_workflow(exec, 6, json!("next"));
+    let progress = activity_chunk(exec, 0);
+    sink.publish(progress.clone());
+    sink.publish(progress.clone());
+
+    assert_eq!(
+        recv_within(&mut sub, COMES).await,
+        Some(chunk(5, json!("first"), false))
+    );
+    assert_eq!(
+        recv_within(&mut sub, COMES).await,
+        Some(chunk(6, json!("next"), false))
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            recv_within(&mut sub, COMES).await,
+            Some(chunk(0, progress.wire_chunk(), true))
+        );
+    }
+    assert_eq!(recv_within(&mut sub, NOTHING).await, None);
 }
 
 /// A chunk with no reader drops, as a `NOTIFY` with no listener does.
@@ -266,7 +301,7 @@ async fn a_dropped_hub_closes_every_receiver() {
 fn runtime_with(sink: HubSink, path: &std::path::Path) -> SqliteRuntime {
     let mut runtime = SqliteRuntime::open(path).expect("open");
     runtime.register_workflow(&durable_then_wait_info());
-    runtime.register_workflow(&durable_then_step_info());
+    runtime.register_workflow(&durable_then_steps_info());
     runtime.register_activity(&step_info());
     runtime.set_progress_sink(Some(Arc::new(sink)));
     runtime
@@ -279,19 +314,31 @@ async fn the_durable_wake_follows_a_commit_only() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (hub, sink) = hub();
     let mut runtime = runtime_with(sink, &dir.path().join("wake.db"));
-    // The first schedule breaches a cap of one event, so its cycle rolls back.
-    runtime.set_history_event_hard_cap(Some(1));
+    // Two schedules breach a cap of two events, so their cycle rolls back.
+    runtime.set_history_event_hard_cap(Some(2));
 
     let rolled_back = runtime
-        .start_workflow("durable_then_step", json!(0))
+        .start_workflow("durable_then_steps", json!(0))
         .expect("start");
     let mut sub = hub.subscribe_durable(rolled_back);
-    runtime.run_until_blocked(rolled_back).await.expect("drive");
+    let state = runtime.run_until_blocked(rolled_back).await.expect("drive");
+    assert!(
+        format!("{state:?}").contains("HistoryCapExceeded"),
+        "{state:?}"
+    );
+    let history = runtime.load_history(rolled_back).expect("history");
+    assert!(
+        !history
+            .iter()
+            .any(|event| matches!(event, WorkflowEvent::ActivityScheduled { .. })),
+        "the cycle rolled back: {history:?}"
+    );
     assert_eq!(
         woken_within(&mut sub, NOTHING).await,
         None,
         "a rolled-back cycle must not wake a reader"
     );
+    runtime.set_history_event_hard_cap(None);
 
     let committed = runtime
         .start_workflow("durable_then_wait", json!(0))
@@ -388,6 +435,11 @@ async fn a_driver_sends_the_progress_of_its_runs_to_its_hub() {
         Some(json!("live"))
     );
     assert_eq!(woken_within(&mut durable, COMES).await, Some(true));
+    assert_eq!(
+        recv_within(&mut progress, NOTHING).await,
+        None,
+        "the drive that finds the run parked again sends no repeat"
+    );
 
     driver.shutdown().await;
     assert_eq!(
@@ -431,6 +483,7 @@ async fn a_tenant_driver_sends_the_progress_of_its_runs_to_its_hub() {
         Some(ProgressRecv::Chunk(_))
     ));
     assert_eq!(woken_within(&mut durable, COMES).await, Some(true));
+    assert_eq!(recv_within(&mut progress, NOTHING).await, None);
 
     let (reply, stopped) = oneshot::channel();
     sender

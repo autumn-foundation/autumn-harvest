@@ -4,7 +4,8 @@
 //! `SQLite` has no `NOTIFY`. So the runtime gives them to the hub of its
 //! file, and the hub gives them to the readers of the same process.
 
-use std::sync::{Arc, Weak};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use autumn_harvest::activity_progress::{
     ActivityProgress, ActivityProgressSink, WorkflowProgressSink,
@@ -19,14 +20,67 @@ use tokio::sync::{broadcast, watch};
 pub const PROGRESS_HUB_CAPACITY: usize = 256;
 
 /// The live progress and the durable wakes of the runs of one file.
+///
+/// A channel of a run exists while a reader follows the run. The last
+/// reader that goes removes it. A publish with no reader drops, as a
+/// `NOTIFY` with no listener does.
+///
+/// The hub sees the writes of its own process only. A run that another
+/// process drives sends nothing here.
 #[derive(Default)]
-pub struct StreamHub {}
+pub struct StreamHub {
+    state: Mutex<HubState>,
+}
+
+#[derive(Default)]
+struct HubState {
+    /// The end of the driver closed the hub. A new reader gets a closed
+    /// channel.
+    closed: bool,
+    progress: HashMap<ExecutionId, ProgressChannel>,
+    /// The wake count of each run. A reader waits for a change, so the
+    /// wakes before a wait merge into one.
+    durable: HashMap<ExecutionId, watch::Sender<u64>>,
+}
+
+/// The live channel of one run.
+struct ProgressChannel {
+    sender: broadcast::Sender<ProgressNotifyPayload>,
+    /// The highest workflow `seq` that the channel sent.
+    ///
+    /// A drive of a parked run runs its body again to the same wait. The
+    /// body then sends its last chunks again with the same `seq`. A reader
+    /// keeps the first chunk of a `seq`, so the channel drops the repeat.
+    last_workflow_seq: Option<u64>,
+}
+
+impl ProgressChannel {
+    fn new() -> Self {
+        Self {
+            sender: broadcast::channel(PROGRESS_HUB_CAPACITY).0,
+            last_workflow_seq: None,
+        }
+    }
+}
 
 impl StreamHub {
+    fn lock(&self) -> MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Follow the live chunks of `exec`.
     pub(crate) fn subscribe_progress(self: &Arc<Self>, exec: ExecutionId) -> ProgressSubscription {
-        let (sender, rx) = broadcast::channel(1);
-        drop(sender);
+        let mut state = self.lock();
+        let rx = if state.closed {
+            broadcast::channel(1).1
+        } else {
+            state
+                .progress
+                .entry(exec)
+                .or_insert_with(ProgressChannel::new)
+                .sender
+                .subscribe()
+        };
         ProgressSubscription {
             hub: Arc::downgrade(self),
             exec,
@@ -36,8 +90,16 @@ impl StreamHub {
 
     /// Follow the durable stream wakes of `exec`.
     pub(crate) fn subscribe_durable(self: &Arc<Self>, exec: ExecutionId) -> DurableSubscription {
-        let (sender, rx) = watch::channel(0);
-        drop(sender);
+        let mut state = self.lock();
+        let rx = if state.closed {
+            watch::channel(0).1
+        } else {
+            state
+                .durable
+                .entry(exec)
+                .or_insert_with(|| watch::channel(0).0)
+                .subscribe()
+        };
         DurableSubscription {
             hub: Arc::downgrade(self),
             exec,
@@ -45,15 +107,82 @@ impl StreamHub {
         }
     }
 
-    /// Close every channel.
-    pub(crate) const fn close(&self) {
-        let _ = self;
+    /// Send `payload` to the readers of `exec`. It never blocks.
+    ///
+    /// A workflow chunk at or below the last sent `seq` drops. An activity
+    /// chunk always goes, because a retry counts its index from 0 again.
+    fn publish(&self, exec: ExecutionId, payload: ProgressNotifyPayload) {
+        let mut state = self.lock();
+        let Some(channel) = state.progress.get_mut(&exec) else {
+            return;
+        };
+        if !payload.activity {
+            if channel
+                .last_workflow_seq
+                .is_some_and(|last| payload.seq <= last)
+            {
+                return;
+            }
+            channel.last_workflow_seq = Some(payload.seq);
+        }
+        if channel.sender.send(payload).is_err() {
+            // No reader is left.
+            state.progress.remove(&exec);
+        }
+    }
+
+    /// Wake the durable readers of `exec`.
+    fn wake(&self, exec: ExecutionId) {
+        let mut state = self.lock();
+        let Some(sender) = state.durable.get(&exec) else {
+            return;
+        };
+        if sender.receiver_count() == 0 {
+            state.durable.remove(&exec);
+        } else {
+            sender.send_modify(|count| *count = count.wrapping_add(1));
+        }
+        drop(state);
+    }
+
+    /// Close every channel. Each reader sees the end, and a later reader
+    /// gets a closed channel.
+    pub(crate) fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.progress.clear();
+        state.durable.clear();
+    }
+
+    /// Remove the live channel of `exec` when no reader follows it.
+    fn forget_progress(&self, exec: ExecutionId) {
+        let mut state = self.lock();
+        if state
+            .progress
+            .get(&exec)
+            .is_some_and(|channel| channel.sender.receiver_count() == 0)
+        {
+            state.progress.remove(&exec);
+        }
+    }
+
+    /// Remove the durable channel of `exec` when no reader follows it.
+    fn forget_durable(&self, exec: ExecutionId) {
+        let mut state = self.lock();
+        if state
+            .durable
+            .get(&exec)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            state.durable.remove(&exec);
+        }
     }
 
     /// The runs with a live channel and with a durable channel.
     #[cfg(test)]
-    const fn channels(&self) -> (usize, usize) {
-        (0, 0)
+    fn channels(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.progress.len(), state.durable.len())
     }
 }
 
@@ -72,6 +201,9 @@ pub enum ProgressRecv {
 
 /// The live chunks of one run, from
 /// [`HarvestSqlite::subscribe_progress`](super::HarvestSqlite::subscribe_progress).
+///
+/// The hub keeps the channel of the run while a subscription lives. The
+/// subscription does not keep the hub. A dropped hub closes it.
 pub struct ProgressSubscription {
     hub: Weak<StreamHub>,
     exec: ExecutionId,
@@ -81,7 +213,6 @@ pub struct ProgressSubscription {
 impl ProgressSubscription {
     /// Wait for the next live chunk.
     pub async fn recv(&mut self) -> ProgressRecv {
-        let _ = (&self.hub, self.exec);
         let Some(rx) = self.rx.as_mut() else {
             return ProgressRecv::Closed;
         };
@@ -93,8 +224,21 @@ impl ProgressSubscription {
     }
 }
 
+impl Drop for ProgressSubscription {
+    fn drop(&mut self) {
+        // The receiver goes first, so the count below no longer holds it.
+        drop(self.rx.take());
+        if let Some(hub) = self.hub.upgrade() {
+            hub.forget_progress(self.exec);
+        }
+    }
+}
+
 /// The durable stream wakes of one run, from
 /// [`HarvestSqlite::subscribe_durable`](super::HarvestSqlite::subscribe_durable).
+///
+/// The hub keeps the channel of the run while a subscription lives. The
+/// subscription does not keep the hub. A dropped hub closes it.
 pub struct DurableSubscription {
     hub: Weak<StreamHub>,
     exec: ExecutionId,
@@ -104,8 +248,9 @@ pub struct DurableSubscription {
 impl DurableSubscription {
     /// Wait for the next wake. Returns `false` when the driver of the file
     /// stopped.
+    ///
+    /// The wakes that came since the last wait count as one.
     pub async fn woken(&mut self) -> bool {
-        let _ = (&self.hub, self.exec);
         let Some(rx) = self.rx.as_mut() else {
             return false;
         };
@@ -113,8 +258,21 @@ impl DurableSubscription {
     }
 }
 
-/// The progress sink of the runtime of one file. Its drop closes the hub,
-/// so each reader sees the end of its driver.
+impl Drop for DurableSubscription {
+    fn drop(&mut self) {
+        // The receiver goes first, so the count below no longer holds it.
+        drop(self.rx.take());
+        if let Some(hub) = self.hub.upgrade() {
+            hub.forget_durable(self.exec);
+        }
+    }
+}
+
+/// The progress sink of the runtime of one file.
+///
+/// The runtime holds the only one. Its drop closes the hub, so each reader
+/// sees the end of its driver, as a reader on Postgres sees a dropped
+/// `LISTEN` connection.
 pub struct HubSink(pub(crate) Arc<StreamHub>);
 
 impl Drop for HubSink {
@@ -124,15 +282,37 @@ impl Drop for HubSink {
 }
 
 impl WorkflowProgressSink for HubSink {
-    fn publish_workflow(&self, _execution_id: ExecutionId, _seq: u64, _chunk: serde_json::Value) {}
+    fn publish_workflow(&self, execution_id: ExecutionId, seq: u64, chunk: serde_json::Value) {
+        self.0.publish(
+            execution_id,
+            ProgressNotifyPayload {
+                seq,
+                chunk,
+                activity: false,
+            },
+        );
+    }
 }
 
 impl ActivityProgressSink for HubSink {
-    fn publish(&self, _progress: ActivityProgress) {}
+    /// The chunk goes on the channel of its run with the envelope and the
+    /// flag of the Postgres progress channel.
+    fn publish(&self, progress: ActivityProgress) {
+        self.0.publish(
+            progress.execution_id,
+            ProgressNotifyPayload {
+                seq: progress.index,
+                chunk: progress.wire_chunk(),
+                activity: true,
+            },
+        );
+    }
 }
 
 impl ProgressSink for HubSink {
-    fn wake_durable(&self, _execution_id: ExecutionId) {}
+    fn wake_durable(&self, execution_id: ExecutionId) {
+        self.0.wake(execution_id);
+    }
 }
 
 #[cfg(test)]
