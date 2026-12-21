@@ -769,24 +769,28 @@ fn record_snapshot<S: Serialize + DeserializeOwned>(
     };
     let stats = &checkpoint.stats;
     let omitted = |reason: &'static str| serde_json::json!({ ENTITY_SNAPSHOT_OMITTED_KEY: reason, "stats": stats });
-    match ctx.record_entity_snapshot(name, live, omitted)? {
-        crate::context::EntitySnapshot::Recorded(recorded) => {
-            if recorded.get(ENTITY_SNAPSHOT_OMITTED_KEY).is_some() {
-                return Ok(());
-            }
-            match serde_json::from_value::<EntitySnapshot<S>>(recorded) {
-                Ok(snapshot) => {
-                    checkpoint.state = snapshot.state;
-                    checkpoint.stats = snapshot.stats;
-                }
-                Err(error) => ctx.record_entity_drift(format!(
-                    "side-effect drift mismatch: the recorded entity snapshot {name} \
-                     does not decode ({error})"
-                )),
-            }
+    // The decode reads the recorded value in place, so a replay makes no copy
+    // of the snapshot. An omitted snapshot reads as `None` and keeps the state.
+    let decode = |recorded: &Value| {
+        if recorded.get(ENTITY_SNAPSHOT_OMITTED_KEY).is_some() {
+            return None;
+        }
+        Some(EntitySnapshot::<S>::deserialize(recorded))
+    };
+    match ctx.record_entity_snapshot(name, live, omitted, decode)? {
+        crate::context::EntitySnapshot::Recorded(Some(Ok(snapshot))) => {
+            checkpoint.state = snapshot.state;
+            checkpoint.stats = snapshot.stats;
+        }
+        crate::context::EntitySnapshot::Recorded(Some(Err(error))) => {
+            ctx.record_entity_drift(format!(
+                "side-effect drift mismatch: the recorded entity snapshot {name} \
+                 does not decode ({error})"
+            ));
         }
         crate::context::EntitySnapshot::Live(live) => run.op_bytes += json_len(&live)?,
-        crate::context::EntitySnapshot::Absent => {}
+        crate::context::EntitySnapshot::Recorded(None) | crate::context::EntitySnapshot::Absent => {
+        }
     }
     Ok(())
 }
@@ -2298,6 +2302,41 @@ mod tests {
         );
     }
 
+    /// A decode that panics on a recorded snapshot leaves the matcher lock
+    /// usable. The executor reclaims the history after a handler panic, so a
+    /// poisoned lock would panic outside the containment boundary. The next
+    /// record then reaches the frontier, because the panic consumed the
+    /// recorded snapshot.
+    #[test]
+    fn a_panicking_snapshot_decode_does_not_poison_the_matcher() {
+        let history = vec![
+            started(json!({})),
+            snapshot_record(ENTITY_STATE_SIDE_EFFECT, snapshot(7, 1)),
+        ];
+        let ctx = WorkflowContext::for_replay(ExecutionId::new(), history);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.record_entity_snapshot(
+                ENTITY_STATE_SIDE_EFFECT,
+                || Ok(json!({})),
+                |_| json!({}),
+                |_: &Value| -> Value { panic!("decode panics") },
+            )
+        }));
+        assert!(outcome.is_err(), "the decode panic reaches the caller");
+        let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.record_entity_snapshot(
+                ENTITY_STATE_SIDE_EFFECT,
+                || Ok(snapshot(8, 2)),
+                |_| json!({}),
+                Value::clone,
+            )
+        }));
+        assert!(
+            matches!(&next, Ok(Ok(crate::context::EntitySnapshot::Live(_)))),
+            "the matcher lock is not poisoned: {next:?}"
+        );
+    }
+
     /// A replayed snapshot builds no live value. The frontier builds one and
     /// records it.
     #[test]
@@ -2313,7 +2352,7 @@ mod tests {
             Ok(snapshot(8, 2))
         };
         let replayed = ctx
-            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}))
+            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}), Value::clone)
             .expect("replayed");
         assert!(
             matches!(&replayed, crate::context::EntitySnapshot::Recorded(v) if *v == snapshot(7, 1)),
@@ -2322,7 +2361,7 @@ mod tests {
         assert_eq!(built.get(), 0, "a replay does not build the live value");
 
         let frontier = ctx
-            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}))
+            .record_entity_snapshot(ENTITY_STATE_SIDE_EFFECT, live, |_| json!({}), Value::clone)
             .expect("frontier");
         assert!(
             matches!(&frontier, crate::context::EntitySnapshot::Live(v) if *v == snapshot(8, 2)),

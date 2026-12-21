@@ -160,6 +160,20 @@ impl HistoryMatcher {
     /// with the same name is user data.
     #[must_use]
     pub fn match_entity_snapshot(&mut self, name: &str) -> EntitySnapshotMatch {
+        self.read_entity_snapshot(name, Value::clone)
+    }
+
+    /// Match a keyed-entity snapshot as
+    /// [`match_entity_snapshot`](Self::match_entity_snapshot) does, and read
+    /// the recorded value in place.
+    ///
+    /// `read` runs only in the `Matched` arm, on the value in the history.
+    /// So a caller that decodes the snapshot makes no copy of it first.
+    pub(crate) fn read_entity_snapshot<V>(
+        &mut self,
+        name: &str,
+        read: impl FnOnce(&Value) -> V,
+    ) -> EntitySnapshotMatch<V> {
         if !self.prepare_match() {
             return EntitySnapshotMatch::Frontier;
         }
@@ -174,7 +188,7 @@ impl HistoryMatcher {
                         actual: recorded.clone().unwrap_or_default(),
                     };
                 }
-                let value = value.clone();
+                let value = read(value);
                 self.cursor += 1;
                 self.advance_to_next_unconsumed_event();
                 EntitySnapshotMatch::Matched { value }

@@ -62,10 +62,12 @@ impl Drop for ParkToken {
 }
 
 /// The result of [`WorkflowContext::record_entity_snapshot`] (issue #2259).
+///
+/// `R` is what the caller read from a recorded snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntitySnapshot {
+pub enum EntitySnapshot<R = Value> {
     /// A replay read this recorded snapshot.
-    Recorded(Value),
+    Recorded(R),
     /// The live run recorded this snapshot.
     Live(Value),
     /// The history predates snapshots at this position. Nothing is recorded.
