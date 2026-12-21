@@ -650,6 +650,298 @@ async fn sse_stream_resume_after_migration_uses_the_translated_event_id_cursor()
     wire_contract::stream_end_frame_shape(end, &exec_id.to_string());
 }
 
+/// The `id:` of each event frame in `frames`, in order. A ping and the
+/// `stream-end` frame carry no event and are left out.
+fn event_frame_ids(frames: &[String]) -> Vec<i32> {
+    frames
+        .iter()
+        .filter(|frame| !frame.contains("event: stream-end"))
+        .filter_map(|frame| {
+            frame
+                .lines()
+                .find_map(|l| l.strip_prefix("id: "))
+                .and_then(|id| id.trim().parse::<i32>().ok())
+        })
+        .collect()
+}
+
+/// Read SSE frames from `stream` into `frames` until `done` holds for them,
+/// the body ends, or the deadline passes. Returns whether `done` held.
+async fn read_sse_frames_until<S>(
+    stream: &mut S,
+    buf: &mut String,
+    frames: &mut Vec<String>,
+    deadline: std::time::Duration,
+    done: impl Fn(&[String]) -> bool,
+) -> bool
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    use futures::StreamExt as _;
+    let sleep = tokio::time::sleep(deadline);
+    tokio::pin!(sleep);
+    loop {
+        if done(frames) {
+            return true;
+        }
+        tokio::select! {
+            () = &mut sleep => return false,
+            chunk = stream.next() => match chunk {
+                Some(Ok(bytes)) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(idx) = buf.find("\n\n") {
+                        frames.push(buf[..idx].to_string());
+                        buf.drain(..idx + 2);
+                    }
+                }
+                Some(Err(_)) | None => return done(frames),
+            }
+        }
+    }
+}
+
+/// Append `count` timer events to `exec_id` through `conn`.
+async fn append_timer_events(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    prefix: &str,
+    count: usize,
+) {
+    for n in 0..count {
+        autumn_harvest::store::append_single_event(
+            conn,
+            exec_id,
+            autumn_harvest::event::WorkflowEvent::TimerStarted {
+                timer_id: autumn_harvest::types::TimerId::new(format!("{prefix}-{n}")),
+                duration_secs: 60,
+            },
+        )
+        .await
+        .expect("append a timer event");
+    }
+}
+
+/// The plan of a live stream that a run leaves under it.
+struct LiveMovePlan {
+    /// The shard of a run with six events. Its rows move the `id` sequence
+    /// of that shard ahead of the other.
+    filler_shard: usize,
+    /// The migrations of the run, in order. The run starts on shard 0.
+    moves: &'static [(usize, usize)],
+    /// The count of events that the run appends after the moves, before
+    /// its completion event.
+    appended_after: usize,
+}
+
+/// Open a live stream on a run, move the run while the stream waits, and
+/// complete the run on its last shard. Returns the frames of the stream,
+/// and asserts that it ended.
+///
+/// The keepalive is 2 seconds. The first rebind is due one keepalive after
+/// the open. The first idle read comes after two. So the moves happen
+/// before the first live read, and that read reaches the last shard first.
+#[allow(clippy::too_many_lines)]
+async fn frames_of_a_live_stream_across_moves(plan: LiveMovePlan) -> Vec<String> {
+    let ((shard0_url, shard1_url), _container) = setup_sharded_databases().await;
+    let urls = [shard0_url.clone(), shard1_url.clone()];
+    let pool = build_two_shard_pool(&shard0_url, &shard1_url);
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(true);
+    api_state.install_storage_pool(pool.clone());
+    api_state.set_workflow_result_notification_database_urls([
+        (ShardId::new(0), shard0_url.clone()),
+        (ShardId::new(1), shard1_url.clone()),
+    ]);
+    api_state.set_sse_keepalive_interval(std::time::Duration::from_secs(2));
+    let app = harvest_api_router(api_state);
+
+    let filler_shard = i32::try_from(plan.filler_shard).expect("a shard index");
+    let filler = seed_workflow(
+        &urls[plan.filler_shard],
+        ShardId::new(filler_shard),
+        "entity_flow",
+        "sse-live-filler",
+        None,
+    )
+    .await;
+    let mut filler_conn =
+        <AsyncPgConnection as AsyncConnection>::establish(&urls[plan.filler_shard])
+            .await
+            .expect("connect to the filler shard");
+    append_timer_events(&mut filler_conn, filler, "filler", 6).await;
+
+    let exec_id = seed_workflow(
+        &shard0_url,
+        ShardId::new(0),
+        "entity_flow",
+        "sse-live-migrate",
+        None,
+    )
+    .await;
+    let mut source = <AsyncPgConnection as AsyncConnection>::establish(&shard0_url)
+        .await
+        .expect("connect to source");
+    append_timer_events(&mut source, exec_id, "wake", 2).await;
+    // A migration moves a run with no claimed or due work only.
+    diesel::sql_query(
+        "UPDATE harvest_task_queue SET state = 'PENDING', worker_id = NULL, \
+         started_at = NULL, scheduled_at = NOW() + INTERVAL '7 days' \
+         WHERE workflow_exec_id = $1 AND task_type = 'workflow'",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+    .execute(&mut source)
+    .await
+    .expect("park the workflow task");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/executions/{exec_id}/events/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("open SSE stream");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let (mut buf, mut frames) = (String::new(), Vec::new());
+    assert!(
+        read_sse_frames_until(
+            &mut stream,
+            &mut buf,
+            &mut frames,
+            std::time::Duration::from_secs(10),
+            |frames| event_frame_ids(frames).len() >= 3,
+        )
+        .await,
+        "the backfill must send event_id 0 to 2: {frames:?}"
+    );
+
+    // The run moves while the stream waits.
+    let mut last_shard = 0;
+    for &(from, to) in plan.moves {
+        let outcome = autumn_harvest::shard_rebalance::migrate_execution(
+            pool.sharded_pool(),
+            exec_id,
+            ShardId::new(i32::try_from(from).expect("a shard index")),
+            ShardId::new(i32::try_from(to).expect("a shard index")),
+            &autumn_harvest::payload_codec::PayloadCodecs::default(),
+        )
+        .await
+        .expect("migration must not error");
+        assert!(
+            matches!(
+                outcome,
+                autumn_harvest::shard_rebalance::MigrationOutcome::Migrated { .. }
+            ),
+            "migration {from} to {to} must complete, got {outcome:?}"
+        );
+        last_shard = to;
+    }
+    let mut live = <AsyncPgConnection as AsyncConnection>::establish(&urls[last_shard])
+        .await
+        .expect("connect to the last shard");
+    append_timer_events(&mut live, exec_id, "after", plan.appended_after).await;
+    autumn_harvest::store::append_single_event(
+        &mut live,
+        exec_id,
+        autumn_harvest::event::WorkflowEvent::WorkflowCompleted {
+            output: json!(null),
+        },
+    )
+    .await
+    .expect("append the completion event");
+    diesel::update(harvest_workflow_executions::table.find(exec_id.as_uuid()))
+        .set((
+            harvest_workflow_executions::state.eq("COMPLETED".to_string()),
+            harvest_workflow_executions::completed_at.eq(Some(jiff::Timestamp::now()).to_diesel()),
+        ))
+        .execute(&mut live)
+        .await
+        .expect("mark completed");
+
+    let ended = read_sse_frames_until(
+        &mut stream,
+        &mut buf,
+        &mut frames,
+        std::time::Duration::from_secs(30),
+        |frames| frames.iter().any(|f| f.contains("event: stream-end")),
+    )
+    .await;
+    assert!(
+        ended,
+        "the stream must end after the completion: {frames:?}"
+    );
+    frames
+}
+
+/// The `event_id` of each event of a run with `appended_after` events
+/// after its three seeded events, and one completion event.
+fn every_event_id(appended_after: usize) -> Vec<i32> {
+    let last = i32::try_from(appended_after + 3).expect("an event count");
+    (0..=last).collect()
+}
+
+/// A live stream reads the run on its new shard after a migration. The
+/// shard rebind runs at most once per keepalive, so a read can reach the new
+/// shard first. That read must translate the shard-local row cursor before
+/// its query. Here the target's `id` sequence is ahead of the source. The
+/// old cursor on the target then selects the copied history again.
+#[tokio::test]
+async fn a_live_sse_stream_translates_its_cursor_when_a_read_reaches_a_new_shard() {
+    let frames = frames_of_a_live_stream_across_moves(LiveMovePlan {
+        filler_shard: 1,
+        moves: &[(0, 1)],
+        appended_after: 0,
+    })
+    .await;
+    assert_eq!(
+        event_frame_ids(&frames),
+        every_event_id(0),
+        "a read on the new shard must neither replay nor skip events: {frames:?}"
+    );
+}
+
+/// Here the source's `id` sequence is ahead of the target. The old cursor on
+/// the target then selects only the newest events, and the read moves past
+/// the others for good.
+#[tokio::test]
+async fn a_live_sse_stream_skips_no_event_when_the_new_shard_has_lower_row_ids() {
+    let frames = frames_of_a_live_stream_across_moves(LiveMovePlan {
+        filler_shard: 0,
+        moves: &[(0, 1)],
+        appended_after: 8,
+    })
+    .await;
+    assert_eq!(
+        event_frame_ids(&frames),
+        every_event_id(8),
+        "a read on the new shard must skip no event: {frames:?}"
+    );
+}
+
+/// A run moves to shard 1 and back to shard 0 before the first live read.
+/// The cursor still names shard 0, but its row id names the first copy of
+/// the run there. The move back wrote the history again with new row ids.
+/// The read must find that and translate the cursor. Otherwise it sends the
+/// whole history again.
+#[tokio::test]
+async fn a_live_sse_stream_sends_no_history_again_after_a_move_back() {
+    let frames = frames_of_a_live_stream_across_moves(LiveMovePlan {
+        filler_shard: 1,
+        moves: &[(0, 1), (1, 0)],
+        appended_after: 0,
+    })
+    .await;
+    assert_eq!(
+        event_frame_ids(&frames),
+        every_event_id(0),
+        "a read after a move back must send no event again: {frames:?}"
+    );
+}
+
 #[tokio::test]
 async fn workflow_list_invalid_filters_return_400() {
     let (database_url, _container) = setup_single_database().await;
