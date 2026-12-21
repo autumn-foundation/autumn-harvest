@@ -2349,6 +2349,48 @@ saw. The replay stops at that seal, on both backends.
 writes the external signal, cancel and await events of a mixed batch first.
 Each event is the same, and replay accepts both orders.
 
+### Completion triggers
+
+A completion trigger starts a run of its target type when a run of its
+source type ends in one of its states. The terminal transaction of the
+source evaluates its triggers, writes the fires row and starts the target.
+So the target commits with the terminal of its source, and each pair
+resolves once. Both backends run the fire plan of
+`autumn_harvest::completion_trigger`, so a state match, a guard, an input
+mapping and a schema check decide each trigger the same way.
+
+```rust
+use autumn_harvest::completion_trigger::{CompletionTrigger, TerminalState};
+
+let mut trigger = CompletionTrigger::new("order", "receipt");
+trigger.terminal_states = vec![TerminalState::Completed];
+rt.sync_completion_triggers(&[trigger])?;
+```
+
+- `sync_completion_triggers` makes its list the static triggers of the
+  file in one transaction, as the Postgres runner does at boot. It deletes
+  each static row that the list no longer holds. A trigger stored by
+  `put_completion_trigger` stays. The plugin syncs
+  `HarvestPlugin::completion_triggers` at each open, and a failed sync
+  fails the open.
+- A complete, a failure, a cancel, a terminate and a timeout fire. Each
+  detached child that a parent close ends fires too. A `terminate` policy
+  ends the child `FAILED`, so it fires `Failed`, as on Postgres.
+- A retry, a continue-as-new, a replaced prior and the source of a reset
+  fire nothing. A recorded fork and a quiet live fork fire nothing.
+- The target takes its run defaults, the operator override, the fleet
+  ceilings and the tenant of its source. It records `start_source =
+  completion_trigger` and the source exec id.
+- An oversized target input records `payload_too_large` and starts
+  nothing. Any other start error rolls back the terminal transaction.
+- `evaluate_completion_triggers` delivers a terminal again. A resolved
+  pair dedupes, so a repeat starts no second target.
+
+One file holds every run, so a trigger never crosses a shard. The
+Postgres cross-shard tests have no twin. The routes of
+`/admin/completion-triggers` answer `501` until their slice (#2941). See
+[§12](#12-gaps-and-follow-ups) for the gate and quota gaps.
+
 ---
 
 ## 9a. External activities
@@ -2820,6 +2862,12 @@ base delay. `GET /admin/preflight` runs
 a subset of the Postgres checks. These gaps have no child issue yet, so they
 cite the epic. The offload threshold of a payload store is accepted and
 ignored too. The store holds fan-out writer results only (#2945).
+
+A completion trigger start does not check an admission gate yet, and its
+`queue_name` is accepted and ignored. A quota refusal at its target rolls
+back the terminal transaction of the source. Postgres defers such a start
+to its outbox instead. The gate check and the outbox are the next slice of
+#2941, and they must land before a release.
 
 ### The parity guard (issue #2942)
 

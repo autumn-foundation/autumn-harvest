@@ -70,7 +70,24 @@ change. `CallbackRuntimeConfig` builds without the `db` feature, and
 `HarvestBuilder::completion_callback_config` read the settings before the
 build. The SQLite schema gains the four completion tables and
 `harvest_executions.completion_callbacks`, which an open adds to an older
-file. Nothing writes them yet, so SQLite still ignores completion triggers
-and callbacks. Tests: `plan_tests` and `neutral_plan_tests` in core, the
+file. That step writes nothing to them. Tests: `plan_tests` and `neutral_plan_tests` in core, the
 completion property tests, and `schema_checks` in the SQLite integration
 suite.
+
+**Completion triggers fire on SQLite.** SQLite accepted
+`HarvestBuilder::completion_triggers` and ignored it before. Each open of
+the SQLite plugin now syncs the code triggers into the Harvest file as
+static rows, and a failed sync fails the start. The build refuses a
+trigger with an unknown workflow, as on Postgres.
+`HarvestPlugin::completion_triggers` sets them on both backends. The
+terminal transaction of a source run evaluates its triggers with the
+shared fire plan. It writes the fires row and starts the target, with its
+run defaults, the fleet ceilings and the tenant of the source. A
+complete, a failure, a cancel, a terminate, a timeout and a parent-close
+cascade fire. A retry, a continue-as-new, a replaced prior, a reset source
+and a recorded or quiet fork do not. A trigger start does not check an
+admission gate yet, and a quota refusal at its target rolls back the
+terminal of the source. The next slice adds the gate check and the
+outbox, and it must land before a release. Tests: `completion_trigger` in
+the SQLite integration suite, `completion_trigger_parity` in the SQLite
+plugin suite, and the driver tests of the plugin.

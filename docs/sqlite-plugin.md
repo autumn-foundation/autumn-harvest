@@ -872,6 +872,29 @@ conn.transaction(async |conn| {
 - **In-memory app database.** Its pool has one connection. A flush then
   waits while the caller holds that connection. Use a file.
 
+## Completion triggers
+
+`HarvestPlugin::completion_triggers` adds triggers in code, on both
+backends. Each open syncs them into the Harvest file as static rows, as
+the Postgres runner syncs them into each shard at boot. A failed sync
+fails the start. The build refuses a trigger with an unknown source or
+target, as `try_build` refuses it on Postgres.
+
+```rust,ignore
+use autumn_harvest::completion_trigger::CompletionTrigger;
+
+HarvestPlugin::new()
+    .workflows(workflows![process_order, send_receipt])
+    .completion_triggers(vec![CompletionTrigger::new("process_order", "send_receipt")]);
+```
+
+The terminal transaction of a source run starts each target, so the
+target commits with its source. See
+[Completion triggers](sqlite-backend.md#completion-triggers) for the
+terminal paths that fire and the gaps. The routes of
+`/admin/completion-triggers` come in a later slice. Until then, triggers
+come from code only.
+
 ## The management API
 
 `.api(path)` mounts these routes. Each one keeps its Postgres path, status
@@ -1594,8 +1617,9 @@ gate binds each process on the file, and it survives a restart.
 
 - `GET /admin/gates` lists each gate that is not lifted, expired gates too.
   Its `producers` block holds the Postgres contract entry of each start
-  producer of this backend. This backend has no completion trigger and no
-  transactional start, so the block leaves them out.
+  producer of this backend. A completion trigger start does not check a
+  gate yet, and this backend has no transactional start. So the block
+  leaves them out.
 - `POST /admin/gates` answers `201` with the gate. A blank reason is a
   `400`, and a full cap is a `429`. Each refusal adds one failed audit row.
 - `DELETE /admin/gates/{id}` answers `{"lifted": true}`. A lift of an
