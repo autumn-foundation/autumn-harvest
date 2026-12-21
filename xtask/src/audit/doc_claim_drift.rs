@@ -157,6 +157,11 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         r"External\s+/\s+task-token\s+activities",
         "the SQLite backend runs external activities (issue #2607)",
     ),
+    (
+        "docs/comparison.md",
+        r"PR\s+#2052,\s+merged\s+to\s+`trunk-dev`,\s+not\s+yet\s+released",
+        "the #1971 claim fix (PR #2052) shipped in 0.8.0, see docs/upgrading/0.8.0.md",
+    ),
 ];
 
 /// The compiled patterns of the audit.
@@ -839,6 +844,7 @@ fn self_test() -> std::result::Result<(), String> {
                 "and cross-shard workflows are out of\n  scope by design.\n",
                 "- **No cross-shard workflows.** A single workflow's state.\n",
                 "No cell on this page\n  claims a throughput or latency comparison.\n",
+                "| default, with the #1971 claim fix (PR #2052, merged to `trunk-dev`, not yet released) |\n",
             ),
         ),
         (
@@ -870,7 +876,7 @@ fn self_test() -> std::result::Result<(), String> {
         .filter(|c| old_claims.iter().any(|(p, _)| *p == c.0))
         .collect();
     let found = stale_claim_findings(lookup(old_claims), &claims).map_err(|e| format!("{e:#}"))?;
-    check!(found.len() == 12, "{found:?}");
+    check!(found.len() == 13, "{found:?}");
 
     // True statements that a pin must not match.
     let current: &'static [(&'static str, &'static str)] = &[
@@ -882,6 +888,7 @@ fn self_test() -> std::result::Result<(), String> {
                 "Unplanned failover is covered by [#954](u).\n",
                 "There is no automatic regional failover.\n",
                 "Cross-shard composition is limited.\n",
+                "| default, with the #1971 claim fix (PR #2052, shipped in 0.8.0) |\n",
             ),
         ),
         (
