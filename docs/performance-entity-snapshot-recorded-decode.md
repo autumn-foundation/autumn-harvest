@@ -105,6 +105,13 @@ An omitted snapshot reads as `None` and keeps the state, as before. A
 snapshot that does not decode still records the same drift error. A
 captured scope value is now moved into its command, not cloned.
 
+The decode is user code that now runs under the matcher lock. A panic in
+it would poison the lock, and the executor reclaims the history through
+that lock after a handler panic. So `record_entity_snapshot` catches the
+panic inside the lock and resumes it after the guard drops. The test
+`a_panicking_snapshot_decode_does_not_poison_the_matcher` fails without
+the catch. The catch moved the counters by under 0.05%.
+
 ## Result
 
 Same harness, same machine, same session. The history files are the ones
@@ -112,10 +119,10 @@ the baseline read.
 
 | Shape | N | Before `Ir` | After `Ir` | Delta |
 |---|---:|---:|---:|---:|
-| cart | 200 | 172,382,236 | 117,819,731 | -31.65% |
-| cart | 800 | 1,175,133,343 | 795,781,462 | -32.28% |
-| counter | 200 | 4,372,133 | 3,921,848 | -10.30% |
-| counter | 800 | 16,443,618 | 14,651,612 | -10.90% |
+| cart | 200 | 172,382,236 | 117,875,677 | -31.62% |
+| cart | 800 | 1,175,133,343 | 795,834,240 | -32.28% |
+| counter | 200 | 4,372,133 | 3,922,355 | -10.29% |
+| counter | 800 | 16,443,618 | 14,653,731 | -10.89% |
 
 At cart N=800, `commit_op` fell from 583,584,273 to 221,800,128 `Ir`
 (-62.0%). The saving is larger than the clone. The owned decode also freed

@@ -2302,6 +2302,41 @@ mod tests {
         );
     }
 
+    /// A decode that panics on a recorded snapshot leaves the matcher lock
+    /// usable. The executor reclaims the history after a handler panic, so a
+    /// poisoned lock would panic outside the containment boundary. The next
+    /// record then reaches the frontier, because the panic consumed the
+    /// recorded snapshot.
+    #[test]
+    fn a_panicking_snapshot_decode_does_not_poison_the_matcher() {
+        let history = vec![
+            started(json!({})),
+            snapshot_record(ENTITY_STATE_SIDE_EFFECT, snapshot(7, 1)),
+        ];
+        let ctx = WorkflowContext::for_replay(ExecutionId::new(), history);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.record_entity_snapshot(
+                ENTITY_STATE_SIDE_EFFECT,
+                || Ok(json!({})),
+                |_| json!({}),
+                |_: &Value| -> Value { panic!("decode panics") },
+            )
+        }));
+        assert!(outcome.is_err(), "the decode panic reaches the caller");
+        let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.record_entity_snapshot(
+                ENTITY_STATE_SIDE_EFFECT,
+                || Ok(snapshot(8, 2)),
+                |_| json!({}),
+                Value::clone,
+            )
+        }));
+        assert!(
+            matches!(&next, Ok(Ok(crate::context::EntitySnapshot::Live(_)))),
+            "the matcher lock is not poisoned: {next:?}"
+        );
+    }
+
     /// A replayed snapshot builds no live value. The frontier builds one and
     /// records it.
     #[test]

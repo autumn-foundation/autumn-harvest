@@ -171,10 +171,18 @@ impl WorkflowContext {
         omitted: impl FnOnce(&'static str) -> Value,
         recorded: impl Fn(&Value) -> R,
     ) -> HarvestResult<EntitySnapshot<R>> {
-        match self.match_history(|m| m.read_entity_snapshot(name, &recorded)) {
-            crate::replay::EntitySnapshotMatch::Matched { value } => {
-                Ok(EntitySnapshot::Recorded(value))
-            }
+        // `recorded` runs user decode code under the matcher lock. A panic
+        // there must not poison the lock, because the executor reclaims the
+        // history after a handler panic. So the panic is caught inside the
+        // lock and resumed after the guard drops.
+        let read = |value: &Value| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recorded(value)))
+        };
+        match self.match_history(|m| m.read_entity_snapshot(name, read)) {
+            crate::replay::EntitySnapshotMatch::Matched { value } => match value {
+                Ok(value) => Ok(EntitySnapshot::Recorded(value)),
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
             // These arms record nothing. They still build the live value, so a
             // state that does not serialize fails here as it did before.
             crate::replay::EntitySnapshotMatch::NotRecorded => {
