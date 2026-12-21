@@ -46,3 +46,15 @@ another run no longer resolves the shard of the stream. Tests:
 `stream_parity` in the SQLite plugin suite, `change_notes` in the SQLite
 integration suite, `stream_core`, and `read_path_decode_integration` on
 Postgres.
+
+**The SQLite plugin serves the workflow change stream.** `GET
+/workflows/changes/stream` answered `501` on SQLite before. It now sends
+the Postgres `changed` and `stream-error` frames through the
+`run_change_stream` loop that both backends share. The stream hub counts
+the change notes of the runtime, one notification for each run of a
+drain, as Postgres sends one `NOTIFY` for each run of a transaction. The
+route is admin-gated, needs no notification URL and never answers `503`.
+A stopped driver ends each open stream with `listener_closed`. In slot
+mode the route reads the control file until the slot fan-out. Tests:
+`stream_parity` and `route_parity` in the SQLite plugin suite, and
+`sqlite::stream_hub` in the plugin.
