@@ -13,6 +13,29 @@ use crate::types::ExecutionId;
 use crate::{external_task, queue, store};
 use diesel_async::{AsyncConnection, AsyncPgConnection};
 
+/// Read the external task of `token` for the park decision.
+///
+/// The read takes no row lock. The caller holds the execution row `FOR
+/// UPDATE` in its persist transaction. Each writer that changes the state of
+/// an external task locks that execution row before it writes. So this read
+/// sees each state change that committed before the lock. A later state
+/// change waits until the persist transaction commits.
+///
+/// A completion locks the task row first, then the execution row. A task-row
+/// lock here would wait while the caller holds the execution row. That closes
+/// a cycle, and Postgres aborts one of the two transactions.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Database`] if the query fails.
+#[doc(hidden)]
+pub async fn read_external_task_for_park(
+    conn: &mut AsyncPgConnection,
+    token: crate::types::ExternalActivityToken,
+) -> HarvestResult<Option<crate::models::ExternalTask>> {
+    external_task::find_by_token(conn, token).await
+}
+
 /// Persist a decision cycle that parks on an external activity, then park the
 /// workflow task.
 ///
@@ -43,24 +66,18 @@ pub(super) async fn persist_scheduled_external_activity(
     // If the token is already registered, a prior run already appended the
     // awaiting event. A workflow woken by a signal while it still waits for
     // external completion re-emits ScheduleExternalActivity.
-    // A fast non-locking check runs first. If the row exists, a transaction
-    // locks it to close the race with complete/fail_externally. The management
-    // API holds FOR UPDATE on the external task row while it appends the
-    // terminal event and calls wake_workflow_task. The workflow task is still
-    // RUNNING at that point, so that wake is a no-op. This path waits for the
-    // same lock, so it reads the post-commit state. It re-wakes the workflow
-    // itself if the task is already terminal. That prevents an indefinite park
-    // while terminal history is present.
-    if external_task::find_by_token(conn, scheduled.token)
-        .await?
-        .is_some()
-    {
-        let token = scheduled.token;
+    // The management API appends the terminal event and then calls
+    // wake_workflow_task. The workflow task is still RUNNING at that point, so
+    // that wake is a no-op. This path reads the task state under the execution
+    // row lock, so it sees each completion that committed first. It re-wakes
+    // the workflow itself if the task is already terminal. That prevents an
+    // indefinite park while terminal history is present. A completion that
+    // commits later finds the task parked, and its own wake moves it.
+    if let Some(existing) = read_external_task_for_park(conn, scheduled.token).await? {
         let registry = detached_spawns.registry;
         let deferred = Box::pin(conn.transaction::<_, HarvestError, _>(async |conn| {
             // Issue #2251: the owner fence comes first.
             crate::replication::assert_decision_fence(conn).await?;
-            let locked = external_task::find_by_token_locked(conn, token).await?;
 
             // Recompute the event offset inside the transaction. External
             // completion may have appended a terminal event between replay
@@ -98,14 +115,14 @@ pub(super) async fn persist_scheduled_external_activity(
             // Park first to clear worker ownership; wake_workflow_task only
             // ever moves parked rows.
             //
-            // `had_wake_requested` closes a residual race that the `locked` check
-            // above cannot cover (PR #901). Some external-task completion or
-            // timeout path does not share the row lock of `find_by_token_locked`.
-            // An example is a distinct token whose event targets this same workflow
-            // task. If such a path races between that check and the atomic UPDATE of
-            // this park, its wake would otherwise drop silently.
+            // `had_wake_requested` closes a residual race that the state check
+            // below cannot cover. That check reads one token only. A wake for
+            // another reason can land on the claimed row before the atomic
+            // UPDATE of this park. Examples are a signal, an admitted update, or
+            // the end of another external task of this run. Without the flag,
+            // that wake would drop silently.
             let had_wake_requested = park_until(conn, task_id, sticky, armed_fires_at).await?;
-            if had_wake_requested || locked.is_some_and(|t| t.state != "PENDING") {
+            if had_wake_requested || existing.state != "PENDING" {
                 // The task is still RUNNING (owned by this worker), so a
                 // wake fired while it was terminal-ineligible would have been
                 // a no-op. Wake now so the next available worker picks up the
@@ -127,8 +144,8 @@ pub(super) async fn persist_scheduled_external_activity(
     // before the atomic UPDATE of this park. Without the flag, the wake is
     // only captured as `wake_requested = TRUE` on the still-claimed row. It
     // is then discarded, and this branch has no later recheck. The
-    // existing-token branch above differs: it re-checks the state of the
-    // external task through `find_by_token_locked`.
+    // existing-token branch above differs: it also checks the state of the
+    // external task, which it reads under the execution row lock.
     let registry = detached_spawns.registry;
     let (deferred, had_wake_requested) =
         Box::pin(conn.transaction::<_, HarvestError, _>(async |conn| {

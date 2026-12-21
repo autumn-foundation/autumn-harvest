@@ -14,7 +14,9 @@
 //! synthetic `40P01` inside the claim or the fire batch. A sequence counts
 //! the raises, and a rollback does not undo `nextval`, so the retry passes.
 //!
-//! The other tests drive [`run_with_conflict_retry`] directly.
+//! The other tests drive [`run_with_conflict_retry`] directly, except two.
+//! They pin a lock order that has no cycle, so it needs no retry. The worker
+//! park read and an external completion never deadlock.
 //!
 //! Execution: set `HARVEST_TEST_DATABASE_URL` to a migrated Postgres. Otherwise
 //! a testcontainers Postgres starts.
@@ -1011,5 +1013,124 @@ async fn a_conflict_error_does_not_fail_the_execution() {
     assert_eq!(
         load_execution_from_url(&url, exec_id).await.state,
         "RUNNING"
+    );
+}
+
+/// The worker park read never waits on an external task row.
+///
+/// A completion locks the external task row, then the execution row. The
+/// worker holds the execution row through its persist transaction. If its
+/// park read also locked the task row, the two orders would close a cycle.
+/// Postgres would then abort one side with `deadlock detected`.
+///
+/// The worker connection holds the execution row first. The completion then
+/// takes the task row and waits on the execution row. The park read runs
+/// last. Both must succeed, and the completion must commit after the worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_worker_park_read_never_waits_on_an_external_task_row() {
+    use autumn_harvest::types::{ActivityExecId, ExternalActivityToken};
+
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let exec_id = ExecutionId::new_for_shard(ShardId::new(0));
+    start_run(&mut conn, "ext_park_read", exec_id, serde_json::json!({})).await;
+    let token = ExternalActivityToken::new();
+    autumn_harvest::external_task::record_external_task(
+        &mut conn,
+        exec_id,
+        token,
+        ActivityExecId::new(),
+        "approve",
+        "default",
+        600,
+    )
+    .await
+    .expect("record the external task");
+
+    let mut worker = connect(&url).await;
+    worker.batch_execute("BEGIN").await.expect("begin worker");
+    diesel::sql_query("SELECT id FROM harvest_workflow_executions WHERE id = $1 FOR UPDATE")
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .execute(&mut worker)
+        .await
+        .expect("the worker locks the execution row");
+
+    let mut api = connect(&url).await;
+    let api_pid = backend_pid(&mut api).await;
+    let completion = tokio::spawn(async move {
+        autumn_harvest::external_task::complete_externally(
+            &mut api,
+            token,
+            serde_json::json!({ "approved": true }),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !waits_on_a_lock(&mut conn, api_pid).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the completion must wait on the execution row");
+
+    let read = tokio::time::timeout(
+        Duration::from_secs(20),
+        autumn_harvest::worker::read_external_task_for_park(&mut worker, token),
+    )
+    .await
+    .expect("the park read must not hang");
+    let task = read
+        .expect("the park read must not fail")
+        .expect("the external task exists");
+    assert_eq!(task.state, "PENDING", "the completion has not committed");
+    worker.batch_execute("COMMIT").await.expect("commit worker");
+
+    let completed = tokio::time::timeout(Duration::from_secs(20), completion)
+        .await
+        .expect("the completion must not hang")
+        .expect("join the completion");
+    assert!(
+        matches!(completed, Ok(true)),
+        "the completion must commit after the worker; got {completed:?}"
+    );
+    let task = autumn_harvest::external_task::find_by_token(&mut conn, token)
+        .await
+        .expect("read the external task")
+        .expect("the external task exists");
+    assert_eq!(task.state, "COMPLETED");
+}
+
+/// The worker park path reads the external task row through the unlocked
+/// helper only.
+///
+/// The test above pins the helper. This guard ties the helper to the
+/// production path. A locked read added back to the persist would close the
+/// cycle again, so the code of the module must take no row lock.
+#[test]
+fn the_worker_park_path_takes_no_external_task_row_lock() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker/external_activity.rs");
+    let source =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let code: String = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for lock in [
+        "find_by_token_locked",
+        "for_update",
+        "FOR UPDATE",
+        "FOR SHARE",
+    ] {
+        assert!(
+            !code.contains(lock),
+            "{} must not lock a row with `{lock}`",
+            path.display()
+        );
+    }
+    assert!(
+        code.contains("read_external_task_for_park(conn, scheduled.token)"),
+        "the existing-token branch must read through read_external_task_for_park"
     );
 }

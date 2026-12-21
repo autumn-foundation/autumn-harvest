@@ -890,13 +890,13 @@ so the task runs again. Each retry increments `harvest.db.transaction_retry`. A
 steady `reason="deadlock"` rate in production points to a missing row.
 
 **Ordered paths.** Each row gives one order that every path on those locks
-follows. Rows 14 to 18 list the known exceptions.
+follows. Rows 14 to 18 and row 21 list the known exceptions.
 
 | # | Lock order | Where | Why | Pinned by |
 |---|---|---|---|---|
 | 1 | Execution row, then due `harvest_timers` rows | `materialize_due_child_timeout_deadlines` (issue #779) | The operator cancel path already holds the execution row. See the argument above. | `materializer_locks_execution_row_before_timers_no_abba` |
 | 2 | Execution row, then `harvest_task_queue` row | Workflow-task persist (`check_paused_and_park`, issue #383). `enforce_activity_timeout`, `finalize_activity_completion` and `resume_workflow_execution` (issue #619). | Pause, persist and timeout paths all start from the execution row. | `locked_deadline_reread_never_precedes_the_execution_lock` |
-| 3 | `harvest_external_tasks` row, then execution row | `external_task.rs` completion paths (they lock the run row to refuse an ended run, issue #2006), the external-task timeout scanner (issue #609) and the `remote_task` settle | The completion paths lock the task row first. The scanner must match them. | — |
+| 3 | `harvest_external_tasks` row, then execution row | `external_task.rs` completion paths (they lock the run row to refuse an ended run, issue #2006), the external-task timeout scanner (issue #609) and the `remote_task` settle. The worker suspension path holds the execution row and reads the task row with no lock (`read_external_task_for_park`). | The completion paths lock the task row first. The scanner must match them. Each state writer locks the execution row before it writes, so the worker read sees the committed state without a task-row lock. | `the_worker_park_read_never_waits_on_an_external_task_row`, `the_worker_park_path_takes_no_external_task_row_lock` |
 | 4 | Queue advisory lock, then execution row, then task row | `schedule_to_start` enforcer and `resume_queue` (`queue_pause.rs`) | `resume_queue` takes the advisory lock, then the task rows. The claim path holds task rows and calls `try_lock_queue_for_claim`. That lock never waits. | `enforcer_takes_the_queue_lock_before_the_row_locks_no_abba` |
 | 5 | Admission advisory lock, then execution row | `lock_execution_admission` on every start path (issue #1596) | A signal-with-start locks the incumbent row. An ordinary start takes the advisory lock first. One order closes the cycle. | — |
 | 6 | Execution row, then cross-shard outbox row | Cross-shard child relay (`cross_shard_child.rs`) | The parent persist appends events, so it locks the parent row before it writes an outbox row. | — |
@@ -920,6 +920,7 @@ is safe to run again. Only rows 14 and 15 run again automatically.
 | 16 | Concurrency-key advisory lock and mutex advisory lock | `cancel_running` admission with `ctx.mutex` (issue #691). See `docs/sharding.md`. | The two features take the keys in opposite orders. The start aborts atomically. An API start returns the error. | — |
 | 17 | Source execution row, then the target `workflow_id` occupant | Re-run with a `workflow_id` override (`execution/`) | Two re-runs that name each other's `workflow_id` invert. No total order exists without another lock. | — |
 | 18 | Task row, then execution row (the reverse of row 2) | Poison-pill reclaim (issue #1182) | It reclaims only the task of a dead worker, so a live persist rarely meets it. The terminal guard tries `SKIP LOCKED` first. After a skip, it waits at most 100 ms in a savepoint (issue #2252). That bound is far below `deadlock_timeout`, so the guard ends a cycle and withdraws. | `a_task_row_first_peer_touching_the_execution_row_never_deadlocks_the_release` |
+| 21 | Execution row, then `harvest_external_tasks` rows (the reverse of row 3) | Workflow reset (`reset_workflow_execution`, `cancel_pending_external_tasks`) | Reset locks the source execution row, then cancels the pending external tasks with a waiting `UPDATE`. A completion, a deadline extension, the timeout scanner or a `remote_task` settle on the same run can close the cycle. The caller of the aborted side gets the error. Issue #3156 tracks the fix. | — |
 
 #### Child-timeout race mechanics and caveats
 
