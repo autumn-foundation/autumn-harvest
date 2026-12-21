@@ -1552,6 +1552,41 @@ mod tests {
         assert_eq!(source.follows, 2, "one follow after each idle tick");
     }
 
+    /// A read can return events that the stream already sent, for example
+    /// after a cursor falls back to the start of the run. The loop sends
+    /// each `event_id` once, in order.
+    #[tokio::test(start_paused = true)]
+    async fn the_live_event_loop_sends_no_event_id_twice() {
+        let exec_id = ExecutionId::new();
+        let mut source = FakeEvents::new(
+            vec![EventWake::Notified, EventWake::Notified],
+            vec![
+                EventRead::Rows(vec![
+                    event(2, "TimerFired"),
+                    event(3, "TimerFired"),
+                    event(4, "TimerFired"),
+                ]),
+                EventRead::Rows(vec![
+                    event(0, "WorkflowStarted"),
+                    event(4, "TimerFired"),
+                    event(5, "WorkflowCompleted"),
+                ]),
+            ],
+            Some("COMPLETED"),
+        );
+        let text = body_of(|mut tx| async move {
+            run_event_stream(&mut source, start(exec_id, Vec::new()), &mut tx).await;
+        })
+        .await;
+        let ids: Vec<&str> = text
+            .split("\n\n")
+            .filter(|frame| !frame.contains("event: stream-end"))
+            .filter_map(|frame| frame.lines().find_map(|l| l.strip_prefix("id: ")))
+            .collect();
+        assert_eq!(ids, ["4", "5"], "{text:?}");
+        assert!(text.contains("id: 5\nevent: stream-end\n"), "{text:?}");
+    }
+
     fn cursor_of(value: Option<&str>) -> Result<Option<i32>, u16> {
         let mut headers = axum::http::HeaderMap::new();
         if let Some(value) = value {
