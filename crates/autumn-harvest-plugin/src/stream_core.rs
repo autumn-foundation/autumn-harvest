@@ -103,6 +103,18 @@ pub enum ProgressPoll {
     LeftFence,
 }
 
+/// The terminal-state poll of a run whose row read succeeded.
+///
+/// `None` means that the row is gone. Retention deletes only a terminal run,
+/// so the stream ends with `deleted`. A live state waits for the next tick.
+pub fn poll_of_state(state: Option<&str>) -> ProgressPoll {
+    match state {
+        None => ProgressPoll::End("deleted".to_string()),
+        Some(state) if is_terminal_state(state) => ProgressPoll::End(end_reason_of_state(state)),
+        Some(_) => ProgressPoll::Wait,
+    }
+}
+
 /// The SSE frame of one chunk on the progress channel.
 ///
 /// A workflow chunk is a `progress` frame. Its `id:` is the `seq`, and its data is the chunk as

@@ -72,6 +72,7 @@ mod schedule_forecast;
 mod schedule_history;
 mod slots;
 mod stream_hub;
+mod streams;
 mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]

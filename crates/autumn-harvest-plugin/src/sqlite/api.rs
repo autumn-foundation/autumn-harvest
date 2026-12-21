@@ -459,6 +459,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
         .merge(super::archived_history::routes(flags))
+        .merge(super::streams::routes())
         .merge(super::ops::routes(flags))
         .merge(super::queue_metrics::routes())
         .merge(super::admission::routes(flags))

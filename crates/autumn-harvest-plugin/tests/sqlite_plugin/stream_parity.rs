@@ -129,6 +129,7 @@ struct Fixture {
 fn config(dir: &Path) -> autumn_web::config::AutumnConfig {
     let mut config = autumn_web::config::AutumnConfig::default();
     config.database.url = Some(format!("sqlite://{}", dir.join("app.db").display()));
+    config.security.trusted_hosts.hosts = vec![super::token_contract::HOST.to_owned()];
     config
 }
 
@@ -200,18 +201,12 @@ impl Fixture {
         }
     }
 
-    /// Replay the history of `exec` on the core replayer.
-    async fn assert_replays(&self, exec: ExecutionId) {
+    /// Replay the history of `exec` on the core replayer, with the handler
+    /// of its type.
+    async fn assert_replays(&self, exec: ExecutionId, info: WorkflowInfo) {
         let events = self.handle.history(exec).await.expect("history");
         let report = WorkflowReplayer::new()
-            .register(vec![
-                progress_wf_info(),
-                progress_multicycle_wf_info(),
-                progress_activity_wf_info(),
-                durable_stream_wf_info(),
-                durable_burst_wf_info(),
-                held_wf_info(),
-            ])
+            .register(vec![info])
             .replay_from_events(events)
             .await;
         assert!(
@@ -221,9 +216,11 @@ impl Fixture {
     }
 
     async fn get(&self, uri: &str, last_event_id: Option<&str>) -> axum::response::Response {
+        // A `prod` app refuses a request with no trusted `Host`.
         let mut builder = Request::builder()
             .method("GET")
-            .uri(format!("{PREFIX}{uri}"));
+            .uri(format!("{PREFIX}{uri}"))
+            .header("host", super::token_contract::HOST);
         if let Some(id) = last_event_id {
             builder = builder.header("last-event-id", id);
         }
@@ -371,7 +368,7 @@ async fn progress_stream_delivers_ordered_chunks_and_ends_on_terminal() {
         first_at < Duration::from_secs(2),
         "time-to-first-chunk is well under a second: {first_at:?}"
     );
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, progress_wf_info()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -387,7 +384,7 @@ async fn progress_stream_on_already_terminal_execution_closes_immediately() {
     assert!(first_at.is_none(), "no progress frame: {frames:#?}");
     assert_eq!(events(&frames), vec!["end"], "{frames:#?}");
     wire_contract::progress_end_frame_shape(frames.last().unwrap(), "completed");
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, held_wf_info()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -411,7 +408,7 @@ async fn progress_stream_seq_strictly_increases_across_decision_cycles() {
         "the second cycle lands in a higher epoch: {seqs:?}"
     );
     wire_contract::progress_end_frame_shape(frames.last().unwrap(), "completed");
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, progress_multicycle_wf_info()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -449,7 +446,7 @@ async fn progress_stream_sends_an_activity_chunk_as_an_activity_frame() {
         .expect("the workflow chunk");
     assert_eq!(wire_contract::progress_frame_shape(progress).1, json!(1));
     wire_contract::progress_end_frame_shape(frames.last().unwrap(), "completed");
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, progress_activity_wf_info()).await;
 }
 
 /// The twin of `progress_stream_is_not_admin_gated`. Outside `dev`, with no
@@ -458,11 +455,17 @@ async fn progress_stream_sends_an_activity_chunk_as_an_activity_frame() {
 async fn progress_stream_is_not_admin_gated() {
     let fx = boot("prod");
     let exec = fx.start("held_wf").await;
-    let admin = fx.get("/workflows/summaries", None).await;
+    let admin = fx
+        .get(&format!("/workflows/{exec}/archived-history"), None)
+        .await;
+    let status = admin.status();
+    let body = axum::body::to_bytes(admin.into_body(), usize::MAX)
+        .await
+        .unwrap();
     assert_eq!(
-        admin.status(),
+        status,
         StatusCode::UNAUTHORIZED,
-        "control: an admin read refuses an unauthenticated request"
+        "control: an admin read refuses an unauthenticated request: {body:?}"
     );
     for uri in [
         format!("/workflows/{exec}/stream"),
@@ -473,7 +476,7 @@ async fn progress_stream_is_not_admin_gated() {
     }
     fx.go(exec).await;
     fx.wait_for_state(exec, "COMPLETED").await;
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, held_wf_info()).await;
 }
 
 /// The SQLite form of `progress_stream_returns_service_unavailable_when_not_configured`.
@@ -493,7 +496,7 @@ async fn progress_stream_serves_a_live_run_with_no_notification_url() {
     }
     fx.go(exec).await;
     fx.wait_for_state(exec, "COMPLETED").await;
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, held_wf_info()).await;
 }
 
 /// The end of the driver closes the hub. Each open stream then ends with the
@@ -550,7 +553,7 @@ async fn durable_stream_resume_has_no_gap_and_no_duplicate() {
         "the resumed reader gets every later chunk once: {second_frames:#?}"
     );
     wire_contract::progress_end_frame_shape(second_frames.last().unwrap(), "completed");
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, durable_stream_wf_info()).await;
 }
 
 /// A late write can offer an offset below the cursor of a live reader. The
@@ -596,7 +599,7 @@ async fn durable_stream_stores_no_chunk_below_a_live_readers_cursor() {
         expected_tokens(1..3),
         "no chunk sits below the cursor of the first reader: {fresh_frames:#?}"
     );
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, held_wf_info()).await;
 }
 
 /// The hub wake delivers a live chunk before the keepalive tick. The tick
@@ -623,7 +626,7 @@ async fn durable_stream_wakes_on_the_hub_before_the_keepalive_tick() {
         "the wake must deliver the chunks, not the keepalive tick: {elapsed:?}"
     );
     fx.wait_for_state(exec, "COMPLETED").await;
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, durable_stream_wf_info()).await;
 }
 
 /// After the run ends, a reader gets the stored chunks above its offset.
@@ -644,7 +647,7 @@ async fn durable_stream_backfills_a_terminal_run_from_any_offset() {
     let (tail, _) = read_sse(resp, Duration::from_secs(10)).await;
     assert_eq!(durable_progress(&tail), expected_tokens(7..10));
     wire_contract::progress_end_frame_shape(tail.last().unwrap(), "completed");
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, durable_stream_wf_info()).await;
 }
 
 /// The twin of `durable_stream_reads_a_terminal_run_without_a_notification_url`.
@@ -666,7 +669,7 @@ async fn durable_stream_reads_a_terminal_run_without_a_notification_url() {
         started.elapsed() < Duration::from_secs(3),
         "a finished run waits for no tick"
     );
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, durable_stream_wf_info()).await;
 }
 
 /// Back-pressure drops no durable chunk. The client reads nothing until the
@@ -687,7 +690,7 @@ async fn durable_stream_slow_reader_receives_every_chunk() {
         "a slow reader must receive every chunk, in order, once"
     );
     wire_contract::progress_end_frame_shape(frames.last().unwrap(), "completed");
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, durable_burst_wf_info()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -713,5 +716,5 @@ async fn durable_stream_rejects_a_bad_offset_and_an_unknown_execution() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     fx.go(exec).await;
     fx.wait_for_state(exec, "COMPLETED").await;
-    fx.assert_replays(exec).await;
+    fx.assert_replays(exec, durable_stream_wf_info()).await;
 }

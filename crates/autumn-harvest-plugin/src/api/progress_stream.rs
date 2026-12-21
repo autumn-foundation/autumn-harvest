@@ -10,7 +10,7 @@ use super::state::HarvestApiState;
 use super::workflow_detail::is_terminal_state;
 use crate::stream_core::{
     LeftFence, PROGRESS_STREAM_CHANNEL_CAPACITY, PROGRESS_STREAM_KEEPALIVE, ProgressPoll,
-    ProgressSource, ProgressWake, ShardRecheck, end_frame, end_reason_of_state,
+    ProgressSource, ProgressWake, ShardRecheck, end_frame, end_reason_of_state, poll_of_state,
     run_progress_stream,
 };
 use autumn_harvest::notify::{ProgressWaitOutcome, WorkflowProgressListener};
@@ -50,12 +50,7 @@ pub(super) async fn progress_stream_end_reason(
     else {
         return ProgressPoll::Wait;
     };
-    match state {
-        // Row gone: retention only deletes terminal executions, so end the stream.
-        None => ProgressPoll::End("deleted".to_string()),
-        Some(s) if is_terminal_state(&s) => ProgressPoll::End(end_reason_of_state(&s)),
-        Some(_) => ProgressPoll::Wait,
-    }
+    poll_of_state(state.as_deref())
 }
 
 /// The Postgres source of a progress stream: a `LISTEN` connection on the
